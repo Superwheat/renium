@@ -54,3 +54,14 @@ html, body {
 .p-val.red { color: #f06a6e; font-weight: 700; }
 .ratio { font-size: 12.8px; font-weight: 700; color: #61a6f7; text-align: right; }
 .ratio.slow { color: #8b94a0; }
+.p-rsm { height: 100%; background: #199e70; border-radius: 0 3px 3px 0; }
+.sw-rsm { background: #199e70; }
+.kpi-row.four { grid-template-columns: repeat(2, 1fr); }
+.scored .cols-head, .scored .t-row { grid-template-columns: 170px 1fr 56px; }
+.scored .p-bar, .bars-head { display: grid; grid-template-columns: 1fr 70px 62px; gap: 10px; align-items: center; }
+.bars-head span:last-child, .p-score { text-align: right; }
+.p-score { font-size: 11.4px; font-weight: 600; color: #b9c0c9; white-space: nowrap; }
+.p-score.b { color: #61a6f7; }
+.scored .ratios { display: flex; flex-direction: column; gap: 3.5px; }
+.scored .ratio { font-size: 11.4px; line-height: 15px; }
+.scored .p-bar { height: 15px; }

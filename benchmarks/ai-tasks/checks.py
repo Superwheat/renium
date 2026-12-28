@@ -145,7 +145,7 @@ for _, c in coins() do if not seen[c] or (seen[c] - at(c)).Magnitude > 8 then fr
 return { room = room, gained = gained, gone = gone, left = low, back = back, movedBy = fresh, final = v.Value }""", timeout=25)
     r.ok("touching a coin removes it", took.get("gone") is not None and took["left"] == 19, took)
     r.ok("a coin gives 1", took.get("gained") == 1, took)
-    r.ok("a new coin comes 3 seconds later", took.get("back") is not None and 2.6 <= took["back"] <= 4.2, took)
+    r.ok("a new coin comes 3 seconds later", took.get("back") is not None and 2.6 <= took["back"] - (took.get("gone") or 0) <= 4.2, took)
     r.ok("the new coin is somewhere else", (took.get("movedBy") or 0) > 3, took)
     label = s.client(COUNTER)
     r.ok('counter says "Coins: N"', any(l["value"] == took["final"] for l in label), label)
@@ -596,17 +596,22 @@ return { removed = #gone, stillRunning = moving, count = #workspace.Coins:GetChi
 PETS = r"""
 local out = { cards = {} }
 for _, pet in { "dog", "cat", "dragon" } do
-	local best = nil
+	local best, named = nil, nil
 	for _, d in gui:GetDescendants() do
 		if d:IsA("GuiObject") and shown(d) then
 			local t = words(d)
 			local has = t:find(pet)
 			for _, other in { "dog", "cat", "dragon" } do if other ~= pet and t:find(other) then has = nil end end
 			if has then
-				if not best or d:IsAncestorOf(best) then best = d end
+				-- A message such as "You bought a Dog!" names the pet too, but only the card has a button.
+				local pressable = d:IsA("GuiButton")
+				for _, b in d:GetDescendants() do if b:IsA("GuiButton") and shown(b) then pressable = true break end end
+				if pressable and (not best or d:IsAncestorOf(best)) then best = d end
+				if not named or d:IsAncestorOf(named) then named = d end
 			end
 		end
 	end
+	best = best or named
 	if best then
 		local list = {}
 		for _, d in best:GetDescendants() do if d:IsA("GuiButton") and shown(d) then table.insert(list, d) end end

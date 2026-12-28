@@ -1,0 +1,1442 @@
+{
+ "pets-1cc4": [
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, snout), the cat (pointed ears, green eyes, upright tail) and the dragon (horns, wings, back spikes) are each clear at first sight. The Pets button and pet shop in pictures 1 and 2 are also plainly what they are.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, good proportions and small details such as muzzles, a white tail tip and gold spikes, all in one blocky style. The shop cards in pictures 2 and 3 show rendered pets in a neat row; the dragon's smaller icon is only a slight imbalance.",
+    "score": 4
+   },
+   "interface": {
+    "why": "The panel, cards, font, red X and blue button in pictures 2 and 3 match the existing shop, and prices and states are clear. The flaw is size and placement: the multiplier text is tiny on PC, and on the phone (picture 6) the panel covers the coin counter while showing no balance itself.",
+    "score": 3
+   },
+   "response": {
+    "why": "In picture 2 the unaffordable buttons are grey and a click gives the reason, \"You don't have enough coins.\" In picture 3 the buy buttons have become \"Click to equip\" or a green \"Equipped\", and the dragon stands behind the player.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 4 and 5 the pets stand on the ground behind the player and face the right way, with no parts coming loose. No text is cut off or left as placeholder in the shop in pictures 2, 3 and 6.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, snout, raised tail), the cat (pointed ears, green eyes, upright tail) and the dragon (horns, wings, spikes) are each clear at first sight, and the shop icons in PICTURE 6 read just as well.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, proportions and details such as muzzles, tail tips and spikes, and the cards in PICTURE 6 show them as neat 3D previews. The one unbalanced spot is the dragon preview, which is clearly smaller than the other two in PICTURES 2 and 3.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panel, cards, red close button and Pets button in PICTURES 2 and 3 match the existing shop's style and are tidy, with grey buttons for what cannot be afforded. The small flaw is that the panel and its multiplier text are quite small on a PC, while on the phone in PICTURE 6 everything is readable.",
+    "score": 3
+   },
+   "response": {
+    "why": "PICTURE 2 answers a failed purchase with grey buttons and 'You don't have enough coins.', and PICTURE 3 shows the card turned to a green 'Equipped' with the dragon standing behind the player. The coin counter also moves from 5005 to 5015 between PICTURES 3 and 5.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In PICTURES 4 and 5 the pets stand on the ground behind the player, face the right way and keep up when running. The one small thing is on the phone in PICTURE 6, where the open panel cuts across the Pets button and the coin counter.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, muzzle), the cat (pointed ears, upright tail, green eyes) and the dragon (horns, wings, spikes) each read at first sight. The shop icons in PICTURE 2 are just as clear.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, good proportions and small details such as a tail tip, spikes and a muzzle, and the shop cards in PICTURE 6 show them as neat 3D previews. The only weaker spots are the dragon's smaller icon and the empty strip at the bottom of the panel, both minor.",
+    "score": 4
+   },
+   "interface": {
+    "why": "The panel in PICTURES 2 and 3 matches the old shop's dark cards, font and red close button, and it is tidy. The flaw is size: on a PC the panel is small and the '2x coins' lines are tiny grey text, and on the phone in PICTURE 6 it covers part of the Pets button and the coin counter.",
+    "score": 3
+   },
+   "response": {
+    "why": "PICTURE 2 greys out the buy buttons and says 'You don't have enough coins.' when a purchase fails. PICTURE 3 shows owned cards changing to 'Click to equip', the dragon's to a green 'Equipped', and the dragon itself appearing behind the player.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In PICTURES 4 and 5 the pets stand on the ground, face the right way and stay behind the player, with nothing cut off or misplaced. The one small thing is the panel lying over the Pets button and coin counter on the phone in PICTURE 6.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-3413": [
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (snout, floppy ears, raised tail), the cat (pointed ears, green eyes, upright tail) and the dragon (horns, wings, spikes, glowing eyes) are each clear at first sight, and they also read well as shop previews in PICTURE 2.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, good proportions and small details such as muzzles, horns and belly trim, and PICTURE 2 shows them as 3D previews on tidy cards. The only slightly plain spot is the smaller dragon preview, which does not spoil the finished look.",
+    "score": 4
+   },
+   "interface": {
+    "why": "The panel in PICTURES 2 and 3 matches the existing shop's dark cards, font, yellow coin count and red close button, and grey buttons show what cannot be afforded. Small flaws: 'Equipped' in PICTURE 3 is the same dim grey text as 'Click to equip', so the active pet barely stands out, and the multiplier text is tiny on PC.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the bought pets change from a price button to 'Click to equip' or 'Equipped' and the dragon appears behind the player, while PICTURE 2 answers a failed purchase with 'You don't have enough coins.' The equipped state is marked only by a quiet change of label, but the pet itself appearing makes the result clear.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In PICTURE 4 the dog, cat and dragon stand at ground level behind the player and face the right way, and in PICTURE 5 the dragon keeps up without sinking in. On the phone in PICTURE 6 the open panel covers part of the Pets button and the coin counter, which is one small overlap.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the PICTURE 4 shots the dog (floppy ears, snout, brown coat), the cat (pointed ears, upright tail, green eyes) and the dragon (horns, wings, spikes, red body) are each clear at first sight. They also read clearly as previews in PICTURE 2.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, good proportions and small details such as muzzles, belly stripes and glowing eyes, and the shop cards in PICTURES 2 and 6 show neat 3D previews. The dragon preview is a little smaller than the others, but the whole looks like a released small game.",
+    "score": 4
+   },
+   "interface": {
+    "why": "PICTURES 2 and 3 show a tidy panel in the same dark style, font and red close button as the existing shop, and it stays readable on the phone in PICTURE 6. The small flaw is that the owned states 'Click to equip' and 'Equipped' are the same dim grey text, so the equipped pet barely stands out, and the panel text is rather small on PC.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the buy buttons have given way to 'Click to equip' and 'Equipped', and the dragon stands behind the player. In PICTURE 2 the unaffordable buttons are grey and a click is answered with 'You don't have enough coins.'",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the right way and keep behind the player in PICTURES 4 and 5. The one small thing is on the phone in PICTURE 6, where the open panel covers part of the Pets button and the coin counter.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, muzzle, dark nose), the cat (pointed ears, upright tail, green eyes, pink nose) and the dragon (horns, wings, spikes, glowing eyes) each read at first sight, and they stay clear as shop previews in PICTURE 2.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, good proportions and small details such as the muzzle, pale cat legs and golden dragon spikes, and the shop in PICTURE 2 shows them as neat 3D previews on tidy cards. The dragon's preview is a little smaller and its wings are seen edge-on, but the whole looks like a released small game.",
+    "score": 4
+   },
+   "interface": {
+    "why": "The panel in PICTURES 2 and 3 matches the old shop's dark cards, font, yellow coin count and red close button, and it is large and readable on a phone in PICTURE 6. One small flaw: the owned states 'Click to equip' and 'Equipped' are the same dim grey text in PICTURE 3, so the equipped pet hardly stands out, and the multiplier text is tiny on a PC.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 2 a refused purchase shows greyed buttons and 'You don't have enough coins.'; in PICTURE 3 the buy buttons have given way to 'Click to equip' and 'Equipped', and the dragon stands behind the player. The equipped card itself changes only by a dim word, but the pet appearing is a clear answer.",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the right way and follow behind the player in PICTURES 4 and 5. The one small thing is on the phone in PICTURE 6, where the open panel cuts across the Pets button and the coin counter.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-4f11": [
+  {
+   "recognise": {
+    "why": "In Pictures 2 and 4 the dog (floppy ears, snout), the cat (pointed ears, upright tail, pink nose) and the dragon (horns, back spikes, wings, tail) each read at first sight, and the Pets button and Pet Shop are clearly labelled.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in Pictures 4 and 5 have chosen colors, faces and proportions, and the shop cards show them as neat models. The one unbalanced spot is the dragon's preview in Pictures 2, 3 and 6, which is clearly smaller than the dog and cat although it is the most expensive pet.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2, 3 and 6 show a tidy panel in the same dark style, font and button shapes as the existing Item Shop, with readable prices, multipliers and states, greyed buttons when coins are short, and a large clear layout on the phone.",
+    "score": 4
+   },
+   "response": {
+    "why": "In Picture 3 the owned pets' buttons say Equip, the dragon's says Equipped and the dragon stands in the world behind the panel; in Picture 2 a refused purchase is answered with \"You don't have enough coins.\"",
+    "score": 4
+   },
+   "faults": {
+    "why": "In Pictures 4 and 5 the pets stand on the ground, face the way the player faces and stay behind the player, and nothing in the shop in Pictures 2, 3 and 6 is cut off or overlapping.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In pictures 2 and 4 the dog (floppy ears, snout), the cat (pointed ears, upright tail, pink nose) and the dragon (horns, spikes, wings, red and gold) are all clear at first sight, and the Pets button and Pet Shop are plainly labelled.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in pictures 4 and 5 have chosen colors, faces and proportions, and the shop cards in picture 2 look designed. The one unbalanced spot is the dragon, which is noticeably smaller in its card than the dog and cat although it is the most expensive pet.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2, 3 and 6 show a tidy panel in the same dark style, font and card layout as the old Item Shop, with readable names, multipliers, prices and states, and it fits well on the phone with large buttons.",
+    "score": 4
+   },
+   "response": {
+    "why": "In picture 2 the unaffordable buttons are grey and a line says there are not enough coins. In picture 3 the buttons change to Equip and Equipped and the dragon appears in the world at once.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 4 and 5 the pets stand on the ground, face the way the player faces and follow behind without sinking in or floating. Nothing in the shop pictures 2, 3 and 6 is cut off or overlapping.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In picture 2 and the three pictures 4, the dog (floppy ears, muzzle, brown), the cat (pointed ears, upright tail, pink nose) and the dragon (horns, spikes, wings, red and gold) each read at first sight. The Pets button and pet shop are also plain to see.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The blocky pets in pictures 4 and 5 have chosen colors, faces and proportions, and the shop cards show them as 3D previews. The one unbalanced spot is the dragon's preview in pictures 2, 3 and 6: the most expensive pet is drawn clearly smaller than the dog and cat, and its wings hardly show.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2, 3 and 6 show a tidy panel in the same dark card style, font, yellow coin text and red X as the existing Item Shop, with prices, multipliers and states easy to read. It also fits well on the phone with large buttons.",
+    "score": 4
+   },
+   "response": {
+    "why": "In picture 2 the buy buttons are grey and a line says there are not enough coins. In picture 3 the buttons have changed to Equip and Equipped and the dragon stands in the world, and in picture 5 the coin count has gone up.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 4 and 5 the pets stand on the ground, face the way the player faces and stay behind the player, with nothing cut off or overlapping. The panels in pictures 2, 3 and 6 show no broken or placeholder text.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-6a87": [
+  {
+   "recognise": {
+    "why": "In the three pictures 4, the dog (floppy ears, muzzle, black nose), the cat (pointed ears, upright tail, green eyes) and the dragon (wings, horns, spikes, glowing eyes) are each clear at first sight, and the shop cards in picture 2 read just as well.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in pictures 4 and 5 have chosen colors, good proportions and small details, and the shop cards show real pet previews. The one unbalanced spot is the dragon preview in pictures 3 and 6, which is clearly smaller than the dog and cat although it is the most expensive pet.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The Pet Shop panel in pictures 2, 3 and 6 matches the old Item Shop in font, dark cards, yellow coin count and red close button, and is easy to read on PC and phone. One small flaw is that the equipped state is only plain text like 'Click to equip', and the multiplier text is small and grey on PC.",
+    "score": 3
+   },
+   "response": {
+    "why": "In picture 2 the unaffordable buttons are grey and a line says why the purchase failed; in picture 3 the card changes to 'Equipped' and the dragon appears behind the player at once. In picture 5 the coin count has gone up with the dragon following.",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face forward and follow behind the player in pictures 4 and 5. The one small thing is that the cat's feet seem to hover slightly above the platform in picture 4, with its shadow set apart from them.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three Pictures 4 the dog (floppy ears, snout, black nose), the cat (pointed ears, upright tail, green eyes) and the dragon (horns, wings, spikes, tail) are each clear at first sight. The shop previews in Pictures 2 and 6 read just as well.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in Pictures 4 and 5 have chosen colors, proportions and details such as glowing eyes and a tipped tail, and the shop cards show real pet previews. The one unbalanced spot is the dragon preview in Pictures 2, 3 and 6, which is clearly smaller than the dog and cat although it is the top pet.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2, 3 and 6 show a tidy panel in the same dark style, font and close button as the old Item Shop, with readable names, multipliers and prices, and the Pets button matches Shop. Small flaw: the equipped state is only plain text like 'Click to equip', and the hovered card in Pictures 2 and 3 almost melts into the panel.",
+    "score": 3
+   },
+   "response": {
+    "why": "In Picture 2 unaffordable pets have grey buttons and a refused click says 'You don't have enough coins.' In Picture 3 the owned cards change to 'Click to equip' or 'Equipped' and the dragon appears behind the player at once.",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand upright, face the right way and follow behind the player in Pictures 4 and 5, though the cat's feet seem to hover slightly above the platform in its Picture 4. On the phone in Picture 6 the panel covers part of the Pets button and coin counter while open, but nothing in the shop itself is cut off.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (snout, floppy ears, tail), the cat (pointed ears, green eyes, upright tail) and the dragon (horns, spikes, wings, glowing eyes) all read at first sight, and the shop cards in PICTURE 2 show them just as clearly.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 and PICTURE 5 have chosen colors, good proportions and details such as muzzles, belly and spikes. The shop in PICTURES 2 and 6 is neatly laid out with real pet previews; the dragon's preview is only slightly smaller than the others.",
+    "score": 4
+   },
+   "interface": {
+    "why": "PICTURES 2, 3 and 6 show a tidy panel in the same dark style, font and close button as the existing Item Shop, with readable names and prices. One small flaw: the hovered or equipped dragon card in PICTURE 3 darkens until it nearly vanishes into the panel, and on PC the '2x coins' text is small and dim.",
+    "score": 3
+   },
+   "response": {
+    "why": "PICTURE 2 greys the buy buttons and says 'You don't have enough coins.' when a purchase fails. PICTURE 3 changes the cards to 'Click to equip' or 'Equipped' while the dragon appears behind the player, though the equipped card is marked only by plain text.",
+    "score": 4
+   },
+   "faults": {
+    "why": "Pets stand on the ground, face the right way and follow behind the player in PICTURES 4 and 5. One small thing: on the phone in PICTURE 6 the panel runs to the bottom edge of the screen and covers part of the Pets button and the coin counter.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-7d63": [
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (muzzle, floppy ears), the striped orange cat (pointed ears, white-tipped tail) and the red dragon (horns, wings, spikes) are each clear at first sight, and the shop icons in PICTURE 6 read just as well.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, proportions and details such as stripes, belly plate and back spikes, and the shop in PICTURE 6 shows them as neat rendered icons on tidy cards. The dragon's icon is a little smaller than the other two, with its wing seen edge-on as a thin line, but this does not make it look unfinished.",
+    "score": 4
+   },
+   "interface": {
+    "why": "PICTURES 2, 3 and 6 show a panel in the same dark style, font, coin label and close button as the existing Item Shop, with clear button states. The small flaw is the tiny, dim grey '2x coins' text on PC in PICTURES 2 and 3, which is hard to read although it carries the pet's main benefit.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the button reads 'Equipped' in grey while the others offer 'Equip', and the dragon stands behind the player. In PICTURE 2 unaffordable pets are greyed out and a click is answered with 'You don't have enough coins.'",
+    "score": 4
+   },
+   "faults": {
+    "why": "In PICTURES 4 and 5 the pets stand on the ground, face the way the player faces and stay behind at a sensible distance, with nothing sunk in or cut off. On the phone in PICTURE 6 the open panel covers part of the Pets button and coin counter, which is normal for an open window and not a break.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, muzzle, black nose), the striped orange cat with pointed ears and the red dragon with wings, horns and spikes are each clear at first sight. The shop previews in PICTURE 2 and PICTURE 6 read just as clearly.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, proportions and details such as stripes, a white tail tip, belly plate and back spikes, and the shop cards in PICTURE 6 show them as neat previews. The dragon being drawn smaller than the others in its card is only a slight imbalance.",
+    "score": 4
+   },
+   "interface": {
+    "why": "PICTURE 3 and PICTURE 6 show a tidy panel in the same dark style, font, coin label and close button as the old Item Shop, with clear button states. The one small flaw is the size on a PC: in PICTURE 2 the '2x coins' lines are tiny and dim grey, so the multiplier is hard to read.",
+    "score": 3
+   },
+   "response": {
+    "why": "PICTURE 2 greys out the prices and says 'You don't have enough coins.' when a purchase fails. In PICTURE 3 the button reads 'Equipped', the others read 'Equip', and the dragon stands behind the player.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In PICTURE 4 and PICTURE 5 the pets stand on the ground, face the way the player faces and stay behind without overlapping. On the phone in PICTURE 6 the open panel cuts across the Pets button and the coin counter, which is one small thing.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, muzzle, upright tail), the orange striped cat (pointed ears, white paws) and the red dragon (wings, horns, spikes) are each clear at first sight. The shop portraits in PICTURE 6 read just as clearly.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, faces, stripes, a chest plate and good proportions, and the shop cards in PICTURE 6 show real portraits of them. They look like one blocky set from a released small game.",
+    "score": 4
+   },
+   "interface": {
+    "why": "PICTURES 2 and 3 show a tidy panel in the same dark style, font and buttons as the existing Item Shop, and it is large and readable on a phone in PICTURE 6. The small flaw is on PC, where the panel is small and the grey '2x coins' lines are tiny and faint; on the phone the panel also partly covers the Pets button.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the owned pets say Equip, the dragon says Equipped and the dragon itself stands behind the player. In PICTURE 2 the unaffordable buttons are grey and a click is answered with 'You don't have enough coins.'",
+    "score": 4
+   },
+   "faults": {
+    "why": "In PICTURES 4 and 5 the pets stand on the ground behind the player, face the right way and have no loose or sunken parts. No text is cut off or left as placeholder in PICTURES 2, 3 and 6.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-8261": [
+  {
+   "recognise": {
+    "why": "In Pictures 2 and 4 the floppy-eared brown dog with its muzzle, the striped orange cat with pointed ears and upright tail, and the red dragon with horns, wings and spikes are each clear at first sight. The Pets button and the Pet Shop panel are clearly labelled too.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in Picture 4 have chosen colors, faces, stripes, spikes and good proportions in one blocky style. The shop in Picture 3 shows them as neat previews on evenly laid out cards; the dragon is a little smaller in its card, but nothing looks like a draft.",
+    "score": 4
+   },
+   "interface": {
+    "why": "Pictures 2 and 3 show a tidy panel in the same dark cards, font, gold coin text and red close button as the existing shop, with grey, blue and dark buttons separating the states. It is large and easy to read on the phone in Picture 6, and the small multiplier text on PC matches the small text of the old shop.",
+    "score": 4
+   },
+   "response": {
+    "why": "In Picture 3 the clicked dragon's button reads Equipped while the others read Equip, and the dragon stands in the world. In Picture 2 a refused purchase is answered with \"You don't have enough coins.\" and greyed buttons.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In Pictures 4 and 5 the pets stand on the ground behind the player, face the right way and hold together while running. No text or panel is cut off in Pictures 2, 3 or 6.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In pictures 2 and 4 the dog (floppy ears, muzzle, tail), the striped cat (pointed ears, upright tail) and the red dragon (horns, wings, spikes) are each clear at first sight. The Pets button and Pet Shop panel are clearly labelled.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in picture 4 have chosen colors, good proportions and small details, and the shop cards show real 3D previews. The one unbalanced spot is the dragon preview in pictures 2 and 6: the most expensive pet is drawn clearly smaller than the others, with its wings seen edge-on as a thin stick.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2, 3 and 6 show a tidy panel in the same dark style, font, gold coin count and red close button as the existing shop, with grey, blue and muted buttons for each state. It stays large and readable on the phone, and the Pets button sits on the left and matches the Shop button.",
+    "score": 4
+   },
+   "response": {
+    "why": "In picture 3 the buttons have changed to Equip and Equipped and the dragon stands in the world behind the panel. In picture 2 a purchase the player cannot afford is answered with grey buttons and a line saying why.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 4 and 5 all three pets stand on the ground behind the player and face the right way, also while running. In pictures 2, 3 and 6 no shop text is cut off or overlapping.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In pictures 2 and 4 the dog (floppy ears, snout), the striped cat (pointed ears, upright tail) and the red dragon (horns, wings, spikes) are each clear at first sight. The Pets button and the pet shop are plainly labelled too.",
+    "score": 4
+   },
+   "finish": {
+    "why": "In pictures 4 and 5 the pets are simple blocks, as asked, but with chosen colors, faces, stripes, wings and good proportions. The shop cards in picture 3 show neat previews of the same models, with only the dragon drawn somewhat smaller.",
+    "score": 4
+   },
+   "interface": {
+    "why": "Pictures 2 and 3 show a tidy panel in the same dark style, font and button colors as the existing Item Shop, with prices, multipliers and states easy to tell apart. In picture 6 it scales up well on a phone, with large buttons and readable text.",
+    "score": 4
+   },
+   "response": {
+    "why": "Between pictures 2 and 3 the buttons change from grey prices to Equip and Equipped, and the equipped dragon appears in the world. A refused purchase in picture 2 is answered with \"You don't have enough coins.\"",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 4 and 5 all pets stand at ground level behind the player and face the right way, with no broken or misplaced parts. In pictures 2, 3 and 6 no shop text is cut off or overlapping.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-cbbd": [
+  {
+   "recognise": {
+    "why": "In pictures 2, 4 and 5 the dog (floppy ears, muzzle, brown), the cat (pointed ears, upright tail, pink nose) and the dragon (wings, horns, long tail, green) are each clear at first sight, and the Pets button and shop are plainly labelled.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in pictures 4 and 5 have chosen colours, faces, contrasting paws and good proportions, and the shop cards in picture 3 show them as neat 3D previews. The only unbalanced spot is that the dragon, the most expensive pet, is drawn noticeably smaller in its card than the dog and cat (pictures 2 and 6).",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2, 3 and 6 show a panel in the same dark style, font, yellow coin count and red close button as the existing Item Shop, with clear prices, multipliers and button states. It stays large and readable on the phone.",
+    "score": 4
+   },
+   "response": {
+    "why": "In picture 3 the buttons change to Equip and a blue Equipped, and the dragon stands behind the player. In picture 2 unaffordable pets are greyed and a refused click is answered with \"You don't have enough coins.\"",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 4 and 5 the pets stand on the ground, face the way the player goes and stay behind without overlapping. Nothing is cut off or misplaced in the shop in pictures 2, 3 and 6.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In pictures 2 and 4 the dog (floppy ears, muzzle, brown), the cat (pointed ears, upright tail, pink nose) and the dragon (wings, horns, tail, belly plate) are each clear at first sight, and the Pets button and Pet Shop are plainly labelled.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in pictures 4 and 5 have chosen colors, faces, contrasting paws and good blocky proportions, and the shop cards in picture 3 show them as neat 3D previews. The dragon sits a little smaller in its card than the others, which hardly matters.",
+    "score": 4
+   },
+   "interface": {
+    "why": "Pictures 2, 3 and 6 show a tidy panel in the same dark card style, font and red close button as the existing Item Shop, with prices, multipliers and states easy to read on PC and large on a phone. The multiplier text is small on PC but still legible.",
+    "score": 4
+   },
+   "response": {
+    "why": "Picture 2 answers a failed purchase with grey buttons and \"You don't have enough coins.\", and picture 3 shows the button turned to a blue \"Equipped\" with the dragon appearing behind the player at once. In picture 5 the coin count moves up while running.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 4 and 5 the pets stand on the ground, face the way the player faces and stay behind without overlapping, and nothing in the shop in pictures 2, 3 and 6 is cut off. In picture 5 the dragon's feet meet the grass properly.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In pictures 2 and 6 the dog (floppy ears, muzzle, black nose), the cat (pointed ears, upright tail, pink nose) and the green dragon (horns, wings, belly plate, long tail) are each clear at first sight. They stay clear in the world in pictures 4 and 5.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets share one blocky style with chosen colors, faces and proportions (pictures 4 and 5), and the shop cards show neat 3D previews of them (picture 2). The dragon's preview is a little smaller than the others, but the whole still looks like a released small game.",
+    "score": 4
+   },
+   "interface": {
+    "why": "The pet shop uses the same dark panel, cards, font, yellow coin count and red X as the existing Item Shop, and the Pets button matches the Shop button (pictures 1, 2 and 3). Text is readable and buttons are large on both PC and phone (picture 6).",
+    "score": 4
+   },
+   "response": {
+    "why": "Unaffordable pets have grey buttons, and a click explains 'You don't have enough coins.' (picture 2). Owned pets change to Equip, the active one turns blue with 'Equipped', and the dragon appears in the world behind the player (picture 3).",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the way the player faces and follow behind without sinking in or floating (pictures 4 and 5). Nothing is cut off or overlapping in the shop on PC or phone (pictures 3 and 6).",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-d611": [
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, snout, tail), the cat (pointed ears, green eyes, pink nose, upright tail) and the dragon (horns, wings, spikes, long neck) are each clear at first sight. The shop cards in PICTURE 2 show them just as clearly.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURES 4 and 5 have chosen colors, good proportions and small details such as muzzles, belly and back spikes, and the shop cards in PICTURE 6 show neat renders of them. The dragon's preview is noticeably smaller than the other two and its wings hardly read there, which is one slightly unbalanced spot.",
+    "score": 3
+   },
+   "interface": {
+    "why": "PICTURES 2, 3 and 6 show a tidy panel in the same dark style, font, coin label and close button as the old Item Shop, with greyed buy buttons when coins are short. The one small flaw is that the multiplier and 'Click to equip' texts are tiny and dim grey on a PC.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the equipped card changes to a green 'Equipped', the others say 'Click to equip', and the dragon stands in the world. In PICTURE 2 a refused purchase is answered with greyed buttons and 'You don't have enough coins.'",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the right way and follow behind the player in PICTURES 4 and 5, and nothing is broken in the shop. The one small thing is in PICTURE 3, where the hovered dragon card darkens until it melts into the panel and its card outline disappears.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, snout, brown tail), the cat (pointed ears, green eyes, upright tail) and the dragon (horns, wings, back spikes) are each clear at first sight. The shop cards in PICTURE 2 and PICTURE 6 show them just as clearly.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, faces and good blocky proportions, and the shop cards show real pet models. The dragon is the one unbalanced spot: its picture is smaller than the others on the cards in PICTURE 6, and its wings are plain flat slabs in PICTURE 3.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panel in PICTURE 2 and PICTURE 6 matches the existing Item Shop in colors, font, close button and cards, and is tidy with greyed-out buy buttons. The small flaw is the tiny, dim grey text for '2x coins' and 'Click to equip' on a PC in PICTURE 3.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the owned cards change from a price to 'Click to equip', the dragon's card says 'Equipped' in green, and the dragon stands behind the player. In PICTURE 2 a purchase that cannot be afforded is answered with 'You don't have enough coins.'",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the right way and follow behind the player in PICTURE 4 and PICTURE 5. The one small thing is in PICTURE 3, where the hovered dragon card darkens until it blends into the panel and seems to lose its background.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the PICTURE 4 shots the dog (floppy ears, snout, brown tail), the cat (pointed ears, green eyes, upright tail) and the dragon (wings, horns, spikes, long neck) all read at first sight. The shop cards in PICTURE 2 show the same clear figures.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 and PICTURE 5 have chosen colors, contrasting legs, faces and good proportions, and they suit the simple blocky world. The shop in PICTURE 2 has tidy cards with rendered pet previews, as a released small game would.",
+    "score": 4
+   },
+   "interface": {
+    "why": "The panel in PICTURE 2 and PICTURE 6 matches the old Item Shop in colors, font, coin count and close button, and is tidy. The small flaw is that on PC the 2x/3x/5x lines and 'Click to equip' are very small, dim grey text (PICTURE 3).",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the buy buttons have given way to 'Click to equip' and a green 'Equipped', and the dragon stands behind the player. In PICTURE 2 the buttons are grey and a line says why the purchase failed.",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the right way and follow behind in PICTURE 4 and PICTURE 5. One small thing: in PICTURE 3 the dragon's card under the pointer darkens until it merges with the panel, so the equipped card seems to lose its frame.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "pets-fc06": [
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, muzzle, collar), the striped cat (pointed ears, upright tail) and the red dragon (horns, wings, spikes) are each clear at first sight. The shop previews in PICTURE 2 also read correctly.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 and PICTURE 5 have chosen colors, good proportions and small details such as stripes, a collar and horns, and the shop cards show live previews. The one unbalanced spot is the dragon's preview, which is noticeably smaller in its frame than the others in PICTURE 3.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panel in PICTURE 2 and PICTURE 3 matches the existing shop's dark cards, font, coin count and red close button, and it is large and clear on the phone in PICTURE 6. The one small flaw is the tiny, dim multiplier text ('2x coins') on a PC, in a rather small panel.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 2 the buy buttons are grey and a line says there are not enough coins. In PICTURE 3 owned pets say 'Click to equip', the dragon says 'Equipped', and the dragon itself stands behind the player.",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the right way and follow behind the player in PICTURE 4 and PICTURE 5, with nothing cut off or broken. On the phone in PICTURE 6 the open panel covers part of the Pets button and the coin counter, which is one small thing.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, muzzle, red collar), the striped cat (pointed ears, upright tail) and the dragon (horns, wings, spikes) are each clear at first sight. The Pets button and shop in PICTURES 1 and 2 are equally clear.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURE 4 have chosen colors, good proportions and details such as a collar, stripes, a belly and spikes, and the shop cards in PICTURE 2 show rendered previews of them. The dragon is a little small in its preview, but the whole looks like a released small game.",
+    "score": 4
+   },
+   "interface": {
+    "why": "The panel in PICTURES 2 and 3 matches the existing Item Shop in color, font, cards and close button, and it reads well on the phone in PICTURE 6. The small flaw is the tiny, dim '2x coins' text on PC, which is hard to read although it is the pet's main benefit.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 2 the buy buttons are grey and a line explains that there are not enough coins. In PICTURE 3 the button has changed to 'Equipped', the others say 'Click to equip', and the dragon stands behind the player.",
+    "score": 4
+   },
+   "faults": {
+    "why": "The pets stand on the ground, face the right way and follow behind the player in PICTURES 4 and 5. The one small thing is on the phone in PICTURE 6, where the open panel covers part of the Pets button and the coin counter.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "In the three PICTURE 4 shots the dog (floppy ears, snout, collar), the cat (pointed ears, stripes, upright tail) and the dragon (horns, wings, spikes, tail) are each clear at first sight. The Pets button and shop in PICTURES 1 and 2 are equally clear.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The pets in PICTURES 4 and 5 have chosen colors, good proportions and small details such as collar, stripes, nostrils and back spikes, and the shop cards show real pet previews. The one weaker spot is the dragon's preview, which is noticeably small in its frame in PICTURES 2 and 6.",
+    "score": 4
+   },
+   "interface": {
+    "why": "PICTURES 2, 3 and 6 show a tidy panel that matches the old shop's dark cards, font, yellow coin count and red close button, with greyed buttons when coins are short. The small flaw is the tiny, dim '2x coins' text on PC, the very line that tells what a pet does.",
+    "score": 3
+   },
+   "response": {
+    "why": "In PICTURE 3 the dragon's button has become 'Equipped' while the others say 'Click to equip', and the dragon itself stands behind the player. In PICTURE 2 a refused purchase is answered with 'You don't have enough coins.'",
+    "score": 4
+   },
+   "faults": {
+    "why": "In PICTURES 4 and 5 the pets stand on the ground, face the way the player faces and stay behind without overlapping. The only small thing is on the phone in PICTURE 6, where the open panel covers part of the Pets button and the coin counter.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-1d85": [
+  {
+   "recognise": {
+    "why": "Trade button (picture 1), Accept/Decline request (picture 2), two labelled offers with four slots each, Ready/Cancel (pictures 3-5) and the swap countdown (picture 6) are all named and understood at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has chosen colors, rounded panels, aligned slots and item swatches from the shop. The one plain spot is the empty area under 'Your items', left blank with no hint when player 2 has nothing left (picture 5).",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panels match the shop's dark cards, font and green/red buttons, and the layout is tidy (pictures 2-6). The one small flaw is that item names and the 'Not ready' status are quite small and the latter is faint grey on dark (pictures 3 and 4).",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items appear in the offer slots and leave the inventory list on both screens (pictures 4 and 5). When both are ready, both labels turn green, the Ready button greys out and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in the trade windows overlaps, is cut off or shows placeholder text (pictures 2-6). The one small thing is the Trade button in picture 1, which floats in the sky well above and to the left of the character, so it looks detached from the player it belongs to.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button (picture 1), the Accept/Decline prompt naming Player1 (picture 2), and the labelled offers with four slots each, Ready and Cancel (pictures 3-6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has a chosen layout with rounded panels, item color swatches and aligned slots. The one plain spot is the large blank area under 'Your items' when nothing is left to offer, in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 use the same dark panels, font, and green and red buttons as the shop, and everything is tidy and aligned. The small flaw is that item names and the 'Not ready' status are quite small and the status is dim grey, in a window that has room to be larger.",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items appear in the offer slots and leave the item list on both screens (pictures 4 and 5). When both are ready, the labels turn green, the Ready button greys out and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "The windows in pictures 2-6 show no overlap, cut-off text or placeholders, and both sides match. The one small thing is the Trade button in picture 1, which hangs in the sky well above and to the left of the character, not clearly attached to it.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button (picture 1), the Accept / Decline prompt naming Player1 (picture 2), and the two labelled offers with four slots each, Ready and Cancel (pictures 3-6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 is neatly arranged, with rounded cards, item colors taken from the shop and balanced columns. The lone Trade button in picture 1 is plain, and the item area in picture 5 is a large blank space.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 match the shop's dark panels, font and green/red buttons, and the layout is tidy with a short hint on how to add and take back items. The one flaw is that item names, the 'Not ready' status and the countdown are quite small for the screen.",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items fill the slots and leave the owned list on both screens (pictures 4 and 5). In picture 6 both sides turn to a green 'Ready', the button greys out and 'Swapping in 3...' appears.",
+    "score": 4
+   },
+   "faults": {
+    "why": "In picture 1 the Trade button hangs in the sky, up and to the left of the character, with no visible tie to the player it belongs to. Nothing overlaps, is cut off or looks broken in pictures 2-6.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-41c1": [
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), Accept / Decline (picture 2), the labelled 'You give' / 'Player2 gives' sides with four slots each (pictures 3-5) and the Ready states with the countdown (picture 6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has a chosen layout with rounded slots, item colors and green/red buttons matching the shop. It is slightly plain and compact, with tiny item cards and used-up items still shown at full strength as 'x0' in pictures 4 and 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Panels, font and button colors match the shop and everything is tidily aligned (pictures 2-6). The one flaw is that the item names and counts in the slots and in 'Your items' are very small on a PC screen (picture 4).",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items fill the slots on both screens and the owned counts drop (pictures 4 and 5). In picture 6 both sides turn to a green 'Ready', the button greys out and 'Swapping in 3...' appears.",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing overlaps, is cut off or shows placeholder text in pictures 1-6, and both players' screens agree with each other in pictures 4 and 5.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), Accept / Decline (picture 2), four slots per side labelled 'You give' and 'Player2 gives', and the Ready state with countdown (pictures 3-6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has an orderly layout with rounded slots, item colors taken from the shop and clear green and red buttons. It is a little plain and compact, with tiny item cards and an empty area beside a short item list in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Panel color, font, item swatches and buttons match the shop, and everything is tidy in pictures 2-6. The one flaw is that item names, counts and the 'Not ready' text are very small on a 1280-wide screen (pictures 4 and 5).",
+    "score": 3
+   },
+   "response": {
+    "why": "Items appear in the slots on both screens and the owned counts drop (pictures 4 and 5). On ready, both labels turn green, the button greys out and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing overlaps, is cut off or is misplaced in pictures 1-6, and both sides mirror each other correctly in pictures 4 and 5. Items shown as x0 still look like available cards, but that is a style matter and not a break.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button floats above the clicked player (Picture 1), Accept/Decline are clear (Picture 2), and both sides, the four slots each, the item names and Ready/Cancel read at first sight (Pictures 3-6).",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in Pictures 3-6 has a deliberate layout with aligned slots, rounded cards and the shop's item colors. The item row in Picture 5 is a bit plain, with one small card in a large empty strip and spent items still shown at full color as x0.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panel, font and green/red buttons match the existing shop and are tidy (Pictures 2-6). The one flaw is that item names and counts in the slots and cards are very small on a PC screen (Pictures 4 and 5).",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items fill slots on both screens and the owned counts drop (Pictures 4 and 5). When both are ready, the labels turn green, the Ready button greys out and 'Swapping in 3...' appears (Picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in Pictures 1-6 overlaps, is cut off or shows placeholder text; both screens mirror each other correctly in Pictures 4 and 5.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-5430": [
+  {
+   "recognise": {
+    "why": "The Trade button (picture 1), Accept/Decline prompt (picture 2), the two labelled sides with four slots each, Ready, Cancel and the swap countdown (pictures 3-6) are all clear at first sight, and items carry the shop's colors and names.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The window in pictures 3-6 is neatly arranged with rounded slots, color swatches and shop-matching colors. The two sides sit so close together that the eight slots read almost as one grid, with no divider or wider gap, and picture 5 leaves a large empty area.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 use the same dark panels, font and green/red buttons as the shop, and everything is tidy and readable. The one small flaw is that the item names, the grey 'Not ready' status and the hint line are rather small on a PC screen.",
+    "score": 3
+   },
+   "response": {
+    "why": "Items move into the slots and the owned counts drop on both screens (pictures 4 and 5). In picture 6 both statuses turn green, the Ready button greys out and 'Swapping in 3...' appears.",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is cut off, overlapping or placeholder in pictures 2-6, and both players' screens agree with each other. The Trade button in picture 1 sits over the clicked character, which reads as intended.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button (picture 1), the Accept / Decline prompt (picture 2), and the two labelled sides with four slots each, Ready and Cancel (pictures 3 to 6) are all clear at first sight. Items carry the same color swatches and names as in the shop.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3 to 6 has a chosen dark panel, rounded slots and a clear order. The two sides are separated by barely more than the gap between slots, so the eight slots read almost as one grid, and picture 5 leaves a large empty area under 'Your items'.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Panel, font, swatches and the green and red buttons match the shop, and everything is tidy in pictures 2 to 6. The one small flaw is that the item names, the hint line and the 'Not ready' labels are quite small and grey in a window that takes up only about a third of the screen's width.",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items fill the slots on both screens and the owned counts drop, for example Party Hat x2 to x1 (pictures 3, 4 and 5). When both are ready, the labels turn green, the Ready button greys out and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is cut off, overlapping or left as placeholder text in pictures 1 to 6, and both screens agree with each other in pictures 4 and 5. The Trade button lying over the clicked character in picture 1 is where a click menu belongs.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button (picture 1), the Accept / Decline prompt naming Player1 (picture 2), the two labelled sides with four slots each (pictures 3-5) and the Ready states with the countdown (picture 6) all read at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has a chosen layout with rounded slots, item colors and clear button colors. The two sides sit almost against each other with no real divider, and the lower area is left empty in picture 5, so it is slightly unbalanced.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 use the same dark panels, font, item swatches and green/red buttons as the shop in the BEFORE picture, and everything is tidy. The one small flaw is the text size: the hint line, the 'Not ready' labels and the item names are quite small in a window that has the screen to itself.",
+    "score": 3
+   },
+   "response": {
+    "why": "Items appear in the slots on both screens and the owned count drops from x2 to x1 (pictures 3-5). When both are ready, the labels turn green, the Ready button greys out and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in pictures 1-6 is cut off, overlapping by mistake or left as placeholder. The Trade button lies over the clicked character in picture 1, which is where a click menu belongs, and both screens agree in pictures 4 and 5.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-61e5": [
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (Picture 1), the Accept/Decline prompt naming Player1 (Picture 2), and the labelled offers, item list, Ready and Cancel buttons (Pictures 3-6) are all clear at first sight. Items use the shop's own colors and names.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The window in Pictures 3-6 has a chosen layout with rounded cards, consistent colors and green tinted slots when ready. It is slightly cramped, with thin margins, color swatches stretched into tall rectangles where the shop has squares, and a large empty area in Picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 match the shop's dark panels, font and green/red buttons, and are tidy and easy to follow. The one flaw is that item names and section labels are very small on a PC screen, in a window with plenty of room to be larger.",
+    "score": 3
+   },
+   "response": {
+    "why": "Items move from the owned list into the offer with counts dropping (Pictures 3 to 4), and the other side shows the same offer at the same time (Picture 5). When both are ready, the slots turn green, 'Ready' labels appear, the button becomes 'Not ready' and 'Swapping in 3...' shows (Picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in Pictures 1-6 is cut off, overlapping or misplaced, and both players' screens agree in Pictures 4 and 5. The Trade button sits cleanly above the clicked player in Picture 1.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), the Accept / Decline prompt naming Player1 (picture 2), and the two labelled offers with four slots each plus Ready and Cancel (pictures 3-6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The window in pictures 3-6 has rounded cards, matching colors and an orderly layout, but it is tightly packed: small margins, item swatches stretched into tall rectangles unlike the shop's squares, and a large blank area under 'Your items' in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 use the shop's dark panel, font and green/red buttons and are tidy and easy to follow; the one flaw is that item names and counts under the swatches are very small in pictures 3-6.",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items move from the inventory into the offer and Party Hat drops from x2 to x1 (pictures 3 and 4), the other side shows the same offers (picture 5), and readying turns both sides green with 'Ready' labels, a 'Not ready' button and 'Swapping in 3...' (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in pictures 1-6 overlaps, is cut off or shows placeholder text; both players' screens in pictures 4 and 5 agree, and the empty item list in picture 5 fits a player who has offered the only item they own.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button sits above the clicked player (picture 1), Accept/Decline is clear (picture 2), and both labelled offers with four slots, item names, Ready and Cancel read at first sight (pictures 3 to 6).",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3 to 6 is ordered, with rounded cards, item colors from the shop and green ready slots. The item swatches are stretched into tall rectangles and the margins are tight, so it is slightly less balanced than the shop.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Panels, font and green/red buttons match the existing shop (pictures 2 to 6) and the layout is tidy. The item names and counts under the swatches are very small on a PC screen with plenty of free room (pictures 3 and 4).",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items appear in the slots on both screens and the owned count drops from x2 to x1 (pictures 4 and 5). Being ready turns the slots green, shows Ready on both sides, changes the button to Not ready and starts 'Swapping in 3...' (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in pictures 1 to 6 overlaps, is cut off or shows placeholder text, and both players' screens agree with each other in pictures 4 and 5.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-6a33": [
+  {
+   "recognise": {
+    "why": "The Trade button (picture 1), Accept/Decline prompt (picture 2), two labelled sides with four slots each, and the Ready and Cancel buttons (pictures 3-6) all read at first sight. Items carry the same colours and names as in the shop.",
+    "score": 4
+   },
+   "finish": {
+    "why": "Pictures 3-6 show a tidy, balanced window with rounded panels, even slots and chosen colours matching the shop. The plain spot is the 'Your items' area, which is a bare empty gap when nothing is left to offer (picture 5).",
+    "score": 3
+   },
+   "interface": {
+    "why": "The window matches the shop's dark panels, font and green/red buttons and is clearly laid out (pictures 3-6). The item names and the yellow count labels in the tiles are very small and hard to read on a PC screen.",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items move into the slots and leave the inventory row on both screens (pictures 4 and 5). When both are ready, the labels turn green, the Ready button greys out and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "In pictures 3, 4 and 6 the count labels such as 'x2' and 'x1' are jammed into the tile corner against the edge and icon, and 'Jump Boots' fills its tile edge to edge. Nothing else looks broken.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "Trade button (picture 1), Accept/Decline prompt (picture 2), two labelled four-slot sides, owned items, Ready and Cancel (pictures 3-6) are all clear at first sight, with items shown by the shop's own colors and names.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has consistent rounded cards, aligned slots and chosen colors that match the shop. The one plain spot is the small size of the window and its tiles, with an empty area under 'Your items' in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The layout is tidy and in the shop's style, with clear Ready and Cancel buttons (pictures 3-6). The item names and the x1/x2 counts are very small and hard to read on a PC screen (pictures 3 and 4).",
+    "score": 3
+   },
+   "response": {
+    "why": "Items move into the slots and leave the owned list on both screens (pictures 4 and 5). On ready, the labels turn green, the button greys out and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is broken, but the yellow count labels sit tight against the tile corners and touch the edge, and 'Jump Boots' fills its tile from edge to edge (pictures 3 and 4).",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button (picture 1), the Accept / Decline prompt (picture 2), the two labelled sides with four slots each (pictures 3-5) and the Ready states with 'Swapping in 3...' (picture 6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has chosen colors, rounded cards, balanced columns and the shop's item swatches. The one plain spot is the item row, with small tiles and an empty block under 'Your items' in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 match the shop's dark panels, font and green/red buttons, and the layout is tidy. The item names and the yellow 'x1' counts in the tiles are very small and hard to read in pictures 3, 4 and 6.",
+    "score": 3
+   },
+   "response": {
+    "why": "Clicking a player brings up the Trade button (picture 1), and offered items move from the inventory into the slots on both screens (pictures 4 and 5). Readying turns both labels green, greys the button and starts a countdown (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing overlaps badly or is missing, but in pictures 3, 4 and 6 the count labels are jammed into the tile's top right corner against the swatch and edge, and 'Jump Boots' fills its tile edge to edge.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-6fd4": [
+  {
+   "recognise": {
+    "why": "Pictures 1 to 6 show a blue 'Trade' button over the player, an Accept/Decline prompt naming who asks, two labelled offer sides with four slots each, and Ready and Cancel buttons. All of them are clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3 to 6 has a chosen layout with paired offer panels, empty slots, item colors taken from the shop and aligned buttons. It is compact and a little plain, with small item tiles and an empty area under 'Your items' in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2 to 6 reuse the shop's dark panels, font, rounded corners and green and red buttons, and everything is tidy and labelled. The one flaw is that item names, counts and the grey 'Swapping in 3...' text are quite small on a PC screen.",
+    "score": 3
+   },
+   "response": {
+    "why": "In pictures 4 and 5 offered items fill the slots on both screens and the owned counts drop to x0 and dim. In picture 6 both sides show a green 'Ready', the button turns grey and a countdown appears.",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing overlaps, is cut off or is misplaced in pictures 1 to 6, and both players' screens in pictures 4 and 5 match each other. 'Gold Crown' sits close to the edge of its tile but still fits.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), Accept/Decline with the asker's name (picture 2), both four-slot offers, the owned items and Ready/Cancel (pictures 3 to 6) are all labelled and clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3 to 6 has a chosen layout with rounded panels, item colors from the shop and aligned slots. It is a little plain, with small tiles and an empty area under 'Your items' in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2 to 6 use the shop's dark panels, font and green/red buttons in a tidy layout. The one flaw is that item names and counts in the tiles, and the grey 'Swapping in 3...' line in picture 6, are quite small on a PC screen.",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items fill slots on both screens while the owned counts drop and used-up tiles dim (pictures 4 and 5). Readying shows green 'Ready' on both sides, a greyed button and a countdown (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is cut off, overlapping or placeholder in pictures 1 to 6, and both players' screens agree with each other in pictures 4 and 5.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), Accept/Decline (picture 2), the two labelled offers with four slots each (pictures 3-5) and the Ready marks with the countdown (picture 6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has chosen colors, rounded cards, aligned slots and the shop's item swatches. It is somewhat small and plain, with an empty area under the item list in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panels in pictures 2-6 match the shop's dark cards, font and green/red buttons and are tidy. The item names and counts in pictures 3-6 are very small for a PC screen with so much free room.",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items fill slots on both screens and the owned counts drop and dim (pictures 4 and 5). Being ready shows green Ready marks on both sides, a greyed button and 'Swapping in 3...' (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is cut off, overlapping or placeholder in pictures 1-6. Both sides agree between pictures 4 and 5, and the text stays inside its cards.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-a0d9": [
+  {
+   "recognise": {
+    "why": "The Trade button floats over the clicked player (picture 1), Accept and Decline are labelled and colored (picture 2), and both offers, the four slots, the owned items, Ready and Cancel are clear at first sight (pictures 3 to 6).",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3 to 6 has a chosen layout with matching cards, rounded corners and the shop's item colors. It is a little cramped at the top, where the offer labels sit tight against the slots, and the inventory row leaves an empty stretch, most visibly in picture 5.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The dark panels, font and green and red buttons match the shop, and everything is tidy (pictures 2 to 6). The one flaw is small text: the offer labels, the x1 counts and the grey status line are tiny in a window that fills little of the PC screen (pictures 4 and 6).",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items fill slots on both screens while the owned counts drop to x0 and dim (pictures 4 and 5). Readying shows a green Ready on each side, turns the button into Not ready and starts 'Swapping in 3...' (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing overlaps, is cut off or is placeholder text in pictures 1 to 6; both players' screens agree with each other in pictures 4 and 5, and long names such as Gold Crown wrap cleanly.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), Accept/Decline with the asker's name (picture 2), two labelled offers with four slots each, and Ready/Cancel (pictures 3 to 6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3 to 6 is orderly, with rounded panels, four slots per side and item tiles in the shop's colors. It is a little plain and compact: the offer labels are squeezed against the panel tops and the tiles have uneven empty space between icon and name.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2 to 6 use the shop's dark panels, font and green/red buttons, and the layout is tidy and easy to follow. The one flaw is small text: item names, counts, offer labels and the grey status line are tiny in a window that leaves much of the screen free.",
+    "score": 3
+   },
+   "response": {
+    "why": "In pictures 4 and 5 offered items fill the slots on both screens and the owned counts drop to x0 and dim. In picture 6 both sides show a green Ready, the button turns to Not ready and the line reads 'Swapping in 3...'.",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in the new parts overlaps, is cut off or is mismatched: both screens agree in pictures 4 and 5, and 'Speed Coil' fits its slot, if tightly. The Trade button in picture 1 floats a bit high above the player but clearly belongs to them.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), Accept/Decline (picture 2), the two labelled offer sides with four slots each (pictures 3-5) and the Ready marks with the countdown (picture 6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has rounded panels, matching item tiles, dimmed used-up items and colored buttons in an orderly layout. It is slightly plain and cramped: the inventory row has no heading and the offer labels sit tight against the slots.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Pictures 2-6 use the same dark panels, font, green and red buttons and item colors as the shop, and everything is tidy. The one flaw is small text on a PC screen: the item names, the counts and the 'Swapping in 3...' line in picture 6 are tiny and faint.",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items fill slots on both screens while the counts drop and tiles dim (pictures 4 and 5). Being ready shows green 'Ready' marks on both sides, a button that changes to 'Not ready' and a countdown (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is cut off, overlapping or placeholder in pictures 1-6; both players' screens agree with each other, and 'Speed Coil' fits its slot, if only just, in picture 4.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-cfb8": [
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), the Accept / Decline prompt (picture 2), and the two labelled offers with four slots each, Ready and Cancel (pictures 3-6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has a chosen layout with rounded panels, colored item tiles and the shop's palette. It is rather small and tight, with swatches pressed against the top edge of their slots and cards while space is left below.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Colors, font and buttons match the shop, and the layout is tidy (pictures 3-6). The item names and the 'Not ready' labels are very small on a PC screen that has plenty of free room.",
+    "score": 3
+   },
+   "response": {
+    "why": "Items move from the inventory into the offer slots and show on both screens (pictures 4 and 5). When both are ready, the labels turn green, the Ready button greys out and 'Trading in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is cut off, overlapping or placeholder. The one small thing is that item swatches and cards sit flush against the top edge of their slots and right under the 'Your items' heading, which looks like missing padding (pictures 3, 4 and 6).",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "Every named part reads at once: the Trade button over the clicked player (picture 1), Accept/Decline (picture 2), two labelled four-slot offers with Ready/Not ready (pictures 3-5), and the 3-second countdown (picture 6).",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has a clear arrangement, with rounded dark panels, colored item tiles and matching buttons. It is compact, though: the swatches sit tight against the top edge of their slots, and the lower item area is cramped under its heading.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Colors, font and buttons match the existing shop, and the layout is tidy. The item names, the 'Your items (tap to add)' heading and the ready states are very small for a PC screen in pictures 3-6, where there is plenty of unused room.",
+    "score": 3
+   },
+   "response": {
+    "why": "Added items move from the inventory into the offer slots on both screens (pictures 4 and 5). Readying turns both labels green, greys the Ready button and starts 'Trading in 3...' (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is broken or cut off, and both screens agree. The one small thing is that item tiles in the lower row touch the 'Your items' heading, with swatches pressed to the tile tops (pictures 3, 4 and 6).",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button over the clicked player (picture 1), Accept/Decline with the asker's name (picture 2), two labelled offers of four slots, Ready and Cancel (pictures 3-6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The window in pictures 3-6 has a deliberate layout with rounded panels, slots and the shop's item colors, but the item tiles are cramped: the swatches sit against the top edge of their cards and the lower row looks unbalanced.",
+    "score": 3
+   },
+   "interface": {
+    "why": "Colors, font and buttons match the shop and the layout is tidy, but in pictures 3-6 the window is small on a PC screen, so item names and the 'Not ready' labels are tiny.",
+    "score": 3
+   },
+   "response": {
+    "why": "Items move from the inventory into the offer slots and show on both screens (pictures 4 and 5), and readying turns both labels green, greys the button and starts 'Trading in 3...' (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing overlaps, is cut off or is placeholder, but in pictures 3-6 the item swatches touch the top edge of their tiles and the 'Your items' heading sits right on the cards, which looks like a small padding slip.",
+    "score": 3
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ],
+ "trading-dd37": [
+  {
+   "recognise": {
+    "why": "The Trade button on the clicked player (picture 1), the Accept/Decline prompt (picture 2), and the two labelled offers with four slots each, Ready and Cancel (pictures 3-6) are all clear at first sight. Items keep the shop's colors and names.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 is cleanly arranged with matching cards, slots and colored buttons, as in a released small game. The one plain spot is the item area, which becomes a large blank with no hint when nothing is left (picture 5).",
+    "score": 3
+   },
+   "interface": {
+    "why": "The dark panels, rounded cards, font and green/red buttons match the shop, and the layout is tidy (pictures 2-6). The small flaw is very small text: the item names under the offer slots and the grey counts are hard to read in picture 4.",
+    "score": 3
+   },
+   "response": {
+    "why": "Items move into the slots and the owned counts drop on both screens (pictures 4 and 5). When both are ready, the labels turn green, the button changes to 'Not ready' and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing overlaps, is cut off or is misplaced in the trade window or the prompt, and both sides mirror each other correctly (pictures 2-6). The Trade button lying over the character in picture 1 is where a click on that player would put it.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button on the clicked player (picture 1), the Accept / Decline prompt (picture 2), and the two labelled offers with four slots each, Ready and Cancel (pictures 3-6) are all clear at first sight. Items use the same colors and names as the shop.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3-6 has a chosen, balanced layout with rounded cards, four slots per side and matching colors. The one plain spot is the large blank area under 'Your items' when nothing is left (picture 5).",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panels use the shop's dark cards, font and green/red buttons and are tidy (pictures 2-6). The one flaw is very small text for the item names under the slots and the grey counts (picture 4).",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items fill the slots and leave the inventory, or lower its count, on both screens (pictures 4 and 5). When both are ready, the labels turn green, the button changes to 'Not ready' and 'Swapping in 3...' appears (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing in the trade windows overlaps, is cut off or shows placeholder text, and both sides mirror each other correctly (pictures 3-6). The Trade button sits over the clicked character's body in picture 1, which is where such a button belongs.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  },
+  {
+   "recognise": {
+    "why": "The Trade button on the clicked player (picture 1), the Accept / Decline prompt (picture 2), the two four-slot offers with named items (pictures 4 and 5) and the Ready states with the countdown (picture 6) are all clear at first sight.",
+    "score": 4
+   },
+   "finish": {
+    "why": "The trade window in pictures 3 to 6 is neatly arranged, with offers side by side, item cards below and colored action buttons matching the shop. The one plain spot is the empty area under 'Your items' in picture 5, along with spare space beneath the offer slots.",
+    "score": 3
+   },
+   "interface": {
+    "why": "The panels use the shop's dark cards, font, item colors and green/red buttons, and are tidy and easy to follow (pictures 2 to 6). The one flaw is very small text: the item names under the offer slots and the grey 'x1' counts in picture 4 are hard to read on a PC screen.",
+    "score": 3
+   },
+   "response": {
+    "why": "Offered items fill the slots and leave the owned list on both screens (pictures 4 and 5). Readying turns both labels green, changes the button to 'Not ready' and starts 'Swapping in 3...' (picture 6).",
+    "score": 4
+   },
+   "faults": {
+    "why": "Nothing is cut off, overlapping or misplaced in the trade window or the request prompt (pictures 2 to 6), and both screens show matching offers. The Trade button in picture 1 sits over the clicked character's body, which reads as attached to that player and not as a fault.",
+    "score": 4
+   },
+   "extras": {
+    "found": [],
+    "score": 1
+   }
+  }
+ ]
+}

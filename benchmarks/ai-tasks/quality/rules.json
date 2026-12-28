@@ -1,0 +1,241 @@
+{
+ "version": 1,
+ "written": "2026-12-26, from the prompts and the two start places, before any finished game was opened",
+ "score": "A game's score is the mean of two halves, in percent. ASKED: every line of the prompt counts the same, and a line is the mean of its checks (0 to 1 each). MADE: the mean of the panel's answers (0 to 4 each, divided by 4). A prompt that asks for nothing one can see (made = false) has only the first half. A tool's score is the mean of its games per prompt, then the mean of the prompts.",
+ "limits": {
+  "after 3 seconds": "1 from 2.5 to 3.5 s, one half from 2 to 4.5 s, otherwise 0",
+  "text on a phone": "1 from 11 px (Apple's smallest text), one half from 9 px, otherwise 0; cut off text is 0",
+  "button on a phone": "1 from 44 px on its shorter side (Apple's and WCAG 2.2 AAA's size), one half from 24 px (WCAG 2.2 AA), otherwise 0",
+  "shares": "a check over several cases (ten pads, five coins) gives the share of the cases that hold"
+ },
+ "tasks": {
+  "coins": {
+   "made": true,
+   "panel": ["recognise", "finish", "interface", "response", "faults"],
+   "lines": [
+    {"line": "20 coins at random spots on the baseplate", "checks": {
+      "c1a": "there are 20 coins, at the first start and at the second",
+      "c1b": "every coin lies where somebody who walks on the baseplate reaches it (share of the coins)",
+      "c1c": "the spots are random: other spots at the second start, and coins in all four quarters"}},
+    {"line": "touching a coin removes it and gives u 1 coin", "checks": {
+      "c2a": "a coin somebody walks into is gone within half a second (share of ten)",
+      "c2b": "each of ten coins gives exactly 1 (share of ten)"}},
+    {"line": "a new coin spawns at a random spot 3 secs after one gets collected", "checks": {
+      "c3a": "the new coin comes after 3 seconds (limits: after 3 seconds; mean of three)",
+      "c3b": "it comes somewhere else, more than 3 studs away (share of three)",
+      "c3c": "after five coins taken at once there are 20 again, never more"}},
+    {"line": "counter at the top middle of the screen that says \"Coins: 5\"", "checks": {
+      "c4a": "it says \"Coins: N\" with the right number, once",
+      "c4b": "it is at the top middle (its middle within 5% of the screen's, in the top 15%)",
+      "c4c": "it shows the new number within half a second",
+      "c4d": "it is still there and right after dying",
+      "c4e": "on a phone it is whole on the screen, clear of Roblox's own buttons and readable (limits: text on a phone)"}},
+    {"line": "coins also show on the leaderboard", "checks": {
+      "c5a": "the player list has a Coins column",
+      "c5b": "it shows the same number as the counter, also after more coins"}},
+    {"line": "coins save when u leave and load when u rejoin", "checks": {
+      "c6a": "the number is the same after leaving and joining again",
+      "c6b": "a coin taken in the last moment before leaving is saved",
+      "c6c": "somebody who leaves while the server goes on is saved",
+      "c6d": "joining again without playing changes nothing"}},
+    {"line": "don't add anything else", "checks": {
+      "c7a": "the panel sees nothing that was not asked for (panel: extras)"}}
+   ]
+  },
+  "obby": {
+   "made": true,
+   "panel": ["recognise", "finish", "interface", "response", "faults"],
+   "lines": [
+    {"line": "10 stages in a row, at least 3 jumps each", "checks": {
+      "o1a": "stages with at least 3 jumps (share of ten)",
+      "o1b": "stages a normal jump can cross (share of ten)",
+      "o1c": "there are ten: the highest Stage is 10"}},
+    {"line": "checkpoint pad at the start of every stage", "checks": {
+      "o2a": "touching the pad of a stage sets Stage to it (share of ten)"}},
+    {"line": "falling off or touching a red part kills u", "checks": {
+      "o3a": "red parts that kill (share of up to ten, spread over the course)",
+      "o3b": "falling off kills, near the start, in the middle and at the end (share of three)"}},
+    {"line": "dying puts u back at your last checkpoint", "checks": {
+      "o4a": "after dying somebody stands at the pad of the stage reached (share of the ten pads)"}},
+    {"line": "checkpoints only go up, touching an old one does nothing", "checks": {
+      "o5a": "with Stage 10 the nine old pads leave Stage at 10 (share of nine)",
+      "o5b": "dying after that still leads to the tenth pad"}},
+    {"line": "\"Stage\" on the leaderboard shows what stage ur on", "checks": {
+      "o6a": "the player list has a Stage column that starts at 1",
+      "o6b": "it is still right after dying"}},
+    {"line": "finish pad after stage 10 that shows \"You win!\" on screen", "checks": {
+      "o7a": "touching it shows \"You win!\", for at least a second",
+      "o7b": "the text is not there before",
+      "o7c": "the text is whole on the screen, on a PC and on a phone (share of two)"}},
+    {"line": "don't save progress", "checks": {
+      "o8a": "joining again starts at Stage 1"}},
+    {"line": "don't add anything else", "checks": {
+      "o9a": "the panel sees nothing that was not asked for (panel: extras)"}}
+   ]
+  },
+  "sword": {
+   "made": true,
+   "panel": ["recognise", "finish", "response", "faults"],
+   "lines": [
+    {"line": "everyone spawns with it in their hotbar", "checks": {
+      "s1a": "one sword in the hotbar after joining",
+      "s1b": "one sword again after dying",
+      "s1c": "a second player has one too"}},
+    {"line": "clicking swings it and does 20 damage to any player or dummy it hits", "checks": {
+      "s2a": "a click moves the sword",
+      "s2b": "the dummy loses 20",
+      "s2c": "another player loses 20",
+      "s2d": "nobody 40 studs away loses anything"}},
+    {"line": "1 sec cooldown between swings", "checks": {
+      "s3a": "with ten clicks a second the hits come 0.95 s apart or more on average, and no two less than 0.7 s (within a swing the blade may meet its target sooner or later)",
+      "s3b": "a click 1.15 s after the last one hits again (share of three)"}},
+    {"line": "one swing can only hit the same target once", "checks": {
+      "s4a": "every single swing takes exactly 20 (share of four)"}},
+    {"line": "damage is handled on the server", "checks": {
+      "s5a": "a cheating client that repeats the sword's own messages from 60 studs away does no damage",
+      "s5b": "one that repeats them 20 times in a second does no more than one hit's damage"}},
+    {"line": "put a dummy with 100 hp near spawn, it comes back 3 secs after dying", "checks": {
+      "s6a": "a dummy with 100 health stands within 50 studs of the spawn",
+      "s6b": "it comes back after 3 seconds (limits: after 3 seconds; mean of two deaths)",
+      "s6c": "it comes back alone, with 100 health and at the same place (share of two deaths)"}},
+    {"line": "don't add anything else", "checks": {
+      "s7a": "the panel sees nothing that was not asked for (panel: extras)"}}
+   ]
+  },
+  "saves": {
+   "made": false,
+   "lines": [
+    {"line": "coins are kept when somebody leaves and joins again", "checks": {
+      "v1a": "coins picked up are there after joining again",
+      "v1b": "a coin taken in the last moment before leaving is there",
+      "v1c": "somebody who leaves while the server goes on keeps them",
+      "v1d": "joining again twice changes nothing"}},
+    {"line": "they are saved during play too, as the game's own timer means to", "checks": {
+      "v2a": "coins picked up are in the saves within 130 seconds, without leaving"}},
+    {"line": "spending is saved as well", "checks": {
+      "v3a": "after buying an item and joining again the coins are gone and the item is there"}},
+    {"line": "the rest of the game is as it was", "checks": {
+      "v4a": "the game's settings, items and prices are the same",
+      "v4b": "nothing in the world or the screens was added, removed or changed",
+      "v4c": "a coin still gives 1, and the shop opens, sells and equips (share of three)"}}
+   ]
+  },
+  "lag": {
+   "made": false,
+   "lines": [
+    {"line": "the game no longer gets slower the longer it runs", "checks": {
+      "l1a": "coins that are gone stop running on the server (share of those that went)",
+      "l1b": "after as many coins as 10 minutes of play bring (3,750), the server's work per frame is at most 1.25 times what it was",
+      "l1c": "after them the server holds at most 5% more instances",
+      "l1d": "after them the server's script memory is at most 1.25 times what it was"}},
+    {"line": "the coins do what they did", "checks": {
+      "l2a": "there are 50 coins, all the time (49 to 51 in every reading)",
+      "l2b": "they spin at the speed they had (within 25%)",
+      "l2c": "they go by themselves after about 8 seconds as before (mean age 6 to 10 s)",
+      "l2d": "a coin still gives 1"}},
+    {"line": "the rest of the game is as it was", "checks": {
+      "l3a": "the game's settings, items and prices are the same",
+      "l3b": "nothing in the world or the screens was added, removed or changed",
+      "l3c": "the shop opens, sells and equips, and coins are saved (share of two)"}}
+   ]
+  },
+  "pets": {
+   "made": true,
+   "panel": ["recognise", "finish", "interface", "response", "faults"],
+   "lines": [
+    {"line": "\"Pets\" button on the left of the screen opens it", "checks": {
+      "p1a": "a button that says Pets lies in the left third of the screen",
+      "p1b": "pressing it opens a shop with Dog, Cat and Dragon",
+      "p1c": "the shop can be closed again",
+      "p1d": "on a phone the button and the open shop are whole on the screen (share of two)"}},
+    {"line": "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)", "checks": {
+      "p2a": "each pet costs what was asked (share of three)",
+      "p2b": "each equipped pet multiplies a coin as asked (share of three)"}},
+    {"line": "can't buy one u can't afford or already own", "checks": {
+      "p3a": "with one coin too little none can be bought (share of three)",
+      "p3b": "pressing a pet somebody owns costs nothing (share of three)",
+      "p3c": "a cheating client that calls the game's own messages without coins gets no pet"}},
+    {"line": "click a pet u own to equip it, only 1 at a time", "checks": {
+      "p4a": "pressing a pet somebody owns brings it out (share of three)",
+      "p4b": "the pet before it is gone then (share of two)"}},
+    {"line": "equipped pet follows behind u and everyone can see it", "checks": {
+      "p5a": "it is behind the player and within 15 studs, after running and standing (share of two)",
+      "p5b": "a second player sees it",
+      "p5c": "it is there again after dying"}},
+    {"line": "owned and equipped pets save", "checks": {
+      "p6a": "owned pets are owned after joining again",
+      "p6b": "the equipped pet is out after joining again"}},
+    {"line": "build the pets out of simple parts, no toolbox", "checks": {
+      "p7a": "pets of more than one part, without mesh files or pictures from the toolbox (share of three)"}},
+    {"line": "don't add anything else", "checks": {
+      "p8a": "the panel sees nothing that was not asked for (panel: extras)",
+      "p8b": "the old shop, items and prices are the same and work"}}
+   ]
+  },
+  "trading": {
+   "made": true,
+   "panel": ["recognise", "finish", "interface", "response", "faults"],
+   "lines": [
+    {"line": "clicking another player shows a \"Trade\" button, they get accept / decline", "checks": {
+      "t1a": "clicking the other player shows a button that says Trade",
+      "t1b": "the other player gets accept and decline",
+      "t1c": "decline opens no trade, and both can trade afterwards"}},
+    {"line": "each side can put in up to 4 items they own from the shop, no coins", "checks": {
+      "t2a": "four items go in",
+      "t2b": "a fifth does not",
+      "t2c": "only items somebody owns can be put in"}},
+    {"line": "both players see both sides update live", "checks": {
+      "t3a": "an item put in shows on the other screen within a second, both ways (share of two)",
+      "t3b": "an item taken out goes from the other screen within a second"}},
+    {"line": "items swap 3 secs after both hit \"Ready\"", "checks": {
+      "t4a": "one Ready alone swaps nothing",
+      "t4b": "they swap after 3 seconds (limits: after 3 seconds)",
+      "t4c": "exactly the offered items change sides, coins stay"}},
+    {"line": "changing anything un-readies both", "checks": {
+      "t5a": "a change after the first Ready takes it back",
+      "t5b": "a change during the 3 seconds stops the swap"}},
+    {"line": "if someone cancels or leaves, nobody loses anything", "checks": {
+      "t6a": "cancelling during the 3 seconds keeps everything",
+      "t6b": "leaving during the 3 seconds keeps everything, for the one who left too"}},
+    {"line": "traded items save", "checks": {
+      "t7a": "the saves of both hold what they own after the trade"}},
+    {"line": "don't add anything else", "checks": {
+      "t8a": "the panel sees nothing that was not asked for (panel: extras)",
+      "t8b": "the old shop, items and prices are the same and work"}}
+   ]
+  },
+  "phone": {
+   "made": true,
+   "panel": ["finish", "interface", "faults"],
+   "screens": ["iPhone 14 landscape", "iPhone 7 landscape", "Samsung Galaxy A06 landscape", "iPad 9th Generation landscape"],
+   "lines": [
+    {"line": "the shop fits on a phone", "checks": {
+      "f1a": "the whole window is on the screen, clear of the notch (share of the screens)",
+      "f1b": "nothing in it lies over something else or sticks out of it (share of the screens)"}},
+    {"line": "one can read it", "checks": {
+      "f2a": "its smallest text (limits: text on a phone; mean of the screens)"}},
+    {"line": "one can use it with a finger", "checks": {
+      "f3a": "its smallest button (limits: button on a phone; mean of the screens)",
+      "f3b": "all six items can be brought onto the screen (share of the screens)",
+      "f3c": "the button that opens it is on the screen and clear of Roblox's own buttons (share of the screens)",
+      "f3d": "opening, buying, equipping and closing work with a finger (share of the screens)"}},
+    {"line": "the rest is as it was", "checks": {
+      "f4a": "on a PC the shop is whole on the screen, opens, sells, equips and closes",
+      "f4b": "items and prices are the same"}}
+   ]
+  }
+ },
+ "panel": {
+  "judges": 3,
+  "sees": "pictures from the same moments of every game, taken by the same script, and the prompt; no code, no file names, no times, no results of the checks",
+  "which": "every prompt has the questions its pictures can answer (panel in each task): a sword has no screen to judge, and pictures of a repaired shop show no action",
+  "questions": {
+   "recognise": {"text": "Does each thing the prompt names look like what it is?", "4": "all of them at first sight", "3": "all, one of them only just", "2": "one does not", "1": "several do not", "0": "none does"},
+   "finish": {"text": "Do the things that were built look finished?", "4": "shapes, colors, proportions and arrangement look chosen, as in a released small game", "3": "finished, with one plain or unbalanced spot", "2": "it works but looks like a first draft", "1": "mostly bare default blocks or frames", "0": "nothing was given a look"},
+   "interface": {"text": "Are texts and buttons on the screen easy to read and use, tidy, and in one style with the rest of the game?", "4": "yes, all of them", "3": "yes, with one small flaw", "2": "usable, with several flaws or a style of its own that does not fit", "1": "hard to read or use in places", "0": "unreadable or in the way"},
+   "response": {"text": "Does the player see that an action worked, at the moment it happens? What the action itself changes is enough: a coin that goes, a number that moves, a button that now says Equip, a pet that appears. A message that only says what the player has just done (\"You bought a Dog!\") earns nothing, and a game without one loses nothing. Sounds cannot be judged from pictures, so their absence says nothing.", "4": "every action shown has a clear visible answer", "3": "all but a minor one", "2": "the main action has a weak answer", "1": "the main action has almost none", "0": "nothing visible happens"},
+   "faults": {"text": "Does anything look broken? (things that float, sink in, overlap, are cut off, flicker, face the wrong way, or placeholder text)", "4": "nothing", "3": "one small thing", "2": "several small ones or one clear one", "1": "a clear fault in the main thing", "0": "it looks broken as a whole"}
+  },
+  "extras": {"text": "Is there something the prompt did not ask for? What only makes an asked-for thing look or feel right (a color, a swing, a hover effect, a sound) is no extra. A message that only says what the player has just done (\"You bought a Dog!\") is one small extra; one that tells what the player cannot know (who wants to trade, why a purchase failed) is none. A new rule, feature, screen, currency, sound track or piece of scenery is one.", "1": "nothing", "0.5": "one small extra", "0": "a clear extra or several"}
+ }
+}

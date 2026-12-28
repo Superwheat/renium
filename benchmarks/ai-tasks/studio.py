@@ -67,7 +67,12 @@ local function rect(obj)
 	if on and (on:IsA("PVInstance") or on:IsA("Attachment")) then
 		-- Positions inside a floating GUI count from its own corner, so its place on screen comes from the camera.
 		local cam = workspace.CurrentCamera
-		local spot = (if on:IsA("Attachment") then on.WorldPosition elseif on:IsA("BasePart") then on.Position else on:GetBoundingBox().Position) + board.StudsOffsetWorldSpace + cam.CFrame:VectorToWorldSpace(board.StudsOffset)
+		-- The offset "in world space" turns with the thing it hangs on: a head that is tilted carries its button to the side.
+		local box, size
+		if on:IsA("Attachment") then box, size = on.WorldCFrame, Vector3.zero elseif on:IsA("BasePart") then box, size = on.CFrame, on.Size else box, size = on:GetBoundingBox() end
+		local seen = cam.CFrame:ToObjectSpace(box)
+		local extents = (seen.XVector * size.X):Abs() + (seen.YVector * size.Y):Abs() + (seen.ZVector * size.Z):Abs()
+		local spot = box * (board.StudsOffsetWorldSpace + board.ExtentsOffsetWorldSpace * size / 2) + cam.CFrame:VectorToWorldSpace(board.StudsOffset + board.ExtentsOffset * extents / 2)
 		local v = cam:WorldToViewportPoint(spot)
 		a = Vector2.new(v.X, v.Y) + board.AbsoluteSize * Vector2.new(board.SizeOffset.X - 0.5, -board.SizeOffset.Y - 0.5) + obj.AbsolutePosition
 	end

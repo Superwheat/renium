@@ -63,6 +63,7 @@
 - **Background processes no longer hold files of your shell open.** On Linux and macOS, a Studio or background process that Renium started kept every file open that the shell had open at that moment, including its locks, until it ended.
 
 ## 0.7.8 - 2026-12-27
+## 0.7.8 - 2026-12-28
 
 This release cuts token use and test times, runs commands for different Studios in parallel, scales sync and builds to 2.4 million instances and 182 MB of Terrain, and fixes dozens of rare edge cases in Live Sync, partial pushes, same-named instances, and multi-Studio workflows.
 
@@ -159,6 +160,7 @@ This release cuts token use and test times, runs commands for different Studios 
 - **Input freezes on macOS after background input tests.** When sending clicks or keys to a background Studio on macOS, ending an input event filter while it was still starting could leave it behind. macOS waits over a second for each leftover filter, so after many tests a click or key press could hang while cycling through all of them (62 on one Mac took over a minute). This affected 0.7.7 and earlier releases with these filters; Renium now removes them cleanly.
 - **macOS Studio crash while opening.** On macOS, Studio could crash during startup with "Roblox Studio quit unexpectedly". When Renium changed one instruction in Studio's running code, the code around it briefly could not run, so a Studio thread passing through it ended the program. That change now happens in a single step and Studio keeps running. This affected 0.7.7 and earlier versions on macOS.
 - **Linux Studio closed right as it started.** On Linux, a Studio that had just begun starting could very rarely look like one whose main thread had crashed, causing Renium to close it right away and leaving `rbx so` waiting two minutes before reporting that Vinegar had not started Studio. This affected 0.7.7 as well; Renium now leaves such a Studio alone.
+- **False test-server exit errors on Linux.** Starting or restarting a multiplayer test on Linux could occasionally end with "The window of the test server ended while it started" even though the server and all players were fine (2 of 48 tests in our runs). Briefly, Studio creates a short-lived copy of its process with the same command line when starting another program, and Renium could mistake that copy for the server; Renium now ignores such copies. 0.7.7 has the same check, though this was not seen in its roughly 70 tests.
 - **Scripts sent during a test.** The agent guides no longer say that file edits wait until a test ends. `rbx ps` and Live Sync bring them into the open place while it runs, and `rbx play -r` restarts the test with the new code.
 
 **Large places, Terrain, and files**
@@ -194,6 +196,7 @@ This release cuts token use and test times, runs commands for different Studios 
 - **Scripts inside a script that moved or was deleted.** Moving `Shop/init.luau` to another folder while deleting `Shop/Sub.luau` no longer leaves `Sub` stuck in Studio (or causes later sync conflicts). Deleting a script's folder along with its scripts no longer leaves an empty Folder of that name in Studio when `rbx ps` runs.
 - **Copy placed at a renamed script's old path.** After renaming or moving a script and placing a file with the same text at its old path, Studio no longer keeps an empty script there while the push reports verified. The script now receives its text.
 - **Edited script beside a copy of its old text in a renamed folder.** When a script was edited while a copy of its old text sat beside it and the folder above them was renamed, `rbx ps` and `rbx lon` no longer overwrite the copy or delete the edited script's file (0.7.7 had this fault too).
+- **Script moved into a folder named after another moved script.** When several scripts moved in the files at once and one went into a folder named after another script that also moved (for example, `Tool.luau` became `Tool/Main.luau` and `Sword.luau` moved to `Tool/Sword.luau`), the next push or Live Sync could place `Sword` in both `Tool` and below `Main`, or only below `Main`, where no file exists. No text was lost. It now appears once in Studio, matching its file (0.7.7 had this fault too).
 
 **Live Sync, pushes, pulls, and conflicts**
 
