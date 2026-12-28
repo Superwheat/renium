@@ -6,7 +6,7 @@ use super::*;
 use crate::project::version_control::{
     RowsBeside, StoreSide, rows_apart, rows_beside, rows_placed_apart,
 };
-use crate::settings::bytecode::blocks::bulk_diff::ids_in_another_order;
+use crate::settings::bytecode::blocks::bulk_diff::ids_in_the_same_tree;
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, reads_in_blocks,
     rows_referring, same_structure_frame,
@@ -704,9 +704,10 @@ fn reindex_references(document: &mut SettingsBytecode) {
 }
 
 /// `studio`, each store of it with the ids of the files' where the two hold
-/// the same instances at the same places (`BlockStore::with_ids_of`), or with
-/// siblings in another order, or else as `kept` says (`ids_in_kept_order`), or
-/// with those its instances had when the two were last `synced`.
+/// the same instances at the same places in the same blocks
+/// (`BlockStore::with_ids_of`), or the same tree (`ids_in_the_same_tree`), or
+/// else as `kept` says (`ids_in_kept_order`), or with those its instances had
+/// when the two were last `synced`.
 pub(super) fn with_the_files_ids(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
@@ -715,6 +716,7 @@ pub(super) fn with_the_files_ids(
         impl Fn(&Path) -> Option<FileBytes> + Sync,
     ),
 ) -> ProjectSnapshot {
+    let _span = crate::app::profile::span("Studio's stores under the files' ids");
     let aligned = |(path, [files, held]): (&PathBuf, [&FileBytes; 2])| {
         if !reads_in_blocks(held) || !reads_in_blocks(files) {
             return None;
@@ -727,13 +729,13 @@ pub(super) fn with_the_files_ids(
             return None;
         }
         let in_place = store.with_ids_of(&theirs).ok()?;
-        let in_another_order = || {
+        let in_the_same_tree = || {
             let service = super::replacement::settings_path_service_name(path)?;
-            with_ids(held, &ids_in_another_order(&theirs, &store, service).ok()??).ok()
+            with_ids(held, &ids_in_the_same_tree(&theirs, &store, service).ok()??).ok()
         };
         let as_kept = || with_ids(held, &kept(path)?).ok();
         in_place
-            .or_else(in_another_order)
+            .or_else(in_the_same_tree)
             .or_else(as_kept)
             .or_else(|| {
                 let synced = synced(path).filter(|synced| files != synced)?;

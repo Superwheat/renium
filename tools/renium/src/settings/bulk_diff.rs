@@ -484,9 +484,9 @@ pub(crate) fn diff_v12_bulk_paired(
 type IdentifiedRows<'a> = (&'a [SettingsBytecodeInstance], &'a [Option<Box<str>>]);
 
 /// The ids `files` gives the instances of `studio`, row by row, where both
-/// hold the same tree with siblings in another order, and an id, a UniqueId
-/// or a name under its parent alone tells each.
-pub(crate) fn ids_in_another_order(
+/// hold the same tree, in whatever order its siblings stand, and an id, a
+/// UniqueId or a name under its parent alone tells each.
+pub(crate) fn ids_in_the_same_tree(
     files: &BlockStore<'_>,
     studio: &BlockStore<'_>,
     service: &str,
@@ -512,9 +512,8 @@ pub(crate) fn ids_in_another_order(
                 && files[file].parent_index == row.parent_index.and_then(|parent| in_files[parent])
         })
     });
-    let moved = (in_files.iter().enumerate()).any(|(row, file)| *file != Some(row));
     let ids = || (in_files.iter().flatten()).map(|file| files[*file].settings_id.clone());
-    Ok((same && moved).then(|| ids().collect()))
+    Ok(same.then(|| ids().collect()))
 }
 
 fn pair_rows(

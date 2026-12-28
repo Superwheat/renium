@@ -453,6 +453,60 @@ fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
     }
 }
 
+/// A Workspace with `count` parts of one name.
+fn namesakes(count: usize, values: impl Fn(usize) -> Value) -> SettingsBytecode {
+    let mut rows = vec![row("ws", "Workspace", "Workspace", None, json!({}))];
+    rows.extend((0..count).map(|at| row(&format!("p{at}"), "P", "Part", Some(0), values(at))));
+    settings_document(rows)
+}
+
+/// As a place opened anew has it: its instances under other ids.
+fn opened(place: &SettingsBytecode) -> SettingsBytecode {
+    let mut opened = place.clone();
+    for row in &mut opened.instances {
+        row.settings_id = format!("new-{}", row.settings_id);
+    }
+    opened
+}
+
+/// Studio fills values in while it opens a place, so its store has other
+/// blocks than the files' with the same instances at the same places.
+#[test]
+fn a_store_with_values_studio_filled_in_takes_the_files_ids() {
+    let files = namesakes(
+        3_000,
+        |at| json!({"UniqueId": unique_id(&format!("{at:032x}"))}),
+    );
+    let mut studio = opened(&files);
+    for (at, row) in studio.instances.iter_mut().enumerate().skip(1) {
+        let filled = json!(format!("{at:0>64}").repeat(4));
+        row.properties.insert("CollisionGroup".into(), filled);
+    }
+    let store = PathBuf::from("instances/Workspace.renium");
+    let holds = |place: &SettingsBytecode| ProjectSnapshot {
+        entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
+    };
+    let none = (|_: &Path| None, |_: &Path| None);
+    let aligned = unlike_rows::with_the_files_ids(&holds(&files), &holds(&studio), none);
+    let aligned = merge::settings_document(aligned.entries.get(&store)).unwrap();
+    let ids = |place: &SettingsBytecode| unlike_rows::ids_of(place);
+    assert!(ids(&aligned) == ids(&files));
+}
+
+/// Same-named siblings without a UniqueId are told by what they hold.
+#[test]
+fn siblings_told_by_their_values_alone_have_an_order() {
+    let files = namesakes(3, |at| json!({"Transparency": at as f64 / 4.0}));
+    let same = opened(&files);
+    let mut turned = same.clone();
+    turned.instances.swap(1, 2);
+    let order = |studio: &SettingsBytecode| {
+        studio_order::order_of_copies(&encoded(&files), &encoded(studio)).unwrap()
+    };
+    assert!(order(&same).is_none());
+    assert!(order(&turned).is_some());
+}
+
 /// A capture has a folder for every service, and Git keeps no empty one. It
 /// also gives the scripts of a project on Windows other line ends.
 #[test]
