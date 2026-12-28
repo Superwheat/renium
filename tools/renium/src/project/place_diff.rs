@@ -82,7 +82,6 @@ fn engine_managed_property(class_name: &str, name: &str, value: &Value) -> bool 
                 | "TriangleCount"
                 | "InitialSize"
                 | "MeshSize"
-                | "FluidFidelityInternal"
                 | "CFrame1"
                 | "Part0Internal"
                 | "Part1Internal"
@@ -1424,6 +1423,11 @@ fn changed_fields_of(
         None => (fields.get("PhysicalConfigData")).is_some_and(is_block_physics_placeholder_json),
     };
     let same_box = is_box(before) && is_box(after);
+    // Without a mesh there is no hull that a placeholder could stand for.
+    let no_mesh = class_name == Some("MeshPart")
+        && ![before, after]
+            .iter()
+            .any(|fields| fields.contains_key("MeshContent") || fields.contains_key("MeshId"));
     let noise = |name: &str, before: Option<&Value>, after: Option<&Value>| {
         field_noise(before, after)
                 // The game's settings give it, and no push does.
@@ -1431,6 +1435,7 @@ fn changed_fields_of(
                     && before.is_some() != after.is_some()
                     && externally_managed_property_group(name).is_some()
                 || same_box && name == "CollisionFidelity"
+                || no_mesh && name == "PhysicalConfigData"
                 || class_name == Some("Terrain")
                     && name == "SmoothGrid"
                     && crate::settings::equivalence::terrain_grids_match(before, after)
@@ -1448,7 +1453,12 @@ fn changed_fields_of(
                         && crate::settings::equivalence::reconciliation_property_value_is_default(
                             class_name, name, value,
                         ),
-                    _ => false,
+                    (Some(before), Some(after)) => {
+                        crate::settings::equivalence::studio_rewritten_values_match(
+                            class_name, name, before, after,
+                        )
+                    }
+                    (None, None) => false,
                 })
     };
     let mut names = before

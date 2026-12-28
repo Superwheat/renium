@@ -91,6 +91,9 @@ struct TypeInfo<'db> {
     /// The canonical properties, in lower case, whose values are read, or all
     /// of them.
     wanted: Option<std::collections::HashSet<String>>,
+
+    /// The canonical properties whose values have been read.
+    read: HashSet<Ustr>,
 }
 
 /// A key into an array of instances which also contains the instance ref
@@ -432,13 +435,10 @@ fn add_property(instance: &mut Instance, canonical_property: &CanonicalProperty,
         };
     } else {
         let default = canonical_property.default_value;
-        let elide = if instance.record_elided_defaults {
-            default.is_some_and(|default| default.ty() == canonical_property.ty && exact_default(&value, default))
-                // Repeated columns still obey the ordinary reader's last-write rule.
-                && !instance.builder.has_property(canonical_property.name)
-        } else {
-            default.is_some_and(|default| exact_default(&value, default))
-        };
+        let elide = default.is_some_and(|default| {
+            (!instance.record_elided_defaults || default.ty() == canonical_property.ty)
+                && exact_default(&value, default)
+        });
         if elide {
             if instance.record_elided_defaults {
                 instance.elided_defaults.push(canonical_property.name);
@@ -628,6 +628,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
                 type_name: type_name.into(),
                 instances: start..end,
                 class_descriptor,
+                read: HashSet::new(),
             },
         );
 
@@ -644,14 +645,15 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         let type_id = chunk.read_le_u32()?;
         let prop_name = chunk.read_string()?;
 
-        let &TypeInfo {
+        let &mut TypeInfo {
             type_name,
             ref instances,
             class_descriptor,
             ref wanted,
+            ref mut read,
         } = self
             .type_infos
-            .get(&type_id)
+            .get_mut(&type_id)
             .ok_or(InnerError::InvalidTypeId { type_id })?;
 
         // PROP chunks that contain no type byte are ignored by Roblox. This can
@@ -815,6 +817,15 @@ This may cause unexpected or broken behavior in your final results if you rely o
             property.kept_bare = migrated || kept.contains(property.name.as_str());
             if !property.kept_bare && instances.iter().all(|instance| instance.bare) {
                 return Ok(());
+            }
+        }
+        // Studio sets one after the other, so the last of several values stays.
+        if let Some(PropertySerialization::Migrate(migration)) = property.migration {
+            read.extend(migration.new_property_names().iter().map(|&name| Ustr::from(name)));
+        } else if !read.insert(property.name) {
+            for instance in &mut *instances {
+                instance.builder.remove_property(property.name);
+                instance.elided_defaults.retain(|name| *name != property.name);
             }
         }
         if self.deserializer.elide_defaults

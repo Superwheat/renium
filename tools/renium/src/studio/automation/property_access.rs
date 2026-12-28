@@ -1,6 +1,7 @@
 use super::*;
 use crate::automation::property_access::{Decision, Operation};
 use crate::automation::property_access::{Intent, Mode, Scope, WRITE_WARNING};
+use crate::rbx::encode::json_f64;
 use crate::system::LockRecover;
 use clap::{Args, Subcommand};
 
@@ -261,8 +262,12 @@ pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) 
                 .map(str::to_owned)
                 .context("Enum value has no name")
         }
+        Value::Object(object) if object.get("_type") == Some(&"Float".into()) => {
+            let number = json_f64(value).context("Float value has no number")?;
+            Ok(number.to_string())
+        }
         Value::Object(object) if object.get("_type") == Some(&"Vector3".into()) => {
-            let number = |axis| object.get(axis).and_then(Value::as_f64);
+            let number = |axis| object.get(axis).and_then(json_f64);
             match (number("x"), number("y"), number("z")) {
                 (Some(x), Some(y), Some(z)) => Ok(format!("{x}, {y}, {z}")),
                 _ => bail!("Vector3 value has no x, y or z"),

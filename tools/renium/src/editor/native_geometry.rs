@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::rbx::encode::json_f64;
 use crate::studio::bridge::BridgeServer;
 
 const GENERATED_PROPERTIES: [&str; 5] = [
@@ -88,7 +89,7 @@ pub(crate) fn capture_generated(
     }
     for (service, targets) in services {
         let path = crate::system::files::service_settings_path(&src_root.join(&service));
-        changes.edit_store_values(path, |document, read| {
+        changes.edit_store_values(path.clone(), &path, |document, read| {
             let by_id = document
                 .instances
                 .iter()
@@ -214,6 +215,14 @@ struct GeometryWrite {
     value: Value,
 }
 
+/// Whether `value` is what the engine has of a part without a mesh, where there
+/// is nothing to set. It is no number there until the place is saved and opened
+/// again, and tiny ones from then on.
+pub(crate) fn is_unmeasured(value: &Value) -> bool {
+    let is_nan = |value| json_f64(value).is_some_and(f64::is_nan);
+    is_nan(value) || ["x", "y", "z"].iter().any(|axis| is_nan(&value[axis]))
+}
+
 impl GeometryWrite {
     fn text(&self) -> Result<String> {
         ensure!(
@@ -265,8 +274,9 @@ pub(crate) fn apply(
     let Some(rows) = summary.remove("nativeGeometryWrites") else {
         return Ok(());
     };
-    let writes: Vec<GeometryWrite> =
+    let mut writes: Vec<GeometryWrite> =
         serde_json::from_value(rows).context("Invalid mesh geometry writes from Studio")?;
+    writes.retain(|write| !is_unmeasured(&write.value));
     if writes.is_empty() {
         return Ok(());
     }
@@ -352,6 +362,34 @@ mod tests {
             assert_eq!(names.collect::<Vec<_>>(), ["One", "Two", "Three"]);
             let asked = peer.join().unwrap();
             assert_eq!(asked[0]["meshGeometry"].is_array(), many_at_once);
+        }
+    }
+
+    #[test]
+    fn a_part_without_a_mesh_has_no_measures_to_set() {
+        use crate::editor::native_roots::check_held;
+        let float = |value: f64| crate::rbx::decode::json_number_f64(value);
+        let vector = |x| json!({"_type": "Vector3", "x": float(x), "y": 2.0, "z": 3.0});
+        for (name, value, held, unmeasured) in [
+            ("UnscaledVolume", float(f64::NAN), "nan", true),
+            ("UnscaledVolume", float(4.5), "4.5", false),
+            ("UnscaledCofm", vector(f64::NAN), "nan, 2, 3", true),
+            ("UnscaledCofm", vector(1.0), "1, 2, 3", false),
+        ] {
+            // Studio has tiny numbers for it once the place was opened again.
+            for (text, holds) in [(held, true), ("7, 7, 7", unmeasured), ("1e-18", unmeasured)] {
+                let checked = check_held("MeshPart", name, name, &value, text);
+                assert_eq!(checked.is_ok(), holds, "{name} {text}");
+            }
+            let write = GeometryWrite {
+                class_name: "MeshPart".into(),
+                path_segments: vec!["Workspace".into(), "Part".into()],
+                path_ordinals: vec![1, 1],
+                name: name.into(),
+                value,
+            };
+            assert_eq!(is_unmeasured(&write.value), unmeasured);
+            assert_eq!(write.text().is_err(), unmeasured);
         }
     }
 

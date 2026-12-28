@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 use std::borrow::Cow;
 
 pub(crate) struct StagedPushResult {
@@ -8,6 +9,23 @@ pub(crate) struct StagedPushResult {
     /// files say alone, such as a new script.
     pub(crate) read: HashSet<PathBuf>,
     pub(crate) summary: Map<String, Value>,
+}
+
+impl StagedPushResult {
+    /// Values that Studio itself reported to the push need no second look.
+    pub(super) fn of(
+        (generated, mut read): (ProjectSnapshot, HashSet<PathBuf>),
+        mut summary: Map<String, Value>,
+    ) -> Self {
+        if summary.remove(crate::editor::followers::REPORTED).is_some() {
+            read.clear();
+        }
+        Self {
+            generated,
+            read,
+            summary,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -78,7 +96,11 @@ pub(crate) struct StagedPushRequest<'a> {
     pub(crate) guard: Option<&'a StudioChangeGuard>,
     pub(crate) args: PushEditorChangesArgs,
     pub(crate) expected_project: Option<&'a ProjectSnapshot>,
+    /// The stores the push does not write in the project as it stages them.
     pub(crate) kept_stores: HashSet<PathBuf>,
+    /// The stage's content where the kept stores have Studio's own changes: the
+    /// files take what the push changes in these without them.
+    pub(crate) merged: Option<&'a ProjectSnapshot>,
 }
 
 pub(crate) fn push_staged_project(
@@ -96,6 +118,7 @@ pub(crate) fn push_staged_project(
         args: mut push_args,
         expected_project,
         kept_stores,
+        merged,
     } = request;
     let source_relative =
         project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
@@ -145,7 +168,8 @@ pub(crate) fn push_staged_project(
         &push_args,
         &plan,
         &prepared_documents,
-        (expected_project, &kept_stores),
+        expected_project,
+        (&kept_stores, merged),
         &virtual_files,
     ) {
         return result;
@@ -177,7 +201,7 @@ pub(crate) fn push_staged_project(
                 &stage.project_root,
                 Path::new(&context.root),
                 expected_project,
-                &kept_stores,
+                (&kept_stores, merged),
             )?;
             Ok(())
         },
@@ -199,11 +223,7 @@ pub(crate) fn push_staged_project(
             }
         }
     });
-    Ok(StagedPushResult {
-        generated,
-        read,
-        summary,
-    })
+    Ok(StagedPushResult::of((generated, read), summary))
 }
 
 /// Adds to `plan` what its files that describe instances change of those
@@ -453,7 +473,7 @@ pub(crate) fn redirect_staged_settings_writes(
     staged_root: &Path,
     project_root: &Path,
     expected_project: Option<&ProjectSnapshot>,
-    kept_stores: &HashSet<PathBuf>,
+    (kept_stores, merged): (&HashSet<PathBuf>, Option<&ProjectSnapshot>),
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
     for mut write in std::mem::take(&mut changes.settings_writes) {
@@ -481,14 +501,27 @@ pub(crate) fn redirect_staged_settings_writes(
         };
         write.path = destination;
         write.expected_hash = expected_hash;
-        let store = SnapshotEntry::file(write.store_bytes()?.to_vec());
-        if expected_project.is_some_and(|project| project.entries.get(&relative) == Some(&store)) {
+        let mut store = write.store_bytes()?.to_vec();
+        let is_kept = kept_stores.contains(&relative);
+        let files = expected_project.and_then(|project| project.entries.get(&relative));
+        if let Some(merged) = merged.filter(|_| is_kept) {
+            let (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(staged))) =
+                (files, merged.entries.get(&relative))
+            else {
+                continue;
+            };
+            let took = (&*relative, Took::PUSH);
+            store = super::common_state::studio_store_after(files, [staged, &store], took)?;
+            write.take_store(store.clone());
+        }
+        let store = SnapshotEntry::file(store);
+        if files == Some(&store) {
             continue;
         }
         if write.reads_studio {
             read.insert(relative.clone());
         }
-        if !kept_stores.contains(&relative) {
+        if !is_kept || merged.is_some() {
             changes.settings_writes.push(write);
         }
         generated.entries.insert(relative, store);
@@ -1047,81 +1080,37 @@ pub(crate) fn append_aligned_settings_push_plan(
                 });
             };
             let observed_instance = &observed.instances[observed_index];
-            let (reset_properties, deleted_attributes) =
-                if observed_instance.class_name == instance.class_name {
-                    (
-                        observed_instance
-                            .properties
-                            .keys()
-                            .filter(|name| {
-                                name.as_str() != "ScriptGuid"
-                                    && instance.parent_index.is_some()
-                                    && crate::rbx::decode::property_has_serialized_form(
-                                        database,
-                                        &instance.class_name,
-                                        name,
-                                    )
-                                    && !reconciliation_property_is_derived(name)
-                                    // A field the files may leave out without saying
-                                    // anything (InputSinkEnabled, the newer Lighting
-                                    // fields) is never reset to a default.
-                                    && !crate::settings::equivalence::capture_may_omit(
-                                        &instance.class_name,
-                                        name,
-                                    )
-                                    // Lighting states its clock through TimeOfDay; a
-                                    // reset of ClockTime is answered with the same
-                                    // value and fails verification.
-                                    && !(instance.class_name == "Lighting"
-                                        && name.as_str() == "ClockTime")
-                                    // A union's triangle count is the engine's; Studio
-                                    // refuses the write.
-                                    && !(name.as_str() == "TriangleCount"
-                                        && crate::rbx::encode::is_solid_model_operation(
-                                            &instance.class_name
-                                        ))
-                                    // Studio packs the textures of a decal itself
-                                    // and takes no write of that.
-                                    && (name.as_str() != crate::roblox::schema::TEXTURE_PACK_PROPERTY
-                                        || crate::editor::native_roots::is_property(
-                                            &instance.class_name,
-                                            name,
-                                        ))
-                                    // Resets obey the same capability rules as writes.
-                                    // Engine-derived fields (for example cooked mesh
-                                    // data after switching to Box) still participate
-                                    // in the complete post-push verification.
-                                    && !crate::editor::review::is_engine_managed_editor_property(
-                                        &instance.class_name, name, database,
-                                    )
-                                    && !instance.properties.contains_key(*name)
-                                    && !crate::rbx::encode::states_other_content_uri(
-                                        &instance.class_name,
-                                        name,
-                                        &instance.properties,
-                                    )
-                                    // A store written with the legacy spelling
-                                    // still states the script's enabled flag.
-                                    && !(name.as_str() == "Enabled"
-                                        && instance.properties.contains_key("Disabled"))
-                            })
-                            .cloned()
-                            .collect(),
-                        observed_instance
-                            .attributes
-                            .keys()
-                            .filter(|name| {
-                                !instance.attributes.contains_key(*name)
-                                    && !crate::settings::equivalence::is_engine_managed_attribute(
-                                        name,
-                                    )
-                            })
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
+            let (reset_properties, deleted_attributes) = if observed_instance.class_name
+                == instance.class_name
+            {
+                (
+                    observed_instance
+                        .properties
+                        .keys()
+                        .filter(|name| {
+                            instance.parent_index.is_some()
+                                && takes_default(
+                                    database,
+                                    &instance.class_name,
+                                    name,
+                                    &instance.properties,
+                                )
+                        })
+                        .cloned()
+                        .collect(),
+                    observed_instance
+                        .attributes
+                        .keys()
+                        .filter(|name| {
+                            !instance.attributes.contains_key(*name)
+                                && !crate::settings::equivalence::is_engine_managed_attribute(name)
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             Some(InstanceDelta {
                 desired_index,
                 observed_index: Some(observed_index),
@@ -1761,6 +1750,45 @@ pub(crate) fn link_message<'a>(
     })
 }
 
+/// Whether an instance of `class` that Studio has takes the default of the
+/// property `name` where the files, which give it `properties`, leave that out.
+pub(super) fn takes_default(
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+    class: &str,
+    name: &str,
+    properties: &Map<String, Value>,
+) -> bool {
+    name != "ScriptGuid"
+        && crate::rbx::decode::property_has_serialized_form(database, class, name)
+        && !reconciliation_property_is_derived(name)
+        // A field the files may leave out without saying anything
+        // (InputSinkEnabled, the newer Lighting fields) is never reset to a
+        // default.
+        && !crate::settings::equivalence::capture_may_omit(class, name)
+        // Lighting states its clock through TimeOfDay; a reset of ClockTime is
+        // answered with the same value and fails verification.
+        && (class, name) != ("Lighting", "ClockTime")
+        // A union's triangle count is the engine's; Studio refuses the write.
+        && !(name == "TriangleCount" && crate::rbx::encode::is_solid_model_operation(class))
+        // Studio packs the textures of a decal itself and takes no write of
+        // that.
+        && (name != crate::roblox::schema::TEXTURE_PACK_PROPERTY
+            || crate::editor::native_roots::is_property(class, name))
+        // Resets obey the same capability rules as writes. Engine-derived
+        // fields (for example cooked mesh data after switching to Box) still
+        // participate in the complete post-push verification.
+        && !crate::editor::review::is_engine_managed_editor_property(class, name, database)
+        && !properties.contains_key(name)
+        && !crate::rbx::encode::states_other_content_uri(class, name, properties)
+        // A store written with the legacy spelling still states the script's
+        // enabled flag.
+        && !(name == "Enabled" && properties.contains_key("Disabled"))
+        // Of two that change each other the files may give one.
+        && !changed_along(name).is_some_and(|other| {
+            changed_along(other) == Some(name) && properties.contains_key(other)
+        })
+}
+
 #[cfg(test)]
 mod review_threshold_tests {
     use super::*;
@@ -1889,6 +1917,7 @@ mod review_threshold_tests {
                 args,
                 expected_project: None,
                 kept_stores: HashSet::new(),
+                merged: None,
             },
         );
         let Err(skipped) = skipped else {

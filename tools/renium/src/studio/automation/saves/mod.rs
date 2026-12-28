@@ -322,8 +322,8 @@ fn refuse_uses(found: &Value, block_http: bool) -> Result<()> {
     Ok(())
 }
 
-/// Studio sends a request to its stores only after the assets that a place just
-/// opened still loads, which takes up to half a minute in a big one.
+/// The downloads of a place just opened hold up a request of Studio to its
+/// stores: in a big place by 1.5 s at 3 MB a second, and by 51 s at 0.5 MB.
 fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str) -> Result<Value> {
     let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid)?;
     let result = bridge.call_for_runtime_with_timeout(
@@ -520,7 +520,7 @@ impl Session {
             .map_or_else(Vec::new, |(_, arrived)| arrived);
         let answers = answers.map_err(|error| {
             if format!("{error:#}").contains("timed out") {
-                anyhow!("Studio did not ask its stores within a minute. The assets that a place still loads go first; start again when it has loaded")
+                anyhow!("Studio got no answer from its stores within a minute. Over a slow connection, the downloads of a place that still loads hold up these requests; start again when it has loaded")
             } else {
                 error
             }

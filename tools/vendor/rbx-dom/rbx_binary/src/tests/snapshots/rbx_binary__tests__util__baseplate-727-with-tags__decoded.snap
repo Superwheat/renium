@@ -1496,7 +1496,7 @@ expression: decoded_viewed
       Tags: []
     UniqueId:
       UniqueId: 7ae0e5570bbb7d4c0a5586bb00000356
-    Use2022MaterialsXml:
+    Use2022Materials:
       Bool: true
     WoodName:
       String: Wood

@@ -22,6 +22,7 @@ use crate::bytecode::store_index::StoreIndex;
 use crate::editor::diff::editor_target_indices;
 use crate::editor::document::restore_script;
 use crate::editor::paths::selected_editor_source_paths;
+use crate::editor::sync::is_native_property;
 use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
 };
@@ -31,7 +32,10 @@ use crate::project::structural::{
     rewrite_moved_references,
 };
 use crate::project::version_control::rows_apart;
-use crate::rbx::encode::rbx_logical_property_name;
+use crate::rbx::encode::{
+    other_content_uri_name, rbx_logical_property_name, states_other_content_uri,
+};
+use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 use crate::settings::bytecode::blocks::{
     decode_rows_with_structure, reads_in_blocks, same_structure_frame,
 };
@@ -880,7 +884,13 @@ fn give(
     now: &SettingsBytecodeInstance,
     instance: &mut SettingsBytecodeInstance,
 ) -> Result<()> {
+    let database = rbx_reflection_database::get()?;
     let Some(named) = named else {
+        let (class, given) = (&now.class_name, &now.properties);
+        (instance.properties).retain(|name, _| {
+            !takes_default(database, class, name, given)
+                && !states_other_content_uri(class, name, given)
+        });
         instance.properties.extend(now.properties.clone());
         instance.attributes.clone_from(&now.attributes);
         return Ok(());
@@ -888,7 +898,6 @@ fn give(
     for name in named.iter().filter_map(|name| name.strip_prefix('@')) {
         take(&mut instance.attributes, &now.attributes, name);
     }
-    let database = rbx_reflection_database::get()?;
     let is_named = |name: &&String| {
         let logical = rbx_logical_property_name(database, &now.class_name, name);
         named.contains(*name) || named.contains(logical.unwrap_or(name))
@@ -2885,6 +2894,139 @@ fn with_moved(
 fn gives_the_same(one: &SettingsBytecodeInstance, other: &SettingsBytecodeInstance) -> bool {
     (&one.class_name, &one.properties, &one.attributes)
         == (&other.class_name, &other.properties, &other.attributes)
+}
+
+/// Leaves out of `changes` the values that the last sync, whose state is at
+/// `state`, holds as the files do: those that Studio has too, by what the push
+/// `found`, and those that neither the plugin nor the native writer can set.
+/// Nor does it send one that Studio has beside another one that changes it.
+/// `whole` instances first get the defaults of `name_defaults`.
+pub(crate) fn leave_held_values(
+    changes: &mut EditorChangeSet,
+    state: &Path,
+    found: &mut FoundValues,
+    whole: bool,
+) -> Result<()> {
+    let _span = crate::app::profile::span("values Studio has left out");
+    let mut ids = HashMap::<String, Vec<&String>>::new();
+    for row in &changes.property_changes {
+        let of_service = ids.entry(row.service.clone()).or_default();
+        of_service.extend(&row.settings_id);
+    }
+    let mut held = HashMap::new();
+    for (service, ids) in ids {
+        if let Some(store) = last_synced_store(state, &service) {
+            held.insert(service, Store::of(store).values_of(ids)?);
+        }
+    }
+    let last = |row: &EditorPropertyChange| {
+        let last = held.get(&row.service)?.get(row.settings_id.as_ref()?)?;
+        (last.class_name == row.class_name).then_some(last)
+    };
+    if whole {
+        name_defaults(changes, last, found)?;
+    }
+    changes.property_changes.retain_mut(|row| {
+        let Some(id) = &row.settings_id else {
+            return true;
+        };
+        let stands = |name: &str, value: &Value| {
+            let held = found.values.get(&(id.clone(), name.to_string()));
+            held.is_some_and(|held| values_equal(&row.class_name, name, Some(value), held.as_ref()))
+        };
+        let edited = row.properties.iter().filter(|(name, _)| {
+            changed_along(name).is_some_and(|along| row.properties.contains_key(along))
+        });
+        let along = (edited.filter(|(name, value)| !stands(name, value)))
+            .filter_map(|(name, _)| changed_along(name))
+            .filter(|along| stands(along, &row.properties[*along]))
+            .collect::<Vec<_>>();
+        row.properties
+            .retain(|name, _| !along.contains(&name.as_str()));
+        let Some(held) = last(row) else {
+            return true;
+        };
+        let is_left = found.leaves(&row.path_segments);
+        let class = row.class_name.as_str();
+        row.properties.retain(|name, value| {
+            let is_out_of_reach = || {
+                found.told.contains(id)
+                    && !found.values.contains_key(&(id.clone(), name.clone()))
+                    && !is_native_property(class, name)
+            };
+            let held = held.properties.get(name).or_else(|| {
+                let other = other_content_uri_name(class, name)?;
+                held.properties.get(other)
+            });
+            held != Some(value) || !is_left && !is_out_of_reach()
+        });
+        if is_left && row.attributes_complete && row.attributes == held.attributes {
+            row.attributes.clear();
+            row.attributes_complete = false;
+        }
+        row.attributes_complete || !row.is_empty()
+    });
+    Ok(())
+}
+
+/// Has the whole instances of `changes` set to the default what the files give
+/// no value and Studio has another: by what it told of them, or by the `last`
+/// sync where it changed nothing. `found` keeps none of the values that stay.
+fn name_defaults<'a>(
+    changes: &mut EditorChangeSet,
+    last: impl Fn(&EditorPropertyChange) -> Option<&'a SettingsBytecodeInstance>,
+    found: &mut FoundValues,
+) -> Result<()> {
+    let database = rbx_reflection_database::get()?;
+    let mut told = HashMap::<_, Vec<_>>::new();
+    for (id, name) in (found.values.keys()).filter(|(_, name)| !name.starts_with('@')) {
+        told.entry(id.clone()).or_default().push(name.clone());
+    }
+    for row in &mut changes.property_changes {
+        let is_whole = row.attributes_complete
+            && row.path_segments.len() > 1
+            && row.class_name != "PackageLink";
+        let Some(id) = row.settings_id.as_ref().filter(|_| is_whole) else {
+            continue;
+        };
+        let (class, given) = (row.class_name.as_str(), &row.properties);
+        let is_own = |name: &str, value: Option<&Value>| {
+            use crate::bytecode::{content_successor, decal_texture_mirror};
+            if given.contains_key(name) || values_equal(class, name, value, None) {
+                return false;
+            }
+            let logical = rbx_logical_property_name(database, class, name).unwrap_or(name);
+            let successor = content_successor(class, logical);
+            let stored = successor.as_deref().unwrap_or(logical);
+            let names = [
+                Some(logical),
+                Some(stored),
+                decal_texture_mirror(class, stored),
+            ];
+            !(names.into_iter().flatten()).any(|name| given.contains_key(name))
+                && takes_default(database, class, name, given)
+        };
+        let mut reset = Vec::new();
+        for name in told.remove(id).into_iter().flatten() {
+            let at = (id.clone(), name);
+            if given.contains_key(&at.1) {
+                continue;
+            }
+            if is_own(&at.1, found.values.get(&at).and_then(Option::as_ref)) {
+                reset.push(at.1);
+            } else {
+                found.values.remove(&at);
+            }
+        }
+        if let Some(last) = last(row).filter(|_| found.leaves(&row.path_segments)) {
+            let held = last.properties.iter();
+            let held = held.filter(|(name, value)| is_own(name, Some(value)));
+            reset.extend(held.map(|(name, _)| name.clone()));
+        }
+        row.reset_properties.extend(reset);
+        row.reset_properties.sort();
+    }
+    Ok(())
 }
 
 /// Gives `values` what differs between `before` and `after`.
