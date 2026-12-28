@@ -2043,6 +2043,11 @@ fn source_to_staged_into(
                 staged.extend(relative.components().take(depth - 1));
                 staged.push(nested_project_name(&nested));
             }
+            // The folder of a library stands for the instance that it makes.
+            if source == absolute_path(&nested.root) {
+                mapped.push(staged);
+                continue;
+            }
             source_to_staged_into(&nested, source, &staged, true, mapped)?;
         } else if relative.as_os_str().is_empty() {
             mapped.push(staged);

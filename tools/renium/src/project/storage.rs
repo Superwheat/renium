@@ -831,6 +831,12 @@ mod tests {
             forget(&root);
             let loaded = config::load_project(Some(&project), None)?;
             assert!(olds.iter().all(|old| !old.exists()), "{lib}");
+            if lib == "src/lib" {
+                for folder in [&library, &files] {
+                    let staged = config::project_source_to_staged_relatives(&loaded, folder)?;
+                    assert_eq!(staged, [Path::new("ReplicatedStorage/Lib")]);
+                }
+            }
             config::load_nested_project(&library.join("default.project.json"))?;
             // Its files belong to the project a command runs for.
             assert_eq!(config::load_project(None, Some(&files))?.root, root);
