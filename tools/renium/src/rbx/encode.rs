@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::LazyLock;
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow, bail};
