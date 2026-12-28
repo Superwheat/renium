@@ -5263,6 +5263,7 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
 /// A push of files that Studio held already changes nothing, so the place is as
 /// known after it as before. So it is after an edit whose request took the lease
 /// and gave it back, which nothing makes under one where Studio changed itself.
+/// Only what a push put over a change of Studio's own is not known.
 #[test]
 fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -5303,13 +5304,21 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
         tracker_reply(&tracker, params, "push-fixture")
     };
     let done = json!({"results": [{"renamed": 1}]});
-    for (summary, is_known) in [
-        (Some(&nothing), true),
-        (Some(&nothing), true),
-        (Some(&Map::new()), false),
-        (None, true),
+    for (summary, (replaces, has_own), is_known) in [
+        (Some(&nothing), (false, false), true),
+        (Some(&nothing), (false, false), true),
+        (Some(&Map::new()), (false, false), false),
+        (None, (false, false), true),
+        (Some(&nothing), (true, false), true),
+        (Some(&nothing), (false, true), true),
+        (Some(&nothing), (true, true), false),
     ] {
         hold()?;
+        if has_own {
+            let mut held = bridge.verified_full_pushes.lock_recover();
+            let held = held.get_mut("push-fixture").context("nothing is held")?;
+            held.left.changed.insert(store.clone());
+        }
         let (leased, proof) = if summary.is_some() {
             let leased = LeasedBaseline::take(context, bridge, &args)?;
             (leased.context("nothing is held")?, None)
@@ -5339,11 +5348,13 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
         let edit = edit.commit(&project, &ProjectSnapshot::default())?;
         let edit = serde_json::from_value(json!({"entry": edit, "later": [], "taken_in": []}))?;
         let synced = synced_files(context, bridge)?;
-        let taken = TakenFiles::by_edit(context, synced, (edit, Took::told(true, None)));
+        let mut taken = TakenFiles::by_edit(context, synced, (edit, Took::told(true, None)));
+        taken.replaced.extend(replaces.then(|| store.clone()));
         leased.follow(context, bridge, (proof, summary), Some(taken));
         let next = LeasedBaseline::take(context, bridge, &args)?;
-        let is_held = next.is_some_and(|next| next.guard().is_some());
-        assert_eq!(is_held, is_known, "{summary:?}");
+        let is_held =
+            next.is_some_and(|next| next.guard().is_some() && next.followed.with_files().is_some());
+        assert_eq!(is_held, is_known, "{summary:?} {replaces} {has_own}");
     }
     fixture.tracker.lock().unwrap().committed = true;
     hold()?;

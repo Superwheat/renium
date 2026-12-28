@@ -3879,15 +3879,20 @@ fn push_named(
             (&written, &replaced.lock_recover()),
             &mut settled.files,
         )?;
+        let is_leased = || leased.as_ref().is_some_and(|held| held.guard().is_some());
         let told = own.is_some()
             && !settled.untold
-            && !replaces
+            && (!replaces || partly_sent.is_empty() && is_leased())
             && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
         let own = own.unwrap_or_default();
         let state = synced.path.clone();
         taken = Some(TakenFiles {
             before: synced.clone(),
             took: took.clone(),
+            replaced: match replaces {
+                true => paths.clone(),
+                false => Vec::new(),
+            },
             after: settle_beside(synced, move |synced| {
                 studio_order::keep_order_after(&state, &settled.order, &took)?;
                 sent_aside(&state, |aside| {
@@ -4349,6 +4354,8 @@ pub(crate) struct TakenFiles {
     before: SyncedFiles,
     /// How Studio took them.
     took: Took,
+    /// Where they replaced whatever Studio had.
+    pub(super) replaced: Vec<PathBuf>,
     /// Gives the one after.
     after: std::sync::mpsc::Receiver<SyncedFiles>,
     /// `None` where the request sent no values.
@@ -4383,6 +4390,7 @@ impl TakenFiles {
     ) -> Self {
         Self {
             took: took.clone(),
+            replaced: Vec::new(),
             after: settle_edit_beside(context, before.clone(), (edit, took)),
             before,
             verified: None,
@@ -4392,7 +4400,7 @@ impl TakenFiles {
 
 /// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
-    followed: FollowedBaseline,
+    pub(super) followed: FollowedBaseline,
     /// Until Studio was asked for it, that it changed nothing itself.
     pub(super) lease: Lease<'a>,
     is_asked: bool,
@@ -4794,6 +4802,14 @@ impl<'a> LeasedBaseline<'a> {
                 Some(before) => before.join().ok()??,
                 None => known,
             };
+            let replaced = ScopeSet::new(&taken.replaced);
+            if let Some(path) = (held.left.changed.iter()).find(|path| replaced.contains(path)) {
+                let path = path.display();
+                baseline_not_kept(&format_args!(
+                    "{path}: a change of Studio's own is replaced"
+                ));
+                return None;
+            }
             let is_verified = |path: &Path| {
                 let Some(verified) = &taken.verified else {
                     return true;
