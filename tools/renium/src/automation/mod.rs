@@ -638,22 +638,22 @@ impl State {
             existing.clone_from(&context);
             return context;
         }
-        let removed = contexts
-            .iter()
-            .filter_map(|(id, existing)| {
-                (existing.root == context.root
-                    && (existing.fingerprint != context.fingerprint
-                        || existing.runtime_id == context.runtime_id
-                            && existing.plugin_build != context.plugin_build))
-                    .then_some(*id)
-            })
+        let served = self.served.lock_recover();
+        let is_served = |project: &str| served.iter().any(|it| it.context.project == project);
+        let gives_way = |existing: &BoundContext| {
+            // A served project goes on beside another one of its folder.
+            let stays = existing.project != context.project && is_served(&existing.project);
+            existing.root == context.root
+                && (existing.fingerprint != context.fingerprint && !stays
+                    || existing.runtime_id == context.runtime_id
+                        && existing.plugin_build != context.plugin_build)
+        };
+        let removed = (contexts.iter())
+            .filter(|(_, existing)| gives_way(existing))
+            .map(|(id, _)| *id)
             .collect::<Vec<_>>();
-        contexts.retain(|_, existing| {
-            existing.root != context.root
-                || existing.fingerprint == context.fingerprint
-                    && (existing.runtime_id != context.runtime_id
-                        || existing.plugin_build == context.plugin_build)
-        });
+        contexts.retain(|id, _| !removed.contains(id));
+        drop(served);
         context.id = self.next_context.fetch_add(1, Ordering::Relaxed);
         contexts.insert(context.id, context.clone());
         drop(contexts);
@@ -953,6 +953,40 @@ pub fn capabilities() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_served_project_goes_on_beside_another_of_its_folder() {
+        let state = State::default();
+        let context = |project: &str, fingerprint: &str| BoundContext {
+            id: 0,
+            initialized: true,
+            project: project.to_string(),
+            root: "game".to_string(),
+            experience: "game".to_string(),
+            source: "game/src".to_string(),
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: fingerprint.to_string(),
+        };
+        let dev = state.insert_context(context("dev", "1"));
+        let main = state.insert_context(context("main", "2"));
+        assert!(state.context(dev.id).is_none());
+        let dev = state.insert_context(context("dev", "1"));
+        assert!(state.context(main.id).is_none());
+        state.served.lock_recover().push(Served {
+            context: dev.clone(),
+            pid: 1,
+            started: String::new(),
+        });
+        state.insert_context(context("main", "2"));
+        assert!(state.context(dev.id).is_some());
+        state.insert_context(context("dev", "3"));
+        assert!(state.context(dev.id).is_none(), "its file changed");
+    }
 
     #[test]
     fn read_only_review_exemptions_are_operation_specific() {

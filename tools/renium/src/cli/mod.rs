@@ -3497,6 +3497,8 @@ pub(super) struct SetupArgs {
     pub(super) repair: bool,
     #[arg(help = "Remove the installation", long)]
     pub(super) uninstall: bool,
+    #[arg(long, hide = true)]
+    pub(super) plugin_only: bool,
 }
 
 #[derive(Parser)]

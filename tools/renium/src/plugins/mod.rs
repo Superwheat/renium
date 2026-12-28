@@ -223,19 +223,11 @@ pub(crate) fn manage(args: PluginArgs) -> Result<()> {
             json!({"pluginResourceLeases":1,"ready":true})
         }
         PluginCommand::Install { path: None, .. } => {
-            return crate::cli::rojo::run_line(&["setup"], None);
+            return crate::cli::rojo::run_line(&["setup", "--plugin-only"], None);
         }
         PluginCommand::Uninstall => {
-            let plugin =
-                crate::app::setup::roblox_plugins_dir()?.join(crate::app::setup::PLUGIN_ASSET_NAME);
-            if !plugin.is_file() {
-                bail!(
-                    "There is no Renium plugin in Studio at {}",
-                    plugin.display()
-                );
-            }
-            fs::remove_file(&plugin)?;
-            json!({"removed":crate::system::files::strip_extended_prefix(plugin)})
+            let line = ["setup", "--uninstall", "--plugin-only"];
+            return crate::cli::rojo::run_line(&line, None);
         }
         PluginCommand::Install {
             path: Some(path),

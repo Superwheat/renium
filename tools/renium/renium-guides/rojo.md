@@ -8,17 +8,17 @@ Every command line of Rojo works after `rbx` too, so scripts and tasks only need
 
 | Rojo | Renium | What to know |
 | --- | --- | --- |
-| `rojo init --kind place` | `rbx init --kind place` | also `model` and `plugin`, `--skip-git`; plain `rbx init` takes over the project that is there |
-| `rojo serve [PROJECT]` | `rbx serve [PROJECT]` | runs until Ctrl+C. `rbx lon` does the same without a terminal, `rbx loff` ends it |
+| `rojo init --kind place` | `rbx init --kind place` | also `model` and `plugin`, `--skip-git`; plain `rbx init` takes over the project that is there, and so does `rojo init` in a folder that has one |
+| `rojo serve [PROJECT]` | `rbx serve [PROJECT]` | runs until Ctrl+C, also while Studio is closed in between. It syncs both ways, and with the Studio that is open: open your place first, or name it in `servePlaceIds`. `rbx lon` does the same without a terminal, `rbx loff` ends it |
 | `--port`, `--address` | not needed | Renium's Studio plugin connects by itself. The options are accepted and change nothing |
 | `rojo build [PROJECT] -o FILE` | `rbx build [PROJECT] -o FILE` | `.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`; `--watch` too |
 | `rojo build --plugin NAME.rbxm` | `rbx build --plugin NAME.rbxm` | writes into Studio's Plugins folder |
-| `rojo sourcemap [PROJECT] -o FILE` | `rbx sourcemap [PROJECT] -o FILE` | also `--watch`, `--include-non-scripts`, `--absolute`. `rbx sm` is Renium's own form with all instances and `--filter` |
-| `rojo syncback PROJECT --input FILE` | `rbx syncback PROJECT --input FILE` | also `--list`, `--dry-run`. `rbx pl` takes the open Studio instead of a file |
+| `rojo sourcemap [PROJECT] -o FILE` | `rbx sourcemap [PROJECT] -o FILE` | also `--watch`, `--include-non-scripts`, `--absolute`. After `rbx`, name the project file: without it `rbx sourcemap` is `rbx sm`, Renium's own form with all instances and `--filter` |
+| `rojo syncback PROJECT --input FILE` | `rbx syncback PROJECT --input FILE` | asks first unless `-y` says yes; also `--list`, `--dry-run`. Place files only: `rbx bim` takes a model. `rbx pl` takes the open Studio instead of a file |
 | `rojo upload --asset_id ID --universe_id ID --api_key KEY` | `rbx upload` with the same options | places and models. Without `--api_key` the key comes from `ROBLOX_API_KEY` or `rbx oc key` |
 | `rojo upload --cookie` | no | Renium does not upload with a login cookie. Make a key at https://create.roblox.com/dashboard/credentials |
 | `rojo fmt-project` | `rbx fmt-project` | |
-| `rojo plugin install`, `uninstall` | `rbx plugin install`, `uninstall` | Renium's Studio plugin |
+| `rojo plugin install`, `uninstall` | `rbx plugin install`, `uninstall` | Renium's Studio plugin and nothing else; `rbx setup` also tells coding agents of Renium |
 | `rojo doc` | `rbx docs` | |
 
 `build` in a Rojo project installs no packages and runs no compiler: run `wally install` or `rbxtsc` before it, as with Rojo, or pass `--wally always` or `--ts always`.
@@ -53,6 +53,6 @@ Nothing changes in a workflow that installs its tools from `rokit.toml` or `aftm
 
 - **Wally:** `wally install`, `wally-package-types --sourcemap sourcemap.json Packages/` and the tree's `Packages` paths work unchanged. Renium never runs Wally in a Rojo project unasked.
 - **Luau Language Server** goes on calling `rojo sourcemap --watch`. Without a `rojo` command set `"luau-lsp.sourcemap.generatorCommand": "rbx sourcemap default.project.json --watch -o sourcemap.json"`, or install Renium's extension, which keeps the sourcemap itself.
-- A `sourcemap.json` that was made of another project file, such as `dev.project.json` for darklua, stays as it is. Any other `sourcemap.json` follows the files while Studio or VS Code is connected.
+- A `sourcemap.json` that was made of another project file, such as `dev.project.json` for darklua, stays as it is, and so does the one of a library, which begins with the library itself. Any other `sourcemap.json` follows the files while Studio or VS Code is connected.
 - **Rojo's editor extension** builds and serves with whatever `rojo` is. Renium's own extension takes a folder with only `default.project.json` too.
 - **darklua, Selene, StyLua, Lune** read the same files and need no change.

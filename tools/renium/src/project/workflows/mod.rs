@@ -112,6 +112,11 @@ fn lies_in_a_repository(root: &Path) -> bool {
     root.ancestors().any(|folder| folder.join(".git").exists())
 }
 
+fn git_is_here() -> bool {
+    let version = ["--version".to_string()];
+    crate::system::tools::run_git_checked("git", &version, &std::env::temp_dir()).is_ok()
+}
+
 /// When a project gets the guides for AI agents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Guides {
@@ -446,13 +451,14 @@ fn default_daemon_name() -> String {
 
 pub fn run_init(mut args: InitArgs) -> Result<()> {
     let root = absolute_path(&args.path);
-    if args.kind.is_none() && args.rojo.is_none() && !args.preview && rojo::called_as_rojo() {
+    let is_new = args.kind.is_none() && args.rojo.is_none() && !args.preview;
+    if is_new && rojo::called_as_rojo() && !rojo::holds_a_project(&root)? {
         args.kind = Some(RojoKind::Place);
     }
     if let Some(kind) = args.kind {
         rojo::start_project(&root, kind)?;
-        if !args.skip_git && !args.with.contains(&InitFeature::Git) && !lies_in_a_repository(&root)
-        {
+        let wants_git = !args.skip_git && !args.with.contains(&InitFeature::Git);
+        if wants_git && !lies_in_a_repository(&root) && git_is_here() {
             args.with.push(InitFeature::Git);
         }
     }

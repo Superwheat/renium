@@ -443,7 +443,7 @@ impl WorkerSession {
     }
 }
 
-fn restore_env_var(name: &str, value: Option<&OsStr>) {
+pub(crate) fn restore_env_var(name: &str, value: Option<&OsStr>) {
     unsafe {
         match value {
             Some(value) => std::env::set_var(name, value),

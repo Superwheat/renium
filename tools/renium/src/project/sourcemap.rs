@@ -132,8 +132,9 @@ pub(crate) fn load_existing_sourcemap_root(project_root: &Path) -> Result<Option
 
 /// Whether the sourcemap.json of a project that Rojo reads too is one that
 /// `rojo sourcemap` made of another project file beside it, for a build step
-/// or an editor that goes by that one. It names the file it is made of.
-pub(crate) fn is_of_another_project(loaded: &config::LoadedProject) -> bool {
+/// or an editor that goes by that one, or one that begins with a library. It
+/// names the file it is made of.
+pub(crate) fn is_left_to_rojo(loaded: &config::LoadedProject) -> bool {
     if !loaded.shares_with_rojo() {
         return false;
     }
@@ -143,8 +144,17 @@ pub(crate) fn is_of_another_project(loaded: &config::LoadedProject) -> bool {
     if read.is_err() {
         return false;
     }
+    let start = String::from_utf8_lossy(&start);
+    // A library's own map begins with the library, Renium's with the game.
+    let first = start.split("\"children\"").next().unwrap_or_default();
+    if loaded.project.build_target.is_some()
+        && first.contains("\"className\"")
+        && !first.contains("\"DataModel\"")
+    {
+        return true;
+    }
     let own = path_key(&loaded.tree_file());
-    let mut made_of = root_files(&String::from_utf8_lossy(&start))
+    let mut made_of = root_files(&start)
         .into_iter()
         .map(|file| loaded.root.join(file))
         .filter(|file| config::is_rojo_project(file) && file.is_file())
@@ -483,7 +493,7 @@ pub(crate) fn stage_restructured_stores(
     staged_root: &Path,
 ) -> Result<bool> {
     let loaded = config::try_load_project(None, Some(project_root))?;
-    if loaded.as_ref().is_some_and(is_of_another_project) {
+    if loaded.as_ref().is_some_and(is_left_to_rojo) {
         return Ok(false);
     }
     let staged = staged_root.join("sourcemap.json");
@@ -707,7 +717,7 @@ pub(crate) fn generate_project_sourcemap(project_root: &Path) -> Result<()> {
 pub(crate) fn generate_project_sourcemap_at(project_root: &Path, source: &Path) -> Result<()> {
     let loaded = config::try_load_project(None, Some(project_root))?
         .filter(|loaded| loaded.root == project_root);
-    if loaded.as_ref().is_some_and(is_of_another_project) {
+    if loaded.as_ref().is_some_and(is_left_to_rojo) {
         return Ok(());
     }
     let root = if loaded.is_some() {
@@ -1280,7 +1290,7 @@ pub(crate) fn follow_the_files(root: &Path) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     };
     let file = root.join("sourcemap.json");
-    if is_of_another_project(&loaded) {
+    if is_left_to_rojo(&loaded) {
         return Ok(read_file_if_present(&file)?);
     }
     let (_, text, is_held) = as_the_files_make(&loaded, root, &file)?;
@@ -1316,7 +1326,7 @@ pub(crate) fn keep_project_sourcemap(
                 drop(project_access::acquire(&root, || Ok(()))?);
                 let started = Instant::now();
                 let mut left = written_at(&file);
-                if left.is_none() || is_of_another_project(loaded) {
+                if left.is_none() || is_left_to_rojo(loaded) {
                     return Ok(Mapped {
                         scripts: Arc::default(),
                         worked: Duration::ZERO,

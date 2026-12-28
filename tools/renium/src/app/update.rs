@@ -1010,8 +1010,9 @@ pub(crate) fn can_emit_stderr_advice() -> bool {
 
 pub(crate) fn format_update_notice(version: &str) -> String {
     format!(
-        "[renium] {version} is available (installed {}): run `rbx upd apply` when no Play session is running",
-        crate::app::build::VERSION
+        "[renium] {version} is available (installed {}): {} when no Play session is running",
+        crate::app::build::VERSION,
+        how_to_update()
     )
 }
 

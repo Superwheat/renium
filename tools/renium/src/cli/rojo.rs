@@ -1,6 +1,7 @@
 //! Rojo's own command lines. A project's scripts, tasks, editor extension and
 //! tool manager call `rojo`, and where that name leads to Renium they get what
 //! Rojo gives them.
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use crate::automation::op;
 use crate::cloud;
 use crate::project::config::{self, LoadedProject};
 use crate::project::workflows::{BuildArgs, build_once};
-use crate::system::files::create_unique_directory;
+use crate::system::files::{OnDrop, create_unique_directory};
 
 #[derive(Args)]
 pub(crate) struct RojoServeArgs {
@@ -155,6 +156,8 @@ pub(crate) fn project_name(loaded: &LoadedProject) -> String {
 }
 
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How long to rest at most after a Live Sync that ended soon after its start.
+const REST_AT_MOST: Duration = Duration::from_secs(8);
 
 /// Runs Live Sync for as long as this command does.
 pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
@@ -166,7 +169,7 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
     } = args;
     let loaded = config::load_project(project, None)?;
     println!(
-        "Renium keeps '{}' and Studio in sync until you stop this with Ctrl+C.\nIts plugin connects by itself, there is no port to enter.",
+        "Renium keeps '{}' and Studio in sync, both ways, until you stop this with Ctrl+C.\nIts plugin connects by itself, there is no port to enter.",
         project_name(&loaded)
     );
     let bridge = BridgeConnectionArgs::local(1.0);
@@ -179,14 +182,19 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
             Some(&bridge),
         )
     };
+    let own = if called_as_rojo() { "rojo" } else { "rbx" };
     let (mut told, mut started) = (String::new(), false);
+    // Two waits for the same thing differ in their seconds alone.
+    let words = |text: &str| text.replace(|letter: char| letter.is_ascii_digit(), "");
     let mut tell = |now: String| {
-        if now != told {
+        if words(&now) != told {
             println!("{now}");
-            told = now;
+            told = words(&now);
         }
     };
+    let (mut rest, mut steady) = (LOOK_AGAIN, 0);
     loop {
+        let mut wait = LOOK_AGAIN;
         let by = started.then(std::process::id);
         let running = ask(
             op::LIVE_STATUS,
@@ -194,11 +202,20 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
         );
         let is_on = |status: &Value| status.pointer("/daemon/running") == Some(&json!(true));
         tell(match running {
-            Ok(status) if is_on(&status) => said(&status),
-            Ok(_) if started => {
-                "Live Sync was turned off. `rbx lon` or starting this again turns it on".to_string()
+            Ok(status) if is_on(&status) => {
+                steady += 1;
+                if steady > 5 {
+                    rest = LOOK_AGAIN;
+                }
+                said(&status, own)
             }
+            Ok(_) if started && !crate::automation::live::is_wanted(&loaded.root) => {
+                format!("Live Sync was turned off. `{own} lon` or starting this again turns it on")
+            }
+            // It ends with its Studio, with the daemon and when the project
+            // file changes, and goes on with what is there then.
             Ok(_) => {
+                steady = 0;
                 let start = json!({
                     "manageFiles": true,
                     "reset": true,
@@ -209,26 +226,28 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
                 match ask(op::LIVE_START, start) {
                     Ok(status) => {
                         started = true;
-                        said(&status)
+                        wait = rest;
+                        rest = REST_AT_MOST.min(rest * 2);
+                        said(&status, own)
                     }
                     Err(error) => format!("Waiting for Studio: {error:#}"),
                 }
             }
             Err(error) => format!("Waiting for Studio: {error:#}"),
         });
-        thread::sleep(LOOK_AGAIN);
+        thread::sleep(wait);
     }
 }
 
 /// What a Live Sync status means for somebody who looks at it.
-fn said(status: &Value) -> String {
+fn said(status: &Value, own: &str) -> String {
     let conflicts = status
         .pointer("/daemon/conflicts")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     if conflicts > 0 {
         return format!(
-            "Studio and the files changed the same thing ({conflicts}). `rbx lst` shows it, `rbx lon --prefer editor` keeps the files, `rbx lon --prefer studio` keeps Studio"
+            "Studio and the files changed the same thing ({conflicts}). `{own} lst` shows it, `{own} lon --prefer editor` keeps the files, `{own} lon --prefer studio` keeps Studio"
         );
     }
     let error = ["/daemon/error", "/error"]
@@ -242,14 +261,16 @@ fn said(status: &Value) -> String {
 
 /// Builds the project and replaces a place or model on Roblox with it.
 pub(crate) fn upload(args: RojoUploadArgs, project: Option<&Path>) -> Result<()> {
-    if args.cookie.is_some() {
+    if args.cookie.is_some() && args.api_key.is_none() {
         bail!(
             "Renium uploads with an Open Cloud key, not with a login cookie: pass --api-key KEY. A key from https://create.roblox.com/dashboard/credentials with universe-places:write replaces a place, one with asset:write a model"
         );
     }
+    let before = std::env::var_os(cloud::DEFAULT_KEY_ENV);
+    // The next command of this process has the key it had.
+    let _key = OnDrop::new(|| crate::restore_env_var(cloud::DEFAULT_KEY_ENV, before.as_deref()));
     if let Some(key) = &args.api_key {
-        // SAFETY: nothing else of this command reads the environment yet.
-        unsafe { std::env::set_var(cloud::DEFAULT_KEY_ENV, key) };
+        crate::restore_env_var(cloud::DEFAULT_KEY_ENV, Some(key.as_ref()));
     }
     let loaded = config::load_project(project, None)?;
     if loaded.project.build_target.is_some() {
@@ -285,16 +306,45 @@ fn upload_model(loaded: &LoadedProject, asset: i64) -> Result<()> {
                 "files": { "fileContent": model },
                 "contentType": "model/x-rbxm",
             });
-            let nobody = cloud::CloudIdentity::default();
-            cloud::execute_one(nobody, cloud::DEFAULT_KEY_ENV, None, false, request)
-                .map_err(cloud::command::cloud_error)
+            asked_of_roblox(request)
         });
     let _ = std::fs::remove_dir_all(folder);
-    uploaded?;
+    let taken = is_taken(uploaded?)?;
+    let text = match taken {
+        true => format!("Uploaded the model as a new version of asset {asset}"),
+        false => format!("Uploaded the model for asset {asset}; Roblox still works on it"),
+    };
     crate::emit_global_output(
-        &json!({ "ok": true, "assetId": asset }),
-        &format!("Uploaded the model as a new version of asset {asset}"),
+        &json!({ "ok": true, "assetId": asset, "done": taken }),
+        &text,
     )
+}
+
+fn asked_of_roblox(request: Value) -> Result<Value> {
+    let nobody = cloud::CloudIdentity::default();
+    let answer = cloud::execute_one(nobody, cloud::DEFAULT_KEY_ENV, None, false, request);
+    answer.map_err(cloud::command::cloud_error)
+}
+
+/// Waits until Roblox took what an upload gave it, a minute at most.
+fn is_taken(uploaded: Value) -> Result<bool> {
+    let body = |answer: Value| answer.get("body").cloned().unwrap_or(answer);
+    let mut operation = body(uploaded);
+    let path = operation["path"].as_str().unwrap_or_default().to_string();
+    for _ in 0..30 {
+        if let Some(error) = operation.get("error").filter(|error| !error.is_null()) {
+            bail!("Roblox rejected the model: {error}");
+        }
+        if operation["done"] == true || !path.starts_with("operations/") {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_secs(2));
+        operation = body(asked_of_roblox(json!({
+            "method": "GET",
+            "path": format!("/assets/v1/{path}"),
+        }))?);
+    }
+    Ok(false)
 }
 
 /// Takes a place file into the project, whatever the files hold.
@@ -309,10 +359,27 @@ pub(crate) fn syncback(args: RojoSyncbackArgs, project: Option<&Path>) -> Result
     let input = crate::system::files::absolutize_for_daemon(&args.input);
     let (input, root) = (input.to_string_lossy(), loaded.root.to_string_lossy());
     if args.list || args.dry_run {
-        run_line(&["cmp", &root, &input], Some(&loaded.path))?;
+        run_line(&["cmp", &input], Some(&loaded.path))?;
     }
     if args.dry_run {
         return Ok(());
+    }
+    if !args.non_interactive {
+        eprint!(
+            "This replaces what the files of '{}' hold. Is this okay? (Y/N): ",
+            project_name(&loaded)
+        );
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        crate::app::context::with_stdin_reader(|input| input.read_line(&mut answer))?;
+        match answer.trim() {
+            "y" | "Y" => {}
+            "" => bail!("Nothing was written: answer with y, or pass -y"),
+            _ => {
+                eprintln!("Nothing was written");
+                return Ok(());
+            }
+        }
     }
     run_line(
         &["pi", &input, "--replace-local", "-r", &root],
@@ -379,9 +446,21 @@ fn caller_name() -> Option<String> {
         })
 }
 
+/// Whether a folder holds a project of Renium's or of Rojo's.
+pub(crate) fn holds_a_project(root: &Path) -> Result<bool> {
+    let own = config::renium_project_file(root)?.is_some();
+    Ok(own || root.is_dir() && !config::rojo_project_files(root)?.is_empty())
+}
+
 /// Puts down what a new Rojo project of a kind begins with. Files that are
-/// there stay as they are.
+/// there stay as they are, and a `src` that is there gets no scripts.
 pub(crate) fn start_project(root: &Path, kind: RojoKind) -> Result<()> {
+    if holds_a_project(root)? {
+        bail!(
+            "{} holds a project already; `rbx init` without --kind takes it over",
+            root.display()
+        );
+    }
     let name = root
         .file_name()
         .map_or("game".into(), |name| name.to_string_lossy());
@@ -406,6 +485,7 @@ pub(crate) fn start_project(root: &Path, kind: RojoKind) -> Result<()> {
         }),
         RojoKind::Model | RojoKind::Plugin => json!({ "$path": "src" }),
     };
+    let has_sources = root.join("src").exists();
     let project = serde_json::to_string_pretty(&json!({ "name": name, "tree": tree }))? + "\n";
     let hello = |from: &str| format!("print(\"Hello world, from {from}!\")\n");
     let module = "return function()\n\tprint(\"Hello, world!\")\nend\n".to_string();
@@ -425,6 +505,7 @@ pub(crate) fn start_project(root: &Path, kind: RojoKind) -> Result<()> {
     let ignored = format!("{built}/*.rbxlx.lock\n/*.rbxl.lock\nsourcemap.json\n");
     let project = ("default.project.json", project);
     let own = [project, (".gitignore", ignored)];
+    let scripts = scripts.into_iter().filter(|_| !has_sources);
     for (path, text) in own.into_iter().chain(scripts) {
         let path = root.join(path);
         if !path.exists() {
@@ -439,9 +520,8 @@ pub(crate) fn start_project(root: &Path, kind: RojoKind) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::sourcemap::{is_of_another_project, rojo_sourcemap_command};
+    use crate::project::sourcemap::{is_left_to_rojo, rojo_sourcemap_command};
     use crate::project::workflows::run_build;
-    use crate::system::files::OnDrop;
     use crate::tests::support::temp_dir;
     use std::fs;
 
@@ -528,7 +608,7 @@ mod tests {
         };
         map("dev.project.json")?;
         let own = config::load_project(Some(&project("default.project.json")), None)?;
-        assert!(is_of_another_project(&own));
+        assert!(is_left_to_rojo(&own));
         let made = fs::read_to_string(root.join("sourcemap.json"))?;
         assert_eq!(
             serde_json::from_str::<Value>(&made)?,
@@ -549,7 +629,17 @@ mod tests {
             assert!(!root.join(unasked).exists(), "{unasked}");
         }
         map("default.project.json")?;
-        assert!(!is_of_another_project(&own));
+        assert!(is_left_to_rojo(&own), "a library's map begins with it");
+        put(
+            &root,
+            &[(
+                "default.project.json",
+                r#"{"name":"Game","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
+            )],
+        );
+        map("default.project.json")?;
+        let own = config::load_project(Some(&project("default.project.json")), None)?;
+        assert!(!is_left_to_rojo(&own));
         Ok(())
     }
 
@@ -603,6 +693,57 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn sourcemap_means_sm_unless_it_is_written_as_rojos() {
+        for line in [
+            "sourcemap",
+            "sourcemap --watch -o map.json",
+            "sourcemap --filter Net --stdout",
+        ] {
+            assert!(
+                matches!(command(line), Commands::GenerateSourcemap(_)),
+                "{line}"
+            );
+        }
+        for line in [
+            "sourcemap X.project.json -o map.json",
+            "sourcemap --include-non-scripts",
+        ] {
+            assert!(
+                matches!(command(line), Commands::RojoSourcemap(_)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_with_sources_gets_no_scripts_and_one_with_a_project_nothing() -> Result<()> {
+        let root = temp_dir("rojo-there");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        put(&root, &[("src/server/Main.server.luau", "print(1)")]);
+        start_project(&root, RojoKind::Place)?;
+        assert!(!root.join("src/server/init.server.luau").exists());
+        let made = fs::read(root.join("default.project.json"))?;
+        assert!(start_project(&root, RojoKind::Model).is_err());
+        assert_eq!(fs::read(root.join("default.project.json"))?, made);
+        Ok(())
+    }
+
+    #[test]
+    fn an_upload_waits_for_what_roblox_says() {
+        assert!(is_taken(json!({ "body": { "path": "operations/1", "done": true } })).unwrap());
+        assert!(is_taken(json!({ "body": { "assetId": "5" } })).unwrap());
+        let refused = json!({ "body": { "path": "operations/1", "done": true, "error": { "message": "moderated" } } });
+        assert!(
+            is_taken(refused)
+                .unwrap_err()
+                .to_string()
+                .contains("moderated")
+        );
     }
 
     #[test]

@@ -2695,7 +2695,13 @@ fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
 }
 
 pub fn run_fmt_project(args: FmtProjectArgs, global_project: Option<&Path>) -> Result<()> {
-    let project_path = resolve_project_path(args.project.as_deref().or(global_project), None)?;
+    let named = args.project.as_deref().or(global_project);
+    let mut project_path = resolve_project_path(named, None)?;
+    if named.is_none_or(Path::is_dir) {
+        // A project that only names a Rojo file has its tree there.
+        project_path = load_project(Some(&project_path), None)
+            .map_or(project_path, |it| it.tree_file().into_owned());
+    }
     let text = fs::read_to_string(&project_path)
         .with_context(|| format!("Failed to read {}", project_path.display()))?;
     let value = parse_jsonc_value(&text)
@@ -4030,7 +4036,7 @@ pub(crate) fn holds_project(directory: &Path) -> bool {
         || rojo_project_files(directory).is_ok_and(|projects| !projects.is_empty())
 }
 
-fn rojo_project_files(directory: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn rojo_project_files(directory: &Path) -> Result<Vec<PathBuf>> {
     if !directory.is_dir() {
         return Ok(Vec::new());
     }
