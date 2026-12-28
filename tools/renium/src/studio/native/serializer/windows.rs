@@ -33,6 +33,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -231,6 +232,7 @@ struct ProcessMemory {
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
     seen: RefCell<Option<Seen>>,
+    files: RefCell<HashMap<PathBuf, Rc<ImageView>>>,
     /// Set when this is a build that only exists as files.
     file: Option<file::FileMemory>,
 }
@@ -263,6 +265,7 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             seen: RefCell::default(),
+            files: RefCell::default(),
             file: None,
         })
     }
@@ -275,8 +278,21 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             seen: RefCell::default(),
+            files: RefCell::default(),
             file: Some(file),
         }
+    }
+
+    /// The file of Studio's program or of a library, opened once for all that
+    /// is compared with it: in Wine every opened file costs a dozen requests.
+    fn image(&self, path: &Path) -> Result<Rc<ImageView>> {
+        if let Some(view) = self.files.borrow().get(path) {
+            return Ok(Rc::clone(view));
+        }
+        let view = Rc::new(ImageView::open(path)?);
+        let mut files = self.files.borrow_mut();
+        files.insert(path.to_owned(), Rc::clone(&view));
+        Ok(view)
     }
 
     fn authorize(&self, operation: NativeOperation, title: &str) -> Result<()> {
@@ -327,6 +343,7 @@ impl ProcessMemory {
             verified: Cell::new(false),
             task_abi: Cell::new(None),
             seen: RefCell::default(),
+            files: RefCell::default(),
             file: None,
         })
     }

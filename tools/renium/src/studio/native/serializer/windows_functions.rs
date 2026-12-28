@@ -123,7 +123,7 @@ fn byte_copy_imports(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
 ) -> Result<HashMap<usize, usize>> {
-    let mapped = ImageView::open(&studio.path)?;
+    let mapped = memory.image(&studio.path)?;
     let image = PeImage::parse(mapped.bytes())?;
     let loaded = match &memory.file {
         Some(_) => Arc::default(),
@@ -184,15 +184,15 @@ fn loaded_file(
     memory: &ProcessMemory,
     loaded: &[ModuleEntry],
     module: &ModuleEntry,
-) -> Result<ImageView> {
-    let own = ImageView::open(&module.path)?;
+) -> Result<Rc<ImageView>> {
+    let own = memory.image(&module.path)?;
     if verify_loaded_image(memory, module, PeImage::parse(own.bytes())?.image_stamp).is_ok() {
         return Ok(own);
     }
     let system = (loaded.iter())
         .find(|m| m.name.eq_ignore_ascii_case("ntdll.dll"))
         .context("Studio has no ntdll.dll")?;
-    let file = ImageView::open(&system.path.with_file_name(&module.name))?;
+    let file = memory.image(&system.path.with_file_name(&module.name))?;
     verify_loaded_image(memory, module, PeImage::parse(file.bytes())?.image_stamp)?;
     Ok(file)
 }

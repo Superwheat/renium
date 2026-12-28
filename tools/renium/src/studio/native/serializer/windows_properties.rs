@@ -677,8 +677,9 @@ pub(super) fn verified_code(
         })
         .context("Property function is outside Studio's executable section")?;
     let start = layout.text.raw_offset + offset;
-    let expected = KNOWN.keyed(&studio.path, (start, len), |image| {
-        slice(image.bytes, start, len).map(<[u8]>::to_vec)
+    let expected = KNOWN.known(&studio.path, (start, len), |_| {
+        let file = memory.image(&studio.path)?;
+        Ok(Ok(slice(file.bytes(), start, len)?.to_vec()))
     })?;
     if memory.read_vec(address, len)? != expected {
         bail!("Studio property function differs from its executable; refusing an unverified call");

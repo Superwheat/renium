@@ -130,14 +130,15 @@ fn index(path: &Path) -> Result<Arc<Index>> {
     Ok(Arc::clone(index))
 }
 
-type Known<T> = (Stamp, std::result::Result<T, String>);
+/// Or why it was not found.
+type Found<T> = std::result::Result<T, String>;
 
 /// What a search found in each executable, by what it looked at there, or why
 /// it found nothing. A build is searched once; only another file at its path
 /// is searched again.
 pub(super) struct PerBuild<T, K = ()> {
     search: &'static Location<'static>,
-    known: Mutex<BTreeMap<(PathBuf, K), Known<T>>>,
+    known: Mutex<BTreeMap<(PathBuf, K), (Stamp, Found<T>)>>,
 }
 
 impl<T: Clone + Serialize + DeserializeOwned> PerBuild<T> {
@@ -166,6 +167,17 @@ impl<T: Clone + Serialize + DeserializeOwned, K: Clone + Ord + Serialize> PerBui
         key: K,
         find: impl FnOnce(&PeImage<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.known(path, key, |key| self.find(path, key, find))
+    }
+
+    /// Remembered in this process only: for what is looked up sooner than read
+    /// from a file of its own.
+    pub(super) fn known(
+        &self,
+        path: &Path,
+        key: K,
+        look: impl FnOnce(&K) -> Result<Found<T>>,
+    ) -> Result<T> {
         let stamp = stamp(path)?;
         let key = (path.to_owned(), key);
         let known = self
@@ -177,7 +189,7 @@ impl<T: Clone + Serialize + DeserializeOwned, K: Clone + Ord + Serialize> PerBui
         let found = match known {
             Some(found) => found,
             None => {
-                let found = self.find(path, &key.1, find)?;
+                let found = look(&key.1)?;
                 self.known
                     .lock_recover()
                     .insert(key, (stamp, found.clone()));
@@ -192,7 +204,7 @@ impl<T: Clone + Serialize + DeserializeOwned, K: Clone + Ord + Serialize> PerBui
         path: &Path,
         key: &K,
         find: impl FnOnce(&PeImage<'_>) -> Result<T>,
-    ) -> Result<std::result::Result<T, String>> {
+    ) -> Result<Found<T>> {
         let kept = Kept::new(path, &(self.search.file(), self.search.line(), key));
         if let Some(found) = kept.as_ref().and_then(Kept::read) {
             return Ok(Ok(found));
