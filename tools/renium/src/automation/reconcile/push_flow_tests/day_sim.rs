@@ -453,7 +453,7 @@ fn take_push(
     for write in &changes.settings_writes {
         written.insert(
             write.path.clone(),
-            decode_settings_bytecode(&write.store_bytes()?)?,
+            decode_settings_bytecode(write.store_bytes()?)?,
         );
     }
     let sources = (changes.source_changes.iter())
@@ -1866,12 +1866,18 @@ impl<'a> Day<'a> {
                     "pl{of_one}{}",
                     if replaces { " --replace-local" } else { "" }
                 ));
-                if self.rng.below(2) == 0 {
+                let sourcemap = self.root.join("sourcemap.json");
+                let anew = self.rng.below(2) == 0;
+                if anew {
+                    // Another program makes it anew, or knows nothing of the files.
                     crate::project::sourcemap::generate_project_sourcemap(&self.root)?;
-                    let made = fs::read(self.root.join("sourcemap.json"))?;
-                    super::super::sourcemap_made_anew(&self.root, &made);
+                    let mut made: Value = serde_json::from_slice(&fs::read(&sourcemap)?)?;
+                    if kind.is_multiple_of(2) {
+                        made["children"] = json!([]);
+                    }
+                    fs::write(&sourcemap, serde_json::to_string_pretty(&made)?)?;
                 }
-                let exports = EXPORTS.with(Cell::get);
+                let (exports, captures) = (EXPORTS.with(Cell::get), capture_requests());
                 let (answer, _) = crate::automation::runtime::pull_into_files(
                     self.context,
                     &json!({"replaceLocal": replaces, "services": one.into_iter().collect::<Vec<_>>()}),
@@ -1882,6 +1888,19 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
+                    // A capture of this model brings no sourcemap, and one with
+                    // what Studio moved tells of no edit beside it.
+                    if anew && captures == capture_requests() && !(unsent && wrote) {
+                        let left = fs::read(&sourcemap)?;
+                        let made = crate::project::sourcemap::follow_the_files(&self.root)?;
+                        let made = made.context("the files make no sourcemap")?;
+                        let [left, made] = [left, made]
+                            .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
+                        anyhow::ensure!(
+                            left == made,
+                            "pl left another sourcemap: {left}\nand not {made}"
+                        );
+                    }
                     for (count, reached) in WITHOUT_A_CAPTURE.iter().zip([unsent, !unsent, wrote]) {
                         count.fetch_add(reached.into(), std::sync::atomic::Ordering::Relaxed);
                     }

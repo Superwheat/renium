@@ -64,8 +64,8 @@ pub(crate) enum UnkeptValues {
     Known(Known),
     /// As changes of Studio.
     Changed,
-    /// As changes of Studio, which the files go over with all it has beside
-    /// them.
+    /// As changes of Studio, which the files go over with the mapped folders
+    /// that have another name there.
     Replaced,
     /// As the files have them, which were just sent: those of `sent`, and
     /// the project's own beside them. Each is `found` with its file.

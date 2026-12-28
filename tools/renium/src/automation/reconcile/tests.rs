@@ -850,12 +850,11 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                 }
                 let hash = existed.then(|| Sha256::digest(&bytes).into());
                 let writes = |document: &SettingsBytecode| EditorChangeSet {
-                    settings_writes: vec![EditorSettingsWrite {
-                        path: stage.join(relative),
-                        expected_hash: hash,
-                        document: document.clone().into(),
-                        encoded: None,
-                    }],
+                    settings_writes: vec![EditorSettingsWrite::whole(
+                        stage.join(relative),
+                        hash,
+                        document.clone().into(),
+                    )],
                     ..Default::default()
                 };
                 let mut changes = writes(&written);

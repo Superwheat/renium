@@ -283,7 +283,7 @@ mod tests {
             peer.join().unwrap();
             let writes = changes.settings_writes.iter().map(|write| {
                 let store =
-                    crate::settings::bytecode::decode_settings_bytecode(&write.store_bytes()?)?;
+                    crate::settings::bytecode::decode_settings_bytecode(write.store_bytes()?)?;
                 Ok((
                     write.path.starts_with(&stage),
                     store.instances[1].properties["Steer"] == 1,

@@ -111,26 +111,26 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
 /// A folder that a project around this one maps has its store in it, where
 /// that project keeps it, unless this project alone has one of it.
 fn keep_stores_of_outer(layout: &mut StoreLayout) {
-    let loaded = &layout.loaded;
-    let in_folder = |source: &Path| source.join(SERVICE_SETTINGS_FILE_NAME);
-    let is_outer = |outer: &StoreLayout| {
-        outer.project != layout.project
-            && layout.project.starts_with(&outer.project)
-            && super::config::maps_project(&outer.loaded, &loaded.path)
-    };
-    let layouts = LAYOUTS.get_or_init(Default::default);
-    let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
-    if layouts.values().any(is_outer)
-        || (layout.mapped.iter()).any(|(source, _)| in_folder(source).is_file())
-            && super::config::is_mapped_from_around(loaded)
-    {
-        for (source, store) in &mut layout.mapped {
-            let held = in_folder(source);
-            if held.is_file() || !store.is_file() {
-                *store = held;
-            }
+    if layout.mapped.is_empty() || !super::config::is_mapped_from_around(&layout.loaded) {
+        return;
+    }
+    for (source, store) in &mut layout.mapped {
+        let held = source.join(SERVICE_SETTINGS_FILE_NAME);
+        if held.is_file() || !store.is_file() {
+            *store = held;
         }
     }
+}
+
+/// Whether a loaded project maps the folder of the project file at `path`.
+pub(crate) fn is_mapped_library(path: &Path) -> bool {
+    let path = absolutize_for_daemon(path);
+    LAYOUTS.get().is_some_and(|layouts| {
+        let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
+        layouts.values().any(|outer| {
+            path.starts_with(&outer.project) && super::config::maps_project(&outer.loaded, &path)
+        })
+    })
 }
 
 /// Whether `prepare` last took in this project file for the folder it is in.
@@ -810,10 +810,12 @@ mod tests {
                 for (store, _) in &stores {
                     fs::write(store, "held")?;
                 }
+                // Its files belong to the project a command runs for.
                 if outer_first {
                     config::load_project(Some(&project), None)?;
+                    assert_eq!(alone()?.root, root);
                 }
-                assert_eq!(alone()?.root, library);
+                assert_eq!(config::load_project(None, Some(&library))?.root, library);
                 for (store, folder) in &stores {
                     assert_eq!(fs::read(store)?, b"held", "{lib} {outer_first}");
                     assert_eq!(settings_path(folder).as_ref(), Some(store));
@@ -829,7 +831,7 @@ mod tests {
         let own = stores.map(|(_, folder)| settings_path(&folder));
         write(&project, maps("src/lib"))?;
         config::load_project(Some(&project), None)?;
-        config::load_project(None, Some(&library.join("src")))?;
+        config::load_project(None, Some(&library))?;
         for (path, folder) in own.iter().zip(["src", "src/Sub"]) {
             let path = path.as_ref().context("The library maps the folder")?;
             assert!(path.starts_with(library.join("instances")) && path.is_file());

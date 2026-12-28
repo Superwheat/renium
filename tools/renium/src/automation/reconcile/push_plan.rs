@@ -477,7 +477,7 @@ pub(crate) fn redirect_staged_settings_writes(
         };
         write.path = destination;
         write.expected_hash = expected_hash;
-        let mut store = write.store_bytes()?.into_owned();
+        let mut store = write.store_bytes()?.to_vec();
         let is_kept = kept_stores.contains(&relative);
         let files = expected_project.and_then(|project| project.entries.get(&relative));
         if let Some(merged) = merged.filter(|_| is_kept) {
@@ -488,7 +488,7 @@ pub(crate) fn redirect_staged_settings_writes(
             };
             let took = (&*relative, Took::PUSH);
             store = super::common_state::studio_store_after(files, [staged, &store], took)?;
-            write.encoded = Some(store.clone());
+            write.take_store(store.clone());
         }
         let store = SnapshotEntry::file(store);
         if files == Some(&store) {

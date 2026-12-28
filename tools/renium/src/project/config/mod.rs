@@ -60,8 +60,8 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in, own_files,
-    projection_source_owner_paths, rewrite_staged_stores, services_of_source, stage_some,
-    stage_to_read,
+    projection_source_owner_paths, rewrite_staged_stores, services_of_source, services_of_sources,
+    stage_pushed, stage_some, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -74,6 +74,8 @@ pub use projection::{
     project_structural_store_path, stage_one_service, stage_project, stage_project_cached,
     staged_target_is_declarative, unbuilt_sources_note,
 };
+#[cfg(test)]
+pub(crate) use syncback::parts_of_mapped;
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
     stage_adapter_syncback_projection, watch_adapters,
@@ -105,6 +107,9 @@ struct ProjectionInputs {
 enum ProjectionInputStamp {
     Directory,
     File(u64, Option<SystemTime>),
+    /// The digest of what the file holds: of one that is written anew for each
+    /// push its times say nothing.
+    Holds([u8; 32]),
 }
 static PROJECTION_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectionCacheEntry>>> = OnceLock::new();
 
@@ -961,6 +966,8 @@ pub struct ProjectionStage {
     /// How many files each service had as `dated` found them; none of a stage
     /// that is not written back.
     dated: BTreeMap<String, usize>,
+    /// Where the copy is kept for the next stage.
+    kept: Option<ProjectionCacheEntry>,
 }
 
 /// What staging a service found, beside what it wrote into the copy.
@@ -986,6 +993,26 @@ struct StageRecord {
     documents: BTreeMap<PathBuf, SettingsBytecode>,
 }
 
+impl StageRecord {
+    /// Has the record name the files of the project at `from` in the one at
+    /// `to`, which has the same.
+    fn move_files(&mut self, from: &Path, to: &Path) {
+        let moved = |file: &Path| file.strip_prefix(from).ok().map(|below| to.join(below));
+        let files = (self.transforms.iter_mut().map(|made| &mut made.source))
+            .chain(self.sidecars.iter_mut().map(|owner| &mut owner.file))
+            .chain(&mut self.orphans)
+            .chain(self.identities.values_mut().map(|held| &mut held.source));
+        for file in files {
+            if let Some(now) = moved(file) {
+                *file = now;
+            }
+        }
+        self.stores = (std::mem::take(&mut self.stores).into_iter())
+            .map(|(store, digest)| (moved(&store).unwrap_or(store), digest))
+            .collect();
+    }
+}
+
 /// The folder of a staged copy, there until the last stage in it ends.
 struct StageRoot(PathBuf);
 
@@ -995,10 +1022,15 @@ static STAGED_PROJECTS: Mutex<BTreeMap<OsString, PathBuf>> = Mutex::new(BTreeMap
 
 impl StageRoot {
     fn of(loaded: &LoadedProject, folder: PathBuf) -> Self {
-        let name = folder.file_name().unwrap_or_default().to_os_string();
+        let copy = Self(folder);
+        copy.is_now_of(loaded);
+        copy
+    }
+
+    fn is_now_of(&self, loaded: &LoadedProject) {
+        let name = self.0.file_name().unwrap_or_default().to_os_string();
         let mut projects = STAGED_PROJECTS.lock_recover();
         projects.insert(name, loaded.path.clone());
-        Self(folder)
     }
 }
 
@@ -1038,6 +1070,8 @@ struct ProjectionIdentity {
 
 struct CachedProjection {
     copy: Arc<StageRoot>,
+    /// The folder of the project that the records name their files in.
+    root: PathBuf,
     project_hash: String,
     inputs: Arc<ProjectionInputs>,
     services: BTreeMap<String, Arc<StageRecord>>,
@@ -1051,11 +1085,23 @@ impl ProjectionStage {
             services,
             own: HashMap::new(),
             dated: BTreeMap::new(),
+            kept: None,
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// What the staging noted of each service.
+    #[cfg(test)]
+    pub(crate) fn records(&self) -> Value {
+        let mut records = serde_json::to_value(&self.services).unwrap();
+        for record in records.as_object_mut().unwrap().values_mut() {
+            let adopted = record["adopted"].as_array_mut().unwrap();
+            adopted.sort_by_key(Value::to_string);
+        }
+        records
     }
 
     pub(crate) fn stores(&self) -> ServiceFolders<'_> {
@@ -3162,12 +3208,15 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
 
 /// Whether `outer` syncs the folder of the project file at `path`.
 pub(crate) fn maps_project(outer: &LoadedProject, path: &Path) -> bool {
+    if outer.path == path {
+        return false;
+    }
     let source = absolute_path(&outer.root.join(&outer.project.source_root));
     let of_service = (path.strip_prefix(source).ok())
         .and_then(|inside| inside.iter().next()?.to_str())
         .is_some_and(crate::rbx::model::is_service_class);
     let mut sources = projection_source_owner_paths(outer).into_iter();
-    outer.path != path && (of_service || sources.any(|source| path.starts_with(source)))
+    of_service || sources.any(|source| path.starts_with(source))
 }
 
 /// Whether a project in a folder around `loaded` maps it.
@@ -3327,7 +3376,8 @@ fn try_resolve_project_path_for_place(
     let named_root = named_root.map(real);
     let user_stands_here = start.is_none_or(Path::is_relative) || named_root.is_some();
     let start = resolution_start(start)?;
-    let start_dir = if start.is_file() {
+    let is_file = start.is_file();
+    let start_dir = if is_file {
         start
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -3342,9 +3392,17 @@ fn try_resolve_project_path_for_place(
     {
         return project_file_in_place(&place.root).map(Some);
     }
+    // A file in a library belongs to the project of the command that maps it.
+    let project = crate::app::context::project_override().map(|project| real(&project));
+    let of_library = |found: &PathBuf, folder: &Path| {
+        (is_file || *folder != *start_dir)
+            && project.as_ref() != Some(&real(found))
+            && super::storage::is_mapped_library(found)
+    };
     let mut current = start_dir.clone();
     loop {
-        let found = project_file_in(&current, &start_dir, place, user_stands_here)?;
+        let found = project_file_in(&current, &start_dir, place, user_stands_here)?
+            .filter(|found| !of_library(found, &current));
         if found.is_some()
             || named_root.as_deref() == Some(real(&current).as_path())
             || !current.pop()

@@ -595,7 +595,7 @@ fn copies_beside<'a>(
                 path: PathBuf::new(),
                 kind: UnheldKind::Changed,
                 note: Some(format!(
-                    "Studio has {} {count} times, and {} goes into the first. Give each copy a name of its own to have it in the files too.",
+                    "Studio has {} {count} times, and {} goes into the first. Give each copy a name of its own to have it in the files too, or delete it in Studio.",
                     target.join("."),
                     path_slash(source.strip_prefix(&loaded.root).unwrap_or(source))
                 )),
@@ -1120,6 +1120,21 @@ pub(crate) fn projected_settings_writes(
     Ok(stores)
 }
 
+/// The stores of the service `document` where the project maps the instance at
+/// `target` to one of its own: the service's, and that one.
+#[cfg(test)]
+pub(crate) fn parts_of_mapped(
+    mut document: SettingsBytecode,
+    target: &[String],
+) -> Result<[SettingsBytecode; 2]> {
+    canonicalize_projection_references(&mut document)?;
+    let mapped = [ProjectTarget::from_parts(target.to_vec(), Vec::new())];
+    Ok([
+        extract_projection_document(&document, &target[..1], &mapped, None)?,
+        extract_projection_document(&document, target, &[], None)?,
+    ])
+}
+
 /// What one source of the project holds of a composed service.
 struct ReversePart {
     place: ProjectPlace,
@@ -1295,18 +1310,11 @@ fn plan_composed_services(
     .chain((made.stage.transforms()).map(|made| (made.target.clone(), &*made.source)))
     .chain(adapters.map(|adapter| (adapter.target.segments(), &*adapter.source)));
     let places = lookups(&made.services);
-    let replaced = matches!(unkept, UnkeptValues::Replaced);
     let mut apart = copies_beside(loaded, makes, &places, &studio, plan);
     let composed = (&made.services, &places, last_sync);
-    apart.extend(settle_owners(
-        loaded,
-        &mut owners,
-        composed,
-        &mut studio,
-        plan,
-    )?);
-    if replaced {
-        apart.clear();
+    let elsewhere = settle_owners(loaded, &mut owners, composed, &mut studio, plan)?;
+    if !matches!(unkept, UnkeptValues::Replaced) {
+        apart.extend(elsewhere);
     }
     drop(places);
     tell_one_way_adapters(loaded, &made.services, &studio, plan)?;

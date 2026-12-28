@@ -4112,6 +4112,9 @@ pub(super) struct StudioChangeStateArgs {
     pub(super) event_wait_seconds: Option<f64>,
     #[arg(help = "Bind tracking to the current project context", long)]
     pub(super) context_bound: bool,
+    /// What the request does with the claim on Live Sync of the place.
+    #[arg(skip)]
+    pub(super) live_sync_lock: Option<&'static str>,
 }
 
 impl From<LiveStartArgs> for StudioChangeStateArgs {
@@ -4132,6 +4135,7 @@ impl From<LiveStartArgs> for StudioChangeStateArgs {
             suppress_seconds: None,
             event_wait_seconds: None,
             context_bound: false,
+            live_sync_lock: None,
         }
     }
 }

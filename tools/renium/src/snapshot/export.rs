@@ -7280,6 +7280,37 @@ mod publication_tests {
         Ok(())
     }
 
+    /// Whether what Studio has at another name than the kit's counts only for
+    /// files that go over Studio.
+    fn assert_goes_with_the_files(
+        capture: &dyn Fn(UnkeptValues) -> Result<ExportProjectStage>,
+    ) -> Result<()> {
+        for (unkept, taken) in [
+            (UnkeptValues::Changed, false),
+            (UnkeptValues::Replaced, true),
+        ] {
+            let store = "instances/ServerScriptService.renium";
+            let store = SettingsBytecode::read_file(&capture(unkept)?.project_root.join(store))?;
+            let mut held = store.instances.iter();
+            assert_eq!(held.any(|row| row.name == "Old"), taken);
+        }
+        Ok(())
+    }
+
+    fn assert_metadata_gives_nothing(stage: &ExportProjectStage) -> Result<()> {
+        let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
+        assert_eq!(side, b"{}");
+        // What a metadata file gave a script that is gone is no change
+        // of Studio.
+        let store = "instances/ServerScriptService/Kit.renium";
+        let store = SettingsBytecode::read_file(&stage.project_root.join(store))?;
+        for script in ["Main", "init.story"] {
+            let held = store.instances.iter().find(|row| row.name == script);
+            assert!(held.unwrap().attributes.is_empty(), "{script}");
+        }
+        Ok(())
+    }
+
     /// A pull of a project whose files describe instances, each row with what
     /// Studio changed and what the files did since the last sync.
     #[test]
@@ -7368,7 +7399,7 @@ mod publication_tests {
                 &[],
                 &[("src/kit/Note.txt", Some("new"))],
                 Some(
-                    "Studio has ServerScriptService.Kit 2 times, and src/kit goes into the first. Give each copy a name of its own to have it in the files too. Studio has ServerScriptService.Kit.Note 2 times, and src/kit/Note.txt goes into the first. Give each copy a name of its own to have it in the files too. Studio has ServerScriptService.Rate 2 times, and data/rate.json goes into the first. Give each copy a name of its own to have it in the files too.",
+                    "Studio has ServerScriptService.Kit 2 times, and src/kit goes into the first. Give each copy a name of its own to have it in the files too, or delete it in Studio. Studio has ServerScriptService.Kit.Note 2 times, and src/kit/Note.txt goes into the first. Give each copy a name of its own to have it in the files too, or delete it in Studio. Studio has ServerScriptService.Rate 2 times, and data/rate.json goes into the first. Give each copy a name of its own to have it in the files too, or delete it in Studio.",
                 ),
             ),
             (
@@ -7421,6 +7452,19 @@ mod publication_tests {
                     ("src/kit/init.meta.json", Some(META)),
                 ],
                 None,
+            ),
+            (
+                "the mapped folder renamed in Studio",
+                |studio, folder| {
+                    let kit = studio.instances.iter_mut().find(|row| row.name == "Kit");
+                    kit.unwrap().name = "Old".into();
+                    fs::rename(folder.join("Kit"), folder.join("Old")).unwrap();
+                },
+                &[],
+                &[("src/kit/Main.luau", Some("return 1\n"))],
+                Some(
+                    "Studio has ServerScriptService.Kit as ServerScriptService.Old, and renium.project.jsonc maps src/kit into it. Rename it in renium.project.jsonc too, or make ServerScriptService.Kit again with `rbx ps src/kit --replace-studio`.",
+                ),
             ),
             (
                 "the mapped folder removed in Studio",
@@ -7685,28 +7729,13 @@ mod publication_tests {
             let gone = (stage.unheld().into_iter()).find_map(|unheld| {
                 (unheld.kind == config::UnheldKind::Gone).then_some(unheld.path)
             });
-            let removed = *case == "the mapped folder removed in Studio";
+            let removed = case.starts_with("the mapped folder");
             assert_eq!(gone, removed.then(|| "src/kit".into()), "{case}");
             if *case == "edited files, Studio unchanged" {
-                let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
-                assert_eq!(side, b"{}", "{case}");
-                // What a metadata file gave a script that is gone is no change
-                // of Studio.
-                let store = "instances/ServerScriptService/Kit.renium";
-                let store = SettingsBytecode::read_file(&stage.project_root.join(store))?;
-                for script in ["Main", "init.story"] {
-                    let held = store.instances.iter().find(|row| row.name == script);
-                    assert!(held.unwrap().attributes.is_empty(), "{script}");
-                }
+                assert_metadata_gives_nothing(&stage)?;
             }
-            if *case == "copied in Studio" {
-                // Files that go over Studio take the copies from it.
-                let stage = capture(Mutex::new(UnkeptValues::Replaced), Some(&files))?;
-                let store = stage
-                    .project_root
-                    .join("instances/ServerScriptService.renium");
-                let mut held = SettingsBytecode::read_file(&store)?.instances.into_iter();
-                assert!(held.any(|row| row.name == "Kit"));
+            if *case == "the mapped folder renamed in Studio" {
+                assert_goes_with_the_files(&|unkept| capture(Mutex::new(unkept), Some(&files)))?;
             }
             let mut published = stage.publish(root, false)?;
             let contested = match *case {
