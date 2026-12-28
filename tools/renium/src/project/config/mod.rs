@@ -44,6 +44,7 @@ mod validation;
 mod write_back;
 
 use crate::system::LockRecover;
+use crate::system::contents::Looks;
 use crate::system::listing::{held_once, is_private};
 use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
@@ -3189,7 +3190,7 @@ pub(crate) fn rojo_left_out(source: &Path) -> Result<Vec<String>> {
             }
         }
     }
-    let project = rojo_project_value(source)?;
+    let project = rojo_project_value(read_jsonc(source)?)?;
     let mut fields = Vec::new();
     for (name, value) in project.as_object().into_iter().flatten() {
         match name.as_str() {
@@ -3276,7 +3277,7 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
         return Ok(None);
     };
     let path = absolute_path(&path);
-    let mut project = load_project_schema(&path, convert_rojo_project)?;
+    let mut project = load_project_schema(&path, convert_rojo_game)?;
     project.keep_services_apart();
     let root = path
         .parent()
@@ -3288,7 +3289,7 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
 }
 
 /// A file or folder that a project maps, or a library in it does.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct MappedPart {
     pub(crate) target: Vec<String>,
     /// How many names of the target lead to the library.
@@ -3296,52 +3297,74 @@ pub(crate) struct MappedPart {
     /// The folder of the project file that names the source.
     pub(crate) root: PathBuf,
     pub(crate) source: PathBuf,
+    /// Whether the source is a folder, or would be one once it is there.
+    pub(crate) is_folder: bool,
 }
 
-/// What a project maps. For a library, which has a project file of its own, it
-/// is what that one maps.
-pub(crate) fn mapped_parts(loaded: &LoadedProject) -> Result<Vec<MappedPart>> {
-    let own = |project: &ReniumProject, target: &[String], root: &Path| {
-        let nodes = project_tree_nodes(&project.tree).into_iter();
-        let nodes = nodes.filter_map(|(target, node)| Some((target, node.path?)));
-        let mounts = project.mounts.iter();
-        let mounts = mounts.map(|mount| (mount.target.segments(), mount.source.clone()));
-        let named = |(inside, source): (Vec<_>, _)| MappedPart {
-            target: [target, &inside].concat(),
-            above: target.len(),
-            root: root.to_path_buf(),
-            source,
-        };
-        nodes.chain(mounts).map(named).collect::<Vec<_>>()
+/// What the file of a project itself maps, and whether a folder there can be a
+/// library, which has a project file of its own.
+#[derive(Default, PartialEq)]
+pub(crate) struct OwnParts {
+    parts: Vec<MappedPart>,
+    nests: bool,
+}
+
+pub(crate) fn own_parts(loaded: &LoadedProject) -> Result<OwnParts> {
+    Ok(OwnParts {
+        parts: parts_of(&loaded.project, &[], &loaded.root),
+        nests: maps_folder_projects(loaded)?,
+    })
+}
+
+fn parts_of(project: &ReniumProject, target: &[String], root: &Path) -> Vec<MappedPart> {
+    let nodes = project_tree_nodes(&project.tree).into_iter();
+    let nodes = nodes.filter_map(|(target, node)| Some((target, node.path?)));
+    let mounts = project.mounts.iter();
+    let mounts = mounts.map(|mount| (mount.target.segments(), mount.source.clone()));
+    let named = |(inside, source): (Vec<_>, _)| MappedPart {
+        target: [target, &inside].concat(),
+        above: target.len(),
+        root: root.to_path_buf(),
+        source,
+        is_folder: false,
     };
-    let nests = maps_folder_projects(loaded)?;
-    let mut sources = own(&loaded.project, &[], &loaded.root);
+    nodes.chain(mounts).map(named).collect()
+}
+
+/// What a project maps, for a library what that one maps, which stays the same
+/// while the `looks` stand.
+pub(crate) fn mapped_parts(own: &OwnParts, looks: &mut Looks) -> Vec<MappedPart> {
+    let mut sources = own.parts.clone();
     let (mut next, mut read) = (0, HashSet::new());
     while let Some(mapped) = sources.get(next).cloned() {
         next += 1;
         let source = mapped.root.join(&mapped.source);
-        let file = match default_project_in(&source) {
-            Some(file) if nests => file,
-            None if is_nested_project_path(&source) && source.is_file() => source,
-            _ => continue,
+        let is_folder = looks.at(&source);
+        sources[next - 1].is_folder = is_folder.unwrap_or_else(|| source.extension().is_none());
+        let file = match is_folder {
+            Some(true) if own.nests => default_project_in(&source),
+            Some(false) => Some(source).filter(|source| is_nested_project_path(source)),
+            _ => None,
         };
+        let Some(file) = file else { continue };
+        looks.at(&file);
         // What is wrong with it is told where the project is put together.
         let library = load_project_schema(&file, convert_rojo_instance).ok();
         let library = library.filter(|it| it.root.class_name.as_deref() != Some("DataModel"));
         if let (Some(library), Some(root)) = (library, file.parent())
             && read.insert(file.clone())
         {
-            let mut inside = own(&library, &mapped.target, root);
+            let mut inside = parts_of(&library, &mapped.target, root);
             inside.retain(|it| validate_relative_portable_path(&it.source, "").is_ok());
             sources.append(&mut inside);
-            if root.join(&library.source_root).is_dir() {
+            if looks.at(&root.join(&library.source_root)) == Some(true) {
                 next -= 1;
                 sources[next].root = root.to_path_buf();
                 sources[next].source = library.source_root;
             }
         }
     }
-    Ok(sources)
+    sources
 }
 
 /// Whether `outer` syncs the folder of the project file at `path`.
@@ -3350,18 +3373,17 @@ pub(crate) fn maps_project(outer: &LoadedProject, path: &Path) -> bool {
         return false;
     }
     let source = absolute_path(&outer.root.join(&outer.project.source_root));
-    let of_service = (path.strip_prefix(source).ok())
-        .and_then(|inside| inside.iter().next()?.to_str())
-        .is_some_and(crate::rbx::model::is_service_class);
-    let mut sources = projection_source_owner_paths(outer).into_iter();
-    of_service || sources.any(|source| path.starts_with(source))
+    let inside = path.strip_prefix(source).ok();
+    let service = inside.and_then(|inside| inside.iter().next()?.to_str());
+    (projection::source_paths(outer).iter()).any(|source| path.starts_with(source))
+        || service.is_some_and(crate::rbx::model::is_service_class)
 }
 
 /// Whether a project in a folder around `loaded` maps it.
 pub(crate) fn is_mapped_from_around(loaded: &LoadedProject) -> bool {
     loaded.root.ancestors().skip(1).any(|folder| {
         let outer = own_project_file(folder).ok().flatten().and_then(|path| {
-            let project = load_project_schema(&path, convert_rojo_project).ok()?;
+            let project = load_project_schema(&path, convert_rojo_game).ok()?;
             Some(LoadedProject::new(path, folder.to_path_buf(), project))
         });
         outer.is_some_and(|outer| maps_project(&outer, &loaded.path))
@@ -3381,17 +3403,14 @@ pub(crate) fn load_nested_project(path: &Path) -> Result<LoadedProject> {
 
 fn load_project_schema(
     path: &Path,
-    convert_rojo: fn(&Path) -> Result<ReniumProject>,
+    convert_rojo: fn(&Path, Value) -> Result<ReniumProject>,
 ) -> Result<ReniumProject> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let value =
-        parse_jsonc_value(&text).with_context(|| format!("Invalid JSONC in {}", path.display()))?;
+    let value = read_jsonc(path)?;
     let project = if value.get("schemaVersion").is_some() {
         serde_json::from_value(value)
             .with_context(|| format!("Invalid Renium project schema in {}", path.display()))?
     } else {
-        convert_rojo(path)
+        convert_rojo(path, value)
             .with_context(|| format!("Invalid Rojo project schema in {}", path.display()))?
     };
     Ok(project)
@@ -4017,10 +4036,13 @@ fn filter_matches(
         || rule.id.is_some())
 }
 
-fn rojo_project_value(path: &Path) -> Result<Value> {
+fn read_jsonc(path: &Path) -> Result<Value> {
     let text =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let value = parse_jsonc_value(&text)?;
+    parse_jsonc_value(&text).with_context(|| format!("Invalid JSONC in {}", path.display()))
+}
+
+fn rojo_project_value(value: Value) -> Result<Value> {
     if !value.is_object() {
         bail!("Rojo project root must be an object");
     }
@@ -4034,7 +4056,11 @@ fn rojo_project_value(path: &Path) -> Result<Value> {
 /// instead, as a library does, is a game with that instance in
 /// ReplicatedStorage, and builds the instance alone.
 pub(crate) fn convert_rojo_project(path: &Path) -> Result<ReniumProject> {
-    let mut value = rojo_project_value(path)?;
+    convert_rojo_game(path, read_jsonc(path)?)
+}
+
+fn convert_rojo_game(path: &Path, value: Value) -> Result<ReniumProject> {
+    let mut value = rojo_project_value(value)?;
     let class_name = value["tree"].get("$className").and_then(Value::as_str);
     let describes_a_game = class_name.map_or_else(
         || value["tree"].get("$path").is_none(),
@@ -4056,8 +4082,8 @@ pub(crate) fn convert_rojo_project(path: &Path) -> Result<ReniumProject> {
     Ok(project)
 }
 
-fn convert_rojo_instance(path: &Path) -> Result<ReniumProject> {
-    convert_rojo_value(path, &rojo_project_value(path)?)
+fn convert_rojo_instance(path: &Path, value: Value) -> Result<ReniumProject> {
+    convert_rojo_value(path, &rojo_project_value(value)?)
 }
 
 fn folder_name(folder: Option<&Path>) -> String {
@@ -5283,7 +5309,7 @@ mod tests {
             let path = try_resolve_project_path_for_place(None, Some(start), selector, None)
                 .map_err(|error| format!("{error:#}"))?;
             Ok::<_, String>(path.map(|path| {
-                load_project_schema(&path, convert_rojo_project)
+                load_project_schema(&path, convert_rojo_game)
                     .unwrap()
                     .name
                     .unwrap()
