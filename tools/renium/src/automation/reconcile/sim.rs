@@ -3130,6 +3130,7 @@ fn mapped_pull(
     let held = with_unique_ids(&held)?;
     let places = [&target[..1], target].map(|target| config::ToldPlace {
         target: target.to_vec(),
+        with_values: target.len() == 1,
         with_below: false,
         ignores_unknown: false,
     });

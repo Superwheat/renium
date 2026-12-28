@@ -1372,7 +1372,9 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, "{}").unwrap();
         }
-        let project = json!({"schemaVersion": 1, "tree": {SERVICE: tree}});
+        let note = format!("{SERVICE}/*.txt");
+        let rules = json!([{"pattern": note, "suffix": ".txt", "use": "txt"}]);
+        let project = json!({"schemaVersion": 1, "tree": {SERVICE: tree}, "syncRules": rules});
         fs::write(root.join("renium.project.jsonc"), project.to_string()).unwrap();
         let mut entry = touched("one", path, &["Value"]);
         entry.kind = kind.into();
@@ -1392,7 +1394,9 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
     let (at, below) = ([SERVICE, "Shared"], [SERVICE, "Shared", "Main"]);
     assert!(told(&folder, &script, (&below, "values")));
     assert!(told(&folder, &script, (&[SERVICE, "Other"], "values")));
-    assert!(!told(&folder, &script, (&at, "values")));
+    assert!(told(&folder, &script, (&at, "values")));
+    let more = json!({"Shared": {"$path": "code/shared", "$attributes": {"Level": 1}}});
+    assert!(!told(&more, &script, (&at, "values")));
     assert!(told(&folder, &script, (&below, "subtree")));
     assert!(!told(&folder, &script, (&at, "subtree")));
     assert!(told(&folder, &script, (&[SERVICE], "gone")));
@@ -1412,6 +1416,9 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
     assert!(told(&values, &[], (&[SERVICE, "Other"], "subtree")));
     assert!(told(&values, &[], (&[SERVICE], "children")));
     assert!(!told(&values, &[], (&[SERVICE], "values")));
+    let note = ["src/ReplicatedStorage/Note.txt"];
+    assert!(!told(&values, &note, (&[SERVICE, "Note"], "values")));
+    assert!(told(&values, &note, (&[SERVICE, "Other"], "values")));
     let beside = json!({"$ignoreUnknownInstances": true});
     assert!(told(&beside, &[], (&[SERVICE, "Other"], "values")));
     assert!(!told(&beside, &[], (&[SERVICE, "Other"], "subtree")));
@@ -1453,7 +1460,8 @@ fn a_service_of_a_converted_project_is_pulled_by_what_its_files_tell() {
     }
     for (path, kind, told) in [
         ("", "children", true),
-        ("Shared", "values", false),
+        ("", "values", false),
+        ("Shared", "values", true),
         ("Shared", "subtree", false),
         ("Shared.New", "subtree", true),
         ("Shared.Main", "values", true),
@@ -1467,7 +1475,7 @@ fn a_service_of_a_converted_project_is_pulled_by_what_its_files_tell() {
         ("Shared.Kit", "values", false),
         ("Shared.Kit.Part", "values", false),
         ("Shared.Kit.New", "subtree", false),
-        ("Lib", "values", false),
+        ("Lib", "values", true),
         ("Lib", "subtree", false),
         ("Lib.New", "subtree", true),
         ("Lib.Main", "values", true),
@@ -1496,6 +1504,62 @@ fn a_service_of_a_converted_project_is_pulled_by_what_its_files_tell() {
         assert_eq!(moved.touched[SERVICE].is_some(), told, "{path} {kind}");
     }
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_store_that_loses_what_a_file_tells_of_is_not_taken() {
+    let held = |rows: &[(&str, Option<usize>)]| {
+        let row = |(name, parent): &(&str, Option<usize>)| {
+            row(
+                &format!("{name} {parent:?}"),
+                name,
+                "Folder",
+                *parent,
+                json!({}),
+            )
+        };
+        settings_document(rows.iter().map(row).collect())
+    };
+    let kit = [
+        ("Shared", None),
+        ("Kit", Some(0)),
+        ("Told", Some(1)),
+        ("Other", Some(0)),
+    ];
+    let loses = |told: &str, now: &[(&str, Option<usize>)]| {
+        let mut target = vec!["ReplicatedStorage".to_string()];
+        target.extend(told.split('.').map(str::to_string));
+        let told = vec![config::ToldPlace {
+            target,
+            with_values: true,
+            with_below: true,
+            ignores_unknown: false,
+        }];
+        let now = held(now);
+        let store = TouchedStore {
+            service: "ReplicatedStorage".into(),
+            path: "instances/ReplicatedStorage/Shared.renium".into(),
+            now: encoded(&now).into(),
+            restructured: Some(now),
+        };
+        loses_told(Some(&told), &encoded(&held(&kit)), &store).unwrap()
+    };
+    let without = [("Shared", None), ("Kit", Some(0)), ("Other", Some(0))];
+    assert!(!loses("Shared.Kit.Told", &kit));
+    assert!(loses("Shared.Kit.Told", &without));
+    assert!(!loses("Shared.Kit", &without));
+    assert!(!loses("Shared.Kit.File", &without));
+    assert!(!loses("Beside.Kit.Told", &without));
+    // The folder of a file that no store holds.
+    assert!(loses("Shared.Kit.File", &kit[..1]));
+    // It has another name now.
+    let renamed = [
+        ("Shared", None),
+        ("Kit", Some(0)),
+        ("New", Some(1)),
+        ("Other", Some(0)),
+    ];
+    assert!(loses("Shared.Kit.Told", &renamed));
 }
 
 #[test]

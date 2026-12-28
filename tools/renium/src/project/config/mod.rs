@@ -1003,6 +1003,9 @@ struct StageRecord {
     /// The staged stores, changed here until the service is complete.
     #[serde(skip)]
     documents: BTreeMap<PathBuf, SettingsBytecode>,
+    /// The scripts that stand in the copy already.
+    #[serde(skip)]
+    standing: HashSet<PathBuf>,
 }
 
 impl StageRecord {
@@ -1087,6 +1090,9 @@ struct CachedProjection {
     project_hash: String,
     inputs: Arc<ProjectionInputs>,
     services: BTreeMap<String, Arc<StageRecord>>,
+    /// The scripts of services to compose anew that stand in the copy as at
+    /// their sources already.
+    standing: BTreeMap<String, HashSet<PathBuf>>,
 }
 
 impl ProjectionStage {

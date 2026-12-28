@@ -293,16 +293,19 @@ impl OwnFiles {
             return Ok(None);
         }
         let mut places = Vec::new();
-        let folder = self.source_root.join(service);
-        places_of_files(loaded, &folder, &[service.to_string()], &mut places)?;
+        let of_service = self.source_root.join(service);
+        places_of_files(loaded, (&self.source_root, &of_service), &[], &mut places)?;
         places_of_project(loaded, &[], Some(service), &mut places)?;
         Ok(Some(places))
     }
 }
 
 /// An instance that something other than a store or a script tells of.
+#[derive(Clone)]
 pub(crate) struct ToldPlace {
     pub(crate) target: Vec<String>,
+    /// It tells values of that instance, which are in no store then.
+    pub(crate) with_values: bool,
     /// It tells of the instances in it as well.
     pub(crate) with_below: bool,
     /// What it does not know stays in Studio alone.
@@ -322,6 +325,7 @@ fn places_of_project(
         if wanted(&inside) {
             let mut place = ToldPlace {
                 target: [above, &inside].concat(),
+                with_values: node.path.is_none() || node_declares_more_than_a_path(&node),
                 with_below: false,
                 ignores_unknown: node.ignore_unknown_instances.unwrap_or(false),
             };
@@ -337,6 +341,7 @@ fn places_of_project(
             let is_shared = mount.ownership != MountOwnership::Exclusive;
             let mut place = ToldPlace {
                 target: [above, &inside].concat(),
+                with_values: is_shared,
                 with_below: is_shared,
                 ignores_unknown: is_shared,
             };
@@ -350,6 +355,7 @@ fn places_of_project(
         if wanted(&inside) {
             places.push(ToldPlace {
                 target: [above, &inside].concat(),
+                with_values: true,
                 with_below: true,
                 ignores_unknown: adapter.direction != AdapterDirection::ToProject,
             });
@@ -371,13 +377,16 @@ fn places_of_source(
     match &library {
         Some(library) if outermost && library.project.filters.is_empty() => {
             let root = &library.project.root;
+            place.with_values |= node_declares_more_than_a_path(root);
             place.with_below |= root.class_name.as_deref() == Some("DataModel");
             place.ignores_unknown |= root.ignore_unknown_instances.unwrap_or(false);
             let folder = absolute_path(&library.root.join(&library.project.source_root));
-            places_of_files(library, &folder, &place.target, places)?;
+            places_of_files(library, (&folder, &folder), &place.target, places)?;
             places_of_project(library, &place.target, None, places)
         }
-        None if source.is_dir() => places_of_files(loaded, &source, &place.target, places),
+        None if source.is_dir() => {
+            places_of_files(loaded, (&source, &source), &place.target, places)
+        }
         _ => {
             place.with_below = true;
             Ok(())
@@ -385,24 +394,26 @@ fn places_of_source(
     }
 }
 
-/// Those that the files in the folder `source` of the instance at `target`
-/// give, but for scripts that are what their names say.
+/// Those that the files under `below` give, but for scripts that are what
+/// their names say. It is or stands in `source`, the folder of the instance at
+/// `target`.
 fn places_of_files(
     loaded: &LoadedProject,
-    source: &Path,
+    (source, below): (&Path, &Path),
     target: &[String],
     places: &mut Vec<ToldPlace>,
 ) -> Result<()> {
-    if !source.is_dir() {
+    if !below.is_dir() {
         return Ok(());
     }
     let naming = project_script_naming(&loaded.project);
     let folder = target.iter().collect::<PathBuf>();
-    for file in Listing::of(source).all_under(source)? {
+    for file in Listing::of(below).all_under(below)? {
         let relative = file.strip_prefix(source)?;
         if is_metadata_sidecar(file) {
             places.push(ToldPlace {
                 target: metadata_sidecar_target(loaded, &folder.join(relative))?,
+                with_values: true,
                 with_below: false,
                 ignores_unknown: fs::read_to_string(file)?.contains("gnoreUnknownInstances"),
             });
@@ -426,6 +437,7 @@ fn places_of_files(
         parent.extend(name.filter(|name| name != "init"));
         places.push(ToldPlace {
             target: [target, &parent].concat(),
+            with_values: true,
             with_below: true,
             ignores_unknown: false,
         });
@@ -678,14 +690,24 @@ pub(super) fn stage_services(
     stage: &Path,
     services: BTreeSet<String>,
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
+    let services = services.into_iter();
+    let services = services.map(|service| (service, HashSet::new())).collect();
+    stage_services_over(loaded, stage, services)
+}
+
+/// `stage_services` where some of their scripts stand in the stage already.
+fn stage_services_over(
+    loaded: &LoadedProject,
+    stage: &Path,
+    services: Vec<(String, HashSet<PathBuf>)>,
+) -> Result<BTreeMap<String, Arc<StageRecord>>> {
     cache_script_naming(stage, &loaded.project);
     let root = SourceRoot::of(loaded)?;
-    let staged = |service: String| {
-        let record = stage_service(loaded, stage, &root, &service)
+    let staged = |(service, standing): (String, HashSet<PathBuf>)| {
+        let record = stage_service(loaded, stage, &root, (&service, standing))
             .with_context(|| format!("Failed to stage {service}"))?;
         Ok((service, Arc::new(record)))
     };
-    let services = services.into_iter().collect::<Vec<_>>();
     (services.into_par_iter().with_max_len(1))
         .map(|service| staged_apart(|| staged(service)))
         .collect()
@@ -698,10 +720,11 @@ fn stage_service(
     loaded: &LoadedProject,
     stage: &Path,
     root: &SourceRoot,
-    service: &str,
+    (service, standing): (&str, HashSet<PathBuf>),
 ) -> Result<StageRecord> {
     let _span = crate::app::profile::span("service composed");
     let ((), mut record) = recording_stage(|| {
+        note_stage(|record| record.standing = standing);
         let target = std::slice::from_ref(&service.to_string()).to_vec();
         let of_service = |target: &ProjectTarget| -> Result<bool> {
             Ok(target_segments(target)?.first().map(String::as_str) == Some(service))
@@ -736,6 +759,7 @@ fn stage_service(
         }
         Ok(())
     })?;
+    record.standing = HashSet::new();
     for (settings, mut document) in std::mem::take(&mut record.documents) {
         record.composed = true;
         let ((), found) = recording_stage(|| canonicalize_projection_references(&mut document))?;
@@ -887,6 +911,7 @@ impl CachedProjection {
                 project_hash,
                 inputs,
                 services: BTreeMap::new(),
+                standing: BTreeMap::new(),
             };
             Ok((kept, true))
         };
@@ -901,7 +926,8 @@ impl CachedProjection {
         let Some(mut touched) = kept.touched(loaded, &inputs, changed, changed_sources)? else {
             return fresh(inputs);
         };
-        kept.renew(loaded, touched.stale, &touched.moved)?;
+        let changed = (!touched.others).then_some(&touched.changed[..]);
+        kept.renew(loaded, touched.stale, &touched.moved, changed)?;
         touched
             .grown
             .retain(|service| kept.services.contains_key(service));
@@ -911,7 +937,7 @@ impl CachedProjection {
                 stale.insert(service);
             }
         }
-        kept.renew(loaded, stale, &[])?;
+        kept.renew(loaded, stale, &[], Some(&[]))?;
         kept.inputs = inputs;
         Ok((kept, other_files))
     }
@@ -963,6 +989,9 @@ impl CachedProjection {
                     _ => return Ok(None),
                 };
                 let text = is_text(&source) && is_text(&relative);
+                let is_store = path_extension_is(&source, &["renium"]);
+                let is_folder = is == Stands::Folder || staged == Stands::Folder;
+                touched.others |= !(text || is_store || is_folder);
                 // A project inside may have rules of its own.
                 let known = (self.services.get(service))
                     .filter(|record| {
@@ -990,6 +1019,9 @@ impl CachedProjection {
                     touched.moved.push((source.clone(), relative));
                 } else if depth > 1 || is != Stands::File && staged != Stands::File {
                     touched.stale.insert(service.to_string());
+                    if !is_store {
+                        touched.changed.push(relative);
+                    }
                 } else {
                     return Ok(None);
                 }
@@ -1000,12 +1032,14 @@ impl CachedProjection {
 
     /// Takes the `stale` services out of the copy with those that refer into
     /// them, and has the scripts and folders that `moved` stand there as they
-    /// do at their sources.
+    /// do at their sources. Of the stale ones all scripts stay but those
+    /// `changed`, unless that is not told.
     fn renew(
         &mut self,
         loaded: &LoadedProject,
         mut stale: BTreeSet<String>,
         moved: &[(PathBuf, PathBuf)],
+        changed: Option<&[PathBuf]>,
     ) -> Result<()> {
         let refers = |record: &StageRecord| !record.outward.is_disjoint(&stale);
         let refers = (self.services.iter())
@@ -1013,7 +1047,9 @@ impl CachedProjection {
             .map(|(service, _)| service.clone())
             .collect::<Vec<_>>();
         stale.extend(refers);
-        let holds = |service: &String| self.services.contains_key(service);
+        let holds = |service: &String| {
+            self.services.contains_key(service) || self.standing.contains_key(service)
+        };
         if moved.is_empty() && !stale.iter().any(holds) {
             return Ok(());
         }
@@ -1034,12 +1070,18 @@ impl CachedProjection {
             }
         }
         write_file_transaction(&writes)?;
-        for service in &stale {
-            self.services.remove(service);
-            let staged = self.copy.0.join(service);
+        for service in stale {
+            let held = self.services.remove(&service).is_some();
+            let earlier = self.standing.remove(&service).is_some();
+            let staged = self.copy.0.join(&service);
             if staged.exists() {
                 remove_cached_script_naming(&staged);
-                clear_directory(&staged, self.copy.0.parent().unwrap_or(&self.copy.0))?;
+                if let Some(changed) = changed.filter(|_| held || earlier) {
+                    let standing = scripts_left(&self.copy.0, &staged, changed)?;
+                    self.standing.insert(service, standing);
+                } else {
+                    clear_directory(&staged, self.copy.0.parent().unwrap_or(&self.copy.0))?;
+                }
             }
         }
         Ok(())
@@ -1065,11 +1107,16 @@ impl CachedProjection {
             if next.is_empty() {
                 break;
             }
-            for service in &next {
-                // What a failed command began is not there for the next one.
-                unless_gone(fs::remove_dir_all(self.copy.0.join(service)))?;
+            let mut services = Vec::with_capacity(next.len());
+            for service in next {
+                let standing = self.standing.remove(&service);
+                if standing.is_none() {
+                    // What a failed command began is not there for the next one.
+                    unless_gone(fs::remove_dir_all(self.copy.0.join(&service)))?;
+                }
+                services.push((service, standing.unwrap_or_default()));
             }
-            let staged = stage_services(loaded, &self.copy.0, next)?;
+            let staged = stage_services_over(loaded, &self.copy.0, services)?;
             next = (staged.values().flat_map(|record| &record.outward))
                 .filter(|named| !apart(named))
                 .filter(|named| validate_filesystem_instance_name(named, "service").is_ok())
@@ -1118,6 +1165,7 @@ impl CachedProjection {
         }
         take_script_namings(&copy.0, script_namings_below(&self.copy.0));
         self.copy = Arc::new(copy);
+        self.standing.clear();
         Ok(())
     }
 }
@@ -1132,6 +1180,10 @@ struct Touched {
     moved: Vec<(PathBuf, PathBuf)>,
     /// The services that get one of these which the copy lacks.
     grown: BTreeSet<String>,
+    /// The other scripts and folders that changed, by their places there.
+    changed: Vec<PathBuf>,
+    /// Files changed that are no scripts, folders or stores.
+    others: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1149,6 +1201,39 @@ impl Stands {
             Err(_) => Self::Nowhere,
         }
     }
+}
+
+/// Takes everything but its folders and scripts out of the folder `staged` of
+/// `copy`, and what stands at the places `changed` in the copy. Returns the
+/// scripts left.
+fn scripts_left(copy: &Path, staged: &Path, changed: &[PathBuf]) -> Result<HashSet<PathBuf>> {
+    let changed = (changed.iter())
+        .map(|below| copy.join(below))
+        .collect::<HashSet<_>>();
+    let mut left = HashSet::new();
+    let mut entries = walkdir::WalkDir::new(staged).into_iter();
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        let is_folder = entry.file_type().is_dir();
+        if is_folder && changed.contains(entry.path()) {
+            entries.skip_current_dir();
+            fs::remove_dir_all(entry.path())?;
+        } else if !is_folder {
+            if path_extension_is(entry.path(), &["lua", "luau"]) && !changed.contains(entry.path())
+            {
+                left.insert(entry.into_path());
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    // A folder that stands at no source was made for the files in it.
+    for path in &changed {
+        let above = path.ancestors().skip(1);
+        let _ = (above.take_while(|folder| folder.starts_with(staged)))
+            .try_for_each(|folder| fs::remove_dir(folder));
+    }
+    Ok(left)
 }
 
 /// Whether the folder of a staged service has a script or a folder that its
@@ -3018,6 +3103,9 @@ fn stage_standing(
         } else if let Some(rule) = matching_sync_rule(loaded, relative)? {
             transformed.push((file, relative, staged, rule));
         } else {
+            if note_stage(|record| record.standing.contains(&staged)) == Some(true) {
+                continue;
+            }
             if let Some(folder) = staged.parent().filter(|folder| !made.contains(*folder)) {
                 made.insert(folder.to_path_buf());
             }

@@ -186,5 +186,6 @@ pub(super) fn take(
         project_hash: project_hash.to_string(),
         inputs: Arc::new(inputs),
         services: left.services,
+        standing: BTreeMap::new(),
     })
 }
