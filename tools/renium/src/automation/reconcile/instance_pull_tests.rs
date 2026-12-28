@@ -429,21 +429,27 @@ fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
     for row in &mut reordered.instances {
         row.parent_index = row.parent_index.map(|at| at + usize::from(at >= 3));
     }
-    let store = PathBuf::from("instances/Workspace.renium");
-    let holds = |place: &SettingsBytecode| ProjectSnapshot {
-        entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
-    };
     let cases = [
         (&opened, true),
         (&reordered, true),
         (&edited, false),
         (&removed, false),
     ];
-    for (studio, is_left) in cases {
-        let mut pulled = types::Pulled::captured(&holds(studio), &holds(&files));
-        assert!(pulled.files.contains_key(&store));
-        pulled.leave_alike(&holds(&files));
-        assert_eq!(pulled.files.is_empty(), is_left);
+    // A folder that the project maps has a store of its own.
+    for store in [
+        "instances/Workspace.renium",
+        "instances/Workspace/Map.renium",
+    ] {
+        let store = PathBuf::from(store);
+        let holds = |place: &SettingsBytecode| ProjectSnapshot {
+            entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
+        };
+        for (studio, is_left) in cases {
+            let mut pulled = types::Pulled::captured(&holds(studio), &holds(&files));
+            assert!(pulled.files.contains_key(&store));
+            pulled.leave_alike(&holds(&files));
+            assert_eq!(pulled.files.is_empty(), is_left);
+        }
     }
 }
 

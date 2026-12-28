@@ -1672,6 +1672,7 @@ pub(super) fn stage_instance_stores(
         fs::write(&staged, now)?;
     }
     stage.publish_beside(paths, current);
+    stage.note_placed(written.iter().map(|store| &store.path));
     Ok(())
 }
 

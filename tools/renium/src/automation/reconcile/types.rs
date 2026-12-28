@@ -221,7 +221,7 @@ impl Pulled {
                 let (
                     Some(SnapshotEntry::File(was)),
                     Some(SnapshotEntry::File(now)),
-                    Some([service]),
+                    Some([service, ..]),
                     true,
                 ) = (
                     was,
@@ -237,7 +237,10 @@ impl Pulled {
                     Ok(Some(what)) => {
                         log_global(
                             5,
-                            format_args!("[renium] baseline: Studio had {what} in {service}"),
+                            format_args!(
+                                "[renium] baseline: Studio had {what} in {}",
+                                path.display()
+                            ),
                         );
                         false
                     }
@@ -271,7 +274,7 @@ impl Pulled {
     }
 }
 
-/// What a pull of all that Studio holds in the store of `service` changes in the
+/// What a pull of all that Studio holds in a store of `service` changes in the
 /// one of the `files`, or `None` where it leaves that as it is.
 fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
     let counts = instance_count(files).zip(instance_count(studio));
