@@ -52,8 +52,11 @@ impl MutationInput<'_> {
     }
 
     /// Writes the stores of `changes` to the project as a push does, and
-    /// returns them.
-    fn written(&self, changes: &mut EditorChangeSet) -> Result<ProjectSnapshot> {
+    /// returns them and those with values read from Studio.
+    fn written(
+        &self,
+        changes: &mut EditorChangeSet,
+    ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
         let root = self.args.link_project_root.as_deref();
         let generated = crate::automation::reconcile::redirect_staged_settings_writes(
             changes,
@@ -1124,10 +1127,7 @@ fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<
                 let mut summary = summary(true);
                 let mark = crate::editor::followers::REPORTED.to_string();
                 summary.extend(reported.then_some((mark, json!(true))));
-                Ok(StagedPushResult {
-                    generated: input.written(&mut changes)?,
-                    summary,
-                })
+                Ok(StagedPushResult::of(input.written(&mut changes)?, summary))
             }));
         });
         let mut args = fixture.push_args();
@@ -1286,7 +1286,7 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
             committed.insert("supplementalImportPendingWrites".into(), json!(33));
             committed.insert("supplementalImportPendingFields".into(), json!(pending));
             committed.insert("unsupportedProperties".into(), json!(["deferred write failed; the import committed, retry the push to write this field"]));
-            Ok(StagedPushResult { generated:ProjectSnapshot::default(), summary:committed })
+            Ok(StagedPushResult { read: HashSet::new(), generated:ProjectSnapshot::default(), summary:committed })
         })));
         let result = fixture.push(true);
         if mutation.is_empty() {
@@ -1406,6 +1406,7 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
             *slot.borrow_mut() = Some(Box::new(|_, input| {
                 assert!(input.args.pair_state.is_some());
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary: summary(false),
                 })
@@ -1725,7 +1726,7 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
                     "service":"ReplicatedStorage","settingsId":"part","className":"Part",
                     "pathSegments":["ReplicatedStorage","Part"],"pathOrdinals":[1,1],"properties":{"Transparency":0.75}
                 }]));
-                Ok(StagedPushResult { generated: ProjectSnapshot::default(), summary: committed })
+                Ok(StagedPushResult { read: HashSet::new(), generated: ProjectSnapshot::default(), summary: committed })
             })));
             let result = coordinator.reconcile_with_gate_held(&fixture.context, bridge, &mut setup);
             result.with_context(|| format!("pending reconcile remote_edit={remote_edit}"))?;
@@ -1807,6 +1808,7 @@ fn source_edit_after_the_early_reply_is_never_published_over() -> Result<()> {
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|_, _| {
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: summary(true),
             })
@@ -2095,6 +2097,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
                     .push_front(Box::new(move |_| Ok(after_push)));
             });
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: summary(true),
             })
@@ -2588,6 +2591,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             let mut summary = summary(true);
             summary.insert("nativeVerifiedServices".into(), json!(verified));
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary,
             })
@@ -3541,6 +3545,7 @@ fn settle_import(
                 committed.insert("binaryInstances".into(), json!(1));
             }
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: committed,
             })
@@ -3633,6 +3638,7 @@ fn settle_import(
                 committed.insert("fieldVerifiedServices".into(), json!(["ServerStorage"]));
                 committed.insert("verifiedPushProof".into(), json!({"test": true}));
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary: committed,
                 })
@@ -3880,7 +3886,10 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
         let (narrow, mut full) = (run(false)?, run(true)?);
         // The files are compared only where Studio says which services it
         // differs in and the push and those leave a service out.
-        let compares = narrow.asks.1 == 1 && !matches!(elsewhere, Edited | EditedUnseen | Unscoped);
+        // An import after a read of all of Studio asks for its instances first.
+        let asked = 1 + usize::from(!import.beside_kept());
+        let compares =
+            narrow.asks.1 == asked && !matches!(elsewhere, Edited | EditedUnseen | Unscoped);
         if (narrow.compared, full.compared) != (usize::from(compares), 0) {
             return Err(format!(
                 "compared the files {} times and, in full, {}",
@@ -4190,6 +4199,7 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
         *slot.borrow_mut() = Some(Box::new(move |_ctx, _input| {
             calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: Map::from_iter([
                     ("ok".into(), json!(true)),
@@ -4234,6 +4244,7 @@ fn try_zero_capture_bulk_restore_handles_terrain_fallback_without_retry_and_comm
                 Some("digest-1")
             );
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: Map::from_iter([
                     ("ok".into(), json!(true)),
@@ -4456,6 +4467,7 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
                     .collect::<Vec<_>>();
                 assert_eq!(sent, [(Some("Main"), Some(text))]);
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary: summary(false),
                 })
@@ -4586,6 +4598,7 @@ fn live_sync_sends_nothing_again_that_a_command_sent() -> Result<()> {
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
             assert!(input.plan.changed_paths.contains(&new));
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: summary(false),
             })
@@ -4694,6 +4707,7 @@ fn live_sync_sends_a_file_that_a_moved_script_left() -> Result<()> {
                 [("New", text), ("Old", text)].into()
             );
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: summary(false),
             })
@@ -4740,6 +4754,7 @@ fn live_sync_goes_by_the_files_of_the_scripts_a_store_lost() -> Result<()> {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 assert_eq!(input.plan.instance_deletes.is_empty(), !deletes);
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary: summary(false),
                 })
@@ -4820,6 +4835,7 @@ fn studios_order_is_kept_once_it_took_the_push() -> Result<()> {
                 let mut summary = summary(true);
                 summary.insert("heldForReview".into(), json!(held));
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary,
                 })
@@ -4959,6 +4975,7 @@ fn a_live_push_names_same_named_siblings_by_studios_order() -> Result<()> {
                 let mut summary = summary(false);
                 summary.insert("jumped".into(), jumped);
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary,
                 })
@@ -5021,6 +5038,7 @@ fn a_push_of_one_renamed_script_takes_the_others_of_its_store_along() -> Result<
     MUTATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|_, _| {
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: summary(false),
             })
@@ -5075,6 +5093,7 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
                 assert_eq!(source.settings_id.as_deref(), Some("original"));
                 assert_eq!(source.source.as_deref(), Some("return 2"));
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary: Map::from_iter([("heldForReview".into(), json!(true))]),
                 })
@@ -5452,13 +5471,14 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
                 (tracker.committed, tracker.changed_since_commit) = (true, false);
                 let mut summary = summary(takes);
                 summary.insert("verifiedPushProof".into(), json!({"test": true}));
-                let mut generated = ProjectSnapshot::default();
+                let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
                 if let Some(along) = along {
                     crate::system::files::atomic_write_file(&at.0, &along)?;
+                    read.insert(at.1.clone());
                     (generated.entries).insert(at.1, SnapshotEntry::file(along));
                     summary.insert(crate::editor::followers::REPORTED.into(), json!(true));
                 }
-                Ok(StagedPushResult { generated, summary })
+                Ok(StagedPushResult::of((generated, read), summary))
             }));
         });
         // Naming all that changed is as good as naming nothing.
@@ -5495,9 +5515,16 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
 }
 
 /// A push of one service sends nothing of another that the files changed too, and
-/// what Studio holds stays known.
+/// what Studio holds stays known by its very bytes, also where the other gained an
+/// instance.
 #[test]
 fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
+    [false, true]
+        .into_iter()
+        .try_for_each(pushes_by_name_beside)
+}
+
+fn pushes_by_name_beside(gains: bool) -> Result<()> {
     use crate::tests::support::{settings_document, settings_instance};
 
     let fixture = Fixture::new()?;
@@ -5510,8 +5537,12 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
         (names.into_iter().zip(&stores)).try_for_each(|(name, store)| {
             let mut row = settings_instance("sent", "Sent", "StringValue", Some(0));
             row.properties.insert("Value".into(), json!(value));
-            settings_document(vec![settings_instance("root", name, name, None), row])
-                .write_file(&root.join(store))
+            row.properties.insert("VertexCount".into(), json!(7));
+            let mut rows = vec![settings_instance("root", name, name, None), row];
+            if gains && (name, value) == (names[1], "second") {
+                rows.push(settings_instance("new", "New", "Folder", Some(0)));
+            }
+            settings_document(rows).write_file(&root.join(store))
         })
     };
     write("first")?;
@@ -5529,7 +5560,12 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
         proof: json!({"held": true}),
         expires: Instant::now() + Duration::from_secs(600),
         sourcemap: None,
-        pulled: None,
+        pulled: Some(super::types::Pulled {
+            proof: json!({"held": true}),
+            sourcemap: Box::default(),
+            files: HeldEntries::new(),
+            captured: false,
+        }),
         left: LeftAlone::default(),
         relay: None,
     };
@@ -5549,6 +5585,7 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
             seen.lock().unwrap().extend(ids.chain(patches));
             tracker.lock().unwrap().committed = true;
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: summary(true),
             })
@@ -5557,12 +5594,16 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
     args.changed_paths.push(root.join(&stores[0]));
     push_project_delta(context, bridge, &[names[0].into()], args, None)?;
     assert_eq!(*sent.lock().unwrap(), [names[0].into()].into());
-    let held = bridge.verified_full_pushes.lock_recover();
-    let held = held.get("push-fixture").context("no baseline is held")?;
+    let held = (bridge.verified_full_pushes.lock_recover()).remove("push-fixture");
+    let mut held = held.context("no baseline is held")?;
     for (store, side) in stores.iter().zip([&files, &project]) {
         let is_as_sent = held.project.entries[store] == side.entries[store];
         assert!(is_as_sent, "{}", store.display());
     }
+    // A pull reads what the push sent, and nothing of what stayed unsent.
+    held.forget_unsent(&synced_files(context, bridge)?);
+    let sent = held.before_pushes().map(|files| files.keys().collect());
+    assert_eq!(sent, Some(vec![&stores[0]]));
     Ok(())
 }
 
@@ -5909,6 +5950,7 @@ fn takes_an_edit_beside_studios_own_back(
             let sent = &input.plan.target_settings_ids;
             assert_eq!(sent, &["ReplicatedStorage/Sent"]);
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: Map::from_iter([("heldForReview".into(), json!(true))]),
             })
@@ -6218,6 +6260,7 @@ fn a_push_beside_unsent_work_holds_what_tells_namesakes_apart() -> Result<()> {
             let unread = crate::settings::held::names_unchanged(&serde_json::to_value(&rows)?);
             *seen.lock().unwrap() = Some((input.plan.target_settings_ids.clone(), ids, unread));
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: Map::from_iter([("heldForReview".into(), json!(true))]),
             })
@@ -6250,6 +6293,7 @@ fn next_push() -> impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)> {
                 .collect::<Vec<_>>();
             *seen.lock().unwrap() = Some((input.plan.changed_paths.clone(), deleted));
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: Map::from_iter([("heldForReview".into(), json!(true))]),
             })
@@ -6276,6 +6320,7 @@ fn committed_push_to(
             let mut summary = summary(true);
             summary.insert("nativeVerifiedServices".into(), json!(services));
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary,
             })
@@ -6362,6 +6407,7 @@ fn an_undo_leaves_a_script_nobody_sent_where_it_is() -> Result<()> {
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
             *seen.lock().unwrap() = Some(input.plan.clone());
             Ok(StagedPushResult {
+                read: HashSet::new(),
                 generated: ProjectSnapshot::default(),
                 summary: Map::from_iter([("heldForReview".into(), json!(true))]),
             })
@@ -6719,6 +6765,7 @@ fn a_push_beside_an_unsent_rename_takes_each_script_for_its_own() -> Result<()> 
                     json!(["ReplicatedStorage"]),
                 );
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary,
                 })
@@ -6868,6 +6915,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
                     *seen.lock().unwrap() = Some((targets, input.plan.previous_paths.clone()));
                     tracker.lock().unwrap().committed = true;
                     Ok(StagedPushResult {
+                        read: HashSet::new(),
                         generated: ProjectSnapshot::default(),
                         summary: summary(true),
                     })
@@ -7515,6 +7563,7 @@ fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()
                 let link = &changes.property_changes[0].properties["Value"];
                 seen.lock().unwrap().push(link["pathOrdinals"].clone());
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary: summary(true),
                 })
@@ -7624,6 +7673,7 @@ fn tells_scripts_apart(
                 changed.sort();
                 *seen.lock().unwrap() = (places.collect(), changed);
                 Ok(StagedPushResult {
+                    read: HashSet::new(),
                     generated: ProjectSnapshot::default(),
                     summary: summary(true),
                 })
@@ -7755,6 +7805,7 @@ fn staged_push_keeps_undo_only_if_the_mutation_may_have_started() -> Result<()> 
             *slot.borrow_mut() = Some(Box::new(move |_, args| {
                 if result == "held" {
                     return Ok(StagedPushResult {
+                        read: HashSet::new(),
                         generated: ProjectSnapshot::default(),
                         summary: Map::from_iter([("heldForReview".into(), json!(true))]),
                     });

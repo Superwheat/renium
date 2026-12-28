@@ -313,6 +313,8 @@ fn cost(process: u32) -> (usize, usize, usize) {
         CloseHandle(handle);
         assert_ne!(filled, 0);
         let (mut threads, mut children) = (0, 0);
+        // Windows runs the hidden console of a program beside it.
+        let console = Vec::from_iter("conhost.exe".encode_utf16());
         let processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of_val(&entry) as u32;
@@ -321,7 +323,8 @@ fn cost(process: u32) -> (usize, usize, usize) {
             if entry.th32ProcessID == process {
                 threads = entry.cntThreads as usize;
             }
-            children += usize::from(entry.th32ParentProcessID == process);
+            let works = !entry.szExeFile.starts_with(&console);
+            children += usize::from(entry.th32ParentProcessID == process && works);
             more = Process32NextW(processes, &raw mut entry);
         }
         CloseHandle(processes);

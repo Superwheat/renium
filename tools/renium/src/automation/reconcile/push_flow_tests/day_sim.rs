@@ -27,11 +27,13 @@ type Marks = BTreeMap<String, usize>;
 thread_local! {
     /// How many captures of whole services the pulls of this thread took.
     static EXPORTS: Cell<usize> = const { Cell::new(0) };
+    /// How many captures this thread had asked for as its last push imported.
+    static IMPORTED: Cell<Option<usize>> = const { Cell::new(None) };
 }
 /// How often a pull took no capture of a service: beside unsent edits, with
-/// none, and with something of Studio's.
-static WITHOUT_A_CAPTURE: [std::sync::atomic::AtomicUsize; 3] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+/// none, and with something of Studio's; and how often an import read none back.
+static WITHOUT_A_CAPTURE: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 
 const STEPS: usize = 14;
 const PLAIN: &str = "-- same";
@@ -303,6 +305,32 @@ fn touched(
     Ok(taken)
 }
 
+/// Where a sourcemap has the instances below the one that stands at `place`.
+fn places_below(node: &Value, place: &str) -> BTreeSet<String> {
+    let mut places = BTreeSet::new();
+    for child in node["children"].as_array().into_iter().flatten() {
+        let place = format!("{place}/{}", child["name"].as_str().unwrap_or_default());
+        places.append(&mut places_below(child, &place));
+        places.insert(place);
+    }
+    places
+}
+
+/// Whether `left` has every service as `made` does or as Studio, which has its
+/// instances at the places `there`.
+fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>) -> bool {
+    let services = |map: &Value| map["children"].as_array().cloned().unwrap_or_default();
+    let (left, made) = (services(left), services(made));
+    left.len() == made.len()
+        && (left.iter().zip(&made)).all(|(left, made)| {
+            let name = left["name"].as_str().unwrap_or_default();
+            let within = format!("{name}/");
+            let there = there.iter().filter(|place| place.starts_with(&within));
+            left == made
+                || left["name"] == made["name"] && places_below(left, name).iter().eq(there)
+        })
+}
+
 /// The names from the service of `document` down to the instance at `row`.
 fn names_down_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
     let above = |row: &usize| document.instances[*row].parent_index;
@@ -455,7 +483,7 @@ fn take_push(
     scopes: &BTreeMap<String, [PathBuf; 2]>,
     studio: &mut Tree,
     input: &MutationInput<'_>,
-) -> Result<ProjectSnapshot> {
+) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     take_patches(studio, &input.plan.bulk_property_patches)?;
     let stage = &input.args.project.project_root;
     let selects =
@@ -1037,19 +1065,31 @@ impl<'a> Day<'a> {
             }));
         });
         self.sent.set(false);
+        IMPORTED.set(None);
         let (sent, tracker) = (self.sent.clone(), self.tracker.clone());
         let proved = !self.counter.is_multiple_of(4);
+        let receipts = self.counter.is_multiple_of(2);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 sent.set(true);
-                let generated = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
+                let imports = !input.plan.initial_native_services.is_empty();
+                IMPORTED.set(imports.then(capture_requests));
+                let (generated, read) = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
                 note_studio(&tracker, &studio.borrow());
                 let mut summary = summary(false);
                 if proved {
                     let version = tracker.lock_recover().studio.len();
                     summary.insert("verifiedPushProof".into(), json!({"version": version}));
                 }
-                Ok(StagedPushResult { generated, summary })
+                if receipts {
+                    let services = scopes.keys().collect::<Vec<_>>();
+                    summary.insert("fieldVerifiedServices".into(), json!(services));
+                }
+                Ok(StagedPushResult {
+                    generated,
+                    read,
+                    summary,
+                })
             }));
         });
     }
@@ -1892,7 +1932,10 @@ impl<'a> Day<'a> {
                     crate::project::sourcemap::generate_project_sourcemap(&self.root)?;
                     let mut made: Value = serde_json::from_slice(&fs::read(&sourcemap)?)?;
                     if kind.is_multiple_of(2) {
-                        made["children"] = json!([]);
+                        // Not one that was there at an earlier pull: a capture of
+                        // this model brings no sourcemap and leaves that one.
+                        let other = format!("Other{}", log.len());
+                        made["children"] = json!([{"name": other, "className": "Folder"}]);
                     }
                     fs::write(&sourcemap, serde_json::to_string_pretty(&made)?)?;
                 }
@@ -1907,16 +1950,18 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
-                    // A capture of this model brings no sourcemap, and one with
-                    // what Studio moved tells of no edit beside it.
-                    if anew && captures == capture_requests() && !(unsent && wrote) {
+                    // A capture of this model brings no sourcemap.
+                    if anew && captures == capture_requests() {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
                         let made = made.context("the files make no sourcemap")?;
                         let [left, made] = [left, made]
                             .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
+                        // A service as Studio has it tells of no edit beside it.
+                        let there = unsent.then(|| self.places_there());
+                        let either = there.is_some_and(|there| is_of_either(&left, &made, &there));
                         anyhow::ensure!(
-                            left == made,
+                            left == made || either,
                             "pl left another sourcemap: {left}\nand not {made}"
                         );
                     }
@@ -1962,6 +2007,11 @@ impl<'a> Day<'a> {
             Ok(mut answer) => {
                 note_sent_again(self.context, self.bridge, &mut answer)?;
                 let held = answer["ok"] == false;
+                let alone = IMPORTED.get() == Some(capture_requests());
+                WITHOUT_A_CAPTURE[3].fetch_add(
+                    (alone && !held).into(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 (held, Value::Object(answer).to_string())
             }
             Err(error) if self.refuses_a_move(&error) => (true, format!("{error:#}")),
@@ -2637,6 +2687,14 @@ impl Day<'_> {
     fn stand(&self) -> Result<[BTreeSet<String>; 2]> {
         let files = self.places()?.into_iter();
         let files = files.filter(|place| place.len() > 1);
+        Ok([
+            files.map(|place| place.join("/")).collect(),
+            self.places_there(),
+        ])
+    }
+
+    /// Where Studio has them.
+    fn places_there(&self) -> BTreeSet<String> {
         let studio = self.studio.borrow();
         let place = |id: &String| {
             let above = |id: &&String| studio.nodes[*id].parent.as_ref();
@@ -2646,10 +2704,7 @@ impl Day<'_> {
             names.join("/")
         };
         let below = (studio.nodes.iter()).filter(|(_, node)| node.parent.is_some());
-        Ok([
-            files.map(|place| place.join("/")).collect(),
-            below.map(|(id, _)| place(id)).collect(),
-        ])
+        below.map(|(id, _)| place(id)).collect()
     }
 }
 
@@ -4151,7 +4206,7 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
     });
-    // A few chosen days need not come by all three.
+    // A few chosen days need not come by all four.
     let chosen = ["RENIUM_SIM_SEED", "RENIUM_SIM_SEEDS"].map(std::env::var_os);
     let counts = WITHOUT_A_CAPTURE.each_ref();
     let counts = counts.map(|count| count.load(std::sync::atomic::Ordering::Relaxed));

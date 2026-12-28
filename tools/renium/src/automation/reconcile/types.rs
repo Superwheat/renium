@@ -221,7 +221,7 @@ impl Pulled {
                 let (
                     Some(SnapshotEntry::File(was)),
                     Some(SnapshotEntry::File(now)),
-                    Some([service]),
+                    Some([service, ..]),
                     true,
                 ) = (
                     was,
@@ -237,7 +237,10 @@ impl Pulled {
                     Ok(Some(what)) => {
                         log_global(
                             5,
-                            format_args!("[renium] baseline: Studio had {what} in {service}"),
+                            format_args!(
+                                "[renium] baseline: Studio had {what} in {}",
+                                path.display()
+                            ),
                         );
                         false
                     }
@@ -271,7 +274,7 @@ impl Pulled {
     }
 }
 
-/// What a pull of all that Studio holds in the store of `service` changes in the
+/// What a pull of all that Studio holds in a store of `service` changes in the
 /// one of the `files`, or `None` where it leaves that as it is.
 fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
     let counts = instance_count(files).zip(instance_count(studio));
@@ -636,6 +639,19 @@ impl VerifiedFullPush {
         }
     }
 
+    /// What `ask` says of it while its pull goes by `proof`, where there is one.
+    pub(super) fn going_by<T>(&mut self, proof: Option<Value>, ask: impl Fn(&Self) -> T) -> T {
+        let Some((proof, pulled)) = proof.zip(self.pulled.as_mut()) else {
+            return ask(self);
+        };
+        let own = std::mem::replace(&mut pulled.proof, proof);
+        let answer = ask(self);
+        if let Some(pulled) = &mut self.pulled {
+            pulled.proof = own;
+        }
+        answer
+    }
+
     /// A baseline used again lasts as long as a new one.
     pub(crate) fn renew(&mut self) {
         self.expires = Instant::now() + BASELINE_IDLE;
@@ -795,6 +811,9 @@ impl VerifiedFullPush {
             };
             pulled.sourcemap = made;
         }
+        if let Some(last) = &args.last_sync {
+            self.forget_unsent(last);
+        }
         self.exchange_left();
         if let Some(pulled) = self.pulled.as_mut().filter(|pulled| pulled.captured) {
             pulled.leave_alike(&self.project);
@@ -825,6 +844,32 @@ impl VerifiedFullPush {
         });
         self.exchange_left();
         unsent
+    }
+
+    /// Takes the edits that the last push left unsent for ones made after it,
+    /// where Studio holds what both sides did at the `last` sync and at the
+    /// last pull.
+    pub(super) fn forget_unsent(&mut self, last: &SyncedFiles) {
+        let Some(pulled) = &mut self.pulled else {
+            return;
+        };
+        for (path, files) in &mut self.left.files {
+            let studio = self.project.entries.get(path);
+            let digest = match studio {
+                None | Some(SnapshotEntry::Directory) => None,
+                Some(SnapshotEntry::File(held)) => Some(held.sha256()),
+                Some(SnapshotEntry::Symlink { .. }) => continue,
+            };
+            let was = pulled.files.get(path);
+            if was.is_some_and(|was| was.as_ref() == studio)
+                && last.digest(path) == digest
+                && config::project_part(path).is_none()
+            {
+                pulled.files.remove(path);
+                *files = studio.cloned();
+            }
+        }
+        self.left.keep_apart(&self.project);
     }
 
     /// Whether what stands at `path` of the project is an edit that Studio did

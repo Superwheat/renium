@@ -876,10 +876,10 @@ impl EditorChangeSet {
         }
     }
 
-    /// Changes values of a few instances of the store at `path` in what this
-    /// push writes there, or as it is `held` where it writes nothing: `edit`
-    /// reads each instance it changes whole first, and says whether it changed
-    /// any. The store is never whole in memory.
+    /// Gives a few instances of the store at `path` values read from Studio, in
+    /// what this push writes there, or as it is `held` where it writes nothing:
+    /// `edit` reads each instance it changes whole first, and says whether it
+    /// changed any. The store is never whole in memory.
     pub(crate) fn edit_store_values(
         &mut self,
         path: PathBuf,
@@ -892,6 +892,7 @@ impl EditorChangeSet {
         let at = (self.settings_writes.iter()).position(|write| write.path == path);
         let write = at.map(|at| self.settings_writes.swap_remove(at));
         let written = write.is_some();
+        let read_before = write.as_ref().is_some_and(|write| write.reads_studio);
         let (expected_hash, mut document, mut rows) = match write {
             Some(write) if !write.is_partial => (write.expected_hash, write.document, None),
             Some(write) => {
@@ -913,6 +914,7 @@ impl EditorChangeSet {
             let encoded = rows.map(|rows| rows.encode(edited)).transpose()?;
             self.settings_writes.push(EditorSettingsWrite {
                 is_partial: encoded.is_some(),
+                reads_studio: read_before || changed,
                 bytes: encoded.map_or_else(OnceLock::new, OnceLock::from),
                 ..EditorSettingsWrite::whole(path, expected_hash, document)
             });
@@ -1576,6 +1578,8 @@ pub(crate) struct EditorSettingsWrite {
     /// `document` then holds those instances whole and every other one bare,
     /// and `bytes` came with it.
     is_partial: bool,
+    /// Whether it holds values that this push read from Studio.
+    pub(crate) reads_studio: bool,
     /// The store as it is written, once something asked for it.
     bytes: OnceLock<Vec<u8>>,
 }
@@ -1593,6 +1597,7 @@ impl EditorSettingsWrite {
             expected_hash,
             document,
             is_partial: false,
+            reads_studio: false,
             bytes: OnceLock::new(),
         }
     }

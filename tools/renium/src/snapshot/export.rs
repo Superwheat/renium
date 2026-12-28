@@ -2637,6 +2637,12 @@ impl PublishedProjectChanges {
         for path in studio.keys() {
             files.entries.remove(path);
         }
+        // Studio has no folder that stands for these files alone.
+        for folder in studio.keys().flat_map(|path| path.ancestors().skip(1)) {
+            if !settled.contains_key(folder) && files.entries.below(folder).next().is_none() {
+                files.entries.remove(folder);
+            }
+        }
         let as_left = crate::automation::reconcile::publish_settled(&files, &settled);
         files.exchange(&mut studio);
         as_left.then_some(files)
@@ -8034,6 +8040,31 @@ mod publication_tests {
             fs::read_to_string(fixture.root.join("sourcemap.json")).unwrap(),
             "{\"name\":\"Captured\"}"
         );
+    }
+
+    #[test]
+    fn a_pull_tells_what_studio_has_beside_a_new_script_in_a_new_folder() -> Result<()> {
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let fresh = Path::new("src/ReplicatedStorage/Fresh");
+        let kept = fresh.join("Deep/New.luau");
+        fs::create_dir_all(fixture.root.join(fresh.join("Deep")))?;
+        fs::write(fixture.root.join(&kept), "return 'new'\n")?;
+        let services = ["ReplicatedStorage".to_string()];
+        let mut stage = ExportProjectStage::create(&fixture.root, Path::new("src"), &services)?;
+        fs::remove_dir_all(stage.project_root.join(fresh))?;
+        let new = kept.clone();
+        stage.pull_guard = Some(PullGuard::new(move |path, state| {
+            path != new || state.is_none()
+        }));
+        let published = stage.publish(&fixture.root, false)?;
+        assert!(published.tells_all_of_studio());
+        let files = capture_snapshot(&fixture.root, &published.publish_paths)?;
+        assert!(files.entries.contains_key(&kept));
+        let studio = published.as_studio_has(files);
+        let studio = studio.context("the new folder counts as a change")?;
+        assert_eq!(studio.entries.at_and_below(fresh).count(), 0);
+        Ok(())
     }
 
     #[test]
