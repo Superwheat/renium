@@ -758,16 +758,11 @@ impl VerifiedFullPush {
         let mut whole = false;
         let ordered = kept_order(&pair_state(context, bridge)?.state)?;
         for (path, apart) in ordered.into_iter().filter(|(_, apart)| apart.namesakes) {
-            let target = crate::project::storage::store_target(&path).unwrap_or_default();
-            match target.as_slice() {
-                [service] if sent.stores.contains_key(service) => {
-                    sent.order.insert(service.clone(), apart);
-                }
-                [service, ..] => {
-                    moved.as_a_whole(service, true);
-                    whole = true;
-                }
-                [] => {}
+            if sent.stores.contains_key(&path) {
+                sent.order.insert(path, apart);
+            } else if let Some(service) = service_of_store(&path) {
+                moved.as_a_whole(&service, true);
+                whole = true;
             }
         }
         if whole {
@@ -2210,14 +2205,16 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
     }
 }
 
+/// The service of the instances that the store at `path` holds, if it is one.
+pub(super) fn service_of_store(path: &Path) -> Option<String> {
+    let target = crate::project::storage::store_target(path).filter(|_| is_store_path(path));
+    target.map(|mut target| target.swap_remove(0))
+}
+
 /// The stores a project holds, each with its service.
 fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEntry)> {
     (project.entries.iter())
-        .filter(|(path, _)| is_store_path(path))
-        .filter_map(|(path, entry)| {
-            let service = crate::project::storage::store_target(path)?.swap_remove(0);
-            Some((service, path, entry))
-        })
+        .filter_map(|(path, entry)| Some((service_of_store(path)?, path, entry)))
         .collect()
 }
 
@@ -2262,6 +2259,8 @@ pub(crate) fn structural_changes_from_touched(
         .collect()
 }
 
+/// The services with a store that names a target of `changes` by its path, as
+/// one does in another store than its own.
 pub(crate) fn referring_services_for_changes(
     project: &ProjectSnapshot,
     changes: &StructuralChanges,
@@ -2275,9 +2274,16 @@ pub(crate) fn referring_services_for_changes(
     if needles.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let referring = held_stores(project)
-        .into_par_iter()
-        .filter(|(service, ..)| !changes.contains_key(service))
+    let stores = held_stores(project);
+    let has_several = |service: &String| {
+        let mut of_service = stores.iter().filter(|(name, ..)| name == service);
+        of_service.nth(1).is_some()
+    };
+    let several = (changes.keys())
+        .filter(|service| has_several(service))
+        .collect::<BTreeSet<_>>();
+    let referring = (stores.into_par_iter())
+        .filter(|(service, ..)| !changes.contains_key(service) || several.contains(service))
         .map(|(service, _, entry)| {
             let SnapshotEntry::File(bytes) = entry else {
                 return Ok(Some(service));

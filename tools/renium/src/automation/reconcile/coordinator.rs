@@ -1127,6 +1127,7 @@ fn capture_moved_services_of(
     };
     let (editor, read) = known_editor;
     let (studio, sent) = held.as_pulled(context, bridge, &mut moved)?;
+    let moved = moved.mapped_whole(Path::new(&context.root))?;
     let mut studio = studio.unwrap_or_else(|| held.project.clone());
     let TouchedStores { stores, whole, .. } = super::instance_pull::touched_stores(
         (bridge, runtime),
@@ -1137,8 +1138,8 @@ fn capture_moved_services_of(
     let mut restructured = Vec::new();
     let mut now = HeldEntries::new();
     for store in stores {
+        restructured.extend((store.restructured).map(|document| (store.path.clone(), document)));
         now.insert(store.path, Some(SnapshotEntry::File(store.now)));
-        restructured.extend((store.restructured).map(|document| (store.service, document)));
     }
     studio.exchange(&mut now);
     let captured = if whole.is_empty() {
@@ -1172,17 +1173,11 @@ fn capture_moved_services_of(
     };
     if !restructured.is_empty() {
         stage.wait_for_copy()?;
-        let services = (restructured.iter())
-            .map(|(service, document)| (service.as_str(), document))
+        let stores = (restructured.iter())
+            .map(|(store, document)| (store.as_path(), document))
             .collect::<Vec<_>>();
-        crate::project::sourcemap::stage_restructured_services(
-            &services,
-            (
-                Path::new(&context.root),
-                &bound_context::source_dir(context)?,
-            ),
-            &stage.project_root,
-        )?;
+        let root = Path::new(&context.root);
+        crate::project::sourcemap::stage_restructured_stores(&stores, root, &stage.project_root)?;
     }
     log_reconcile_timing("capture of what Studio moved", phase);
     Ok(Some(ReconcileCapture::of((stage, studio, editor))))

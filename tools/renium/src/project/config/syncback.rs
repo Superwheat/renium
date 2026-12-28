@@ -1122,6 +1122,21 @@ pub(crate) fn projected_settings_writes(
     Ok(stores)
 }
 
+/// The stores of the service `document` where the project maps the instance at
+/// `target` to one of its own: the service's, and that one.
+#[cfg(test)]
+pub(crate) fn parts_of_mapped(
+    mut document: SettingsBytecode,
+    target: &[String],
+) -> Result<[SettingsBytecode; 2]> {
+    canonicalize_projection_references(&mut document)?;
+    let mapped = [ProjectTarget::from_parts(target.to_vec(), Vec::new())];
+    Ok([
+        extract_projection_document(&document, &target[..1], &mapped, None)?,
+        extract_projection_document(&document, target, &[], None)?,
+    ])
+}
+
 /// What one source of the project holds of a composed service.
 struct ReversePart {
     place: ProjectPlace,

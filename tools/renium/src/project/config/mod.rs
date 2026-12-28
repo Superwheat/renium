@@ -74,6 +74,8 @@ pub use projection::{
     project_structural_store_path, stage_one_service, stage_project, stage_project_cached,
     staged_target_is_declarative, unbuilt_sources_note,
 };
+#[cfg(test)]
+pub(crate) use syncback::parts_of_mapped;
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
     stage_adapter_syncback_projection, watch_adapters,
