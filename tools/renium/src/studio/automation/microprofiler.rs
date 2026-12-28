@@ -13,6 +13,8 @@ pub(super) use study::is_b;
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
 pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
+/// Studio ends a recording by itself at 128 MiB.
+const FULL_CAPTURE_BYTES: usize = 120 * 1024 * 1024;
 
 /// Whose work a whole answer is about.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -475,8 +477,13 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
             && covered > 0.0
             && covered < seconds * 0.8
         {
+            let why = if bytes.len() < FULL_CAPTURE_BYTES {
+                "Studio had not saved the rest yet when it ended"
+            } else {
+                "it was full"
+            };
             result["note"] = json!(format!(
-                "The recording holds the first {covered:.1} of {seconds} s: it was full. heartbeat covers them all"
+                "The recording holds {covered:.1} of {seconds} s: {why}. heartbeat covers them all"
             ));
         }
         for (key, value) in measured {

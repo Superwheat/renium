@@ -41,6 +41,8 @@ local function studioProfiler(sent)
 				target = buffer.readu32(request, 32)
 			elseif command == 10002 then
 				ending, self.ended = 2, self.frames
+			elseif command == 70 then
+				self.buffers = buffer.readu32(request, 32)
 			elseif command == 60 then
 				slots[buffer.readu32(request, 32)] = 0
 			end
@@ -201,8 +203,10 @@ for interval, ended in { [10] = 20, [500] = 28 } do
 		studio.frames += 1
 	end)
 	trace.start()
+	assert(studio.buffers == 256, "a busy thread gets more than the buffer it has by default")
 	studio.frames = 20
 	trace.stop(table.create(20, interval))
+	assert(studio.buffers == 0, "the memory of the buffers is given back")
 	assert(studio.ended == ended, "the last frames are waited for when they were long")
 end
 print("Performance: one capture brings the recording, the heartbeat and the scripts")
