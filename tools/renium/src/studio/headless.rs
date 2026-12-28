@@ -1219,7 +1219,7 @@ mod tests {
                 "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
                 "publish" => {
                     let asked =
-                        json!({ "live": false, "timeout": 60, "universeId": 5, "placeId": 6 });
+                        json!({ "live": false, "timeout": 300, "universeId": 5, "placeId": 6 });
                     assert_eq!(request["params"], asked);
                     json!({ "result": {} })
                 }
