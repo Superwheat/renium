@@ -525,6 +525,40 @@ pub(crate) fn services_of_source(loaded: &LoadedProject, source: &Path) -> Resul
     Ok(services.into_iter().collect())
 }
 
+/// The services that hold what the project makes of the files and folders at
+/// `sources`; none where one may belong to any.
+pub(crate) fn services_of_sources(
+    loaded: &LoadedProject,
+    sources: &[PathBuf],
+) -> Result<Option<BTreeSet<String>>> {
+    let roots = super::project_source_roots(loaded)?;
+    let mut services = BTreeSet::new();
+    for source in sources {
+        let is_folder = source.is_dir();
+        let inner = roots.iter().filter(|root| {
+            is_folder && root.starts_with(source) && absolute_path(root) != absolute_path(source)
+        });
+        for source in std::iter::once(source).chain(inner) {
+            let relatives = project_source_to_staged_relatives(loaded, source)?;
+            if relatives.is_empty() {
+                return Ok(None);
+            }
+            for relative in relatives {
+                let mut segments = path_segments(&relative).into_iter();
+                let service = match (segments.next(), segments.next()) {
+                    (Some(_), None) if !is_folder => service_of_root_file(loaded, source)?,
+                    (service, _) => service,
+                };
+                let Some(service) = service else {
+                    return Ok(None);
+                };
+                services.insert(service);
+            }
+        }
+    }
+    Ok(Some(services))
+}
+
 pub(super) fn stage_services(
     loaded: &LoadedProject,
     stage: &Path,
@@ -622,16 +656,23 @@ pub fn stage_project_cached(
     loaded: &LoadedProject,
     changed_sources: &[PathBuf],
 ) -> Result<ProjectionStage> {
-    stage_kept(loaded, &kept_under(loaded), changed_sources, |_| Ok(()))
+    stage_kept(loaded, &kept_under(loaded), (changed_sources, None), |_| {
+        Ok(())
+    })
 }
 
 /// `stage_project` for a push of what the project at `authored` holds, which
 /// lies in a folder of its own for each. The copy is kept for the next one,
-/// which composes the services anew whose files say something else.
-pub(crate) fn stage_pushed(loaded: &LoadedProject, authored: &Path) -> Result<ProjectionStage> {
+/// which composes the services anew whose files say something else. Of
+/// `only` some services, the others may be missing.
+pub(crate) fn stage_pushed(
+    loaded: &LoadedProject,
+    authored: &Path,
+    only: Option<&BTreeSet<String>>,
+) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
     let key = fs::canonicalize(authored).unwrap_or_else(|_| absolute_path(authored));
-    stage_kept(loaded, &key, &[], |inputs| {
+    stage_kept(loaded, &key, (&[], only), |inputs| {
         let ProjectionInputs { roots, stamps, .. } = inputs;
         // The source root is there when a push sends something of it.
         let source_root = loaded.root.join(&loaded.project.source_root);
@@ -654,7 +695,7 @@ pub(crate) fn stage_pushed(loaded: &LoadedProject, authored: &Path) -> Result<Pr
 fn stage_kept(
     loaded: &LoadedProject,
     key: &Path,
-    changed_sources: &[PathBuf],
+    (changed_sources, only): (&[PathBuf], Option<&BTreeSet<String>>),
     look_into: impl FnOnce(&mut ProjectionInputs) -> Result<()>,
 ) -> Result<ProjectionStage> {
     let (entry, project) = (projection_cache_entry(key), hash_of(loaded)?);
@@ -676,7 +717,8 @@ fn stage_kept(
     let present = staged_services(loaded)?;
     kept.services.retain(|service, _| present.contains(service));
     let copy = kept.copy.0.clone();
-    kept.compose(loaded, &present, |named| !present.contains(named), &copy)?;
+    let wanted = only.map_or_else(|| present.clone(), |only| only & &present);
+    kept.compose(loaded, &wanted, |named| !present.contains(named), &copy)?;
     let stage = kept.stage(&entry, |_| true);
     *cache = Some(kept);
     Ok(stage)

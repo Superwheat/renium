@@ -60,8 +60,8 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in, own_files,
-    projection_source_owner_paths, rewrite_staged_stores, services_of_source, stage_pushed,
-    stage_some, stage_to_read,
+    projection_source_owner_paths, rewrite_staged_stores, services_of_source, services_of_sources,
+    stage_pushed, stage_some, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,

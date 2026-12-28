@@ -4653,7 +4653,11 @@ fn collect_project_editor_changes_with_documents(
     let phase_started = Instant::now();
     // A planned push reads a copy of the project that no other push sees.
     let projection = match &args.link_project_root {
-        Some(authored) => config::stage_pushed(&loaded, authored)?,
+        Some(authored) => {
+            let some = config::services_of_sources(&loaded, &changed_sources)?;
+            let some = some.filter(|_| !full_selection);
+            config::stage_pushed(&loaded, authored, some.as_ref())?
+        }
         None => config::stage_project_cached(&loaded, &changed_sources)?,
     };
     log_editor_collection_timing("projection", phase_started);

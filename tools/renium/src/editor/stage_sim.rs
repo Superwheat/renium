@@ -216,8 +216,11 @@ impl Project {
             let mut args = push_args(&sent);
             args.changed_paths = moved.collect();
             args.link_project_root = Some(self.root.clone());
-            collect_project_editor_changes(&args).map_err(text)?;
-            let kept = stage_pushed(&loaded, &self.root).map_err(text)?;
+            if self.counter.is_multiple_of(2) {
+                forget_projection(&self.root);
+            }
+            let of_some = sent_by(&collect_project_editor_changes(&args).map_err(text)?.0);
+            let kept = stage_pushed(&loaded, &self.root, None).map_err(text)?;
             let fresh = stage_project(&loaded).map_err(text)?;
             let files = [&kept, &fresh].map(|stage| staged_files(stage.root()));
             let [held, made] = files;
@@ -225,9 +228,16 @@ impl Project {
                 return Err(format!("for a push {difference}"));
             }
             let (held, made) = (kept.records(), fresh.records());
-            match held == made {
+            if held != made {
+                return Err(format!("for a push the kept copy notes {held}, not {made}"));
+            }
+            drop(kept);
+            let of_all = sent_by(&collect_project_editor_changes(&args).map_err(text)?.0);
+            match of_some == of_all {
                 true => Ok(()),
-                false => Err(format!("for a push the kept copy notes {held}, not {made}")),
+                false => Err(format!(
+                    "a push of some services sends {of_some}, not {of_all}"
+                )),
             }
         })();
         let _ = fs::remove_dir_all(&sent);
@@ -240,14 +250,7 @@ impl Project {
         let mut args = push_args(&self.root);
         args.changed_paths = named.to_vec();
         let (changes, _) = collect_project_editor_changes(&args).map_err(text)?;
-        let mut sources = serde_json::to_value(&changes.source_changes).unwrap();
-        let mut instances = serde_json::to_value(&changes.instance_changes).unwrap();
-        let mut properties = serde_json::to_value(&changes.property_changes).unwrap();
-        for list in [&mut sources, &mut instances, &mut properties] {
-            let items = list.as_array_mut().unwrap();
-            items.sort_by_key(Value::to_string);
-        }
-        let sent = json!({ "sources": sources, "instances": instances, "properties": properties });
+        let sent = sent_by(&changes);
         Ok((changes, sent))
     }
 
@@ -305,6 +308,17 @@ impl Project {
         }
         Ok(None)
     }
+}
+
+fn sent_by(changes: &EditorChangeSet) -> Value {
+    let mut sources = serde_json::to_value(&changes.source_changes).unwrap();
+    let mut instances = serde_json::to_value(&changes.instance_changes).unwrap();
+    let mut properties = serde_json::to_value(&changes.property_changes).unwrap();
+    for list in [&mut sources, &mut instances, &mut properties] {
+        let items = list.as_array_mut().unwrap();
+        items.sort_by_key(Value::to_string);
+    }
+    json!({ "sources": sources, "instances": instances, "properties": properties })
 }
 
 fn push_args(root: &Path) -> PushEditorChangesArgs {
