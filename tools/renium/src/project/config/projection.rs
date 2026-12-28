@@ -1750,6 +1750,21 @@ fn staged_directory_class(stage: &Path, target: &[String]) -> Result<String> {
     Ok(staged_directory_instance(stage, target, &active_target_ordinals(target))?.0)
 }
 
+/// The class that scripts which an earlier read left in the stage make the node
+/// at `target`.
+fn class_left_standing(stage: &Path, target: &[String]) -> Result<Option<String>> {
+    let class_name = staged_directory_class(stage, target)?;
+    if class_name == "Folder" {
+        return Ok(None);
+    }
+    let folder = target_fs_path(stage, target);
+    let is_left = |record: &mut StageRecord| {
+        let mut standing = record.standing.iter();
+        standing.any(|file| file.parent() == Some(&folder))
+    };
+    Ok((note_stage(is_left) == Some(true)).then_some(class_name))
+}
+
 /// The class of the node at `target` when the project names none: the class
 /// the stage already gives it, or, for a node the stage does not hold yet,
 /// the class its staged directory makes it.
@@ -2465,13 +2480,17 @@ fn stage_nested_project_at_target(
             &nested.root.join(&nested.project.source_root),
             &nested.project,
         );
+        let left_class = match nested.project.root.class_name {
+            None => class_left_standing(stage, target)?,
+            Some(_) => None,
+        };
         let staged_root_class = if flattened {
             target
                 .first()
                 .filter(|_| target.len() == 1)
                 .map_or("Folder", String::as_str)
         } else {
-            root_class
+            left_class.as_deref().unwrap_or(root_class)
         };
         if source.is_file() {
             copy_file_to_target(nested, &source, &target_fs_path(stage, target))?;

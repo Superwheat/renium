@@ -1010,8 +1010,9 @@ pub(crate) fn can_emit_stderr_advice() -> bool {
 
 pub(crate) fn format_update_notice(version: &str) -> String {
     format!(
-        "[renium] {version} is available (installed {}): run `rbx upd apply` when no Play session is running",
-        crate::app::build::VERSION
+        "[renium] {version} is available (installed {}): {} when no Play session is running",
+        crate::app::build::VERSION,
+        how_to_update()
     )
 }
 
@@ -1202,6 +1203,9 @@ fn apply_update(
     } = args;
     if *unattended {
         auto::refuse_when_busy()?;
+    }
+    if tool_manager_of(&resolved_current_executable()?).is_some() {
+        bail!("{}", how_to_update());
     }
     let platform = platform_key();
     let components = &manifest.payload.artifacts(&platform)?;
@@ -3198,8 +3202,39 @@ fn platform_key() -> String {
 
 /// Whether the running CLI is the copy an editor extension carries: an update
 /// installs a new copy beside it, which the editor runs after a restart.
-pub(crate) fn runs_from_an_editor_extension() -> bool {
+fn runs_from_an_editor_extension() -> bool {
     resolved_current_executable().is_ok_and(|path| cli_is_extension_owned(&path))
+}
+
+/// The tool manager that installed the program at `path`, with the file in which
+/// a project names the version of its tools.
+fn tool_manager_of(path: &Path) -> Option<(&'static str, &'static str)> {
+    let path = path.to_string_lossy().replace('\\', "/");
+    [
+        ("/.rokit/tool-storage/", "Rokit", "rokit.toml"),
+        ("/.aftman/tool-storage/", "Aftman", "aftman.toml"),
+        ("/.foreman/tools/", "Foreman", "foreman.toml"),
+        ("/mise/installs/", "mise", "mise.toml"),
+    ]
+    .into_iter()
+    .find(|(folder, ..)| path.contains(folder))
+    .map(|(_, manager, file)| (manager, file))
+}
+
+/// How the running Renium is brought to another version.
+pub(crate) fn how_to_update() -> String {
+    let manager = resolved_current_executable()
+        .ok()
+        .and_then(|path| tool_manager_of(&path));
+    match manager {
+        Some((manager, file)) => {
+            format!("{manager} installed this Renium: name the new version in {file}")
+        }
+        None if runs_from_an_editor_extension() => {
+            "run `rbx upd apply`, restart the editor whose Renium extension this is".to_string()
+        }
+        None => "run `rbx upd apply`".to_string(),
+    }
 }
 
 fn cli_is_extension_owned(path: &Path) -> bool {

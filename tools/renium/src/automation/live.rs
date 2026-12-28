@@ -2080,6 +2080,11 @@ fn enabled_path(root: &Path) -> PathBuf {
     root.join(".renium").join(ENABLED_FILE)
 }
 
+/// Whether the Live Sync of a project was turned on and not off since.
+pub(crate) fn is_wanted(root: &Path) -> bool {
+    enabled_path(root).is_file()
+}
+
 fn write_enabled(path: &Path, target: String) -> Result<()> {
     let marker = EnabledMarker {
         version: ENABLED_MARKER_VERSION,

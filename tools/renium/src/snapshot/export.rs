@@ -32,7 +32,7 @@ use crate::editor::types::StoreWrite;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
-use crate::project::sourcemap::generate_project_sourcemap;
+use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
 use crate::project::storage::store_key;
 use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
@@ -5521,7 +5521,9 @@ fn export_paths(
     if clone_project_data {
         clone_paths.push(PathBuf::from("sourcemap.json"));
     }
-    publish_paths.push(PathBuf::from("sourcemap.json"));
+    if !loaded.as_ref().is_some_and(is_left_to_rojo) {
+        publish_paths.push(PathBuf::from("sourcemap.json"));
+    }
     normalize_owned_paths(&mut clone_paths);
     normalize_owned_paths(&mut publish_paths);
     Ok((loaded, clone_paths, publish_paths))

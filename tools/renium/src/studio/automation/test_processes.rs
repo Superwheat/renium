@@ -225,6 +225,9 @@ pub(crate) fn studio_command_lines() -> Vec<(u32, String)> {
 #[cfg(target_os = "linux")]
 pub(crate) use crate::project::workflows::vinegar::studios as studio_command_lines;
 
+/// The Studio processes that came from `root`, a Studio Edit window. Another
+/// Edit window has tests of its own: Windows keeps the id of a parent that has
+/// exited, so a window can seem to lie below any newer process.
 pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<&StudioProcess> {
     let mut children = HashMap::<u32, Vec<&StudioProcess>>::new();
     for process in processes {
@@ -240,10 +243,15 @@ pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<
             continue;
         }
         for child in children.get(&pid).into_iter().flatten() {
+            if child.parent_reused {
+                continue;
+            }
             if child.studio {
                 result.push(*child);
             }
-            pending.push(child.pid);
+            if !child.studio || child.test_role.is_some() {
+                pending.push(child.pid);
+            }
         }
     }
     result
@@ -544,6 +552,26 @@ mod tests {
         assert_eq!(found, [11, 12, 14]);
         assert_eq!(studio_descendants(&processes, 10).len(), 4);
         assert_eq!(test_descendants(&processes, 20), [21]);
+    }
+
+    #[test]
+    fn the_test_of_another_window_below_a_reused_parent_id_is_not_ones_own() {
+        // The launcher of window 20 has exited, and its id 13 went to a helper
+        // of window 10.
+        let mut stray = process(31, 11, Some(BRIDGE_ROLE_PLAY_SERVER));
+        stray.parent_reused = true;
+        let processes = [
+            process(10, 4, None),
+            process(11, 10, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            other(13, 10),
+            other(19, 13),
+            process(20, 19, None),
+            process(21, 20, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            process(22, 21, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+            stray,
+        ];
+        assert_eq!(test_descendants(&processes, 10), [11]);
+        assert_eq!(test_descendants(&processes, 20), [21, 22]);
     }
 
     #[test]
