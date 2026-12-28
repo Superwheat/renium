@@ -149,6 +149,42 @@ pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
     }
 }
 
+/// Whether a process of this user holds the connection from `port` to `to`:
+/// Windows opens no other user's process, and macOS does not tell its sockets.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
+    pid_for_tcp_connection(port, to).is_ok_and(super::is_process_alive)
+}
+
+/// Whether a process of this user holds the connection from `port` to `to`.
+#[cfg(target_os = "linux")]
+pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
+    // SAFETY: it only reads who runs this process.
+    let user = unsafe { libc::geteuid() };
+    connections(port, to)
+        .iter()
+        .any(|(owner, _)| *owner == user)
+}
+
+/// The connections from `port` to `to`, each by its user and the number of the
+/// socket it starts at.
+#[cfg(target_os = "linux")]
+fn connections(port: u16, to: u16) -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let table = std::fs::read_to_string(path).unwrap_or_default();
+        found.extend(table.lines().skip(1).filter_map(|line| {
+            let mut columns = line.split_ascii_whitespace().skip(1);
+            let mut end = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
+            let ends = (end()?, end()?);
+            (ends == (port, to) && columns.next() == Some("01")).then_some(())?;
+            let user = columns.nth(3)?.parse().ok()?;
+            Some((user, columns.nth(1)?.to_owned()))
+        }));
+    }
+    found
+}
+
 /// The TCP sockets a process holds: their own port, that of the other end, and
 /// whether they are connected.
 #[cfg(target_os = "macos")]
@@ -243,15 +279,12 @@ fn open_files(pid: u32, kind: libc::c_int) -> Vec<libc::c_int> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
-    let mut studios = crate::studio::diagnosis::studio_process_ids();
-    studios.retain(|pid| sockets_of(*pid).contains(&(port, to, true)));
-    match studios.as_slice() {
-        [pid] => Ok(*pid),
-        _ => bail!(
-            "Bridge port {port} mapped to {} Studio processes",
-            studios.len()
-        ),
-    }
+    let running = crate::studio::diagnosis::running_processes().into_iter();
+    // It is a Studio nearly always.
+    let (studios, others): (Vec<_>, Vec<_>) = running.partition(|(_, studio)| *studio);
+    let mut pids = studios.into_iter().chain(others).map(|(pid, _)| pid);
+    pids.find(|pid| sockets_of(*pid).contains(&(port, to, true)))
+        .with_context(|| format!("No process owns the TCP connection on local port {port}"))
 }
 
 /// The sockets a process holds, by their number.
@@ -275,17 +308,8 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     use crate::project::workflows::vinegar::{start_ticks, studios};
     use std::collections::HashSet;
 
-    let mut inodes = HashSet::new();
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let table = std::fs::read_to_string(path).unwrap_or_default();
-        inodes.extend(table.lines().skip(1).filter_map(|line| {
-            let mut columns = line.split_ascii_whitespace().skip(1);
-            let mut end = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
-            let ends = (end()?, end()?);
-            (ends == (port, to) && columns.next() == Some("01")).then_some(())?;
-            columns.nth(5).map(str::to_owned)
-        }));
-    }
+    let inodes = connections(port, to).into_iter().map(|(_, inode)| inode);
+    let inodes = inodes.collect::<HashSet<_>>();
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
     }
@@ -430,7 +454,8 @@ mod macos_tests {
             assert!(held.contains(&(to, 0, false)));
             let ports = local_tcp_ports_owned_by_pid(own);
             assert!(ports.contains(&port) && ports.contains(&to) && !ports.contains(&0));
-            assert!(pid_for_tcp_connection(port, to).is_err());
+            assert_eq!(pid_for_tcp_connection(port, to).unwrap(), own);
+            assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
             drop((socket, accepted));
         }
         assert!(sockets_of(u32::MAX).is_empty());

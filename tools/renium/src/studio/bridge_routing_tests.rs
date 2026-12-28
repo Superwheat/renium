@@ -403,6 +403,7 @@ fn listening_fixture_with_preparation(
         update_checked_runtimes: Default::default(),
         check_updates_on_connect: false,
         native_preparation,
+        launched: Default::default(),
     };
     for (channel, listener) in bridge.channels.iter().zip(listeners) {
         BridgeServer::spawn_accept_loop(
@@ -446,11 +447,6 @@ fn handshake(
     // Only the handshake is bounded: on a loaded machine the next request can
     // take longer than its ten seconds.
     peer.get_ref().set_read_timeout(None).unwrap();
-    // macOS's real owner lookup deliberately accepts only Studio processes.
-    // These real sockets belong to this test executable, so supply its
-    // actual PID before exercising the busy-registry snapshot path.
-    #[cfg(target_os = "macos")]
-    runs_in(bridge, channel, &info.runtime_id, std::process::id());
     Some(peer)
 }
 
@@ -584,6 +580,26 @@ pub(crate) fn play_info(
     info.launch_nonce = format!("launch-{owner}");
     info.player_name = player.into();
     info
+}
+
+#[test]
+fn a_studio_goes_on_to_the_daemon_that_launched_it() {
+    let holder = listening_fixture();
+    let info = edit_info("launched", 20);
+    let here = || !holder.runtime_connection_signature("launched").is_empty();
+    let mut studio = handshake(&holder, 0, &info).unwrap();
+    assert!(here());
+    let ports = [4001, 4002];
+    launch_forward::tell(holder.channels[1].port, &ports, &[std::process::id()]);
+    assert!(studio.read().is_err());
+    assert!(!here());
+
+    let mut studio = handshake(&holder, 0, &info).unwrap();
+    let asked = studio.read().unwrap().into_text().unwrap();
+    let asked: Value = serde_json::from_str(&asked).unwrap();
+    assert_eq!(asked["method"], "redirectBridgePorts");
+    assert_eq!(asked["params"], json!({ "ports": ports }));
+    assert!(!here());
 }
 
 #[test]
