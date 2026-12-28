@@ -2349,11 +2349,14 @@ fn push_edits_over_studio(
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
     if let Some((mut left, mut project, has_more)) = held {
+        if has_more {
+            // The next push or pull finds what this one did not send in all
+            // that differs.
+            left = LeftAlone::default();
+        }
         project.exchange(&mut left.files);
         let pulled = pulled.map(|pulled| pulled.follow(files, &project));
         project.exchange(&mut left.files);
-        // The next push finds what this one did not send in all that differs.
-        let left = if has_more { LeftAlone::default() } else { left };
         hold_studio(
             (bridge, guard),
             tracking_release,
