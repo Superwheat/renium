@@ -824,9 +824,9 @@ impl ExportProjectStage {
         };
         (found.into_iter())
             .filter(|(file, _)| sent.contains(file))
-            .map(|(_, unkept)| Unkept {
-                described: true,
-                ..unkept
+            .map(|(_, mut unkept)| {
+                unkept.described = true;
+                unkept
             })
             .collect()
     }
