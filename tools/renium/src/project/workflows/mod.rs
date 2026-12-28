@@ -1897,6 +1897,13 @@ fn is_served_on(pid: u32, ports: &LazyCell<Vec<u16>>) -> bool {
     of_others.any(|port| !DEFAULT_BRIDGE_PORTS.contains(port) || !is_new(pid))
 }
 
+/// Whether a Studio runs that no other daemon serves.
+pub(crate) fn a_studio_may_connect() -> bool {
+    let ports = LazyCell::new(crate::daemon::bridge_ports_of_other_daemons as fn() -> _);
+    let mut open = crate::studio::diagnosis::studio_process_ids().into_iter();
+    open.any(|pid| !is_served_on(pid, &ports))
+}
+
 fn is_new(pid: u32) -> bool {
     let started = crate::studio::diagnosis::studio_process_started_unix(pid);
     started.is_some_and(|started| seconds_since(started) < STARTING_STUDIO_SECONDS)
