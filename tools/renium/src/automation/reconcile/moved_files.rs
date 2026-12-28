@@ -2863,7 +2863,7 @@ mod tests {
             }),
         );
         write_store(&store, &document)?;
-        let mut hashes = BTreeMap::new();
+        let mut hashes = PathMap::new();
         for [stood, stands] in files {
             let text = format!("return '{stood}'");
             let now = folder.join(format!("{stands}.luau"));
