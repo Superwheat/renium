@@ -125,7 +125,7 @@ jobs:
 
       - name: Run CLI tests
         env:
-          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
+          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && matrix.os == 'macos-latest' && '1' || '0' }}
           RUST_TEST_THREADS: ${{ matrix.os == 'macos-latest' && '4' || '8' }}
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
@@ -205,7 +205,7 @@ jobs:
       - name: Build the CLI and its tests
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
-          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
+          CARGO_INCREMENTAL: "0"
         run: |
           set -o pipefail
           export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
