@@ -432,8 +432,9 @@ fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Resul
     Ok(())
 }
 
-/// Takes a push into Studio as the plugin does: the stores it sends whole,
-/// and else the instances it creates, replaces and deletes, and the sources.
+/// Takes a push into Studio as the plugin does: the instances its plan names in
+/// the stores it sends whole, and else those it creates, replaces and deletes,
+/// and the sources.
 fn take_push(
     scopes: &BTreeMap<String, [PathBuf; 2]>,
     studio: &mut Tree,
@@ -467,6 +468,19 @@ fn take_push(
         .flat_map(|change| (change.instances.iter()).map(|row| (&change.service, row)))
         .collect::<Vec<_>>();
     let before = studio.clone();
+    let named = (input.plan.target_settings_ids.iter().cloned())
+        .chain(
+            (input.plan.property_removals.iter())
+                .chain(&input.plan.extra_property_changes)
+                .filter_map(|change| {
+                    Some(format!(
+                        "{}/{}",
+                        change.service,
+                        change.settings_id.as_ref()?
+                    ))
+                }),
+        )
+        .collect::<HashSet<_>>();
     for (service, row) in deleted {
         let held = held_in(studio, service, &row.settings_id);
         if let Some(id) = held.or_else(|| instance_at(studio, &row.path_segments).cloned()) {
@@ -503,6 +517,7 @@ fn take_push(
         if let Some(row) = refused {
             bail!("{FOLDER_ONLY} is not a property of {}", row.class_name);
         }
+        let is_whole = whole(service, store);
         let mut place = |row: usize| {
             let instance = &document.instances[row];
             let id = &instance.settings_id;
@@ -532,9 +547,16 @@ fn take_push(
                     });
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
+            let is_named = !is_whole
+                || input.plan.initial_native_services.contains(service)
+                || named.contains(&format!("{service}/{}", instance.settings_id));
+            if let Some(held) = before.nodes.get(&id).filter(|_| !is_named) {
+                node.value.clone_from(&held.value);
+                node.attributes.clone_from(&held.attributes);
+            }
             studio.nodes.insert(id, node);
         };
-        if whole(service, store) {
+        if is_whole {
             (0..document.instances.len()).for_each(place);
             continue;
         }
