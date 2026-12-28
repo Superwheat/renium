@@ -12,7 +12,7 @@ use crate::daemon::daemon_control_endpoints;
 use crate::daemon::renewal::TAKES_TO_END;
 use crate::daemon::transport::{
     BoundedLineRead, DAEMON_CONTROL_CONNECT_TIMEOUT, DAEMON_CONTROL_IDLE_TIMEOUT,
-    DAEMON_CONTROL_RESPONSE_TIMEOUT, MAX_DAEMON_LINE_BYTES, read_bounded_line,
+    DAEMON_CONTROL_RESPONSE_TIMEOUT, MAX_DAEMON_LINE_BYTES, connect_here, read_bounded_line,
 };
 use crate::studio::automation::MAX_RUN_SECONDS;
 
@@ -42,9 +42,9 @@ pub(crate) fn try_send_request(request: &super::Request) -> Result<Option<super:
 }
 
 fn connect_daemon() -> Option<TcpStream> {
-    daemon_control_endpoints().into_iter().find_map(|address| {
-        TcpStream::connect_timeout(&address, DAEMON_CONTROL_CONNECT_TIMEOUT).ok()
-    })
+    daemon_control_endpoints()
+        .into_iter()
+        .find_map(|address| connect_here(&address, DAEMON_CONTROL_CONNECT_TIMEOUT).ok())
 }
 
 fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super::Response> {
@@ -246,7 +246,7 @@ pub(crate) fn daemon_endpoint_available(address: SocketAddr, timeout: Duration) 
 }
 
 pub(crate) fn daemon_activity(address: SocketAddr, timeout: Duration) -> Option<serde_json::Value> {
-    let stream = TcpStream::connect_timeout(&address, DAEMON_CONTROL_CONNECT_TIMEOUT).ok()?;
+    let stream = connect_here(&address, DAEMON_CONTROL_CONNECT_TIMEOUT).ok()?;
     let response = send_on_stream_with_timeout(&stream, &capability_request(), timeout).ok()?;
     (response.ok == 1).then(|| response.r.unwrap_or_default())
 }

@@ -137,6 +137,41 @@ fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
     );
 }
 
+#[test]
+fn a_check_takes_what_git_has_as_changed_in_the_project() {
+    let fx = empty_folder("check-git");
+    let script = |name: &str| format!("game/src/ReplicatedStorage/{name}.luau");
+    let write = |name: &str, source: &str| write_files(&fx, &[(&script(name), source)]);
+    write_files(
+        &fx,
+        &[
+            ("game/renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("beside/Other.luau", "return 1\n"),
+        ],
+    );
+    for name in ["Edited", "Gone", "Kept"] {
+        write(name, "return 1\n");
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-qm", "all"],
+    ] {
+        assert!(super::files::git(&fx.root, args), "{args:?}");
+    }
+    let project = fx.path("game/renium.project.jsonc");
+    let check = || fx.json(&["ck", "--project", &project]).ok();
+    let every = "nothing changed since the last commit: checked every script of the project";
+    assert_eq!(check()["note"], every);
+
+    write_files(&fx, &[("beside/Other.luau", "return 2\n")]);
+    fs::remove_file(fx.path(&script("Gone"))).unwrap();
+    write("Edited", "return 2\n");
+    write("New", "return 2\n");
+    let file = |name| json!({"file": format!("<root>/{}", script(name)), "ok": true});
+    assert_eq!(check()["files"], json!([file("Edited"), file("New")]));
+}
+
 fn mapped_project(fx: &Fixture) -> String {
     for dir in [
         "mapped/src/server",
@@ -519,7 +554,15 @@ fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
         "ServerScriptService.TS",
     ])
     .ok();
-    run(&["mv", "ReplicatedStorage.TS.Spare", "-I", "ServerStorage"]).ok();
+    run(&[
+        "mv",
+        "ReplicatedStorage.TS.Spare",
+        "-I",
+        "ReplicatedStorage",
+    ])
+    .ok();
+    assert_eq!(path("Spare"), json!(["ReplicatedStorage", "Spare"]));
+    run(&["mv", "ReplicatedStorage.Spare", "-I", "ServerStorage"]).ok();
     assert_eq!(path("Spare"), json!(["ServerStorage", "Spare"]));
     assert_eq!(
         target("ServerScriptService.TS.Name").as_deref(),

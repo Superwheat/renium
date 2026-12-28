@@ -11,6 +11,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::{Request, op};
+use crate::daemon::transport::connect_here;
 use crate::system::LockRecover;
 
 const PROOF_FIELD: &str = "_authorization";
@@ -261,14 +262,14 @@ fn prune_stale_keys(directory: &std::path::Path, keep_port: u16) {
 }
 
 fn control_port_listens(port: u16) -> bool {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     let timeout = Duration::from_millis(200);
     [
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ]
     .into_iter()
-    .any(|ip| TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok())
+    .any(|ip| connect_here(&SocketAddr::new(ip, port), timeout).is_ok())
 }
 
 fn protect(bytes: &[u8]) -> Result<Vec<u8>> {

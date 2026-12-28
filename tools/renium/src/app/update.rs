@@ -45,7 +45,7 @@ mod auto;
 #[path = "update/check.rs"]
 mod check;
 
-pub(crate) use auto::{NO_STUDIO, install_when_idle};
+pub(crate) use auto::{NO_STUDIO, install_when_idle, other_processes, subcommand};
 
 #[derive(Args)]
 pub struct UpdateArgs {

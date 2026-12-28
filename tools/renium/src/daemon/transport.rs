@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Read};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -88,53 +88,90 @@ pub(crate) fn is_loopback_endpoint(address: &SocketAddr) -> bool {
     address.ip().is_loopback()
 }
 
+/// Connects to a port of this computer. Windows itself asks one that nobody
+/// holds again and again, for up to two seconds.
+pub(crate) fn connect_here(address: &SocketAddr, limit: Duration) -> io::Result<TcpStream> {
+    #[cfg(windows)]
+    if windows_listens(address).is_ok_and(|listens| !listens) {
+        return Err(io::ErrorKind::ConnectionRefused.into());
+    }
+    TcpStream::connect_timeout(address, limit)
+}
+
+/// Whether a program listens on the port of an address.
+#[cfg(windows)]
+fn windows_listens(address: &SocketAddr) -> Result<bool> {
+    use std::mem::offset_of;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let (family, row, port) = if address.is_ipv4() {
+        let port = offset_of!(MIB_TCPROW_OWNER_PID, dwLocalPort);
+        (AF_INET, size_of::<MIB_TCPROW_OWNER_PID>(), port)
+    } else {
+        let port = offset_of!(MIB_TCP6ROW_OWNER_PID, dwLocalPort);
+        (AF_INET6, size_of::<MIB_TCP6ROW_OWNER_PID>(), port)
+    };
+    let table = windows_tcp_table(family, TCP_TABLE_OWNER_PID_LISTENER)?;
+    let (count, rows) = table.split_first_chunk().context("The table is empty")?;
+    let mut rows = (rows.chunks_exact(row)).take(u32::from_le_bytes(*count) as usize);
+    Ok(rows.any(|row| row[port..port + 2] == address.port().to_be_bytes()))
+}
+
+/// What Windows tells of the TCP ports of this computer.
+#[cfg(windows)]
+fn windows_tcp_table(family: u16, class: i32) -> Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
+
+    let mut size = 0;
+    let mut table = Vec::<u8>::new();
+    // It can grow between two calls.
+    loop {
+        let into = table.as_mut_ptr().cast();
+        // SAFETY: Windows writes no more than `size` bytes, which `table` has.
+        let status =
+            unsafe { GetExtendedTcpTable(into, &raw mut size, 0, family.into(), class, 0) };
+        match status {
+            NO_ERROR if !table.is_empty() => return Ok(table),
+            NO_ERROR | ERROR_INSUFFICIENT_BUFFER if size > 0 => table.resize(size as usize, 0),
+            _ => bail!("GetExtendedTcpTable failed with status {status}"),
+        }
+    }
+}
+
 /// The connections of programs inside this computer: their own port, that of the
 /// other end, and the process. One that has ended stays listed for minutes, of
 /// process 0.
 #[cfg(windows)]
 fn windows_local_tcp_connections() -> Result<Vec<(u16, u16, u32)>> {
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-    unsafe {
-        let mut size = 0;
-        let mut buffer = Vec::<u8>::new();
-        // The table can grow between two calls.
-        loop {
-            let status = GetExtendedTcpTable(
-                buffer.as_mut_ptr().cast(),
-                &raw mut size,
-                0,
-                AF_INET as u32,
-                TCP_TABLE_OWNER_PID_CONNECTIONS,
-                0,
-            );
-            match status {
-                NO_ERROR if !buffer.is_empty() => break,
-                NO_ERROR | ERROR_INSUFFICIENT_BUFFER if size > 0 => buffer.resize(size as usize, 0),
-                _ => bail!("GetExtendedTcpTable failed with status {status}"),
-            }
-        }
-        let table = &*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        // A program can use one port for a connection inside this computer and
-        // for another to the internet, and only the first can be the bridge's.
-        let port = |number: u32| u16::from_be((number & 0xFFFF) as u16);
-        Ok(rows
-            .iter()
-            .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127 && row.dwOwningPid != 0)
-            .map(|row| {
-                (
-                    port(row.dwLocalPort),
-                    port(row.dwRemotePort),
-                    row.dwOwningPid,
-                )
-            })
-            .collect())
-    }
+    let table = windows_tcp_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+    // SAFETY: Windows filled it as such a table.
+    let rows = unsafe {
+        let table = &*table.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+        std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
+    };
+    // A program can use one port for a connection inside this computer and
+    // for another to the internet, and only the first can be the bridge's.
+    let port = |number: u32| u16::from_be((number & 0xFFFF) as u16);
+    Ok(rows
+        .iter()
+        .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127 && row.dwOwningPid != 0)
+        .map(|row| {
+            (
+                port(row.dwLocalPort),
+                port(row.dwRemotePort),
+                row.dwOwningPid,
+            )
+        })
+        .collect())
 }
 
 #[cfg(windows)]
@@ -157,15 +194,15 @@ pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
 pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
     // SAFETY: it only reads who runs this process.
     let user = unsafe { libc::geteuid() };
-    connections(port, to)
+    connections()
         .iter()
-        .any(|(owner, _)| *owner == user)
+        .any(|(ends, owner, _)| *ends == (port, to) && *owner == user)
 }
 
-/// The connections from `port` to `to`, each by its user and the number of the
-/// socket it starts at.
+/// Every connection: its own port and that of the other end, its user, and the
+/// number of the socket it starts at.
 #[cfg(target_os = "linux")]
-fn connections(port: u16, to: u16) -> Vec<(u32, String)> {
+fn connections() -> Vec<((u16, u16), u32, String)> {
     let mut found = Vec::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let table = std::fs::read_to_string(path).unwrap_or_default();
@@ -173,9 +210,9 @@ fn connections(port: u16, to: u16) -> Vec<(u32, String)> {
             let mut columns = line.split_ascii_whitespace().skip(1);
             let mut end = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
             let ends = (end()?, end()?);
-            (ends == (port, to) && columns.next() == Some("01")).then_some(())?;
+            (columns.next() == Some("01")).then_some(())?;
             let user = columns.nth(3)?.parse().ok()?;
-            Some((user, columns.nth(1)?.to_owned()))
+            Some((ends, user, columns.nth(1)?.to_owned()))
         }));
     }
     found
@@ -304,8 +341,9 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     use crate::project::workflows::vinegar::{start_ticks, studios};
     use std::collections::HashSet;
 
-    let inodes = connections(port, to).into_iter().map(|(_, inode)| inode);
-    let inodes = inodes.collect::<HashSet<_>>();
+    let inodes = (connections().into_iter())
+        .filter_map(|(ends, _, inode)| (ends == (port, to)).then_some(inode))
+        .collect::<HashSet<_>>();
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
     }
@@ -362,10 +400,48 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
     ports.filter(|port| *port != 0).collect()
 }
 
+/// The ports at the other ends of a process's connections.
+#[cfg(windows)]
+pub(crate) fn ports_connected_from(pid: u32) -> Vec<u16> {
+    let connections = windows_local_tcp_connections().unwrap_or_default();
+    let of_it = connections.into_iter().filter(|(.., owner)| *owner == pid);
+    of_it.map(|(_, to, _)| to).collect()
+}
+
+/// The ports at the other ends of a process's connections.
+#[cfg(target_os = "macos")]
+pub(crate) fn ports_connected_from(pid: u32) -> Vec<u16> {
+    let connected = sockets_of(pid).into_iter().filter(|(.., is)| *is);
+    connected.map(|(_, to, _)| to).collect()
+}
+
+/// The ports at the other ends of a process's connections.
+#[cfg(target_os = "linux")]
+pub(crate) fn ports_connected_from(pid: u32) -> Vec<u16> {
+    let held = sockets_of(pid);
+    let connections = connections().into_iter();
+    let of_it = connections.filter(|(.., inode)| held.contains(inode));
+    of_it.map(|((_, to), ..)| to).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{own_process_holds, pid_for_tcp_connection};
+    use super::{connect_here, own_process_holds, pid_for_tcp_connection, ports_connected_from};
     use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_port_nobody_holds_refuses_at_once() {
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(host).unwrap();
+            let address = listener.local_addr().unwrap();
+            assert!(connect_here(&address, Duration::from_secs(5)).is_ok());
+            drop(listener);
+            let asked = Instant::now();
+            assert!(connect_here(&address, Duration::from_secs(5)).is_err());
+            assert!(asked.elapsed() < Duration::from_secs(1));
+        }
+    }
 
     #[test]
     fn a_connection_is_known_by_both_its_ends() {
@@ -381,7 +457,9 @@ mod tests {
             );
             assert!(own_process_holds(port, to));
             assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
+            assert!(ports_connected_from(std::process::id()).contains(&to));
         }
+        assert!(ports_connected_from(u32::MAX).is_empty());
     }
 }
 

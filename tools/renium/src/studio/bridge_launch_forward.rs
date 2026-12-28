@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use super::*;
 use crate::daemon::is_process_alive;
-use crate::daemon::transport::own_process_holds;
+use crate::daemon::transport::{connect_here, own_process_holds};
 
 const YIELD_REQUEST: &[u8] = b"RENIUM-YIELD\n";
 
@@ -276,7 +276,7 @@ fn say(host: &str, port: u16, words: &[u8]) -> bool {
     let Ok(address) = format!("{host}:{port}").parse::<SocketAddr>() else {
         return false;
     };
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) else {
+    let Ok(mut stream) = connect_here(&address, Duration::from_millis(250)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));

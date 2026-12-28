@@ -162,7 +162,9 @@ const LOG_HEAD_BYTES: u64 = 8 * 1024;
 pub(crate) fn studio_log_for_process(pid: u32, started_unix: Option<u64>) -> Option<PathBuf> {
     let marker = format!("for process '{pid}'");
     let mut found: Option<(u64, PathBuf)> = None;
-    for entry in std::fs::read_dir(studio_log_directory()?).ok()?.flatten() {
+    let folder = headless::of(pid).and_then(|session| session.log_folder());
+    let folder = folder.or_else(studio_log_directory)?;
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -211,7 +213,7 @@ fn studio_log_startup(pid: u32, started_unix: Option<u64>) -> Option<String> {
     Some(String::from_utf8_lossy(&head).into_owned())
 }
 
-/// Closing a test logs far less than this.
+/// More than most tests log.
 const LOG_END_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn studio_log_end(pid: u32) -> Option<String> {
@@ -222,13 +224,29 @@ pub(crate) fn studio_log_end(pid: u32) -> Option<String> {
 }
 
 fn log_end(log: &Path) -> Option<String> {
+    log_back_to(log, |_| true)
+}
+
+/// The end of a log, from before the place that `holds` looks for.
+fn log_back_to(log: &Path, holds: impl Fn(&str) -> bool) -> Option<String> {
     let mut file = std::fs::File::open(log).ok()?;
     let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(LOG_END_BYTES)))
-        .ok()?;
-    let mut end = Vec::new();
-    file.read_to_end(&mut end).ok()?;
-    Some(String::from_utf8_lossy(&end).into_owned())
+    let mut bytes = LOG_END_BYTES;
+    loop {
+        let start = length.saturating_sub(bytes);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut end = Vec::new();
+        file.read_to_end(&mut end).ok()?;
+        let end = String::from_utf8_lossy(&end);
+        let whole = match start {
+            0 => &*end,
+            _ => end.split_once('\n').map_or("", |(_, lines)| lines),
+        };
+        if start == 0 || holds(whole) {
+            return Some(whole.to_owned());
+        }
+        bytes *= 4;
+    }
 }
 
 /// Whether a line of a log begins an entry. A message of several lines goes on
@@ -308,25 +326,56 @@ pub(crate) fn closing(
     pids: &HashSet<u32>,
     began: SystemTime,
 ) -> Closing {
-    let logs = match session.and_then(|session| session.logs(began)) {
-        Some(logs) => logs.iter().filter_map(|log| log_end(log)).collect(),
-        None => (pids.iter())
-            .filter_map(|pid| studio_log_end(*pid))
-            .collect::<Vec<_>>(),
-    };
+    let logs = session.and_then(|session| session.logs(began));
+    let logs = logs.unwrap_or_else(|| {
+        let log = |pid: &u32| studio_log_for_process(*pid, studio_process_started_unix(*pid));
+        pids.iter().filter_map(log).collect()
+    });
     let began = log_stamp(began);
+    let is_earlier = |log: &str| {
+        let first = log.lines().find(|line| is_stamped(line));
+        first.is_some_and(|line| line < began.as_str())
+    };
     let mut closing = Closing::default();
     for log in logs {
-        closing.waits.extend(close_waits_in_log(&log, &began));
-        closing.errors.extend(close_errors_in_log(&log, &began));
+        if let Some(log) = log_back_to(&log, is_earlier) {
+            closing.waits.extend(close_waits_in_log(&log, &began));
+            closing.errors.extend(errors_in_log(&log, &began));
+        }
     }
     closing
+}
+
+/// What Studio logs when it starts a test inside the Edit window's process.
+const TEST_STARTS: &str = "] initiatePlaySolo: ";
+
+/// The errors that Studio `pid` logged from the start of its test until some
+/// moment, as entries of a console.
+pub(crate) fn errors_before(pid: u32, until: SystemTime) -> Vec<Value> {
+    let log = studio_log_for_process(pid, studio_process_started_unix(pid));
+    let log = log.and_then(|log| log_back_to(&log, |log| log.contains(TEST_STARTS)));
+    errors_before_in_log(&log.unwrap_or_default(), &log_stamp(until))
+}
+
+fn errors_before_in_log(log: &str, until: &str) -> Vec<Value> {
+    let is_before = |line: &&str| !is_stamped(line) || *line < until;
+    let before = log.split_inclusive('\n').take_while(is_before);
+    let log = &log[..before.map(str::len).sum()];
+    errors_in_log(&log[log.rfind(TEST_STARTS).unwrap_or_default()..], "")
 }
 
 /// What Studio logs of a handler of `BindToClose` that raised an error.
 const CLOSE_ERROR: &str = "[FLog::CloseDataModel] onBoundCloseFunctionError - ";
 
-fn close_errors_in_log(text: &str, began: &str) -> Vec<Value> {
+/// Whether a message names the line of a frame, `Script 'PATH', Line N`.
+fn is_named_by(message: &str, frame: &str) -> bool {
+    let (path, line) = frame.split_once("', Line ").unwrap_or_default();
+    let line = line.split(' ').next().unwrap_or_default();
+    let path = path.trim_start_matches("Script '");
+    !line.is_empty() && message.contains(&format!("{path}:{line}:"))
+}
+
+fn errors_in_log(text: &str, began: &str) -> Vec<Value> {
     let mut lines = (text.lines()).skip_while(|line| !is_stamped(line) || *line < began);
     let mut errors = Vec::<Value>::new();
     while let Some(line) = lines.next() {
@@ -335,16 +384,21 @@ fn close_errors_in_log(text: &str, began: &str) -> Vec<Value> {
             errors.retain(|error| error["message"] != message);
             json!({ "level": "error", "message": message, "where": "in BindToClose" })
         } else if let Some((_, message)) = line.split_once("[FLog::CreatorError] Error: ") {
-            let stack = (lines.clone())
+            let mut stack = (lines.clone())
                 .take_while(|line| !line.contains("[FLog::CreatorError]"))
                 .filter_map(|line| Some(line.split_once("[FLog::CreatorOutput] Info: ")?.1))
                 .take_while(|said| *said != "Stack End")
                 .filter(|said| said.starts_with("Script '"))
                 .collect::<Vec<_>>();
-            if stack.is_empty() {
+            // One of the engine has neither, one of a script that does not
+            // compile only the line.
+            let line = message.split(':').nth(1).unwrap_or_default();
+            if stack.is_empty() && line.parse::<u32>().is_err() {
                 continue;
             }
-            json!({ "level": "error", "message": message, "where": stack.join("\n") })
+            stack.retain(|frame| !is_named_by(message, frame));
+            let place = Some(stack.join("\n")).filter(|place| !place.is_empty());
+            json!({ "level": "error", "message": message, "where": place })
         } else {
             continue;
         };
@@ -967,7 +1021,17 @@ fn verdict_text(observation: &Observation<'_>) -> String {
     ) {
         return held_verdict(*pid, question);
     }
-    format!("{}{note}", connection_verdict(observation))
+    let has_plugin = !matches!(observation.plugin, Some((_, None)));
+    let may_be_another = match has_plugin
+        && !observation.place_is_known
+        && !observation.clients_connected
+    {
+        true => {
+            " If that Studio belongs to something else, leave it: `rbx so` opens this project's place."
+        }
+        false => "",
+    };
+    format!("{}{may_be_another}{note}", connection_verdict(observation))
 }
 
 /// A Studio that is not running, or one that reported its own failure.
@@ -1708,6 +1772,18 @@ mod tests {
             assert!(!super::is_hopeless(&found, &[]), "{state}");
         }
 
+        // Without a known place it may be the Studio of something else.
+        let may_be_left = |place_is_known| {
+            let starting = &[(4711, 3)];
+            let observation = Observation {
+                starting,
+                place_is_known,
+                ..RUNS
+            };
+            verdict_text(&observation).contains("leave it")
+        };
+        assert_eq!([true, false].map(may_be_left), [false, true]);
+
         // A place no Studio has open is said before anything about others.
         let closed = verdict_text(&Observation {
             clients_connected: true,
@@ -1728,7 +1804,7 @@ mod tests {
 
     #[test]
     fn only_a_studio_that_may_have_the_place_is_waited_for() {
-        use crate::project::workflows::TEST_STUDIO_WINDOWS;
+        use crate::project::workflows::{TEST_SERVED_BY_OTHERS, TEST_STUDIO_WINDOWS};
 
         fn folder(name: &str) -> std::path::PathBuf {
             std::env::temp_dir().join(format!("renium-waits-{}-{name}", std::process::id()))
@@ -1752,6 +1828,11 @@ mod tests {
             file: Some(folder("own").join("Game.rbxl")),
             game_id: None,
             place_id: None,
+        };
+        let lobby = crate::automation::StudioReopenTarget {
+            file: None,
+            game_id: Some(10),
+            place_id: Some(20),
         };
         let missing = folder("own").join("gone.rbxl").display().to_string();
         type Windows = fn() -> Vec<(u32, String, Option<u64>)>;
@@ -1809,6 +1890,24 @@ mod tests {
                 Some(16),
             ),
             ("a file of no project", loose, None, None, "", Some(17)),
+            ("another daemon's, no place", loose, None, None, "", None),
+            (
+                "another daemon's, its own file",
+                with_own,
+                None,
+                Some(&own),
+                "",
+                Some(14),
+            ),
+            ("its own id", published, None, Some(&lobby), "", Some(18)),
+            (
+                "another daemon's, its own id",
+                published,
+                None,
+                Some(&lobby),
+                "",
+                None,
+            ),
             ("the id asked for", published, None, None, "20", Some(18)),
             (
                 "a name no id tells",
@@ -1820,6 +1919,8 @@ mod tests {
             ),
         ] {
             TEST_STUDIO_WINDOWS.set(Some(windows));
+            let of_others = case.starts_with("another daemon's");
+            TEST_SERVED_BY_OTHERS.set(if of_others { &[14, 17, 18] } else { &[] });
             let clients = connected.map(edit).unwrap_or(serde_json::json!([]));
             let clients = clients.as_array().unwrap();
             let found = super::diagnose(clients, target, &folder("own"), selector);
@@ -1831,10 +1932,11 @@ mod tests {
                 serde_json::json!(left.collect::<Vec<_>>()),
                 "{case}"
             );
-            let its_own = [14]
-                .iter()
-                .filter(|_| case == "its own")
-                .collect::<Vec<_>>();
+            let its_own: &[u32] = match case {
+                "its own" | "another daemon's, its own file" => &[14],
+                "its own id" => &[18],
+                _ => &[],
+            };
             assert_eq!(
                 found["unconnectedHere"],
                 serde_json::json!(its_own),
@@ -1846,6 +1948,7 @@ mod tests {
                 "{case}"
             );
         }
+        TEST_SERVED_BY_OTHERS.set(&[]);
         TEST_STUDIO_WINDOWS.set(Some(loose));
         let connected = edit(17);
         let found = super::diagnose(connected.as_array().unwrap(), None, &folder("own"), "");
@@ -2063,25 +2166,69 @@ Existing data has not been overwritten. New data is temporarily saved in 'C:/A.r
         );
     }
 
+    fn line(second: u32, event: &str) -> String {
+        format!("2026-12-24T00:01:{second:02}.400Z,{second}.400957,448c,6,Warning [FLog::{event}\n")
+    }
+
+    fn error(second: u32, script: &str, message: &str) -> String {
+        let frame = format!("CreatorOutput] Info: Script '{script}', Line 7");
+        [
+            line(second, &format!("CreatorError] Error: {message}")),
+            line(second, "CreatorOutput] Info: Stack Begin"),
+            line(second, &frame),
+            line(second, "CreatorOutput] Info: Stack End"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn errors_from_before_a_runtime_listened_are_found_behind_a_flood() {
+        let folder = crate::tests::support::temp_dir("early-errors");
+        let log = folder.join("log");
+        let main = "ServerScriptService.Main";
+        let starts = "PlaySoloManager] initiatePlaySolo: PlaceStateTransitionStatus becomes StartingPlayTest";
+        let flood = line(12, "CreatorWarning] Warning: reached the limit");
+        let text = [
+            line(8, starts),
+            error(9, main, "of an earlier test"),
+            line(10, starts),
+            line(
+                11,
+                "CreatorError] Error: ServerScriptService.New:3: Incomplete statement",
+            ),
+            line(
+                11,
+                "CreatorError] Error: Failed to load rbxassetid://1: timed out",
+            ),
+            error(11, main, "no Shop"),
+            error(11, main, "ServerScriptService.Main:7: no Shop"),
+            flood.repeat(super::LOG_END_BYTES as usize / flood.len()),
+            error(13, main, "heard"),
+        ];
+        std::fs::write(&log, text.concat()).unwrap();
+        let end = super::log_back_to(&log, |log| log.contains(super::TEST_STARTS)).unwrap();
+        let errors = super::errors_before_in_log(&end, "2026-12-24T00:01:12.900");
+        let found = (errors.iter())
+            .map(|error| ["message", "where"].map(|field| error[field].as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                [
+                    Some("ServerScriptService.New:3: Incomplete statement"),
+                    None
+                ],
+                [
+                    Some("no Shop"),
+                    Some("Script 'ServerScriptService.Main', Line 7")
+                ],
+                [Some("ServerScriptService.Main:7: no Shop"), None],
+            ]
+        );
+    }
+
     #[test]
     fn a_stop_tells_the_errors_no_console_had_time_for() {
-        let line = |second: u32, event: &str| {
-            format!(
-                "2026-12-24T00:01:{second:02}.400Z,{second}.400957,448c,6,Warning [FLog::{event}\n"
-            )
-        };
-        let error = |second, script: &str, message: &str| {
-            [
-                line(second, &format!("CreatorError] Error: {message}")),
-                line(second, "CreatorOutput] Info: Stack Begin"),
-                line(
-                    second,
-                    &format!("CreatorOutput] Info: Script '{script}', Line 7"),
-                ),
-                line(second, "CreatorOutput] Info: Stack End"),
-            ]
-            .concat()
-        };
         let saves = "ServerScriptService.Saves";
         let log = [
             "goes on\n".to_owned(),
@@ -2106,7 +2253,7 @@ Existing data has not been overwritten. New data is temporarily saved in 'C:/A.r
         .concat();
         let began = "2026-12-24T00:01:10.900";
         assert_eq!(
-            super::close_errors_in_log(&log, began),
+            super::errors_in_log(&log, began),
             [
                 serde_json::json!({
                     "level": "error",

@@ -232,11 +232,17 @@ impl Staged {
     fn make_parent(&mut self, service: &str, to_make: Option<(PathBuf, String)>) -> Result<()> {
         if let Some((store, path)) = to_make {
             make_parent_folders(&store, &path)?;
-            list_again();
-            self.stages.remove(service);
-            self.structures = Structures::default();
+            self.read_again(service);
         }
         Ok(())
+    }
+
+    /// Forgets what was read before `service` changed, which is composed again
+    /// in the same place.
+    fn read_again(&mut self, service: &str) {
+        list_again();
+        self.stages.remove(service);
+        self.structures = Structures::default();
     }
 
     /// Readies the store of `service` for the instances of `from` that a copy
@@ -273,9 +279,7 @@ impl Staged {
             take_in_script_files(&store)?;
         }
         if written() != before {
-            list_again();
-            self.stages.remove(service);
-            self.structures.0.remove(&path_key(&store));
+            self.read_again(service);
         }
         let Some(path) = path.filter(|_| store.is_file()) else {
             return Ok(None);

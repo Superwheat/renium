@@ -2538,7 +2538,7 @@ impl Coordinator {
                     "start": false,
                     "includeGenerations": true,
                     "capturePushProof": true,
-                    "captureLocalPushProof": stop.is_some(),
+                    "captureLocalPushProof": true,
                     "pulledPushProof": held.pulled_proof(),
                 }),
             )?;

@@ -1042,7 +1042,7 @@ impl MergedEdits {
                 args,
                 expected_project: Some(project),
                 kept_stores: changes.editor.clone(),
-                merged: Some(&merged),
+                merged: Some(&mut merged),
             },
         )?;
         if push_applied_nothing(&summary) {
@@ -1052,23 +1052,10 @@ impl MergedEdits {
         let order = studio_order::keep_order_taken(&state, order, [&merged, aligned], &took)?;
         let mut held = project.clone();
         for (path, now) in &generated.entries {
-            let was = held.entries.insert(path.clone(), now.clone());
-            let mut store = now.clone();
-            if let (
-                true,
-                Some(SnapshotEntry::File(both)),
-                Some(SnapshotEntry::File(was)),
-                SnapshotEntry::File(now),
-            ) = (
-                changes.editor.contains(path),
-                merged.entries.get(path),
-                &was,
-                now,
-            ) {
-                let both = studio_store_after(both, [was, now], (path, Took::PUSH))?;
-                store = SnapshotEntry::file(both);
+            held.entries.insert(path.clone(), now.clone());
+            if !changes.editor.contains(path) {
+                merged.entries.insert(path.clone(), now.clone());
             }
-            merged.entries.insert(path.clone(), store);
         }
         let written = generated.entries.keys().cloned().collect();
         apply_snapshot_paths(&stage.project_root, &written, &merged)?;
