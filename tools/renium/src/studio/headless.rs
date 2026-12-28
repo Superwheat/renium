@@ -592,7 +592,7 @@ fn find(pid: u32) -> Option<Session> {
         return None;
     }
     #[cfg(windows)]
-    let parents = crate::studio::performance::process_entries()
+    let parents = crate::system::processes::running()
         .ok()?
         .into_iter()
         .map(|entry| (entry.pid, entry.parent))

@@ -63,6 +63,8 @@
 - **A test that Renium cannot reach can still be ended.** `rbx play -x`, `rbx play -r`, the next `rbx play -s`, and `rbx test` now use Studio's own Stop when the test has no plugin to ask, for example because Studio ended it. Before, they failed until someone stopped the test by hand.
 - **A lost sign-in is named at once.** When the windows of a test with players show the Roblox sign-in instead of the place, `rbx play -s` says so as soon as the first one asks. Before, it waited 100 s and then advised to start again.
 - **Background processes no longer hold files of your shell open.** On Linux and macOS, a Studio or background process that Renium started kept every file open that the shell had open at that moment, including its locks, until it ended.
+- **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts.
+
 
 ## 0.7.8 - 2026-12-28
 
