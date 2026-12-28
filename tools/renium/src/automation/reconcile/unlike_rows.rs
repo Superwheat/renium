@@ -13,8 +13,7 @@ use crate::settings::bytecode::blocks::{
 };
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
 use crate::settings::equivalence::{
-    align_instance_values, canonicalize_instances, match_block_stores_compact,
-    settings_ids_told_alone_with_unique_ids,
+    align_instance_values, canonicalize_instances, ids_told_in_order, match_block_stores_compact,
 };
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::refs::store_service;
@@ -255,25 +254,10 @@ pub(crate) fn under_ids_of(base: &[u8], copy: &[u8]) -> Result<Option<Vec<u8>>> 
 
 /// Those ids, by the rows of `copy`.
 pub(super) fn ids_under(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
-    Ok(match ids_told_alone(base, copy)? {
+    Ok(match ids_told_in_order(base, copy)? {
         Some(ids) => Some(ids),
         None => match_block_stores_compact(base, copy)?.map(|(ids, _)| ids),
     })
-}
-
-/// Those ids, where an id, a UniqueId or its place under its parent tells
-/// every instance of `copy` by itself.
-fn ids_told_alone(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
-    let read = |bytes| {
-        let store = BlockStore::open(bytes)?;
-        let mut document = store.structure()?;
-        let unique_ids = store.extract_unique_ids_and_root_camera(&mut document.instances)?;
-        anyhow::Ok((document, unique_ids))
-    };
-    let (base, copy) = rayon::join(|| read(base), || read(copy));
-    let ((base, base_ids), (copy, copy_ids)) = (base?, copy?);
-    let told = settings_ids_told_alone_with_unique_ids(&base, &copy, &base_ids, &copy_ids);
-    Ok(told.map(|(ids, _)| ids))
 }
 
 /// Whether one of two copies of a store holds no id the other lacks.
@@ -737,10 +721,7 @@ pub(super) fn with_the_files_ids(
         in_place
             .or_else(in_the_same_tree)
             .or_else(as_kept)
-            .or_else(|| {
-                let synced = synced(path).filter(|synced| files != synced)?;
-                under_ids_of(&synced, held).ok()?
-            })
+            .or_else(|| under_ids_of(&synced(path)?, held).ok()?)
             .map(|store| (path.clone(), SnapshotEntry::file(store)))
     };
     let stores = (files.unlike_stores(studio).into_par_iter())

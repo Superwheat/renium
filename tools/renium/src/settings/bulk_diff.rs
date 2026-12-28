@@ -1476,6 +1476,105 @@ fn under_one_name(
     row.properties
 }
 
+/// Whether a value names an instance otherwise than by its row.
+fn unsettled(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(unsettled),
+        Value::Object(object) => {
+            object.contains_key("settingsId")
+                || object.get("_type").and_then(Value::as_str) == Some("Ref")
+                    && !object.contains_key("instanceIndex")
+                || object.values().any(unsettled)
+        }
+        _ => false,
+    }
+}
+
+/// How paired instances of two stores differ, by the rows of the observed.
+#[derive(Default)]
+pub(crate) struct Unlike {
+    /// Those that may hold another value under a name the desired hold.
+    pub(crate) rows: Vec<usize>,
+    /// The names only the observed hold, each with the rows that do.
+    pub(crate) more: Vec<(String, Vec<usize>)>,
+}
+
+/// How the instances that `obs_to_des` pairs differ, of those `wanted` does
+/// not take only which may name another instance.
+pub(crate) fn unlike_pairs(
+    (desired, observed): (&BlockStore<'_>, &BlockStore<'_>),
+    (desired_rows, observed_rows): (&[SettingsBytecodeInstance], &[SettingsBytecodeInstance]),
+    obs_to_des: &[Option<usize>],
+    wanted: &[bool],
+) -> Result<Unlike> {
+    let sides = Sides {
+        desired,
+        observed,
+        desired_rows,
+        observed_rows,
+        obs_to_des,
+        is_twin: &[],
+        edited: None,
+        database: rbx_reflection_database::get()?,
+        service: "",
+    };
+    let names_one = |value: &Option<ExtractedValue>| match value {
+        Some(ExtractedValue::Json(value)) => {
+            !crate::settings::bytecode::positions_named(std::iter::once(value)).is_empty()
+                || unsettled(value)
+        }
+        _ => false,
+    };
+    let apart = |name: &str, (row, d, o): (usize, &Option<_>, &Option<_>)| {
+        let json = |value: &Option<ExtractedValue>, is: fn(&Value) -> bool| match value {
+            Some(ExtractedValue::Json(value)) => is(value),
+            _ => false,
+        };
+        if let (Some(held), Some(other)) = (d, o)
+            && ExtractedValue::same_bits(held, other)
+        {
+            return json(d, unsettled);
+        }
+        let read = |value: &Value| holds_marker(value) || unsettled(value);
+        if json(d, read) || json(o, read) {
+            return true;
+        }
+        let class = observed_rows[row].class_name.as_str();
+        let [d, o] = [d, o].map(|value| value.as_ref().map(ExtractedValue::as_json));
+        matches!(name, "Attributes" | "Tags")
+            || class == "Terrain"
+            || !reconciliation_property_values_equal(class, name, d.as_deref(), o.as_deref())
+    };
+    let units = changed_rows(&sides, &[], true, |columns| {
+        let mut unlike = Unlike::default();
+        for (name, cells) in columns {
+            let mut more = Vec::new();
+            for (_, row, d, o) in cells {
+                if !wanted[*row] && !names_one(d) && !names_one(o) {
+                    continue;
+                }
+                if d.is_none() && wanted[*row] && name != "Attributes" {
+                    more.push(*row);
+                } else if apart(name, (*row, d, o)) {
+                    unlike.rows.push(*row);
+                }
+            }
+            if !more.is_empty() {
+                unlike.more.push((name.clone(), more));
+            }
+        }
+        Ok(unlike)
+    })?;
+    let mut unlike = Unlike::default();
+    for unit in units {
+        unlike.rows.extend(unit.rows);
+        unlike.more.extend(unit.more);
+    }
+    unlike.rows.sort_unstable();
+    unlike.rows.dedup();
+    Ok(unlike)
+}
+
 pub(crate) fn matching_rows_by_column_hash_stores(
     (desired, observed): (&BlockStore<'_>, &BlockStore<'_>),
     (desired_rows, observed_rows): (&[SettingsBytecodeInstance], &[SettingsBytecodeInstance]),
@@ -1503,18 +1602,6 @@ pub(crate) fn matching_rows_by_column_hash_stores(
         database: rbx_reflection_database::get()?,
         service: "",
     };
-    fn unsettled(value: &Value) -> bool {
-        match value {
-            Value::Array(items) => items.iter().any(unsettled),
-            Value::Object(object) => {
-                object.contains_key("settingsId")
-                    || object.get("_type").and_then(Value::as_str) == Some("Ref")
-                        && !object.contains_key("instanceIndex")
-                    || object.values().any(unsettled)
-            }
-            _ => false,
-        }
-    }
     let unequal = changed_rows(&sides, &[], true, |columns| {
         let mut rows = Vec::new();
         let mut absent_cache: AHashMap<(&str, &str), Option<Option<ExtractedValue>>> =
