@@ -44,6 +44,9 @@ pub(crate) struct Unkept {
     /// Whether Studio held its own value when it was last compared.
     #[serde(default)]
     differs: bool,
+    /// Whether a file beside the stores gives it, so that no store tells of it.
+    #[serde(default)]
+    pub(crate) described: bool,
 }
 
 fn shown<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
@@ -95,6 +98,7 @@ impl Unkept {
             studio: None,
             reason: String::new(),
             differs: true,
+            described: false,
         };
         unkept.files = unkept.held(wanted);
         let kept = unkept.held(held);
@@ -197,6 +201,10 @@ impl Unkept {
         Some(self.held(&document.instances[row]))
     }
 
+    fn is_stored_in(&self, target: &[String]) -> bool {
+        !self.described && self.path_segments.starts_with(target)
+    }
+
     fn is_of(&self, services: &[String]) -> bool {
         (self.path_segments.first()).is_some_and(|service| services.contains(service))
     }
@@ -262,14 +270,14 @@ impl Known {
         });
         let (files, studio) = (files()?, studio()?);
         if files == studio {
-            for row in (self.rows.iter_mut()).filter(|row| row.path_segments.starts_with(&target)) {
+            for row in self.rows.iter_mut().filter(|row| row.is_stored_in(&target)) {
                 self.changed |= std::mem::take(&mut row.differs);
             }
             return Ok(None);
         }
         let files = decoded_settings_document(Some(&SnapshotEntry::file(files)))?;
         let mut studio = decoded_settings_document(Some(&SnapshotEntry::file(studio)))?;
-        let given = self.give(&target, (&files, &|| synced.as_ref()), &mut studio);
+        let given = self.give(&target, (&files, Some(&|| synced.as_ref())), &mut studio);
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
 
@@ -311,8 +319,7 @@ impl Known {
     fn known_target(&self, path: &Path) -> Option<Vec<String>> {
         let target = crate::project::storage::store_target(path).filter(|_| is_store_path(path))?;
         let mut rows = self.rows.iter();
-        (!target.is_empty() && rows.any(|row| row.path_segments.starts_with(&target)))
-            .then_some(target)
+        (!target.is_empty() && rows.any(|row| row.is_stored_in(&target))).then_some(target)
     }
 
     /// Forgets the values that the store at `path` no longer has in `files` as
@@ -333,7 +340,7 @@ impl Known {
         let files = decoded_settings_document(Some(&files))?;
         let count = self.rows.len();
         self.rows.retain(|row| {
-            row.value_in(&files, &target)
+            (row.value_in(&files, &target).filter(|_| !row.described))
                 .is_none_or(|value| row.same(&value, &row.files) && !took(row, &target))
         });
         self.changed |= self.rows.len() < count;
@@ -420,15 +427,21 @@ impl Known {
 
     /// `stand_in` for the instance at `target` and those below it, and
     /// whether that changed `studio`. A value that the `files` changed since
-    /// stands as the last sync has it.
+    /// stands as the last sync has it. Only a store has a `synced` one.
     pub(crate) fn give<'a>(
         &mut self,
         target: &[String],
-        (files, synced): (&SettingsBytecode, &dyn Fn() -> Option<&'a SettingsBytecode>),
+        (files, synced): (
+            &SettingsBytecode,
+            Option<&dyn Fn() -> Option<&'a SettingsBytecode>>,
+        ),
         studio: &mut SettingsBytecode,
     ) -> bool {
         let mut given = false;
-        for row in (self.rows.iter_mut()).filter(|row| row.path_segments.starts_with(target)) {
+        for row in (self.rows.iter_mut()).filter(|row| match synced {
+            Some(_) => row.is_stored_in(target),
+            None => row.path_segments.starts_with(target),
+        }) {
             let (Some(wanted), Some(place)) =
                 (row.value_in(files, target), row.row_in(studio, target))
             else {
@@ -437,7 +450,7 @@ impl Known {
             let held = row.held(&studio.instances[place]);
             let sent = || {
                 row.same(&wanted, &row.files)
-                    || synced()
+                    || (synced.and_then(|synced| synced()))
                         .and_then(|synced| row.value_in(synced, target))
                         .is_some_and(|was| row.same(&was, &row.files))
             };
@@ -778,6 +791,7 @@ pub(crate) fn settle(
     for field in &mut fields {
         if let Some(read) = unkept.iter().find(|read| read.is_field_of(field)) {
             field.studio.clone_from(&read.studio);
+            field.described = read.described;
         }
     }
     let found = (unkept.into_iter())
