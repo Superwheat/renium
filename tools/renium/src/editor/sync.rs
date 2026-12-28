@@ -8588,10 +8588,11 @@ fn held_by_studio<'a>(
         let synced = args.last_sync.as_ref().and_then(|files| files.get(*file));
         let live = sources.get(index).and_then(|live| live.as_ref().ok());
         let texts = live.map(|live| [live.source.clone(), format!("{}\n", live.source)]);
-        let as_synced = texts
-            .iter()
-            .flatten()
-            .find(|text| synced.is_some_and(|synced| holds_digest(file, text.as_bytes(), synced)));
+        let had = |text: &[u8]| {
+            synced.is_some_and(|synced| holds_digest(file, text, synced))
+                || (args.pair_state.as_ref()).is_some_and(|last| last.had_text(file, text))
+        };
+        let as_synced = (texts.iter().flatten()).find(|text| had(text.as_bytes()));
         if synced.is_some() && as_synced.is_none() {
             changed.insert(file.to_string_lossy().replace('\\', "/"));
         }

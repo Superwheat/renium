@@ -3066,12 +3066,21 @@ impl SyncedFiles {
         let kept = ScopeSet::new(&kept);
         let covers = |path: &Path| selected.contains(path) && !kept.contains(path);
         let taken = hashes.filter(|(p, _)| !derived_project_path(p) && covers(p));
+        let mut held = HashSet::new();
         let (_, mut synced) = rayon::join(
-            || files.retain(|p, _| !covers(p)),
+            || {
+                files.retain(|path, digest| {
+                    let goes = covers(path);
+                    if goes && is_source_path(path) {
+                        held.insert(std::mem::take(digest));
+                    }
+                    !goes
+                });
+            },
             || taken.collect::<PathMap<_>>(),
         );
         for (path, digest) in settled {
-            files.remove(&path);
+            held.extend(files.remove(&path));
             synced.remove(&path);
             synced.extend(digest.map(|digest| (path, digest)));
         }
@@ -3099,6 +3108,10 @@ impl SyncedFiles {
         }
         let stale = !named.is_subset(&store_digests(&synced.hashes));
         keep_synced_stores(&synced.path, &stores, stale)?;
+        let scripts = (others.iter())
+            .filter(|(path, digest)| is_source_path(path) && !held.contains(digest))
+            .collect::<Vec<_>>();
+        keep_mixed_scripts(&synced.path, &scripts, &synced.hashes)?;
         keep_described_files(&synced.path, &others, &synced.hashes)?;
         KnownUnkept::forget_replaced(&synced, &stores)?;
         Ok(synced)
@@ -3169,6 +3182,24 @@ impl SyncedFiles {
             .or_else(|| Some(FileBytes::from("{}")).filter(intact))
     }
 
+    /// The script at `path` as the last sync left it, where its lines end in
+    /// more than one way.
+    pub(crate) fn kept_script(&self, path: &Path) -> Option<FileBytes> {
+        let digest = self.hashes.get(path)?;
+        let copy = fs::read(mixed_copies(&self.path).join(digest)).ok()?;
+        Some(FileBytes::from(copy)).filter(|bytes| bytes.sha256() == digest)
+    }
+
+    /// Whether the last sync left a script with the lines of `text` at `path`,
+    /// told by its copy: Studio ends all lines in one way.
+    pub(crate) fn had_text(&self, path: &Path, text: &[u8]) -> bool {
+        use crate::system::text::normalized_source_bytes;
+        crate::automation::reconcile::is_source_path(path)
+            && (self.kept_script(path)).is_some_and(|kept| {
+                normalized_source_bytes(&kept).eq(normalized_source_bytes(text))
+            })
+    }
+
     /// The same files as the state at `path`, with the stores they name kept.
     pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
         use crate::automation::reconcile::{SnapshotEntry, recorded_files};
@@ -3227,6 +3258,33 @@ fn described_copies(state: &Path) -> PathBuf {
     state.with_file_name("files")
 }
 
+/// Apart from `described_copies`, whose folder makes a project one that syncs
+/// with its parts.
+fn mixed_copies(state: &Path) -> PathBuf {
+    state.with_file_name("scripts")
+}
+
+/// Keeps a copy of each of `scripts` whose lines end in more than one way: its
+/// digest does not tell the text that Studio holds of it.
+fn keep_mixed_scripts(
+    state: &Path,
+    scripts: &[&(PathBuf, String)],
+    all: &PathMap<String>,
+) -> Result<()> {
+    let Some(root) = state.ancestors().nth(3) else {
+        return Ok(());
+    };
+    scripts.par_iter().try_for_each(|(path, digest)| {
+        let bytes = fs::read(root.join(path)).unwrap_or_default();
+        if crate::system::text::has_mixed_line_ends(&bytes) && sha256_hex(&bytes) == *digest {
+            let copy = mixed_copies(state).join(digest);
+            crate::system::files::atomic_write_note(&copy, &bytes)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    drop_stale_copies(state, &mixed_copies(state), all)
+}
+
 /// Keeps a copy of each file of `synced` that describes instances, so that a
 /// later sync tells what an edit of it changed, also where it is gone by then.
 fn keep_described_files(
@@ -3234,7 +3292,7 @@ fn keep_described_files(
     synced: &[(PathBuf, String)],
     all: &PathMap<String>,
 ) -> Result<()> {
-    let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
+    let Some(root) = state.ancestors().nth(3) else {
         return Ok(());
     };
     let directory = described_copies(state);
@@ -3255,14 +3313,20 @@ fn keep_described_files(
             }
         }
     }
-    let stale = fs::read_dir(&directory).is_ok_and(|entries| {
+    drop_stale_copies(state, &directory, all)
+}
+
+/// Removes the copies in `directory` that no state names any more, where one is
+/// not among the files `all` of `state`.
+fn drop_stale_copies(state: &Path, directory: &Path, all: &PathMap<String>) -> Result<()> {
+    let stale = fs::read_dir(directory).is_ok_and(|entries| {
         let named = all.values().collect::<HashSet<_>>();
         (entries.flatten())
             .any(|entry| !named.contains(&entry.file_name().to_string_lossy().into_owned()))
     });
-    if stale {
-        drop_unnamed_copies(states, &directory)?;
-        let _ = fs::remove_dir(&directory);
+    if let Some(states) = state.parent().filter(|_| stale) {
+        drop_unnamed_copies(states, directory)?;
+        let _ = fs::remove_dir(directory);
     }
     Ok(())
 }

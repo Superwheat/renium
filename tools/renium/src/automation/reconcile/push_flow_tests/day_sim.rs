@@ -185,6 +185,22 @@ fn long_source(counter: &mut u64) -> String {
     .concat()
 }
 
+/// `source` as one program or two leave it: at times all of its lines or the
+/// first half end as on Windows.
+fn with_line_ends(source: &str, fresh: u64) -> String {
+    let lines = source.split_inclusive('\n');
+    let windows = match fresh % 8 {
+        0 => usize::MAX,
+        1 | 2 => lines.clone().count() / 2,
+        _ => 0,
+    };
+    let ended = |(at, line): (usize, &str)| match at < windows {
+        true => line.replace('\n', "\r\n"),
+        false => line.into(),
+    };
+    lines.enumerate().map(ended).collect()
+}
+
 /// The instance `path` names from its service down.
 fn instance_at<'a>(tree: &'a Tree, path: &[String]) -> Option<&'a String> {
     let named = |node: &Node| {
@@ -459,7 +475,9 @@ fn take_push(
     let sources = (changes.source_changes.iter())
         .filter_map(|change| {
             let at = (change.service.clone(), change.settings_id.clone()?);
-            Some((at, (change.source.clone()?, &change.path_segments)))
+            // Studio has one way to end a line.
+            let source = change.source.as_ref()?.replace("\r\n", "\n");
+            Some((at, (source, &change.path_segments)))
         })
         .collect::<HashMap<_, _>>();
     let deleted = (input.plan.instance_deletes.iter())
@@ -1412,7 +1430,8 @@ impl<'a> Day<'a> {
                     return Ok("files: no script".into());
                 };
                 let source = fs::read_to_string(self.root.join(&script))?;
-                fs::write(self.root.join(&script), self.edited_source(&source))?;
+                let source = with_line_ends(&self.edited_source(&source), fresh);
+                fs::write(self.root.join(&script), source)?;
                 format!("files: edit {}", script.display())
             }
             3 => {
@@ -1441,7 +1460,7 @@ impl<'a> Day<'a> {
                     _ => within.join(format!("N{fresh}.luau")),
                 };
                 fs::create_dir_all(self.root.join(&within))?;
-                let source = long_source(&mut self.counter);
+                let source = with_line_ends(&long_source(&mut self.counter), fresh);
                 fs::write(self.root.join(&script), source)?;
                 self.back_in_use(&script);
                 format!("files: add {}", script.display())
