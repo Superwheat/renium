@@ -237,7 +237,7 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     assert!(bridge.silent_since.lock().unwrap().is_empty());
 
     let killed = "killed";
-    let mut ended = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut ended = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
         .arg("--help")
         .stdout(std::process::Stdio::null())
         .spawn()

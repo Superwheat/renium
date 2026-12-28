@@ -178,7 +178,7 @@ mod tests {
         std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
         let own = std::process::id();
         let open = |title: &str| {
-            std::process::Command::new(&program)
+            crate::system::tools::hidden_command(&program)
                 .args(["studio::hang_box::tests::stands_open", "--exact"])
                 .args(["--ignored", title])
                 .stdout(std::process::Stdio::null())
