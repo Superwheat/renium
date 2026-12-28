@@ -7418,9 +7418,16 @@ mod publication_tests {
                     ("src/kit/Data.json", None),
                     ("src/kit/Added.txt", Some("mine")),
                     ("src/kit/Plain.meta.json", Some(META)),
+                    ("src/kit/Main.luau", None),
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/init.story.luau", None),
                 ],
                 &[
                     ("renium.project.jsonc", Some("\"Reach\": 5 }, // meters")),
+                    ("src/kit/Main.luau", None),
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/init.story.luau", None),
+                    ("src/kit/init.story.meta.json", Some(META)),
                     ("src/kit/init.meta.json", Some("{}")),
                     ("src/kit/Note.txt", None),
                     ("src/kit/Data.json", None),
@@ -7656,6 +7663,14 @@ mod publication_tests {
             if *case == "edited files, Studio unchanged" {
                 let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
                 assert_eq!(side, b"{}", "{case}");
+                // What a metadata file gave a script that is gone is no change
+                // of Studio.
+                let store = "instances/ServerScriptService/Kit.renium";
+                let store = SettingsBytecode::read_file(&stage.project_root.join(store))?;
+                for script in ["Main", "init.story"] {
+                    let held = store.instances.iter().find(|row| row.name == script);
+                    assert!(held.unwrap().attributes.is_empty(), "{script}");
+                }
             }
             let mut published = stage.publish(root, false)?;
             let contested = match *case {

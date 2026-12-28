@@ -3,13 +3,15 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::automation::reconcile::Unkept;
+use crate::automation::reconcile::{Unkept, is_source_path};
+use crate::editor::paths::infer_source_script;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
@@ -26,8 +28,8 @@ use crate::system::files::{
 use super::adapter_format::{AdapterFormat, localization_json_to_csv};
 use super::parts::{DescribedFiles, given_or_empty, part_bytes, project_part, tree_with_part};
 use super::projection::{
-    is_metadata_sidecar, normalize_property_map, projection_field_owners, set_stage_properties,
-    stage_services,
+    is_metadata_sidecar, metadata_sidecar_target, normalize_property_map, projection_field_owners,
+    set_stage_properties, stage_services,
 };
 use super::projection_references::complete_outward_references;
 use super::syncback::{
@@ -37,7 +39,7 @@ use super::syncback::{
 };
 use super::{
     LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
-    jsonc_holding, load_project, mapped_places, parse_jsonc_value,
+    jsonc_holding, load_project, mapped_places, parse_jsonc_value, project_script_naming,
     project_source_to_staged_relatives, staged_path_to_project_source,
 };
 
@@ -596,11 +598,13 @@ fn current(loaded: &LoadedProject, path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// What the described files that changed since the last sync held at it.
-fn before_edits<'a>(
+/// What the described files that changed since the last sync held at it. A
+/// script the project no longer has stands empty beside its metadata file: what
+/// Studio holds as that gave it is no change of Studio.
+fn before_edits(
     loaded: &LoadedProject,
     services: &BTreeSet<String>,
-    given: impl Iterator<Item = &'a Path>,
+    (own, places): (&BTreeMap<&Path, Given<'_>>, &Lookups<'_>),
     last_sync: &SyncedFiles,
 ) -> Result<Files> {
     let source_root = loaded.root.join(&loaded.project.source_root);
@@ -626,11 +630,21 @@ fn before_edits<'a>(
     };
     let described = DescribedFiles::of_project(Some(loaded.clone()));
     let mut before = Files::new();
+    let mut unmade = BTreeSet::new();
     for (path, digest) in last_sync.hashes.iter() {
         if !described.holds(path) {
             continue;
         }
         let file = loaded.root.join(path);
+        if is_metadata_sidecar(path) && !own.contains_key(&*file) {
+            for staged in project_source_to_staged_relatives(loaded, &file)? {
+                let mut target = metadata_sidecar_target(loaded, &staged)?;
+                let made = places.get(&*target[0]);
+                if made.is_some_and(|made| made.at(&target).is_none()) {
+                    unmade.insert((path.parent(), target.pop()));
+                }
+            }
+        }
         let now = current(loaded, &file)?;
         if now.is_some_and(|bytes| sha256_hex(&bytes) == *digest) || !of_synced(path)? {
             continue;
@@ -639,7 +653,17 @@ fn before_edits<'a>(
             before.insert(file, Some(bytes.into()));
         }
     }
-    for file in given {
+    if !unmade.is_empty() {
+        let naming = project_script_naming(&loaded.project);
+        for path in last_sync.hashes.keys().filter(|path| is_source_path(path)) {
+            let name = path.file_name().and_then(OsStr::to_str);
+            let script = name.and_then(|name| infer_source_script(name, &naming));
+            if script.is_some_and(|(_, name, _)| unmade.contains(&(path.parent(), name))) {
+                before.insert(loaded.root.join(path), Some(Vec::new()));
+            }
+        }
+    }
+    for file in own.keys() {
         let path = file.strip_prefix(&loaded.root)?;
         if !last_sync.hashes.contains_key(path) && of_synced(path)? {
             let nothing = project_part(path).map(|_| b"{}".to_vec());
@@ -679,12 +703,12 @@ pub(super) fn described_as_held(
 ) -> Result<(Composed, Files, Vec<Unheld>)> {
     let root = now.stage.root().to_path_buf();
     let own = now.files();
+    let places = lookups(&now.services);
     let before = match (&sent, last_sync) {
         (Some((sent, _)), _) => sent_otherwise(loaded, sent)?,
-        (None, Some(files)) => before_edits(loaded, services, own.keys().copied(), files)?,
+        (None, Some(files)) => before_edits(loaded, services, (&own, &places), files)?,
         (None, None) => Files::new(),
     };
-    let places = lookups(&now.services);
     let differing = (own.iter())
         .filter(|(_, given)| !studio.holds(given, &now, &places))
         .map(|(path, _)| path.to_path_buf())
@@ -794,6 +818,7 @@ pub(super) fn described_as_held(
         }
     }
     drop((files, places));
+    side.retain(|path, _| !is_source_path(path));
     Ok((composed, side, unheld.into_values().collect()))
 }
 
