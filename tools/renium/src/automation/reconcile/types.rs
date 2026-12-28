@@ -639,6 +639,19 @@ impl VerifiedFullPush {
         }
     }
 
+    /// What `ask` says of it while its pull goes by `proof`, where there is one.
+    pub(super) fn going_by<T>(&mut self, proof: Option<Value>, ask: impl Fn(&Self) -> T) -> T {
+        let Some((proof, pulled)) = proof.zip(self.pulled.as_mut()) else {
+            return ask(self);
+        };
+        let own = std::mem::replace(&mut pulled.proof, proof);
+        let answer = ask(self);
+        if let Some(pulled) = &mut self.pulled {
+            pulled.proof = own;
+        }
+        answer
+    }
+
     /// A baseline used again lasts as long as a new one.
     pub(crate) fn renew(&mut self) {
         self.expires = Instant::now() + BASELINE_IDLE;

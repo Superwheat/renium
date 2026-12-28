@@ -3616,7 +3616,10 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
         let (narrow, mut full) = (run(false)?, run(true)?);
         // The files are compared only where Studio says which services it
         // differs in and the push and those leave a service out.
-        let compares = narrow.asks.1 == 1 && !matches!(elsewhere, Edited | EditedUnseen | Unscoped);
+        // An import after a read of all of Studio asks for its instances first.
+        let asked = 1 + usize::from(!import.beside_kept());
+        let compares =
+            narrow.asks.1 == asked && !matches!(elsewhere, Edited | EditedUnseen | Unscoped);
         if (narrow.compared, full.compared) != (usize::from(compares), 0) {
             return Err(format!(
                 "compared the files {} times and, in full, {}",

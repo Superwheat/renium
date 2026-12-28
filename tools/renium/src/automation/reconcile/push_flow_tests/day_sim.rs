@@ -27,11 +27,13 @@ type Marks = BTreeMap<String, usize>;
 thread_local! {
     /// How many captures of whole services the pulls of this thread took.
     static EXPORTS: Cell<usize> = const { Cell::new(0) };
+    /// How many captures this thread had asked for as its last push imported.
+    static IMPORTED: Cell<Option<usize>> = const { Cell::new(None) };
 }
 /// How often a pull took no capture of a service: beside unsent edits, with
-/// none, and with something of Studio's.
-static WITHOUT_A_CAPTURE: [std::sync::atomic::AtomicUsize; 3] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+/// none, and with something of Studio's; and how often an import read none back.
+static WITHOUT_A_CAPTURE: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
 
 const STEPS: usize = 14;
 const PLAIN: &str = "-- same";
@@ -1035,12 +1037,15 @@ impl<'a> Day<'a> {
             }));
         });
         self.sent.set(false);
+        IMPORTED.set(None);
         let (sent, tracker) = (self.sent.clone(), self.tracker.clone());
         let proved = !self.counter.is_multiple_of(4);
         let receipts = self.counter.is_multiple_of(2);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 sent.set(true);
+                let imports = !input.plan.initial_native_services.is_empty();
+                IMPORTED.set(imports.then(capture_requests));
                 let (generated, read) = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
                 note_studio(&tracker, &studio.borrow());
                 let mut summary = summary(false);
@@ -1971,6 +1976,11 @@ impl<'a> Day<'a> {
             Ok(mut answer) => {
                 note_sent_again(self.context, self.bridge, &mut answer)?;
                 let held = answer["ok"] == false;
+                let alone = IMPORTED.get() == Some(capture_requests());
+                WITHOUT_A_CAPTURE[3].fetch_add(
+                    (alone && !held).into(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 (held, Value::Object(answer).to_string())
             }
             Err(error) if self.refuses_a_move(&error) => (true, format!("{error:#}")),
@@ -4160,7 +4170,7 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
     });
-    // A few chosen days need not come by all three.
+    // A few chosen days need not come by all four.
     let chosen = ["RENIUM_SIM_SEED", "RENIUM_SIM_SEEDS"].map(std::env::var_os);
     let counts = WITHOUT_A_CAPTURE.each_ref();
     let counts = counts.map(|count| count.load(std::sync::atomic::Ordering::Relaxed));

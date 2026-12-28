@@ -3093,6 +3093,12 @@ fn push_compared_project(
     let mut history =
         history::SyncHistory::begin_push(&root, &src_dir, &before, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
+    // What an import settles by, right after all of Studio was read.
+    let read_before = (pulled.as_ref())
+        .filter(|pulled| settle_native_import && pulled.proof.is_null())
+        .map(|_| capture_push_proof_for_settlement(bridge, &guard))
+        .transpose()?
+        .flatten();
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
     let virtual_files = if requires_stage && !holds_files {
@@ -3266,8 +3272,23 @@ fn push_compared_project(
                     && import_settle::holds_sourcemap(Path::new(&context.root), sourcemap))
     });
     // Files the push wrote itself are read back to be verified.
-    let generated_files = !pushed.generated.entries.is_empty();
+    let generated = pushed.generated.entries.keys().cloned();
+    let generated = generated.collect::<HashSet<_>>();
+    let pulled = pulled.map(|pulled| pulled.follow_written(&project, &pushed.generated));
+    let project = expect_generated(project, pushed.generated, &mut prepared_verification);
+    let mut left = VerifiedFullPush::unproven(project, pulled);
+    let names_changes = replacement.is_none() && !has_adapters && link_enforcement.is_none();
+    let changed = |left: &VerifiedFullPush, services: &[String]| match names_changes {
+        true => read_back_changed((context, bridge), services, left),
+        false => Ok(None),
+    };
+    // An import settles by the instances it changed where Studio names them.
+    let import_changed = settle_native_import
+        .then(|| left.going_by(read_before, |left| changed(left, services)))
+        .transpose()?
+        .flatten();
     if let Some((proof, settled)) = (can_settle_in_background
+        && import_changed.is_none()
         && (settle_native_import || settle_linked_added_roots))
         .then_some(())
         .filter(|_| replacement.is_none())
@@ -3289,7 +3310,7 @@ fn push_compared_project(
                     bridge,
                     (services, written.clone()),
                     held,
-                    (&studio, &project, &pushed.generated),
+                    (&studio, &left.project),
                 )
             } else if settle_linked_added_roots {
                 pushed_services_for_scope.iter().cloned().collect()
@@ -3314,8 +3335,7 @@ fn push_compared_project(
                 paths: &source_paths,
                 verification_paths: &mutation_paths,
                 before: &studio,
-                expected: &project,
-                generated: &pushed.generated,
+                expected: &left.project,
                 input: cache_input.as_ref(),
                 history_id: history.id()?,
                 optional: settle_linked_added_roots,
@@ -3327,8 +3347,11 @@ fn push_compared_project(
             services: &settled,
             sourcemap: narrowable.map(|((sourcemap, _), _)| &**sourcemap),
         });
-        let mut expected = project;
-        expected.entries.extend(pushed.generated.entries);
+        let VerifiedFullPush {
+            project: expected,
+            pulled,
+            ..
+        } = left;
         import_settle::continue_request(context, bridge)?;
         crate::automation::runtime::respond_to_verified_import(context, bridge, &pushed.summary);
         let mut work = import_settle::ImportWork {
@@ -3357,7 +3380,7 @@ fn push_compared_project(
             // Files a settlement of added roots left as the push wrote them
             // stand for the Studio that holds its commit, as after a push
             import_settle::Settlement::Unwritten
-                if settle_linked_added_roots && !generated_files =>
+                if settle_linked_added_roots && generated.is_empty() =>
             {
                 ((work.expected, None), pulled)
             }
@@ -3387,11 +3410,7 @@ fn push_compared_project(
             == Some(0);
     let mut verification_paths = differences;
     verification_paths.extend(mutation_paths);
-    let generated = pushed.generated.entries.keys().cloned();
-    let generated = generated.collect::<HashSet<_>>();
     verification_paths.extend(generated.iter().cloned());
-    let pulled = pulled.map(|pulled| pulled.follow_written(&project, &pushed.generated));
-    let project = expect_generated(project, pushed.generated, &mut prepared_verification);
     let fast_verified_paths = allow_fast_verify_skip
         && replacement.is_none()
         && pushed.read.is_empty()
@@ -3399,7 +3418,10 @@ fn push_compared_project(
         && !summary_has_pending_or_unsupported(&pushed.summary)
         && !has_adapters
         && all_paths_in_verified_services(context, &verification_paths, &verified_services);
-    if fast_verified_paths && snapshot_matches_disk(&root, stage.publish_paths(), &project)? {
+    if fast_verified_paths && snapshot_matches_disk(&root, stage.publish_paths(), &left.project)? {
+        let VerifiedFullPush {
+            project, pulled, ..
+        } = left;
         tracking_release.proof = pushed.summary.remove("verifiedPushProof");
         finish_fast_verified_push(
             bridge,
@@ -3458,6 +3480,9 @@ fn push_compared_project(
         || (generated.is_empty()
             && exact_source_push_verified(&pushed.summary, &verification_paths))
     {
+        let VerifiedFullPush {
+            project, pulled, ..
+        } = left;
         if project == current && !has_adapters && replacement.is_none() {
             tracking_release.proof = pushed.summary.remove("verifiedPushProof");
         } else {
@@ -3489,56 +3514,46 @@ fn push_compared_project(
         return Ok(pushed.summary);
     }
     if requires_stage {
-        apply_snapshot_paths(&stage.project_root, &generated, &project)?;
+        apply_snapshot_paths(&stage.project_root, &generated, &left.project)?;
     }
-    let mut verification_services = if settle_native_import {
-        log_native_settlement_fallbacks(services, &verified_services);
-        services.to_vec()
-    } else {
-        services_for_snapshot_paths(context, &verification_paths)
-    };
-    // A full import allocates new native identities and settles service state.
-    // Reuse its verification capture to publish that accepted representation,
-    // with the files read above as its baseline so newer editor work is safe.
-    let import_readback = settle_native_import
-        .then(|| {
+    let phase = Instant::now();
+    let read_back = || {
+        let sent = services_for_snapshot_paths(context, &verification_paths);
+        let changed = match settle_native_import {
+            true => import_changed,
+            false => changed(&left, &sent)?,
+        };
+        if let Some(changed) = changed {
+            return Ok((None, changed, false));
+        }
+        // A full import allocates new native identities and settles service state.
+        // Reuse its verification capture to publish that accepted representation,
+        // with the files read above as its baseline so newer editor work is safe.
+        let import = settle_native_import.then(|| {
+            log_native_settlement_fallbacks(services, &verified_services);
             let covered = ScopeSet::new(&source_paths);
-            let sides = (&studio, &project);
             stage_of_unanswered_import(
                 (context, bridge),
                 (&src_dir, services),
                 narrowable,
-                sides,
+                (&studio, &left.project),
                 &|paths| publish_baseline(&root, &current, &covered, paths),
             )
-        })
-        .transpose()?
-        .map(|(stage, settled)| {
-            verification_services = settled;
-            stage
         });
-    let phase = Instant::now();
-    let left = VerifiedFullPush::unproven(project, pulled);
-    let names_changes = !settle_native_import
-        && replacement.is_none()
-        && !has_adapters
-        && link_enforcement.is_none();
-    let (mut readback_stage, mut readback, settle_verified_capture) = read_back_push(
-        (context, bridge),
-        &verification_services,
-        names_changes.then_some(&left),
-        || {
-            capture_push_readback(
-                context,
-                bridge,
-                &verification_services,
-                &src_dir,
-                requires_stage.then_some(&stage),
-                import_readback,
-                link_enforcement.is_none(),
-            )
-        },
-    )?;
+        let (import, settled) = import.transpose()?.unzip();
+        capture_push_readback(
+            context,
+            bridge,
+            settled.as_ref().unwrap_or(&sent),
+            &src_dir,
+            requires_stage.then_some(&stage),
+            import,
+            link_enforcement.is_none(),
+        )
+        .map(|(stage, readback, settles)| (Some(stage), readback, settles))
+    };
+    let (mut readback_stage, mut readback, settle_verified_capture) = read_back()?;
+    let publishes_import = settle_native_import && readback_stage.is_some();
     let VerifiedFullPush {
         project: expected_after_push,
         pulled,
@@ -3588,7 +3603,7 @@ fn push_compared_project(
         log_reconcile_timing("full push stage verified readback", phase);
     }
     let files_held = expected_after_push == current;
-    let published = (readback_stage.filter(|_| files_held && settle_native_import))
+    let published = (readback_stage.filter(|_| files_held && publishes_import))
         .map(|stage| {
             settle_native_import_files(
                 stage,
@@ -3600,7 +3615,7 @@ fn push_compared_project(
         })
         .transpose()?
         .flatten();
-    let files_unchanged = files_held && (!settle_native_import || published.is_some());
+    let files_unchanged = files_held && (!publishes_import || published.is_some());
     if files_unchanged && !has_adapters && replacement.is_none() {
         // Readback verified the remaining fields. The commit proof predates
         // that readback, so retaining it still requires Studio to have remained
@@ -5044,11 +5059,9 @@ fn stage_of_unanswered_import(
     (studio, expected): (&ProjectSnapshot, &ProjectSnapshot),
     baseline: crate::snapshot::export::PublishBaseline<'_>,
 ) -> Result<(ExportProjectStage, Vec<String>)> {
-    let generated = ProjectSnapshot::default();
     let settled = held.map(|((sourcemap, proof), written)| {
         let written = (services, written.clone());
-        let files = (studio, expected, &generated);
-        let settled = settled_services(context, bridge, written, proof, files);
+        let settled = settled_services(context, bridge, written, proof, (studio, expected));
         (settled, &**sourcemap)
     });
     let narrowed = (settled.as_ref())
@@ -5064,26 +5077,23 @@ fn stage_of_unanswered_import(
     Ok((stage, settled.to_vec()))
 }
 
-/// What Studio has of `services` after a push: what changed there where the
-/// pull that the files `left` go back to tells that, and else the `whole` of
-/// them, with the stage of that capture and whether it settles an import.
-fn read_back_push(
+/// What Studio has of `services` after a push, read where something changed
+/// since the pull that the files `left` go back to. `None` where that pull is
+/// not known or only whole services tell.
+fn read_back_changed(
     (context, bridge): (&BoundContext, &BridgeServer),
     services: &[String],
-    left: Option<&VerifiedFullPush>,
-    whole: impl FnOnce() -> Result<(ExportProjectStage, ProjectSnapshot, bool)>,
-) -> Result<(Option<ExportProjectStage>, ProjectSnapshot, bool)> {
-    let proof = |left: &&VerifiedFullPush| {
-        (left.pulled.as_ref()).is_some_and(|pulled| !pulled.proof.is_null())
-    };
-    if let Some(left) = left.filter(proof)
-        && let Some(changed) =
-            super::coordinator::read_back_changed(context, bridge, services, left)?
-    {
-        return Ok((None, changed, false));
+    left: &VerifiedFullPush,
+) -> Result<Option<ProjectSnapshot>> {
+    match &left.pulled {
+        Some(pulled) if !pulled.proof.is_null() => {
+            let phase = Instant::now();
+            let changed = super::coordinator::read_back_changed(context, bridge, services, left);
+            log_reconcile_timing("full push readback of what changed", phase);
+            changed
+        }
+        _ => Ok(None),
     }
-    let (stage, readback, settles) = whole()?;
-    Ok((Some(stage), readback, settles))
 }
 
 /// What Studio has after a push. `staged` is the stage of a push that needs
@@ -6451,8 +6461,8 @@ mod stores_read_tests {
         let mut prepared_settings = HashMap::new();
         let mut bulk_patches = HashMap::new();
         let differences = collect_delta_bulk_differences(
-            &project,
-            &studio,
+            (&project, &studio),
+            &BulkStores::All,
             StoresRead::ChangedOfBoth,
             &mut prepared_settings,
             &mut bulk_patches,
@@ -6632,8 +6642,8 @@ mod stores_read_tests {
         let mut prepared_settings = HashMap::new();
         let mut bulk_patches = HashMap::new();
         let differences = collect_delta_bulk_differences(
-            &project,
-            &studio,
+            (&project, &studio),
+            &BulkStores::All,
             stores_read,
             &mut prepared_settings,
             &mut bulk_patches,
