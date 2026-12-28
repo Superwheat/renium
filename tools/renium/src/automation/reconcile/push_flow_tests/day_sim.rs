@@ -1887,8 +1887,9 @@ impl<'a> Day<'a> {
                     if anew && captures == capture_requests() && !(unsent && wrote) {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
-                        let [left, made] = [Some(left), made]
-                            .map(|map| String::from_utf8(map.unwrap_or_default()).unwrap());
+                        let made = made.context("the files make no sourcemap")?;
+                        let [left, made] = [left, made]
+                            .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
                         anyhow::ensure!(
                             left == made,
                             "pl left another sourcemap: {left}\nand not {made}"
