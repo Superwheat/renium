@@ -253,7 +253,6 @@ passed_by_value!(
     Option<u32>,
     Option<i64>,
     Duration,
-    NativeInput,
     NativeOperation,
     PackageAction
 );
@@ -272,6 +271,7 @@ passed_by_reference!(
     str => String,
     Path => PathBuf,
     [String] => Vec<String>,
+    NativeInput => NativeInput,
     [usize] => Vec<usize>,
     [(usize, GamepadAction)] => Vec<(usize, GamepadAction)>,
     GamepadInitialState => GamepadInitialState,
