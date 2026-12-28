@@ -1703,7 +1703,6 @@ fn a_name_that_is_not_utf8_is_refused_as_a_file_and_in_its_folder() {
     }
     fs::remove_file(root.join(&file)).unwrap();
     capture_snapshot(&root, &[file]).unwrap();
-    fs::remove_dir_all(root).unwrap();
 }
 
 /// Says that no sync goes into the symbolic links at `links`: what one leads

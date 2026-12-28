@@ -267,6 +267,5 @@ mod tests {
         assert!(watch.said().unwrap().starts_with("the cause -> "));
         let awaited = awaited_child(yields);
         assert_eq!(awaited, Some(("Workspace".into(), "Chest".into())));
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

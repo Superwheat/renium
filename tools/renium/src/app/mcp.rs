@@ -2448,7 +2448,6 @@ mod tests {
                 .unwrap()
                 .contains("inline limit")
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2503,7 +2502,6 @@ mod tests {
             let result = replies::Replies::default().finish(content, images, &[]);
             assert_eq!(result["content"][0]["text"], kept);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

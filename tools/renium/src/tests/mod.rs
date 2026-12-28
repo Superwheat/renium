@@ -253,7 +253,6 @@ fn cloning_a_script_keeps_a_file_of_the_copys_name() {
         [store, dir.join("Kit Copy/Inner.luau")],
         "the text of a script in the copy goes along"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -322,7 +321,6 @@ fn importing_a_model_leaves_out_defaults_and_keeps_a_file_of_its_scripts_name() 
     let named = object.properties["Value"]["instanceIndex"].as_u64();
     let named = &document.instances[named.unwrap() as usize - 1];
     assert_eq!(named.settings_id, number.settings_id);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -364,7 +362,6 @@ fn set_property_rejects_an_ambiguous_cross_service_reference() {
 
     let document = SettingsBytecode::read_file(&server_file).unwrap();
     assert!(!document.instances[1].properties.contains_key("Value"));
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1201,7 +1198,6 @@ fn place_export_parallel_chunks_preserve_order_references_and_source() {
             expected = Some(bytes);
         }
     }
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1291,7 +1287,6 @@ fn place_export_prevents_legacy_pivot_migration_without_dropping_primary_part_pi
             );
         }
     }
-    fs::remove_dir_all(root).unwrap();
 }
 
 /// Studio converts the lighting of an opened place unless the place says that
@@ -1340,7 +1335,6 @@ fn a_built_place_keeps_its_lighting() {
         };
         assert_eq!(marker, marked.then_some(RbxVariant::Bool(true)));
     }
-    fs::remove_dir_all(root).unwrap();
 }
 
 /// A place is built from the script files as they stand: a push would add
@@ -1403,7 +1397,6 @@ fn a_built_place_has_the_script_files_as_they_stand() {
             "Turned LocalScript return 'turned'",
         ]
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

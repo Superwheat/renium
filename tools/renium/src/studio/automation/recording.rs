@@ -2659,7 +2659,6 @@ mod tests {
                 .unwrap()
                 .all(|entry| entry.unwrap().path().extension() == Some("mp4".as_ref()))
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     struct SyntheticToneSource {
@@ -2871,7 +2870,6 @@ mod tests {
             "{seconds} s of sound beside {} ms",
             res.duration_ms
         );
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

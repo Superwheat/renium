@@ -884,7 +884,6 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
             }
         }
     }
-    fs::remove_dir_all(root).unwrap();
 }
 
 fn file_snapshot(entries: &[(&str, &[u8])]) -> ProjectSnapshot {
@@ -1355,7 +1354,6 @@ fn a_configuration_change_keeps_the_baseline_and_forces_a_full_capture() {
     assert!(record.studio_checkpoint.is_none());
     assert!(record.conflicts.is_empty());
     assert!(!record.resolution_required);
-    fs::remove_dir_all(root).unwrap();
 }
 
 fn workspace_store_snapshot(document: SettingsBytecode) -> ProjectSnapshot {

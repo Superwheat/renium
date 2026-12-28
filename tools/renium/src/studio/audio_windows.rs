@@ -583,7 +583,6 @@ mod tests {
         drop(backend);
         child.finish()?;
         unrelated.finish()?;
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -629,7 +628,6 @@ mod tests {
             client.Stop()?;
             manual.Stop()?;
         }
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -672,7 +670,6 @@ mod tests {
             second.Stop()?;
         }
         drop(backend);
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -688,7 +685,6 @@ mod tests {
         assert!(RestoreJournal::open(&dir)?.owned.is_empty());
         fs::write(dir.join("mute-ownership.json"), "invalid")?;
         assert!(RestoreJournal::open(&dir).is_err());
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -707,7 +703,6 @@ mod tests {
         journal.path = blocker.join("mute-ownership.json");
         assert!(journal.set("session", false).is_err());
         assert!(journal.owned.contains("session"));
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

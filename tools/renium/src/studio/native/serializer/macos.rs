@@ -1713,7 +1713,6 @@ mod patch_tests {
             .err()
             .context("a damaged Studio was taken")?;
         assert!(error.to_string().contains("engine file"), "{error:#}");
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 }

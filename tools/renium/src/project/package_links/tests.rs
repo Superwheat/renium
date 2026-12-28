@@ -451,7 +451,6 @@ fn restoring_a_link_never_writes_an_empty_script_over_a_consumer_file() {
         json!(EXTERNAL_SOURCE_MARKER),
         "an existing file keeps the record external"
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

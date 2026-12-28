@@ -4162,6 +4162,5 @@ fn a_row_whose_content_names_an_instance_is_kept_for_the_supplemental_pass() -> 
         .map(|(_, index, _)| *index)
         .collect::<Vec<_>>();
     assert_eq!(kept, [3]);
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -1068,7 +1068,6 @@ mod tests {
                 "{name}"
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
