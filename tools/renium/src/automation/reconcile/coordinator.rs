@@ -249,7 +249,7 @@ fn takes_one_side(setup: &PairSetup, record: &PairRecord) -> bool {
 }
 
 /// Holds `entry` again as the runtime's baseline for the commands after.
-fn hold_again(bridge: &BridgeServer, runtime: &str, entry: VerifiedFullPush) {
+pub(super) fn hold_again(bridge: &BridgeServer, runtime: &str, entry: VerifiedFullPush) {
     bridge
         .verified_full_pushes
         .lock_recover()
@@ -817,13 +817,9 @@ pub(super) fn read_back_changed(
     Ok(Some(studio))
 }
 
-/// Whether Studio still holds `proof`, and where it moved since.
-fn moved_since(bridge: &BridgeServer, runtime: &str, proof: &Value) -> Result<Value> {
-    studio_change_state(
-        bridge,
-        runtime,
-        json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
-    )
+/// Asks whether Studio still holds `proof`, and where it moved since.
+pub(super) fn moved_since_request(proof: &Value) -> Value {
+    json!({"start": false, "verifyPushProof": proof, "scopePushProof": true})
 }
 
 /// Where Studio moved since the pull the files of `held` go back to, or why
@@ -833,7 +829,7 @@ fn moved_since_pull(
     (bridge, runtime): (&BridgeServer, &str),
     held: &VerifiedFullPush,
 ) -> Result<Option<std::result::Result<StudioMoved, String>>> {
-    let state = moved_since(bridge, runtime, held.since())?;
+    let state = studio_change_state(bridge, runtime, moved_since_request(held.since()))?;
     let scope = if state["pushProofMatches"] != true {
         ProofScope::parse(&state["pushProofScope"])
     } else if held.before_pushes().is_none() {
@@ -887,7 +883,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None, None)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, (None, None), None)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -2488,10 +2484,16 @@ impl Coordinator {
         if !pull_is_whole(args)? {
             (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
         }
-        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes), None)?
-            .context("A live pull has no plan")?
-            .run(context, bridge, info, args, &mut |_: &[PathBuf]| Ok(()))?
-            .context("A live pull published nothing")
+        plan_scoped_pull(
+            context,
+            bridge,
+            &mut Some(held),
+            (Some(changes), None),
+            None,
+        )?
+        .context("A live pull has no plan")?
+        .run(context, bridge, info, args, &mut |_: &[PathBuf]| Ok(()))?
+        .context("A live pull published nothing")
     }
 
     /// A session with no review open and Studio at its last sync: that sync

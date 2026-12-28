@@ -4129,6 +4129,54 @@ fn a_value_goes_beside_a_move_while_studio_has_a_change_of_its_own() -> Result<(
     Ok(())
 }
 
+/// A pull of one service goes by what is known of Studio, tells of the edits
+/// in that service alone and leaves what Studio changed in others to a later
+/// command.
+#[test]
+fn a_pull_of_one_service_goes_by_the_last_sync_and_leaves_the_others_to_later() -> Result<()> {
+    for after in ["pl", "pl ServerStorage", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("solo", "Solo", "StringValue", "root"),
+                ("shop", "Shop", "ModuleScript", "root"),
+                ("own", "Own", "StringValue", "root2"),
+                ("tool", "Tool", "ModuleScript", "root2"),
+            ],
+        )?;
+        day.counter = 1;
+        for (id, value) in [("solo", "chosen"), ("own", "beside")] {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut(id).unwrap().value = Some(value.into());
+        }
+        let tool = day.root.join("src/ServerStorage/Tool.luau");
+        fs::write(&tool, "return 'edited'\n")?;
+        let captures = || (EXPORTS.with(Cell::get), capture_requests());
+        let before = captures();
+        let answer = day.run_next("pl ReplicatedStorage")?;
+        let files = &day.marks()?[0];
+        assert!(files.contains_key("chosen") && !files.contains_key("beside"));
+        assert!(!answer.contains("Tool"), "{answer}");
+        let answer = day.run_next("pl ReplicatedStorage")?;
+        assert!(!answer.contains("changedPaths"), "{answer}");
+        assert_eq!(captures(), before);
+        let answer = day.run_next(after)?;
+        assert_eq!(after == "ps", !answer.contains("Tool"), "{after}: {answer}");
+        if after != "ps" {
+            assert_eq!(captures(), before, "{after}");
+        }
+        day.run_next("ps")?;
+        day.run_next("pl")?;
+        let [files, studio] = day.marks()?;
+        assert_eq!(files, studio, "{after}");
+        for mark in ["chosen", "beside", "return 'edited'"] {
+            assert!(files.contains_key(mark), "{after}: {mark} of {files:?}");
+        }
+    }
+    Ok(())
+}
+
 /// A day whose first pull finds Studio as it saved its place, or `ahead` of
 /// it, and whose stores are at times those of an `older` Renium.
 fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Result<()> {

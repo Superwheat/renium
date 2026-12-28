@@ -1699,6 +1699,51 @@ fn captured_of(studio: &SettingsBytecode, id: &str) -> Vec<CapturedInstance> {
 }
 
 #[test]
+fn a_pull_of_chosen_services_takes_no_half_of_a_move() {
+    let pulled = |entries: [(&str, &str, &str); 2]| {
+        let mut moved = StudioMoved::default();
+        for (service, kind, id) in entries {
+            let entry = TouchedInstance {
+                path_segments: vec![service.into()],
+                kind: kind.into(),
+                debug_ids: vec![id.into()],
+                ..Default::default()
+            };
+            moved.services.insert(service.into());
+            moved.paths_moved.insert(service.into());
+            moved.touched.insert(service.into(), Some(vec![entry]));
+        }
+        let chosen = BTreeSet::from(["Workspace".to_string()]);
+        let pulled = moved.only_in(&chosen, &ProjectSnapshot::default());
+        (pulled.unwrap()).map(|moved| (moved.services, moved.beside))
+    };
+    let of = |service: &str| BTreeSet::from([service.to_string()]);
+    assert_eq!(
+        pulled([
+            ("Workspace", "came", "0_1"),
+            ("ServerStorage", "gone", "0_2")
+        ]),
+        Ok((of("Workspace"), of("ServerStorage")))
+    );
+    for halves in [
+        [
+            ("Workspace", "came", "0_1"),
+            ("ServerStorage", "gone", "0_1"),
+        ],
+        [
+            ("Workspace", "gone", "0_1"),
+            ("ServerStorage", "came", "0_1"),
+        ],
+        [
+            ("Workspace", "left", "0_1"),
+            ("ServerStorage", "came", "0_2"),
+        ],
+    ] {
+        assert!(pulled(halves).is_err(), "{halves:?}");
+    }
+}
+
+#[test]
 fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
     const SERVICE: &str = "ReplicatedStorage";
     let told = |tree: &Value, files: &[&str], (path, kind): (&[&str], &str)| {
