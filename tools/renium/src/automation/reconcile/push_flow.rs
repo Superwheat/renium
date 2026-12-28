@@ -2349,11 +2349,14 @@ fn push_edits_over_studio(
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
     if let Some((mut left, mut project, has_more)) = held {
+        if has_more {
+            // The next push or pull finds what this one did not send in all
+            // that differs.
+            left = LeftAlone::default();
+        }
         project.exchange(&mut left.files);
         let pulled = pulled.map(|pulled| pulled.follow(files, &project));
         project.exchange(&mut left.files);
-        // The next push finds what this one did not send in all that differs.
-        let left = if has_more { LeftAlone::default() } else { left };
         hold_studio(
             (bridge, guard),
             tracking_release,
@@ -3279,7 +3282,7 @@ fn push_compared_project(
     let mut left = VerifiedFullPush::unproven(project, pulled);
     let names_changes = replacement.is_none() && !has_adapters && link_enforcement.is_none();
     let changed = |left: &VerifiedFullPush, services: &[String]| match names_changes {
-        true => read_back_changed((context, bridge), services, left, (&stage, requires_stage)),
+        true => read_back_changed((context, bridge), services, left),
         false => Ok(None),
     };
     // An import settles by the instances it changed where Studio names them.
@@ -5079,17 +5082,16 @@ fn stage_of_unanswered_import(
 
 /// What Studio has of `services` after a push, read where something changed
 /// since the pull that the files `left` go back to. `None` where that pull is
-/// not known.
+/// not known or only whole services tell.
 fn read_back_changed(
-    at: (&BoundContext, &BridgeServer),
+    (context, bridge): (&BoundContext, &BridgeServer),
     services: &[String],
     left: &VerifiedFullPush,
-    stage: (&ExportProjectStage, bool),
 ) -> Result<Option<ProjectSnapshot>> {
     match &left.pulled {
         Some(pulled) if !pulled.proof.is_null() => {
             let phase = Instant::now();
-            let changed = super::coordinator::read_back_changed(at, services, left, stage);
+            let changed = super::coordinator::read_back_changed(context, bridge, services, left);
             log_reconcile_timing("full push readback of what changed", phase);
             changed
         }

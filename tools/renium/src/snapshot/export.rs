@@ -8053,7 +8053,10 @@ mod publication_tests {
         let services = ["ReplicatedStorage".to_string()];
         let mut stage = ExportProjectStage::create(&fixture.root, Path::new("src"), &services)?;
         fs::remove_dir_all(stage.project_root.join(fresh))?;
-        stage.pull_guard = Some(unsynced(&kept));
+        let new = kept.clone();
+        stage.pull_guard = Some(PullGuard::new(move |path, state| {
+            path != new || state.is_none()
+        }));
         let published = stage.publish(&fixture.root, false)?;
         assert!(published.tells_all_of_studio());
         let files = capture_snapshot(&fixture.root, &published.publish_paths)?;

@@ -781,12 +781,12 @@ fn studio_since(
 
 /// What Studio has of `services` right after a push that left the files as
 /// `pushed`: read where the push or Studio changed something since the last
-/// pull, and as the files elsewhere. `None` where nothing tells where that is.
+/// pull, and as the files elsewhere. `None` where only whole services tell.
 pub(super) fn read_back_changed(
-    (context, bridge): (&BoundContext, &BridgeServer),
+    context: &BoundContext,
+    bridge: &BridgeServer,
     services: &[String],
     pushed: &VerifiedFullPush,
-    stage: (&ExportProjectStage, bool),
 ) -> Result<Option<ProjectSnapshot>> {
     let Some(runtime) = context.runtime_id.as_deref() else {
         return Ok(None);
@@ -799,16 +799,22 @@ pub(super) fn read_back_changed(
     for of in [&mut moved.services, &mut moved.referring] {
         of.retain(|service| services.contains(service));
     }
-    let studio = studio.unwrap_or_else(|| pushed.project.clone());
-    super::push_flow::capture_scoped_push_baseline(
-        context,
-        bridge,
-        Path::new(&context.root),
-        (services, &moved),
-        stage,
-        (studio, Some(&sent)),
-    )
-    .map(|(studio, ..)| Some(studio))
+    let moved = moved.mapped_whole(Path::new(&context.root))?;
+    let mut studio = studio.unwrap_or_else(|| pushed.project.clone());
+    let taken = super::instance_pull::touched_stores(
+        (bridge, runtime),
+        (&studio, &sent),
+        (None, true),
+        (&moved, false),
+    )?;
+    if taken.whole.iter().any(|service| services.contains(service)) {
+        return Ok(None);
+    }
+    let mut stores = (taken.stores.into_iter())
+        .map(|store| (store.path, Some(SnapshotEntry::file(store.now))))
+        .collect::<HeldEntries>();
+    studio.exchange(&mut stores);
+    Ok(Some(studio))
 }
 
 /// Whether Studio still holds `proof`, and where it moved since.

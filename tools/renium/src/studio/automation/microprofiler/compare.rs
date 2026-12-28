@@ -2,9 +2,17 @@
 use super::study::{Pair, Round, Row, Study, drawn, known, over, quantile, rounded};
 use serde_json::{Map, Value, json};
 
-/// The factor a mean of so many differences less one is certain to within at
-/// 95%: Student's t.
-const CERTAIN: [f64; 10] = [12.71, 4.3, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23];
+/// The factor a mean of so many differences less one is certain to within:
+/// Student's t, the last one for all that are more.
+type Certain = [f64; 11];
+/// At 95%.
+const CERTAIN: Certain = [
+    12.71, 4.3, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.1,
+];
+/// At 99%, where so much is compared that one of twenty would often be wrong.
+pub(super) const OF_MANY: Certain = [
+    63.66, 9.92, 5.84, 4.6, 4.03, 3.71, 3.5, 3.36, 3.25, 3.17, 2.85,
+];
 
 /// Turns to make of one capture of each: the noise within them is all the
 /// noise that is known then.
@@ -20,7 +28,7 @@ pub(super) struct Difference {
 impl Difference {
     /// Between two values, with the noise that they show turn by turn. One turn
     /// shows none.
-    fn new((a, b): (f64, f64), turns: &[(f64, f64)]) -> Self {
+    fn new((a, b): (f64, f64), turns: &[(f64, f64)], certain: &Certain) -> Self {
         let count = turns.len() as f64;
         let typical = turns.iter().map(|(a, b)| b - a).sum::<f64>() / count;
         let spread = turns
@@ -28,21 +36,24 @@ impl Difference {
             .map(|(a, b)| (b - a - typical).powi(2))
             .sum::<f64>()
             / (count - 1.0);
-        let certain = CERTAIN.get(turns.len().max(2) - 2).copied().unwrap_or(2.1);
+        let certain = certain[(turns.len().max(2) - 2).min(certain.len() - 1)];
+        let difference = b - a;
+        // One bad turn can hold all the slow frames of a variant.
+        let beyond = difference.abs() - typical * difference.signum();
         Self {
             a,
             b,
-            difference: b - a,
-            noise: certain * (spread / count).sqrt(),
+            difference,
+            noise: certain * (spread / count).sqrt() + beyond.max(0.0),
         }
     }
 
     /// Between the means of two values that are known turn by turn, when there is
     /// more than one turn.
-    pub fn of(turns: &[(f64, f64)]) -> Option<Self> {
+    pub fn of(turns: &[(f64, f64)], certain: &Certain) -> Option<Self> {
         let count = turns.len() as f64;
         let sum = (turns.iter()).fold((0.0, 0.0), |sum, turn| (sum.0 + turn.0, sum.1 + turn.1));
-        (turns.len() > 1).then(|| Self::new((sum.0 / count, sum.1 / count), turns))
+        (turns.len() > 1).then(|| Self::new((sum.0 / count, sum.1 / count), turns, certain))
     }
 
     fn less(&self) -> bool {
@@ -88,6 +99,7 @@ impl Difference {
 struct Frames {
     all: Pair,
     turns: Vec<Pair>,
+    certain: Certain,
 }
 
 impl Frames {
@@ -100,7 +112,7 @@ impl Frames {
         let both = |(a, b): &Pair| Some((say(known(a, &value)?), say(known(b, &value)?)));
         let turns: Vec<_> = self.turns.iter().filter_map(both).collect();
         let all = both(&self.all)?;
-        (turns.len() > 1).then(|| Difference::new(all, &turns))
+        (turns.len() > 1).then(|| Difference::new(all, &turns, &self.certain))
     }
 
     /// Who has the shorter slow frames and fewer over the budget.
@@ -153,7 +165,11 @@ fn whole(turns: &[Pair]) -> Pair {
 pub(super) fn cost(turns: Vec<Pair>) -> (f64, String) {
     let rounded = |ms: f64| (ms * 100.0).round() / 100.0;
     let all = whole(&turns);
-    let frames = Frames { all, turns };
+    let frames = Frames {
+        all,
+        turns,
+        certain: CERTAIN,
+    };
     let [gpu, cpu] =
         TIMES.map(
             |(name, value)| match frames.difference(value, |times| quantile(times, 0.5)) {
@@ -195,6 +211,7 @@ pub(super) fn lines(names: &[&str], rounds: &[Round], budget: f64) -> (String, V
         let frames = Frames {
             all: whole(&turns),
             turns,
+            certain: OF_MANY,
         };
         let of = |value: Time, share| frames.difference(value, |times| quantile(times, share));
         let over = frames.difference(Row::work, |work| over(&work, budget));
@@ -243,7 +260,11 @@ pub(super) fn answer(mut turns: Vec<Pair>, budget: f64) -> Value {
         turns = parts(a).into_iter().zip(parts(b)).collect();
     }
     let count = turns.len();
-    let frames = Frames { all, turns };
+    let frames = Frames {
+        all,
+        turns,
+        certain: CERTAIN,
+    };
     let mut result = Map::new();
     let mut told = vec![frames.verdict(budget, &mut result)];
     for (key, name, value) in [
@@ -312,7 +333,7 @@ pub(super) fn add_memory(result: &mut Value, pairs: &[[Study; 2]]) {
                 .iter()
                 .fold((0.0, 0.0), |sum, turn| (sum.0 + turn.0, sum.1 + turn.1));
             let count = turns.len() as f64;
-            let difference = Difference::new((sum.0 / count, sum.1 / count), &turns);
+            let difference = Difference::new((sum.0 / count, sum.1 / count), &turns, &CERTAIN);
             if at == 0 && difference.difference.abs() >= 1.0 {
                 let more = difference.told("MB", "");
                 told.extend(
@@ -328,6 +349,15 @@ pub(super) fn add_memory(result: &mut Value, pairs: &[[Study; 2]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_difference_that_only_one_turn_makes_is_noise() {
+        let turns = [(67.1, 71.7), (12.7, 11.1), (11.4, 8.8), (12.7, 9.8)];
+        let together = Difference::new((44.0, 22.0), &turns, &OF_MANY);
+        assert!(!together.sure(), "{}", together.beside(" ms"));
+        let turns = [(67.1, 46.0), (44.7, 22.1), (43.4, 21.8), (44.7, 22.8)];
+        assert!(Difference::new((45.0, 23.0), &turns, &OF_MANY).less());
+    }
 
     #[test]
     fn a_verdict_needs_slow_frames_that_differ_more_than_the_turns() {

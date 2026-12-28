@@ -5281,7 +5281,12 @@ fn pushes_by_name_beside(gains: bool) -> Result<()> {
         proof: json!({"held": true}),
         expires: Instant::now() + Duration::from_secs(600),
         sourcemap: None,
-        pulled: None,
+        pulled: Some(super::types::Pulled {
+            proof: json!({"held": true}),
+            sourcemap: Box::default(),
+            files: HeldEntries::new(),
+            captured: false,
+        }),
         left: LeftAlone::default(),
         relay: None,
     };
@@ -5310,12 +5315,15 @@ fn pushes_by_name_beside(gains: bool) -> Result<()> {
     args.changed_paths.push(root.join(&stores[0]));
     push_project_delta(context, bridge, &[names[0].into()], args, None)?;
     assert_eq!(*sent.lock().unwrap(), [names[0].into()].into());
-    let held = bridge.verified_full_pushes.lock_recover();
-    let held = held.get("push-fixture").context("no baseline is held")?;
+    let held = (bridge.verified_full_pushes.lock_recover()).remove("push-fixture");
+    let held = held.context("no baseline is held")?;
     for (store, side) in stores.iter().zip([&files, &project]) {
         let is_as_sent = held.project.entries[store] == side.entries[store];
         assert!(is_as_sent, "{}", store.display());
     }
+    // A pull reads what the push sent, and nothing of what stayed unsent.
+    let sent = held.before_pushes().map(|files| files.keys().collect());
+    assert_eq!(sent, Some(vec![&stores[0]]));
     Ok(())
 }
 

@@ -7052,20 +7052,47 @@ fn explain_missing(
     waited: f64,
     awaited: bool,
 ) -> Option<(String, bool)> {
+    let asked = [(parent.to_string(), name.to_string())];
+    explain_all_missing(bridge, target, player, &asked, waited, awaited).pop()?
+}
+
+/// The same for several parents and names, for which the plugin reads the place
+/// once. Without an answer there are no reasons.
+fn explain_all_missing(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    asked: &[(String, String)],
+    waited: f64,
+    awaited: bool,
+) -> Vec<Option<(String, bool)>> {
+    if asked.is_empty() {
+        return Vec::new();
+    }
     let method = "explainMissing";
     let limit = Some(WAIT_LOOK_LIMIT);
-    let ask = |client: bool| json!({ "parent": parent, "name": name, "seconds": waited, "client": client, "awaited": awaited });
-    let own = bridge
-        .call_for_selector_with_timeout(method, ask(false), target, player, limit)
-        .ok()?;
+    let ask = |client: bool| json!({ "asked": asked, "seconds": waited, "client": client, "awaited": awaited });
+    let own = bridge.call_for_selector_with_timeout(method, ask(false), target, player, limit);
+    let Ok(own) = own else {
+        return Vec::new();
+    };
+    let server = (target == BridgeTarget::Client)
+        .then(|| ask_play_server(bridge, method, ask(true)).unwrap_or_default());
+    let reasons = asked.iter().enumerate().map(|(index, (_, name))| {
+        let server = server.as_ref().map(|server| &server["answers"][index]);
+        missing_reason(name, &own["answers"][index], server)
+    });
+    reasons.collect()
+}
+
+fn missing_reason(name: &str, own: &Value, server: Option<&Value>) -> Option<(String, bool)> {
     let mut lasting = own["lasting"].as_bool()?;
     let mut said = Vec::new();
     said.extend(own["reason"].as_str().map(str::to_string));
     let mut elsewhere = own["elsewhere"]
         .as_str()
         .map(|path| format!("one is at {path}"));
-    if target == BridgeTarget::Client {
-        let server = ask_play_server(bridge, method, ask(true)).unwrap_or_default();
+    if let Some(server) = server {
         if server["found"] == true {
             return Some((
                 server["reason"].as_str()?.to_string(),
