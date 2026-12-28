@@ -10398,6 +10398,15 @@ mod wait_condition_tests {
     /// in a place with four modules.
     fn play_session(play: impl Fn(bool, &Value) -> Value + Clone + Send + 'static) -> BridgeServer {
         use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+        // Reasons for several missing children are asked for at once.
+        let play = move |client: bool, request: &Value| {
+            let Some(asked) = request["asked"].as_array() else {
+                return play(client, request);
+            };
+            let one =
+                |asked: &Value| play(client, &json!({ "parent": asked[0], "name": asked[1] }));
+            json!({ "ok": true, "answers": asked.iter().map(one).collect::<Vec<_>>() })
+        };
         let bridge = fixture();
         play_state_tests::data_model(&bridge, edit_info("edit", 20), |request| {
             let path = match request["name"].as_str() {
