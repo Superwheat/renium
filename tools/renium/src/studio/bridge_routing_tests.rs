@@ -135,7 +135,7 @@ fn a_push_that_studio_keeps_is_carried_to_its_end() {
     let commit = ("commitEditorTransaction", json!({"transactionId": "t"}));
     // A request is as large as what it says.
     let large = "x".repeat(40 << 20);
-    let bulk = json!({"commit": true, "data": large});
+    let bulk = json!({"commit": {}, "data": large});
     let bulk = ("applyEditorBulkProperties", bulk);
     let prepare = ("commitEditorTransaction", json!({"prepareOnly": true}));
     for ((method, params), kept) in [(commit, true), (bulk, true), (prepare, false)] {

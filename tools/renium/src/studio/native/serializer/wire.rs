@@ -13,6 +13,8 @@ use crate::studio::native::capture::{AmbiguousCaptureUniqueIds, CaptureUnavailab
 
 /// The command the helper is started with.
 pub(crate) const COMMAND: &str = "native-host";
+/// What stands behind that where it logs every step.
+pub(super) const LOGS: &str = "logs";
 /// The line the helper says on which Studio it serves.
 pub(super) const GREETING: u32 = 0;
 

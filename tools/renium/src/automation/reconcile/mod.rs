@@ -43,10 +43,10 @@ use crate::settings::bytecode::{
     encode_settings_bytecode,
 };
 use crate::settings::equivalence::{
-    align_equivalent_values, align_reconciliation_protected_workspace_cameras,
+    NamedOtherwise, align_equivalent_values, align_reconciliation_protected_workspace_cameras,
     align_settings_ids_to_reference, canonicalize_settings_property_names, drop_settings_document,
     drop_settings_documents, follow_moved_targets, is_reconciliation_protected_workspace_camera,
-    persistent_identity, persistent_identity_index, reconciliation_maps_equal,
+    named_otherwise, persistent_identity, persistent_identity_index, reconciliation_maps_equal,
     reconciliation_property_is_derived, reconciliation_property_value,
     reconciliation_property_values_equal, reconciliation_store_maps_equal,
     reconciliation_store_values_map_equal, reconciliation_values_equal,
@@ -96,6 +96,7 @@ mod push_flow;
 mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
+mod referrers;
 mod renamed;
 mod replacement;
 mod silence;
@@ -112,8 +113,7 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
-use aside::sent_aside;
-pub(crate) use aside::{Aside, edited_aside, keep_aside, settle_aside};
+pub(crate) use aside::{Aside, edited_aside, keep_aside, sent_aside, settle_aside, told_aside};
 pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
@@ -125,17 +125,18 @@ pub(crate) use mapped::{refuse_unmapped, remember_mapped};
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
     Chosen, Followed, InLine, Reach, files_that_cannot_go, follow_before_pull, follow_before_push,
-    follow_moved_files, follow_moves_offline, list_where_moved, other_file_form,
-    place_script_files, script_file_form, with_moved,
+    follow_moved_files, list_where_moved, locked_in_line, other_file_form, place_script_files,
+    script_file_form, with_moved,
 };
 pub(crate) use open_place::{
     add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
-    waits_alone,
+    stores_before, waits_alone,
 };
 pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
+use referrers::append_recreated_reference_pushes;
 pub(crate) use renamed::{follow_names, note_open_place};
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
@@ -156,6 +157,7 @@ pub(crate) use unlike_rows::with_ids;
 pub(crate) use verify::*;
 
 use crate::system::LockRecover;
+use crate::system::path_map::{PathMap, in_order, together};
 use store::StoredSnapshot;
 
 const RECORD_VERSION: u8 = 3;

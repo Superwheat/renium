@@ -870,7 +870,7 @@ pub(super) fn pull_instance_stores(
     bridge: &BridgeServer,
 ) -> Result<Option<crate::snapshot::export::PublishedProjectChanges>> {
     if written.0.is_empty() {
-        crate::snapshot::export::record_bridge_sync_completion(bridge)?;
+        crate::snapshot::export::note_sync_completion(bridge);
         return Ok(Some(Default::default()));
     }
     let mut reached = false;
@@ -979,8 +979,7 @@ impl Sent {
 
 /// Whether a script file stands under `folder` in `files`.
 pub(super) fn holds_scripts(files: &ProjectSnapshot, folder: &Path) -> bool {
-    (files.entries.range(folder.to_path_buf()..))
-        .take_while(|(path, _)| path.starts_with(folder))
+    (files.entries.at_and_below(folder))
         .any(|(path, entry)| matches!(entry, SnapshotEntry::File(_)) && is_source_path(path))
 }
 
@@ -1122,6 +1121,8 @@ pub(crate) struct TouchedStore {
 pub(crate) struct TouchedStores {
     pub(crate) stores: Vec<TouchedStore>,
     pub(crate) premise: ScopedPremise,
+    /// The proof they were captured under, where Studio keeps it since.
+    pub(crate) kept: Option<KeptProof>,
     /// The services that takes a capture of the whole service to tell.
     pub(crate) whole: BTreeSet<String>,
 }
@@ -1131,6 +1132,7 @@ impl TouchedStores {
         Self {
             stores: Vec::new(),
             premise: ScopedPremise::Held,
+            kept: None,
             whole,
         }
     }
@@ -1491,14 +1493,10 @@ fn stores_of_touched(
             debug_id: root.debug_id.clone(),
         })
         .collect::<Vec<_>>();
-    let state = studio_change_state(
-        bridge,
-        runtime,
-        json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
-            "propertySchemaClasses": classes,
-            "copies": (!copies.is_empty()).then_some(&copies)}),
-    );
-    let Ok(state) = state else {
+    let mut look = KeptProof::request(proof);
+    look["propertySchemaClasses"] = json!(classes);
+    look["copies"] = json!((!copies.is_empty()).then_some(&copies));
+    let Ok(state) = studio_change_state(bridge, runtime, look) else {
         return refused("Studio's state did not read");
     };
     let since = (proof.is_some() && state["pushProofMatches"] != true)
@@ -1592,6 +1590,7 @@ fn stores_of_touched(
     Ok(Ok(TouchedStores {
         stores: written,
         premise,
+        kept: KeptProof::told(&state, proof),
         whole: BTreeSet::new(),
     }))
 }
@@ -1665,14 +1664,14 @@ fn publish_instance_stores(
     stage.restrict_publish_paths(&HashSet::new());
     stage.pull_guard.clone_from(&args.guard);
     stage_instance_stores(args, files, written, &mut stage)?;
-    let (published, _) = crate::snapshot::export::finish_export_publication(
+    let published = crate::snapshot::export::finish_export_publication(
         Some(stage),
         root,
         false,
         Some(&args.src_dir),
         check,
-        || crate::snapshot::export::record_bridge_sync_completion(bridge),
     )?;
+    crate::snapshot::export::note_sync_completion(bridge);
     Ok(published)
 }
 

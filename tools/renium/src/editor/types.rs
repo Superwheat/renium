@@ -588,6 +588,9 @@ pub(crate) struct EditorChangeSet {
     pub(crate) property_changes: Vec<EditorPropertyChange>,
     pub(crate) bulk_property_patches: Vec<EditorBulkPropertyPatch>,
     pub(crate) history_entries: Vec<EditorHistoryEntry>,
+    /// What Studio holds of the scripts that the push changes, by service and
+    /// source key; none of one it lacks.
+    pub(crate) live_sources: HashMap<(String, String), Option<String>>,
     /// The project's script files by where the staged copy has them.
     pub(crate) staged_scripts: HashMap<String, PathBuf>,
     pub(crate) settings_writes: Vec<EditorSettingsWrite>,
@@ -1397,6 +1400,16 @@ pub(crate) struct EditorNativeBinding {
 }
 
 impl EditorBinaryImport {
+    /// Whether it only brings new instances beside those that Studio has, which
+    /// the plugin loads.
+    pub(crate) fn only_adds(&self) -> bool {
+        !self.is_native_replacement() && self.groups.iter().all(|group| group.additive)
+    }
+
+    pub(crate) fn has_packages(&self) -> bool {
+        (self.groups.iter()).any(|group| !group.package_roots.is_empty())
+    }
+
     pub(crate) fn is_native_replacement(&self) -> bool {
         self.native_replacement.is_some() || self.pending_encode.is_some()
     }

@@ -715,13 +715,8 @@ pub(super) fn with_the_files_ids(
         impl Fn(&Path) -> Option<FileBytes> + Sync,
     ),
 ) -> ProjectSnapshot {
-    let aligned = |(path, held): (&PathBuf, &SnapshotEntry)| {
-        let (SnapshotEntry::File(held), SnapshotEntry::File(files)) =
-            (held, files.entries.get(path)?)
-        else {
-            return None;
-        };
-        if held == files || !reads_in_blocks(held) || !reads_in_blocks(files) {
+    let aligned = |(path, [files, held]): (&PathBuf, [&FileBytes; 2])| {
+        if !reads_in_blocks(held) || !reads_in_blocks(files) {
             return None;
         }
         let (store, theirs) = (
@@ -744,14 +739,14 @@ pub(super) fn with_the_files_ids(
                 let synced = synced(path).filter(|synced| files != synced)?;
                 under_ids_of(&synced, held).ok()?
             })
+            .map(|store| (path.clone(), SnapshotEntry::file(store)))
     };
-    let entries = (studio.entries.par_iter())
-        .map(|(path, held)| {
-            let entry = aligned((path, held)).map_or_else(|| held.clone(), SnapshotEntry::file);
-            (path.clone(), entry)
-        })
-        .collect();
-    ProjectSnapshot { entries }
+    let stores = (files.unlike_stores(studio).into_par_iter())
+        .filter_map(aligned)
+        .collect::<Vec<_>>();
+    let mut studio = studio.clone();
+    studio.entries.extend(stores);
+    studio
 }
 
 /// The instances of `store`, which holds `instances`, at `rows`.
@@ -853,13 +848,9 @@ pub(super) fn structures_apart(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
 ) -> Vec<Arc<SettingsBytecode>> {
-    let apart = (files.entries.par_iter()).filter(|(path, entry)| {
-        crate::snapshot::export::is_store_path(path)
-            && (studio.entries.get(*path)).is_some_and(|held| held != *entry)
-    });
-    apart
-        .flat_map_iter(|(path, entry)| [entry, &studio.entries[path]])
-        .filter_map(held_structure)
+    (files.unlike_stores(studio).into_par_iter())
+        .flat_map_iter(|(_, sides)| sides)
+        .filter_map(|store| SettingsBytecode::held_structure(store).ok())
         .collect()
 }
 

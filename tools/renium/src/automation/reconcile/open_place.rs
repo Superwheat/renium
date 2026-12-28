@@ -11,6 +11,7 @@ use super::lost_stores::gone_with_stores;
 use super::*;
 use crate::bytecode::references::PlacedStores;
 use crate::project::storage;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::{
     for_each_reference, strict_reference_path, visit_reference_objects_mut,
 };
@@ -88,7 +89,7 @@ struct OpenPlace {
     scopes: BTreeSet<PathBuf>,
     /// What a Studio opened without, of the files synced before, each with
     /// its digest at that sync; none for one that was deleted.
-    lost: BTreeMap<PathBuf, Option<String>>,
+    lost: PathMap<Option<String>>,
     /// The digest of the file as Renium made it.
     #[serde(default)]
     made: Option<u64>,
@@ -96,6 +97,11 @@ struct OpenPlace {
     /// ahead of the file.
     #[serde(default)]
     assumed: BTreeMap<PathBuf, Assumed>,
+    /// The instances that pulls of some services took out of the files since:
+    /// Studio may have moved one to a service they did not read, where a sync
+    /// of all has yet to find it.
+    #[serde(default)]
+    elsewhere: BTreeSet<String>,
 }
 
 /// What the files had of Studio after that sync.
@@ -109,6 +115,7 @@ enum Assumed {
 
 /// A place file and its state on disk: `held` is what its last save held.
 struct PlaceState {
+    root: PathBuf,
     place: PathBuf,
     held: PathBuf,
     known: Option<OpenPlace>,
@@ -125,6 +132,7 @@ impl PlaceState {
             .and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
         let file = SavedFile::of(place, known.as_ref().map(|open| &open.file))?;
         Ok(file.map(|file| Self {
+            root: root.into(),
             place: place.into(),
             held,
             known,
@@ -153,6 +161,7 @@ impl PlaceState {
     fn saved(&self, open: &mut OpenPlace, last: Option<&SyncedFiles>) -> Result<()> {
         open.file = self.file.clone();
         open.scopes.clear();
+        open.elsewhere.clear();
         if let Some(last) = last {
             last.copy_to(&self.held)?;
             open.assumed.clear();
@@ -162,7 +171,12 @@ impl PlaceState {
 
     /// What the last save held, read out of the place file where that was only
     /// assumed. Of a file saved again since, that stays unknown.
-    fn settled(&self, context: &BoundContext, open: &mut OpenPlace) -> Result<SyncedFiles> {
+    fn settled(
+        &self,
+        context: &BoundContext,
+        open: &mut OpenPlace,
+        last: Option<&SyncedFiles>,
+    ) -> Result<SyncedFiles> {
         let mut held = self.held()?;
         let assumed = std::mem::take(&mut open.assumed);
         if assumed.is_empty() {
@@ -171,7 +185,7 @@ impl PlaceState {
         open.scopes.clear();
         let started = Instant::now();
         let read = match open.file.digest == self.file.digest {
-            true => self.read(context, &held, &assumed),
+            true => self.read(context, (&held, last), &assumed),
             false => Ok(Default::default()),
         };
         let (read, renamed) = read.unwrap_or_else(|error| {
@@ -182,7 +196,7 @@ impl PlaceState {
         let mut hashes = Arc::unwrap_or_clone(std::mem::take(&mut held.hashes));
         hashes.retain(|path, _| !assumed.contains_key(path) && !renamed.contains(path));
         for (path, digest) in read {
-            hashes.entry(path).or_insert(digest);
+            hashes.or_insert(path, digest);
         }
         held.hashes = Arc::new(hashes);
         log_reconcile_timing("place file read", started);
@@ -194,9 +208,9 @@ impl PlaceState {
     fn read(
         &self,
         context: &BoundContext,
-        held: &SyncedFiles,
+        (held, last): (&SyncedFiles, Option<&SyncedFiles>),
         assumed: &BTreeMap<PathBuf, Assumed>,
-    ) -> Result<(BTreeMap<PathBuf, String>, HashSet<PathBuf>)> {
+    ) -> Result<(PathMap<String>, HashSet<PathBuf>)> {
         let services = services_for_snapshot_paths(context, &assumed.keys().cloned().collect());
         let place = crate::snapshot::place_import::place_files(
             (
@@ -206,12 +220,17 @@ impl PlaceState {
             &self.place,
             &services,
         )?;
-        let file = |path: &Path| match place.entries.get(path) {
-            Some(SnapshotEntry::File(bytes)) => Some(bytes),
-            _ => None,
+        // A script with children there alone has the other form of its file.
+        let file = |path: &Path| {
+            let entry =
+                (place.entries.get(path)).or_else(|| place.entries.get(&other_file_form(path)?));
+            match entry {
+                Some(SnapshotEntry::File(bytes)) => Some(bytes),
+                _ => None,
+            }
         };
-        let (mut read, mut renamed) = (BTreeMap::new(), HashSet::new());
-        let (mut stores, mut named) = (BTreeMap::new(), HashSet::new());
+        let (mut read, mut renamed) = (PathMap::new(), HashSet::new());
+        let (mut stores, mut named) = (PathMap::new(), HashSet::new());
         for (path, how) in assumed {
             let Some(bytes) = file(path) else {
                 continue;
@@ -243,11 +262,14 @@ impl PlaceState {
             named.extend(scripts.map(|(row, _)| row.settings_id.clone()));
             stores.insert(path.clone(), (known, opened));
         }
-        name_moved(&mut stores);
-        for (path, (_, opened)) in &mut stores {
-            if assumed[path] == Assumed::Some {
-                remove_others(opened, |id| !id.starts_with(OPENED_ID))?;
-            }
+        let others = changed_since(&stores, (held, last))?;
+        name_moved(&mut stores, &others);
+        let synced = |script: &Path| {
+            let had = |file: &Path| assumed.contains_key(file) || held.hashes.contains_key(file);
+            had(script) || other_file_form(script).is_some_and(|other| had(&other))
+        };
+        for (path, (known, opened)) in &mut stores {
+            leave_own((known, opened), (path, assumed[path]), &synced)?;
         }
         name_targets(Path::new(&context.root), &mut stores, held)?;
         for (path, (known, mut opened)) in stores {
@@ -303,6 +325,75 @@ impl PlaceState {
         self.write(&open)
     }
 
+    /// Whether an instance that `held` had in its store at `path` moved since
+    /// the save, in the files to another store or in Studio `elsewhere`. The
+    /// store of `digest` that `files` synced since lacks it, but the place file
+    /// has it there still, with what Studio had done to it by then.
+    fn has_moved(
+        &self,
+        held: &SyncedFiles,
+        (files, path, digest): (&SyncedFiles, &Path, &str),
+        elsewhere: &BTreeSet<String>,
+    ) -> Result<bool> {
+        let Some(stores) = held.kept(path).zip(files.kept_as(path, digest)) else {
+            return Ok(false);
+        };
+        let gone = gone_between(stores.into())?;
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        if gone.iter().any(|id| elsewhere.contains(id)) {
+            return Ok(true);
+        }
+        // A push that left the store alone tells the last sync nothing of it.
+        let own = self.root.join(path);
+        let others = storage::store_files(&self.root)?.into_iter();
+        for store in others.filter(|store| *store != own) {
+            if !gone.is_disjoint(&ids_in(SettingsBytecode::read_structure_file(&store)?)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Takes what went `elsewhere` out of `held` where no file has it since: it
+    /// is in the place file as before, and nobody removed it.
+    fn leave_elsewhere(&self, held: &mut SyncedFiles, elsewhere: &BTreeSet<String>) -> Result<()> {
+        let mut left = elsewhere.iter().cloned().collect::<HashSet<_>>();
+        for store in storage::store_files(&self.root)? {
+            for id in ids_in(SettingsBytecode::read_structure_file(&store)?) {
+                left.remove(&id);
+            }
+        }
+        let mut changed = Digests::new();
+        let stores = held.hashes.keys().filter(|path| is_store_path(path));
+        for path in stores.filter(|_| !left.is_empty()) {
+            let Some(store) = held.kept(path) else {
+                continue;
+            };
+            if ids_in(SettingsBytecode::decode_structure(&store)?).is_disjoint(&left) {
+                continue;
+            }
+            let mut store = settings_document(Some(&SnapshotEntry::File(store)))?;
+            let before = script_paths_of(&store, path)?;
+            remove_others(&mut store, |id| !left.contains(id))?;
+            let after = script_paths_of(&store, path)?;
+            let gone = before.iter().filter(|(id, _)| !after.contains_key(*id));
+            changed.extend(
+                gone.flat_map(|(_, script)| [Some(script.clone()), other_file_form(script)])
+                    .flatten()
+                    .map(|script| (script, None)),
+            );
+            let digest = held.keep(path, &encode_settings_bytecode(&store)?)?;
+            changed.insert(path.clone(), Some(digest));
+        }
+        if !changed.is_empty() {
+            take_digests(Arc::make_mut(&mut held.hashes), changed);
+            held.copy_to(&self.held)?;
+        }
+        Ok(())
+    }
+
     /// Takes `changed`, what `files` last synced from Studio, for what the
     /// place file holds there, or `assumed` to. Where a sync has compared both
     /// sides since the last save the file has none of it. `compared` are the
@@ -322,6 +413,25 @@ impl PlaceState {
             changed.retain(|path, _| {
                 !known.contains(path) || is_store_path(path) && !held.hashes.contains_key(path)
             });
+            let mut moved = Vec::new();
+            for (path, digest) in changed.iter().filter(|(path, _)| is_store_path(path)) {
+                if let Some(digest) = digest
+                    && self.has_moved(&held, (files, path, digest), &open.elsewhere)?
+                {
+                    moved.push(path.clone());
+                }
+            }
+            changed.retain(|path, _| !moved.contains(path));
+        }
+        let compared = compared.into_iter().collect::<Vec<_>>();
+        if !open.elsewhere.is_empty() {
+            let services = compared
+                .iter()
+                .filter_map(|path| storage::service_of_store(path));
+            let services = services.collect::<HashSet<_>>();
+            if (sync_services().iter()).all(|service| services.contains(service)) {
+                open.elsewhere.clear();
+            }
         }
         open.scopes.extend(compared);
         if !changed.is_empty() {
@@ -340,12 +450,7 @@ impl PlaceState {
             return Ok(());
         }
         let mut hashes = Arc::unwrap_or_clone(held.hashes);
-        for (path, digest) in changed {
-            match digest {
-                Some(digest) => hashes.insert(path, digest),
-                None => hashes.remove(&path),
-            };
-        }
+        take_digests(&mut hashes, changed);
         SyncedFiles {
             path: files.path.clone(),
             hashes: Arc::new(hashes),
@@ -356,16 +461,38 @@ impl PlaceState {
 }
 
 /// Files by their digests, none for one that is gone.
-pub(super) type Digests = BTreeMap<PathBuf, Option<String>>;
+pub(super) type Digests = PathMap<Option<String>>;
+
+fn take_digests(hashes: &mut PathMap<String>, changed: Digests) {
+    for (path, digest) in changed {
+        match digest {
+            Some(digest) => hashes.insert(path, digest),
+            None => hashes.remove(&path),
+        };
+    }
+}
+
+fn ids_in(store: SettingsBytecode) -> HashSet<String> {
+    let rows = store.instances.into_iter();
+    rows.map(|row| row.settings_id).collect()
+}
+
+/// The instances that a store had and has no more.
+fn gone_between([was, now]: [FileBytes; 2]) -> Result<HashSet<String>> {
+    if same_structure_frame(&was, &now) {
+        return Ok(HashSet::new());
+    }
+    let now = ids_in(SettingsBytecode::decode_structure(&now)?);
+    let mut gone = ids_in(SettingsBytecode::decode_structure(&was)?);
+    gone.retain(|id| !now.contains(id));
+    Ok(gone)
+}
 
 /// Where `now` differs from `last`.
-pub(super) fn changed_digests(
-    last: &BTreeMap<PathBuf, String>,
-    now: &BTreeMap<PathBuf, String>,
-) -> Digests {
-    (last.keys().chain(now.keys()))
-        .filter(|path| last.get(*path) != now.get(*path))
-        .map(|path| (path.clone(), now.get(path).cloned()))
+pub(super) fn changed_digests(last: &PathMap<String>, now: &PathMap<String>) -> Digests {
+    (last.beside(now))
+        .filter(|(_, [last, now])| last != now)
+        .map(|(path, [_, now])| (path.clone(), now.cloned()))
         .collect()
 }
 
@@ -395,6 +522,18 @@ fn as_opened(
         .map(|row| give(row, None))
         .collect();
     refer_by_new_ids(&mut opened, &new);
+    if assumed == Assumed::All {
+        let moved = moved_by_name(known, &opened);
+        let taken = moved.values().collect::<HashSet<_>>();
+        let renamed = (opened.instances.iter_mut())
+            .filter_map(|row| match moved.get(&row.settings_id) {
+                Some(id) => Some(give(row, Some(id.clone()))),
+                None if taken.contains(&row.settings_id) => Some(give(row, None)),
+                None => None,
+            })
+            .collect();
+        refer_by_new_ids(&mut opened, &renamed);
+    }
     let given = opened.instances.iter().map(|row| row.settings_id.clone());
     let given = given.collect::<Vec<_>>();
     if !align_settings_ids_to_reference(known, &mut opened) {
@@ -442,6 +581,45 @@ fn as_opened(
     Ok(Some(opened))
 }
 
+/// The ids in `known` of the instances that a place file has elsewhere, by
+/// those in `opened`: one that alone has the name of one the files have is that
+/// one, and not what stands in its place, which the import takes for it.
+fn moved_by_name(known: &SettingsBytecode, opened: &SettingsBytecode) -> HashMap<String, String> {
+    let named = |store: &SettingsBytecode| {
+        let rows = store.instances.iter();
+        let named = rows.map(|row| {
+            let name = (row.name.clone(), row.class_name.clone());
+            (row.settings_id.clone(), name)
+        });
+        named.collect::<HashMap<_, _>>()
+    };
+    let (had, has) = (named(known), named(opened));
+    let elsewhere =
+        |row: &&SettingsBytecodeInstance| has.get(&row.settings_id) != had.get(&row.settings_id);
+    let was = ids_by_name(known.instances.iter().filter(elsewhere));
+    let new = |row: &&SettingsBytecodeInstance| !had.contains_key(&row.settings_id);
+    let is = ids_by_name(opened.instances.iter().filter(new));
+    let moved = is.into_iter().filter_map(|(name, id)| {
+        let known = was.get(&name).copied()??;
+        Some((id?.to_string(), known.to_string()))
+    });
+    moved.collect()
+}
+
+/// The ids of the `rows` by their names and classes, none for those that more
+/// than one has.
+fn ids_by_name<'a>(
+    rows: impl Iterator<Item = &'a SettingsBytecodeInstance>,
+) -> HashMap<(&'a str, &'a str), Option<&'a str>> {
+    let mut ids = HashMap::new();
+    for row in rows {
+        (ids.entry((row.name.as_str(), row.class_name.as_str())))
+            .and_modify(|id| *id = None)
+            .or_insert(Some(row.settings_id.as_str()));
+    }
+    ids
+}
+
 fn refer_by_new_ids(store: &mut SettingsBytecode, renamed: &HashMap<String, String>) {
     if renamed.is_empty() {
         return;
@@ -454,18 +632,82 @@ fn refer_by_new_ids(store: &mut SettingsBytecode, renamed: &HashMap<String, Stri
     }
 }
 
-/// Gives the instances that `as_opened` had to name the ids they were known by
-/// in another store that has them no more, as their UniqueIds tell.
-fn name_moved(stores: &mut BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>) {
-    fn unique_id(row: &SettingsBytecodeInstance) -> Option<&str> {
-        row.properties.get("UniqueId")?.get("value")?.as_str()
+/// Takes out of a store that a Studio `opened` what is Studio's own there. Of
+/// a sync that had `assumed` all, that is a script that was not `synced` and
+/// went to another store with the one above it.
+fn leave_own(
+    (known, opened): (&SettingsBytecode, &mut SettingsBytecode),
+    (path, assumed): (&Path, Assumed),
+    synced: &dyn Fn(&Path) -> bool,
+) -> Result<()> {
+    if assumed == Assumed::Some {
+        return remove_others(opened, |id| !id.starts_with(OPENED_ID));
     }
+    let ids = known.instances.iter().map(|row| row.settings_id.as_str());
+    let ids = ids.collect::<HashSet<_>>();
+    let rows = &opened.instances;
+    let is_new = |row: &SettingsBytecodeInstance| row.settings_id.starts_with(OPENED_ID);
+    let moved = |row: usize| !is_new(&rows[row]) && !ids.contains(rows[row].settings_id.as_str());
+    if !(0..rows.len()).any(moved) {
+        return Ok(());
+    }
+    let below_moved = |row: &SettingsBytecodeInstance| {
+        std::iter::successors(row.parent_index, |above| rows[*above].parent_index).any(moved)
+    };
+    let scripts = source_paths_by_settings_index(opened, path)?;
+    let own = (rows.iter().zip(scripts))
+        .filter(|(row, script)| {
+            is_new(row) && below_moved(row) && script.as_ref().is_some_and(|script| !synced(script))
+        })
+        .map(|(row, _)| row.settings_id.clone())
+        .collect::<HashSet<_>>();
+    remove_others(opened, |id| !own.contains(id))
+}
+
+fn unique_id(row: &SettingsBytecodeInstance) -> Option<&str> {
+    row.properties.get("UniqueId")?.get("value")?.as_str()
+}
+
+/// What the `last` sync and `held` have of the stores that differ there and
+/// are none of these, where one of these has instances without a known id.
+fn changed_since(
+    stores: &PathMap<(SettingsBytecode, SettingsBytecode)>,
+    (held, last): (&SyncedFiles, Option<&SyncedFiles>),
+) -> Result<Vec<(SettingsBytecode, SettingsBytecode)>> {
+    let mut opened = stores.values().flat_map(|(_, opened)| &opened.instances);
+    let unnamed =
+        opened.any(|row| row.settings_id.starts_with(OPENED_ID) && unique_id(row).is_some());
+    let last = last.filter(|_| unnamed);
+    let changed = last.into_iter().flat_map(|last| {
+        let stores = (last.hashes.iter())
+            .filter(|(path, _)| is_store_path(path) && !stores.contains_key(*path))
+            .filter(|(path, digest)| held.hashes.get(*path) != Some(digest));
+        stores
+            .map(move |(path, _)| [last, held].map(|side| side.kept(path).map(SnapshotEntry::File)))
+    });
+    changed
+        .map(|[last, held]| {
+            Ok((
+                settings_document(last.as_ref())?,
+                settings_document(held.as_ref())?,
+            ))
+        })
+        .collect()
+}
+
+/// Gives the instances that `as_opened` had to name the ids they were known by
+/// in another store, also one of the `others`, that has them no more, as their
+/// UniqueIds tell.
+fn name_moved(
+    stores: &mut PathMap<(SettingsBytecode, SettingsBytecode)>,
+    others: &[(SettingsBytecode, SettingsBytecode)],
+) {
     let ids = |store: &SettingsBytecode| {
         let ids = store.instances.iter().map(|row| row.settings_id.clone());
         ids.collect::<HashSet<_>>()
     };
     let mut gone = HashMap::<_, Vec<_>>::new();
-    for (known, opened) in stores.values() {
+    for (known, opened) in stores.values().chain(others) {
         let there = ids(opened);
         let left = (known.instances.iter()).filter(|row| !there.contains(&row.settings_id));
         for (unique, row) in left.filter_map(|row| Some((unique_id(row)?.to_string(), row))) {
@@ -498,7 +740,7 @@ fn name_moved(stores: &mut BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode
 /// knows it by there. The other stores are as `held` has them.
 fn name_targets(
     root: &Path,
-    opened: &mut BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>,
+    opened: &mut PathMap<(SettingsBytecode, SettingsBytecode)>,
     held: &SyncedFiles,
 ) -> Result<()> {
     let Some(first) = opened.keys().next() else {
@@ -676,9 +918,12 @@ pub(super) fn follow_studio(
     }
     if known.is_some() && opened.is_some_and(|studio| studio.opened(&open.file)) {
         let _selection = bound_context::select_for_thread(context);
-        let mut held = state.settled(context, &mut open)?;
+        let mut held = state.settled(context, &mut open, last.as_ref())?;
         if let Some(last) = &last {
             state.name_as(&mut held, last)?;
+        }
+        if !open.elsewhere.is_empty() {
+            state.leave_elsewhere(&mut held, &std::mem::take(&mut open.elsewhere))?;
         }
         if last.as_ref().is_none_or(|last| last.hashes != held.hashes) {
             if let Some(last) = &last {
@@ -710,13 +955,12 @@ fn missing(
     context: &BoundContext,
     last: &SyncedFiles,
     held: &SyncedFiles,
-) -> Result<BTreeMap<PathBuf, Option<String>>> {
-    let differing = (last.hashes.keys().chain(held.hashes.keys()))
-        .filter(|path| last.hashes.get(*path) != held.hashes.get(*path))
+) -> Result<PathMap<Option<String>>> {
+    let differing = (last.hashes.unlike(&held.hashes))
         .filter(|path| {
             let file = file_digest(context, path);
-            file.as_ref() != held.hashes.get(*path)
-                && (file.is_none() || last.hashes.contains_key(*path))
+            file.as_ref() != held.hashes.get(path)
+                && (file.is_none() || last.hashes.contains_key(path))
         })
         .cloned();
     let (stores, mut missing) =
@@ -772,6 +1016,8 @@ pub(super) struct Learned {
     /// The digest of the place file then.
     file: u64,
     changed: Digests,
+    /// Those of `changed` that the files have no more.
+    gone: HashSet<PathBuf>,
     /// The stores that the files do not have so.
     stores: Vec<(PathBuf, WorkedOut)>,
     /// The stores among `changed`, of which the last sync may keep others.
@@ -793,7 +1039,8 @@ impl Learned {
         }
         let last = synced_files(context, bridge)?;
         let synced = |path: &Path| last.hashes.contains_key(path);
-        (self.changed).retain(|path, digest| digest.is_none() || synced(path));
+        (self.changed)
+            .retain(|path, digest| digest.is_none() || self.gone.contains(path) || synced(path));
         self.stores.retain(|(path, _)| synced(path));
         self.keep(context, bridge)
     }
@@ -826,10 +1073,7 @@ impl Learned {
 /// What differs between the sides of a push that has Studio hold the files
 /// alone, each as Studio's own change too.
 pub(super) fn replaced_in_studio([files, studio]: [&ProjectSnapshot; 2]) -> MergeChanges {
-    let differing = (files.entries.keys().chain(studio.entries.keys()))
-        .filter(|path| files.entries.get(*path) != studio.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let differing = files.unlike(studio).cloned().collect::<HashSet<_>>();
     MergeChanges {
         editor: differing.clone(),
         studio: differing,
@@ -867,6 +1111,16 @@ pub(super) fn learn_studio(
     let with_lost = gone_with_stores(&lost, gone.iter().copied(), &has_file);
     let with_lost = with_lost.chain(&lost).collect::<HashSet<_>>();
     let gone = (gone.iter().copied()).filter(|path| !with_lost.contains(path));
+    let digest = |bytes: &[u8]| Some(crate::system::files::sha256_hex(bytes));
+    // With its first child in Studio, or without its last, a script has the
+    // other form of its file there.
+    let forms = (gone.clone().filter_map(|path| other_file_form(path)))
+        .filter(|path| !has_file(path))
+        .filter_map(|path| match studio.entries.get(&path) {
+            Some(SnapshotEntry::File(bytes)) => Some((path, digest(bytes))),
+            _ => None,
+        });
+    let forms = forms.collect::<Digests>();
     let paths = (files.entries.iter())
         .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
         .map(|(path, _)| path)
@@ -880,7 +1134,6 @@ pub(super) fn learn_studio(
                 }
         })
         .collect::<Vec<_>>();
-    let digest = |bytes: &[u8]| Some(crate::system::files::sha256_hex(bytes));
     let found = (paths.par_iter())
         .map(|path| {
             let file = match files.entries.get(*path) {
@@ -908,6 +1161,7 @@ pub(super) fn learn_studio(
         .collect::<Vec<_>>();
     let mut learned = Learned {
         file: state.file.digest,
+        changed: forms,
         compared: compared.map_or(Vec::new(), |(paths, _)| paths.to_vec()),
         ..Default::default()
     };
@@ -930,6 +1184,8 @@ pub(super) fn learn_studio(
             }
         }
     }
+    let gone = learned.changed.keys().filter(|path| !has_file(path));
+    learned.gone = gone.cloned().collect();
     if !learned.changed.is_empty() || !learned.stores.is_empty() {
         let files = compared.map_or(Assumed::Some, |_| Assumed::All);
         learned.assumed = unless_saved(context, bridge, files);
@@ -949,23 +1205,71 @@ fn unless_saved(
         .then_some(assumed)
 }
 
+/// The stores that a pull changes in the `last` sync, as this had them. Their
+/// copies go once the pull is remembered.
+pub(crate) fn stores_before(
+    last: &SyncedFiles,
+    pulled: &crate::snapshot::export::PublishedProjectChanges,
+) -> Vec<(PathBuf, FileBytes)> {
+    let read = ScopeSet::new(&pulled.publish_paths);
+    let changed = (last.hashes.iter()).filter(|(path, digest)| {
+        is_store_path(path)
+            && read.contains(path)
+            && publish_digest(pulled.settled.get(*path)) != Some(digest)
+    });
+    changed
+        .filter_map(|(path, _)| Some((path.clone(), last.kept(path)?)))
+        .collect()
+}
+
 /// Takes what a pull changed in the last sync, which was `last`, for what the
-/// place file holds.
+/// place file holds. What Studio no longer had in the stores that were `before`
+/// may be in a service that the pull did not read, or where it did not take it:
+/// one that read `all` tells which.
 pub(crate) fn learn_pulled(
     context: &BoundContext,
     bridge: &BridgeServer,
     last: &SyncedFiles,
     pulled: &crate::snapshot::export::PublishedProjectChanges,
+    (all, before): (bool, Vec<(PathBuf, FileBytes)>),
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let now = saved_synced_files(Path::new(&context.root), &identity.pair_key())?;
-    let now = now.unwrap_or_default().hashes;
+    let now = now.unwrap_or_default();
+    let mut gone = HashSet::new();
+    for (path, was) in before {
+        if let Some(now) = now.kept(&path) {
+            gone.extend(gone_between([was, now])?);
+        }
+    }
+    if (all || !gone.is_empty())
+        && let Some(state) = state_of(context, &identity)?
+        && let Some(known) = &state.known
+    {
+        let mut open = known.clone();
+        open.elsewhere.extend(gone);
+        let mut conflicts = pulled.conflicts.iter().filter(|path| is_store_path(path));
+        if all
+            && !open.elsewhere.is_empty()
+            && pulled.unheld.is_empty()
+            && conflicts.all(|store| pulled.unlike.contains_key(store))
+        {
+            let mut there = HashSet::new();
+            for store in pulled.unlike.values() {
+                there.extend(ids_in(SettingsBytecode::decode_structure(store)?));
+            }
+            open.elsewhere.retain(|id| there.contains(id));
+        }
+        if open != *known {
+            state.write(&open)?;
+        }
+    }
     let kept = [&pulled.preserved, &pulled.gone, &pulled.conflicts];
     let compared = match kept.iter().all(|kept| kept.is_empty()) {
         true => pulled.publish_paths.clone(),
         false => Vec::new(),
     };
-    let changed = changed_digests(&last.hashes, &now);
+    let changed = changed_digests(&last.hashes, &now.hashes);
     let taken = (changed, compared, &pulled.conflicts[..]);
     learn_taken(context, bridge, &identity, taken)
 }
@@ -991,7 +1295,12 @@ pub(super) fn learn_taken(
     };
     let assumed = std::cell::LazyCell::new(|| unless_saved(context, bridge, Assumed::All));
     if !conflicts.is_empty() && assumed.is_some() {
-        let conflicts = conflicts.iter().cloned().collect();
+        // Studio may have one in another service: no file is there.
+        let in_studio = (changed.iter())
+            .filter(|(path, digest)| digest.is_some() && is_source_path(path))
+            .map(|(path, _)| path)
+            .filter(|path| !Path::new(&context.root).join(path).exists());
+        let conflicts = conflicts.iter().chain(in_studio).cloned().collect();
         let stores = supporting_settings_scopes(context, &conflicts)?;
         let folders = script_folders(Path::new(&context.root), &stores).into_iter();
         let folders = folders.map(|(_, folder)| folder).collect::<Vec<_>>();
@@ -1007,16 +1316,14 @@ pub(crate) fn remember_place(
     root: &Path,
     place: &Path,
     scopes: &[PathBuf],
-    files: &BTreeMap<PathBuf, PublishEntryState>,
+    files: &PathMap<PublishEntryState>,
 ) -> Result<()> {
     let Some(state) = PlaceState::of(root, place.to_str())? else {
         return Ok(());
     };
-    state
-        .held()?
-        .remember(scopes, &[], files, BTreeMap::new())?;
+    state.held()?.remember(scopes, &[], files, PathMap::new())?;
     let known = state.known.clone().unwrap_or_default();
-    let (mut built, mut assumed) = (known.scopes, known.assumed);
+    let (mut built, mut assumed, elsewhere) = (known.scopes, known.assumed, known.elsewhere);
     built.extend(scopes.iter().cloned());
     let within = ScopeSet::new(scopes);
     assumed.retain(|path, _| !within.contains(path));
@@ -1025,6 +1332,7 @@ pub(crate) fn remember_place(
         scopes: built,
         made: Some(state.file.digest),
         assumed,
+        elsewhere,
         ..Default::default()
     })
 }
@@ -1346,7 +1654,7 @@ mod tests {
             let scopes = ["src", "instances"].map(PathBuf::from);
             let files = capture_snapshot(&root, &scopes)?;
             let digests = file_digests(&files).into_iter();
-            last.advance(&scopes, &[], digests, BTreeMap::new())
+            last.advance(&scopes, &[], digests, PathMap::new())
                 .map(drop)
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
@@ -1468,7 +1776,7 @@ mod tests {
         let place = root.join("place.rbxl");
         fs::write(&place, "saved")?;
         let built = ["src", "instances"].map(PathBuf::from);
-        remember_place(&root, &place, &built, &BTreeMap::new())?;
+        remember_place(&root, &place, &built, &PathMap::new())?;
         let state = PlaceState::of(&root, place.to_str())?.unwrap();
         let last = SyncedFiles::default();
         let found = ["instances/Lighting.renium", "src/Lighting/Made.luau"].map(PathBuf::from);
@@ -1580,6 +1888,40 @@ mod tests {
                 assert_eq!(ids, ["debug:2", "editor:7", "debug:4"]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_file_tells_what_unsaved_work_moved_from_what_it_replaced() -> Result<()> {
+        let store = |below: &[(&str, &str, usize)]| {
+            let root = SettingsBytecodeInstance::new(
+                "1".into(),
+                "ServerStorage".into(),
+                "ServerStorage".into(),
+                None,
+            );
+            let below = below.iter().map(|(id, name, parent)| {
+                let (id, name) = ((*id).into(), (*name).into());
+                SettingsBytecodeInstance::new(id, name, "Folder".into(), Some(*parent))
+            });
+            SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: std::iter::once(root).chain(below).collect(),
+            }
+        };
+        let known = store(&[("2", "Shop", 0), ("3", "Price", 0)]);
+        // The import takes the one new child for the one that is gone.
+        let place = store(&[("2", "Shop", 0), ("3", "Deleted", 0), ("4", "Price", 1)]);
+        let place = encode_settings_bytecode(&place)?;
+        let now = ["1", "2", "3"].map(str::to_string).into();
+        let opened = as_opened(&known, (&place, &now), Assumed::All)?.unwrap();
+        let id = |name: &str| {
+            let mut rows = opened.instances.iter();
+            rows.find(|row| row.name == name)
+                .map(|row| row.settings_id.as_str())
+        };
+        assert_eq!(id("Price"), Some("3"));
+        assert!(id("Deleted").is_some_and(|id| id.starts_with(OPENED_ID)));
         Ok(())
     }
 }

@@ -330,9 +330,6 @@ local function world(options: { [string]: any }?): any
 		ScriptEditorService = {
 			FindScriptDocument = noop,
 			GetScriptDocuments = empty,
-			TextDocumentDidChange = quiet,
-			TextDocumentDidOpen = quiet,
-			TextDocumentDidClose = quiet,
 		},
 		RunService = { Heartbeat = { Wait = noop, Connect = quiet.Connect } },
 		CollectionService = {
@@ -1116,7 +1113,7 @@ do
 
 	coupled.Transparency = 0
 	coupled.Reflectance = 0
-	call, result = push("tx-p3-inline", { column("Transparency", "f32_const", { 1 }, 0.5) }, { commit = true, expectedTerrainDigest = "terrain-ok" })
+	call, result = push("tx-p3-inline", { column("Transparency", "f32_const", { 1 }, 0.5) }, { commit = {}, expectedTerrainDigest = "terrain-ok" })
 	assert(
 		result.ok == true and result.sideEffectObserved == true and result.exactRetained == false,
 		`P3b: commit=true bulk write must flag sideEffectObserved and exactRetained=false (got sideEffect={tostring(result.sideEffectObserved)}, exact={tostring(result.exactRetained)})`
@@ -1181,7 +1178,6 @@ do
 			captureTerrainProof = function()
 				return "terrain-digest"
 			end,
-			observeProofDocuments = empty,
 		})
 	end
 	local function import(tracker: any, id: string)

@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::FromArgMatches;
@@ -236,18 +237,22 @@ fn main() -> ExitCode {
     }
     #[cfg(target_os = "linux")]
     system::desktop::join();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let code = main_result();
     let discarding = app::profile::span("free discarded data");
     project::config::drop_projection_cache();
     system::files::wait_for_discards();
     drop(discarding);
-    // A command that ran in this process says where its time went, like one
-    // the daemon served.
+    report_profile(started);
+    code
+}
+
+/// A command that ran in this process says where its time went, like one the
+/// daemon served.
+fn report_profile(started: Instant) {
     if let Some(profile) = app::profile::report("command in this process", started) {
         eprintln!("{}", profile.trim_end());
     }
-    code
 }
 
 /// Every open chat keeps an MCP server, which only passes commands on: it
@@ -454,6 +459,7 @@ pub(crate) fn run_worker_step(
     check: bool,
     session: &mut WorkerSession,
 ) -> (bool, bool) {
+    let started = Instant::now();
     session.restore_env();
     app::output::reset_for_step();
     app::context::reset_for_step();
@@ -477,7 +483,8 @@ pub(crate) fn run_worker_step(
             run_cli_from_args(raw_args, Some(session))
         }
     }));
-    system::files::wait_for_discards();
+    system::files::wait_for_discards_in_projects();
+    report_profile(started);
     session.restore_env();
     match outcome {
         Ok(Ok(())) => (true, false),

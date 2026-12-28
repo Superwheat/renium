@@ -10,8 +10,8 @@ local MAX_ENTRIES = 6
 local MAX_TEXT = 24
 local SLOW_PING = 0.08
 local IN_THE_AIR = "is in the air"
-local NO_CHARACTER = "has no character"
 local FALL_SPEED = -20
+local NO_CHARACTER = "has no character"
 
 local OFF_THE_FLOOR_ON_PURPOSE = {
 	Swimming = true,

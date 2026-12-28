@@ -143,6 +143,25 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 		end
 		guard.given = #api.handle({ action = "restore", guard = guard }).restored > 0
 	end
+
+	-- Draws the game at `level` though Studio's own level is automatic. Studio
+	-- copies a level that stays to the one its games save, and nothing makes that
+	-- automatic again, so this one is there only from `before` to `after` a frame.
+	function api.whileDrawn(undo, level, before, after)
+		local service = getSettings()
+		local drawing = before:Connect(function()
+			service.QualityLevel = levelsByValue[level]
+		end)
+		local drawn = after:Connect(function()
+			service.QualityLevel = levelsByValue[0]
+		end)
+		table.insert(undo, function()
+			drawing:Disconnect()
+			drawn:Disconnect()
+			service.QualityLevel = levelsByValue[0]
+		end)
+		return { changed = { "play" }, settings = { play = level }, before = { play = 0 } }
+	end
 	api.maximum = maximum
 	return api
 end

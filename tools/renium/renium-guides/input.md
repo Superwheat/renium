@@ -12,7 +12,7 @@ rbx inp -p 1 click-if-visible Popup::Close click Main.Play wait-for Main.Lobby 5
 ```
 
 - Write no `wait` before a click, a reading or a picture. A click waits up to 2 s for its target and scrolls it into view, and after the last action the call waits up to 1.5 s for a still screen (`--no-settle` does not).
-- `changed` tells the effect: windows that opened and closed, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.3 s. What it did to the world is not in it: read that with `--result` or on the server.
+- `changed` tells the effect: windows that opened and closed, also one that a later press of the same command put back, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.3 s. What it did to the world is not in it: read that with `--result` or on the server.
 - The first action that fails ends the list, and `--read`, `--result` and `--shot` do not run then. `--failure-shot` takes a picture of that moment.
 - `--read PATH...`, `--result LUAU` (on the same client) and `--shot` are options. They run once, after the last action.
 - A click that a button took needs no word. `hits` names what was under the pointer of any other. A button that replaces itself or opens a prompt reports no click: it is counted in `unconfirmedClicks`, and a list of clicks and waits alone fails there.
@@ -60,7 +60,7 @@ rbx inp -p 1 key E --frames-ms 0,100,250,600
 ```
 
 - `--sample LUAU` reads the value every frame and gives its course, highest, lowest and end. The first run of the same call stands under it, so the same line after an edit is the comparison.
-- `--frames-ms` shows these moments side by side, counted in whole ms from the first input, and names the `video` ([capture-device](capture-device.md)). `--look-at PATH --no-ui` shows it from the side.
+- `--frames-ms` shows these moments side by side, counted in whole ms from the first input, and names the `video` ([capture-device](capture-device.md)). `--look-at PATH --no-ui` shows it from the side, `--crop 0.25,0.25,0.5,0.5` one part of the picture larger, and `jumps` names what flashes or pops in between.
 - When the list ends with a hold, `--read` and `--result` read before the key goes up (`readWhile`). Add `wait 100` for the value after it. For a picture with the key held use `kd W`, `--shot`, and `ku W` in the next call.
 - `--profile 1` measures frame times for 1 s before, during and after the input.
 

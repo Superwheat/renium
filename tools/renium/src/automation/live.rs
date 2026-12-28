@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +25,7 @@ use super::runtime::{
 };
 use super::{BoundContext, StudioReopenTarget};
 use crate::app::output::{ensure_plugin_api_ok, log_global};
+use crate::app::profile;
 use crate::app::timing::{current_millis, elapsed_ms};
 use crate::editor::paths::service_from_changed_path;
 use crate::editor::sync::{StudioChangeGuard, StudioChangedBeforePush};
@@ -36,9 +37,12 @@ use crate::snapshot::export::{
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
+use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, read_file_if_present, sha256_hex, unless_gone,
 };
+use crate::system::listing::{Kind, ListedOnce, Listing};
+use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, watch_error};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
@@ -314,7 +318,7 @@ pub(crate) fn release_live_sync(bridge: &BridgeServer, runtime_id: &str) {
 
 #[derive(Default)]
 struct LivePushResult {
-    accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
+    accepted: PathMap<Option<PublishEntryState>>,
     auto_desynced_packages: Vec<String>,
     unchanged: bool,
     /// The files at which Studio deferred fields of the push, and what the
@@ -326,10 +330,10 @@ struct LivePushResult {
 /// push failed: pending, and pushed again once they change.
 fn hold_deferred(
     deferred: &[PathBuf],
-    captured: &BTreeMap<PathBuf, Option<FileStamp>>,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    captured: &PathMap<Option<FileStamp>>,
+    baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
 ) {
     for path in deferred {
         let attempted = match captured.get(path) {
@@ -345,10 +349,10 @@ fn hold_deferred(
 /// Holds the files of a push that failed until one of them changes, or only
 /// those that `cannot` go, with the folders they are in: the others go again.
 fn hold_failed(
-    (paths, captured): (&[PathBuf], &BTreeMap<PathBuf, Option<FileStamp>>),
+    (paths, captured): (&[PathBuf], &PathMap<Option<FileStamp>>),
     cannot: &BTreeSet<PathBuf>,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    baseline: &PathMap<FileStamp>,
+    blocked: &mut PathMap<Option<FileStamp>>,
 ) {
     let captured = |path: &PathBuf| captured.get(path).copied().flatten();
     let is_folder = |path: &&PathBuf| {
@@ -361,11 +365,7 @@ fn hold_failed(
         blocked.insert(path.clone(), captured(path));
     }
     for folder in folders {
-        let mut held = blocked.range(folder.clone()..);
-        if held
-            .next()
-            .is_some_and(|(path, _)| path.starts_with(folder))
-        {
+        if blocked.at_and_below(folder).next().is_some() {
             blocked.insert(folder.clone(), captured(folder));
         }
     }
@@ -455,7 +455,7 @@ struct RebaseRequest {
 pub(crate) struct CapturedState {
     full: bool,
     scopes: BTreeSet<PathBuf>,
-    entries: BTreeMap<PathBuf, Option<FileStamp>>,
+    entries: PathMap<Option<FileStamp>>,
     /// The files that a push left to be sent.
     left: BTreeSet<PathBuf>,
 }
@@ -961,7 +961,7 @@ impl Control {
         }
     }
 
-    fn show_links(&self, project: &WatchProject, files: &BTreeMap<PathBuf, FileStamp>) {
+    fn show_links(&self, project: &WatchProject, files: &PathMap<FileStamp>) {
         let links = (files.iter())
             .filter(|(_, stamp)| stamp.link)
             .map(|(path, _)| path.as_path());
@@ -1713,7 +1713,7 @@ impl Manager {
                 .map(|path| absolute(path, &project.root))
                 .collect::<BTreeSet<_>>();
             let paths = scopes.iter().cloned().collect::<Vec<_>>();
-            let entries = capture_pending(&project, &BTreeMap::new(), &paths)?;
+            let entries = capture_pending(&project, &PathMap::new(), &paths)?;
             (false, scopes, entries)
         } else {
             (
@@ -2143,9 +2143,9 @@ fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
 }
 
 impl WatchProject {
-    fn lost_with_a_store(&self, synced: &BTreeMap<PathBuf, FileStamp>, path: &Path) -> bool {
+    fn lost_with_a_store(&self, synced: &PathMap<FileStamp>, path: &Path) -> bool {
         lost_with_a_store([&self.root, &self.source], path, |store| {
-            synced.contains_key(&self.root.join(store))
+            synced.contains_key(self.root.join(store))
         })
     }
 }
@@ -2190,7 +2190,7 @@ fn watched((files, roots): (&BTreeSet<PathBuf>, &BTreeSet<PathBuf>), path: &Path
 
 fn unpushed_edits_guard(
     project: &WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
     unpushed: BTreeSet<PathBuf>,
     aside: BTreeSet<PathBuf>,
     pair_key: &str,
@@ -2225,10 +2225,10 @@ fn transient_file_read_error(_error: &std::io::Error) -> bool {
     false
 }
 
-fn read_stamp_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+fn file_digest(path: &Path) -> std::io::Result<(String, u64)> {
     let mut retries = 0;
     loop {
-        match fs::read(path) {
+        match contents::sha256(path) {
             Err(error) if retries < 20 && transient_file_read_error(&error) => {
                 retries += 1;
                 thread::sleep(Duration::from_millis(5));
@@ -2239,68 +2239,67 @@ fn read_stamp_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn stamp(path: &Path) -> Result<Option<FileStamp>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to read {}", path.display()));
-        }
-    };
-    let (directory, link) = (metadata.is_dir(), metadata.is_symlink());
+    let metadata = unless_gone(fs::symlink_metadata(path))
+        .with_context(|| format!("Failed to read {}", path.display()))?;
     // Reading a pipe would wait for its writer.
-    if !directory && !link && !metadata.is_file() {
-        return Ok(None);
+    match metadata.and_then(|metadata| Kind::of(metadata.file_type())) {
+        Some(kind) => stamp_of(path, kind),
+        None => Ok(None),
     }
-    let (length, hash) = if directory {
-        (0, 0)
-    } else {
-        let bytes = if link {
-            fs::read_link(path).map(|target| target.into_os_string().into_encoded_bytes())
-        } else {
-            read_stamp_bytes(path)
-        };
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to read {}", path.display()));
-            }
-        };
-        (
-            u64::try_from(bytes.len()).context("File is too large to fingerprint")?,
-            content_hash(&sha256_hex(&bytes)),
-        )
+}
+
+fn stamp_of(path: &Path, kind: Kind) -> Result<Option<FileStamp>> {
+    let held = match kind {
+        Kind::Folder => Ok((0, 0)),
+        Kind::File => file_digest(path).map(|(sha256, length)| (length, content_hash(&sha256))),
+        Kind::Link => fs::read_link(path).map(|target| {
+            let target = target.into_os_string().into_encoded_bytes();
+            (target.len() as u64, content_hash(&sha256_hex(&target)))
+        }),
     };
-    Ok(Some(FileStamp {
-        directory,
-        link,
+    let held = unless_gone(held).with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(held.map(|(length, hash)| FileStamp {
+        directory: kind == Kind::Folder,
+        link: kind == Kind::Link,
         length,
         hash,
     }))
 }
 
-fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
+/// What stands below `folder`, but for what no session watches.
+fn standing_below(folder: &Path) -> Result<Vec<(PathBuf, Kind)>> {
+    let listing = Listing::anew(folder);
+    let kinds = [
+        (listing.all_under(folder)?, Kind::File),
+        (listing.folders_under(folder), Kind::Folder),
+        (listing.links_under(folder), Kind::Link),
+    ];
+    let below = kinds
+        .into_iter()
+        .flat_map(|(paths, kind)| paths.iter().map(move |path| (path, kind)));
+    Ok(below
+        .filter(|(path, _)| *path != folder && !ignored_under(path, folder))
+        .map(|(path, kind)| (path.clone(), kind))
+        .collect())
+}
+
+fn scan(project: &WatchProject) -> Result<PathMap<FileStamp>> {
     use rayon::prelude::*;
-    let mut paths = project.files.iter().cloned().collect::<Vec<_>>();
-    for root in &project.roots {
-        if !root.is_dir() {
-            paths.push(root.clone());
-            continue;
-        }
-        for entry in WalkDir::new(root)
-            .into_iter()
-            .filter_entry(|entry| !ignored_under(entry.path(), root))
-        {
-            let entry = unless_gone(entry.map_err(Into::into))
-                .with_context(|| format!("Failed to scan {}", root.display()))?;
-            paths.extend(entry.map(walkdir::DirEntry::into_path));
-        }
+    let _span = profile::span("project files scanned");
+    let mut found = PathMap::new();
+    for path in project.files.iter().chain(&project.roots) {
+        found.extend(stamp(path)?.map(|stamp| (path.clone(), stamp)));
     }
-    // A project's stores are few and large: reading them takes the scan.
-    paths
-        .into_par_iter()
-        .filter_map(|path| Some(stamp(&path).transpose()?.map(|value| (path, value))))
-        .collect()
+    for root in project.roots.iter().filter(|root| root.is_dir()) {
+        let below = standing_below(root)?
+            .into_par_iter()
+            .filter_map(|(path, kind)| {
+                let stamp = stamp_of(&path, kind).transpose()?;
+                Some(stamp.map(|stamp| (path, stamp)))
+            });
+        found.extend(below.collect::<Result<Vec<_>>>()?);
+    }
+    Ok(found)
 }
 
 /// The files that a reconcile `left` to be pushed, and those that `current`
@@ -2309,7 +2308,7 @@ fn unsynced_files(
     coordinator: &Coordinator,
     context: &BoundContext,
     (key, left): (&str, &[PathBuf]),
-    (project, current): (&WatchProject, &BTreeMap<PathBuf, FileStamp>),
+    (project, current): (&WatchProject, &PathMap<FileStamp>),
 ) -> Result<BTreeSet<PathBuf>> {
     let root = &project.root;
     let now = current.keys().filter(|path| relevant(project, path));
@@ -2330,13 +2329,13 @@ fn unsynced_files(
 
 fn capture_pending(
     project: &WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
     paths: &[PathBuf],
-) -> Result<BTreeMap<PathBuf, Option<FileStamp>>> {
+) -> Result<PathMap<Option<FileStamp>>> {
     let mut captured = paths
         .iter()
         .map(|path| Ok((path.clone(), stamp(path)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+        .collect::<Result<PathMap<_>>>()?;
     for path in paths {
         let directory = captured
             .get(path)
@@ -2346,28 +2345,17 @@ fn capture_pending(
         if !directory {
             continue;
         }
-        for descendant in baseline
-            .keys()
-            .filter(|candidate| candidate.starts_with(path))
-        {
-            captured.entry(descendant.clone()).or_insert(None);
+        for (descendant, _) in baseline.at_and_below(path) {
+            captured.or_insert(descendant.clone(), None);
         }
         if !path.is_dir() || path.is_symlink() {
             continue;
         }
-        for entry in WalkDir::new(path)
-            .into_iter()
-            .filter_entry(|entry| !ignored_under(entry.path(), path))
-        {
-            let entry = unless_gone(entry.map_err(Into::into))
-                .with_context(|| format!("Failed to scan {}", path.display()))?;
-            let Some(entry_path) = entry.map(walkdir::DirEntry::into_path) else {
-                continue;
-            };
-            if relevant(project, &entry_path)
-                && let Some(stamp) = stamp(&entry_path)?
+        for (below, kind) in standing_below(path)? {
+            if relevant(project, &below)
+                && let Some(stamp) = stamp_of(&below, kind)?
             {
-                captured.insert(entry_path, Some(stamp));
+                captured.insert(below, Some(stamp));
             }
         }
     }
@@ -2382,7 +2370,7 @@ fn capture_pending(
 /// baseline entries beneath it are queued from a walk.
 fn directory_event_paths(
     project: &mut WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
     event: &notify::Event,
 ) -> Vec<PathBuf> {
     use notify::EventKind;
@@ -2400,8 +2388,7 @@ fn directory_event_paths(
         let folder = path.is_dir() && !path.is_symlink();
         let directory = folder || baseline.get(&path).is_some_and(|stamp| stamp.directory);
         if structural && directory && relevant(project, &path) {
-            let held = baseline.range(path.clone()..).map(|(held, _)| held);
-            paths.extend(held.take_while(|held| held.starts_with(&path)).cloned());
+            paths.extend(baseline.at_and_below(&path).map(|(held, _)| held.clone()));
             if folder {
                 // A failure comes as an event of its own.
                 let _ = project.watcher.cover(&path);
@@ -2421,9 +2408,9 @@ fn directory_event_paths(
 
 fn queue_changed(
     project: &WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
     paths: impl IntoIterator<Item = PathBuf>,
 ) -> Result<bool> {
     let mut changed = false;
@@ -2440,15 +2427,20 @@ fn queue_changed(
 
 fn queue_scan_changes(
     project: &WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
-    current: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
+    current: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
 ) -> bool {
     let mut changed = false;
-    for path in baseline.keys().chain(current.keys()) {
-        let current = current.get(path).copied();
-        changed |= queue_path(project, baseline, (path, current), pending, blocked);
+    for (path, [_, current]) in baseline.beside(current) {
+        changed |= queue_path(
+            project,
+            baseline,
+            (path, current.copied()),
+            pending,
+            blocked,
+        );
     }
     changed
 }
@@ -2457,10 +2449,10 @@ fn queue_scan_changes(
 /// project lost is held instead, and what was lost with one is left alone.
 fn queue_path(
     project: &WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
     (path, current): (&Path, Option<FileStamp>),
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
 ) -> bool {
     let edited_after_failure = (blocked.get(path)).is_some_and(|attempted| *attempted != current);
     if edited_after_failure {
@@ -2479,16 +2471,14 @@ fn queue_path(
     pending.insert(path.to_path_buf()) || edited_after_failure
 }
 
-fn missing_stores(
-    blocked: &BTreeMap<PathBuf, Option<FileStamp>>,
-) -> impl Iterator<Item = &PathBuf> {
+fn missing_stores(blocked: &PathMap<Option<FileStamp>>) -> impl Iterator<Item = &PathBuf> {
     (blocked.iter())
         .filter(|(path, attempted)| attempted.is_none() && is_store_path(path))
         .map(|(path, _)| path)
 }
 
 /// Whether files that failed to go to Studio are held, beside missing stores.
-fn holds_failed(blocked: &BTreeMap<PathBuf, Option<FileStamp>>) -> bool {
+fn holds_failed(blocked: &PathMap<Option<FileStamp>>) -> bool {
     blocked.len() > missing_stores(blocked).count()
 }
 
@@ -2497,7 +2487,7 @@ fn holds_failed(blocked: &BTreeMap<PathBuf, Option<FileStamp>>) -> bool {
 fn paths_to_push(
     source: &Path,
     pending: &BTreeSet<PathBuf>,
-    blocked: &BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &PathMap<Option<FileStamp>>,
 ) -> Vec<PathBuf> {
     let whole = missing_stores(blocked).next().is_none();
     (pending.iter())
@@ -2507,7 +2497,7 @@ fn paths_to_push(
         .collect()
 }
 
-fn unblock_full_push(project: &WatchProject, blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>) {
+fn unblock_full_push(project: &WatchProject, blocked: &mut PathMap<Option<FileStamp>>) {
     blocked.retain(|path, _| !project.full_push.contains(path));
 }
 
@@ -2534,7 +2524,7 @@ fn push_full(
         bail!("Studio changes are waiting for review");
     }
     Ok(LivePushResult {
-        accepted: BTreeMap::new(),
+        accepted: PathMap::new(),
         auto_desynced_packages: auto_desynced_packages(&summary),
         unchanged: summary.get("unchanged") == Some(&Value::Bool(true)),
         deferred: None,
@@ -2607,6 +2597,7 @@ fn pull_studio_changes(
         .context("Studio change state did not include runtimeId")?
         .to_string();
     let _selection = bound_context::select_for_thread(context);
+    let _listed = ListedOnce::begin();
     bridge.clear_runtime_pins();
     bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
@@ -2911,11 +2902,11 @@ fn file_stamp_label(state: Option<&FileStamp>) -> String {
 /// Adds to the entries a push `accepted` the files `captured` for it that it did
 /// not find: they were gone as it read them, whatever is there before and after.
 fn add_unread(
-    captured: &BTreeMap<PathBuf, Option<FileStamp>>,
-    accepted: &mut BTreeMap<PathBuf, Option<PublishEntryState>>,
+    captured: &PathMap<Option<FileStamp>>,
+    accepted: &mut PathMap<Option<PublishEntryState>>,
 ) {
     for path in captured.keys() {
-        accepted.entry(path.clone()).or_insert(None);
+        accepted.or_insert(path.clone(), None);
     }
 }
 
@@ -2924,7 +2915,7 @@ fn record_accepted_stamp(
     path: &Path,
     expected: Option<&PublishEntryState>,
     current: Option<&FileStamp>,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
 ) {
     let matches = published_state_matches(root, path, expected, current);
@@ -2960,24 +2951,21 @@ fn record_accepted_stamp(
 
 fn reconcile_published_changes(
     project: &WatchProject,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
-    current: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
+    current: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     published: &PublishedProjectChanges,
 ) {
-    let candidates = baseline
+    let expected = published
+        .expected
         .keys()
-        .chain(current.keys())
-        .cloned()
-        .chain(
-            published
-                .expected
-                .keys()
-                .map(|path| project.root.join(path)),
-        )
+        .map(|path| project.root.join(path));
+    let moved = (baseline.unlike(current).cloned())
+        .chain(expected)
         .collect::<BTreeSet<_>>();
+    pending.retain(|path| moved.contains(path) || !baseline.contains_key(path));
     let kept = (published.preserved.iter().map(PathBuf::as_path)).collect::<BTreeSet<_>>();
-    for path in candidates {
+    for path in moved {
         // Publication also contains generated sourcemaps, link locks and
         // displaced-file backups, which are not editor inputs to this watcher.
         if !relevant(project, &path) {
@@ -3001,7 +2989,7 @@ fn reconcile_published_changes(
                 baseline,
                 pending,
             );
-        } else if baseline.get(&path) != current.get(&path) {
+        } else {
             log_global(
                 5,
                 format_args!(
@@ -3014,8 +3002,6 @@ fn reconcile_published_changes(
                 ),
             );
             pending.insert(path);
-        } else {
-            pending.remove(&path);
         }
     }
 }
@@ -3024,8 +3010,8 @@ struct Worker {
     context: BoundContext,
     bridge: Arc<BridgeServer>,
     project: WatchProject,
-    baseline: BTreeMap<PathBuf, FileStamp>,
-    current: BTreeMap<PathBuf, FileStamp>,
+    baseline: PathMap<FileStamp>,
+    current: PathMap<FileStamp>,
     control: Arc<Control>,
     coordinator: Arc<Coordinator>,
     pair_key: String,
@@ -3081,9 +3067,9 @@ struct ProjectEventOutcome {
 
 fn receive_project_event(
     project: &mut WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
     control: &Control,
     timeout: Duration,
 ) -> Result<ProjectEventOutcome> {
@@ -3128,9 +3114,9 @@ fn receive_project_event(
 
 fn rescan_project_if_due(
     project: &mut WatchProject,
-    baseline: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
     control: &Control,
     last_rescan: &mut Instant,
     rescan_pending: &mut bool,
@@ -3169,7 +3155,7 @@ fn rescan_project_if_due(
 /// than those files, also where that is not what it held before the push.
 fn note_left(
     project: &WatchProject,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
     left: impl IntoIterator<Item = PathBuf>,
 ) {
     let other = FileStamp {
@@ -3184,10 +3170,10 @@ fn note_left(
 
 fn apply_captured_rebase(
     project: &WatchProject,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
-    snapshot: &BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
+    snapshot: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
     captured: CapturedState,
 ) {
     if captured.full {
@@ -3199,14 +3185,12 @@ fn apply_captured_rebase(
             .filter(|(path, _)| relevant(project, path) && !left.contains(path));
         baseline.extend(taken.filter_map(|(path, stamp)| Some((path, stamp?))));
     } else {
-        let candidates = baseline
-            .keys()
-            .chain(snapshot.keys())
-            .filter(|path| captured.scopes.iter().any(|scope| path.starts_with(scope)))
-            .filter(|path| !captured.left.contains(*path))
+        let scopes = super::reconcile::ScopeSet::new(&captured.scopes);
+        let moved = (baseline.unlike(snapshot))
+            .filter(|path| scopes.contains(path) && !captured.left.contains(*path))
             .cloned()
-            .collect::<BTreeSet<_>>();
-        for path in candidates {
+            .collect::<Vec<_>>();
+        for path in moved {
             let expected = captured.entries.get(&path).copied().unwrap_or(None);
             if !relevant(project, &path) || snapshot.get(&path).copied() != expected {
                 continue;
@@ -3227,9 +3211,9 @@ fn apply_captured_rebase(
 fn apply_rebase_request(
     context: &BoundContext,
     project: &mut WatchProject,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
     control: &Control,
 ) -> Result<Option<bool>> {
     if !control.reset.swap(false, Ordering::AcqRel) {
@@ -3282,9 +3266,9 @@ struct FileControlOutcome {
 
 fn record_current_stamp(
     path: &Path,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
 ) -> Result<()> {
     record_stamp(path, stamp(path)?, baseline, pending, blocked);
     Ok(())
@@ -3293,9 +3277,9 @@ fn record_current_stamp(
 fn record_stamp(
     path: &Path,
     current: Option<FileStamp>,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
 ) {
     if let Some(current) = current {
         baseline.insert(path.to_path_buf(), current);
@@ -3308,9 +3292,9 @@ fn record_stamp(
 
 fn apply_file_control_changes(
     project: &WatchProject,
-    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
-    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: &mut PathMap<Option<FileStamp>>,
     control: &Control,
 ) -> Result<FileControlOutcome> {
     let (notified, queued, settled) = {
@@ -3367,7 +3351,7 @@ fn apply_file_control_changes(
 struct PreparedPush {
     paths: Vec<PathBuf>,
     refresh_project: bool,
-    captured: BTreeMap<PathBuf, Option<FileStamp>>,
+    captured: PathMap<Option<FileStamp>>,
     guard: StudioChangeGuard,
 }
 
@@ -3375,12 +3359,12 @@ struct LiveLoop {
     context: BoundContext,
     bridge: Arc<BridgeServer>,
     project: WatchProject,
-    baseline: BTreeMap<PathBuf, FileStamp>,
+    baseline: PathMap<FileStamp>,
     control: Arc<Control>,
     coordinator: Arc<Coordinator>,
     pair_key: String,
     pending: BTreeSet<PathBuf>,
-    blocked: BTreeMap<PathBuf, Option<FileStamp>>,
+    blocked: PathMap<Option<FileStamp>>,
     push_ready: bool,
     last_event: Instant,
     studio_events: Receiver<StudioEvent>,
@@ -3416,7 +3400,7 @@ impl LiveLoop {
             pair_key,
         } = worker;
         let mut pending = BTreeSet::new();
-        let mut blocked = BTreeMap::new();
+        let mut blocked = PathMap::new();
         let push_ready =
             queue_scan_changes(&project, &baseline, &current, &mut pending, &mut blocked);
         let last_event = if push_ready {
@@ -4036,7 +4020,7 @@ impl LiveLoop {
     fn record_incremental_push(
         &mut self,
         push: &PreparedPush,
-        mut accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
+        mut accepted: PathMap<Option<PublishEntryState>>,
     ) {
         add_unread(&push.captured, &mut accepted);
         for (path, expected) in accepted {
@@ -4156,6 +4140,10 @@ impl LiveLoop {
             self.push_ready = false;
             return Ok(false);
         }
+        profile::logged("live push", || self.push_files(&paths))
+    }
+
+    fn push_files(&mut self, paths: &[PathBuf]) -> Result<bool> {
         let project_moved = paths
             .iter()
             .any(|path| self.project.full_push.contains(path));
@@ -4176,7 +4164,7 @@ impl LiveLoop {
             match open_watch_project(&self.context) {
                 Ok(project) => self.project = project,
                 Err(error) => {
-                    self.block_unreadable_push(&paths, &error);
+                    self.block_unreadable_push(paths, &error);
                     return Ok(true);
                 }
             }
@@ -4193,7 +4181,7 @@ impl LiveLoop {
         let push = match self.prepare_push(guard) {
             Ok(push) => push,
             Err(error) => {
-                self.block_unreadable_push(&paths, &error);
+                self.block_unreadable_push(paths, &error);
                 return Ok(true);
             }
         };
@@ -4436,6 +4424,10 @@ impl LiveLoop {
         if !self.pull_due() {
             return Ok(false);
         }
+        profile::logged("live pull", || self.pull_files())
+    }
+
+    fn pull_files(&mut self) -> Result<bool> {
         let current = scan(&self.project)?;
         if queue_scan_changes(
             &self.project,
@@ -4754,9 +4746,9 @@ mod tests {
             hash,
         };
         for full in [true, false] {
-            let snapshot = BTreeMap::from([(sent.clone(), stamp(2)), (left.clone(), stamp(2))]);
+            let snapshot = PathMap::from([(sent.clone(), stamp(2)), (left.clone(), stamp(2))]);
             let before = [&sent, &left, &gone].map(|path| (path.clone(), stamp(1)));
-            let (mut baseline, mut pending) = (BTreeMap::from(before), BTreeSet::new());
+            let (mut baseline, mut pending) = (PathMap::from(before), BTreeSet::new());
             let entries = snapshot
                 .iter()
                 .map(|(path, now)| (path.clone(), Some(*now)));
@@ -4771,7 +4763,7 @@ mod tests {
                 &mut baseline,
                 &snapshot,
                 &mut pending,
-                &mut BTreeMap::new(),
+                &mut PathMap::new(),
                 captured,
             );
             assert_eq!(pending, [&left, &gone].map(PathBuf::clone).into(), "{full}");
@@ -4807,12 +4799,12 @@ mod tests {
             }
             written
         });
-        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
         let mut told = false;
         let mut receive = |pending: &mut BTreeSet<PathBuf>| {
             let event = receive_project_event(
                 &mut project,
-                &BTreeMap::new(),
+                &PathMap::new(),
                 pending,
                 &mut blocked,
                 &control,
@@ -4852,13 +4844,13 @@ mod tests {
         project.roots = BTreeSet::from([source.clone()]);
         (project.watcher.set_inputs(&project.files, &project.roots)).unwrap();
         let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
-        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
         let mut settle = |project: &mut WatchProject| {
             let mut quiet = Instant::now();
             while quiet.elapsed() < Duration::from_secs(1) {
                 let event = receive_project_event(
                     project,
-                    &BTreeMap::new(),
+                    &PathMap::new(),
                     &mut pending,
                     &mut blocked,
                     &control,
@@ -4868,7 +4860,7 @@ mod tests {
                 let mut lost = event.rescan || project.watcher.take_overflowed();
                 let changed = rescan_project_if_due(
                     project,
-                    &BTreeMap::new(),
+                    &PathMap::new(),
                     &mut pending,
                     &mut blocked,
                     &control,
@@ -4951,12 +4943,12 @@ mod tests {
         };
         for (now, left) in [(Some(attempted), 3), (Some(edited), 1), (None, 1)] {
             let mut pending = BTreeSet::from([bad.clone(), good.clone()]);
-            let mut blocked = BTreeMap::from([
+            let mut blocked = PathMap::from([
                 (bad.clone(), Some(attempted)),
                 (good.clone(), Some(attempted)),
                 (lost.clone(), None),
             ]);
-            let baseline = BTreeMap::new();
+            let baseline = PathMap::new();
             let again = queue_path(&project, &baseline, (&bad, now), &mut pending, &mut blocked);
             assert_eq!((again, blocked.len()), (left == 1, left));
         }
@@ -4989,14 +4981,14 @@ mod tests {
             (&empty, true),
         ];
         let captured = captured.map(|(path, folder)| (path.clone(), stamp(folder)));
-        let captured = BTreeMap::from(captured);
+        let captured = PathMap::from(captured);
         let paths = captured.keys().cloned().collect::<Vec<_>>();
         for (cannot, held) in [
             (BTreeSet::from([bad.clone()]), vec![&new, &bad]),
             (BTreeSet::new(), vec![&new, &bad, &beside, &later]),
         ] {
-            let mut blocked = BTreeMap::new();
-            hold_failed((&paths, &captured), &cannot, &BTreeMap::new(), &mut blocked);
+            let mut blocked = PathMap::new();
+            hold_failed((&paths, &captured), &cannot, &PathMap::new(), &mut blocked);
             assert_eq!(blocked.keys().collect::<Vec<_>>(), held);
         }
     }
@@ -5050,7 +5042,7 @@ mod tests {
                 &baseline,
                 &current,
                 &mut pending,
-                &mut BTreeMap::new(),
+                &mut PathMap::new(),
             );
             assert_eq!(pending, BTreeSet::from([path.clone()]));
             record_accepted_stamp(
@@ -5075,10 +5067,10 @@ mod tests {
             length: 8,
             hash: 1,
         };
-        let captured = BTreeMap::from([(back.clone(), Some(there)), (gone.clone(), Some(there))]);
-        let mut accepted = BTreeMap::new();
+        let captured = PathMap::from([(back.clone(), Some(there)), (gone.clone(), Some(there))]);
+        let mut accepted = PathMap::new();
         add_unread(&captured, &mut accepted);
-        let mut baseline = BTreeMap::new();
+        let mut baseline = PathMap::new();
         let mut pending = BTreeSet::from([back.clone(), gone]);
         for (path, expected) in accepted {
             let current = (path == back).then_some(&there);
@@ -5131,7 +5123,7 @@ mod tests {
         ];
         for events in [rename_events, create_remove_events] {
             let mut pending = BTreeSet::new();
-            let mut blocked = BTreeMap::new();
+            let mut blocked = PathMap::new();
             for event in events {
                 let paths = directory_event_paths(&mut project, &baseline, &event);
                 assert!(
@@ -5156,10 +5148,10 @@ mod tests {
         fs::remove_file(&store).unwrap();
         fs::remove_dir_all(&renamed).unwrap();
         let current = scan(&project).unwrap();
-        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
         queue_scan_changes(&project, &baseline, &current, &mut pending, &mut blocked);
         assert_eq!(pending, BTreeSet::new());
-        assert!(blocked == BTreeMap::from([(store, None)]));
+        assert!(blocked == PathMap::from([(store, None)]));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5223,7 +5215,7 @@ mod tests {
         let mut pending = BTreeSet::new();
         reconcile_published_changes(&project, &mut baseline, &current, &mut pending, &published);
         assert_eq!(pending, BTreeSet::from([merged]));
-        let (mut queued, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let (mut queued, mut blocked) = (BTreeSet::new(), PathMap::new());
         queue_scan_changes(&project, &baseline, &current, &mut queued, &mut blocked);
         assert_eq!(queued, pending);
         fs::remove_dir_all(root).unwrap();
@@ -5280,9 +5272,8 @@ mod tests {
             "return 'studio'",
         )
         .unwrap();
-        let (published, _) =
-            finish_export_publication(Some(stage), &root, false, None, || Ok(()), || Ok(()))
-                .unwrap();
+        let published =
+            finish_export_publication(Some(stage), &root, false, None, || Ok(())).unwrap();
         let mut pending = BTreeSet::new();
         reconcile_published_changes(
             &project,
@@ -5398,7 +5389,7 @@ mod tests {
         let pushed = Rebase::Captured(CapturedState {
             full: false,
             scopes: BTreeSet::new(),
-            entries: BTreeMap::new(),
+            entries: PathMap::new(),
             left: BTreeSet::new(),
         });
         stopping.rebase_without_resume(pushed).unwrap();
@@ -5432,7 +5423,7 @@ mod tests {
             length: 8,
             hash: 1,
         };
-        let snapshot = BTreeMap::from([(left.clone(), held), (kept, held)]);
+        let snapshot = PathMap::from([(left.clone(), held), (kept, held)]);
         for full in [false, true] {
             let mut baseline = snapshot.clone();
             let entries = (snapshot.iter()).map(|(path, held)| (path.clone(), Some(*held)));
@@ -5442,7 +5433,7 @@ mod tests {
                 entries: entries.collect(),
                 left: BTreeSet::from([left.clone()]),
             };
-            let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+            let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
             apply_captured_rebase(
                 &project,
                 &mut baseline,
@@ -5467,9 +5458,9 @@ mod tests {
             length: 3,
             hash: 7,
         };
-        let mut baseline = BTreeMap::from([(path.clone(), attempted)]);
-        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
-        let captured = BTreeMap::from([(path.clone(), Some(attempted))]);
+        let mut baseline = PathMap::from([(path.clone(), attempted)]);
+        let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
+        let captured = PathMap::from([(path.clone(), Some(attempted))]);
         hold_deferred(
             std::slice::from_ref(&path),
             &captured,

@@ -3,8 +3,9 @@ use crate::automation::reconcile::{SnapshotEntry, derived_project_path};
 use crate::cli::{LinkApplyArgs, ProjectSourceArgs};
 use crate::settings::bytecode::decode_settings_bytecode;
 use crate::system::files::sha256_hex;
+use crate::system::path_map::PathMap;
 
-pub(crate) type StudioOverrides = BTreeMap<PathBuf, Option<SnapshotEntry>>;
+pub(crate) type StudioOverrides = PathMap<Option<SnapshotEntry>>;
 
 /// Immutable package inputs for one pull. Applying these in the export stage
 /// uses the ordinary identity/reference/placement checks without repacking a
@@ -336,7 +337,7 @@ pub(super) fn capture_restore_baseline(
     writes: &BTreeMap<PathBuf, Vec<u8>>,
     removals: &[PathBuf],
 ) -> Result<StudioOverrides> {
-    let mut before = BTreeMap::new();
+    let mut before = PathMap::new();
     for path in writes.keys().chain(removals) {
         let relative = path.strip_prefix(root)?;
         if derived_project_path(relative) {
@@ -366,7 +367,7 @@ pub(super) fn changed_restore_baseline(
     root: &Path,
     before: StudioOverrides,
 ) -> Result<StudioOverrides> {
-    let mut changed = BTreeMap::new();
+    let mut changed = PathMap::new();
     for (path, entry) in before {
         if snapshot_entry(&root.join(&path))? != entry {
             changed.insert(path, entry);

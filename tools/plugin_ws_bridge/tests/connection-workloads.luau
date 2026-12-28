@@ -199,6 +199,18 @@ sockets[#sockets].Closed:Fire()
 local reconnect = assert(reconnectTimer())
 awayTimers[1].callback()
 assert(liveSyncReleases == 1, "a daemon that stays away gives up its Live Sync claim")
+config.bridgeChannels[1].fastReconnectUntil = 0
+for _ = 1, 8 do
+	reconnect.callback()
+	table.clear(timers)
+	sockets[#sockets].Error:Fire(0, "nothing listens")
+	reconnect = nil
+	for _, timer in timers do
+		if timer.seconds < 30 then reconnect = timer end
+	end
+	assert(reconnect and reconnect.seconds <= 2, "a command that starts Renium waits at most two seconds for Studio")
+end
+assert(reconnect.seconds == 2, "tries without an answer become rarer")
 reconnect.callback()
 sockets[#sockets].Opened:Fire()
 assert(config.hasOpenChannel())
@@ -256,7 +268,8 @@ do
 		fail = function() error("refused", 0) end,
 	} }
 	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
-	luau.load(`local Config, leases = ... {source}`)(methods, {
+	local ends = assert(runtimeSource:match("\tlocal LEFT_TO_RENIUM = .-\n\tfunction Config%.endPush.-\n\tend\n"))
+	luau.load(`local Config, leases, editorSync, commitPush = ... {ends} {source}`)(methods, {
 		with = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
 	})
 	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end
@@ -265,6 +278,79 @@ do
 	assert(compared == 2, "each method must see the collision groups as they are")
 	assert(not pcall(methods.handleMethod, "fail", following("give"), nil, "lease") and #given == 2,
 		"nothing follows a method that failed")
+	local kept
+	methods.bridgeMethodHandlers.tell = function(params) return params end
+	methods.bridgeMethodHandlers.keep = function(params) kept = params.commit; return { ok = true } end
+	for _, case in {
+		{ told = { ok = true, errors = 0, followers = {} }, commit = true },
+		{ told = { ok = true, errors = 0, followers = { {} } }, commit = nil },
+	} do
+		kept = nil
+		case.told.next = { method = "keep", params = { commit = true } }
+		assert(methods.handleMethod("tell", case.told, nil, "lease").next.ok and kept == case.commit,
+			"a push stays open where Renium has something to do about one of its steps")
+	end
+	for _, failed in { { ok = false }, { ok = true, errors = 1 } } do
+		failed.next = { method = "give", params = { item = 9 } }
+		methods.handleMethod("tell", failed, nil, "lease")
+		assert(#given == 2, "nothing follows a step that was refused")
+	end
+	local began
+	methods.bridgeMethodHandlers.beginEditorTransaction = function() return began end
+	local function begin(answer, method)
+		began = answer
+		local first = { method = method, params = { item = 3 } }
+		return methods.handleMethod("beginEditorTransaction", { first = first }, nil, "lease")
+	end
+	assert(begin({ ok = true, packageMutation = false }, "give").first.answer.item == 3)
+	assert(begin({ ok = true }, "fail").first.error == "refused", "a push stays open where its first change fails")
+	assert(#given == 3)
+	assert(begin({ ok = true, packageMutation = true }, "give").first == nil)
+	assert(begin({ ok = false, studioChanged = true }, "give").first == nil)
+	assert(#given == 3, "a package leaves its sync before a push goes into it")
+
+	local checked, commits = nil, 0
+	source = assert(runtimeSource:match("(\tlocal function commitPush.-\n\tend\n)\tConfig%.bridgeMethodHandlers%.rollback"))
+	local applied = {}
+	local told = {}
+	methods.studioChanges.getState = function() return { ok = true, released = true } end
+	luau.load(`local Config, editorSync, transactionExpectations, task = ... local endingTerrain {source} {ends}`)(methods, {
+		applyChanges = function(check) assert(check.verifyOnly); return checked end,
+		commitTransaction = function() commits += 1; return { state = "committed" } end,
+	}, { push = true }, { defer = function(thread) table.insert(told, thread) end })
+	local function commit(answer)
+		checked = answer
+		return methods.bridgeMethodHandlers.commitEditorTransaction({ transactionId = "push", releaseTracking = {},
+			check = if answer then { verifyOnly = true } else nil })
+	end
+	local held = commit({ ok = true, errors = 0, verifyMismatches = {} })
+	assert(held.state == "committed" and held.checked == checked and held.releaseResult.released and commits == 1)
+	assert(commit(nil).state == "committed" and commits == 2)
+	for _, other in { { ok = true, errors = 0, verifyMismatches = { "Part.Size" } }, { ok = false, errors = 1, verifyMismatches = {} } } do
+		local open = commit(other)
+		assert(open.state == "open" and open.checked == other and commits == 2, "a push that Studio does not hold stays open")
+	end
+
+	-- A change takes the commit of its push along where nothing is left to do.
+	local function change(result, answer)
+		checked = answer or { ok = true, errors = 0, verifyMismatches = {} }
+		applied = { ok = true, errors = 0, sourcesHeld = 0, protectedWrites = {} }
+		for name, value in result do applied[name] = value end
+		local push = coroutine.create(methods.endPush)
+		local before = commits
+		assert(coroutine.resume(push, { transactionId = "push", sourceChanges = {}, commit = { releaseTracking = {}, check = { verifyOnly = true } } }, applied))
+		if coroutine.status(push) == "suspended" then
+			assert(commits == before and table.remove(told) == push, "what others in Studio do about it comes first")
+			assert(coroutine.resume(push))
+		end
+		return commits > before
+	end
+	assert(change({}) and applied.commitResult.checked == checked and applied.commitResult.releaseResult.released)
+	for _, left in { { followers = 2 }, { protectedWrites = { {} } }, { nativeRootWrites = { {} } }, { nativeGeometryWrites = { {} } },
+		{ errors = 1 }, { ok = false }, { sourcesHeld = 1 }, { fallbackFullCapture = true } } do
+		assert(not change(left) and applied.commitResult == nil, "Renium has something to do before the commit")
+	end
+	assert(not change({}, { ok = true, errors = 0, verifyMismatches = { "Part.Size" } }) and applied.commitResult == nil)
 end
 do
 	local loaded = 0

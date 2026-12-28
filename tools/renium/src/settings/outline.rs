@@ -20,50 +20,70 @@ pub(crate) struct Outline {
 /// The values read of some rows.
 pub(crate) type RowValues = HashMap<usize, Map<String, Value>>;
 
-impl Outline {
-    /// The outline of the store file at `path`, with the values of the
-    /// properties `names` takes of the rows `of` picks, and the digest of the
-    /// file.
-    pub(crate) fn read(
-        path: &Path,
-        of: impl Fn(&Self) -> Vec<usize> + Sync,
-        names: impl Fn(&str) -> bool + Sync,
-    ) -> Result<((Self, RowValues), String)> {
+/// A store file, for what a reader needs of its outline and of a few values.
+pub(crate) struct OutlinedFile<'a> {
+    bytes: &'a [u8],
+    /// None for a store of an older version.
+    store: Option<blocks::BlockStore<'a>>,
+}
+
+impl OutlinedFile<'_> {
+    pub(crate) fn read<T>(path: &Path, look: impl Fn(&OutlinedFile<'_>) -> Result<T>) -> Result<T> {
         read_settings_file(path, |bytes| {
-            let digest = || crate::system::files::sha256_hex(bytes);
-            let (read, digest) = rayon::join(|| Self::of_store(bytes, &of, &names), digest);
-            Ok((read?, digest))
+            let store = blocks::is_block_store(bytes).then(|| blocks::BlockStore::open(bytes));
+            let store = store.transpose()?;
+            look(&OutlinedFile { bytes, store })
         })
     }
 
-    fn of_store(
-        bytes: &[u8],
-        of: impl Fn(&Self) -> Vec<usize>,
-        names: impl Fn(&str) -> bool + Sync,
-    ) -> Result<(Self, RowValues)> {
-        let mut values = HashMap::new();
-        if !blocks::is_block_store(bytes) {
-            let outline = Self::of(
-                decode_settings_bytecode_container(bytes)?.1,
-                &DecodeBudget::for_store(bytes.len()),
-            )?;
-            let rows = of(&outline);
-            if !rows.is_empty() {
-                let mut whole = decode_settings_bytecode(bytes)?.instances;
-                let held = |row: usize| (row, std::mem::take(&mut whole[row].properties));
-                values.extend(rows.into_iter().map(held));
-            }
-            return Ok((outline, values));
+    /// The digest of what the file holds: that of the head of a block store,
+    /// which lists the rest by its digests.
+    pub(crate) fn digest(&self) -> String {
+        let head = self.store.as_ref().map(|store| store.pieces().0);
+        crate::system::files::sha256_hex(&self.bytes[..head.unwrap_or(self.bytes.len())])
+    }
+
+    /// The digest of the instances without their values.
+    pub(crate) fn structure(&self) -> Option<String> {
+        let store = self.store.as_ref()?;
+        Some(crate::system::files::hex(&store.structure_digest()))
+    }
+
+    pub(crate) fn outline(&self) -> Result<Outline> {
+        match &self.store {
+            Some(store) => Outline::of(store.structure_frame()?, &store.budget),
+            None => Outline::of(
+                decode_settings_bytecode_container(self.bytes)?.1,
+                &DecodeBudget::for_store(self.bytes.len()),
+            ),
         }
-        let store = blocks::BlockStore::open(bytes)?;
-        let outline = Self::of(store.structure_frame()?, &store.budget)?;
-        store.read(&of(&outline), 1, &names, |row, held| {
+    }
+
+    /// The values `rows` hold of the properties `names` takes.
+    pub(crate) fn values(
+        &self,
+        rows: &[usize],
+        names: impl Fn(&str) -> bool + Sync,
+    ) -> Result<RowValues> {
+        let mut values = HashMap::new();
+        if rows.is_empty() {
+            return Ok(values);
+        }
+        let Some(store) = &self.store else {
+            let mut whole = decode_settings_bytecode(self.bytes)?.instances;
+            let held = |row: &usize| (*row, std::mem::take(&mut whole[*row].properties));
+            values.extend(rows.iter().map(held));
+            return Ok(values);
+        };
+        store.read(rows, 1, names, |row, held| {
             values.insert(row, held.properties);
             Ok(true)
         })?;
-        Ok((outline, values))
+        Ok(values)
     }
+}
 
+impl Outline {
     /// The outline of the payload of a store.
     fn of(content: Vec<u8>, budget: &DecodeBudget) -> Result<Self> {
         let mut reader = BytecodeReader::new(&content);

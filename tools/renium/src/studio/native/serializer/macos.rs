@@ -80,7 +80,10 @@ pub(super) fn probe_operation(
         }
         NativeOperation::Recording => film::probe(pid),
         NativeOperation::Pace => pace::probe(pid),
-        NativeOperation::BackgroundLaunch | NativeOperation::SignIn
+        NativeOperation::MeshWait => mesh_wait::probe(pid),
+        NativeOperation::BackgroundLaunch
+        | NativeOperation::SignIn
+        | NativeOperation::TestPanels
             if crate::studio::headless::of(pid).is_some() =>
         {
             Err(Unjudged::Unsupported("This is about Studio's own window").into())
@@ -93,6 +96,10 @@ pub(super) fn probe_operation(
             sign_in_names(&process_executable_path(pid)?)?;
             launch_guard(pid, LaunchGuard::SignIn)?;
             Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
+        }
+        NativeOperation::TestPanels => {
+            find_panels(pid)?;
+            probe_file(&process_executable_path(pid)?, operation)
         }
         NativeOperation::InstanceLimit => instance_limit(&process_executable_path(pid)?),
         _ => Err(unsupported(operation).into()),
@@ -116,6 +123,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
         NativeOperation::InstanceLimit => instance_limit(path),
+        NativeOperation::MeshWait => mesh_wait::readings(path),
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
@@ -129,13 +137,16 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
         | NativeOperation::FpsUnlock
-        | NativeOperation::PackageNotices => {
+        | NativeOperation::PackageNotices
+        | NativeOperation::TestPanels => {
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
                 build.examine(operation, &mut |class, name| build.member(class, name))?;
             if !matches!(
                 operation,
-                NativeOperation::UndoSelection | NativeOperation::PackageNotices
+                NativeOperation::UndoSelection
+                    | NativeOperation::PackageNotices
+                    | NativeOperation::TestPanels
             ) {
                 readings["runningOnly"] = "its open place".into();
             }
@@ -224,7 +235,6 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::LayoutSaving => {
             "Saving the window layout as it changes is only supported on Windows"
         }
-        NativeOperation::TestPanels => "Studio's own panels load at once in every test on macOS",
         _ => "This operation has no macOS probe",
     })
 }
@@ -237,15 +247,21 @@ mod fps;
 mod image;
 #[path = "macos_lookup.rs"]
 mod lookup;
+#[path = "macos_mesh_wait.rs"]
+mod mesh_wait;
 #[path = "macos_pace.rs"]
 mod pace;
+#[path = "macos_panels.rs"]
+mod panels;
 #[path = "macos_properties.rs"]
 mod properties;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::FpsControl;
+pub(crate) use mesh_wait::end_mesh_waits;
 pub(crate) use pace::skip_waits;
+pub(crate) use panels::{find_panels, hold_panels};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
@@ -310,7 +326,7 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     build.observation()?;
     build.serializer()?;
     build.history_rule()?;
-    Ok(())
+    build.panels().map(drop)
 }
 
 // Disable Studio's package-modification popup for the connected process
@@ -472,14 +488,16 @@ enum LaunchGuard {
     Arm = 0,
     Check = 1,
     SignIn = 2,
+    FindPanels = 3,
+    HoldPanels = 4,
 }
 
 /// Protect an existing Edit process before it starts or closes Play children.
 pub(crate) fn protect_studio_launch(pid: u32) -> Result<()> {
-    launch_guard(pid, LaunchGuard::Arm)
+    launch_guard(pid, LaunchGuard::Arm).map(drop)
 }
 
-fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
+fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
     let mut socket = connect_helper(pid).context(
         "Studio needs the current Renium native helper; update Renium and restart Studio",
     )?;
@@ -487,7 +505,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let version = match action {
         LaunchGuard::Arm => REQUEST_VERSION,
-        LaunchGuard::Check | LaunchGuard::SignIn => PLAYTEST_REQUEST_VERSION,
+        _ => PLAYTEST_REQUEST_VERSION,
     };
     let mut request = [0u8; 56];
     request[..4].copy_from_slice(&REQUEST_MAGIC.to_le_bytes());
@@ -503,10 +521,12 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
             match action {
                 LaunchGuard::Arm | LaunchGuard::Check => "protect background launching",
                 LaunchGuard::SignIn => "share its sign-in with other Studios at once",
+                LaunchGuard::FindPanels | LaunchGuard::HoldPanels =>
+                    "leave its own panels out of a test",
             }
         );
     }
-    Ok(())
+    Ok(socket)
 }
 
 fn invoke_helper(

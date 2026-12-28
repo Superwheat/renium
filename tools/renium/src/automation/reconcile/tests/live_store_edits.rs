@@ -272,7 +272,7 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
                 .map(SnapshotEntry::file)
                 .map_err(|error| format!("{error:#}"))
         };
-        let mut entries = BTreeMap::from([(store.clone(), stored(document)?)]);
+        let mut entries = PathMap::from([(store.clone(), stored(document)?)]);
         if beside.is_some() {
             entries.insert(other.clone(), stored(&other_store(edited))?);
         }

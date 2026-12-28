@@ -1,6 +1,7 @@
 //! Read-only structural probes and previously confirmed process-scoped answers.
 use super::super::host;
 use super::*;
+use crate::studio::renium::Kind;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -87,12 +88,18 @@ fn check_locators(
         NativeOperation::PackageNotices => return package_notice::probe(memory, studio),
         NativeOperation::TextureMemory => return texture_memory::probe(memory, studio),
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
+        NativeOperation::FpsUnlock if Kind::of(pid) == Kind::Headless => {
+            return Ok(json!({ "contract": crate::studio::fps::NEVER_HELD }));
+        }
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::Recording => return film::probe(loaded, from_file),
         NativeOperation::Pace => return pace::probe(studio),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
+        NativeOperation::MeshWait if crate::studio::headless::of(memory.pid).is_some() => {
+            return Err(Unjudged::Unsupported("Renium Studio ends its tests without this").into());
+        }
         NativeOperation::LayoutSaving
         | NativeOperation::BackgroundLaunch
         | NativeOperation::TestPanels
@@ -105,7 +112,12 @@ fn check_locators(
             .into());
         }
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
-        NativeOperation::TestPanels => return panels::probe(memory, studio),
+        NativeOperation::TestPanels => {
+            return panels::probe(memory, studio, panels::layout(&studio.path)?);
+        }
+        NativeOperation::MeshWait => {
+            return panels::probe(memory, studio, panels::mesh_wait(&studio.path)?);
+        }
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
         NativeOperation::SignIn => return layout::probe_sign_in(memory, loaded, studio),
@@ -121,7 +133,7 @@ fn check_locators(
                 )
                 .into());
             }
-            let (window, _) = capture_window(pid, title)?;
+            let (window, _) = memory.window(title)?;
             return Ok(match window {
                 NO_WINDOW => json!({"contract": "requests to headless Studio"}),
                 _ => {
@@ -345,7 +357,7 @@ fn action_probe(
         return Ok(report);
     }
     anyhow::ensure!(complete, "Studio has not loaded its Qt libraries");
-    let (window, _) = capture_window(memory.pid, title)?;
+    let (window, _) = memory.window(title)?;
     if window == NO_WINDOW {
         return Err(Unjudged::Unsupported(NEEDS_WINDOW).into());
     }

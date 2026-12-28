@@ -1,16 +1,20 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::bytecode::edit::{
     instance_path_parts_key, path_ordinals_from_value, path_segments_from_value,
 };
-use crate::bytecode::references::PlacedStores;
+use crate::bytecode::references::{PlacedStores, set_reference_target};
+use crate::editor::sync::is_lua_source_class;
+use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::{
-    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, visit_reference_objects_mut,
+    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
+    for_each_reference, visit_reference_objects_mut,
 };
 use crate::settings::tree::editor_service_root_index;
 
@@ -31,6 +35,24 @@ pub(crate) fn store_paths(src_root: &Path) -> Result<BTreeMap<String, PathBuf>> 
     stores.into_iter().map(keyed).collect()
 }
 
+/// Whether a reference to the place that an instance left is one to it: it does
+/// not have the id of another one of the `stores`, which can stand there now.
+pub(crate) fn is_to_moved(
+    stores: &BTreeMap<String, SettingsBytecode>,
+) -> impl Fn(&Map<String, Value>, &MovedReference) -> bool {
+    let ids = LazyCell::new(|| {
+        let rows = stores.values().flat_map(|store| &store.instances);
+        rows.map(|row| row.settings_id.as_str())
+            .collect::<AHashSet<_>>()
+    });
+    move |reference, moved| {
+        let id = reference.get("settingsId").and_then(Value::as_str);
+        id.is_none_or(|id| id == moved.settings_id || !ids.contains(id))
+    }
+}
+
+/// Has the references of `record` to a place that an instance left name where
+/// it `moved`.
 pub(crate) fn rewrite_moved_references(
     record: &mut Map<String, Value>,
     moved: &HashMap<String, MovedReference>,
@@ -85,6 +107,83 @@ pub(crate) fn rewrite_moved_references(
         );
     });
     changed
+}
+
+/// The places of instances by the `store_key` of their store and their id.
+pub(crate) struct NamedById<'a> {
+    placed: &'a PlacedStores,
+    places: HashMap<String, HashMap<String, EditorInstancePath>>,
+}
+
+/// The store a reference by an id leads into, and that id.
+fn named_by_id<'a>(
+    reference: &'a Map<String, Value>,
+    placed: &'a PlacedStores,
+) -> Option<(&'a str, &'a str)> {
+    let segments = reference.get("pathSegments")?.as_array()?;
+    Some((
+        placed.store_of(segments)?,
+        reference.get("settingsId")?.as_str()?,
+    ))
+}
+
+impl<'a> NamedById<'a> {
+    /// Those of the `stores` that the references of the `holders` name so.
+    pub(crate) fn of<'d>(
+        holders: impl IntoIterator<Item = &'d SettingsBytecode>,
+        stores: &BTreeMap<String, SettingsBytecode>,
+        placed: &'a PlacedStores,
+    ) -> Self {
+        let mut named = BTreeMap::<String, HashSet<String>>::new();
+        for row in holders.into_iter().flat_map(|holder| &holder.instances) {
+            for value in row.properties.values().chain(row.attributes.values()) {
+                for_each_reference(value, &mut |reference| {
+                    let named_by_id = named_by_id(reference, placed);
+                    if let Some((store, id)) =
+                        named_by_id.filter(|(at, _)| stores.contains_key(*at))
+                    {
+                        let ids = named.entry(store.to_string()).or_default();
+                        ids.insert(id.to_string());
+                    }
+                });
+            }
+        }
+        let places = named.into_iter().map(|(store, ids)| {
+            let instances = &stores[&store].instances;
+            let rows = (instances.iter().enumerate())
+                .filter(|(_, instance)| ids.contains(&instance.settings_id))
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>();
+            let places = placed.paths(&stores[&store], &store, &rows).into_iter();
+            let places = places.map(|(row, place)| (instances[row].settings_id.clone(), place));
+            (store, places.collect())
+        });
+        let places = places.collect();
+        Self { placed, places }
+    }
+
+    /// Has the references of `record` to them name their places, and answers
+    /// whether one did not.
+    pub(crate) fn refer(&self, record: &mut Map<String, Value>) -> bool {
+        let mut changed = false;
+        if self.places.is_empty() {
+            return changed;
+        }
+        visit_reference_objects_mut(record, |reference| {
+            let target = named_by_id(reference, self.placed)
+                .and_then(|(store, id)| self.places.get(store)?.get_key_value(id));
+            let Some((id, place)) = target else {
+                return;
+            };
+            if reference.get("pathSegments") != Some(&json!(place.path_segments))
+                || reference.get("pathOrdinals") != Some(&json!(place.path_ordinals))
+            {
+                set_reference_target(reference, id, place);
+                changed = true;
+            }
+        });
+        changed
+    }
 }
 
 enum IndexedLocations {
@@ -191,6 +290,13 @@ fn index_document_locations<'a>(
     locations
 }
 
+/// Whether an instance can be the other later: a folder turns into a script,
+/// and a script into another kind of one, by the files in it.
+fn of_one_kind(was: &SettingsBytecodeInstance, is: &SettingsBytecodeInstance) -> bool {
+    let by_files = |class: &str| class == "Folder" || is_lua_source_class(class);
+    was.class_name == is.class_name || by_files(&was.class_name) && by_files(&is.class_name)
+}
+
 pub(crate) fn moved_references_between_documents(
     before: &BTreeMap<String, SettingsBytecode>,
     after: &BTreeMap<String, SettingsBytecode>,
@@ -242,8 +348,10 @@ pub(crate) fn moved_references_between_documents(
             (old_entry, new_entry)
         {
             if bp != ap
-                && before_docs[*bs].1.instances[*bi].class_name
-                    == after_docs[*as_].1.instances[*ai].class_name
+                && of_one_kind(
+                    &before_docs[*bs].1.instances[*bi],
+                    &after_docs[*as_].1.instances[*ai],
+                )
             {
                 moved_pairs.push((*bs, *bi, *as_, *ai));
             }
@@ -262,8 +370,10 @@ pub(crate) fn moved_references_between_documents(
             .filter(|(_, _, ap)| !old_slice.iter().any(|(_, _, bp)| bp == ap))
             .collect();
         if let ([(bs, bi, _)], [(as_, ai, _)]) = (removed.as_slice(), added.as_slice())
-            && before_docs[*bs].1.instances[*bi].class_name
-                == after_docs[*as_].1.instances[*ai].class_name
+            && of_one_kind(
+                &before_docs[*bs].1.instances[*bi],
+                &after_docs[*as_].1.instances[*ai],
+            )
         {
             moved_pairs.push((*bs, *bi, *as_, *ai));
         }

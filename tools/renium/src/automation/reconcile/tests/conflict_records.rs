@@ -159,7 +159,7 @@ fn a_contested_removal_is_listed_with_what_stands_below_it() {
 /// One Workspace store as a whole comparison's snapshot.
 fn store_snapshot(document: &SettingsBytecode) -> ProjectSnapshot {
     ProjectSnapshot {
-        entries: BTreeMap::from([(
+        entries: PathMap::from([(
             PathBuf::from(STORE),
             reference_merge_store(document.instances.clone()),
         )]),
@@ -322,7 +322,7 @@ fn a_merge_by_rows_names_instances_as_the_whole_store_does() {
     let stores = [held(1, "body1"), held(2, "body4"), held(3, "body5")];
     let open = |encode: fn(&SettingsBytecode) -> Result<Vec<u8>>| {
         let [base, files, studio] = stores.each_ref().map(|store| ProjectSnapshot {
-            entries: BTreeMap::from([(STORE.into(), SnapshotEntry::file(encode(store).unwrap()))]),
+            entries: PathMap::from([(STORE.into(), SnapshotEntry::file(encode(store).unwrap()))]),
         });
         let none: ConflictDecisions = ConflictPreference::None.into();
         let merged = merge_snapshots_with_changes(Some(&base), &files, &studio, none, None);
@@ -645,7 +645,7 @@ fn a_record_with_sentence_conflicts_still_loads_and_keeps_writes_held() {
 fn a_store_missing_from_the_files_can_only_be_decided_for_studio() {
     let store = reference_merge_store(vec![root()]);
     let baseline = ProjectSnapshot {
-        entries: BTreeMap::from([(PathBuf::from(STORE), store.clone())]),
+        entries: PathMap::from([(PathBuf::from(STORE), store.clone())]),
     };
     let editor = ProjectSnapshot::default();
     let studio = baseline.clone();

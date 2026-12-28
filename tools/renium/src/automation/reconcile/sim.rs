@@ -40,6 +40,8 @@ pub(super) struct Node {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Tree {
     pub(super) nodes: BTreeMap<String, Node>,
+    /// What the ids of this Studio session end with.
+    pub(super) session: String,
 }
 
 impl Tree {
@@ -130,7 +132,8 @@ impl Tree {
     }
 
     /// An ObjectValue's reference: an id in its own store, or the path and
-    /// id of an instance of another service, and nothing for no target.
+    /// the session's id of an instance of another service, as Studio gives
+    /// one, and nothing for no target.
     fn reference(&self, holder: &str, target: &str) -> Value {
         if target.is_empty() {
             json!({"_type": "Ref"})
@@ -140,7 +143,7 @@ impl Tree {
             let segments = self.name_path(target);
             json!({
                 "_type": "Ref",
-                "settingsId": self.stored(target),
+                "debugId": format!("{}{}", self.stored(target), self.session),
                 "pathOrdinals": vec![1; segments.len()],
                 "pathSegments": segments,
             })
@@ -151,7 +154,7 @@ impl Tree {
 
     /// Every service the tree holds: each root is one, with one store.
     pub(super) fn snapshot(&self, mut noise: Option<&mut Rng>) -> ProjectSnapshot {
-        let mut entries = BTreeMap::new();
+        let mut entries = PathMap::new();
         for (root, root_node) in self.nodes.iter().filter(|(_, node)| node.parent.is_none()) {
             self.service_snapshot(root, &root_node.name, noise.as_deref_mut(), &mut entries);
         }
@@ -163,7 +166,7 @@ impl Tree {
         root: &str,
         service: &str,
         mut noise: Option<&mut Rng>,
-        entries: &mut BTreeMap<PathBuf, SnapshotEntry>,
+        entries: &mut PathMap<SnapshotEntry>,
     ) {
         let mut order = vec![root.to_string()];
         let mut index = 0;
@@ -1638,7 +1641,7 @@ fn edit_one(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> String {
     format!("{kind} of {id}")
 }
 
-fn settled_of(snapshot: &ProjectSnapshot) -> BTreeMap<PathBuf, PublishEntryState> {
+fn settled_of(snapshot: &ProjectSnapshot) -> PathMap<PublishEntryState> {
     snapshot
         .entries
         .iter()
@@ -2925,7 +2928,7 @@ fn structure_pull(
         pushes.push(pushed.flatten());
         plans.push(plan);
     }
-    if since.is_some_and(|since| !StructurePull::all_hold(&plans, since)) {
+    if since.is_some_and(|since| !StructurePull::all_hold(&mut plans, since)) {
         return Err("Studio moved outside the captured instances".into());
     }
     let mut taken = TouchedStores::none(BTreeSet::new());
@@ -3307,7 +3310,7 @@ fn seeded_baselines_answer_as_captures_do() {
             "no seed reached: {what}"
         );
     }
-    run_seeds(160, run_scoped_pull_seed);
+    run_seeds_and(160, &[566, 639], run_scoped_pull_seed);
     for (count, what) in (SCOPED_COUNTS.iter().zip(SCOPED_OUTCOMES))
         .chain(INSTANCE_COUNTS.iter().zip(INSTANCE_OUTCOMES))
         .chain(STRUCTURE_COUNTS.iter().zip(STRUCTURE_OUTCOMES))
@@ -3812,7 +3815,7 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
     let moved = [(path.clone(), Some(SnapshotEntry::file(was.clone())))].into();
     for (edits, is_changed) in [(&[bright, anew][..], true), (&[anew], false)] {
         let mut studio = side(&store(edits));
-        let left = LeftAlone::default().since(&moved, &mut studio);
+        let left = LeftAlone::default().since(&moved, &mut studio, |_| true);
         let left = left.unwrap().unwrap();
         assert_eq!(left.changed.contains(&path), is_changed);
         assert_eq!(left.new, left.changed);
@@ -3864,19 +3867,14 @@ pub(super) fn pulled_over(
     let in_service = |folder: &&Path| folder.components().count() > 2;
     for (entry, from, to) in moved {
         for folder in from.ancestors().skip(1).take_while(in_service) {
-            let mut below = pulled.entries.range(folder.to_path_buf()..).skip(1);
-            if below
-                .next()
-                .is_some_and(|(path, _)| path.starts_with(folder))
-            {
+            if pulled.entries.below(folder).next().is_some() {
                 break;
             }
             pulled.entries.remove(folder);
         }
         let Some(entry) = entry else { continue };
         for folder in to.ancestors().skip(1).take_while(in_service) {
-            let held = pulled.entries.entry(folder.to_path_buf());
-            held.or_insert(SnapshotEntry::Directory);
+            (pulled.entries).or_insert(folder.to_path_buf(), SnapshotEntry::Directory);
         }
         pulled.entries.insert(to, entry);
     }
@@ -3983,6 +3981,29 @@ fn without_idle_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
     Ok(snapshot)
 }
 
+/// The first instance two copies of a store at `path` hold differently.
+fn first_difference(path: &Path, sides: [Option<&SnapshotEntry>; 2]) -> Result<String> {
+    if !crate::snapshot::export::is_store_path(path) || sides.contains(&None) {
+        return Ok(String::new());
+    }
+    let [held, taken] = sides.map(settings_document);
+    let (held, taken) = (held?, taken?);
+    let rows = crate::settings::instance::rows_by_id(&held.instances, &taken.instances);
+    let differs = held.instances.iter().zip(rows).find_map(|(held, row)| {
+        let taken = row.map(|row| &taken.instances[row]);
+        let names = held.properties.keys().map(String::as_str);
+        let told = |field: &str| {
+            let now = taken.and_then(|taken| taken.properties.get(field));
+            (held.properties.get(field) != now).then(|| {
+                let was = held.properties.get(field);
+                format!(" ({} {field}: {} to {})", held.name, json!(was), json!(now))
+            })
+        };
+        names.chain(["Value"]).find_map(told)
+    });
+    Ok(differs.unwrap_or_default())
+}
+
 /// Why a pull of Studio as `studio` holds it would write over `files`, or a
 /// push of them send anything; `None` where neither does.
 pub(super) fn unsettled(
@@ -4007,9 +4028,11 @@ pub(super) fn unsettled(
         held != taken && (file(held) || file(taken) && !holds_only_its_service(path, taken))
     });
     if let Some(path) = written {
+        let sides = [files.entries.get(path), pulled.entries.get(path)];
         return Ok(Some(format!(
-            "a pull after the start writes {}",
-            path.display()
+            "a pull after the start writes {}{}",
+            path.display(),
+            first_difference(path, sides)?
         )));
     }
     // A push reads the scripts of Studio where the files' stores put them.
@@ -4017,7 +4040,7 @@ pub(super) fn unsettled(
         .entries
         .retain(|path, _| crate::snapshot::export::is_store_path(path));
     for (path, entry) in pulled.entries {
-        studio.entries.entry(path).or_insert(entry);
+        studio.entries.or_insert(path, entry);
     }
     let studio = &studio;
     let mut sent = super::replacement::snapshot_differences_prepared(files, studio, None, true)?

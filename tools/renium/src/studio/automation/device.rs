@@ -362,12 +362,9 @@ pub(super) fn open_clients(
         }
         wait(PLAY_POLL);
     };
-    let mut settle = 0.0_f64;
     for (client, screen) in clients.iter().zip(screens) {
-        let enlarged = screen.and_then(|screen| {
-            settle = settle.max(screen["settleSeconds"].as_f64().unwrap_or_default());
-            enlarge_small_view(bridge, client, &screen["viewport"])
-        });
+        let enlarged =
+            screen.and_then(|screen| enlarge_small_view(bridge, client, &screen["viewport"]));
         if let Err(error) = enlarged {
             log_global(
                 5,
@@ -382,7 +379,6 @@ pub(super) fn open_clients(
         return Ok(None);
     };
     let mut result = if device["action"] == "set" {
-        wait(Duration::from_secs_f64(settle.clamp(0.0, 5.0)));
         on_every_client(run_on_clients(bridge, edit, clients, device)?)?
     } else {
         run_on_clients(bridge, edit, clients, &json!({ "action": "status" }))?
@@ -874,7 +870,10 @@ pub(super) mod tests {
                 "clients": [row_of("Ann"), row_of("Bob")],
             }))
         );
-        assert_eq!(*waited.lock().unwrap(), [Duration::from_millis(2500)]);
+        assert!(
+            waited.lock().unwrap().is_empty(),
+            "a new window takes its device at once"
+        );
         let mut asked = taken();
         assert_eq!(asked.pop().unwrap().1["current"]["device"], "iphone_16_pro");
         asked.retain(|(_, params)| params["action"] == "set");

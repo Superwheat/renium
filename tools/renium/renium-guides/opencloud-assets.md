@@ -34,11 +34,11 @@ rbx iu --manifest assets.json
 ```
 
 - With an API key it goes through Open Cloud, without one (or with `--login`) under the login of the open Studio (not on a Mac). The creator is `--user ID` or `--group ID`, else the signed-in user.
-- A manifest is `[{"source":"assets/shop.png","assetType":"Image","name":"Shop","groupId":42}]`: types Image, Audio and Model, paths from the project folder, optional `description` and `sha256`.
+- A manifest is `[{"source":"assets/shop.png","assetType":"Image","name":"Shop","groupId":42}]`: types Image, Audio and Model (.rbxm, .rbxmx, .glb, .gltf, .fbx), paths from the project folder, optional `description` and `sha256`.
 - Run the same call again to go on after an interruption. `.renium/uploads.json` (`--journal FILE`) remembers each file by its bytes, type and creator, so nothing is uploaded twice.
 - After a refusal fix the cause and repeat. An upload that got no answer may exist: look into the creator's inventory, then put its ID as `assetId` into the manifest or repeat with `--resubmit`.
 - `--upload-wait-seconds 120` waits longer for the whole batch. `--verify` checks uploaded assets, their type, creator and moderation; `--moderation-wait 60` waits for the review.
-- To try images before uploading (Windows), `rbx iu --stage --manifest assets.json` puts them into Studio's content folder as `rbxasset://`. Players do not have those files: after the upload run `rbx iu --replace`, then `rbx iu --audit`, which must find none before you publish. `rbx iu --clean` removes them.
+- To try images and sounds before uploading (Windows), `rbx iu --stage --manifest assets.json` puts them into Studio's content folder as `rbxasset://`. `play -s` puts them back when an update of Studio took them away, and `staged` in its reply names files that changed since. Players do not have those files: after the upload run `rbx iu --replace`, then `rbx iu --audit`, which must find none before you publish. `rbx iu --clean` removes them.
 
 ## Upload animations and models
 

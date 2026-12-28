@@ -294,7 +294,11 @@ impl Film {
                 thread::sleep(Duration::from_millis(2));
             }
         };
-        let (first, begun) = *self.begun.get_or_insert((drawn, Instant::now()));
+        let (first, begun) = *self.begun.get_or_insert_with(|| {
+            let ago = SystemTime::now().duration_since(drawn).unwrap_or_default();
+            let read = Instant::now();
+            (drawn, read.checked_sub(ago).unwrap_or(read))
+        });
         let since = drawn.duration_since(first).unwrap_or_default();
         Ok(Some((picture, begun + since)))
     }
@@ -432,16 +436,30 @@ pub(crate) fn note_use(pid: u32) {
 
 /// Notes that the place in the Studio `pid` was changed. Of one that a tool
 /// wrote the engine misses a change to tags or terrain alone, and it keeps a
-/// copy only of what it knows; a `run` always counts.
+/// copy only of what it knows; a `run` always counts. The engine takes a while
+/// to answer, and nobody waits for it but what saves or closes the place.
 pub(crate) fn note_change(pid: u32) {
-    let engine = of(pid).filter(Session::is_windowless);
-    let engine = engine.filter(|engine| engine.status().is_ok_and(|said| said["unsaved"] == false));
-    if let Some(engine) = engine {
-        let _ = engine.call(
-            "run",
-            json!({ "on": "edit", "code": "return" }),
-            STATUS_LIMIT,
-        );
+    let note = thread::spawn(move || {
+        let engine = of(pid).filter(Session::is_windowless);
+        let is_saved =
+            |engine: &Session| engine.status().is_ok_and(|said| said["unsaved"] == false);
+        if let Some(engine) = engine.filter(is_saved) {
+            let run = json!({ "on": "edit", "code": "return" });
+            let _ = engine.call("run", run, STATUS_LIMIT);
+        }
+    });
+    let mut notes = CHANGES_NOTED.lock_recover();
+    notes.retain(|note| !note.is_finished());
+    notes.push(note);
+}
+
+static CHANGES_NOTED: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Waits until the engines know of every change that was noted.
+fn wait_for_notes() {
+    let notes = std::mem::take(&mut *CHANGES_NOTED.lock_recover());
+    for note in notes {
+        let _ = note.join();
     }
 }
 
@@ -1017,6 +1035,7 @@ impl Session {
     }
 
     pub(crate) fn save(&self) -> Result<()> {
+        wait_for_notes();
         self.call("save", json!({}), OPEN_LIMIT).map(drop)
     }
 
@@ -1027,6 +1046,7 @@ impl Session {
 
     /// Ends the engine with the test it runs. The place is not saved.
     pub(crate) fn close(&self) -> Result<()> {
+        wait_for_notes();
         self.call("close", json!({}), CLOSE_LIMIT)?;
         // Its process ends a little later, and nobody shall wait for it then.
         let _ = fs::remove_file(self.place_file());
@@ -1290,8 +1310,10 @@ mod tests {
             assert!(shown.unwrap().pid().is_err());
         }
         note_change(pid);
+        wait_for_notes();
         assert!(home.0.join("changed").exists());
         note_change(pid);
+        wait_for_notes();
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());
         assert!(

@@ -213,6 +213,14 @@ do
 	holds("a camera moved every second frame", (filmed(function(_, number)
 		return CFrame.new(0.3 * (number // 2 + number % 2 * 0.02), 5, 0)
 	end)), "stands still in 5", "BindToRenderStep")
+	local function hit(stays)
+		return (filmed(function(t)
+			local by = if t > 0.5 and t < 0.9 then 0.9 - t else 0
+			return CFrame.Angles(0.15 * by * math.sin(60 * t) + (if t > 0.5 then stays * math.min(t - 0.5, 0.2) else 0), 0, 0)
+		end))
+	end
+	clean("a hit after which the view comes back", hit(0))
+	holds("a hit that leaves the view turned", hit(0.6), "the view stays turned by 7 degrees after the shake that ends at 0.")
 	holds("a wall and a tilt", (filmed(function(t, number)
 		return CFrame.new(20 * eased(t / 2), 5, 0) * CFrame.Angles(0, 0, math.rad(20 * t)), if number == 60 then "Workspace.Wall" else nil
 	end)), "the camera goes through Workspace.Wall at 1.00 s", "tilted 40 degrees at 2.00 s")
@@ -241,6 +249,32 @@ do
 	assert(table.concat(facts.follows, " | ") == "Ann 0.02 to 0.40 s | nothing 0.42 to 0.60 s", table.concat(facts.follows, " | "))
 	local said = facts.shake and table.concat(facts.shake, " | ")
 	assert(said == "0.10 to 0.27 s, by up to 0.2 studs and 0.0 degrees", said)
+end
+do
+	local root = { Position = Vector3.zero }
+	local humanoid = { RootPart = root, MoveDirection = Vector3.xAxis, WalkSpeed = 16, Sit = false }
+	services.Players = { LocalPlayer = { Character = { FindFirstChildOfClass = function()
+		return humanoid
+	end } } }
+	local steps, wall = services.RunService.PreAnimation, { Instance = { Name = "Wall" } }
+	local before = services.Workspace.Raycast
+	services.Workspace.Raycast = function(_, from)
+		return if from.X > 9 then wall else nil
+	end
+	local report, stop = Motion.create({ followed = function()
+		return "Ann", false
+	end, pathOf = function(part)
+		return part
+	end }).watch(nil)
+	for number = 1, 240 do
+		-- Ten studs of way, two seconds before a wall, then on again.
+		root.Position = Vector3.new(if number <= 60 then number / 6 elseif number <= 180 then 10 else (number - 120) / 6, 0, 0)
+		steps.fire(1 / 60)
+	end
+	stop()
+	services.Workspace.Raycast, services.Players = before, nil
+	local lines = report(0, 5)
+	assert(#lines == 1 and string.find(lines[1].t, "^the player walked on the spot 0.%d+ to 3.%d+ s, against Wall$"), lines[1] and lines[1].t)
 end
 do
 	local KINDS = { Motor6D = "JointInstance", Part = "BasePart" }

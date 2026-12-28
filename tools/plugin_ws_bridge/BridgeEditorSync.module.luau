@@ -11794,7 +11794,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					and params.expectedTerrainDigest ~= ""
 				then params.expectedTerrainDigest
 				else nil
-			local initialNoYieldUntil: number? = if params.commit == true or expectedTerrainDigest ~= nil
+			local initialNoYieldUntil: number? = if params.commit ~= nil or expectedTerrainDigest ~= nil
 				then os.clock() + 0.50
 				else nil
 			session.bulkTrees = session.bulkTrees or {}
@@ -12366,7 +12366,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				stats.verified += verified
 			end
 
-			if (params.commit == true or expectedTerrainDigest ~= nil) and type(ctx.captureTerrainProof) == "function" then
+			if (params.commit ~= nil or expectedTerrainDigest ~= nil) and type(ctx.captureTerrainProof) == "function" then
 				local treeState = session.bulkTrees[serviceName]
 				local terrainNodeId = if treeState ~= nil then treeState.terrainNodeId else nil
 				local prevMutated = session.mutated

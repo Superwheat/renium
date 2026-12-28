@@ -151,7 +151,7 @@ fn repacked(
     let printed = side.json(&["bpack", &store, "-r", &root]);
     let changed = usize::from(dense != whole);
     if printed.error.is_some()
-        || printed.value["changedFiles"] != json!(changed)
+        || printed.value["changed"].as_array().map(Vec::len) != Some(changed)
         || fs::read(side.store(service)).unwrap() != whole
     {
         return Err(format!(

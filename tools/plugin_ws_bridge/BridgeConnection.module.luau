@@ -284,6 +284,7 @@ function BridgeConnection.create(context)
 	local recoverClient
 	local pluginUnloading = false
 	local stableConnectionSeconds = 1
+	local LONGEST_RECONNECT_SECONDS = 2
 	local maxQueuedExclusiveRequests = context.maxQueuedExclusiveRequests
 	local connectionSessionGeneration = nil
 	local exclusiveRequestBusy = false
@@ -1043,16 +1044,10 @@ function BridgeConnection.create(context)
 		local failures = math.max(0, tonumber(channel.reconnectFailureCount) or 0)
 		local period = if channel.fastReconnectUntil > now
 			then context.fastReconnectSeconds
-			else math.min((tonumber(context.reconnectSeconds) or 0.5) * 2 ^ math.max(failures - 1, 0), 8)
-		local target = channel.forcedReconnectAt
-		if target ~= nil and target > 0 then
-			channel.forcedReconnectAt = 0
-		else
-			local phase = ((channel.id - 1) % channelCount) * (period / channelCount)
-			target = now + period + phase
-		end
+			else math.min((tonumber(context.reconnectSeconds) or 0.5) * 2 ^ math.max(failures - 1, 0), LONGEST_RECONNECT_SECONDS)
+		local phase = ((channel.id - 1) % channelCount) * (period / channelCount)
 		channel.reconnectScheduled = true
-		task.delay(math.max(0.005, target - now), function()
+		task.delay(period + phase, function()
 			if
 				pluginUnloading
 				or not Config.bridgeConnectRequested
@@ -1496,7 +1491,6 @@ function BridgeConnection.create(context)
 				connectAttempt = 0,
 				reconnectFailureCount = 0,
 				fastReconnectUntil = 0,
-				forcedReconnectAt = 0,
 				openedAt = 0,
 			}
 		end

@@ -145,7 +145,7 @@ local services = {
 }
 function testGame:GetService(name) return assert(services[name], name) end
 local codec = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueCodec.module.luau"), { environment = { game = testGame } })()
-local dependencies = { BridgeScriptDocuments = { readSource = function(instance) return true, instance.Source end, capture = function() return {} end }, BridgeValueCodec = codec, BridgeValueEquality = require("../BridgeValueEquality.module"),
+local dependencies = { BridgeScriptDocuments = { readSource = function(instance) return true, instance.Source end, unsaved = function() return {} end }, BridgeValueCodec = codec, BridgeValueEquality = require("../BridgeValueEquality.module"),
 	BridgeIdentity = require("../BridgeIdentity.module"),
 	BridgeContent = require("../BridgeContent.module"),
 	RbxDom = { getContentPropertyAliases = contentAliases,
@@ -2339,11 +2339,10 @@ print("Script limit: raised once for Renium's own change and set back to the use
 
 do
 	local savedItemChanged = testGame.ItemChanged
-	local savedCapture = dependencies.BridgeScriptDocuments.capture
+	local savedCapture = dependencies.BridgeScriptDocuments.unsaved
 	local collection = services.CollectionService
 	local savedCollection = table.clone(collection)
 	local tagAdded, tagRemoved = signal(), signal()
-	local documentChanged = signal()
 	collection.GetAllTags = function() return { "ProofTag" } end
 	collection.GetTagged = function() return { localScript } end
 	collection.GetInstanceAddedSignal = function() return tagAdded end
@@ -2352,11 +2351,10 @@ do
 		for _ = 1, 20 do
 			testGame.ItemChanged = signal()
 			local contentGeneration = 0
-			local documents = { { instance = localScript, source = "original" } }
-			dependencies.BridgeScriptDocuments.capture = function() return documents end
+			local documents = { [localScript] = "original" }
+			dependencies.BridgeScriptDocuments.unsaved = function() return table.clone(documents) end
 			local proofConfig = table.clone(trackerConfig)
 			proofConfig.exportProofGeneration = function() return contentGeneration end
-			proofConfig.observeProofDocuments = function(changed) return { documentChanged:Connect(changed) } end
 			local observer = trackerModule.create(proofConfig, { ReplicatedStorage = true })
 			observer.getState({ services = { "ReplicatedStorage" }, trackingGuardId = "proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
@@ -2371,7 +2369,7 @@ do
 			assert(observer.getState({ start = false, verifyPushProof = proof }).pushProofMatches)
 			if mode == "attribute" then relay.Changed:Fire(localScript)
 			elseif mode == "property" then contentGeneration += 1
-			elseif mode == "document" then documents[1].source = "outside edit"
+			elseif mode == "document" then documents[localScript] = "outside edit"
 			elseif mode == "close" then documents = {}
 			elseif mode == "tag-added" then services.CollectionService.TagAdded:Fire("New")
 			elseif mode == "tag-removed" then services.CollectionService.TagRemoved:Fire("Old")
@@ -2399,10 +2397,9 @@ do
 			assert(relay.destroyed and relay.Changed:Count() == 0 and services.RunService.Heartbeat:Count() == 0)
 			assert(services.CollectionService.TagAdded:Count() == 0 and services.CollectionService.TagRemoved:Count() == 0)
 			assert(tagAdded:Count() == 0 and tagRemoved:Count() == 0, "cached tag memberships leaked listeners")
-			assert(documentChanged:Count() == 0, "cached document observation leaked listeners")
 		end
 	end
-	dependencies.BridgeScriptDocuments.capture = savedCapture
+	dependencies.BridgeScriptDocuments.unsaved = savedCapture
 	table.clear(collection)
 	for key, value in pairs(savedCollection) do collection[key] = value end
 	testGame.ItemChanged = savedItemChanged
@@ -2411,22 +2408,20 @@ print("Verified push cache: 240 edit/document/tag/membership/expiry/stop/restart
 
 do
 	local savedItemChanged = testGame.ItemChanged
-	local savedCapture = dependencies.BridgeScriptDocuments.capture
-	for _, mode in { "stable", "terrain", "property", "document-aba", "unarm", "unavailable" } do
+	local savedCapture = dependencies.BridgeScriptDocuments.unsaved
+	for _, mode in { "stable", "terrain", "property", "document", "unarm", "unavailable" } do
 		for _ = 1, 20 do
 			testGame.ItemChanged = signal()
-			local changed = signal()
-			local generation, fault = 0, false
+			local generation, fault, typed = 0, false, "same"
 			local proofConfig = table.clone(trackerConfig)
 			proofConfig.exportProofGeneration = function() return generation end
-			proofConfig.observeProofDocuments = function(callback) return { changed:Connect(callback) } end
-			dependencies.BridgeScriptDocuments.capture = function() return { { instance = localScript, source = "same" } } end
+			dependencies.BridgeScriptDocuments.unsaved = function() return { [localScript] = typed } end
 			local relay
 			proofConfig.captureTerrainProof = function()
 				if fault then
 					if mode == "terrain" then return "different voxels"
 					elseif mode == "property" then generation += 1
-					elseif mode == "document-aba" then changed:Fire() changed:Fire()
+					elseif mode == "document" then typed = "other"
 					elseif mode == "unarm" then relay.Changed:Fire(nil)
 					elseif mode == "unavailable" then error("DataModel closed during serialization") end
 				elseif generation == 0 then
@@ -2445,13 +2440,13 @@ do
 			fault = true
 			assert(observer.verifyPushProof(proof) == (mode == "stable"), "asynchronous Terrain proof accepted changed state")
 			observer.stop()
-			assert(changed:Count() == 0 and relay.destroyed and services.RunService.Heartbeat:Count() == 0)
+			assert(relay.destroyed and services.RunService.Heartbeat:Count() == 0)
 		end
 	end
-	dependencies.BridgeScriptDocuments.capture = savedCapture
+	dependencies.BridgeScriptDocuments.unsaved = savedCapture
 	testGame.ItemChanged = savedItemChanged
 end
-print("Terrain proof: 120 voxel/property/document-ABA/observation-loss/serialization-failure cases preserve the asynchronous fence")
+print("Terrain proof: 120 voxel/property/document/observation-loss/serialization-failure cases preserve the asynchronous fence")
 
 -- The relay of the native Terrain observer: offered, attached, told of a
 -- change, kept over the end of tracking and gone with the plugin.
@@ -2501,7 +2496,7 @@ end
 
 do
 	local savedItemChanged, savedCamera = testGame.ItemChanged, workspace.CurrentCamera
-	local savedCapture = dependencies.BridgeScriptDocuments.capture
+	local savedCapture = dependencies.BridgeScriptDocuments.unsaved
 	local function scheduled(seconds: number): number
 		local count = 0
 		for _, timer in capturedDelays do
@@ -2522,12 +2517,11 @@ do
 			workspace.CurrentCamera = camera
 			capturedDelays = {}
 			local generation, digest = 0, "voxels"
-			local documents = { { instance = localScript, source = "original" } }
+			local documents = { [localScript] = "original" }
 			local config = table.clone(trackerConfig)
 			config.exportProofGeneration = function() return generation end
-			config.observeProofDocuments = function() return {} end
 			config.captureTerrainProof = function() return digest end
-			dependencies.BridgeScriptDocuments.capture = function() return documents end
+			dependencies.BridgeScriptDocuments.unsaved = function() return table.clone(documents) end
 			local observer = trackerModule.create(config, { ReplicatedStorage = true, Workspace = true })
 			local watched = { "ReplicatedStorage", "Workspace" }
 			local relay = nil
@@ -2564,12 +2558,12 @@ do
 				assert(if observation == "native" then lease.nativeRelayContinued else camera.AttributeChanged:Count() == 1,
 					"the lease did not continue the baseline's observation")
 				if mode == "terrain" then digest = "pushed voxels"
-				elseif mode == "document" then documents = { { instance = localScript, source = "typed" } }
+				elseif mode == "document" then documents = { [localScript] = "typed" }
 				elseif mode == "camera-attribute" then camera.AttributeChanged:Fire("Probe") end
-				local proof = if mode == "nothing" then held else assert(observer.capturePushProof())
-				local released = observer.getState({ start = false, releaseTrackingGuardId = "lease", retainPushProof = proof,
+				local released = observer.getState({ start = false, releaseTrackingGuardId = "lease", retainPushProof = if mode == "nothing" then held else true,
 					continuesPushProof = if mode == "wrong-id" then held + 1 else held, retainSeconds = 90 })
-				assert(released.retainedPushProof == proof and released.pushProofContinues == (mode == "stable" or mode == "nothing" or mode == "live"),
+				local kept = released.retainedPushProof
+				assert(kept ~= nil and (kept == held) == (mode == "nothing") and released.pushProofContinues == (mode == "stable" or mode == "nothing" or mode == "live"),
 					`{observation} {mode}: continuation misjudged ({released.pushProofMismatch})`)
 				fire(100)
 				assert(observer.getState({ start = false }).tracking, "the replaced proof's guard ended the new one's tracking")
@@ -2581,7 +2575,7 @@ do
 		end
 	end
 	capturedDelays = nil
-	dependencies.BridgeScriptDocuments.capture = savedCapture
+	dependencies.BridgeScriptDocuments.unsaved = savedCapture
 	testGame.ItemChanged, workspace.CurrentCamera = savedItemChanged, savedCamera
 end
 print("Baseline continuation: native and local leases continue, renew, refuse stale proofs and judge Terrain, buffer and camera continuity")
@@ -2626,7 +2620,7 @@ do
 	-- A broken proof's answer: the services Studio moved in since it, each
 	-- with the instances touched, read from the export observers alone.
 	local savedItemChanged, savedTerrain = testGame.ItemChanged, workspace.Terrain
-	local savedCapture = dependencies.BridgeScriptDocuments.capture
+	local savedCapture = dependencies.BridgeScriptDocuments.unsaved
 	local collection = services.CollectionService
 	local savedCollection = table.clone(collection)
 	local tagAdded = signal()
@@ -2673,11 +2667,10 @@ do
 	local function start(module)
 		testGame.ItemChanged = signal()
 		local context = { generations = { ReplicatedStorage = 0, Workspace = 0 }, digest = "voxels", exported = true,
-			documents = { { instance = localScript, source = "original" } } }
-		dependencies.BridgeScriptDocuments.capture = function() return context.documents end
+			documents = { [localScript] = "original" } }
+		dependencies.BridgeScriptDocuments.unsaved = function() return table.clone(context.documents) end
 		local config = table.clone(trackerConfig)
 		config.exportProofGeneration = function(service) return context.generations[service] end
-		config.observeProofDocuments = function() return {} end
 		config.captureTerrainProof = function() return context.digest end
 		config.terrainProof = { colors = function() return context.colors end }
 		local observer = (module or scopedModule).create(config, { ReplicatedStorage = true, Workspace = true })
@@ -2777,7 +2770,7 @@ do
 	context.relay.Changed:Fire(mesh)
 	tagAdded:Fire(beam)
 	testGame.ItemChanged:Fire(left, "Name")
-	context.documents = { { instance = localScript, source = "typed" } }
+	context.documents = { [localScript] = "typed" }
 	context.digest = "dug"
 	answer = scope(context)
 	assert(named(answer) == "ReplicatedStorage,Workspace", named(answer))
@@ -2811,7 +2804,7 @@ do
 	testGame.ItemChanged:Fire(corner, "TopLeftRadius")
 	context.relay.Changed:Fire(mesh)
 	tagAdded:Fire(beam)
-	context.documents = { { instance = localScript, source = "typed" } }
+	context.documents = { [localScript] = "typed" }
 	answer = scope(context)
 	local entries = {}
 	for _, entry in answer.touched.ReplicatedStorage do entries[entry.pathSegments[2]] = entry end
@@ -3191,7 +3184,6 @@ do
 	end
 	local relayConfig = table.clone(trackerConfig)
 	relayConfig.exportProofGeneration = function() return 0 end
-	relayConfig.observeProofDocuments = function() return {} end
 	relayConfig.captureTerrainProof = function() return "terrain" end
 	local observer = trackerModule.create(relayConfig, { ReplicatedStorage = true, Workspace = true })
 	local deferred = observer.getState({
@@ -3232,7 +3224,6 @@ do
 	testGame.ItemChanged = signal()
 	local relayConfig = table.clone(trackerConfig)
 	relayConfig.exportProofGeneration = function() return 0 end
-	relayConfig.observeProofDocuments = function() return {} end
 	relayConfig.captureTerrainProof = function() return "terrain" end
 	relayConfig.exportInclusionUnder = function() return function() return true end end
 

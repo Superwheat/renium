@@ -54,6 +54,7 @@ require("./session-lock-workloads")
 require("./coregui-dismiss-workloads")
 require("./play-session-workloads")
 require("./long-run-workloads")
+require("./play-edits-workloads")
 require("./play-names-workloads")
 require("./servers-workloads")
 require("./wait-reason-workloads")
@@ -113,6 +114,32 @@ do
 		equal(depth, 1, "suppression survives until deferred cleanup")
 		table.remove(deferred, 1)()
 		equal(depth, 0, "suppression cleans up after success and failure")
+	end
+	for _, case in {
+		{ lease = false, asks = 1 },
+		{ lease = true, outcome = { renamed = 1, missing = {} }, asks = 2 },
+		{ outcome = { destroyed = 1 }, asks = 1 },
+		{ lease = true, outcome = { missing = { "Workspace.Gone" } }, asks = 1 },
+		{ lease = true, outcome = { refused = "no parent" }, asks = 1 },
+		{ lease = true, outcome = { lost = { { "Workspace", "id" } } }, asks = 1 },
+	} do
+		local asked, ran = {}, 0
+		local tracker = {
+			beginSuppress = function() end,
+			endSuppress = function() end,
+			getState = function(params)
+				asked[#asked + 1] = params
+				return { ok = true, pushProofMatches = if params == "lease" then case.lease else nil }
+			end,
+		}
+		local answer = Runtime.runEdit(tracker, function()
+			ran += 1
+			return { ok = true, results = { case.outcome } }
+		end, { tracking = { lease = if case.lease ~= nil then "lease" else nil, release = "release" } })
+		equal(ran, if case.lease == false then 0 else 1, "an edit runs only under its lease")
+		equal(#asked, case.asks, "an edit that Studio took gives its lease back")
+		equal(answer.lease ~= nil, case.lease ~= nil, "the lease is told")
+		equal(answer.releaseResult ~= nil, asked[#asked] == "release", "the end of the lease is told")
 	end
 	task.defer = nil
 end

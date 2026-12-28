@@ -69,7 +69,7 @@ pub(crate) fn read_service_payload(
         is_studio_program(&studio.name),
         "Native import target is not Studio"
     );
-    let window = capture_window(pid, title)?;
+    let window = memory.window(title)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     let model = active_data_model(pid, &memory, studio, &layout, title)?;
@@ -301,23 +301,7 @@ pub(crate) fn read_service_payload(
         capture_window(pid, title)? == window,
         "Studio target changed during native import preparation"
     );
-    let mut nonce = [0; 16];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| anyhow::anyhow!("Cannot create native import nonce: {error}"))?;
-    let directory = std::env::temp_dir().join("renium-native");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!(
-        "import-{pid}-{:032x}.tmp",
-        u128::from_le_bytes(nonce)
-    ));
-    let mut transport = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .share_mode(0x7)
-        .custom_flags(0x04000000)
-        .open(&path)
-        .context("Cannot create native import response transport")?;
+    let (path, mut transport) = transport_file("import", pid)?;
     let path = wide(path.as_os_str());
     anyhow::ensure!(path.len() <= 520, "Native import response path is too long");
     for (index, unit) in path.iter().enumerate() {

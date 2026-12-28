@@ -5,9 +5,11 @@
 //! Live Sync does not send it forever. A push that is asked for sends it again,
 //! and names it again unless Studio takes it.
 
+use super::common_state::PlacesTaken;
 use super::*;
 use crate::editor::types::PendingImportFields;
 use crate::rbx::encode::other_content_uri_name;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::held::resolve;
 use crate::snapshot::export::is_store_path;
@@ -200,6 +202,9 @@ impl Unkept {
     }
 }
 
+/// Reads the store at a path of a project.
+type ReadStore<'a> = &'a dyn Fn(&Path) -> Result<Option<FileBytes>>;
+
 /// The values a pair knows as not kept.
 #[derive(Clone)]
 pub(crate) struct Known {
@@ -226,6 +231,10 @@ impl Known {
             rows,
             changed: false,
         })
+    }
+
+    pub(crate) fn has_any_in(&self, service: &str) -> bool {
+        (self.rows.iter()).any(|row| row.is_of(std::slice::from_ref(&service.to_string())))
     }
 
     pub(crate) fn save(&self) -> Result<()> {
@@ -264,6 +273,39 @@ impl Known {
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
 
+    /// Forgets the references that Studio holds after all, to an instance it
+    /// has at another place than the files. `store` reads the store at a path
+    /// from the project at `root` and from Studio.
+    pub(crate) fn forget_followed(&mut self, root: &Path, store: [ReadStore<'_>; 2]) -> Result<()> {
+        if !self.rows.iter().any(|row| row.files["_type"] == "Ref") {
+            return Ok(());
+        }
+        let last = types::last_synced_files(&self.path.with_extension("pull.rmp"));
+        let Some(last) = last else {
+            return Ok(());
+        };
+        let mut apart = Vec::new();
+        for path in last.hashes.keys().filter(|path| is_store_path(path)) {
+            let [files, studio] = store;
+            if let (Some(was), Some(is)) = (files(path)?.or_else(|| last.kept(path)), studio(path)?)
+                && !same_structure_frame(&was, &is)
+            {
+                let [was, is] = [was, is].map(|store| SettingsBytecode::decode_structure(&store));
+                apart.push((root.join(path), [was?, is?]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        let count = self.rows.len();
+        self.rows.retain(|row| {
+            let mut there = Map::from_iter([(row.name.clone(), row.files.clone())]);
+            let followed = places.name_in_values(&mut there);
+            let holds = |held: &Value| followed && row.same(&there[&row.name], held);
+            !row.studio.as_ref().is_some_and(holds)
+        });
+        self.changed |= self.rows.len() < count;
+        Ok(())
+    }
+
     /// What the store at `path` holds, where any of these is in it. The project
     /// file's entry of a service has that service's name and is no store.
     fn known_target(&self, path: &Path) -> Option<Vec<String>> {
@@ -282,7 +324,10 @@ impl Known {
         files: impl FnOnce() -> Option<SnapshotEntry>,
         took: impl Fn(&Unkept, &[String]) -> bool,
     ) -> Result<()> {
-        let Some((target, files)) = self.known_target(path).zip(files()) else {
+        let Some(target) = self.known_target(path) else {
+            return Ok(());
+        };
+        let Some(files) = files() else {
             return Ok(());
         };
         let files = decoded_settings_document(Some(&files))?;
@@ -521,6 +566,14 @@ pub(super) fn stand_in(
     if known.rows.is_empty() {
         return Ok(());
     }
+    let store = |side: &ProjectSnapshot, path: &Path| match side.entries.get(path) {
+        Some(SnapshotEntry::File(store)) => Ok(Some(store.clone())),
+        _ => Ok(None),
+    };
+    known.forget_followed(
+        root,
+        [&|path| store(files, path), &|path| store(studio, path)],
+    )?;
     for (path, held) in &mut studio.entries {
         let (Some(SnapshotEntry::File(wanted)), SnapshotEntry::File(bytes)) =
             (files.entries.get(path), &*held)

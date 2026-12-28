@@ -435,7 +435,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local nativeAttributeRelay = nil
 	local nativeTerrainRelay = nil
 	local rawTagGeneration = 0
-	local rawDocumentGeneration = 0
 	local recentBulkTagExpectations: {
 		[string]: {
 			instances: { [Instance]: boolean },
@@ -734,11 +733,13 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 	local function proofDocuments(services: { string }): any
 		-- A document may close while Studio is retiring its script editor.
-		local ok, entries = pcall(BridgeScriptDocuments.capture, services)
+		local ok, documents = pcall(BridgeScriptDocuments.unsaved)
 		if not ok then return nil end
-		local documents = {}
-		for _, entry in ipairs(entries) do
-			documents[entry.instance] = entry.source
+		for instance in pairs(documents) do
+			local service = proofServiceOf(instance)
+			if service == nil or table.find(services, service) == nil then
+				documents[instance] = nil
+			end
 		end
 		return documents
 	end
@@ -765,7 +766,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if proof.tags ~= rawTagGeneration then return false, "tags changed" end
-		if proof.documentGeneration ~= rawDocumentGeneration then return false, "script editor documents changed" end
 		for service, generation in pairs(proof.generations) do
 			local current, lastChange = config.exportProofGeneration(service)
 			if current ~= generation then
@@ -791,8 +791,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return if ok then digest else nil
 	end
 	function api.capturePushProof(deferTerrainProof: boolean?): (number?, string?)
-		if config.exportProofGeneration == nil or config.observeProofDocuments == nil
-			or CollectionService.TagAdded == nil or CollectionService.TagRemoved == nil then return nil, "proof observers unavailable" end
+		if config.exportProofGeneration == nil or CollectionService.TagAdded == nil or CollectionService.TagRemoved == nil then
+			return nil, "proof observers unavailable"
+		end
 		local relay = nativeAttributeRelay
 		local localObservation = nil
 		if api.nativeAttributeProof() == nil then
@@ -833,9 +834,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if relay.proofConnections == nil then
-			relay.proofConnections = config.observeProofDocuments(function()
-				rawDocumentGeneration += 1
-			end)
+			relay.proofConnections = {}
 			-- The active camera is deliberately excluded from ordinary sync
 			-- listeners, but its authored attributes are part of the export.
 			if localObservation ~= nil and Workspace.CurrentCamera ~= nil then
@@ -859,7 +858,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local documents = proofDocuments(services)
 		if documents == nil then return nil, "script editor documents unavailable" end
 		local proof = { attributes = attributes, services = services, generations = generations, documents = documents,
-			tags = rawTagGeneration, documentGeneration = rawDocumentGeneration, terrainRequired = terrainRequired,
+			tags = rawTagGeneration, terrainRequired = terrainRequired,
 			terrain = terrain, terrainPending = if terrainPending then true else nil,
 			terrainColors = config.terrainProof.colors(),
 			localObservation = localObservation, camera = Workspace.CurrentCamera, cameraGeneration = relay.cameraGeneration,
@@ -6275,7 +6274,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					params.skipTerrainIfWorkspaceOverflow == true
 				)
 			end
-			if params.start ~= true and params.retainPushProof == nil then
+			-- Where it does not hold, the answer goes on to tell what changed.
+			if params.start ~= true and params.retainPushProof == nil
+				and (pushProofMatches or params.capturePushProof ~= true) then
 				-- Each answer keeps the listeners of a retained proof as long again.
 				local retainSeconds = tonumber(params.retainSeconds)
 				if pushProofMatches and retainSeconds ~= nil then
@@ -6302,12 +6303,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			localPushProofRequested = params.captureLocalPushProof == true
 		end
 		local retainedProof, retainedProofLocal, proofContinues = nil, false, false
-		local retainMatches = false
-		if params.retainPushProof ~= nil then
-			if params.retainPushProof == params.verifyPushProof then
+		-- `true` keeps the proof of the place as it is now.
+		local retain, retainMatches = params.retainPushProof, false
+		if retain == true then
+			retain, pushProofMismatch = api.capturePushProof()
+			retainMatches = retain ~= nil
+		elseif retain ~= nil then
+			if retain == params.verifyPushProof then
 				retainMatches = pushProofMatches == true
 			else
-				retainMatches, pushProofMismatch = api.verifyPushProof(params.retainPushProof)
+				retainMatches, pushProofMismatch = api.verifyPushProof(retain)
 			end
 		end
 		if retainMatches then
@@ -6325,7 +6330,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.notify:SetAttribute("CachedPushProof", true)
 				-- Keep listeners armed while the proof lives so the next push
 				-- continues this lease instead of reconnecting every instance.
-				local guardId = "push-proof-" .. tostring(params.retainPushProof)
+				local guardId = "push-proof-" .. tostring(retain)
 				local previousGuardId = nativeAttributeRelay.retainedGuardId
 				if previousGuardId ~= nil and previousGuardId ~= guardId then
 					state.trackingGuards[previousGuardId] = nil
@@ -6333,7 +6338,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.retainedGuardId = guardId
 				acquireTrackingGuard(guardId, retainSeconds)
 			end
-			retainedProof = params.retainPushProof
+			retainedProof = retain
 		end
 		if params.retainPushProof ~= nil then
 			continuedPushProof = nil

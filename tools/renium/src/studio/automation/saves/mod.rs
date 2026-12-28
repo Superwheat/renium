@@ -19,6 +19,8 @@ use http::{Answer, Request};
 const REST: Duration = Duration::from_secs(2);
 /// The game had the time to use an answer this long after it.
 const READ_TIME: Duration = Duration::from_millis(300);
+/// The longest wait of a look at the saves for one that is under way.
+const SAVE_TIME: Duration = Duration::from_secs(3);
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 const SHOWN_REFUSALS: usize = 20;
 const LOST_COPY: &str = "nothing: the copy ended with an earlier Renium daemon";
@@ -166,20 +168,17 @@ fn session_in_use(bridge: &BridgeServer) -> Option<Arc<Session>> {
 }
 
 /// The data store keys the game has read or written in a Play with separate
-/// saves, as a JSON list of `[store, scope, key, is ordered]`.
+/// saves, as a JSON list of `[store, scope, key, is ordered]`, once a save that
+/// is under way has arrived.
 pub(super) fn used_keys(bridge: &BridgeServer) -> Option<String> {
-    Some(json!(session_in_use(bridge)?.copy.used()).to_string())
+    let session = session_in_use(bridge)?;
+    session.await_saves();
+    Some(json!(session.copy.used()).to_string())
 }
 
 /// Whether the game waits for an answer of its data stores or just got one.
 pub(super) fn is_reading(bridge: &BridgeServer) -> bool {
-    session_in_use(bridge).is_some_and(|session| {
-        let activity = session.activity.lock_recover();
-        activity.open_reads > 0
-            || activity
-                .last_read
-                .is_some_and(|last| last.elapsed() < READ_TIME)
-    })
+    session_in_use(bridge).is_some_and(|session| session.is_reading())
 }
 
 pub(super) fn with_report(mut result: Value, bridge: &BridgeServer) -> Value {
@@ -406,6 +405,19 @@ fn session(pid: u32, place: (String, Option<i64>), port: u16, fresh: bool) -> Re
 }
 
 impl Session {
+    fn is_reading(&self) -> bool {
+        let activity = self.activity.lock_recover();
+        let just_read = |last: Instant| last.elapsed() < READ_TIME;
+        activity.open_reads > 0 || activity.last_read.is_some_and(just_read)
+    }
+
+    fn await_saves(&self) {
+        let asked = Instant::now();
+        while self.is_reading() && asked.elapsed() < SAVE_TIME {
+            thread::sleep(PLAY_POLL);
+        }
+    }
+
     fn is_alive(&self) -> bool {
         self.process.is_some() && process_start_identity(self.pid) == self.process
     }
@@ -796,6 +808,32 @@ mod tests {
         for code in [FIND_USES, PROBE, READ_OBJECT, READ_NUMBER, READ_ADDRESS] {
             validate_luau_syntax(&with_names(code, &names)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_look_at_the_saves_waits_for_one_under_way() -> Result<()> {
+        let session = session(u32::MAX - 7, ("Trade".into(), Some(5)), 1, false)?;
+        let waits = || {
+            let asked = Instant::now();
+            session.await_saves();
+            asked.elapsed()
+        };
+        assert!(waits() < READ_TIME);
+        session.activity.lock_recover().open_reads = 1;
+        let slow = Duration::from_millis(100);
+        let waited = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(slow);
+                let mut activity = session.activity.lock_recover();
+                (activity.open_reads, activity.last_read) = (0, Some(Instant::now()));
+            });
+            waits()
+        });
+        assert!(
+            waited >= slow + READ_TIME && waited < SAVE_TIME,
+            "{waited:?}"
+        );
+        Ok(())
     }
 
     #[test]

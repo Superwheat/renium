@@ -2236,6 +2236,64 @@ fn settle_references_to_removed_instances(
             });
         }
     }
+    if !settlement.placement.kept.is_empty() {
+        refer_to_what_a_decision_kept(merged, settlement, &service);
+    }
+}
+
+/// Whether the value of a reference names nothing.
+pub(crate) fn names_nothing(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(reference)) => {
+            let mut selectors = SETTINGS_REFERENCE_SELECTOR_KEYS.iter();
+            !selectors.any(|selector| reference.contains_key(*selector))
+        }
+        Some(_) => false,
+    }
+}
+
+/// A side that removed an instance refers to nothing where it referred to it,
+/// which is no change of its own. Where a decision for the other side keeps
+/// the instance, that side's references to it come back too.
+fn refer_to_what_a_decision_kept(
+    merged: &mut [VcMergedInstance],
+    settlement: &ReferenceSettlement<'_>,
+    service: &str,
+) {
+    let (sides, placement) = (settlement.sides, &*settlement.placement);
+    let kept_by = |ours: bool, id: &str| {
+        let removal = || settlement.removals.get(id)?.side;
+        placement.kept.contains(id)
+            && sides.index(!ours, id).is_none()
+            && placement.follows.get(id).copied().or_else(removal) == Some(ours)
+    };
+    for record in merged {
+        for ours in [true, false] {
+            let rows = [ours, !ours].map(|side| {
+                let row = sides.index(side, &record.settings_id)?;
+                Some(&sides.document(side).instances[row])
+            });
+            let [Some(has), Some(lacks)] = rows else {
+                continue;
+            };
+            for (has, lacks, now) in [
+                (&has.properties, &lacks.properties, &mut record.properties),
+                (&has.attributes, &lacks.attributes, &mut record.attributes),
+            ] {
+                for (field, value) in has {
+                    let mut kept = false;
+                    for_each_reference(value, &mut |object| {
+                        let target = same_store_reference_id(object, service);
+                        kept |= target.is_some_and(|id| kept_by(ours, id));
+                    });
+                    if kept && names_nothing(lacks.get(field)) && names_nothing(now.get(field)) {
+                        now.insert(field.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Siblings of one name are told apart by their order, so what came back to
@@ -3365,11 +3423,23 @@ pub(crate) fn rows_placed_apart(
         return Ok(None);
     };
     let apart = |sides: [&StoreSide; 2], at: &[Option<usize>]| {
+        let [mine, theirs] = sides.map(|side| &side.structure.instances);
+        let one = Arc::ptr_eq(&sides[0].structure, &sides[1].structure);
+        let same_place = |row: usize, at: usize| {
+            let parents = [mine[row].parent_index, theirs[at].parent_index];
+            mine[row].name == theirs[at].name
+                && mine[row].class_name == theirs[at].class_name
+                && match parents {
+                    [Some(row), Some(at)] => mine[row].settings_id == theirs[at].settings_id,
+                    parents => parents == [None, None],
+                }
+        };
         let same = |row: usize, at: usize| {
             sides[0].digests[row] == sides[1].digests[at]
                 && sides[0].unique_ids[row] == sides[1].unique_ids[at]
+                && (one || same_place(row, at))
         };
-        (at.iter().enumerate())
+        (at.par_iter().enumerate())
             .filter(|(row, at)| at.is_none_or(|at| !same(*row, at)))
             .map(|(row, _)| row)
             .collect::<Vec<_>>()
@@ -3411,8 +3481,8 @@ fn stores_beside<const N: usize>(
     );
     let (base, others) = (base?, others?);
     let intact = rayon::join(
-        || base.intact(),
-        || others.par_iter().all(BlockStore::intact),
+        || base.intact_beside(None),
+        || (others.par_iter()).all(|other| other.intact_beside(Some(&base))),
     );
     if intact != (true, true) {
         return Ok(None);
@@ -3480,12 +3550,8 @@ fn store_side(
         .into_par_iter()
         .map(|index| {
             let shared = shared.get(index) == Some(&true);
-            if shared && known.is_some() {
+            if shared && (known.is_some() || !with_unique_ids) {
                 return Ok(Vec::new());
-            }
-            if shared && !with_unique_ids {
-                let alike = ([0; 16], [0; 16], [0; 16], None);
-                return Ok(vec![alike; store.rows_of_block(index).len()]);
             }
             store.block_digests(index, &structure.instances, moved.as_ref(), shared)
         })
@@ -3494,10 +3560,18 @@ fn store_side(
     let (mut digests, mut unique_ids) = (Vec::with_capacity(count), Vec::with_capacity(count));
     let mut named = Vec::new();
     for (index, rows) in blocks.into_iter().enumerate() {
-        if let Some(known) = known.filter(|_| rows.is_empty()) {
-            let rows = store.rows_of_block(index);
-            digests.extend_from_slice(&known.digests[rows.clone()]);
-            unique_ids.extend_from_slice(&known.unique_ids[rows]);
+        if rows.is_empty() {
+            let end = store.rows_of_block(index).end;
+            match known {
+                Some(known) => {
+                    digests.extend_from_slice(&known.digests[digests.len()..end]);
+                    unique_ids.extend_from_slice(&known.unique_ids[unique_ids.len()..end]);
+                }
+                None => {
+                    digests.resize(end, [0; 16]);
+                    unique_ids.resize(end, [0; 16]);
+                }
+            }
         }
         for (digest, unique_id, _, names_another) in rows {
             digests.push(digest);

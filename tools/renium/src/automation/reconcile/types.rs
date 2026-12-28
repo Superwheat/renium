@@ -3,7 +3,9 @@ use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
 use crate::settings::bytecode::blocks::{decode_rows, same_structure_frame, values_unlike};
-use crate::settings::equivalence::pulled_instance_values_unchanged;
+use crate::settings::equivalence::{
+    SettingsAlignment, align_pulled_settings_bytes_to_reference, pulled_instance_values_unchanged,
+};
 use crate::snapshot::export::{SettledFiles, is_store_path};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,13 +23,35 @@ impl SnapshotEntry {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProjectSnapshot {
-    pub(crate) entries: BTreeMap<PathBuf, SnapshotEntry>,
+    pub(crate) entries: PathMap<SnapshotEntry>,
 }
 
 /// What a project holds at some paths, or nothing there.
-pub(crate) type HeldEntries = BTreeMap<PathBuf, Option<SnapshotEntry>>;
+pub(crate) type HeldEntries = PathMap<Option<SnapshotEntry>>;
 
 impl ProjectSnapshot {
+    /// The paths where this and `other` do not hold the same, in order.
+    pub(crate) fn unlike<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a PathBuf> {
+        self.entries.unlike(&other.entries)
+    }
+
+    /// The stores that this and `other` both have but do not hold the same, with
+    /// what either holds.
+    pub(crate) fn unlike_stores<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> Vec<(&'a PathBuf, [&'a FileBytes; 2])> {
+        let stores =
+            (self.entries.beside(&other.entries)).filter_map(|(path, sides)| match sides {
+                [
+                    Some(SnapshotEntry::File(ours)),
+                    Some(SnapshotEntry::File(its)),
+                ] if is_store_path(path) && ours != its => Some((path, [ours, its])),
+                _ => None,
+            });
+        stores.collect()
+    }
+
     /// Holds `entries` at their paths, which hold what stood there after.
     pub(crate) fn exchange(&mut self, entries: &mut HeldEntries) {
         for (path, entry) in entries {
@@ -46,34 +70,21 @@ impl ProjectSnapshot {
     }
 }
 
-/// Paths inside any of a set of scopes, each scope as its names with an end
-/// each: in order and none below another, so a path can only be in the last one
-/// that does not come after it.
-pub(crate) struct ScopeSet(Vec<Vec<u8>>);
+/// Paths inside any of a set of scopes, which are in order and none below
+/// another, so a path can only be in the last one that does not come after it.
+pub(crate) struct ScopeSet(Vec<PathBuf>);
 
 impl ScopeSet {
     pub(crate) fn new<'a>(scopes: impl IntoIterator<Item = &'a PathBuf>) -> Self {
-        let mut scopes = (scopes.into_iter())
-            .map(|scope| Self::names(scope))
-            .collect::<Vec<_>>();
-        scopes.sort_unstable();
+        let mut scopes = scopes.into_iter().cloned().collect::<Vec<_>>();
+        scopes.sort_unstable_by(|left, right| in_order(left, right));
         scopes.dedup_by(|path, scope| path.starts_with(scope));
         Self(scopes)
     }
 
     pub(crate) fn contains(&self, path: &Path) -> bool {
-        let path = Self::names(path);
-        let after = self.0.partition_point(|scope| *scope <= path);
+        let after = (self.0).partition_point(|scope| in_order(scope, path).is_le());
         (self.0[..after].last()).is_some_and(|scope| path.starts_with(scope))
-    }
-
-    fn names(path: &Path) -> Vec<u8> {
-        let mut names = Vec::with_capacity(path.as_os_str().len() + 1);
-        for name in path.components() {
-            names.extend_from_slice(name.as_os_str().as_encoded_bytes());
-            names.push(0);
-        }
-        names
     }
 }
 
@@ -173,11 +184,9 @@ impl Pulled {
 
     /// Follows the files, which held `before`, to what they hold `now`.
     pub(crate) fn follow(mut self, before: &ProjectSnapshot, now: &ProjectSnapshot) -> Self {
-        for path in before.entries.keys().chain(now.entries.keys()) {
-            let was = before.entries.get(path);
-            if was != now.entries.get(path) && !self.files.contains_key(path) {
-                self.files.insert(path.clone(), was.cloned());
-            }
+        for path in before.unlike(now) {
+            let was = || before.entries.get(path).cloned();
+            self.files.or_insert_with(path.clone(), was);
         }
         (self.files).retain(|path, was| was.as_ref() != now.entries.get(path));
         self
@@ -250,9 +259,16 @@ fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<S
         true => None,
         false => under_ids_of(files, studio)?,
     };
+    let given = studio;
     let studio = paired.as_deref().unwrap_or(studio);
     let Some(unlike) = values_unlike(files, studio)? else {
-        return Ok(Some("other instances".into()));
+        // Studio may list the same instances in another order.
+        return Ok(
+            match align_pulled_settings_bytes_to_reference(files, given)? {
+                SettingsAlignment::Equivalent => None,
+                SettingsAlignment::Changed(_) => Some("other instances".into()),
+            },
+        );
     };
     let rows = unlike.keys().copied().collect::<Vec<_>>();
     let (files, studio) = rayon::join(|| decode_rows(files, &rows), || decode_rows(studio, &rows));
@@ -304,7 +320,7 @@ pub(crate) struct LeftAlone {
     /// What the files held wherever Studio's copy is not the same to the byte.
     pub(crate) files: HeldEntries,
     /// What tells these changes (`own_changes`).
-    pub(crate) told: BTreeMap<PathBuf, String>,
+    pub(crate) told: PathMap<String>,
     /// Those of `changed` that Studio changed again since they were told.
     pub(crate) new: HashSet<PathBuf>,
     /// The order Studio has same-named siblings in of the stores whose copy has
@@ -332,10 +348,11 @@ impl LeftAlone {
         studio: &ProjectSnapshot,
         changed: HashSet<PathBuf>,
     ) -> Self {
-        let paths = project_replacement_paths(files, studio).into_iter();
+        let paths = files
+            .unlike(studio)
+            .filter(|path| !derived_project_path(path));
         let files = paths
-            .filter(|path| files.entries.get(path) != studio.entries.get(path))
-            .map(|path| (path.clone(), files.entries.get(&path).cloned()))
+            .map(|path| (path.clone(), files.entries.get(path).cloned()))
             .collect();
         Self {
             changed,
@@ -345,12 +362,14 @@ impl LeftAlone {
     }
 
     /// With what Studio changed itself where it held `moved` before, whose ids
-    /// its stores take. `None` where nothing pairs the instances of a store, or
-    /// same-named ones changed their order.
+    /// its stores take: those `captured` whole, as one that single instances
+    /// were read into has them. `None` where nothing pairs the instances of a
+    /// store, or same-named ones changed their order.
     pub(super) fn since(
         mut self,
         moved: &HeldEntries,
         studio: &mut ProjectSnapshot,
+        captured: impl Fn(&Path) -> bool,
     ) -> Result<Option<Self>> {
         for (path, was) in moved {
             if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
@@ -358,13 +377,15 @@ impl LeftAlone {
                 && is_store_path(path)
                 && !same_structure_frame(was, now)
             {
-                let Some(paired) = under_ids_of(was, now)? else {
-                    return Ok(None);
-                };
-                if studio_order::order_of_copies(was, &paired)?.is_some() {
+                if captured(path) {
+                    let Some(paired) = under_ids_of(was, now)? else {
+                        return Ok(None);
+                    };
+                    *now = paired.into();
+                }
+                if studio_order::order_of_copies(was, now)?.is_some() {
                     return Ok(None);
                 }
-                *now = paired.into();
             }
             let (was, now) = (was.as_ref(), studio.entries.get(path));
             if was == now {
@@ -374,7 +395,7 @@ impl LeftAlone {
                 self.changed.insert(path.clone());
                 self.new.insert(path.clone());
             }
-            (self.files.entry(path.clone())).or_insert_with(|| was.cloned());
+            self.files.or_insert_with(path.clone(), || was.cloned());
         }
         Ok(Some(self))
     }
@@ -388,7 +409,9 @@ impl LeftAlone {
         (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     ) -> Result<Option<ProjectSnapshot>> {
         let both = |path: &Path| [project, studio].map(|side| side.entries.get(path));
-        let mut moved = project_replacement_paths(project, studio);
+        let mut moved = unlike_paths(project, studio);
+        let known = (self.files.keys()).filter(|path| !derived_project_path(path));
+        moved.extend(known.filter(|path| both(path) != [None; 2]).cloned());
         moved.retain(|path| match (self.files.get(path), both(path)) {
             (Some(was), [now, _]) => was.as_ref() != now,
             (_, [Some(SnapshotEntry::File(_)), Some(SnapshotEntry::File(_))])
@@ -414,13 +437,17 @@ impl LeftAlone {
                 else {
                     return Ok(None);
                 };
-                let Some(SnapshotEntry::File(studio)) = &held else {
+                let Some(SnapshotEntry::File(there)) = &held else {
                     return Ok(None);
                 };
-                let Some(after) = edits_beside_own_changes([was, &now, studio])? else {
+                let Some(after) = edits_beside_own_changes([was, &now, there])? else {
                     return Ok(None);
                 };
-                held = Some(SnapshotEntry::file(after));
+                let after = SnapshotEntry::file(after);
+                if !self.keep_their_files((project, studio), (path, &after))? {
+                    return Ok(None);
+                }
+                held = Some(after);
             }
             match held {
                 Some(held) => taken.entries.insert(path.clone(), held),
@@ -428,6 +455,32 @@ impl LeftAlone {
             };
         }
         Ok(Some(taken))
+    }
+
+    /// Whether the scripts that Studio alone has stand in `store`, the one at
+    /// `path` with the files' edits, where Studio has their files: one of these
+    /// may move or rename what holds such a script.
+    fn keep_their_files(
+        &self,
+        (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+        (path, store): (&Path, &SnapshotEntry),
+    ) -> Result<bool> {
+        let folder = super::merge::script_folder_in_project(path)?;
+        let own = (self.changed.iter())
+            .filter(|path| is_source_path(path) && path.starts_with(&folder))
+            .filter(|path| studio.entries.contains_key(*path))
+            .filter(|path| !project.entries.contains_key(*path))
+            .collect::<Vec<_>>();
+        if own.is_empty() {
+            return Ok(true);
+        }
+        let scripts = super::merge::scripts_document(Some(store))?;
+        let files = super::merge::script_paths_of(&scripts, path)?;
+        let files = files.into_values().collect::<HashSet<_>>();
+        Ok((own.into_iter()).all(|path| {
+            files.contains(path)
+                || other_file_form(path).is_some_and(|other| files.contains(&other))
+        }))
     }
 
     /// Whether Studio held at `path` the last sync, `files`, written another
@@ -523,7 +576,7 @@ impl LeftAlone {
         }
         let order = studio_order::stores_as_kept(studio, &std::mem::take(&mut self.stands))?;
         for (path, file) in studio_order::stand_in_order(studio, &order)? {
-            self.files.entry(path).or_insert(file);
+            self.files.or_insert(path, file);
         }
         self.keep_apart(studio);
         Ok(())
@@ -606,6 +659,11 @@ impl VerifiedFullPush {
     pub(super) fn pulled_proof(&self) -> Option<&Value> {
         let pulled = self.pulled.as_ref().map(|pulled| &pulled.proof);
         (self.sourcemap.as_ref().map(|_| &self.proof)).or(pulled)
+    }
+
+    /// Asks where Studio moved since then, with a proof of what it holds now.
+    fn where_studio_moved(&self) -> Value {
+        json!({"start": false, "capturePushProof": true, "scopeFrom": self.since()})
     }
 
     /// The proof what Studio moved counts from: that of the pull, else its own.
@@ -796,7 +854,7 @@ pub(crate) fn full_push_cache_input(
     args: &PushEditorChangesArgs,
     services: &[String],
 ) -> Result<Value> {
-    if args.sends_parts_of_stores() {
+    if args.sends_parts_of_stores() || args.only_named {
         return plain_push_input(args);
     }
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
@@ -1022,7 +1080,7 @@ pub(crate) fn remember_import(
     root: &Path,
     place: &Path,
     scopes: &[PathBuf],
-    files: &BTreeMap<PathBuf, PublishEntryState>,
+    files: &PathMap<PublishEntryState>,
 ) -> Result<()> {
     super::open_place::remember_place(root, place, scopes, files)?;
     let path = pull_state_path(root, "import");
@@ -1030,9 +1088,7 @@ pub(crate) fn remember_import(
         path,
         ..Default::default()
     });
-    state
-        .remember(scopes, &[], files, BTreeMap::new())
-        .map(drop)
+    state.remember(scopes, &[], files, PathMap::new()).map(drop)
 }
 
 /// Tells the files that hold what an import or a sync of the project left in
@@ -1063,6 +1119,22 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
 /// What the latest sync of the project left, with whichever place that was.
 /// What a place file holds counts only where there was no sync.
 pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
+    let Some(name) = latest_record(root) else {
+        return Ok(None);
+    };
+    let key = name.split('.').next().unwrap_or_default();
+    if let Some(files) = saved_synced_files(root, key)? {
+        return Ok(Some(files));
+    }
+    // A push that settles the pair meanwhile leaves its record alone.
+    let record = root.join(".renium").join(RECORD_DIR);
+    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
+    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
+    Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
+}
+
+/// The name of the record `latest_sync` reads.
+pub(super) fn latest_record(root: &Path) -> Option<String> {
     let states = fs::read_dir(root.join(".renium").join(RECORD_DIR));
     let latest = (states.into_iter().flatten().flatten())
         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "rmp"))
@@ -1077,18 +1149,7 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
                 entry.metadata().and_then(|state| state.modified()).ok(),
             )
         });
-    let Some(name) = latest.map(|state| state.file_name().to_string_lossy().into_owned()) else {
-        return Ok(None);
-    };
-    let key = name.split('.').next().unwrap_or_default();
-    if let Some(files) = saved_synced_files(root, key)? {
-        return Ok(Some(files));
-    }
-    // A push that settles the pair meanwhile leaves its record alone.
-    let record = root.join(".renium").join(RECORD_DIR);
-    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
-    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
-    Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
+    latest.map(|state| state.file_name().to_string_lossy().into_owned())
 }
 
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
@@ -1145,6 +1206,8 @@ pub(super) fn remember_beside_edits(
 
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
 /// the stores that they hold as they were `settled`, with the `scripts` of these.
+/// No push takes a store out of Studio, so of one that the project lost, and of
+/// what is gone with it, the last sync stays.
 pub(super) fn remember_sent(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1156,8 +1219,20 @@ pub(super) fn remember_sent(
     let files = synced_files(context, bridge)?;
     let mut both = (settled.iter())
         .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store)?))))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
+        .collect::<Result<PathMap<_>>>()?;
+    let named = ScopeSet::new(paths);
+    let has_file = |path: &Path| project.entries.contains_key(path);
+    let lost = files.hashes.keys();
+    let lost = lost.filter(|path| is_store_path(path) && named.contains(path) && !has_file(path));
+    let lost = lost.cloned().collect::<Vec<_>>();
+    let mut unsent = unsent.to_vec();
+    if !lost.is_empty() {
+        let gone = super::lost_stores::gone_with_stores(&lost, files.hashes.keys(), &has_file);
+        unsent.extend(gone.cloned());
+        unsent.extend(lost);
+    }
+    let unsent = &unsent[..];
+    let unnamed = ScopeSet::new(unsent);
     let left = |path: &Path| !named.contains(path) || unnamed.contains(path);
     let scripts = unsent.iter().any(|path| is_source_path(path));
     if scripts || (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
@@ -1532,7 +1607,7 @@ pub(crate) fn retain_full_push(
 const SOURCEMAP: &str = "sourcemap.json";
 
 /// What the project's sourcemap path holds, as a publish records it.
-pub(crate) type SourcemapState = BTreeMap<PathBuf, PublishEntryState>;
+pub(crate) type SourcemapState = PathMap<PublishEntryState>;
 
 /// The sourcemap a baseline keeps after `published`: as the publish left
 /// it, or `held` where it did not write one.
@@ -1696,22 +1771,27 @@ pub(crate) fn pull_baseline<'a>(
         None => None,
     };
     if let Some(unsent) = unsent.filter(|unsent| unsent.is_empty() || !args.replace_local) {
-        let as_pulled = (held.as_ref())
-            .filter(|entry| entry.sourcemap.is_some() && entry.left.files.is_empty());
-        let unchanged = match as_pulled {
-            Some(entry) => {
-                pin_edit_runtime(context, bridge)?;
-                let held = json!({
-                    "start": false,
-                    "verifyPushProof": entry.proof,
-                    "retainSeconds": BASELINE_IDLE.as_secs(),
-                    "recordSyncCompletion": true,
-                });
-                proof_matches(&pending.beside(bridge, runtime, held)?)
+        let mut state = None;
+        if let Some(entry) = held.as_ref() {
+            pin_edit_runtime(context, bridge)?;
+            let mut asked = entry.where_studio_moved();
+            let as_pulled = entry.sourcemap.is_some() && entry.left.files.is_empty();
+            if as_pulled {
+                asked["verifyPushProof"] = entry.proof.clone();
+                asked["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
+                asked["recordSyncCompletion"] = json!(true);
             }
-            None => false,
-        };
-        if unchanged && let Some(mut entry) = held.take() {
+            let mut told = pending.beside(bridge, runtime, asked)?;
+            let unchanged = as_pulled && proof_matches(&told);
+            if !unchanged && told["pushProofScope"].is_null() {
+                // An older plugin answers only whether it holds the proof.
+                told = pending.beside(bridge, runtime, entry.where_studio_moved())?;
+            }
+            state = (!unchanged).then_some(told);
+        }
+        if state.is_none()
+            && let Some(mut entry) = held.take()
+        {
             // Studio still holds the proof it held when it and these files
             // were one, and the files are still those files: a capture would
             // find nothing to write.
@@ -1723,7 +1803,7 @@ pub(crate) fn pull_baseline<'a>(
                 .insert(runtime.to_string(), entry);
             return Ok(Some(PullBaseline::Unchanged(unsent)));
         }
-        match plan_scoped_pull(context, bridge, &mut held, None, Some(pending)) {
+        match plan_scoped_pull(context, bridge, &mut held, None, state) {
             Ok(Some(mut scoped)) => {
                 scoped.unsent = unsent;
                 return Ok(Some(PullBaseline::Scoped(Box::new(scoped))));
@@ -1832,7 +1912,7 @@ impl PullLease<'_> {
 /// Whether `files` holds exactly what a publish left at its paths.
 pub(crate) fn publish_settled(
     files: &ProjectSnapshot,
-    settled: &BTreeMap<PathBuf, PublishEntryState>,
+    settled: &PathMap<PublishEntryState>,
 ) -> bool {
     let settled = settled
         .iter()
@@ -2200,6 +2280,31 @@ pub(crate) enum ScopedPremise {
     False,
 }
 
+/// The proof a pull took before its capture, which Studio still held when it
+/// was asked after that, and keeps since: what it changes later comes with the
+/// next pull.
+#[derive(Clone, Copy)]
+pub(crate) struct KeptProof {
+    /// By listeners of its own, not by those of the native relay.
+    is_local: bool,
+}
+
+impl KeptProof {
+    /// Asks whether Studio still holds `proof` and to keep it if so, or else
+    /// where it moved since.
+    pub(super) fn request(proof: Option<&Value>) -> Value {
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
+            "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()})
+    }
+
+    /// What the answer `state` to that says.
+    pub(super) fn told(state: &Value, proof: Option<&Value>) -> Option<Self> {
+        (proof.is_some() && state.get("retainedPushProof") == proof).then(|| Self {
+            is_local: state["retainedPushProofLocal"] == true,
+        })
+    }
+}
+
 /// The services among `services` where Studio may have moved what another
 /// store refers to. A store writes a reference by its target's path, sibling
 /// ordinals, export and identity; values alone (properties but a name, a
@@ -2336,24 +2441,21 @@ pub(crate) struct LiveChanges<'a> {
 
 /// Has Studio take a new proof under the held proof's observation and, where
 /// it can say which services moved between the two, plans a pull of those: in
-/// a `live` session of those it changed, whatever Studio can say.
+/// a `live` session of those it changed, whatever Studio can say. `told` is
+/// what Studio said to that, where it was asked already.
 pub(crate) fn plan_scoped_pull(
     context: &BoundContext,
     bridge: &BridgeServer,
     held: &mut Option<VerifiedFullPush>,
     live: Option<&LiveChanges<'_>>,
-    pending: Option<&mut crate::automation::runtime::PendingChanges<'_>>,
+    told: Option<Value>,
 ) -> Result<Option<ScopedPull>> {
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
-    let asked = json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()});
-    let state = match pending {
-        Some(pending) => {
-            pin_edit_runtime(context, bridge)?;
-            pending.beside(bridge, runtime, asked)?
-        }
-        None => studio_change_state(bridge, runtime, asked)?,
+    let state = match told {
+        Some(told) => told,
+        None => studio_change_state(bridge, runtime, entry.where_studio_moved())?,
     };
     let not_scoped = |reason: &str| {
         log_global(
@@ -2486,15 +2588,17 @@ impl ScopedPull {
                 .collect::<BTreeSet<_>>()
         };
         drop(releasing);
+        // What is written over is looked at anew.
+        stop_holding();
         if taken.whole.is_empty() {
             let stores = (&taken.stores[..], &edited(&taken.stores));
             match pull_instance_stores(args, &self.held.project, stores, bridge)? {
                 Some(mut published) => {
                     in_studios_order(&read)?;
-                    let (premise, root) = (taken.premise, &args.project_root);
+                    let (held, root) = ((taken.premise, taken.kept), &args.project_root);
                     drop(taken);
                     let unsent = std::mem::take(&mut self.unsent);
-                    if let Err(error) = self.keep(bridge, runtime, root, &published, premise) {
+                    if let Err(error) = self.keep((bridge, runtime), root, &published, held) {
                         log_global(
                             5,
                             format_args!(
@@ -2513,17 +2617,15 @@ impl ScopedPull {
         }
         let TouchedStores { stores, whole, .. } = taken;
         let edited = edited(&stores);
-        let mut premise = ScopedPremise::False;
+        let (mut premise, mut kept) = (ScopedPremise::False, None);
         let mut check = || -> Result<()> {
             if self.live {
                 premise = ScopedPremise::Held;
                 return files_held(&pulled);
             }
-            let state = studio_change_state(
-                bridge,
-                runtime,
-                json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
-            )?;
+            let proof = Some(&self.proof);
+            let state = studio_change_state(bridge, runtime, KeptProof::request(proof))?;
+            kept = KeptProof::told(&state, proof);
             premise = if state["pushProofMatches"] == true {
                 ScopedPremise::Held
             } else {
@@ -2560,7 +2662,8 @@ impl ScopedPull {
         in_studios_order(&read)?;
         let mut published = published;
         let unsent = std::mem::take(&mut self.unsent);
-        if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise) {
+        let held = (premise, kept);
+        if let Err(error) = self.keep((bridge, runtime), &args.project_root, &published, held) {
             log_global(
                 5,
                 format_args!("[renium] baseline: not kept after scoped pull: {error:#}"),
@@ -2572,14 +2675,13 @@ impl ScopedPull {
 
     /// Keeps the held files with the scoped services' files as the publish
     /// left them as the baseline, on the proof taken before the capture,
-    /// when Studio still holds that proof.
+    /// which Studio held after it and has `kept`.
     fn keep(
         mut self,
-        bridge: &BridgeServer,
-        runtime: &str,
+        (bridge, runtime): (&BridgeServer, &str),
         root: &Path,
         published: &crate::snapshot::export::PublishedProjectChanges,
-        premise: ScopedPremise,
+        (premise, mut kept): (ScopedPremise, Option<KeptProof>),
     ) -> Result<()> {
         let _span = crate::app::profile::span("baseline kept");
         let not_kept = |reason: &str| {
@@ -2601,33 +2703,26 @@ impl ScopedPull {
             not_kept("the pull wrote outside the baseline's paths");
             return Ok(());
         }
-        let (live, proof, relayed) = (self.live, &self.proof, self.held.relay.is_some());
-        let retained = || -> Result<Option<&str>> {
-            if live {
-                return Ok(None);
+        if !self.live {
+            if premise == ScopedPremise::Held && kept.is_none() {
+                // Nothing had to be captured.
+                let proof = Some(&self.proof);
+                let state = studio_change_state(bridge, runtime, KeptProof::request(proof))?;
+                kept = KeptProof::told(&state, proof);
             }
-            let state = studio_change_state(
-                bridge,
-                runtime,
-                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
-            )?;
-            if state.get("retainedPushProof") != Some(proof) {
-                return Ok(Some("Studio changed during the pull"));
+            let Some(kept) = kept else {
+                not_kept("Studio changed during the pull");
+                return Ok(());
+            };
+            if self.held.relay.is_none() && !kept.is_local {
+                not_kept("no native attribute guard");
+                return Ok(());
             }
-            let observed = relayed || state["retainedPushProofLocal"] == true;
-            Ok((!observed).then_some("no native attribute guard"))
-        };
-        let (written, retained) = rayon::join(
-            || capture_snapshot(root, &published.publish_paths),
-            crate::studio::bridge::for_request(retained),
-        );
-        if let Some(reason) = retained? {
-            not_kept(reason);
-            return Ok(());
         }
+        let written = capture_snapshot(root, &published.publish_paths)?;
         let project = match scoped_baseline(
             std::mem::take(&mut self.held.project),
-            published.as_studio_has(written?),
+            published.as_studio_has(written),
             &published.publish_paths,
             premise,
         ) {
@@ -2678,6 +2773,9 @@ pub(crate) struct ReconcilePushPlan {
     /// so an unchanged instance of another service that shares the string is
     /// not created anew.
     pub(crate) recreated_instances: Arc<HashMap<String, HashSet<String>>>,
+    /// The stores with an instance that differs in nothing and was not read,
+    /// and that is sent for referring to one of them.
+    pub(crate) unread_referrers: HashSet<PathBuf>,
     pub(crate) previous_class_names: HashMap<(String, String), String>,
     pub(crate) previous_paths: HashMap<(String, String), EditorInstancePath>,
     /// The identity Studio's capture gave each instance a previous path names,
@@ -2737,6 +2835,8 @@ pub(crate) struct MergedEntry {
     pub(crate) studio_changed: bool,
     pub(crate) aligned_studio: Option<SettingsBytecode>,
     pub(crate) editor_script_paths: Option<HashMap<String, PathBuf>>,
+    /// What the files name by another path than the last sync or Studio.
+    pub(crate) named_otherwise: Vec<NamedOtherwise>,
 }
 
 pub(crate) struct SnapshotSides<'a> {
