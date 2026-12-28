@@ -168,7 +168,7 @@ pub(crate) fn record_published_files(
     let after = &published.written;
     validate_paths(root, &roots)?;
     let files = (before.entries.beside(&after.entries))
-        .filter(|(_, [before, after])| before != after)
+        .filter(|(path, [before, after])| before != after && config::project_part(path).is_none())
         .map(|(path, sides)| (path.clone(), sides.map(|side| held_entry(side?))))
         .filter(|(_, sides)| sides.iter().any(Option::is_some))
         .collect::<Vec<_>>();

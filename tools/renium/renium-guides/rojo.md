@@ -47,6 +47,7 @@ rojo = "Superwheat/renium@0.7.9"
 
 `renium = "Superwheat/renium@0.7.9"` beside Rojo's own line keeps both. Then run `rokit install`, and `rojo plugin install` once for the Studio plugin. A new version comes with a new number there, `rbx upd` leaves such a program alone.
 
+- On Linux, Rokit, Aftman and mise install only Renium's Linux program. To work with Studio, install the same version with the `install.sh` of its release too.
 - mise installs it with `"ubi:Superwheat/renium" = "0.7.9"`, under its own name: call `renium` there where a script calls `rojo`.
 - Foreman does not find the right file of a Renium release. Rokit reads a `foreman.toml` too.
 
