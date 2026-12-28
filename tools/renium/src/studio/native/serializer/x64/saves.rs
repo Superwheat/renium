@@ -52,7 +52,7 @@ pub(crate) struct PublishCheck {
 pub(crate) fn publish_checks(image: &PeImage<'_>) -> Result<Vec<PublishCheck>> {
     let mut checks = Vec::new();
     for refusal in REFUSALS {
-        let sites = image.references(&image.text(refusal));
+        let sites = image.uses(&image.text(refusal));
         anyhow::ensure!(
             !sites.is_empty(),
             "Studio does not use its message {refusal:?}"

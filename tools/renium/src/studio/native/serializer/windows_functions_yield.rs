@@ -2,17 +2,16 @@
 //! continuations. Qualify BOTH actual callbacks at the member dispatch.
 //! Bound operation tables and incoming native slots are checked on every image.
 //! Track the actual continuations through verified copies, rather than accepting
-//! any reachable consumer. Both invocation paths must construct an owned byte
-//! string through verified byte-copy imports. Nominal C++ type names and HTTP
-//! semantics are not encoded in machine code; reads remain guarded and the
-//! helper never destroys an engine payload.
+//! any reachable consumer. What runs each of them must hand it a byte string and
+//! empty that afterwards, which also says how one lies in memory. A continuation
+//! takes the same type wherever it runs, so one such place is enough for each.
+//! Nominal C++ type names and HTTP semantics are not encoded in machine code;
+//! reads remain guarded and the helper never destroys an engine payload.
 use super::*;
 #[path = "windows_functions_arity.rs"]
 mod arity;
 #[path = "windows_functions_captures.rs"]
 pub(super) mod captures;
-#[path = "windows_functions_strings.rs"]
-mod strings;
 
 // Execute only the inline/nontrivial path of the helper's callable contract in
 // a tiny symbolic address space. These are helper ABI offsets, not engine types.
@@ -187,11 +186,13 @@ impl CallableState {
     }
 }
 
+/// Whether a function does with a callable what this slot of its table is for:
+/// 1 copies it, 3 destroys it.
 fn callable_consumer(bytes: &[u8], entry: u64, role: u64) -> bool {
     let mut s = CallableState::default();
     s.regs.extend([
         (Register::RCX, if role == 1 { 0x10000 } else { 0x20000 }),
-        (Register::RDX, if role == 1 { 0x20000 } else { 0x30000 }),
+        (Register::RDX, 0x20000),
         (Register::RSP, 0x100000),
     ]);
     s.memory.extend([
@@ -220,31 +221,12 @@ fn callable_consumer(bytes: &[u8], entry: u64, role: u64) -> bool {
                 if called
                     || s.value(i, 0) != Some(0x90000 + role)
                     || s.reg(Register::RCX) != Some(if role == 1 { 0x10000 } else { 0x20000 })
-                    || (role != 3
-                        && s.reg(Register::RDX) != Some(if role == 1 { 0x20000 } else { 0x30000 }))
+                    || (role == 1 && s.reg(Register::RDX) != Some(0x20000))
                 {
                     return false;
                 }
                 called = true;
                 s.called();
-            }
-            FlowControl::Call if role == 0 && called => {
-                // The invocation result must not feed cleanup: the engine
-                // passes the original payload to its own cleanup routine.
-                // This is ownership evidence, not a proof of its C++ type.
-                return s.reg(Register::RCX) == Some(0x30000);
-            }
-            FlowControl::Next if role == 0 && called => {
-                // Do not accept a changed consumer that uses the callback's
-                // return value. Only known register transfers may precede cleanup.
-                if i.mnemonic() != Mnemonic::Nop
-                    && (i.op0_kind() != OpKind::Register || s.value(i, 1).is_none())
-                {
-                    return false;
-                }
-                if s.step(i).is_none() {
-                    return false;
-                }
             }
             _ => match s.next(i) {
                 Some(next) => pc = next,
@@ -497,8 +479,8 @@ pub(super) fn qualify(
     methods: &[u64],
     code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
     operation: &mut impl FnMut(u64) -> Option<u64>,
-    byte_copy: &mut impl FnMut(u64) -> bool,
-) -> Result<YieldContract> {
+    answer: &mut impl FnMut(u64) -> Option<u32>,
+) -> Result<u32> {
     let argument = member.argument;
     let mut proved = false;
     let mut tables = HashSet::new();
@@ -530,7 +512,7 @@ pub(super) fn qualify(
     );
     bound_invocations(tables, code, operation)?;
     incoming_ownership(entry, argument, code)?;
-    traced_consumers(entry, argument, code, operation, byte_copy)
+    traced_consumers(entry, argument, code, operation, answer)
 }
 
 // These are the operation tables constructed for THIS member by reflection,
@@ -631,7 +613,7 @@ fn record_consumer(
     bytes: &[u8],
     code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
     evidence: &mut HashSet<(u8, u64)>,
-    payload: bool,
+    answers: bool,
 ) -> bool {
     let mut matched = false;
     for (role, register) in [
@@ -643,15 +625,12 @@ fn record_consumer(
         if let Some(origin) = state
             .register(register)
             .and_then(|value| callback_origin(state, value))
-            && (if role == 2 {
-                callable_move(bytes, target, code) || direct_move(bytes, target)
-            } else {
-                callable_consumer(bytes, target, role)
-            })
-        {
-            if role == 0 && !payload {
-                continue;
+            && match role {
+                0 => answers,
+                2 => callable_move(bytes, target, code) || direct_move(bytes, target),
+                _ => callable_consumer(bytes, target, role),
             }
+        {
             if origin == 4 {
                 evidence.extend([(0, role), (1, role)]);
             } else {
@@ -668,8 +647,8 @@ fn traced_consumers(
     argument: usize,
     code: &mut impl FnMut(u64) -> Option<Vec<u8>>,
     operation: &mut impl FnMut(u64) -> Option<u64>,
-    byte_copy: &mut impl FnMut(u64) -> bool,
-) -> Result<YieldContract> {
+    answer: &mut impl FnMut(u64) -> Option<u32>,
+) -> Result<u32> {
     let initial = State {
         registers: HashMap::from([(Register::RSP, Value::Pointer(Storage::Stack, 0))]),
         stack: BTreeMap::from([
@@ -684,7 +663,6 @@ fn traced_consumers(
     let mut seen = HashSet::new();
     let mut evidence = HashSet::new();
     let mut contract = None;
-    let mut sites = Vec::new();
     while let Some((at, initial)) = queue.pop_front() {
         if !seen.insert((at, captures::signature(&initial))) {
             continue;
@@ -711,32 +689,16 @@ fn traced_consumers(
             let Some(bytes) = code(target) else {
                 continue;
             };
-            let payload = if state
+            let runs = state
                 .register(Register::RCX)
-                .and_then(|v| callback_origin(state, v))
-                .is_some()
-                && callable_consumer(&bytes, target, 0)
-            {
-                strings::payload(&analysis, at, *pc, target, code, byte_copy)
-            } else {
-                None
-            };
-            if let Some(payload) = payload {
+                .is_some_and(|value| callback_origin(state, value).is_some());
+            let answered = runs.then(|| answer(target)).flatten();
+            if let Some(answered) = answered {
                 anyhow::ensure!(
-                    contract.is_none_or(|previous| previous == payload),
+                    contract.is_none_or(|previous| previous == answered),
                     "yield-payload-string: inconsistent engine layouts"
                 );
-                contract = Some(payload);
-                let returns: Vec<_> = Decoder::with_ip(64, &bytes, target, DecoderOptions::NONE)
-                    .into_iter()
-                    .filter(|i| i.flow_control() == FlowControl::IndirectCall)
-                    .map(|i| i.next_ip())
-                    .collect();
-                anyhow::ensure!(
-                    returns.len() == 1,
-                    "yield-callback-site: ambiguous invocation return"
-                );
-                sites.push([returns[0], i.next_ip()]);
+                contract = Some(answered);
             }
             if record_consumer(
                 state,
@@ -744,7 +706,7 @@ fn traced_consumers(
                 &bytes,
                 code,
                 &mut evidence,
-                payload.is_some(),
+                answered.is_some(),
             ) {
                 continue;
             }
@@ -764,12 +726,7 @@ fn traced_consumers(
             && evidence.contains(&(0, 0)),
         "yield-callback-consumers: actual continuation copy/move/destroy or success/error invocation unproved ({evidence:?})"
     );
-    sites.sort_unstable();
-    sites.dedup();
-    Ok(YieldContract {
-        layout: contract.context("yield-payload-string: construction unproved")?,
-        sites,
-    })
+    contract.context("yield-payload-string: no callback is handed a byte string")
 }
 
 pub(super) fn callback_object(state: &State, argument: usize) -> Option<i64> {

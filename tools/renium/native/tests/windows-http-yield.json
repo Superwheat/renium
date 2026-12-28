@@ -54,9 +54,5 @@
     "153929824": 80349808,
     "153929696": 80349520
   },
-  "byteCopies": [
-    125583346,
-    125583352
-  ],
   "source": "Read-only Studio image capture; addresses are fixture data only and the test also relocates the image."
 }

@@ -140,6 +140,7 @@
 - **One value of MaterialService twice in a place file.** A place built with `rbx bep`, or saved, after `rbx pi` could hold `Use2022Materials` twice, the old value beside an edited one, and the next `rbx pl` or `rbx pi` then failed with "Settings bytecode gives one instance two values of a property". New files hold it once, and files that already have it twice are read with the value Studio uses.
 - **Updating Roblox packages on Windows.** `rbx pu` failed with an error inside Studio since Studio changed in October. It puts the newest version of the package in place again, and `rbx pp`, which called Studio the same way, is repaired along with it.
 - **Several commands right after an update on Windows.** When several commands needed Studio at the same moment for the first time, some failed with "Access is denied".
+- **Ready for the next Studio on Windows.** In Studio 0.752, which Roblox hands out early so far, `rbx access call HttpRbxApiService` with `GetAsync` or `PostAsync` and uploads with Studio's login ended with 0xE413, every test loaded all of Studio's own panels first, and a test that ended while its game made a mesh could leave Studio hanging. Renium now finds what it needs for these in 0.752 as well.
 
 ## 0.7.8 - 2026-12-28
 
