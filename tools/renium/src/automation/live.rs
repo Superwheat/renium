@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2212,9 +2212,13 @@ fn read_watch_project(context: &BoundContext) -> Result<WatchProject> {
 
 impl WatchProject {
     fn lost_with_a_store(&self, synced: &PathMap<FileStamp>, path: &Path) -> bool {
-        lost_with_a_store([&self.root, &self.source], path, |store| {
-            synced.contains_key(self.root.join(store))
-        })
+        let held = || synced.below(path).filter(|(_, was)| !was.directory);
+        let held_only_stores =
+            held().next().is_some() && held().all(|(path, _)| is_store_path(path));
+        held_only_stores
+            || lost_with_a_store([&self.root, &self.source], path, |store| {
+                synced.contains_key(self.root.join(store))
+            })
     }
 }
 
@@ -2550,19 +2554,27 @@ fn holds_failed(blocked: &PathMap<Option<FileStamp>>) -> bool {
     blocked.len() > missing_stores(blocked).count()
 }
 
-/// The pending files that nothing holds back. A file of no service waits while
-/// a store is missing: it is pushed with the whole project.
+/// The pending files that nothing holds back. A file of no service, `is_mapped`
+/// into none either, waits while a store is missing: it is pushed with the
+/// whole project.
 fn paths_to_push(
     source: &Path,
     pending: &BTreeSet<PathBuf>,
     blocked: &PathMap<Option<FileStamp>>,
+    is_mapped: impl Fn(&[&PathBuf]) -> HashSet<PathBuf>,
 ) -> Vec<PathBuf> {
-    let whole = missing_stores(blocked).next().is_none();
-    (pending.iter())
-        .filter(|path| !blocked.contains_key(*path))
-        .filter(|path| whole || service_from_changed_path(source, path).is_some())
-        .cloned()
-        .collect()
+    let unheld = pending.iter().filter(|path| !blocked.contains_key(*path));
+    if missing_stores(blocked).next().is_none() {
+        return unheld.cloned().collect();
+    }
+    let (mut goes, elsewhere) =
+        unheld.partition::<Vec<_>, _>(|path| service_from_changed_path(source, path).is_some());
+    if !elsewhere.is_empty() {
+        let mapped = is_mapped(&elsewhere);
+        goes.extend(elsewhere.into_iter().filter(|path| mapped.contains(*path)));
+        goes.sort();
+    }
+    goes.into_iter().cloned().collect()
 }
 
 fn unblock_full_push(project: &WatchProject, blocked: &mut PathMap<Option<FileStamp>>) {
@@ -3921,7 +3933,25 @@ impl LiveLoop {
             Path::new(&self.context.source),
             &self.pending,
             &self.blocked,
+            |paths| self.mapped_into_a_service(paths),
         )
+    }
+
+    /// Those of `paths` that the project maps into a service, as `$path` of a
+    /// Rojo project does.
+    fn mapped_into_a_service(&self, paths: &[&PathBuf]) -> HashSet<PathBuf> {
+        let Ok(loaded) = config::load_project(Some(Path::new(&self.context.project)), None) else {
+            return HashSet::new();
+        };
+        let is_mapped = |path: &&&PathBuf| {
+            !self.project.full_push.contains(**path)
+                && config::services_of_source(&loaded, path).is_ok_and(|into| !into.is_empty())
+        };
+        paths
+            .iter()
+            .filter(is_mapped)
+            .map(|path| (*path).clone())
+            .collect()
     }
 
     fn prepare_push(&mut self, guard: StudioChangeGuard) -> Result<PreparedPush> {
@@ -5589,8 +5619,16 @@ mod tests {
         pending.insert("game/src".into());
         blocked.insert(lost, None);
         assert_eq!(
-            paths_to_push(Path::new("game/src"), &pending, &blocked),
+            paths_to_push(Path::new("game/src"), &pending, &blocked, |_| HashSet::new(
+            )),
             [script("Lighting"), script("Teams")]
+        );
+        let mapped = PathBuf::from("game/lib/Kit.luau");
+        pending.insert(mapped.clone());
+        let into = |_: &[&PathBuf]| HashSet::from([mapped.clone()]);
+        assert_eq!(
+            paths_to_push(Path::new("game/src"), &pending, &blocked, into),
+            [mapped.clone(), script("Lighting"), script("Teams")]
         );
     }
 }

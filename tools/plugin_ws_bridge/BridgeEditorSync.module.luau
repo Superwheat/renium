@@ -8301,13 +8301,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return creator, owned
 	end
 
+	-- 0 for a link that names no package, as a project's files can hold one.
 	local function directPackageVersion(instance: Instance): number
 		local packageLink = instance:FindFirstChildWhichIsA("PackageLink")
 		if packageLink == nil then
 			error("Package root no longer contains a PackageLink")
 		end
 		local ok, version = readProperty(packageLink, "VersionNumber")
-		if not ok or type(version) ~= "number" or version <= 0 or version % 1 ~= 0 then
+		if not ok or type(version) ~= "number" or version < 0 or version % 1 ~= 0 then
 			error("PackageLink.VersionNumber is unavailable")
 		end
 		return version
@@ -8484,7 +8485,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			while instance ~= nil and instance ~= service and not passed[instance] do
 				passed[instance] = true
-				if hasDirectPackageLink(instance) then
+				local version = if hasDirectPackageLink(instance) then directPackageVersion(instance) else 0
+				if version > 0 then
 					local packageSegments, packageOrdinals = BridgeIdentity.getRefPathParts(instance)
 					if packageSegments == nil then
 						error("Package root has no stable Studio path")
@@ -8495,7 +8497,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						packages[#packages + 1] = {
 							pathSegments = packageSegments,
 							pathOrdinals = packageOrdinals,
-							expectedVersion = directPackageVersion(instance),
+							expectedVersion = version,
 							_key = key,
 							_link = instance:FindFirstChildWhichIsA("PackageLink"),
 						}

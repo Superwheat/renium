@@ -367,6 +367,7 @@ fn merge_sides(
 struct WithLostStores<'a> {
     baseline: std::borrow::Cow<'a, ProjectSnapshot>,
     files: ProjectSnapshot,
+    /// Those to ask about.
     lost: Vec<PathBuf>,
     /// The paths where these files are not as they are.
     given: HashSet<PathBuf>,
@@ -392,6 +393,7 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
     if lost.is_empty() {
         return Ok(None);
     }
+    let before_renium = is_from_before_renium(files);
     let mut baseline = std::borrow::Cow::Borrowed(baseline);
     for [from, to] in scripts_in_other_form(&baseline, &lost, &[sides.studio], false) {
         let entries = &mut baseline.to_mut().entries;
@@ -411,7 +413,8 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
     }
     let last = (baseline.entries.iter())
         .filter(|(_, entry)| !matches!(entry, SnapshotEntry::Directory))
-        .map(|(path, _)| path);
+        .map(|(path, _)| path)
+        .filter(|_| !before_renium);
     let mut given = gone_with_stores(&lost, last, &|path| files.contains_key(path))
         .cloned()
         .collect::<HashSet<_>>();
@@ -446,7 +449,7 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
     Ok(Some(WithLostStores {
         baseline,
         files,
-        lost,
+        lost: if before_renium { Vec::new() } else { lost },
         given,
     }))
 }
