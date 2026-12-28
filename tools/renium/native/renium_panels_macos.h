@@ -26,13 +26,6 @@ extern "C" bool ReniumStudioIsActive();
 
 namespace renium_panels
 {
-// What Studio's making of a task answers.
-struct Made
-{
-    void* task;
-    std::shared_ptr<void> other;
-};
-
 struct Panel
 {
     std::uint32_t kind;

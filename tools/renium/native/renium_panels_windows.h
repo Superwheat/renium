@@ -34,21 +34,21 @@ struct Panel
     Name file;
 };
 
-static void (*make)(void* queue, void** task, Name* name, Values* values) = nullptr;
+static Made* (*make)(void* queue, Made* made, Name* name, Values* values) = nullptr;
 static bool (*allows)(const Panel*, int) = nullptr;
 
-static void onMake(void* queue, void** task, Name* name, Values* values)
+static Made* onMake(void* queue, Made* made, Name* name, Values* values)
 {
     onTask(queue, *values);
-    make(queue, task, name, values);
+    return make(queue, made, name, values);
 }
 
 static void* makeTask(void* queue, Values values)
 {
-    void* task = nullptr;
+    Made made{};
     Name name;
-    make(queue, &task, &name, &values);
-    return task;
+    make(queue, &made, &name, &values);
+    return made.task;
 }
 
 static bool onAllows(const Panel* panel, int kind)
