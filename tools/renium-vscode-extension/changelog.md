@@ -45,6 +45,11 @@
 - **Lighter tests on macOS.** Tests that Renium starts now leave Studio's own panels out until someone uses that window, as on Windows and Linux.
 - **Many agents on one computer.** Renium's background process takes up to 512 commands at the same time (was 16, and it refused the rest). One agent's commands no longer ask the Studios of all the others whether they still answer, and pushes and pulls of different Studios no longer wait for one another.
 - **`rbx perf` records every frame of a busy server.** Studio lost most frames of a slow game, sometimes all of them. `--a --b` now also gives a verdict there and in the Edit window.
+- **What costs most, in one recording.** `rbx perf --variant NAME LUAU`, once for each variant, lets any number of them take turns in the running game and tells the CPU time, GPU time, slow frames, and draw calls of each beside the first, with the scopes and scripts behind the difference.
+- **What an effect costs after it began.** `rbx perf --since LUAU --every 5` runs it again and again and tells the frames of each half second after it. An average over the whole recording hides such a peak.
+- **What else can explain the numbers of `rbx perf`.** It names errors of the game, and other programs that took much of the processors or the graphics card meanwhile.
+- **Several recordings at once.** `rbx perf analyze A.gprx B.gprx --scope pets` gives a line for each.
+- **Kept checks with changes in Edit.** `rbx do` repeats what `rbx l --edit` steps changed before the test and undoes it afterwards. Before, a check left those steps out.
 - **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts. A Studio with `rbx fps unlock` no longer has a file rewritten five times a second.
 - **Errors of Roblox's own chat.** The one it writes at the start of some tests takes one line now and says that it is not the game's.
 
