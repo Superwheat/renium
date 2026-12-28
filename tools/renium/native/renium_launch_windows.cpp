@@ -8,7 +8,6 @@
 #include "renium_mesh_wait_windows.h"
 #include "renium_panels_windows.h"
 #include "renium_players_windows.h"
-#include "renium_settings_wait.h"
 #include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
 
@@ -846,7 +845,6 @@ static void startTest()
     const auto own = renium_players::parse(GetCommandLineW());
     renium_panels::start(renium_players::value(own, "-task"), renium_players::value(own, "-parentPid"));
     renium_mesh_wait::install();
-    renium_settings_wait::install();
 #endif
     renium_players::start();
 }
@@ -980,7 +978,6 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumFindPanels(
     {
         renium_panels::install();
         renium_mesh_wait::install();
-        renium_settings_wait::install();
     }
 #endif
     return CallNextHookEx(nullptr, code, wparam, lparam);
