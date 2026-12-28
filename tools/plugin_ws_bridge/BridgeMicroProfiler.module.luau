@@ -10,6 +10,10 @@ local FINISH_SECONDS = 5
 -- are waited for when they took this long together.
 local BEHIND = 8
 local LONG_MS = 300
+-- By default every thread logs into a small buffer of its own, in which a busy
+-- one overwrites its frames before they are recorded. Buffers of a size that was
+-- asked for go to the threads that need them.
+local BUFFERS_MB = 256
 
 function BridgeMicroProfiler.create(getService, clock, wait)
 	local serial = 0
@@ -48,13 +52,18 @@ function BridgeMicroProfiler.create(getService, clock, wait)
 		assert(size == HEADER + 1 and buffer.readu8(response, HEADER) == 1, `Studio's MicroProfiler refused command {command}`)
 	end
 
-	-- How many frames the recording that runs has, or nil.
+	-- How many frames the recording that runs has, and the number of the frame
+	-- that runs, or nil.
 	local function recording()
 		local status = send(10004, 1, 0)
-		return if buffer.readu32(status, HEADER) == 0 then nil else buffer.readu32(status, HEADER + 4)
+		if buffer.readu32(status, HEADER) == 0 then
+			return nil, nil
+		end
+		return buffer.readu32(status, HEADER + 4), buffer.readu32(status, HEADER + 8)
 	end
 
 	local function collect(on)
+		pcall(control, 70, 4, if on == 1 then BUFFERS_MB else 0)
 		control(10, 1, on)
 		control(20, 1, on)
 	end
@@ -66,7 +75,12 @@ function BridgeMicroProfiler.create(getService, clock, wait)
 		return if ok then bytes else 0
 	end
 
-	local api = { recorded = recording }
+	local api = {}
+
+	function api.frame()
+		local _, frame = recording()
+		return frame
+	end
 
 	function api.release()
 		if slot then
@@ -87,7 +101,9 @@ function BridgeMicroProfiler.create(getService, clock, wait)
 		end
 		assert(free, "all four MicroProfiler slots of this Studio are in use")
 		collect(1)
-		-- A profiler that never ran takes a frame before it can record.
+		-- The frame that makes the buffers is longer and is not measured. A profiler
+		-- that never ran cannot record before it.
+		wait()
 		local deadline = clock() + START_SECONDS
 		local ok, problem = pcall(control, 10006, 4, free)
 		while not ok and clock() < deadline do
