@@ -593,6 +593,22 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 
 #[cfg(not(target_os = "linux"))]
 fn find(pid: u32) -> Option<Session> {
+    static KNOWN: Mutex<BTreeMap<(u32, String), Session>> = Mutex::new(BTreeMap::new());
+    let process = (pid, crate::app::update::process_start_identity(pid)?);
+    let known = KNOWN.lock_recover().get(&process).cloned();
+    if let Some(known) = known.filter(|session| session.process().is_some()) {
+        return Some(known);
+    }
+    let found = look_for(pid)?;
+    let mut known = KNOWN.lock_recover();
+    known.retain(|(pid, _), _| crate::daemon::is_process_alive(*pid));
+    known.insert(process, found.clone());
+    Some(found)
+}
+
+/// Reads every session and lists the processes.
+#[cfg(not(target_os = "linux"))]
+fn look_for(pid: u32) -> Option<Session> {
     let sessions = sessions_in(&folder().ok()?)
         .chain(super::renium::windows())
         .filter_map(|session| Some((session.process()?, session)))

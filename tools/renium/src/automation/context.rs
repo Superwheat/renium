@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 
 use super::{BoundContext, Failure, State, StudioReopenTarget};
 pub(crate) use crate::app::context::Selection;
+#[cfg(not(windows))]
 use crate::editor::review::local_place_path_for_pid;
+#[cfg(windows)]
+use crate::editor::review::local_place_path_from_studio_title;
 use crate::project::experience::{
     AmbiguousExperiencePlace, ExperiencePlace, find_experience_root, resolve_experience_place,
 };
@@ -206,24 +209,23 @@ pub(super) fn client_local_file(
     let pid = bridge
         .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
         .ok()?;
-    match known_window(pid, &session_of(entry), known) {
-        Some(known) => known.file,
-        None => local_place_path_for_pid(pid),
-    }
+    let session = session_of(entry);
+    let shown = known_window(pid, &session, known).or_else(|| look_at_window(pid, session).ok());
+    shown?.file
 }
 
 /// What the window of a Studio showed when Studio last told.
 #[derive(Clone)]
 struct ShownWindow {
     session: String,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg(not(target_os = "linux"))]
     title: String,
     file: Option<PathBuf>,
     asked: Instant,
 }
 
-/// By process, on macOS alone: there Studio itself answers for its window,
-/// between two of its frames, and at times that takes 200 ms.
+/// By process. A look takes 2 to 200 ms, and a command looks at every Studio
+/// that is open.
 static SHOWN: Mutex<BTreeMap<u32, ShownWindow>> = Mutex::new(BTreeMap::new());
 
 /// The time in which the questions of one command get one answer.
@@ -241,27 +243,35 @@ fn session_of(client: &Value) -> String {
 /// knows what changed.
 fn known_window(pid: u32, session: &str, will_do: bool) -> Option<ShownWindow> {
     let mut shown = SHOWN.lock_recover();
+    // All of them together are asked no more often than one alone.
+    let one_look = ONE_LOOK * shown.len() as u32;
     let known = (shown.get_mut(&pid)).filter(|known| will_do && known.session == session)?;
-    if known.asked.elapsed() > ONE_LOOK {
+    if known.asked.elapsed() > one_look {
         known.asked = Instant::now();
         let session = known.session.clone();
-        std::thread::spawn(move || {
-            if let Ok(title) = crate::studio::input::studio_window_title(pid) {
-                keep_window(pid, session, title);
-            }
-        });
+        std::thread::spawn(move || look_at_window(pid, session));
     }
     Some(known.clone())
 }
 
-fn keep_window(pid: u32, session: String, title: String) {
+/// What the window of Studio `pid` shows now, for the next commands to know.
+fn look_at_window(pid: u32, session: String) -> Result<ShownWindow> {
+    #[cfg(not(target_os = "linux"))]
+    let title = crate::studio::input::studio_window_title(pid)?;
     let window = ShownWindow {
         session,
-        title,
+        #[cfg(windows)]
+        file: local_place_path_from_studio_title(&title),
+        #[cfg(not(windows))]
         file: local_place_path_for_pid(pid),
+        #[cfg(not(target_os = "linux"))]
+        title,
         asked: Instant::now(),
     };
-    SHOWN.lock_recover().insert(pid, window);
+    let mut shown = SHOWN.lock_recover();
+    shown.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+    shown.insert(pid, window.clone());
+    Ok(window)
 }
 
 /// The Studios `select` finds by what their windows are known to show, or by
@@ -355,7 +365,7 @@ fn studio_candidates(
     selector: &str,
     known: bool,
 ) -> std::result::Result<Vec<Value>, Failure> {
-    let clients = bridge.list_bridge_clients();
+    let clients = bridge.edit_clients();
     #[cfg(not(target_os = "linux"))]
     {
         let mut titles = std::collections::HashMap::new();
@@ -380,24 +390,21 @@ fn studio_candidates(
                     return Ok(Some(shown.title));
                 }
                 // One without a window that another home folder's Renium opened.
-                #[cfg(not(target_os = "linux"))]
                 if crate::studio::input::process_executable_path(pid).is_ok_and(|program| {
                     crate::studio::headless::is_foreign(&program.to_string_lossy(), pid)
                 }) {
                     return Ok(None);
                 }
-                let title = studio_window_title_with_retries(pid, || bridge.check_answers(runtime));
+                let shown = look_with_retries(pid, &session, || bridge.check_answers(runtime));
                 // The process can exit during the accessibility query too.
-                if title.is_err() && !crate::daemon::is_process_alive(pid) {
+                if shown.is_err() && !crate::daemon::is_process_alive(pid) {
                     return Ok(None);
                 }
-                let title = title?;
+                let title = shown?.title;
                 titles.insert(pid, title.clone());
-                #[cfg(target_os = "macos")]
-                keep_window(pid, session, title.clone());
                 Ok(Some(title))
             },
-            || bridge.list_bridge_clients(),
+            || bridge.edit_clients(),
         )
     }
     #[cfg(target_os = "linux")]
@@ -420,14 +427,15 @@ fn studio_candidates(
 /// the read is retried briefly before it counts as unavailable. One that does
 /// not answer its plugin's channel either hangs, and that is what is told.
 #[cfg(not(target_os = "linux"))]
-fn studio_window_title_with_retries(
+fn look_with_retries(
     pid: u32,
+    session: &str,
     check_answers: impl Fn() -> Result<()>,
-) -> Result<String> {
+) -> Result<ShownWindow> {
     let mut attempt = 0;
     loop {
-        let error = match crate::studio::input::studio_window_title(pid) {
-            Ok(title) => return Ok(title),
+        let error = match look_at_window(pid, session.to_owned()) {
+            Ok(shown) => return Ok(shown),
             Err(error) => error,
         };
         attempt += 1;
@@ -727,7 +735,7 @@ fn bind_with(
         let selected = match resolve_experience_place(&root, requested_place.as_deref()) {
             Ok(place) => place,
             Err(error) if requested_place.is_none() => {
-                let clients = bridge.map(BridgeServer::list_bridge_clients);
+                let clients = bridge.map(BridgeServer::edit_clients);
                 let mut connected = studio_candidates_from(&clients.unwrap_or_default(), "");
                 if let Some(runtime) = requested_runtime.as_deref() {
                     connected.retain(|entry| {
@@ -1008,7 +1016,7 @@ pub(super) fn resolve(
 ) -> std::result::Result<BoundContext, Failure> {
     let mut context = resolve_project(state, id)?;
     if let Some(runtime_id) = context.runtime_id.as_deref() {
-        let candidates = studio_candidates_from(&bridge.list_bridge_clients(), "");
+        let candidates = studio_candidates_from(&bridge.clients_of(runtime_id), "");
         if let Some(candidate) = candidates
             .iter()
             .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(runtime_id))
@@ -1225,15 +1233,16 @@ mod tests {
         };
         let shown = ShownWindow {
             session: client("one", "a.rbxl"),
+            #[cfg(not(target_os = "linux"))]
             title: "a.rbxl - Roblox Studio".into(),
             file: Some("a.rbxl".into()),
             asked: Instant::now(),
         };
         SHOWN.lock_recover().insert(u32::MAX, shown);
-        let title = |session: &str| Some(known_window(u32::MAX, session, true)?.title);
-        assert!(title(&client("one", "a.rbxl")).is_some());
-        assert_eq!(title(&client("another place", "a.rbxl")), None);
-        assert_eq!(title(&client("one", "saved as b.rbxl")), None);
+        let file = |session: &str| known_window(u32::MAX, session, true)?.file;
+        assert!(file(&client("one", "a.rbxl")).is_some());
+        assert_eq!(file(&client("another place", "a.rbxl")), None);
+        assert_eq!(file(&client("one", "saved as b.rbxl")), None);
 
         for (found, asked) in [
             (1, vec![true]),
@@ -1437,5 +1446,10 @@ mod tests {
         let found = studio_candidates(&bridge, "place-556", true).unwrap_or_default();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["runtimeId"], "two");
+        let (own, session) = (std::process::id(), session_of(&found[0]));
+        assert!(
+            known_window(own, &session, true).is_some(),
+            "the next command would look at the window again"
+        );
     }
 }
