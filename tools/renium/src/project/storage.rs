@@ -89,6 +89,7 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
             layout.mapped.push((source, store));
         }
     }
+    keep_stores_of_outer(&mut layout);
     // A command loads its project a dozen times, and searches it once.
     let known = layout_for_source(&layout.source).filter(|known| {
         (&known.project, &known.mapped) == (&layout.project, &layout.mapped)
@@ -105,6 +106,31 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
     layouts.retain(|_, previous| previous.project != layout.project);
     layouts.insert(path_key(&layout.source), layout);
     Ok(())
+}
+
+/// A folder that a project around this one maps has its store in it, where
+/// that project keeps it, unless this project alone has one of it.
+fn keep_stores_of_outer(layout: &mut StoreLayout) {
+    if layout.mapped.is_empty() || !super::config::is_mapped_from_around(&layout.loaded) {
+        return;
+    }
+    for (source, store) in &mut layout.mapped {
+        let held = source.join(SERVICE_SETTINGS_FILE_NAME);
+        if held.is_file() || !store.is_file() {
+            *store = held;
+        }
+    }
+}
+
+/// Whether a loaded project maps the folder of the project file at `path`.
+pub(crate) fn is_mapped_library(path: &Path) -> bool {
+    let path = absolutize_for_daemon(path);
+    LAYOUTS.get().is_some_and(|layouts| {
+        let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
+        layouts.values().any(|outer| {
+            path.starts_with(&outer.project) && super::config::maps_project(&outer.loaded, &path)
+        })
+    })
 }
 
 /// Whether `prepare` last took in this project file for the folder it is in.
@@ -523,11 +549,12 @@ fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
             olds.push(store_file(&layout.project.join("instances"), name));
         }
         for old in olds {
-            if old.is_file() && old != *store && !moves.iter().any(|(path, _)| path == &old) {
+            if old.is_file() && !moves.iter().any(|(path, _)| path == &old) {
                 moves.push((old, store.clone()));
             }
         }
     }
+    moves.retain(|(old, new)| old != new);
     if moves.is_empty() {
         return Ok(());
     }
@@ -594,7 +621,7 @@ mod tests {
     };
     use crate::system::files::OnDrop;
     use clap::Parser;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn fixture() -> Result<PathBuf> {
         let root = crate::tests::support::temp_dir("storage");
@@ -752,6 +779,64 @@ mod tests {
             );
         }
         assert!(!root.join("instances/ServerStorage.renium").exists());
+        Ok(())
+    }
+
+    /// A library with a project file of its own keeps its stores where the
+    /// project around it has them, whichever of the two is loaded first.
+    #[test]
+    fn a_library_loaded_alone_leaves_the_stores_of_the_project_around_it() -> Result<()> {
+        let root = fixture()?;
+        let _cleanup = OnDrop::new(|| {
+            forget(&root);
+            let _ = fs::remove_dir_all(&root);
+        });
+        let library = root.join("src/lib");
+        let write = |file: &Path, text: Value| fs::write(file, text.to_string());
+        fs::create_dir_all(library.join("src/Sub"))?;
+        write(
+            &library.join("default.project.json"),
+            json!({"name": "Lib", "tree": {"$path": "src", "Below": {"$path": "src/Sub"}}}),
+        )?;
+        let project = root.join("renium.project.jsonc");
+        let maps = |lib: &str| json!({"schemaVersion": 1, "mounts": [{"source": lib, "target": "ReplicatedStorage.Lib"}]});
+        let stores = ["src", "src/Sub"].map(|folder| library.join(folder));
+        let stores = stores.map(|folder| (folder.join(SERVICE_SETTINGS_FILE_NAME), folder));
+        let alone = || config::load_project(None, Some(&stores[0].1));
+        for lib in ["src/lib", "src/lib/default.project.json"] {
+            write(&project, maps(lib))?;
+            for outer_first in [false, true] {
+                forget(&root);
+                for (store, _) in &stores {
+                    fs::write(store, "held")?;
+                }
+                // Its files belong to the project a command runs for.
+                if outer_first {
+                    config::load_project(Some(&project), None)?;
+                    assert_eq!(alone()?.root, root);
+                }
+                assert_eq!(config::load_project(None, Some(&library))?.root, library);
+                for (store, folder) in &stores {
+                    assert_eq!(fs::read(store)?, b"held", "{lib} {outer_first}");
+                    assert_eq!(settings_path(folder).as_ref(), Some(store));
+                }
+                assert!(!library.join("instances").exists());
+            }
+        }
+        // One that no project maps keeps its stores itself.
+        write(&project, maps("src/other"))?;
+        forget(&root);
+        alone()?;
+        assert!(stores.iter().all(|(store, _)| !store.exists()));
+        let own = stores.map(|(_, folder)| settings_path(&folder));
+        write(&project, maps("src/lib"))?;
+        config::load_project(Some(&project), None)?;
+        config::load_project(None, Some(&library))?;
+        for (path, folder) in own.iter().zip(["src", "src/Sub"]) {
+            let path = path.as_ref().context("The library maps the folder")?;
+            assert!(path.starts_with(library.join("instances")) && path.is_file());
+            assert_eq!(settings_path(&library.join(folder)).as_ref(), Some(path));
+        }
         Ok(())
     }
 

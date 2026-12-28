@@ -1,6 +1,7 @@
 local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local BridgeRun = require(script.Parent.BridgeRun)
+local BridgeGaze = require(script.Parent.BridgeGaze)
 local BridgeNews = require(script.Parent.BridgeNews)
 local BridgePace = require(script.Parent.BridgePace)
 local BridgeParallel = require(script.Parent.BridgeParallel)
@@ -27,6 +28,8 @@ local MOUSE_RAY_STUDS = 10000
 local MOUSE_HOLD_STEP = "ReniumMouseHold"
 local MENU_WAY = "`inp dismiss` closes it, in a Studio with a window on a Mac only Escape there"
 local AIM_GRID = 8
+local LOOK_SECONDS = 1.5
+local OVER_THE_HEAD = 0.18
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
 local CORE_GUI_ACKNOWLEDGE_LABELS = { "ok", "okay", "got it", "done" }
@@ -54,6 +57,9 @@ local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "
 local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
 -- The part of the screen from which on an element counts as covering it.
 local COVER_SHARE = 0.9
+-- A loading screen has fewer elements than a game that is drawn on the
+-- interface, which stays.
+local DRAWN_GAME = 50
 local HUD_WORDS = { "gui", "frame", "screen", "main", "game", "player" }
 local ENGINE_NAMES = {
 	"SeatWeld",
@@ -1701,7 +1707,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				elseif covered == nil and hiding then
 					local path = guiOrdinalPath(playerGui, hit)
 					covered, cover = `{path} covers the screen`, hit
-					bare = #reachable(shown, layerOf(hit), 1) == 0
+					bare = #hit:QueryDescendants("GuiObject") < DRAWN_GAME and #reachable(shown, layerOf(hit), 1) == 0
 					if bare then
 						covered ..= `; \`rbx wait -p 1 'not {path}'\` waits for the end of it`
 						break
@@ -3873,6 +3879,72 @@ updateMouse()
 					and sharedMouse.UserInputState ~= Enum.UserInputState.End
 			end)
 		end
+		-- What a walk and a look need to turn the view.
+		local hand = { take = takeMouse, turnBy = turnBy, letGo = endMouseHold }
+		function hand.key(down: boolean, keyCode)
+			if pcall(virtualInput.SendKey, virtualInput, down, keyCode, false) then
+				heldKeys[keyCode] = if down then true else nil
+			end
+		end
+		function hand.tell(message: string)
+			news.add("player", { message = message })
+		end
+		-- Rests the view on a target and says what it shows then.
+		function hand.look(target, walking): string?
+			local gaze = walking or BridgeGaze.create(hand)
+			local isPoint = typeof(target) == "Vector3"
+			local gui = not isPoint and target:IsA("GuiObject")
+			local layer = if gui then layerOf(target) else nil
+			gaze.follow(function(camera)
+				local spot = target
+				if gui then
+					local center, _, depth = guiPlace(target, canvasOf(layer))
+					local cutout = viewportCutout()
+					if depth > 0 then
+						return camera:ViewportPointToRay(center.X - cutout.X, center.Y - cutout.Y).Direction
+					end
+					spot = worldBox(layer.Adornee or layer.Parent).Position
+				elseif not isPoint then
+					spot = BridgeGaze.middleOf(target)
+				end
+				local toward = spot - BridgeGaze.pivot(camera)
+				-- From behind, one looks over the head of one's character.
+				if camera.CameraType ~= Enum.CameraType.Scriptable and not mouseHeld() and not BridgeGaze.isFirstPerson(camera) then
+					toward -= Vector3.new(0, toward.Magnitude * OVER_THE_HEAD, 0)
+				end
+				return toward
+			end, 0.16)
+			gaze.settle(LOOK_SECONDS, function()
+				RunService.Heartbeat:Wait()
+				assertOperationOwnership(operationGeneration)
+			end)
+			local camera = workspace.CurrentCamera
+			local held = gaze.isHeld()
+			gaze.stop()
+			if not isPoint and not target:IsDescendantOf(game) then
+				return nil
+			end
+			local middle = if mouseHeld() or camera.CameraType == Enum.CameraType.Scriptable or BridgeGaze.isFirstPerson(camera) then viewportCenter() else nil
+			local aim = if isPoint then {} elseif gui then aimAtGui(target, middle) else aimAtWorld(target, middle, true)
+			if aim.position and (middle == nil or aim.position == middle) then
+				return `on {pathOf(target)}`
+			elseif aim.problem and aim.position == nil and not (held and aim.center == nil) then
+				return aim.problem
+			end
+			local under = underPointer(middle or viewportCenter())
+			local seen = under.gui or under.part
+			local sign = if under.gui then layerOf(under.gui) else nil
+			local bearer = if sign and standsInWorld(sign) then sign.Adornee or sign.Parent else nil
+			-- A prompt or a name over the target is part of it.
+			if bearer and not isPoint and (bearer == target or bearer:IsDescendantOf(target)) then
+				return `on {pathOf(target)}`
+			end
+			local on = `on {if seen then pathOf(seen) else "nothing"}`
+			if held then
+				return `the game moves the camera itself and takes no mouse now: its middle is {on}`
+			end
+			return if isPoint then on else `its middle is {on}, not on {pathOf(target)}`
+		end
 		-- While the game holds the mouse, the engine takes only how far it went.
 		-- Returns whether it did.
 		local function sendMousePosition(position, from: Vector2?): boolean
@@ -4824,7 +4896,7 @@ updateMouse()
 			end
 			finishCoreGui(report)
 		end
-		local skipped = {}
+		local skipped, walks, looks = {}, {}, {}
 		local step
 		local ok, result = xpcall(function()
 			local hotbarSlot, native, submittedBy
@@ -4974,6 +5046,40 @@ updateMouse()
 					end
 				elseif actionType == "release" then
 					releaseHeldInput()
+				elseif actionType == "go" then
+					local walked = api.walk(action.walk, hand)
+					if not walked.ok then
+						local refusal = refuse(action, walked.error)
+						refusal.absent = walked.absent
+						if walked.absent and action.step and workspace.StreamingEnabled then
+							refusal.error ..= "; if only the server has it, `rbx go` finds it"
+						end
+						return refusal
+					end
+					walked.step = action.step
+					table.insert(walks, walked)
+					pointerSentThisFrame = false
+				elseif actionType == "look" then
+					local target, found
+					if action.at then
+						local x, y, z = table.unpack(action.at)
+						target = if z then Vector3.new(x, y, z) else api.ground(x, y)
+						if target == nil then
+							return refuse(action, `There is no ground at {x},{y}`)
+						end
+					else
+						target, found = findTarget(action)
+					end
+					if target == nil then
+						return refuse(action, found.error)
+					elseif typeof(target) == "Instance" and target:IsA("GuiObject") and not standsInWorld(layerOf(target)) then
+						return refuse(action, `{pathOf(target)} is on the screen, not in the world; \`move\` puts the pointer on it`)
+					end
+					if found then
+						noteNearest(action, target, found)
+					end
+					table.insert(looks, { step = action.step, view = hand.look(target) })
+					pointerSentThisFrame = false
 				elseif actionType == "dismiss" and (action.sent or GuiService.MenuIsOpen) then
 					native = closeRobloxMenu(action.sent)
 				elseif actionType == "dismiss" or actionType == "press" then
@@ -5168,6 +5274,8 @@ updateMouse()
 				hits = if #hits > 0 then hits else nil,
 				matches = if #matches > 0 then matches else nil,
 				skipped = if #skipped > 0 then skipped else nil,
+				walks = if #walks > 0 then walks else nil,
+				looks = if #looks > 0 then looks else nil,
 				profile = if finishProfile then finishProfile() else nil,
 				actionUnixMs = actionUnixMs,
 				verifiedClicks = verifiedClicks,
@@ -5221,6 +5329,11 @@ updateMouse()
 			end
 		end
 		return result
+	end
+
+	function api.walkCharacter(params)
+		local result = api.sendVirtualInput({ actions = { { type = "go", walk = params } } })
+		return if result.ok then result.walks[1] else result
 	end
 
 	function api.getConsoleOutput(params)

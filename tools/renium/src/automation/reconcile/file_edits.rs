@@ -25,7 +25,7 @@ pub(super) struct MergedEdits {
     merged: ProjectSnapshot,
     changes: MergeChanges,
     /// The changes `merged` makes in Studio's stores, where they were compared.
-    pub(super) prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
+    prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
     unsent: Vec<PathBuf>,
     own: PathMap<String>,
     undecided: Vec<PathBuf>,
@@ -757,6 +757,15 @@ pub(super) fn edits_over_studio(
 }
 
 impl FileEdits {
+    /// Has the stores with one of the `patches` compared anew: what was
+    /// prepared beside it lacks its values.
+    pub(super) fn beside(mut self, patches: &super::push_flow::BulkPatches) -> Self {
+        if let Self::Merged(edits) = &mut self {
+            (edits.prepared).retain(|path, _| !patches.contains_key(path));
+        }
+        self
+    }
+
     /// Sends the edits and answers, with the push's summary, what Studio holds
     /// after it where the push says so.
     pub(super) fn push(

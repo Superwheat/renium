@@ -595,7 +595,7 @@ fn copies_beside<'a>(
                 path: PathBuf::new(),
                 kind: UnheldKind::Changed,
                 note: Some(format!(
-                    "Studio has {} {count} times, and {} goes into the first. Give each copy a name of its own to have it in the files too.",
+                    "Studio has {} {count} times, and {} goes into the first. Give each copy a name of its own to have it in the files too, or delete it in Studio.",
                     target.join("."),
                     path_slash(source.strip_prefix(&loaded.root).unwrap_or(source))
                 )),
@@ -650,23 +650,26 @@ fn settle_owners(
             continue;
         }
         let files = files_of(&owner.source);
+        // Its store holds the rest of what the files give there.
+        let store = service_settings_path(files);
+        let store = Some(store).filter(|store| store.is_file());
+        let mut lacks = |kind, note| {
+            let paths = std::iter::once(files.to_path_buf()).chain(store.clone());
+            plan.unheld
+                .extend(paths.zip([note, None]).map(|(path, note)| Unheld {
+                    service: service.to_string(),
+                    path,
+                    kind,
+                    note,
+                }));
+        };
         if last_sync.is_some_and(|last| !last.held_below(&loaded.root, files)) {
-            plan.unheld.push(Unheld {
-                service: service.to_string(),
-                path: files.to_path_buf(),
-                kind: UnheldKind::Unsent,
-                note: None,
-            });
+            lacks(UnheldKind::Unsent, None);
             studio.unsent.push(owner.target);
             continue;
         }
         if (studio.lost.iter()).any(|lost| owner.target.starts_with(lost)) {
-            plan.unheld.push(Unheld {
-                service: service.to_string(),
-                path: owner.source,
-                kind: UnheldKind::Gone,
-                note: None,
-            });
+            lacks(UnheldKind::Gone, None);
             continue;
         }
         let gone = |depth: &usize| {
@@ -691,12 +694,7 @@ fn settle_owners(
             ),
         };
         studio.lost.push(lost);
-        plan.unheld.push(Unheld {
-            service: service.to_string(),
-            path: owner.source,
-            kind: UnheldKind::Gone,
-            note: Some(note),
-        });
+        lacks(UnheldKind::Gone, Some(note));
     }
     *owners = kept;
     Ok(elsewhere)
@@ -1122,6 +1120,21 @@ pub(crate) fn projected_settings_writes(
     Ok(stores)
 }
 
+/// The stores of the service `document` where the project maps the instance at
+/// `target` to one of its own: the service's, and that one.
+#[cfg(test)]
+pub(crate) fn parts_of_mapped(
+    mut document: SettingsBytecode,
+    target: &[String],
+) -> Result<[SettingsBytecode; 2]> {
+    canonicalize_projection_references(&mut document)?;
+    let mapped = [ProjectTarget::from_parts(target.to_vec(), Vec::new())];
+    Ok([
+        extract_projection_document(&document, &target[..1], &mapped, None)?,
+        extract_projection_document(&document, target, &[], None)?,
+    ])
+}
+
 /// What one source of the project holds of a composed service.
 struct ReversePart {
     place: ProjectPlace,
@@ -1276,7 +1289,7 @@ fn plan_composed_services(
     if let UnkeptValues::Known(known) = unkept {
         for (service, document) in &mut documents {
             if let Some(made) = made.services.documents.get(service) {
-                known.give(std::slice::from_ref(service), (made, &|| None), document);
+                known.give(std::slice::from_ref(service), (made, None), document);
             }
         }
         known.save()?;
@@ -1299,13 +1312,10 @@ fn plan_composed_services(
     let places = lookups(&made.services);
     let mut apart = copies_beside(loaded, makes, &places, &studio, plan);
     let composed = (&made.services, &places, last_sync);
-    apart.extend(settle_owners(
-        loaded,
-        &mut owners,
-        composed,
-        &mut studio,
-        plan,
-    )?);
+    let elsewhere = settle_owners(loaded, &mut owners, composed, &mut studio, plan)?;
+    if !matches!(unkept, UnkeptValues::Replaced) {
+        apart.extend(elsewhere);
+    }
     drop(places);
     tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
     let found = match unkept {

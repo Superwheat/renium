@@ -13,7 +13,7 @@ use super::{
     MAX_KEY_HOLD_MS, VirtualInputFailure, add_screen, call_execute_luau, ensure_luau_ok_in_context,
     ensure_plugin_api_ok, frames, input_target, merge_virtual_input_results, note_system_ui, pause,
     put_returned, read_screen, samples, send_virtual_input, virtual_wait_actions,
-    wait_for_player_bridge,
+    wait_for_player_bridge, walk_target,
 };
 #[cfg(windows)]
 use super::{client_viewport_size, input_delta, os_input_preferred, resolve_player_window};
@@ -142,6 +142,8 @@ enum InputActionKind {
     Touch,
     TouchMove,
     TouchUp,
+    Go,
+    Look,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -332,6 +334,32 @@ fn touch_command(action: &InputAction) -> Result<Value> {
     Ok(command)
 }
 
+/// How long a walk may take that names no time of its own.
+const DEFAULT_WALK_MS: u64 = 60_000;
+const MAX_WALK_MS: u64 = 300_000;
+
+/// The player's way to a target, or its view turned to one.
+fn body_command(action: &InputAction) -> Result<Value> {
+    let path = action.path.as_deref().filter(|path| !path.is_empty());
+    let target = walk_target(path.context("go and look need a PATH or X,Y,Z")?);
+    if matches!(action.action, InputActionKind::Look) {
+        return Ok(match target.is_array() {
+            true => json!({ "type": "look", "at": target }),
+            false => json!({ "type": "look", "path": target }),
+        });
+    }
+    let ms = action.ms.unwrap_or(DEFAULT_WALK_MS);
+    if ms > MAX_WALK_MS {
+        bail!("go takes up to 300 s here; `rbx go -t SECONDS` walks for longer");
+    }
+    let walk = json!({
+        "targets": [target],
+        "timeout": ms as f64 / 1000.,
+        "speedMultiplier": 1,
+    });
+    Ok(json!({ "type": "go", "ms": ms, "walk": walk }))
+}
+
 /// The plugin commands of one action. A click on a path, and the click that
 /// focuses a key or text action's path, is the plugin's verified click.
 fn action_commands(action: &InputAction) -> Result<Vec<Value>> {
@@ -386,6 +414,7 @@ fn action_commands(action: &InputAction) -> Result<Vec<Value>> {
         InputActionKind::Touch | InputActionKind::TouchMove | InputActionKind::TouchUp => {
             vec![touch_command(action)?]
         }
+        InputActionKind::Go | InputActionKind::Look => vec![body_command(action)?],
         InputActionKind::Stick | InputActionKind::Trigger => {
             bail!("Gamepad axis actions must run on the virtual gamepad path");
         }
@@ -482,6 +511,8 @@ fn action_label(action: &InputAction) -> String {
         InputActionKind::Touch => "touch",
         InputActionKind::TouchMove => "touch-move",
         InputActionKind::TouchUp => "touch-up",
+        InputActionKind::Go => "go",
+        InputActionKind::Look => "look",
         _ => "key",
     };
     let target = action
@@ -1870,7 +1901,10 @@ fn prefers_window(request: &InputRequest) -> bool {
 fn needs_window(action: &InputAction) -> bool {
     !matches!(
         action.action,
-        InputActionKind::Wait | InputActionKind::WaitFor
+        InputActionKind::Wait
+            | InputActionKind::WaitFor
+            | InputActionKind::Go
+            | InputActionKind::Look
     ) && verified_click_command(action).is_none()
 }
 
@@ -2057,7 +2091,9 @@ fn os_input_result_at(
             | InputActionKind::Press
             | InputActionKind::Touch
             | InputActionKind::TouchMove
-            | InputActionKind::TouchUp => {
+            | InputActionKind::TouchUp
+            | InputActionKind::Go
+            | InputActionKind::Look => {
                 *sent = true;
                 let response = send_virtual_input(bridge, player, action_commands(action)?)?;
                 core_gui = response.get("coreGui").cloned().or(core_gui);
@@ -2175,6 +2211,8 @@ fn virtual_input_result_at(
         "matches",
         "skipped",
         "hits",
+        "walks",
+        "looks",
         "profile",
         "actionUnixMs",
         "coreGui",
@@ -2467,6 +2505,44 @@ mod tests {
         );
         assert_eq!(commands[0]["holdMs"], 80);
         assert_eq!(commands[5]["toPath"], "Workspace.Crate");
+    }
+
+    #[test]
+    fn a_walk_and_a_look_take_a_path_or_a_point() {
+        let read = |action: Value| {
+            virtual_input_commands(&[serde_json::from_value(action).unwrap()], 2, true)
+        };
+        let walk = |targets: Value, ms: u64| {
+            json!([{
+                "type": "go",
+                "ms": ms,
+                "walk": { "targets": targets, "timeout": ms as f64 / 1000., "speedMultiplier": 1 },
+                "step": 3,
+            }])
+        };
+        for (action, wanted) in [
+            (
+                json!({ "action": "go", "path": "Workspace.Counter" }),
+                walk(json!(["Workspace.Counter"]), 60_000),
+            ),
+            (
+                json!({ "action": "go", "path": "10,2,-5", "ms": 90_000 }),
+                walk(json!([[10., 2., -5.]]), 90_000),
+            ),
+            (
+                json!({ "action": "look", "path": "Workspace.Sign" }),
+                json!([{ "type": "look", "path": "Workspace.Sign", "step": 3 }]),
+            ),
+            (
+                json!({ "action": "look", "path": "1,2,3" }),
+                json!([{ "type": "look", "at": [1., 2., 3.], "step": 3 }]),
+            ),
+        ] {
+            assert_eq!(json!(read(action).unwrap()), wanted);
+        }
+        let refusal = read(json!({ "action": "go", "path": "Workspace.Gate", "ms": 400_000 }));
+        assert!(refusal.unwrap_err().to_string().contains("rbx go -t"));
+        assert!(read(json!({ "action": "look" })).is_err());
     }
 
     #[test]

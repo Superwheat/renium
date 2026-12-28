@@ -363,6 +363,31 @@ fn holds_in_full(
         })
 }
 
+/// Whether Studio's row and the files' are one in everything the
+/// verification compares, so that Studio holds what the push asked whatever
+/// the copy from before it says.
+fn holds_the_same(
+    desired: &SettingsBytecode,
+    observed: &SettingsBytecode,
+    (index, place): (usize, usize),
+) -> bool {
+    let (wanted, held) = (&desired.instances[index], &observed.instances[place]);
+    let same = |values: [&Map<String, Value>; 2], skipped: &dyn Fn(&str) -> bool| {
+        (values[0].keys().chain(values[1].keys()))
+            .all(|name| values[0].get(name) == values[1].get(name) || skipped(name))
+    };
+    wanted.name == held.name
+        && wanted.class_name == held.class_name
+        && settings_parent_id(desired, index) == settings_parent_id(observed, place)
+        && same([&wanted.properties, &held.properties], &|name| {
+            verification_skips_property(wanted, name, &wanted.properties)
+        })
+        && same(
+            [&wanted.attributes, &held.attributes],
+            &crate::settings::equivalence::is_engine_managed_attribute,
+        )
+}
+
 /// The first of `pairs`, in the order of the copy from before the push and
 /// then of the files, that does not hold what the push asked of it.
 fn first_mismatch(
@@ -426,6 +451,9 @@ fn unlike(
         } else if !holds_in_full(pass, &desired.document, &mut observed.document, pair) {
             return Ok(Verdict::Untold);
         }
+    }
+    if !matches!(before, Before::Stored(_, Some(_))) {
+        plain.retain(|pair| !holds_the_same(&desired.document, &observed.document, *pair));
     }
     if plain.is_empty() {
         return Ok(Verdict::Held(None));
@@ -1024,6 +1052,70 @@ mod tests {
         .expect("handled by rows");
         assert_eq!(verified.mismatch, None);
         assert!(verified.accepted.is_some());
+    }
+
+    #[test]
+    fn a_row_studio_holds_as_the_files_needs_no_copy_from_before() {
+        use crate::settings::bytecode::encode_settings_bytecode;
+        let copy = |prefix: &str, values: &[(&str, Value)]| {
+            let row = |id: &str, name: &str, class: &str, parent| {
+                SettingsBytecodeInstance::new(
+                    format!("{prefix}-{id}"),
+                    name.into(),
+                    class.into(),
+                    parent,
+                )
+            };
+            let mut instances = vec![
+                row("root", "Workspace", "Workspace", None),
+                row("one", "One", "Part", Some(0)),
+                row("two", "Two", "Part", Some(0)),
+            ];
+            for (name, value) in values {
+                (instances[2].properties).insert((*name).into(), value.clone());
+            }
+            encode_settings_bytecode(&SettingsBytecode {
+                version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
+                instances,
+            })
+            .expect("encode")
+        };
+        let desired = copy("d", &[("Transparency", json!(0.25))]);
+        let verified = |before: &[u8], observed: &[(&str, Value)]| {
+            verified_by_rows(
+                Path::new("instances/Workspace.renium"),
+                None,
+                Some(before),
+                &desired,
+                &copy("o", observed),
+                Verification::default(),
+            )
+            .expect("verify by rows")
+            .map(|verified| verified.mismatch)
+        };
+        let (transparency, guid) = (
+            ("Transparency", json!(0.25)),
+            ("HistoryId", json!("00000000000000000000000000000001")),
+        );
+        let reflectance = ("Reflectance", json!(0.5));
+        assert_eq!(
+            verified(b"unread", &[transparency.clone(), guid.clone()]),
+            Some(None)
+        );
+        assert_eq!(
+            verified(
+                b"unread",
+                &[transparency.clone(), guid.clone(), reflectance.clone()]
+            ),
+            None,
+            "a value the files lack is told by the copy from before"
+        );
+        let before = copy("b", &[transparency.clone(), reflectance.clone()]);
+        let kept = verified(&before, &[transparency, guid, reflectance]);
+        assert!(
+            (kept.flatten()).is_some_and(|mismatch| mismatch.contains("Reflectance")),
+            "Studio still holds what the push removed"
+        );
     }
 
     #[test]

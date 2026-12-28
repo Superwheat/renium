@@ -309,10 +309,11 @@ pub(super) fn described_changes(
     apply_snapshot_paths(root, described, held)?;
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
     let new = new_folders(stage, held, (described, &services));
+    let lacked = stage.lacked_by(held);
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
     }
-    let held = config::composed_services(root, &services, &stage.not_sent_yet());
+    let held = config::composed_services(root, &services, &lacked);
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
     }
@@ -469,7 +470,7 @@ pub(crate) fn redirect_staged_settings_writes(
         };
         write.path = destination;
         write.expected_hash = expected_hash;
-        let store = SnapshotEntry::file(write.store_bytes()?.into_owned());
+        let store = SnapshotEntry::file(write.store_bytes()?.to_vec());
         if expected_project.is_some_and(|project| project.entries.get(&relative) == Some(&store)) {
             continue;
         }

@@ -28,6 +28,7 @@ use crate::rbx::encode::{
     rbx_property_descriptor,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
+use crate::roblox::services::values_of_new_service;
 use crate::snapshot::refs::{
     remap_and_stabilize_record_references, remap_record_reference_ids, stabilize_record_references,
     store_service,
@@ -9789,6 +9790,21 @@ pub(crate) fn reflection_default_settings_value(
     )
 }
 
+/// Whether Studio gives this value to a service that a place file lacks.
+pub(crate) fn is_value_of_new_service(class_name: &str, name: &str, value: &Value) -> bool {
+    let Ok(database) = rbx_reflection_database::get() else {
+        return false;
+    };
+    (values_of_new_service(class_name).iter())
+        .filter(|(given, _)| *given == name)
+        .filter_map(|(_, given)| {
+            let descriptor = rbx_model_property_descriptor(database, class_name, name);
+            let refs = BytecodeModelImportRefs::default();
+            rbx_variant_to_settings_json(given, descriptor, database, &refs)
+        })
+        .any(|given| reconciliation_values_equal(value, &given, false))
+}
+
 pub(crate) fn reconciliation_property_is_metadata(name: &str, value: &Value) -> bool {
     // Copies receive engine-owned identities/history; these are not write targets.
     // Keep the captured fields on disk. Structural IDs and Ref targets are compared
@@ -10015,11 +10031,14 @@ pub(crate) fn reconciliation_property_value_is_default(
 
 /// Whether the instance has no value that a new one of its class lacks.
 pub(crate) fn is_as_new(instance: &SettingsBytecodeInstance) -> bool {
+    let database = rbx_reflection_database::get().ok();
+    let class = instance.class_name.as_str();
     instance.attributes.is_empty()
         && (instance.properties.iter()).all(|(name, value)| {
-            reconciliation_property_is_metadata(name, value)
-                || reconciliation_property_is_derived(name)
-                || reconciliation_property_value_is_default(&instance.class_name, name, value)
+            !reconciliation_property_compares(database, class, name, value, true, false)
+                || reconciliation_property_value_is_default(class, name, value)
+                || is_value_of_new_service(class, name, value)
+                || (class, name.as_str()) == ("Workspace", "CurrentCamera")
         })
 }
 

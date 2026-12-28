@@ -432,8 +432,9 @@ fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Resul
     Ok(())
 }
 
-/// Takes a push into Studio as the plugin does: the stores it sends whole,
-/// and else the instances it creates, replaces and deletes, and the sources.
+/// Takes a push into Studio as the plugin does: the instances its plan names in
+/// the stores it sends whole, and else those it creates, replaces and deletes,
+/// and the sources.
 fn take_push(
     scopes: &BTreeMap<String, [PathBuf; 2]>,
     studio: &mut Tree,
@@ -452,7 +453,7 @@ fn take_push(
     for write in &changes.settings_writes {
         written.insert(
             write.path.clone(),
-            decode_settings_bytecode(&write.store_bytes()?)?,
+            decode_settings_bytecode(write.store_bytes()?)?,
         );
     }
     let sources = (changes.source_changes.iter())
@@ -467,6 +468,19 @@ fn take_push(
         .flat_map(|change| (change.instances.iter()).map(|row| (&change.service, row)))
         .collect::<Vec<_>>();
     let before = studio.clone();
+    let named = (input.plan.target_settings_ids.iter().cloned())
+        .chain(
+            (input.plan.property_removals.iter())
+                .chain(&input.plan.extra_property_changes)
+                .filter_map(|change| {
+                    Some(format!(
+                        "{}/{}",
+                        change.service,
+                        change.settings_id.as_ref()?
+                    ))
+                }),
+        )
+        .collect::<HashSet<_>>();
     for (service, row) in deleted {
         let held = held_in(studio, service, &row.settings_id);
         if let Some(id) = held.or_else(|| instance_at(studio, &row.path_segments).cloned()) {
@@ -503,6 +517,7 @@ fn take_push(
         if let Some(row) = refused {
             bail!("{FOLDER_ONLY} is not a property of {}", row.class_name);
         }
+        let is_whole = whole(service, store);
         let mut place = |row: usize| {
             let instance = &document.instances[row];
             let id = &instance.settings_id;
@@ -532,9 +547,16 @@ fn take_push(
                     });
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
+            let is_named = !is_whole
+                || input.plan.initial_native_services.contains(service)
+                || named.contains(&format!("{service}/{}", instance.settings_id));
+            if let Some(held) = before.nodes.get(&id).filter(|_| !is_named) {
+                node.value.clone_from(&held.value);
+                node.attributes.clone_from(&held.attributes);
+            }
             studio.nodes.insert(id, node);
         };
-        if whole(service, store) {
+        if is_whole {
             (0..document.instances.len()).for_each(place);
             continue;
         }
@@ -600,7 +622,7 @@ fn take_push(
     )?;
     for write in &changes.settings_writes {
         if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
-            crate::system::files::atomic_write_file(&write.path, &write.store_bytes()?)?;
+            crate::system::files::atomic_write_file(&write.path, write.store_bytes()?)?;
         }
     }
     Ok(generated)
@@ -1860,12 +1882,18 @@ impl<'a> Day<'a> {
                     "pl{of_one}{}",
                     if replaces { " --replace-local" } else { "" }
                 ));
-                if self.rng.below(2) == 0 {
+                let sourcemap = self.root.join("sourcemap.json");
+                let anew = self.rng.below(2) == 0;
+                if anew {
+                    // Another program makes it anew, or knows nothing of the files.
                     crate::project::sourcemap::generate_project_sourcemap(&self.root)?;
-                    let made = fs::read(self.root.join("sourcemap.json"))?;
-                    super::super::sourcemap_made_anew(&self.root, &made);
+                    let mut made: Value = serde_json::from_slice(&fs::read(&sourcemap)?)?;
+                    if kind.is_multiple_of(2) {
+                        made["children"] = json!([]);
+                    }
+                    fs::write(&sourcemap, serde_json::to_string_pretty(&made)?)?;
                 }
-                let exports = EXPORTS.with(Cell::get);
+                let (exports, captures) = (EXPORTS.with(Cell::get), capture_requests());
                 let (answer, _) = crate::automation::runtime::pull_into_files(
                     self.context,
                     &json!({"replaceLocal": replaces, "services": one.into_iter().collect::<Vec<_>>()}),
@@ -1876,6 +1904,19 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
+                    // A capture of this model brings no sourcemap, and one with
+                    // what Studio moved tells of no edit beside it.
+                    if anew && captures == capture_requests() && !(unsent && wrote) {
+                        let left = fs::read(&sourcemap)?;
+                        let made = crate::project::sourcemap::follow_the_files(&self.root)?;
+                        let made = made.context("the files make no sourcemap")?;
+                        let [left, made] = [left, made]
+                            .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
+                        anyhow::ensure!(
+                            left == made,
+                            "pl left another sourcemap: {left}\nand not {made}"
+                        );
+                    }
                     for (count, reached) in WITHOUT_A_CAPTURE.iter().zip([unsent, !unsent, wrote]) {
                         count.fetch_add(reached.into(), std::sync::atomic::Ordering::Relaxed);
                     }

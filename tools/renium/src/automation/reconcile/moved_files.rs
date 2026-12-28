@@ -822,9 +822,14 @@ pub(crate) fn follow_before_push(
         args.gone = place_script_files(context, bridge, &synced, args.replace_studio)?;
         return Ok(());
     }
+    // A service of which the files have only what is mapped into it has none.
+    let of_services = (args.services.iter())
+        .map(|service| storage::service_store(&root.join(&context.source).join(service)))
+        .collect::<Vec<_>>();
     let unknown = |path: &&PathBuf| {
         let path = absolutize_under(root, path);
         !path.exists()
+            && !of_services.contains(&path)
             && (path.strip_prefix(root)).is_ok_and(|path| held_at_last_sync(&synced, path, None))
     };
     if let Some(path) = (chosen.iter().filter(|_| !synced.hashes.is_empty())).find(unknown) {

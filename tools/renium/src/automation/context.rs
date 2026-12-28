@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 
 use super::{BoundContext, Failure, State, StudioReopenTarget};
 pub(crate) use crate::app::context::Selection;
+#[cfg(not(windows))]
 use crate::editor::review::local_place_path_for_pid;
+#[cfg(windows)]
+use crate::editor::review::local_place_path_from_studio_title;
 use crate::project::experience::{
     AmbiguousExperiencePlace, ExperiencePlace, find_experience_root, resolve_experience_place,
 };
@@ -202,28 +205,31 @@ pub(super) fn client_local_file(
     entry: &Value,
     known: bool,
 ) -> Option<PathBuf> {
+    let pid = studio_of(bridge, entry)?;
+    let session = session_of(entry);
+    let shown = known_window(pid, &session, known).or_else(|| look_at_window(pid, session).ok());
+    shown?.file
+}
+
+fn studio_of(bridge: &BridgeServer, entry: &Value) -> Option<u32> {
     let runtime = entry["runtimeId"].as_str()?;
-    let pid = bridge
+    bridge
         .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
-        .ok()?;
-    match known_window(pid, &session_of(entry), known) {
-        Some(known) => known.file,
-        None => local_place_path_for_pid(pid),
-    }
+        .ok()
 }
 
 /// What the window of a Studio showed when Studio last told.
 #[derive(Clone)]
 struct ShownWindow {
     session: String,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg(not(target_os = "linux"))]
     title: String,
     file: Option<PathBuf>,
     asked: Instant,
 }
 
-/// By process, on macOS alone: there Studio itself answers for its window,
-/// between two of its frames, and at times that takes 200 ms.
+/// By process. A look takes 2 to 200 ms, and a command looks at every Studio
+/// that is open.
 static SHOWN: Mutex<BTreeMap<u32, ShownWindow>> = Mutex::new(BTreeMap::new());
 
 /// The time in which the questions of one command get one answer.
@@ -241,39 +247,83 @@ fn session_of(client: &Value) -> String {
 /// knows what changed.
 fn known_window(pid: u32, session: &str, will_do: bool) -> Option<ShownWindow> {
     let mut shown = SHOWN.lock_recover();
+    // All of them together are asked no more often than one alone.
+    let one_look = ONE_LOOK * shown.len() as u32;
     let known = (shown.get_mut(&pid)).filter(|known| will_do && known.session == session)?;
-    if known.asked.elapsed() > ONE_LOOK {
+    if known.asked.elapsed() > one_look {
         known.asked = Instant::now();
         let session = known.session.clone();
-        std::thread::spawn(move || {
-            if let Ok(title) = crate::studio::input::studio_window_title(pid) {
-                keep_window(pid, session, title);
-            }
-        });
+        std::thread::spawn(move || look_at_window(pid, session));
     }
     Some(known.clone())
 }
 
-fn keep_window(pid: u32, session: String, title: String) {
+/// What the window of Studio `pid` shows now, for the next commands to know.
+fn look_at_window(pid: u32, session: String) -> Result<ShownWindow> {
+    #[cfg(not(target_os = "linux"))]
+    let title = crate::studio::input::studio_window_title(pid)?;
     let window = ShownWindow {
         session,
-        title,
+        #[cfg(windows)]
+        file: local_place_path_from_studio_title(&title),
+        #[cfg(not(windows))]
         file: local_place_path_for_pid(pid),
+        #[cfg(not(target_os = "linux"))]
+        title,
         asked: Instant::now(),
     };
-    SHOWN.lock_recover().insert(pid, window);
+    let mut shown = SHOWN.lock_recover();
+    shown.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+    shown.insert(pid, window.clone());
+    Ok(window)
 }
 
 /// The Studios `select` finds by what their windows are known to show, or by
-/// what they show now unless that singles one out.
+/// what they show now unless that singles one out that still shows it.
 fn by_known_windows(
+    bridge: Option<&BridgeServer>,
     select: impl Fn(bool) -> std::result::Result<Vec<Value>, Failure>,
 ) -> std::result::Result<Vec<Value>, Failure> {
     let known = select(true)?;
-    if known.len() == 1 || SHOWN.lock_recover().is_empty() {
+    let holds = match &known[..] {
+        [studio] => bridge.is_none_or(|bridge| shows_the_same(bridge, studio)),
+        _ => SHOWN.lock_recover().is_empty(),
+    };
+    if holds {
         return Ok(known);
     }
     select(false)
+}
+
+/// Whether a Studio still has the file open that it is known to show: nothing
+/// tells of one saved in another folder under the same name.
+#[cfg(not(target_os = "macos"))]
+fn shows_the_same(bridge: &BridgeServer, studio: &Value) -> bool {
+    let file = |known| client_local_file(bridge, studio, known);
+    file(true) == file(false)
+}
+
+/// As on the other systems, but a window takes up to 200 ms to tell on macOS,
+/// and the locks a Studio holds beside its places take none.
+#[cfg(target_os = "macos")]
+fn shows_the_same(bridge: &BridgeServer, studio: &Value) -> bool {
+    let known = client_local_file(bridge, studio, true);
+    let pid = studio_of(bridge, studio);
+    known
+        .zip(pid)
+        .is_none_or(|(known, pid)| has_locked(pid, &known))
+}
+
+/// Whether process `pid` holds the lock beside `place`, or none beside any.
+#[cfg(target_os = "macos")]
+fn has_locked(pid: u32, place: &Path) -> bool {
+    let mut locked = crate::daemon::transport::files_held_by(pid);
+    locked.retain_mut(|file| {
+        let place = crate::studio::target::place_of_lock(file);
+        place.map(|place| *file = place).is_some()
+    });
+    let real = |file: &Path| canonical_path(file).unwrap_or_else(|_| file.to_path_buf());
+    locked.is_empty() || locked.iter().any(|file| real(file) == real(place))
 }
 
 /// Keeps the Studios on a place of this project. Without one, those on a place
@@ -355,7 +405,7 @@ fn studio_candidates(
     selector: &str,
     known: bool,
 ) -> std::result::Result<Vec<Value>, Failure> {
-    let clients = bridge.list_bridge_clients();
+    let clients = bridge.edit_clients();
     #[cfg(not(target_os = "linux"))]
     {
         let mut titles = std::collections::HashMap::new();
@@ -380,24 +430,21 @@ fn studio_candidates(
                     return Ok(Some(shown.title));
                 }
                 // One without a window that another home folder's Renium opened.
-                #[cfg(not(target_os = "linux"))]
                 if crate::studio::input::process_executable_path(pid).is_ok_and(|program| {
                     crate::studio::headless::is_foreign(&program.to_string_lossy(), pid)
                 }) {
                     return Ok(None);
                 }
-                let title = studio_window_title_with_retries(pid, || bridge.check_answers(runtime));
+                let shown = look_with_retries(pid, &session, || bridge.check_answers(runtime));
                 // The process can exit during the accessibility query too.
-                if title.is_err() && !crate::daemon::is_process_alive(pid) {
+                if shown.is_err() && !crate::daemon::is_process_alive(pid) {
                     return Ok(None);
                 }
-                let title = title?;
+                let title = shown?.title;
                 titles.insert(pid, title.clone());
-                #[cfg(target_os = "macos")]
-                keep_window(pid, session, title.clone());
                 Ok(Some(title))
             },
-            || bridge.list_bridge_clients(),
+            || bridge.edit_clients(),
         )
     }
     #[cfg(target_os = "linux")]
@@ -420,14 +467,15 @@ fn studio_candidates(
 /// the read is retried briefly before it counts as unavailable. One that does
 /// not answer its plugin's channel either hangs, and that is what is told.
 #[cfg(not(target_os = "linux"))]
-fn studio_window_title_with_retries(
+fn look_with_retries(
     pid: u32,
+    session: &str,
     check_answers: impl Fn() -> Result<()>,
-) -> Result<String> {
+) -> Result<ShownWindow> {
     let mut attempt = 0;
     loop {
-        let error = match crate::studio::input::studio_window_title(pid) {
-            Ok(title) => return Ok(title),
+        let error = match look_at_window(pid, session.to_owned()) {
+            Ok(shown) => return Ok(shown),
             Err(error) => error,
         };
         attempt += 1;
@@ -725,7 +773,7 @@ fn bind_with(
         let selected = match resolve_experience_place(&root, requested_place.as_deref()) {
             Ok(place) => place,
             Err(error) if requested_place.is_none() => {
-                let clients = bridge.map(BridgeServer::list_bridge_clients);
+                let clients = bridge.map(BridgeServer::edit_clients);
                 let mut connected = studio_candidates_from(&clients.unwrap_or_default(), "");
                 if let Some(runtime) = requested_runtime.as_deref() {
                     connected.retain(|entry| {
@@ -834,7 +882,7 @@ fn bind_with(
     );
     let has_place = manifest_place_id.is_some() || saved_target.is_some();
     let names_place = requested_place.is_some() || has_place;
-    let candidates = by_known_windows(|known| {
+    let candidates = by_known_windows(bridge, |known| {
         let mut candidates = match bridge {
             Some(bridge) if object.get("projectOnly").and_then(Value::as_bool) != Some(true) => {
                 studio_candidates(bridge, &selector, known)?
@@ -1004,7 +1052,7 @@ pub(super) fn resolve(
 ) -> std::result::Result<BoundContext, Failure> {
     let mut context = resolve_project(state, id)?;
     if let Some(runtime_id) = context.runtime_id.as_deref() {
-        let candidates = studio_candidates_from(&bridge.list_bridge_clients(), "");
+        let candidates = studio_candidates_from(&bridge.clients_of(runtime_id), "");
         if let Some(candidate) = candidates
             .iter()
             .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(runtime_id))
@@ -1070,7 +1118,7 @@ fn own_project_candidates(
     bridge: &BridgeServer,
     context: &BoundContext,
 ) -> std::result::Result<Vec<Value>, Failure> {
-    by_known_windows(|known| {
+    by_known_windows(Some(bridge), |known| {
         let mut candidates = studio_candidates(bridge, &context.selector, known)?;
         let root = canonical_path(Path::new(&context.root))
             .unwrap_or_else(|_| PathBuf::from(&context.root));
@@ -1221,15 +1269,16 @@ mod tests {
         };
         let shown = ShownWindow {
             session: client("one", "a.rbxl"),
+            #[cfg(not(target_os = "linux"))]
             title: "a.rbxl - Roblox Studio".into(),
             file: Some("a.rbxl".into()),
             asked: Instant::now(),
         };
         SHOWN.lock_recover().insert(u32::MAX, shown);
-        let title = |session: &str| Some(known_window(u32::MAX, session, true)?.title);
-        assert!(title(&client("one", "a.rbxl")).is_some());
-        assert_eq!(title(&client("another place", "a.rbxl")), None);
-        assert_eq!(title(&client("one", "saved as b.rbxl")), None);
+        let file = |session: &str| known_window(u32::MAX, session, true)?.file;
+        assert!(file(&client("one", "a.rbxl")).is_some());
+        assert_eq!(file(&client("another place", "a.rbxl")), None);
+        assert_eq!(file(&client("one", "saved as b.rbxl")), None);
 
         for (found, asked) in [
             (1, vec![true]),
@@ -1237,7 +1286,7 @@ mod tests {
             (2, vec![true, false]),
         ] {
             let looks = std::cell::RefCell::new(Vec::new());
-            let _ = by_known_windows(|known| {
+            let _ = by_known_windows(None, |known| {
                 looks.borrow_mut().push(known);
                 Ok(vec![json!({}); found])
             });
@@ -1420,6 +1469,26 @@ mod tests {
         assert_eq!(ambiguous_studios(&candidates).0.c, "ambiguous_place");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_studio_saved_in_another_folder_has_no_lock_in_the_first() {
+        let folder = crate::tests::support::temp_dir("context-saved-as");
+        let (first, second) = (folder.join("one"), folder.join("two"));
+        let locks = [&first, &second, &folder.join("AutoSaves")].map(|folder| {
+            fs::create_dir_all(folder).unwrap();
+            fs::File::create(folder.join("place.rbxl.lock")).unwrap()
+        });
+        let [first_lock, second_lock, recovery] = locks;
+        let (first, second) = (first.join("place.rbxl"), second.join("place.rbxl"));
+        let holds = |place| has_locked(std::process::id(), place);
+        assert!(holds(&first) && holds(&second));
+        drop(first_lock);
+        assert!(!holds(&first) && holds(&second));
+        drop(second_lock);
+        assert!(holds(&first), "nothing tells against it");
+        drop(recovery);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_studio_in_wine_is_found_by_the_name_its_plugin_tells() {
@@ -1431,5 +1500,26 @@ mod tests {
         let found = studio_candidates(&bridge, "place-556", true).unwrap_or_default();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["runtimeId"], "two");
+        let (own, session) = (std::process::id(), session_of(&found[0]));
+        assert!(
+            known_window(own, &session, true).is_some(),
+            "the next command would look at the window again"
+        );
+
+        // It is saved under the same name in another folder.
+        let folder = crate::tests::support::temp_dir("context-saved-as");
+        let _lock = fs::File::create(folder.join("place.rbxl.lock")).unwrap();
+        for (known, looks) in [("before", 2), ("", 1)] {
+            let known = folder.join(known).join("place.rbxl");
+            let mut shown = look_at_window(own, session.clone()).unwrap();
+            shown.file = Some(known);
+            SHOWN.lock_recover().insert(own, shown);
+            let looked = std::cell::Cell::new(0);
+            let _ = by_known_windows(Some(&bridge), |_| {
+                looked.set(looked.get() + 1);
+                Ok(found.clone())
+            });
+            assert_eq!(looked.get(), looks);
+        }
     }
 }

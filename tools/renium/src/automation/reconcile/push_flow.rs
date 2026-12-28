@@ -280,43 +280,50 @@ fn reuse_verified_full_push(
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
 }
 
+type ReadForPush = (ExportProjectStage, Option<ProjectSnapshot>);
+
 /// The stage of a push. In a project that maps files the push goes by one
 /// read of the project, which it gives: what others write in the meantime goes
 /// out with the next push. Where `held` says what Studio has, that is all it
 /// needs so far; a capture of Studio goes over a copy of the files, which are
 /// then what was read.
-fn stage_for_push(
-    (context, bridge): (&BoundContext, &BridgeServer),
+fn read_for_push(
     root: &Path,
     src_dir: &Path,
     services: &[String],
     held: bool,
-) -> Result<(ExportProjectStage, Option<ProjectSnapshot>)> {
-    if !requires_temporary_stage(root)? {
-        let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
-        return Ok((stage, None));
-    }
-    let read = || -> Result<_> {
-        if held {
-            let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
-            let project = capture_snapshot(root, stage.publish_paths())?;
-            return Ok((stage, project));
-        }
+) -> Result<ReadForPush> {
+    let _listed = crate::system::listing::ListedOnce::begin();
+    let maps = requires_temporary_stage(root)?;
+    if maps && !held {
         let stage = ExportProjectStage::create(root, src_dir, services)?;
         let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
-        Ok((stage, project))
-    };
-    let (mut stage, mut project) = read()?;
-    if FILES_GO_FOR_A_MOMENT {
+        return Ok((stage, Some(project)));
+    }
+    let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
+    let project = maps.then(|| capture_snapshot(root, stage.publish_paths()));
+    Ok((stage, project.transpose()?))
+}
+
+/// What `read` gives, or `begun` did, once more where a file was gone for a
+/// moment.
+fn stage_for_push(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    root: &Path,
+    read: impl Fn() -> Result<ReadForPush>,
+    begun: Option<Result<ReadForPush>>,
+) -> Result<ReadForPush> {
+    let (stage, project) = begun.unwrap_or_else(&read)?;
+    if FILES_GO_FOR_A_MOMENT && let Some(project) = &project {
         let scopes = ScopeSet::new(stage.publish_paths());
         let synced = synced_files(context, bridge)?;
         let before = synced.hashes.keys().filter(|path| scopes.contains(path));
-        if misses_a_file(root, before, &project) {
+        if misses_a_file(root, before, project) {
             list_again();
-            (stage, project) = read()?;
+            return read();
         }
     }
-    Ok((stage, Some(project)))
+    Ok((stage, project))
 }
 
 /// The services in which only a capture says what Studio has, where `held`
@@ -659,9 +666,14 @@ pub(super) fn capture_scoped_push_baseline(
             ),
         );
         let captured = if requires_stage {
-            let (captured_stage, captured) =
-                capture_studio_services(context, bridge, &whole, false)?;
-            stage.take_unheld(&captured_stage);
+            let src_dir = bound_context::source_dir(context)?;
+            let mut part = ExportProjectStage::create(root, &src_dir, &whole)?;
+            if matches!(*stage.unkept.lock_recover(), UnkeptValues::Replaced) {
+                part.unkept = Mutex::new(UnkeptValues::Replaced);
+            }
+            let (part, captured) =
+                capture_studio_services_with_stage(context, bridge, &whole, false, part)?;
+            stage.take_unheld(&part);
             captured
         } else {
             capture_studio_services_in_memory_options(
@@ -950,7 +962,7 @@ fn inline_release_tracking(
     services: &[String],
     guard: &StudioChangeGuard,
     tracking_release: &StudioTrackingGuardRelease<'_>,
-    requires_stage: bool,
+    transforms_files: bool,
     has_link_enforcement: bool,
 ) -> Option<Value> {
     let (scripts, values) = (&plan.changed_paths, &plan.bulk_property_patches);
@@ -960,7 +972,7 @@ fn inline_release_tracking(
         || !plan.target_settings_ids.is_empty()
         || !plan.initial_native_services.is_empty()
         || !plan.extra_property_changes.is_empty()
-        || requires_stage
+        || transforms_files
         || has_link_enforcement
         || tracking_release.guard_id.is_none()
     {
@@ -2624,9 +2636,13 @@ fn push_compared_project(
     } = verified_candidate.map_or_else(TakenBaseline::default, |candidate| (*candidate).into());
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
     let continue_native_relay = previous_attributes.is_some();
-    let (mut guard, initial_state) = if let Some(guard) = guard {
-        (guard.clone(), Value::Null)
-    } else {
+    let src_dir = push_args.project.src_root.clone();
+    let root = push_args.project.project_root.clone();
+    let read = |held| read_for_push(&root, &src_dir, services, held);
+    let mut take_guard = || {
+        if let Some(guard) = guard {
+            return Ok((guard.clone(), Value::Null));
+        }
         current_studio_change_guard_verifying_continuing(
             context,
             bridge,
@@ -2647,8 +2663,16 @@ fn push_compared_project(
                 )?;
                 Ok(())
             },
-        )?
+        )
     };
+    // Where nothing is held, the files are read while Studio takes the guard.
+    let (taken, begun) = std::thread::scope(|scope| {
+        let begun = (candidate_parts.is_none()).then(|| scope.spawn(|| read(false)));
+        let taken = take_guard();
+        let begun = begun.map(|begun| begun.join().expect("The read of the files panicked"));
+        (taken, begun)
+    });
+    let (mut guard, initial_state) = taken?;
     log_reconcile_timing("full push guard", phase);
     let previous = previous_attributes.take();
     native_relay =
@@ -2670,13 +2694,11 @@ fn push_compared_project(
     // surviving listeners before disconnecting its shared signal.
     let mut tracking_release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    let src_dir = push_args.project.src_root.clone();
-    let root = push_args.project.project_root.clone();
     let mut holds_files = verified_baseline.is_none() && scoped_baseline.is_none();
-    let staged = |held| stage_for_push((context, bridge), &root, &src_dir, services, held);
-    let (mut stage, project) = staged(!holds_files)?;
+    let staged = |held, begun| stage_for_push((context, bridge), &root, || read(held), begun);
+    let (mut stage, project) = staged(!holds_files, begun)?;
     if !keeps_studio_changes {
-        stage.unkept = Mutex::new(UnkeptValues::Changed);
+        stage.unkept = Mutex::new(UnkeptValues::Replaced);
     }
     let requires_stage = project.is_some();
     let source_paths = stage.publish_paths().to_vec();
@@ -2745,7 +2767,7 @@ fn push_compared_project(
     let scoped = scoped_capture_services.is_some() && scoped_baseline.is_some();
     if requires_stage && !holds_files && !takes_held && !scoped {
         let unkept = std::mem::take(&mut stage.unkept);
-        (stage, project) = staged(false)?;
+        (stage, project) = staged(false, None)?;
         (stage.unkept, holds_files) = (unkept, true);
     }
     let capture_project = || project.map_or_else(|| capture_snapshot(&root, &source_paths), Ok);
@@ -2801,8 +2823,11 @@ fn push_compared_project(
     });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
     let mut cache_input = cache_input;
-    if keeps_studio_changes {
-        *unheld = stage.unheld();
+    *unheld = stage.unheld();
+    if !keeps_studio_changes {
+        // The files went over all else that they cannot say.
+        unheld.retain(|unheld| unheld.path.as_os_str().is_empty());
+    } else {
         // A later push would take an edit of these files for one to send.
         cache_input = cache_input.filter(|_| unheld.is_empty());
     }
@@ -2947,17 +2972,17 @@ fn push_compared_project(
         )
     });
     let edits = edits.transpose()?.flatten();
+    let edits = edits.map(|edits| edits.beside(&bulk_patches));
     let hold = |stage: &mut ExportProjectStage, paths: &HashSet<PathBuf>| {
         let services = services_for_snapshot_paths(context, paths);
         stage.hold((&root, &src_dir), &services, &project)
     };
-    if let Some(mut edits) = edits {
-        if let super::file_edits::FileEdits::Merged(edits) = &mut edits {
-            // What was prepared beside a patch lacks the patch's values.
-            (edits.prepared).retain(|path, _| !bulk_patches.contains_key(path));
-            if requires_stage && !holds_files {
-                hold(&mut stage, edits.sent())?;
-            }
+    if let Some(edits) = edits {
+        if let super::file_edits::FileEdits::Merged(edits) = &edits
+            && requires_stage
+            && !holds_files
+        {
+            hold(&mut stage, edits.sent())?;
         }
         let push = super::file_edits::EditsPush {
             stage: &stage,
@@ -3070,7 +3095,7 @@ fn push_compared_project(
         services,
         &guard,
         &tracking_release,
-        requires_stage,
+        requires_stage && has_adapters,
         link_enforcement.is_some(),
     );
     let saved_fields = push_args.saved_fields.clone();
@@ -3433,14 +3458,14 @@ fn push_compared_project(
         );
         return Ok(pushed.summary);
     }
-    let no_generated = pushed.generated.entries.is_empty();
+    let pulled = pulled.map(|pulled| pulled.follow_written(&project, &pushed.generated));
     let expected_after_push = expect_generated(
         project,
         pushed.generated,
         requires_stage.then_some(&stage),
         &mut prepared_verification,
     )?;
-    let verification_services = if settle_native_import {
+    let mut verification_services = if settle_native_import {
         log_native_settlement_fallbacks(services, &verified_services);
         services.to_vec()
     } else {
@@ -3450,28 +3475,49 @@ fn push_compared_project(
     // Reuse its verification capture to publish that accepted representation,
     // with the files read above as its baseline so newer editor work is safe.
     let import_readback = settle_native_import
-        .then(|| -> Result<_> {
+        .then(|| {
             let covered = ScopeSet::new(&source_paths);
-            let mut stage = ExportProjectStage::create_with_baseline_background(
-                &root,
-                &src_dir,
-                services,
+            let sides = (&studio, &expected_after_push);
+            stage_of_unanswered_import(
+                (context, bridge),
+                (&src_dir, services),
+                narrowable,
+                sides,
                 &|paths| publish_baseline(&root, &current, &covered, paths),
-            )?;
-            stage.prepare_read_only_links(&root, &src_dir, services)?;
-            Ok(stage)
+            )
         })
-        .transpose()?;
+        .transpose()?
+        .map(|(stage, settled)| {
+            verification_services = settled;
+            stage
+        });
     let phase = Instant::now();
-    let (mut readback_stage, mut readback, settle_verified_capture) = capture_push_readback(
-        context,
-        bridge,
+    let left = VerifiedFullPush::unproven(expected_after_push, pulled);
+    let names_changes = !settle_native_import
+        && replacement.is_none()
+        && !has_adapters
+        && link_enforcement.is_none();
+    let (mut readback_stage, mut readback, settle_verified_capture) = read_back_push(
+        (context, bridge),
         &verification_services,
-        &src_dir,
-        requires_stage.then_some(&stage),
-        import_readback,
-        link_enforcement.is_none(),
+        names_changes.then_some(&left),
+        || {
+            capture_push_readback(
+                context,
+                bridge,
+                &verification_services,
+                &src_dir,
+                requires_stage.then_some(&stage),
+                import_readback,
+                link_enforcement.is_none(),
+            )
+        },
     )?;
+    let VerifiedFullPush {
+        project: expected_after_push,
+        pulled,
+        ..
+    } = left;
     if let Some(enforcement) = &link_enforcement {
         super::staging::pack_read_only_link_scripts_with(
             enforcement,
@@ -3497,7 +3543,8 @@ fn push_compared_project(
             policy,
         )
     })?;
-    unkept.extend(readback_stage.found_unkept(&verification_paths));
+    let found = readback_stage.iter();
+    unkept.extend(found.flat_map(|stage| stage.found_unkept(&verification_paths)));
     unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
     log_reconcile_timing("full push verification", phase);
     if !pending_fields.is_empty() {
@@ -3509,16 +3556,16 @@ fn push_compared_project(
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
         return Ok(pushed.summary);
     }
-    if settle_verified_capture {
+    if let Some(stage) = readback_stage.as_mut().filter(|_| settle_verified_capture) {
         let phase = Instant::now();
-        stage_verified_import_readback(&mut readback_stage, &readback, current.entries.keys())?;
+        stage_verified_import_readback(stage, &readback, current.entries.keys())?;
         log_reconcile_timing("full push stage verified readback", phase);
     }
     let files_held = expected_after_push == current;
-    let published = (files_held && settle_native_import)
-        .then(|| {
+    let published = (readback_stage.filter(|_| files_held && settle_native_import))
+        .map(|stage| {
             settle_native_import_files(
-                readback_stage,
+                stage,
                 (&root, &source_paths),
                 &mut history,
                 &mut current,
@@ -3546,7 +3593,7 @@ fn push_compared_project(
             .map_or(&expected_after_push, |_| &current),
     )?;
     let kept_sourcemap = published.as_ref().and_then(import_settle::pulled_sourcemap);
-    let pulled = pulled.filter(|_| no_generated && published.is_none());
+    let pulled = pulled.filter(|_| published.is_none());
     retain_full_push(
         bridge,
         cache_input.as_ref(),
@@ -3858,15 +3905,20 @@ fn push_named(
             (&written, &replaced.lock_recover()),
             &mut settled.files,
         )?;
+        let is_leased = || leased.as_ref().is_some_and(|held| held.guard().is_some());
         let told = own.is_some()
             && !settled.untold
-            && !replaces
+            && (!replaces || partly_sent.is_empty() && is_leased())
             && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
         let own = own.unwrap_or_default();
         let state = synced.path.clone();
         taken = Some(TakenFiles {
             before: synced.clone(),
             took: took.clone(),
+            replaced: match replaces {
+                true => paths.clone(),
+                false => Vec::new(),
+            },
             after: settle_beside(synced, move |synced| {
                 studio_order::keep_order_after(&state, &settled.order, &took)?;
                 sent_aside(&state, |aside| {
@@ -4328,6 +4380,8 @@ pub(crate) struct TakenFiles {
     before: SyncedFiles,
     /// How Studio took them.
     took: Took,
+    /// Where they replaced whatever Studio had.
+    pub(super) replaced: Vec<PathBuf>,
     /// Gives the one after.
     after: std::sync::mpsc::Receiver<SyncedFiles>,
     /// `None` where the request sent no values.
@@ -4362,6 +4416,7 @@ impl TakenFiles {
     ) -> Self {
         Self {
             took: took.clone(),
+            replaced: Vec::new(),
             after: settle_edit_beside(context, before.clone(), (edit, took)),
             before,
             verified: None,
@@ -4371,7 +4426,7 @@ impl TakenFiles {
 
 /// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
-    followed: FollowedBaseline,
+    pub(super) followed: FollowedBaseline,
     /// Until Studio was asked for it, that it changed nothing itself.
     pub(super) lease: Lease<'a>,
     is_asked: bool,
@@ -4773,6 +4828,14 @@ impl<'a> LeasedBaseline<'a> {
                 Some(before) => before.join().ok()??,
                 None => known,
             };
+            let replaced = ScopeSet::new(&taken.replaced);
+            if let Some(path) = (held.left.changed.iter()).find(|path| replaced.contains(path)) {
+                let path = path.display();
+                baseline_not_kept(&format_args!(
+                    "{path}: a change of Studio's own is replaced"
+                ));
+                return None;
+            }
             let is_verified = |path: &Path| {
                 let Some(verified) = &taken.verified else {
                     return true;
@@ -4942,6 +5005,59 @@ fn log_native_settlement_fallbacks(services: &[String], verified: &HashSet<&str>
             ),
         );
     }
+}
+
+/// The stage for the readback of an import that settles before its push
+/// answers, and the services it reads. It skips the ones that no change
+/// reached since the `held` proof: Studio keeps the proof of the commit
+/// after it only where nothing moved since.
+fn stage_of_unanswered_import(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    (src_dir, services): (&Path, &[String]),
+    held: Option<&(HeldPullProof, Vec<String>)>,
+    (studio, expected): (&ProjectSnapshot, &ProjectSnapshot),
+    baseline: crate::snapshot::export::PublishBaseline<'_>,
+) -> Result<(ExportProjectStage, Vec<String>)> {
+    let generated = ProjectSnapshot::default();
+    let settled = held.map(|((sourcemap, proof), written)| {
+        let written = (services, written.clone());
+        let files = (studio, expected, &generated);
+        let settled = settled_services(context, bridge, written, proof, files);
+        (settled, &**sourcemap)
+    });
+    let narrowed = (settled.as_ref())
+        .filter(|(settled, _)| settled.len() < services.len())
+        .map(|(services, sourcemap)| import_settle::Narrowed {
+            services,
+            sourcemap: Some(*sourcemap),
+        });
+    let paths = (Path::new(&context.root), src_dir);
+    let (stage, settled) =
+        import_settle::stage_of_settlement(paths, (services, narrowed.as_ref()), baseline)?
+            .context("A settlement without a journal left the files as pushed")?;
+    Ok((stage, settled.to_vec()))
+}
+
+/// What Studio has of `services` after a push: what changed there where the
+/// pull that the files `left` go back to tells that, and else the `whole` of
+/// them, with the stage of that capture and whether it settles an import.
+fn read_back_push(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    services: &[String],
+    left: Option<&VerifiedFullPush>,
+    whole: impl FnOnce() -> Result<(ExportProjectStage, ProjectSnapshot, bool)>,
+) -> Result<(Option<ExportProjectStage>, ProjectSnapshot, bool)> {
+    let proof = |left: &&VerifiedFullPush| {
+        (left.pulled.as_ref()).is_some_and(|pulled| !pulled.proof.is_null())
+    };
+    if let Some(left) = left.filter(proof)
+        && let Some(changed) =
+            super::coordinator::read_back_changed(context, bridge, services, left)?
+    {
+        return Ok((None, changed, false));
+    }
+    let (stage, readback, settles) = whole()?;
+    Ok((Some(stage), readback, settles))
 }
 
 /// What Studio has after a push. `staged` is the stage of a push that needs
@@ -5162,8 +5278,9 @@ fn settle_native_import_files(
 }
 
 /// Publishes the stage over the files `held` has under `paths`. Fails where
-/// a file it left alone is no longer as `held` has it: saved meanwhile, it
-/// belongs to no baseline of what Studio holds.
+/// one of them was saved since, before it writes any, and where a file it
+/// left alone was saved while it wrote: that belongs to no baseline of what
+/// Studio holds.
 fn publish_native_import_readback(
     stage: ExportProjectStage,
     root: &Path,
@@ -5172,11 +5289,16 @@ fn publish_native_import_readback(
     ProjectSnapshot,
     crate::snapshot::export::PublishedProjectChanges,
 )> {
+    let unsaved = || {
+        let unlike = super::push_plan::unlike_on_disk(root, paths, held, |_| true)?;
+        match unlike.keys().find(|path| !derived_project_path(path)) {
+            Some(path) => bail!("{} was saved while Studio was read back", path.display()),
+            None => Ok(()),
+        }
+    };
     let published =
-        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, || {
-            Ok(())
-        })
-        .context("the import's state was not written")?;
+        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, unsaved)
+            .context("the import's state was not written")?;
     let current = capture_snapshot(root, paths)?;
     history::ensure_published_state(&published, &current)?;
     let written = ScopeSet::new(&published.changed_roots);
@@ -5243,8 +5365,8 @@ fn native_import_readback_publishes_once_and_protects_newer_files() -> Result<()
     fs::write(root.join(&path), &original)?;
     assert!(publish_native_import_readback(stage, &root, (&paths, &after)).is_err());
     assert_eq!(fs::read(root.join(&path))?, original);
-    // A file the publication leaves alone, saved once the push had read the
-    // files and before the stage did, is in no baseline the stage checks.
+    // A file the publication would leave alone, saved once the push had read
+    // the files and before the stage did, is in no baseline the stage checks.
     let held = capture_snapshot(&root, &paths)?;
     let outside = PathBuf::from("src/Workspace/Saved.luau");
     fs::write(root.join(&outside), "saved meanwhile")?;
@@ -5257,7 +5379,7 @@ fn native_import_readback_publishes_once_and_protects_newer_files() -> Result<()
         format!("{error:#}").contains("Saved.luau was saved while"),
         "{error:#}"
     );
-    assert_eq!(fs::read(root.join(path))?, accepted);
+    assert_eq!(fs::read(root.join(path))?, original);
     assert_eq!(fs::read_to_string(root.join(outside))?, "saved meanwhile");
     Ok(())
 }

@@ -1184,7 +1184,7 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
     document.instances.push(part);
     let project = ProjectSnapshot {
         entries: BTreeMap::from([
-            (store, encode_settings_bytecode(&document)?),
+            (store.clone(), encode_settings_bytecode(&document)?),
             (
                 "renium.project.jsonc/ReplicatedStorage".into(),
                 b"{}".to_vec(),
@@ -1224,6 +1224,23 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
         super::unkept::before_push(context, bridge, (&key, services))?;
         let held = bridge.verified_full_pushes.lock_recover();
         assert_eq!(held.contains_key("push-fixture"), stays, "{rows}");
+    }
+    // A sync that leaves a store without the value forgets it, unless another
+    // file gives it.
+    document.instances.last_mut().unwrap().properties.clear();
+    let bytes = encode_settings_bytecode(&document)?;
+    fs::write(root.join(&store), &bytes)?;
+    for described in [false, true] {
+        let mut row = stored.clone();
+        row["described"] = json!(described);
+        atomic_write_file(&unkept_path(root, &key), &serde_json::to_vec(&[row])?)?;
+        let paths = std::slice::from_ref(&store);
+        remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
+        let mut known = KnownUnkept::read(unkept_path(root, &key))?;
+        let read = || Ok(bytes.clone());
+        assert!(known.stand_in(&store, read, read)?.is_none());
+        known.save()?;
+        assert_eq!(unkept_note(root, &key)?.is_some(), described);
     }
     Ok(())
 }
@@ -3590,7 +3607,7 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
             settle_import((import, elsewhere), &documents, full, synchronous)
                 .map_err(|error| format!("{error:#}"))
         };
-        let (narrow, full) = (run(false)?, run(true)?);
+        let (narrow, mut full) = (run(false)?, run(true)?);
         // The files are compared only where Studio says which services it
         // differs in and the push and those leave a service out.
         let compares = narrow.asks.1 == 1 && !matches!(elsewhere, Edited | EditedUnseen | Unscoped);
@@ -3631,12 +3648,24 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
         if full.baseline.is_some() == newer {
             return Err(format!("kept a baseline: {}", full.baseline.is_some()));
         }
+        if elsewhere == EditedLate {
+            // Studio's edit during the readback is for the next pull.
+            let pulled = narrow.pushed.entries.get(&full.file_edit.0).cloned();
+            full.files
+                .entries
+                .extend(pulled.map(|pulled| (full.file_edit.0.clone(), pulled)));
+        }
         narrowed_like_full(&narrow, &full)?;
         let narrows = matches!(
             elsewhere,
-            Untouched | EditedFile | EditedAfterSwaps | SavedDuringSwap
-        );
-        let expected = if !synchronous && narrows {
+            Untouched
+                | EditedLate
+                | EditedFile
+                | EditedAfterSwaps
+                | ChangedAfterSwaps
+                | SavedDuringSwap
+        ) || synchronous && elsewhere == RemappedLate;
+        let expected = if narrows {
             &SETTLE_SERVICES[..1]
         } else {
             &SETTLE_SERVICES[..]
@@ -4196,6 +4225,10 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     };
     let never = refused(&["src/ReplicatedStorage/Never.luau"]);
     assert!(never.contains("nor was it at the last sync"), "{never}");
+    // A service with nothing but mapped folders is named without a store.
+    let mut args = fixture.push_args();
+    (args.services, args.replace_studio) = (vec!["SoundService".into()], false);
+    super::moved_files::follow_before_push(context, bridge, &mut args, false)?;
     document.instances.truncate(1);
     document.write_file(&other)?;
     let taken = refused(&[]);
@@ -5251,6 +5284,7 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
 /// A push of files that Studio held already changes nothing, so the place is as
 /// known after it as before. So it is after an edit whose request took the lease
 /// and gave it back, which nothing makes under one where Studio changed itself.
+/// Only what a push put over a change of Studio's own is not known.
 #[test]
 fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -5291,13 +5325,21 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
         tracker_reply(&tracker, params, "push-fixture")
     };
     let done = json!({"results": [{"renamed": 1}]});
-    for (summary, is_known) in [
-        (Some(&nothing), true),
-        (Some(&nothing), true),
-        (Some(&Map::new()), false),
-        (None, true),
+    for (summary, (replaces, has_own), is_known) in [
+        (Some(&nothing), (false, false), true),
+        (Some(&nothing), (false, false), true),
+        (Some(&Map::new()), (false, false), false),
+        (None, (false, false), true),
+        (Some(&nothing), (true, false), true),
+        (Some(&nothing), (false, true), true),
+        (Some(&nothing), (true, true), false),
     ] {
         hold()?;
+        if has_own {
+            let mut held = bridge.verified_full_pushes.lock_recover();
+            let held = held.get_mut("push-fixture").context("nothing is held")?;
+            held.left.changed.insert(store.clone());
+        }
         let (leased, proof) = if summary.is_some() {
             let leased = LeasedBaseline::take(context, bridge, &args)?;
             (leased.context("nothing is held")?, None)
@@ -5327,11 +5369,13 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
         let edit = edit.commit(&project, &ProjectSnapshot::default())?;
         let edit = serde_json::from_value(json!({"entry": edit, "later": [], "taken_in": []}))?;
         let synced = synced_files(context, bridge)?;
-        let taken = TakenFiles::by_edit(context, synced, (edit, Took::told(true, None)));
+        let mut taken = TakenFiles::by_edit(context, synced, (edit, Took::told(true, None)));
+        taken.replaced.extend(replaces.then(|| store.clone()));
         leased.follow(context, bridge, (proof, summary), Some(taken));
         let next = LeasedBaseline::take(context, bridge, &args)?;
-        let is_held = next.is_some_and(|next| next.guard().is_some());
-        assert_eq!(is_held, is_known, "{summary:?}");
+        let is_held =
+            next.is_some_and(|next| next.guard().is_some() && next.followed.with_files().is_some());
+        assert_eq!(is_held, is_known, "{summary:?} {replaces} {has_own}");
     }
     fixture.tracker.lock().unwrap().committed = true;
     hold()?;
@@ -5413,6 +5457,73 @@ fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
         let is_held = next.is_some_and(|next| next.guard().is_some());
         assert_eq!(is_held, !changed);
     }
+    Ok(())
+}
+
+/// A script of a mapped folder asks Studio for as much as any other: the lease
+/// of its push ends with the commit.
+#[test]
+fn a_whole_push_of_a_mapped_script_asks_studio_for_no_more() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let asked = [
+        ("src/ReplicatedStorage/Main.luau", ""),
+        (
+            "lib/Main.luau",
+            r#","mounts":[{"source":"lib/Main.luau","target":"ReplicatedStorage.Main"}]"#,
+        ),
+    ]
+    .map(|(script, mounts)| -> Result<Vec<String>> {
+        let fixture = Fixture::new()?;
+        let (context, services) = (&fixture.context, sync_services());
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let config = format!(r#"{{"schemaVersion":1,"sourceRoot":"src"{mounts}}}"#);
+        fs::write(&context.project, config)?;
+        let mut rows = vec![settings_instance(
+            "root",
+            "ReplicatedStorage",
+            "ReplicatedStorage",
+            None,
+        )];
+        if mounts.is_empty() {
+            rows.push(settings_instance("main", "Main", "ModuleScript", Some(0)));
+        }
+        settings_document(rows).write_file(&root.join("instances/ReplicatedStorage.renium"))?;
+        crate::system::files::atomic_write_file(&root.join(script), b"return 1\n")?;
+        let mut args = fixture.push_args();
+        (args.yes, args.replace_studio) = (true, false);
+        let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &services)?;
+        let scopes = stage.publish_paths().to_vec();
+        let project = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &project)?;
+        let known = VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: full_push_cache_input(&args, &services)?,
+            project,
+            paths: scopes,
+            proof: json!({"held": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            relay: None,
+        };
+        (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
+        {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            let unmoved = services.iter().map(|service| (service.clone(), json!(0)));
+            tracker.edits = unmoved.collect();
+            tracker.script = Some("return 1\n");
+        }
+        fs::write(root.join(script), "return 2\n")?;
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let summary = push_project(context, bridge, &services, args, None, (true, &[]));
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        assert_eq!(summary?["sourceUpdated"].as_f64(), Some(1.0));
+        Ok(std::mem::take(&mut fixture.tracker.lock().unwrap().asked))
+    });
+    let [plain, mapped] = asked;
+    assert_eq!(mapped?, plain?);
     Ok(())
 }
 
