@@ -57,9 +57,6 @@ local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "
 local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
 -- The part of the screen from which on an element counts as covering it.
 local COVER_SHARE = 0.9
--- A loading screen has fewer elements than a game that is drawn on the
--- interface, which stays.
-local DRAWN_GAME = 50
 local HUD_WORDS = { "gui", "frame", "screen", "main", "game", "player" }
 local ENGINE_NAMES = {
 	"SeatWeld",
@@ -1632,7 +1629,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 
 	-- The menu that is open over the game with what closes it, a hidden HUD, and
 	-- as further results the element the menu stands in and whether that is a
-	-- cover without a button.
+	-- cover without a button before it.
 	local function guiScreenNote(playerGui): (string?, any, boolean?)
 		local canvas = canvasOf(nil)
 		local shown, buttons, closers, backs, hud, hudShown = {}, {}, {}, {}, nil, false
@@ -1676,6 +1673,19 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			return paths
 		end
+		-- Whether a button stands before `cover`, or is it. The icons in the top
+		-- bar stand before a loading screen as well.
+		local function isAnswerable(cover): boolean
+			for _, button in shown do
+				local center = button.AbsolutePosition + button.AbsoluteSize / 2
+				local hits = if center.Y < 0 then {} else playerGui:GetGuiObjectsAtPosition(center.X, center.Y)
+				local at = table.find(hits, button)
+				if at and at <= (table.find(hits, cover) or at) then
+					return true
+				end
+			end
+			return false
+		end
 		local function openMenu(): (string?, any, boolean?)
 			local covered, cover, bare
 			for _, hit in shownAtCenter(playerGui, canvas) do
@@ -1707,7 +1717,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				elseif covered == nil and hiding then
 					local path = guiOrdinalPath(playerGui, hit)
 					covered, cover = `{path} covers the screen`, hit
-					bare = #hit:QueryDescendants("GuiObject") < DRAWN_GAME and #reachable(shown, layerOf(hit), 1) == 0
+					bare = not isAnswerable(hit)
 					if bare then
 						covered ..= `; \`rbx wait -p 1 'not {path}'\` waits for the end of it`
 						break
@@ -1724,7 +1734,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #notes > 0 then table.concat(notes, "; ") else nil, scope, bare
 	end
 
-	-- The path of what lies over the whole screen with no button on it.
+	-- The path of what lies over the whole screen with no button before it.
 	function api.coveredBy(): string?
 		local playerGui = api.gui.root()
 		local _, cover, bare = guiScreenNote(playerGui)
