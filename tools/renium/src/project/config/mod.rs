@@ -5282,7 +5282,7 @@ fn validate_direct_owner_source(source: &Path, field: &str) -> Result<()> {
             "Packages" | "ServerPackages" | "DevPackages" if beside("wally.toml") => {
                 "`rbx wally` installs it"
             }
-            "out" | "include" if beside("tsconfig.json") => "`rbx build` compiles it",
+            "out" | "include" if beside("tsconfig.json") => "`npx rbxtsc` compiles it",
             _ if source.iter().any(|part| part == "node_modules") => "`npm install` makes it",
             _ => "create it or correct the path",
         };

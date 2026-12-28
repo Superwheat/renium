@@ -106,6 +106,18 @@ export function isProjectFolder(folder: string): boolean {
   return isReniumProjectRoot(folder) || fs.existsSync(path.join(folder, "default.project.json"));
 }
 
+/** Whether the project of a folder goes by a Rojo project file, which a team may use with Rojo's own tools. */
+export function goesByRojoProject(folder: string): boolean {
+  for (const name of ["renium.project.jsonc", "renium.project.json"]) {
+    const file = path.join(folder, name);
+    if (fs.existsSync(file)) {
+      const text = fs.readFileSync(file, "utf8").replace(/^\s*\/\/.*$/gm, "");
+      return /"rojoProject"\s*:/.test(text);
+    }
+  }
+  return isProjectFolder(folder);
+}
+
 let projectFolder: string | undefined;
 
 /** The folder Renium works on: of several, the last one chosen, else the first that holds a project. */

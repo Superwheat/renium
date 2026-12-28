@@ -34,12 +34,15 @@ enum PluginCommand {
     /// Create a standalone Rust starter, with its SDK included. Does not build it.
     New { name: String, path: Option<PathBuf> },
     /// Register a trusted local plugin. Never builds or runs it during installation.
+    /// Without PATH, install Renium's own plugin in Studio.
     Install {
-        path: PathBuf,
+        path: Option<PathBuf>,
         /// Allow edits/rebuilds without reinstalling. Only use for code you develop.
-        #[arg(long)]
+        #[arg(long, requires = "path")]
         dev: bool,
     },
+    /// Remove Renium's own plugin from Studio.
+    Uninstall,
     /// List installed plugins without running them.
     List,
     /// Show commands, permissions and agent guidance without running plugin code.
@@ -219,7 +222,25 @@ pub(crate) fn manage(args: PluginArgs) -> Result<()> {
             }
             json!({"pluginResourceLeases":1,"ready":true})
         }
-        PluginCommand::Install { path, dev } => {
+        PluginCommand::Install { path: None, .. } => {
+            return crate::cli::rojo::run_line(&["setup"], None);
+        }
+        PluginCommand::Uninstall => {
+            let plugin =
+                crate::app::setup::roblox_plugins_dir()?.join(crate::app::setup::PLUGIN_ASSET_NAME);
+            if !plugin.is_file() {
+                bail!(
+                    "There is no Renium plugin in Studio at {}",
+                    plugin.display()
+                );
+            }
+            fs::remove_file(&plugin)?;
+            json!({"removed":crate::system::files::strip_extended_prefix(plugin)})
+        }
+        PluginCommand::Install {
+            path: Some(path),
+            dev,
+        } => {
             let directory = fs::canonicalize(path)?;
             let (manifest, bytes) = load(&directory)?;
             if let Some(guide) = &manifest.guide {

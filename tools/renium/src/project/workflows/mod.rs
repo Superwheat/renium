@@ -23,6 +23,7 @@ use crate::automation::presence::WaitNote;
 use crate::automation::tools::{relative, source_tree};
 use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::target::{follows_in_run, run_name};
+use crate::cli::rojo::{self, RojoKind};
 use crate::cli::{ProjectSourceArgs, SyncWallyPackagesArgs};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
@@ -94,8 +95,21 @@ pub struct InitArgs {
         default_value_t = Guides::Auto
     )]
     pub guides: Guides,
+    #[arg(
+        help = "Begin a new Rojo project of this kind, which Rojo and Renium both read",
+        long,
+        value_enum,
+        conflicts_with_all = ["rojo", "preview"]
+    )]
+    pub kind: Option<RojoKind>,
+    #[arg(help = "With --kind, make no Git repository", long)]
+    pub skip_git: bool,
     #[arg(help = "Print the plan without writing files", long)]
     pub preview: bool,
+}
+
+fn lies_in_a_repository(root: &Path) -> bool {
+    root.ancestors().any(|folder| folder.join(".git").exists())
 }
 
 /// When a project gets the guides for AI agents.
@@ -182,6 +196,11 @@ pub enum InitFeature {
 #[derive(Clone, Args)]
 pub struct BuildArgs {
     #[arg(
+        help = "Project file to build, or the folder it is in (default: this folder)",
+        value_name = "PROJECT"
+    )]
+    pub source: Option<PathBuf>,
+    #[arg(
         help = "File to write: .rbxl or .rbxlx for the place, .rbxm or .rbxmx for one instance (default: build/NAME)",
         short,
         long,
@@ -194,8 +213,14 @@ pub struct BuildArgs {
     pub watch: bool,
     #[arg(help = "Also write sourcemap.json", long)]
     pub sourcemap: bool,
-    #[arg(help = "Build a Studio plugin, a model file", long)]
-    pub plugin: bool,
+    #[arg(
+        help = "Build a Studio plugin, a model file; NAME.rbxm puts it into Studio's Plugins folder",
+        short,
+        long,
+        value_name = "NAME.rbxm",
+        num_args = 0..=1
+    )]
+    pub plugin: Option<Option<PathBuf>>,
     #[arg(
         help = "The instance a model file is built of (default: buildTarget of the project)",
         long,
@@ -206,6 +231,54 @@ pub struct BuildArgs {
     pub wally: ToolPolicy,
     #[arg(help = "Run the roblox-ts compiler first", long = "ts", value_enum, default_value_t = ToolPolicy::Auto)]
     pub typescript: ToolPolicy,
+}
+
+impl BuildArgs {
+    /// A build of `loaded` into `output`.
+    pub(crate) fn of(loaded: &LoadedProject, output: &Path) -> Self {
+        let mut args = Self {
+            source: None,
+            output: Some(output.to_path_buf()),
+            project: Some(loaded.path.clone()),
+            watch: false,
+            sourcemap: false,
+            plugin: None,
+            target: None,
+            wally: ToolPolicy::Auto,
+            typescript: ToolPolicy::Auto,
+        };
+        args.leave_tools_to_the_team(loaded);
+        args
+    }
+
+    /// A project that Rojo builds too has steps of its own for its packages and
+    /// its compiler, whose work an install or another compile would undo.
+    fn leave_tools_to_the_team(&mut self, loaded: &LoadedProject) {
+        if !loaded.shares_with_rojo() {
+            return;
+        }
+        for tool in [&mut self.wally, &mut self.typescript] {
+            if *tool == ToolPolicy::Auto {
+                *tool = ToolPolicy::Never;
+            }
+        }
+    }
+
+    /// Takes the words that stand for the project out of the arguments: Rojo's
+    /// `build PROJECT`, not `build Game.rbxl` nor `--plugin NAME.rbxm`.
+    pub(crate) fn take_source(&mut self) -> Option<PathBuf> {
+        let is_built = |path: &PathBuf| {
+            path_extension_is(path, &["rbxl", "rbxlx", "rbxm", "rbxmx"]) && !path.is_dir()
+        };
+        if self.output.is_none() {
+            self.output = self.source.take_if(|path| is_built(path));
+        }
+        let after_plugin = self
+            .plugin
+            .as_mut()
+            .and_then(|name| name.take_if(|name| !is_built(name)));
+        self.source.take().or(after_plugin)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -371,8 +444,18 @@ fn default_daemon_name() -> String {
     "default".to_string()
 }
 
-pub fn run_init(args: InitArgs) -> Result<()> {
+pub fn run_init(mut args: InitArgs) -> Result<()> {
     let root = absolute_path(&args.path);
+    if args.kind.is_none() && args.rojo.is_none() && !args.preview && rojo::called_as_rojo() {
+        args.kind = Some(RojoKind::Place);
+    }
+    if let Some(kind) = args.kind {
+        rojo::start_project(&root, kind)?;
+        if !args.skip_git && !args.with.contains(&InitFeature::Git) && !lies_in_a_repository(&root)
+        {
+            args.with.push(InitFeature::Git);
+        }
+    }
     let rojo_project = match (config::renium_project_file(&root)?, &args.rojo) {
         (Some(project), Some(file)) => bail!(
             "{} is there already; \"rojoProject\": \"{}\" in it, in place of its tree, has it go by that file",
@@ -792,6 +875,16 @@ pub fn run_build(mut args: BuildArgs, global_project: Option<&Path>) -> Result<(
     crate::app::timing::set_quiet_timings(true);
     crate::set_global_stream_output(args.watch);
     let mut loaded = config::load_project(args.project.as_deref().or(global_project), None)?;
+    args.leave_tools_to_the_team(&loaded);
+    if let Some(Some(name)) = &args.plugin {
+        if args.output.is_some() {
+            bail!("--plugin NAME.rbxm and --output each name the file to write; pass one of them");
+        }
+        if name.is_absolute() {
+            bail!("--plugin takes a name in Studio's Plugins folder; -o writes anywhere else");
+        }
+        args.output = Some(crate::app::setup::roblox_plugins_dir()?.join(name));
+    }
     if let Some(target) = &mut args.target {
         let project = ProjectSourceArgs::at(&loaded.root);
         crate::bytecode::place_names(&project, std::slice::from_mut(target), false)?;
@@ -804,7 +897,8 @@ pub fn run_build(mut args: BuildArgs, global_project: Option<&Path>) -> Result<(
             .map(safe_file_stem)
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "place".to_string());
-        let model = args.plugin || args.target.is_some() || loaded.project.build_target.is_some();
+        let model =
+            args.plugin.is_some() || args.target.is_some() || loaded.project.build_target.is_some();
         loaded
             .root
             .join("build")
@@ -815,7 +909,7 @@ pub fn run_build(mut args: BuildArgs, global_project: Option<&Path>) -> Result<(
         .and_then(OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if args.plugin && !matches!(output_extension.as_str(), "rbxm" | "rbxmx") {
+    if args.plugin.is_some() && !matches!(output_extension.as_str(), "rbxm" | "rbxmx") {
         bail!("--plugin requires an .rbxm or .rbxmx output");
     }
     if !args.watch {
@@ -3455,6 +3549,7 @@ const EMBEDDED_AGENT_GUIDES: &[(&str, &str)] = &[
         "runtime.md",
         include_str!("../../../renium-guides/runtime.md"),
     ),
+    ("rojo.md", include_str!("../../../renium-guides/rojo.md")),
     ("sync.md", include_str!("../../../renium-guides/sync.md")),
 ];
 
@@ -3616,7 +3711,7 @@ fn should_update_instruction_file(path: &Path, replacement: &[u8]) -> Result<boo
 
 /// Builds the project once, and gives what the file lacks or holds beside the
 /// project's files.
-pub(super) fn build_once(
+pub(crate) fn build_once(
     loaded: &LoadedProject,
     args: &BuildArgs,
     output: &Path,
@@ -3633,13 +3728,18 @@ pub(super) fn build_once(
     } else {
         config::stage_to_read(loaded, None)?
     };
-    if args.sourcemap || loaded.root.join("sourcemap.json").exists() {
+    let is_followed = !loaded.shares_with_rojo() && loaded.root.join("sourcemap.json").exists();
+    if args.sourcemap || is_followed {
         crate::project::sourcemap::generate_project_sourcemap_for_projection(loaded, &projection)?;
     }
     let extension = output
         .extension()
         .and_then(OsStr::to_str)
-        .unwrap_or(if args.plugin { "rbxm" } else { "rbxl" })
+        .unwrap_or(if args.plugin.is_some() {
+            "rbxm"
+        } else {
+            "rbxl"
+        })
         .to_ascii_lowercase();
     let model_output = matches!(extension.as_str(), "rbxm" | "rbxmx");
     let command_target = args
@@ -3660,6 +3760,7 @@ pub(super) fn build_once(
     }
     let unbuilt = match model_output {
         true => None,
+        false if loaded.shares_with_rojo() => None,
         false => config::unbuilt_sources_note(loaded, &projection)?,
     };
     let folders = projection.service_folders()?;
@@ -4283,14 +4384,8 @@ pub(crate) fn resolve_studio_file(
     build_once(
         &loaded,
         &BuildArgs {
-            output: Some(output.clone()),
-            project: Some(loaded.path.clone()),
-            watch: false,
-            sourcemap: true,
-            plugin: false,
-            target: None,
-            wally: ToolPolicy::Auto,
-            typescript: ToolPolicy::Auto,
+            sourcemap: !loaded.shares_with_rojo(),
+            ..BuildArgs::of(&loaded, &output)
         },
         &output,
         false,
@@ -4577,6 +4672,8 @@ mod tests {
             }))?,
         )?;
         run_init(InitArgs {
+            kind: None,
+            skip_git: false,
             path: root.clone(),
             with: Vec::new(),
             rojo: None,
@@ -4610,6 +4707,8 @@ mod tests {
         fs::remove_file(root.join("default.project.json"))?;
         fs::write(root.join(EXPERIENCE_FILE), r#"{"gameId":1,"places":{}}"#)?;
         run_init(InitArgs {
+            kind: None,
+            skip_git: false,
             path: root.clone(),
             with: Vec::new(),
             rojo: None,
@@ -4627,6 +4726,8 @@ mod tests {
         crate::daemon::TEST_DAEMON.set(Some(|_, _| panic!("a new place asks no Studio")));
         let init = || {
             run_init(InitArgs {
+                kind: None,
+                skip_git: false,
                 path: root.clone(),
                 with: vec![InitFeature::Baseplate],
                 rojo: None,
@@ -4664,6 +4765,8 @@ mod tests {
         fs::write(&claude, "Read and follow AgEnTs.Md.\n").unwrap();
 
         run_init(InitArgs {
+            kind: None,
+            skip_git: false,
             path: root.clone(),
             with: Vec::new(),
             rojo: None,
@@ -4764,6 +4867,8 @@ mod tests {
         fs::write(&agents, "# Project rules\n\nKeep this.\n").unwrap();
         fs::write(&claude, "# Claude rules\n").unwrap();
         run_init(InitArgs {
+            kind: None,
+            skip_git: false,
             path: root.clone(),
             with: Vec::new(),
             rojo: None,
@@ -4781,6 +4886,8 @@ mod tests {
         );
         let before = [fs::read(&agents).unwrap(), fs::read(&claude).unwrap()];
         run_init(InitArgs {
+            kind: None,
+            skip_git: false,
             path: root.clone(),
             with: Vec::new(),
             rojo: None,
@@ -4855,6 +4962,8 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
         });
         run_init(InitArgs {
+            kind: None,
+            skip_git: false,
             path: root.clone(),
             with: vec![InitFeature::Git],
             rojo: None,

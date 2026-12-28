@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -18,6 +19,7 @@ use crate::app::output::log_global;
 use crate::app::timing::quiet_timings;
 use crate::automation::tools::has_script_extension;
 use crate::cli::args::GenerateSourcemapArgs;
+use crate::cli::rojo::{RojoSourcemapArgs, project_name};
 use crate::editor::paths::{
     SOURCE_PATH_CONTEXT_PROPERTY, existing_script_path, infer_source_script,
     packed_link_enforcement,
@@ -126,6 +128,38 @@ pub(crate) fn load_existing_sourcemap_root(project_root: &Path) -> Result<Option
     let root: SourcemapNode = read_json_file(&sourcemap_path)
         .with_context(|| format!("Invalid JSON in {}", sourcemap_path.display()))?;
     Ok(Some(root))
+}
+
+/// Whether the sourcemap.json of a project that Rojo reads too is one that
+/// `rojo sourcemap` made of another project file beside it, for a build step
+/// or an editor that goes by that one. It names the file it is made of.
+pub(crate) fn is_of_another_project(loaded: &config::LoadedProject) -> bool {
+    if !loaded.shares_with_rojo() {
+        return false;
+    }
+    let mut start = Vec::new();
+    let read = std::fs::File::open(loaded.root.join("sourcemap.json"))
+        .and_then(|file| file.take(4_096).read_to_end(&mut start));
+    if read.is_err() {
+        return false;
+    }
+    let own = path_key(&loaded.tree_file());
+    let mut made_of = root_files(&String::from_utf8_lossy(&start))
+        .into_iter()
+        .map(|file| loaded.root.join(file))
+        .filter(|file| config::is_rojo_project(file) && file.is_file())
+        .peekable();
+    made_of.peek().is_some() && made_of.all(|file| path_key(&file) != own)
+}
+
+/// The files that the root of a sourcemap names, by how its text begins.
+fn root_files(start: &str) -> Vec<String> {
+    let root = start.split("\"children\"").next().unwrap_or_default();
+    let files = root.split_once("\"filePaths\"").map(|(_, files)| files);
+    files
+        .and_then(|files| Some(&files[files.find('[')?..=files.find(']')?]))
+        .and_then(|files| serde_json::from_str(files).ok())
+        .unwrap_or_default()
 }
 
 pub(crate) fn finalize_project_sourcemap_temp(
@@ -448,6 +482,10 @@ pub(crate) fn stage_restructured_stores(
     project_root: &Path,
     staged_root: &Path,
 ) -> Result<bool> {
+    let loaded = config::try_load_project(None, Some(project_root))?;
+    if loaded.as_ref().is_some_and(is_of_another_project) {
+        return Ok(false);
+    }
     let staged = staged_root.join("sourcemap.json");
     let held = match read_file_if_present(&staged)? {
         Some(held) => held,
@@ -669,6 +707,9 @@ pub(crate) fn generate_project_sourcemap(project_root: &Path) -> Result<()> {
 pub(crate) fn generate_project_sourcemap_at(project_root: &Path, source: &Path) -> Result<()> {
     let loaded = config::try_load_project(None, Some(project_root))?
         .filter(|loaded| loaded.root == project_root);
+    if loaded.as_ref().is_some_and(is_of_another_project) {
+        return Ok(());
+    }
     let root = if loaded.is_some() {
         build_project_sourcemap_with_loaded(project_root, loaded.as_ref())?
     } else {
@@ -933,6 +974,104 @@ pub(crate) fn generate_sourcemap_command(
     follow_project_files(&project_file, None, quiet, write)
 }
 
+/// Writes the sourcemap as `rojo sourcemap` does: under the project's name,
+/// with the project file at its root, and scripts alone unless asked.
+pub(crate) fn rojo_sourcemap_command(
+    args: RojoSourcemapArgs,
+    project: Option<&Path>,
+) -> Result<()> {
+    let project_file = config::load_project(project, None)?.path;
+    let write = |loaded: &config::LoadedProject| {
+        let started = Instant::now();
+        let built = build_project_sourcemap_with_loaded(&loaded.root, Some(loaded))?;
+        let scripts = args.watch.then(|| mapped_files(&built, &loaded.root));
+        let mut root = as_rojo_has_it(built, loaded)?;
+        if !args.include_non_scripts {
+            keep_scripts(&mut root);
+        }
+        rewrite_paths(&mut root, &|path| match args.absolute {
+            true => absolutize_for_daemon(&loaded.root.join(path))
+                .to_string_lossy()
+                .replace('\\', "/"),
+            false => way_from(&loaded.root, Path::new(path)),
+        });
+        let text = serde_json::to_string(&root)?;
+        match &args.output {
+            None => println!("{text}"),
+            Some(output) => {
+                write_utf8_file(output, &text)?;
+                println!("Created sourcemap at {}", output.display());
+            }
+        }
+        Ok(Mapped {
+            scripts: Arc::new(scripts.unwrap_or_default()),
+            worked: started.elapsed(),
+            left: None,
+        })
+    };
+    if !args.watch {
+        return write(&config::load_project(Some(&project_file), None)?).map(drop);
+    }
+    follow_project_files(&project_file, None, Duration::from_millis(50), write)
+}
+
+fn as_rojo_has_it(
+    mut root: SourcemapNode,
+    loaded: &config::LoadedProject,
+) -> Result<SourcemapNode> {
+    if let Some(target) = &loaded.project.build_target {
+        for name in target.segments() {
+            let at = root.children.iter().position(|child| child.name == name);
+            let at = at.with_context(|| format!("The project holds no {name}"))?;
+            root = root.children.swap_remove(at);
+        }
+    }
+    root.name = project_name(loaded);
+    let file = path_to_sourcemap_relative(&loaded.root, &loaded.tree_file());
+    if !root.file_paths.contains(&file) {
+        root.file_paths.push(file);
+    }
+    Ok(root)
+}
+
+/// Leaves out what is no script and holds none.
+fn keep_scripts(node: &mut SourcemapNode) {
+    node.children.retain_mut(|child| {
+        keep_scripts(child);
+        !child.children.is_empty() || crate::editor::sync::is_lua_source_class(&child.class_name)
+    });
+}
+
+/// How `path` is reached from the folder `root`.
+fn way_from(root: &Path, path: &Path) -> String {
+    if !path.is_absolute() {
+        return path.to_string_lossy().into_owned();
+    }
+    let shared = (root.components().zip(path.components()))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let way = match shared {
+        0 => path.to_path_buf(),
+        _ => (root.components().skip(shared).map(|_| Path::new("..")))
+            .chain(
+                path.components()
+                    .skip(shared)
+                    .map(|part| Path::new(part.as_os_str())),
+            )
+            .collect(),
+    };
+    way.to_string_lossy().replace('\\', "/")
+}
+
+fn rewrite_paths(node: &mut SourcemapNode, to: &impl Fn(&str) -> String) {
+    for path in &mut node.file_paths {
+        *path = to(path);
+    }
+    for child in &mut node.children {
+        rewrite_paths(child, to);
+    }
+}
+
 fn filter_sourcemap_nodes(node: &mut SourcemapNode, matchers: &[globset::GlobMatcher]) -> bool {
     node.children
         .retain_mut(|child| filter_sourcemap_nodes(child, matchers));
@@ -1132,8 +1271,8 @@ fn as_the_files_make(
 }
 
 /// Has the sourcemap.json of the project at `root` hold what its files make,
-/// for a command that has the project. Gives its text, or nothing where no
-/// project file stands there.
+/// for a command that has the project, unless it is of another project. Gives
+/// its text, or nothing where no project file stands there.
 pub(crate) fn follow_the_files(root: &Path) -> Result<Option<Vec<u8>>> {
     let _span = crate::app::profile::span("sourcemap made from the files");
     let loaded = config::try_load_project(None, Some(root))?;
@@ -1141,6 +1280,9 @@ pub(crate) fn follow_the_files(root: &Path) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     };
     let file = root.join("sourcemap.json");
+    if is_of_another_project(&loaded) {
+        return Ok(read_file_if_present(&file)?);
+    }
     let (_, text, is_held) = as_the_files_make(&loaded, root, &file)?;
     if !is_held {
         atomic_write_file(&file, &text)?;
@@ -1174,7 +1316,7 @@ pub(crate) fn keep_project_sourcemap(
                 drop(project_access::acquire(&root, || Ok(()))?);
                 let started = Instant::now();
                 let mut left = written_at(&file);
-                if left.is_none() {
+                if left.is_none() || is_of_another_project(loaded) {
                     return Ok(Mapped {
                         scripts: Arc::default(),
                         worked: Duration::ZERO,
@@ -1570,5 +1712,49 @@ mod tests {
         assert!(map == built()?, "{}", serde_json::to_string(&map)?);
         let _ = std::fs::remove_dir_all(&staged);
         Ok(())
+    }
+
+    #[test]
+    fn a_library_with_a_project_of_its_own_stays_when_a_file_beside_it_changes() -> Result<()> {
+        let root = temp_dir("sourcemap-library");
+        let _clean = OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let put = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, text)
+        };
+        put(
+            "default.project.json",
+            r#"{"name":"Game","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src","Packages":{"$path":"Packages"}}}}"#,
+        )?;
+        put(
+            "Packages/_Index/a_lib@1.0.0/lib/default.project.json",
+            r#"{"name":"lib","tree":{"$path":"src"}}"#,
+        )?;
+        put("Packages/_Index/a_lib@1.0.0/lib/src/init.lua", "return {}")?;
+        put("src/One.luau", "return 1")?;
+        let mapped = || -> Result<String> {
+            let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+            let map = build_project_sourcemap_with_loaded(&root, Some(&loaded))?;
+            Ok(serde_json::to_string(&map)?)
+        };
+        for added in ["One", "Two", "Three"] {
+            put(&format!("src/{added}.luau"), "return 2")?;
+            let map = mapped()?;
+            assert!(map.contains(added), "{map}");
+            let library = r#"{"name":"lib","className":"ModuleScript","filePaths":["Packages/_Index/a_lib@1.0.0/lib/src/init.lua"]"#;
+            assert!(map.contains(library), "{map}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_outside_of_the_project_is_reached_from_its_folder() {
+        let root = std::env::temp_dir().join("team/game");
+        let shared = std::env::temp_dir().join("team/shared/init.luau");
+        assert_eq!(way_from(&root, &shared), "../shared/init.luau");
+        assert_eq!(way_from(&root, Path::new("src/A.luau")), "src/A.luau");
     }
 }

@@ -879,7 +879,6 @@ mod tests {
                 &["bs", "Lighting", "Brightness=3"],
                 &["bs", "Lighting", "--property", "Brightness=3"],
             ),
-            (&["build", "Game.rbxl"], &["build", "--output", "Game.rbxl"]),
             (
                 &[
                     "ba",

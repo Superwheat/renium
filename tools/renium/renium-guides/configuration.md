@@ -12,6 +12,7 @@
 
 `default.project.json` stays the one place for the tree, sync rules, `globIgnorePaths`, `servePlaceIds` and `blockedPlaceIds`, and Rojo goes on reading it, so teammates can use either program. Change the tree there. What only Renium knows (`settings`, `filters`, more `mounts`) goes into `renium.project.jsonc`. With several project files name one: `rbx init --rojo game.project.json`. `rbx init` and `rbx ir` name the fields Renium has no setting for.
 
+- Rojo's own command lines, tool managers, Wally, CI and the Luau language server: [rojo](rojo.md).
 - What a pull changes in `default.project.json`, `.meta.json` and `.model.json` files is written in Rojo's forms. A reference that Rojo could not read is not written there: the pull names it.
 - A `.model.json`, `.txt` or `.csv` file that the tree names by its own `$path` takes changed values back too. When its instance is renamed or deleted in Studio, the file stays and the pull names it: change the tree then.
 - All other instances stay in `instances/`, which Rojo does not read. A teammate who syncs with Rojo needs the place itself for them, and Rojo deletes what the files do not have inside a folder mapped with `$path`: put such instances elsewhere, into a `.model.json` or `.rbxm` file, or set `"$ignoreUnknownInstances": true` on the node.

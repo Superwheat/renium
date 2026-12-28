@@ -14,6 +14,7 @@ import {
 } from "./agentInstructions";
 import {
   bundledReniumCliPath,
+  findExecutableOnPath,
   reniumBinaryName,
 } from "./cliResolution";
 import {
@@ -73,6 +74,7 @@ import {
   normalizeServices,
   chooseProjectFolder,
   editorProjectFolder,
+  goesByRojoProject,
   isProjectFolder,
   pickWorkspaceRoot,
   recordValue,
@@ -600,6 +602,10 @@ class RobloxSyncController {
       generator.global?.trim()
     ) {
       this.output.appendLine("[renium] keeping custom Luau sourcemap generation settings");
+      return;
+    }
+    if (goesByRojoProject(projectRoot) && findExecutableOnPath("rojo")) {
+      this.output.appendLine("[renium] leaving the Luau sourcemap to `rojo sourcemap`, as the team has it");
       return;
     }
     try {
@@ -2122,7 +2128,7 @@ class RobloxSyncController {
       "build",
       "--project",
       manifest,
-      "--sourcemap",
+      ...(goesByRojoProject(cfg.projectRoot) ? [] : ["--sourcemap"]),
     ]);
   }
 

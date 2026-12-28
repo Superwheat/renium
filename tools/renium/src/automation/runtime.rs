@@ -4508,7 +4508,63 @@ fn automation_live_operation(
                 .filter(|team_create| *team_create),
         );
     }
+    if operation == op::LIVE_STOP {
+        let mut served = state.served.lock_recover();
+        served.retain(|served| served.context.root != context.root);
+    } else if let Some(pid) = parameters["servedBy"].as_u64() {
+        serve_for(state, context, pid as u32);
+    }
     Ok(result)
+}
+
+/// Has the Live Sync of `context` end with the process `pid`.
+fn serve_for(state: &automation::State, context: &automation::BoundContext, pid: u32) {
+    let Some(started) = crate::app::update::process_start_identity(pid) else {
+        return;
+    };
+    let mut served = state.served.lock_recover();
+    served.retain(|served| served.context.root != context.root || served.pid != pid);
+    served.push(automation::Served {
+        context: context.clone(),
+        pid,
+        started,
+    });
+}
+
+/// Ends each Live Sync whose `rbx serve` ended, by itself or by force.
+pub(crate) fn stop_unserved(state: &Arc<automation::State>, bridge: &Arc<BridgeServer>) {
+    let mut served = state.served.lock_recover();
+    if served.is_empty() {
+        return;
+    }
+    let (left, ended) = std::mem::take(&mut *served)
+        .into_iter()
+        .partition::<Vec<_>, _>(|served| {
+            crate::daemon::is_recorded_process(served.pid, &served.started)
+        });
+    *served = left;
+    for ended in ended {
+        if (served.iter()).any(|other| other.context.root == ended.context.root) {
+            continue;
+        }
+        let (state, bridge) = (Arc::clone(state), Arc::clone(bridge));
+        std::thread::spawn(move || {
+            let stopped = automation_live_operation(
+                op::LIVE_STOP,
+                &ended.context,
+                &json!({ "manageFiles": true, "compact": true }),
+                &state,
+                &bridge,
+                1.0,
+            );
+            if let Err(failure) = stopped {
+                log_global(
+                    3,
+                    format_args!("[renium] the Live Sync of an ended serve: {}", failure.0.m),
+                );
+            }
+        });
+    }
 }
 
 fn automation_live_operation_result(

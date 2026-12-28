@@ -562,6 +562,13 @@ pub struct Review {
     pub created: Instant,
 }
 
+/// A Live Sync that runs for as long as the `rbx serve` that started it.
+pub(crate) struct Served {
+    pub(crate) context: BoundContext,
+    pub(crate) pid: u32,
+    pub(crate) started: String,
+}
+
 pub struct State {
     pub(crate) authority: std::sync::OnceLock<authorization::Authority>,
     pub(crate) property_access: Mutex<property_access::Policy>,
@@ -576,6 +583,7 @@ pub struct State {
     reviews: Mutex<HashMap<String, Review>>,
     available_update: Mutex<Option<String>>,
     live_sync: live::Manager,
+    pub(crate) served: Mutex<Vec<Served>>,
     collab: crate::collab::Manager,
 }
 
@@ -594,6 +602,7 @@ impl Default for State {
             reviews: Mutex::new(HashMap::new()),
             available_update: Mutex::new(None),
             live_sync: live::Manager::default(),
+            served: Mutex::default(),
             collab: crate::collab::Manager::default(),
         }
     }

@@ -1072,6 +1072,11 @@ fn run_cli_from_args(
             "The folder this ran in was deleted or replaced. Enter it again (`cd \"$PWD\"`) or go to another one"
         );
     }
+    let named = cli::rojo::take_project(&mut cli.command);
+    let is_rojos = cli::rojo::is_rojos(&cli.command, named.is_some());
+    if let Some(project) = named {
+        cli.project = Some(cli::rojo::named_project(&project)?);
+    }
     context::set_named_root(match root {
         Some(_) => std::env::current_dir().ok(),
         None => cli::config::named_root(&matches),
@@ -1124,7 +1129,8 @@ fn run_cli_from_args(
         given.is_some_and(|given| matches!(given.try_get_one::<bool>(option), Ok(Some(true))))
     };
     daemon::bind_meanwhile(given("push"));
-    let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
+    let keeps_agent_files =
+        !is_plugin_child() && !is_rojos && checks_agent_instructions(&cli.command);
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
     let (alone, names_classes) = (session.is_none(), cli::queue::names_classes(running));
@@ -1165,13 +1171,9 @@ fn run_cli_from_args(
         && let Some(minimum) = update::unsupported_below()
     {
         anyhow::bail!(
-            "Renium {} is no longer supported (the oldest supported version is {minimum}): run `rbx upd apply`{}, then repeat the command",
+            "Renium {} is no longer supported (the oldest supported version is {minimum}): {}, then repeat the command",
             app::build::VERSION,
-            if update::runs_from_an_editor_extension() {
-                ", restart the editor whose Renium extension this is"
-            } else {
-                ""
-            }
+            update::how_to_update(),
         );
     }
     let project = cli.project.clone();
