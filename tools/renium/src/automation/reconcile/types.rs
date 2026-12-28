@@ -778,28 +778,22 @@ impl VerifiedFullPush {
 
     /// The files with edits of their own beside what a pull wrote and pushes
     /// sent since. `None` where a pull has to compare every file with Studio:
-    /// its sourcemap is not as it left it, or a file says what no such edit
-    /// does.
+    /// a file says what no such edit does.
     fn unsent(&mut self, args: &crate::cli::PullArgs) -> Result<Option<BTreeSet<PathBuf>>> {
         let root = &args.project_root;
         self.pulled = self.take_pulled();
         let Some(pulled) = &mut self.pulled else {
             return Ok(None);
         };
-        let made = match pulled.captured {
-            true => sourcemap_as_made(root)?,
-            false => None,
-        };
-        if let Some(made) = made {
+        if pulled.captured || !sourcemap_state_as_left(root, &pulled.sourcemap)? {
+            let Some(made) = sourcemap_as_made(root)? else {
+                log_global(
+                    5,
+                    format_args!("[renium] baseline: pull whole: sourcemap.json is not known"),
+                );
+                return Ok(None);
+            };
             pulled.sourcemap = made;
-        } else if pulled.captured || !sourcemap_state_as_left(root, &pulled.sourcemap)? {
-            log_global(
-                5,
-                format_args!(
-                    "[renium] baseline: pull whole: sourcemap.json is not as the last pull left it"
-                ),
-            );
-            return Ok(None);
         }
         self.exchange_left();
         if let Some(pulled) = self.pulled.as_mut().filter(|pulled| pulled.captured) {
@@ -1734,11 +1728,26 @@ pub(crate) fn sourcemap_made_anew(root: &Path, sourcemap: &[u8]) {
     MADE_ANEW.lock_recover().insert(root.to_path_buf(), now);
 }
 
-/// The project's sourcemap where it is known for what the files make.
+/// The project's sourcemap, which holds what the files make.
 fn sourcemap_as_made(root: &Path) -> Result<Option<Box<SourcemapState>>> {
     let now = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
-    let is_made = MADE_ANEW.lock_recover().get(root) == Some(&now);
-    Ok(is_made.then(|| Box::new(now)))
+    if MADE_ANEW.lock_recover().get(root) == Some(&now) {
+        return Ok(Some(Box::new(now)));
+    }
+    let made = match crate::project::sourcemap::follow_the_files(root) {
+        Ok(Some(made)) => made,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            log_global(5, format_args!("[renium] no sourcemap is made: {error:#}"));
+            return Ok(None);
+        }
+    };
+    sourcemap_made_anew(root, &made);
+    let state = crate::snapshot::export::file_publish_state(&made);
+    Ok(Some(Box::new(SourcemapState::from([(
+        SOURCEMAP.into(),
+        state,
+    )]))))
 }
 
 /// A pull's use of the held baseline.

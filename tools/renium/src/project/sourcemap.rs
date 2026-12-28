@@ -1111,6 +1111,42 @@ fn follow_project_files(
     }
 }
 
+/// The sourcemap that the files of the project make, its text, and whether
+/// `file` holds it: the text is what stands there then.
+fn as_the_files_make(
+    loaded: &config::LoadedProject,
+    root: &Path,
+    file: &Path,
+) -> Result<(SourcemapNode, Vec<u8>, bool)> {
+    let mut built = build_project_sourcemap_with_loaded(root, Some(loaded))?;
+    sort_sourcemap_root_children(&mut built);
+    let mut text = serde_json::to_vec(&built)?;
+    text.push(b'\n');
+    let held = read_file_if_present(file)?.unwrap_or_default();
+    let is_held = held == text
+        || !held.starts_with(br#"{"name":"#)
+            && serde_json::from_slice::<SourcemapNode>(&held).is_ok_and(|held| held == built);
+    let text = if is_held { held } else { text };
+    Ok((built, text, is_held))
+}
+
+/// Has the sourcemap.json of the project at `root` hold what its files make,
+/// for a command that has the project. Gives its text, or nothing where no
+/// project file stands there.
+pub(crate) fn follow_the_files(root: &Path) -> Result<Option<Vec<u8>>> {
+    let _span = crate::app::profile::span("sourcemap made from the files");
+    let loaded = config::try_load_project(None, Some(root))?;
+    let Some(loaded) = loaded.filter(|loaded| loaded.root == root) else {
+        return Ok(None);
+    };
+    let file = root.join("sourcemap.json");
+    let (_, text, is_held) = as_the_files_make(&loaded, root, &file)?;
+    if !is_held {
+        atomic_write_file(&file, &text)?;
+    }
+    Ok(Some(text))
+}
+
 /// Keeps the sourcemap.json of a project the daemon works for as the files
 /// are, where there is one: a command or an editor that changes them without
 /// Studio, a Git checkout and a push write none. `as_made` takes what it holds
@@ -1154,19 +1190,8 @@ pub(crate) fn keep_project_sourcemap(
                         left,
                     });
                 }
-                let mut built = build_project_sourcemap_with_loaded(&root, Some(loaded))?;
-                sort_sourcemap_root_children(&mut built);
-                let mut text = serde_json::to_vec(&built)?;
-                text.push(b'\n');
-                let held = read_file_if_present(&file)?.unwrap_or_default();
-                let is_as_built = held == text
-                    || !held.starts_with(br#"{"name":"#)
-                        && serde_json::from_slice::<SourcemapNode>(&held)
-                            .is_ok_and(|held| held == built);
-                if is_as_built {
-                    as_made(&root, &held);
-                } else {
-                    drop(held);
+                let (built, text, is_held) = as_the_files_make(loaded, &root, &file)?;
+                if !is_held {
                     let Some(_project) = project_access::try_acquire(&root)? else {
                         continue;
                     };
@@ -1176,8 +1201,8 @@ pub(crate) fn keep_project_sourcemap(
                     }
                     atomic_write_file(&file, &text)?;
                     left = written_at(&file);
-                    as_made(&root, &text);
                 }
+                as_made(&root, &text);
                 let scripts = Arc::new(mapped_files(&built, &root));
                 drop((built, text));
                 last = made.map(|made| (made, left, Arc::clone(&scripts)));
