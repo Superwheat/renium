@@ -2454,7 +2454,7 @@ fn log_status_overrun(
 fn reconnect_wait(bridge: &BridgeServer) -> Duration {
     let started = crate::daemon::memory::uptime() < Duration::from_secs(3)
         && bridge.list_bridge_clients().is_empty()
-        && !crate::studio::diagnosis::studio_process_ids().is_empty();
+        && workflows::a_studio_may_connect();
     Duration::from_secs(if started { 2 } else { 0 })
 }
 
