@@ -893,7 +893,7 @@ fn rewrite_projected_sourcemap_paths(
     target: &mut Vec<String>,
 ) -> Result<()> {
     let transformed = projection.transformed_source_for_target(target);
-    let in_a_file = in_a_file || transformed.is_some();
+    let in_a_file = in_a_file || transformed.is_some() || sources.is_a_file(target);
     if let Some(source) = transformed {
         if !node.file_paths.is_empty() {
             node.file_paths = vec![path_to_sourcemap_relative(&loaded.root, source)];
@@ -1766,6 +1766,33 @@ mod tests {
             let library = r#"{"name":"lib","className":"ModuleScript","filePaths":["Packages/_Index/a_lib@1.0.0/lib/src/init.lua"]"#;
             assert!(map.contains(library), "{map}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_script_inside_a_model_file_names_no_file_of_its_own() -> Result<()> {
+        let root = temp_dir("sourcemap-model");
+        let _clean = OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let inner = rbx_dom_weak::InstanceBuilder::new("ModuleScript").with_name("Inner");
+        let model = rbx_dom_weak::InstanceBuilder::new("ModuleScript").with_child(inner);
+        let dom = rbx_dom_weak::WeakDom::new(model);
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, &[dom.root_ref()])?;
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(root.join("Old.rbxm"), &bytes)?;
+        std::fs::write(root.join("src/New.rbxm"), &bytes)?;
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"Game","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src","Old":{"$path":"Old.rbxm"}}}}"#,
+        )?;
+        let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+        let map = build_project_sourcemap_with_loaded(&root, Some(&loaded))?;
+        let map = serde_json::to_string(&map)?;
+        let inner = r#"{"name":"Inner","className":"ModuleScript"}"#;
+        assert_eq!(map.matches(inner).count(), 2, "{map}");
+        assert!(map.contains(r#""filePaths":["Old.rbxm"]"#), "{map}");
         Ok(())
     }
 

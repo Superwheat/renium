@@ -1981,6 +1981,12 @@ impl<'a> StagedSources<'a> {
         })
     }
 
+    /// Whether the project maps one file to `target`.
+    pub(crate) fn is_a_file(&self, target: &[String]) -> bool {
+        let mut mappings = self.mappings.iter();
+        mappings.any(|mapping| mapping.target == target && mapping.source.is_file())
+    }
+
     pub(crate) fn source_of(&mut self, staged_relative: &Path) -> Result<PathBuf> {
         self.of_segments(&path_segments(staged_relative))
     }
