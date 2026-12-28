@@ -1580,6 +1580,44 @@ pub(crate) fn unlike_pairs(
     Ok(unlike)
 }
 
+/// The instances that `obs_to_des` pairs, or those at one place where it is
+/// empty, that hold another value: their rows in both stores, each pair with
+/// the names of those values.
+pub(crate) fn rows_unlike(
+    (desired, observed): (&BlockStore<'_>, &BlockStore<'_>),
+    obs_to_des: &[Option<usize>],
+) -> Result<BTreeMap<(usize, usize), BTreeSet<String>>> {
+    let sides = Sides {
+        desired,
+        observed,
+        desired_rows: &[],
+        observed_rows: &[],
+        obs_to_des,
+        is_twin: &[],
+        edited: None,
+        database: rbx_reflection_database::get()?,
+        service: "",
+    };
+    let settled = |value: &ExtractedValue| match value {
+        ExtractedValue::Json(value) => !unsettled(value),
+        _ => true,
+    };
+    let units = changed_rows(&sides, &[], false, |columns| {
+        let cells = (columns.iter()).flat_map(|(name, cells)| cells.iter().map(move |c| (name, c)));
+        let apart = cells.filter(|(_, (_, _, d, o))| {
+            !matches!((d, o), (Some(d), Some(o)) if settled(d) && d.same_bits(o))
+        });
+        Ok(apart
+            .map(|(name, (d_row, o_row, ..))| ((*d_row, *o_row), name.clone()))
+            .collect::<Vec<_>>())
+    })?;
+    let mut unlike = BTreeMap::<_, BTreeSet<_>>::new();
+    for (rows, name) in units.into_iter().flatten() {
+        unlike.entry(rows).or_default().insert(name);
+    }
+    Ok(unlike)
+}
+
 pub(crate) fn matching_rows_by_column_hash_stores(
     (desired, observed): (&BlockStore<'_>, &BlockStore<'_>),
     (desired_rows, observed_rows): (&[SettingsBytecodeInstance], &[SettingsBytecodeInstance]),

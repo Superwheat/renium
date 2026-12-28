@@ -2943,7 +2943,7 @@ fn push_compared_project(
         (captured, &held_names),
         &beside,
     )?;
-    let pulled = pulled.or_else(|| {
+    let mut pulled = pulled.or_else(|| {
         let whole = whole_project_push && captured_anew;
         whole.then(|| Pulled::captured(&aligned, &project))
     });
@@ -3103,12 +3103,9 @@ fn push_compared_project(
     let mut history =
         history::SyncHistory::begin_push(&root, &src_dir, &before, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
-    // What an import settles by, right after all of Studio was read.
-    let read_before = (pulled.as_ref())
-        .filter(|pulled| settle_native_import && pulled.proof.is_null())
-        .map(|_| capture_push_proof_for_settlement(bridge, &guard))
-        .transpose()?
-        .flatten();
+    // All of Studio was read right before: what the push changes is told to the
+    // import that settles by it and to the next pull.
+    prove_pulled(bridge, &guard, pulled.as_mut(), settle_native_import)?;
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
     let virtual_files = if requires_stage && !holds_files {
@@ -3287,7 +3284,7 @@ fn push_compared_project(
     let generated = generated.collect::<HashSet<_>>();
     let pulled = pulled.map(|pulled| pulled.follow_written(&project, &pushed.generated));
     let project = expect_generated(project, pushed.generated, &mut prepared_verification);
-    let mut left = VerifiedFullPush::unproven(project, pulled);
+    let left = VerifiedFullPush::unproven(project, pulled);
     let names_changes = replacement.is_none() && !has_adapters && link_enforcement.is_none();
     let changed = |left: &VerifiedFullPush, services: &[String]| match names_changes {
         true => read_back_changed((context, bridge), services, left),
@@ -3295,7 +3292,7 @@ fn push_compared_project(
     };
     // An import settles by the instances it changed where Studio names them.
     let import_changed = settle_native_import
-        .then(|| left.going_by(read_before, |left| changed(left, services)))
+        .then(|| changed(&left, services))
         .transpose()?
         .flatten();
     if let Some((proof, settled)) = (can_settle_in_background

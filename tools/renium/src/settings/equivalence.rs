@@ -2566,7 +2566,10 @@ struct BareCopy<'s> {
 
 impl<'s> BareCopy<'s> {
     fn read(bytes: &'s [u8]) -> Result<Self> {
-        let store = BlockStore::open(bytes)?.holding();
+        Self::of(BlockStore::open(bytes)?.holding())
+    }
+
+    fn of(store: BlockStore<'s>) -> Result<Self> {
         let mut document = store.structure()?;
         let unique_ids = store.extract_unique_ids_and_root_camera(&mut document.instances)?;
         Ok(Self {
@@ -2597,7 +2600,16 @@ pub(crate) fn ids_told_in_order(reference: &[u8], observed: &[u8]) -> Result<Opt
     let _span = crate::app::profile::span("store ids told in order");
     let (reference, observed) =
         rayon::join(|| BareCopy::read(reference), || BareCopy::read(observed));
-    let (reference, observed) = (reference?, observed?);
+    let told = told_in_order(&reference?, &observed?)?;
+    Ok(told.map(|(ids, _)| ids))
+}
+
+/// Those ids, and where each instance stands in `reference`.
+#[allow(clippy::type_complexity)]
+fn told_in_order(
+    reference: &BareCopy<'_>,
+    observed: &BareCopy<'_>,
+) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
     let told = match_settings_ids_inner(
         &reference.document,
         &observed.document,
@@ -2609,8 +2621,99 @@ pub(crate) fn ids_told_in_order(reference: &[u8], observed: &[u8]) -> Result<Opt
     let Some((ids, places, by_order)) = told else {
         return Ok(None);
     };
-    let holds = by_order.is_empty() || order_holds([&reference, &observed], &places, &by_order)?;
-    Ok(holds.then_some(ids))
+    let holds = by_order.is_empty() || order_holds([reference, observed], &places, &by_order)?;
+    Ok(holds.then_some((ids, places)))
+}
+
+/// The ids `observed` takes of `reference` and where its instances stand
+/// there, where both hold the same ones, each under the same parent.
+#[allow(clippy::type_complexity)]
+fn same_instances_placed(
+    reference: &BareCopy<'_>,
+    observed: &BareCopy<'_>,
+) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
+    let told = match told_in_order(reference, observed)? {
+        None => match_opened_block_stores_compact(&reference.store, &observed.store)?,
+        told => told,
+    };
+    let [theirs, own] = [reference, observed].map(|copy| &copy.document.instances);
+    Ok(told.filter(|(_, places)| {
+        places.par_iter().zip(own).all(|(place, own)| {
+            place.is_some_and(|place| {
+                let theirs = &theirs[place];
+                let parent = own.parent_index.map(|parent| places[parent]);
+                theirs.name == own.name
+                    && theirs.class_name == own.class_name
+                    && theirs.parent_index.map(Some) == parent
+            })
+        })
+    }))
+}
+
+/// What a pull of all that Studio holds in a store of `service` changes in the
+/// one of the `files`, or `None` where it leaves that as it is, as it does
+/// where Studio lists the instances in another order or its camera moved.
+pub(crate) fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
+    use crate::settings::bytecode::blocks::{bulk_diff::rows_unlike, instance_count};
+
+    let counts = instance_count(files).zip(instance_count(studio));
+    if counts.is_some_and(|(files, studio)| files != studio) {
+        return Ok(Some("another number of instances".into()));
+    }
+    let _span = crate::app::profile::span("what a pull of a captured store changes");
+    let [files, studio] = [BlockStore::open(files)?, BlockStore::open(studio)?];
+    let [files, studio] = [files, studio].map(BlockStore::holding);
+    let one_tree = files.holds_structure_of(&studio);
+    let in_place = one_tree.then(|| rows_unlike((&files, &studio), &[]));
+    let in_place = in_place.transpose()?;
+    if in_place.as_ref().is_some_and(BTreeMap::is_empty) {
+        return Ok(None);
+    }
+    let (files, studio) = rayon::join(|| BareCopy::of(files), || BareCopy::of(studio));
+    let (files, studio) = (files?, studio?);
+    let held_ids = files.ids();
+    let (ids, unlike) = match in_place {
+        Some(unlike) => (held_ids.clone(), unlike),
+        None => {
+            let Some((ids, places)) = same_instances_placed(&files, &studio)? else {
+                return Ok(Some("other instances".into()));
+            };
+            (ids, rows_unlike((&files.store, &studio.store), &places)?)
+        }
+    };
+    let camera = workspace_current_camera_index(&files.document)
+        .zip(workspace_current_camera_index(&studio.document));
+    let unlike = (unlike.into_iter())
+        .filter(|(rows, _)| Some(*rows) != camera)
+        .collect::<Vec<_>>();
+    let (mut as_held, mut as_named) = (true, true);
+    for unlike in unlike.chunks(COMPACT_HYDRATE_BATCH) {
+        let (held_rows, rows): (Vec<_>, Vec<_>) = unlike.iter().map(|(rows, _)| *rows).unzip();
+        let (held, now) = rayon::join(
+            || files.rows(&held_ids, &held_rows),
+            || studio.rows(&ids, &rows),
+        );
+        let held = held?.into_iter().collect::<HydratedRows>();
+        let now = now?.into_iter().collect::<HydratedRows>();
+        let same = (unlike.par_iter())
+            .map(|((held_row, row), _)| {
+                let (held, now) = (&held[held_row], &now[row]);
+                let same = pulled_instance_values_unchanged(held, now, Some(service))?;
+                let same_id = held.properties.get("UniqueId") == now.properties.get("UniqueId");
+                Ok(same.filter(|_| same_id).unwrap_or_default())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (((held_row, _), names), (same_held, same_named)) in unlike.iter().zip(same) {
+            as_held &= same_held;
+            as_named &= same_named;
+            if !as_held && !as_named {
+                let names = Vec::from_iter(names.iter().map(String::as_str)).join(", ");
+                let name = &held[held_row].name;
+                return Ok(Some(format!("another {names} of {name}")));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Whether namesakes paired `by_order` are one another's counterparts, with

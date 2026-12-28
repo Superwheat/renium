@@ -8,7 +8,7 @@ use iced_x86::{Decoder, DecoderOptions};
 use std::fmt::Write as _;
 use x64::panels::Call;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct Layout {
     calls: Arc<[Call]>,
     /// From where to where the function goes that does a test's tasks.

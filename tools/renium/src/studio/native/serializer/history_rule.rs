@@ -10,7 +10,7 @@ const LISTENERS: usize = 2;
 const TOLD: usize = 5;
 
 /// A table through which Studio tells the service of changes.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub(super) struct Listener {
     /// Where the service holds it.
     pub offset: u64,
@@ -22,7 +22,9 @@ pub(super) struct Listener {
 }
 
 /// What a method compares to tell a teammate's change from the user's.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(super) struct Asks {
     /// The function that answers with the place that says whose changes the
     /// current thread makes.
@@ -42,7 +44,7 @@ pub(super) struct Hears {
     pub value: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub(super) struct HistoryRule {
     pub listeners: Vec<Listener>,
     pub asks: Asks,

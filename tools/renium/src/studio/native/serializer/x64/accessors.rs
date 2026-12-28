@@ -98,7 +98,9 @@ fn traced<'a>(
 }
 
 /// How a property is read and set as text.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(crate) struct TextCodec {
     /// Where the descriptor keeps the object that knows the property.
     pub(crate) binding: usize,

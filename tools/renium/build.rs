@@ -1095,6 +1095,9 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
 }
 
 fn main() {
+    // The native tests are asserts, which the flag for Luau in .cargo/config.toml takes out.
+    // SAFETY: no other thread runs yet.
+    unsafe { env::remove_var("CXXFLAGS") };
     println!("cargo:rerun-if-changed=native/renium_studio_functions.h");
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");

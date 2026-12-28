@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use full_moon::ast;
 use full_moon::ast::punctuated::Punctuated;
@@ -713,7 +714,7 @@ pub(super) fn undefined_among(
     if is_test(Path::new(path)) || source.contains("setfenv") || source.contains("getfenv") {
         return Vec::new();
     }
-    let mut known = GIVEN.split_whitespace().collect::<HashSet<_>>();
+    static KNOWN: LazyLock<HashSet<&str>> = LazyLock::new(|| GIVEN.split_whitespace().collect());
     let read;
     let globals = match known_globals {
         Some(_) => known_globals,
@@ -725,7 +726,7 @@ pub(super) fn undefined_among(
     if let Some(globals) = globals {
         let open = globals.iter();
         let open =
-            open.filter(|(name, global)| !global.read.is_empty() && !known.contains(name.as_str()));
+            open.filter(|(name, global)| !global.read.is_empty() && !KNOWN.contains(name.as_str()));
         let mut open = open.collect::<Vec<_>>();
         // What `x += 1` and `x = x + 1` compile to does not tell them apart.
         if open.iter().all(|(_, global)| !global.set) {
@@ -745,9 +746,10 @@ pub(super) fn undefined_among(
     });
     let open = open.collect::<Vec<_>>();
     let set = open.iter().filter(|name| name.writes && !name.reads);
-    known.extend(set.map(|name| name.name.as_str()));
+    let set = set.map(|name| name.name.as_str()).collect::<HashSet<_>>();
+    let is_known = |name: &str| KNOWN.contains(name) || set.contains(name);
     let mut found: Vec<(String, Vec<usize>)> = Vec::new();
-    for name in open.iter().filter(|name| !known.contains(&*name.name)) {
+    for name in open.iter().filter(|name| !is_known(&name.name)) {
         match found.iter_mut().find(|(known, _)| *known == name.name) {
             Some((_, lines)) => lines.push(name.line),
             None => found.push((name.name.clone(), vec![name.line])),

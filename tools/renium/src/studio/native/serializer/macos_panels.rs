@@ -2,7 +2,10 @@
 //! the choice between the panels, and the end of what keeps them. Renium's part
 //! in Studio learns it from a file, so that a test Renium starts leaves out
 //! those that only a person looks at.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
 
 use super::super::arm64_flow::{Flow, Root, Value};
 use super::image::{Image, one};
@@ -24,9 +27,9 @@ const THIS: Value = Value {
 };
 
 /// A call, or a jump in place of a last call, and the function it leads to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Call {
-    pub what: &'static str,
+    pub what: Cow<'static, str>,
     pub at: u64,
     pub function: u64,
 }
@@ -70,7 +73,11 @@ pub(super) fn calls(image: &Image) -> Result<Vec<Call>> {
         ("end", end, sites(end, &|caller| ends.contains(&caller))),
     ];
     let calls = found.into_iter().flat_map(|(what, function, sites)| {
-        let call = move |at| Call { what, at, function };
+        let call = move |at| Call {
+            what: Cow::Borrowed(what),
+            at,
+            function,
+        };
         sites.into_iter().map(call)
     });
     Ok(calls.collect())
@@ -381,7 +388,11 @@ mod tests {
             let callers = image.callers(&BTreeSet::from([function]));
             let at = callers.iter().find(|(caller, ..)| *caller == within);
             let at = at.unwrap().1;
-            Call { what, at, function }
+            Call {
+                what: Cow::Borrowed(what),
+                at,
+                function,
+            }
         });
         assert_eq!(calls(&image).unwrap(), expected.collect::<Vec<_>>());
         for (kept, tracks, ends) in [

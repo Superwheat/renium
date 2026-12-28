@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::flow::{Code, Range, instructions};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PeSection {
     pub(crate) name: [u8; 8],
     pub(crate) virtual_size: usize,

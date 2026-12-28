@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -23,6 +23,8 @@ const TOLD_WHOLE: usize = 6;
 const TOLD_AGAIN: usize = 3;
 const SHORT: usize = 160;
 const RUNTIMES: usize = 24;
+/// The number of the first error found in a log. A runtime counts from 1.
+const MISSED_IDS: u64 = 1 << 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -105,19 +107,61 @@ struct Runtime {
     server: bool,
     player: String,
     items: Vec<Item>,
+    /// The process and the moment it began to listen in, for one that had
+    /// logged more by then than Studio keeps for it.
+    missed: Option<(u32, SystemTime)>,
     /// The agents that worked in it.
     agents: HashSet<String>,
     noted: Instant,
 }
 
-static HEARD: Mutex<Vec<Runtime>> = Mutex::new(Vec::new());
-
-/// Notes what a runtime of the Edit window `window` told.
-pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
-    note_in(&mut HEARD.lock_recover(), window, info, news);
+impl Runtime {
+    /// Adds errors of the log it shares with the other side of a test. One that
+    /// names no script of either side counts for both.
+    fn add_missed(&mut self, errors: Vec<Value>) {
+        let others: &[&str] = if self.server {
+            &[".PlayerScripts.", ".PlayerGui.", "ReplicatedFirst."]
+        } else {
+            &["ServerScriptService.", "ServerStorage."]
+        };
+        for error in errors {
+            let text = |field: &str| error[field].as_str().unwrap_or_default().to_string();
+            let (message, stack) = (text("message"), text("where"));
+            let names = |script: &&str| message.contains(*script) || stack.contains(*script);
+            if others.iter().any(names) {
+                continue;
+            }
+            match self.items.iter_mut().find(|item| item.message == message) {
+                Some(item) if item.id >= MISSED_IDS => item.count += 1,
+                Some(_) => {}
+                None => self.items.push(Item {
+                    id: MISSED_IDS + self.items.len() as u64,
+                    kind: Kind::Error,
+                    message,
+                    stack: Some(stack).filter(|stack| !stack.is_empty()),
+                    count: 1,
+                    by: String::new(),
+                    told: HashMap::new(),
+                }),
+            }
+        }
+    }
 }
 
-fn note_in(runtimes: &mut Vec<Runtime>, window: &str, info: &BridgeInfoPayload, news: &Value) {
+static HEARD: Mutex<Vec<Runtime>> = Mutex::new(Vec::new());
+
+/// Notes what a runtime of the Edit window `window` told, one in Studio `pid`.
+pub(crate) fn note(window: &str, info: &BridgeInfoPayload, pid: Option<u32>, news: &Value) {
+    note_in(&mut HEARD.lock_recover(), window, info, pid, news);
+}
+
+fn note_in(
+    runtimes: &mut Vec<Runtime>,
+    window: &str,
+    info: &BridgeInfoPayload,
+    pid: Option<u32>,
+    news: &Value,
+) {
     let known = runtimes
         .iter()
         .position(|runtime| runtime.id == info.runtime_id);
@@ -133,6 +177,7 @@ fn note_in(runtimes: &mut Vec<Runtime>, window: &str, info: &BridgeInfoPayload, 
             server: info.bridge_role == BRIDGE_ROLE_PLAY_SERVER,
             player: String::new(),
             items: Vec::new(),
+            missed: None,
             agents: HashSet::new(),
             noted: Instant::now(),
         });
@@ -146,6 +191,11 @@ fn note_in(runtimes: &mut Vec<Runtime>, window: &str, info: &BridgeInfoPayload, 
         let (Some(id), Some(message)) = (told["id"].as_u64(), text("message")) else {
             continue;
         };
+        if told["kind"] == "missed" {
+            let at = message.parse().map(Duration::from_millis);
+            runtime.missed = pid.zip(at.ok().map(|at| SystemTime::UNIX_EPOCH + at));
+            continue;
+        }
         let count = told["count"].as_u64().unwrap_or(1);
         if let Some(item) = runtime.items.iter_mut().find(|item| item.id == id) {
             item.message = message;
@@ -167,6 +217,24 @@ fn note_in(runtimes: &mut Vec<Runtime>, window: &str, info: &BridgeInfoPayload, 
             by: text("by").unwrap_or_default(),
             told: HashMap::new(),
         });
+    }
+}
+
+/// Notes the errors that the runtimes of `window` could not hear, from what
+/// `logged` finds for the process of one.
+fn note_missed(window: &str, logged: impl Fn(u32, SystemTime) -> Vec<Value>) {
+    let mut heard = HEARD.lock_recover();
+    let of_window = heard.iter_mut().filter(|runtime| runtime.window == window);
+    let missed = of_window
+        .filter_map(|runtime| Some((runtime.id.clone(), runtime.missed.take()?)))
+        .collect::<Vec<_>>();
+    drop(heard);
+    for (id, (pid, until)) in missed {
+        let errors = logged(pid, until);
+        let mut heard = HEARD.lock_recover();
+        if let Some(runtime) = heard.iter_mut().find(|runtime| runtime.id == id) {
+            runtime.add_missed(errors);
+        }
     }
 }
 
@@ -224,6 +292,7 @@ pub(crate) fn tell(
     };
     // Takes what the runtimes have sent.
     bridge.play_runtimes(BridgeTarget::Server, Some(window));
+    note_missed(window, crate::studio::diagnosis::errors_before);
     let runs = |id: &str| bridge.is_connected(id);
     for line in untold(window, plays, project, answer, &caller.agent, runs) {
         emit_last_notice(&line);
@@ -487,7 +556,7 @@ mod tests {
             bridge_role: role.to_string(),
             ..BridgeInfoPayload::default()
         };
-        note(window, &info, &news);
+        note(window, &info, Some(7), &news);
     }
 
     fn server(window: &str, news: Value) {
@@ -531,6 +600,41 @@ mod tests {
     }
 
     #[test]
+    fn what_a_runtime_came_too_late_for_is_told_from_the_log() {
+        let _turn = TURN.lock_recover();
+        let window = "news-missed";
+        let missed = json!({ "id": 1, "kind": "missed", "message": "1500", "count": 1 });
+        let known = "ServerScriptService.Late:9: known";
+        server(window, json!([missed, error(2, known, 1)]));
+        told_by(window, "news-missed-client", "play-client", json!([missed]));
+        let logged = |pid, until| {
+            assert_eq!(pid, 7);
+            assert_eq!(until, SystemTime::UNIX_EPOCH + Duration::from_millis(1500));
+            let error = |message: &str| json!({ "message": message, "where": "" });
+            vec![
+                error("ServerScriptService.Main:3: broken"),
+                error("ServerScriptService.Main:3: broken"),
+                error("Players.Somebody.PlayerScripts.Main:4: broken"),
+                error("ReplicatedStorage.Shared:5: broken"),
+                error(known),
+            ]
+        };
+        note_missed(window, logged);
+        let told = [
+            "server: ServerScriptService.Late:9: known",
+            "server: ServerScriptService.Main:3: broken (x2)",
+            "server: ReplicatedStorage.Shared:5: broken",
+            "client: Players.Somebody.PlayerScripts.Main:4: broken",
+        ];
+        assert_eq!(
+            hears(window, "a"),
+            told.map(|line| format!("[error] {line}"))
+        );
+        note_missed(window, |_, _| panic!("read once"));
+        assert!(hears(window, "a").is_empty());
+    }
+
+    #[test]
     fn a_play_that_still_tells_something_is_not_forgotten() {
         let mut runtimes = Vec::new();
         for other in 0..RUNTIMES * 2 {
@@ -539,7 +643,7 @@ mod tests {
                     runtime_id,
                     ..BridgeInfoPayload::default()
                 };
-                note_in(&mut runtimes, "window", &info, &json!([]));
+                note_in(&mut runtimes, "window", &info, None, &json!([]));
             }
         }
         assert_eq!(runtimes.len(), RUNTIMES);
@@ -685,7 +789,7 @@ mod tests {
                 bridge_role: BRIDGE_ROLE_PLAY_SERVER.to_string(),
                 ..BridgeInfoPayload::default()
             };
-            note(window, &info, &json!([error(1, "Main:3: broken", 1)]));
+            note(window, &info, None, &json!([error(1, "Main:3: broken", 1)]));
         };
         let line = "[error] server: Main:3: broken";
         play("one");

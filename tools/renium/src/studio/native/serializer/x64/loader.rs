@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(crate) struct FactoryTrace {
     pub(crate) lookup: usize,
     /// Where the instance's creator returns to.
@@ -19,7 +21,9 @@ pub(crate) struct FactoryTrace {
     pub(crate) context_bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(crate) struct LoaderTrace {
     pub(crate) loader: usize,
     pub(crate) reader: usize,

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const SERVICE: Value = Value::Argument(0);
 const SERVICE_TYPE: &str = ".?AVChangeHistoryService@RBX@@";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct HistoryTrace {
     pub(crate) rule: HistoryRule,
     pub(crate) finish: usize,

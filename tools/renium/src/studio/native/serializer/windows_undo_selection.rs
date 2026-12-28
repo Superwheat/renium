@@ -7,7 +7,7 @@ use super::*;
 
 const NOP5: [u8; 5] = [0x0f, 0x1f, 0x44, 0x00, 0x00];
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct Layout {
     sites: Vec<(usize, [u8; 5])>,
     image_stamp: [u32; 3],

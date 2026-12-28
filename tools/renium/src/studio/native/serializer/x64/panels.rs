@@ -5,6 +5,7 @@ use super::flags;
 use super::flow::{Call as Traced, Value, not_followed, trace};
 use super::image::PeImage;
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 const LOADER: &str = ".?AVDataModelPluginLoader@@";
@@ -19,9 +20,9 @@ const ALLOWED: &str = "StudioPlayModeAllowedBuiltins";
 const KEPT: i64 = 4;
 
 /// A call and the function it calls.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct Call {
-    pub(crate) what: &'static str,
+    pub(crate) what: Cow<'static, str>,
     pub(crate) at: usize,
     pub(crate) function: usize,
 }
@@ -42,7 +43,11 @@ pub(crate) fn calls(image: &PeImage<'_>) -> Result<Vec<Call>> {
     let [make, track] = task(image)?;
     let mut calls = vec![make, track];
     let mut add = |what, function, sites: Vec<usize>| {
-        calls.extend(sites.into_iter().map(|at| Call { what, at, function }));
+        calls.extend(sites.into_iter().map(|at| Call {
+            what: Cow::Borrowed(what),
+            at,
+            function,
+        }));
     };
     add("load", load, loads);
     add("batch", batch, sites(image, batch));
@@ -146,7 +151,7 @@ fn task(image: &PeImage<'_>) -> Result<[Call; 2]> {
     };
     let call = |what, call: &Traced<'_>| {
         Some(Call {
-            what,
+            what: Cow::Borrowed(what),
             at: usize::try_from(call.at).ok()?,
             function: usize::try_from(call.target.constant()?).ok()?,
         })
@@ -272,7 +277,7 @@ mod tests {
             let code = instructions(&image, *within).unwrap();
             let call = code.iter().find(|i| i.near_branch_target() == *function);
             Call {
-                what,
+                what: Cow::Borrowed(what),
                 at: call.unwrap().ip() as usize,
                 function: *function as usize,
             }

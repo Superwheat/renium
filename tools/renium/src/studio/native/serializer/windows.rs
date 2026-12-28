@@ -176,7 +176,7 @@ struct CachedDataModel {
     model: ActiveDataModel,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct PackageLayout {
     data: PeSection,
     text: PeSection,

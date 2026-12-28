@@ -3569,7 +3569,8 @@ pub(crate) fn projection_source_owner_paths(loaded: &LoadedProject) -> Vec<PathB
     source_owners(loaded).values().cloned().collect()
 }
 
-pub(super) fn source_owners(loaded: &LoadedProject) -> SourceOwners {
+/// The files and folders that a project names, wherever they lead.
+pub(super) fn source_paths(loaded: &LoadedProject) -> Vec<PathBuf> {
     let mut paths = project_tree_nodes(&loaded.project.tree)
         .into_iter()
         .filter_map(|(_, node)| node.path.map(|path| absolute_path(&loaded.root.join(path))))
@@ -3589,6 +3590,11 @@ pub(super) fn source_owners(loaded: &LoadedProject) -> SourceOwners {
                 .map(|output| absolute_path(&loaded.root.join(output))),
         )
     }));
+    paths
+}
+
+pub(super) fn source_owners(loaded: &LoadedProject) -> SourceOwners {
+    let paths = source_paths(loaded);
     let mut known = loaded.owners.0.lock_recover();
     if let Some(known) = known.as_ref().filter(|known| known.paths == paths) {
         return Arc::clone(&known.owners);
