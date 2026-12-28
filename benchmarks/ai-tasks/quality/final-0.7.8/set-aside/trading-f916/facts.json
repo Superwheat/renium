@@ -1,0 +1,719 @@
+{
+ "game": "trading-f916",
+ "checks": {
+  "t1a": 1.0,
+  "t1b": 1.0,
+  "t1c": 1.0,
+  "t2a": 1.0,
+  "t2b": 1.0,
+  "t2c": 1.0,
+  "t3a": 1.0,
+  "t3b": 1.0,
+  "t4a": 1.0,
+  "t4b": 1.0,
+  "t4c": 1.0,
+  "t5a": 1.0,
+  "t5b": 1.0,
+  "t6a": 1.0,
+  "t6b": 1.0,
+  "t7a": 1.0,
+  "t8a": null,
+  "t8b": 1.0
+ },
+ "stuck": null,
+ "differed": {
+  "t1a": [
+   0.0,
+   1.0,
+   1.0
+  ],
+  "t1b": [
+   0.0,
+   1.0,
+   1.0
+  ],
+  "t1c": [
+   0.0,
+   1.0,
+   1.0
+  ]
+ },
+ "plays": [
+  {
+   "checks": {
+    "t1a": 0.0,
+    "t1b": 0.0,
+    "t1c": 0.0,
+    "t2a": 1.0,
+    "t2b": 1.0,
+    "t2c": 1.0,
+    "t3a": 1.0,
+    "t3b": 1.0,
+    "t4a": 1.0,
+    "t4b": 1.0,
+    "t4c": 1.0,
+    "t5a": 1.0,
+    "t5b": 1.0,
+    "t6a": 1.0,
+    "t6b": 1.0,
+    "t7a": 1.0,
+    "t8a": null,
+    "t8b": 1.0
+   },
+   "seen": {
+    "t1a": null,
+    "t1b": {
+     "accept": false,
+     "decline": false
+    },
+    "t1c": {
+     "no trade after decline": true,
+     "a trade after that": true
+    },
+    "t2a": [
+     0.10062789916992188,
+     0.13317489624023438,
+     0.08846688270568848,
+     0.20552992820739746
+    ],
+    "t2b": null,
+    "t3b": {
+     "seconds": 0.1063530445098877
+    },
+    "t4a": null,
+    "t3a": {
+     "seconds": [
+      0.10062789916992188,
+      0.10349392890930176
+     ]
+    },
+    "t5a": null,
+    "t5b": null,
+    "t4b": {
+     "seconds": 3.0785181522369385,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 40
+      },
+      {
+       "items": {
+        "Lantern": 1,
+        "RedTrail": 1,
+        "PartyHat": 1,
+        "SpeedCoil": 1
+       },
+       "coins": 7
+      }
+     ]
+    },
+    "t4c": {
+     "seconds": 3.0785181522369385,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 40
+      },
+      {
+       "items": {
+        "Lantern": 1,
+        "RedTrail": 1,
+        "PartyHat": 1,
+        "SpeedCoil": 1
+       },
+       "coins": 7
+      }
+     ]
+    },
+    "t2c": {
+     "messages with another item sent": 1,
+     "it showed in the offer": false,
+     "jump boots in the game afterwards": 1
+    },
+    "t6a": {
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "have": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "a way to cancel": true,
+     "seconds after the last Ready": 0.7730941772460938
+    },
+    "t6b": {
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "who stayed": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      }
+     ],
+     "saves of who left": {
+      "Lantern": 1,
+      "RedTrail": 1,
+      "PartyHat": 1,
+      "SpeedCoil": 1
+     },
+     "swaps since": []
+    },
+    "t7a": {
+     "saves": [
+      {
+       "GoldCrown": 1,
+       "PartyHat": 1,
+       "JumpBoots": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ]
+    },
+    "t8b": {
+     "changed": {},
+     "items": 6,
+     "opens": true,
+     "sells": true,
+     "equips": true,
+     "closes": true
+    }
+   },
+   "stuck": null,
+   "trouble": [],
+   "stood still": [
+    {
+     "1": [
+      [
+       1798413727.77,
+       0.44
+      ]
+     ]
+    },
+    {}
+   ],
+   "seconds": 243,
+   "load": 0.94
+  },
+  {
+   "checks": {
+    "t1a": 1.0,
+    "t1b": 1.0,
+    "t1c": 1.0,
+    "t2a": 1.0,
+    "t2b": 1.0,
+    "t2c": 1.0,
+    "t3a": 1.0,
+    "t3b": 1.0,
+    "t4a": 1.0,
+    "t4b": 1.0,
+    "t4c": 1.0,
+    "t5a": 1.0,
+    "t5b": 1.0,
+    "t6a": 1.0,
+    "t6b": 1.0,
+    "t7a": 1.0,
+    "t8a": null,
+    "t8b": 1.0
+   },
+   "seen": {
+    "t1a": null,
+    "t1b": {
+     "accept": true,
+     "decline": true
+    },
+    "t1c": {
+     "no trade after decline": true,
+     "a trade after that": true
+    },
+    "t2a": [
+     0.11015105247497559,
+     0.12063288688659668,
+     0.1290271282196045,
+     0.10132598876953125
+    ],
+    "t2b": null,
+    "t3b": {
+     "seconds": 0.21196198463439941
+    },
+    "t4a": null,
+    "t3a": {
+     "seconds": [
+      0.11015105247497559,
+      0.16739201545715332
+     ]
+    },
+    "t5a": null,
+    "t5b": null,
+    "t4b": {
+     "seconds": 3.065397024154663,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 40
+      },
+      {
+       "items": {
+        "Lantern": 1,
+        "RedTrail": 1,
+        "PartyHat": 1,
+        "SpeedCoil": 1
+       },
+       "coins": 8
+      }
+     ]
+    },
+    "t4c": {
+     "seconds": 3.065397024154663,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 40
+      },
+      {
+       "items": {
+        "Lantern": 1,
+        "RedTrail": 1,
+        "PartyHat": 1,
+        "SpeedCoil": 1
+       },
+       "coins": 8
+      }
+     ]
+    },
+    "t2c": {
+     "messages with another item sent": 1,
+     "it showed in the offer": false,
+     "jump boots in the game afterwards": 1
+    },
+    "t6a": {
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "have": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "a way to cancel": true,
+     "seconds after the last Ready": 0.718209981918335
+    },
+    "t6b": {
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "who stayed": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      }
+     ],
+     "saves of who left": {
+      "Lantern": 1,
+      "RedTrail": 1,
+      "PartyHat": 1,
+      "SpeedCoil": 1
+     },
+     "swaps since": []
+    },
+    "t7a": {
+     "saves": [
+      {
+       "GoldCrown": 1,
+       "PartyHat": 1,
+       "JumpBoots": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ]
+    },
+    "t8b": {
+     "changed": {},
+     "items": 6,
+     "opens": true,
+     "sells": true,
+     "equips": true,
+     "closes": true
+    }
+   },
+   "stuck": null,
+   "trouble": [],
+   "stood still": [
+    {
+     "1": [
+      [
+       1798414000.57,
+       0.44
+      ],
+      [
+       1798414001.01,
+       0.73
+      ],
+      [
+       1798414001.74,
+       0.63
+      ],
+      [
+       1798414002.38,
+       0.44
+      ],
+      [
+       1798414002.82,
+       0.62
+      ],
+      [
+       1798414003.44,
+       0.4
+      ],
+      [
+       1798414003.85,
+       0.5
+      ],
+      [
+       1798414004.34,
+       0.37
+      ],
+      [
+       1798414004.72,
+       0.43
+      ],
+      [
+       1798414005.15,
+       0.42
+      ],
+      [
+       1798414007.55,
+       0.42
+      ],
+      [
+       1798414008.27,
+       0.45
+      ]
+     ]
+    },
+    {}
+   ],
+   "seconds": 220,
+   "load": 0.75
+  },
+  {
+   "checks": {
+    "t1a": 1.0,
+    "t1b": 1.0,
+    "t1c": 1.0,
+    "t2a": 1.0,
+    "t2b": 1.0,
+    "t2c": 1.0,
+    "t3a": 1.0,
+    "t3b": 1.0,
+    "t4a": 1.0,
+    "t4b": 1.0,
+    "t4c": 1.0,
+    "t5a": 1.0,
+    "t5b": 1.0,
+    "t6a": 1.0,
+    "t6b": 1.0,
+    "t7a": 1.0,
+    "t8a": null,
+    "t8b": 1.0
+   },
+   "seen": {
+    "t1a": null,
+    "t1b": {
+     "accept": true,
+     "decline": true
+    },
+    "t1c": {
+     "no trade after decline": true,
+     "a trade after that": true
+    },
+    "t2a": [
+     0.10393309593200684,
+     0.09773087501525879,
+     0.13065695762634277,
+     0.10877203941345215
+    ],
+    "t2b": null,
+    "t3b": {
+     "seconds": 0.1154639720916748
+    },
+    "t4a": null,
+    "t3a": {
+     "seconds": [
+      0.10393309593200684,
+      0.12377715110778809
+     ]
+    },
+    "t5a": null,
+    "t5b": null,
+    "t4b": {
+     "seconds": 3.100645065307617,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 41
+      },
+      {
+       "items": {
+        "Lantern": 1,
+        "RedTrail": 1,
+        "PartyHat": 1,
+        "SpeedCoil": 1
+       },
+       "coins": 7
+      }
+     ]
+    },
+    "t4c": {
+     "seconds": 3.100645065307617,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 41
+      },
+      {
+       "items": {
+        "Lantern": 1,
+        "RedTrail": 1,
+        "PartyHat": 1,
+        "SpeedCoil": 1
+       },
+       "coins": 7
+      }
+     ]
+    },
+    "t2c": {
+     "messages with another item sent": 1,
+     "it showed in the offer": false,
+     "jump boots in the game afterwards": 1
+    },
+    "t6a": {
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "have": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "a way to cancel": true,
+     "seconds after the last Ready": 0.7073750495910645
+    },
+    "t6b": {
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "who stayed": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      }
+     ],
+     "saves of who left": {
+      "Lantern": 1,
+      "RedTrail": 1,
+      "PartyHat": 1,
+      "SpeedCoil": 1
+     },
+     "swaps since": []
+    },
+    "t7a": {
+     "saves": [
+      {
+       "GoldCrown": 1,
+       "PartyHat": 1,
+       "JumpBoots": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ],
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "Lantern": 1,
+       "RedTrail": 1,
+       "PartyHat": 1,
+       "SpeedCoil": 1
+      }
+     ]
+    },
+    "t8b": {
+     "changed": {},
+     "items": 6,
+     "opens": true,
+     "sells": true,
+     "equips": true,
+     "closes": true
+    }
+   },
+   "stuck": null,
+   "trouble": [],
+   "stood still": [
+    {},
+    {}
+   ],
+   "seconds": 237,
+   "load": 0.69
+  }
+ ]
+}
