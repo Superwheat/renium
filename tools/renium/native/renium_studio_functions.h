@@ -6,7 +6,6 @@
 #include <vector>
 #ifdef _WIN32
 #include <Windows.h>
-#include <intrin.h>
 #endif
 
 namespace renium_functions {
@@ -73,21 +72,6 @@ inline std::uint32_t NativeStringContract() {
     return 2 | static_cast<std::uint32_t>(size << 2 | capacity << 8 | data << 14 | inlineValue.capacity() << 20);
 }
 
-// A yield request carries the proved string layout in the low bits of
-// `reserved` and, above them, the number of proved call sites that follow the
-// arguments. A site is the return address into the engine's invoker, then the
-// return address into the function that hands that invoker a fresh string.
-constexpr std::uint32_t LayoutBits = 26;
-using Sites = std::vector<std::array<std::uint64_t, 2>>;
-inline bool ReadYieldSites(const Input& input, const char* bytes, std::size_t size, Sites& sites) {
-    const std::uint64_t count = input.reserved >> LayoutBits;
-    const auto arguments = sizeof(input) + std::uint64_t{input.firstSize} + input.secondSize;
-    if (!count || size != arguments + count * sizeof(Sites::value_type)) return false;
-    sites.resize(count);
-    std::memcpy(sites.data(), bytes + arguments, count * sizeof(Sites::value_type));
-    return true;
-}
-
 inline bool ReadPostPlan(const Input& input, const char* bytes, std::size_t size, PostPlan& plan) {
     const auto arguments = sizeof(input) + std::uint64_t{input.firstSize} + input.secondSize;
     if (size != arguments + sizeof(PostPlan)) return false;
@@ -112,9 +96,8 @@ inline void ValidateCallContract(const char* bytes, std::size_t size) {
             if (input.reserved && input.reserved == NativeStringContract() && ReadPostPlan(input, bytes, size, plan)) return;
             throw Failure(DetectorCode, "post-call-contract: uncompressed Http::post plan unverified; no call executed");
         }
-        Sites sites;
-        const auto layout = input.reserved & ((1u << LayoutBits) - 1);
-        if (layout && layout == NativeStringContract() && ReadYieldSites(input, bytes, size, sites)) return;
+        // `reserved` is the string layout the daemon read in this Studio.
+        if (input.reserved && input.reserved == NativeStringContract()) return;
 #endif
         throw Failure(DetectorCode, "yield-call-contract: hidden success/error continuation ABI, ownership and execution context unverified; no call executed");
     }
@@ -250,13 +233,7 @@ struct RequestPins {
     std::mutex mutex;
     std::shared_ptr<void> receiverHold;
     std::weak_ptr<Completion> result;
-    Sites sites;
     PostPlan plan{};
-    bool Proved(void* const* frames) const {
-        for (const auto& site : sites)
-            if (site[0] == reinterpret_cast<std::uintptr_t>(frames[0]) && site[1] == reinterpret_cast<std::uintptr_t>(frames[1])) return true;
-        return false;
-    }
     void Unregister() {
         std::lock_guard lock(completionsMutex);
         completions.erase(token);
@@ -268,9 +245,9 @@ struct RequestPins {
     }
     ~RequestPins() { Unregister(); }
 };
-inline std::shared_ptr<RequestPins> RegisterCompletion(const std::shared_ptr<Completion>& result, std::shared_ptr<void> hold = {}, Sites sites = {}) {
+inline std::shared_ptr<RequestPins> RegisterCompletion(const std::shared_ptr<Completion>& result, std::shared_ptr<void> hold = {}) {
     auto request = std::make_shared<RequestPins>();
-    request->receiverHold = std::move(hold); request->result = result; request->sites = std::move(sites);
+    request->receiverHold = std::move(hold); request->result = result;
     std::lock_guard lock(completionsMutex);
     if (!nextCompletion || nextCompletion > UINT64_MAX / 2)
         throw Failure(LimitCode, "yield-completion-limit: token space exhausted; requestSent=false");
@@ -295,54 +272,7 @@ struct Callback {
         std::memcpy(&key, static_cast<char*>(data) + offsetof(Capture, key), sizeof(key));
         if (key) { static_cast<Capture*>(data)->~Capture(); std::memset(data, 0, sizeof(Capture)); }
     }
-    // The value is read as a string only when the engine came here through a
-    // proved site; an answer from any other place is reported, never decoded.
-    __declspec(noinline) static bool CaptureCallerPair(void* frames[2]) noexcept {
-        CONTEXT context{};
-        RtlCaptureContext(&context);
-        auto step = [&]() -> bool {
-#if defined(_M_ARM64)
-            auto& pc = context.Pc;
-#else
-            auto& pc = context.Rip;
-#endif
-            DWORD64 imageBase = 0;
-            const auto entry = RtlLookupFunctionEntry(pc, &imageBase, nullptr);
-            if (entry) {
-                void* handlerData = nullptr;
-                DWORD64 establisherFrame = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, pc, entry,
-                    &context, &handlerData, &establisherFrame, nullptr);
-            } else {
-#if defined(_M_ARM64)
-                if (!context.Lr || context.Lr == pc) return false;
-                pc = context.Lr;
-                context.Lr = 0;
-#else
-                if (!context.Rsp) return false;
-                pc = *reinterpret_cast<const DWORD64*>(context.Rsp);
-                context.Rsp += sizeof(DWORD64);
-#endif
-            }
-            return pc != 0;
-        };
-        if (!step() || !step()) return false;
-#if defined(_M_ARM64)
-        frames[0] = reinterpret_cast<void*>(context.Pc);
-#else
-        frames[0] = reinterpret_cast<void*>(context.Rip);
-#endif
-        if (!step()) return false;
-#if defined(_M_ARM64)
-        frames[1] = reinterpret_cast<void*>(context.Pc);
-#else
-        frames[1] = reinterpret_cast<void*>(context.Rip);
-#endif
-        return true;
-    }
-    __declspec(noinline) static void Invoke(const Callback* data, const void* value) noexcept {
-        void* frames[2]{};
-        const bool located = CaptureCallerPair(frames) && frames[0] == _ReturnAddress();
+    static void Invoke(const Callback* data, const void* value) noexcept {
         try {
             std::uint64_t key = 0;
             if (!ReadCallbackBytes(reinterpret_cast<const char*>(data) + offsetof(Capture, key), &key, sizeof(key))) return;
@@ -352,11 +282,6 @@ struct Callback {
               if (it != completions.end()) request = it->second.lock(); }
             if (!request) return;
             if (auto result = request->result.lock()) {
-                if (!located || !request->Proved(frames)) {
-                    result->Fail("yield-callback-site detector: requestSent=true; the answer came from a call site whose string argument is unproved");
-                    request->Answered();
-                    return;
-                }
                 std::string text;
                 std::size_t actualSize = 0;
                 const auto copied = CopyCallbackString(value, text, actualSize);
@@ -650,7 +575,6 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     Input input{};
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");
     std::memcpy(&input, bytes, sizeof(input));
-    Sites sites;
     PostPlan postPlan{};
     const bool yields = Yields(input.mode);
     const bool uncompressedPost = input.mode == 10;
@@ -658,7 +582,6 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     if (input.mode < 1 || input.mode > 13 || (input.reserved && (input.mode == 3 || plays || input.mode == 11)) || input.field < 8 || input.field > 65520
         || input.field % 8
         || (uncompressedPost ? !ReadPostPlan(input, bytes, size, postPlan)
-            : yields ? !ReadYieldSites(input, bytes, size, sites)
             : size != sizeof(input) + static_cast<std::uint64_t>(input.firstSize) + input.secondSize))
         throw std::runtime_error("Invalid function request");
     std::uint64_t table = 0, function = 0;
@@ -740,7 +663,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
                 throw Failure(InvocationCode, "post-invocation: engine exception; requestSent=unknown; inspect before retrying", 2);
             }
         } else {
-            auto request = RegisterCompletion(result, std::move(hold), std::move(sites));
+            auto request = RegisterCompletion(result, std::move(hold));
             Callback success(request, true), error(request, false);
             struct Cleanup {
                 Callback* success; Callback* error;

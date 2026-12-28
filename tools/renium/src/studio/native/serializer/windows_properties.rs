@@ -10,7 +10,7 @@ mod history;
 
 #[path = "windows_functions.rs"]
 mod functions;
-use crate::studio::native::serializer::functions::{PostPlan, YieldContract};
+use crate::studio::native::serializer::functions::PostPlan;
 pub(super) use functions::binding as function_binding;
 pub(super) use functions::dispatch_code;
 
@@ -235,7 +235,8 @@ struct ReflectedFunction {
     table: usize,
     field: usize,
     function: usize,
-    yielded: Option<YieldContract>,
+    /// How the byte string lies in memory that a yielding function answers with.
+    yielded: Option<u32>,
     /// The direct post behind DataModel.HttpPostAsync.
     post: Option<Result<PostPlan>>,
 }
@@ -313,7 +314,7 @@ fn reflected_function(
     let post = yielded
         .as_ref()
         .filter(|_| mode == 10)
-        .map(|contract| functions::post_plan(memory, studio, function, contract.layout));
+        .map(|layout| functions::post_plan(memory, studio, function, *layout));
     Ok(ReflectedFunction {
         table,
         field,
@@ -355,7 +356,7 @@ pub(super) fn probe_functions(
                 Ok(serde_json::json!({
                     "functionRva": function.function - studio.base,
                     "descriptorField": function.field,
-                    "continuationSites": function.yielded.map(|contract| contract.sites.len()),
+                    "answerLayout": function.yielded,
                     "post": post.map(|plan| serde_json::json!({
                         "constructorRva": plan.http_ctor as usize - studio.base,
                         "postRva": plan.http_post as usize - studio.base,

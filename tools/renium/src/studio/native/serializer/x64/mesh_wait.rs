@@ -3,7 +3,7 @@
 //! task, so a wait for it inside another one never ends.
 use super::super::probes::{DOES_TASKS, FETCHES_CONTENT};
 use super::engine::only;
-use super::flow::{Code, Kind, Value, instructions, not_followed, trace};
+use super::flow::{Code, Kind, Value, not_followed, repeats, trace};
 use super::image::PeImage;
 use super::panels::{Call, sites};
 use anyhow::Result;
@@ -46,11 +46,6 @@ pub(crate) fn mesh_wait(image: &PeImage<'_>) -> Result<(Call, (usize, usize))> {
 /// failed.
 fn waits(image: &PeImage<'_>, site: u64) -> Option<bool> {
     let function = image.function_of(site as usize)? as u64;
-    let again = instructions(image, function)?.iter().any(|i| {
-        i.ip() > site
-            && i.is_jcc_short_or_near()
-            && (function..site).contains(&i.near_branch_target())
-    });
     let trace = trace(image, function, &not_followed)?;
     let fetch = trace.calls().find(|call| call.at == site)?;
     let status = fetch.arguments.get(STATUS)?;
@@ -61,7 +56,7 @@ fn waits(image: &PeImage<'_>, site: u64) -> Option<bool> {
         })
     };
     Some(
-        again
+        repeats(image, function, site)?
             && matches!(status, Value::Frame(_))
             && matches!(fetch.arguments[PRIORITY], Value::Opaque(..))
             && compares(status, FAILED)
@@ -87,10 +82,18 @@ mod tests {
     use super::*;
     use iced_x86::code_asm::*;
 
+    /// How a compiler goes back in a loop and compares with a number: right
+    /// where it decides, or behind that and with the number below.
+    #[derive(Clone, Copy, Debug)]
+    enum Form {
+        Direct,
+        Behind,
+    }
+
     /// A Studio that looks for content once and in a loop. The loop goes on or
     /// not, knows this number as a failure and keeps the room of an address
     /// here.
-    fn studio(goes_on: bool, failed: i32, room: i32) -> (Sample, [u64; 3]) {
+    fn studio(form: Form, goes_on: bool, failed: i32, room: i32) -> (Sample, [u64; 3]) {
         let mut sample = Sample::new();
         let [fetches, runs] = [FETCHES_CONTENT, DOES_TASKS].map(|text| sample.text(text));
         let [other, free] = sample.others();
@@ -132,14 +135,26 @@ mod tests {
                 asm.mov(qword_ptr(rbx), 0)?;
                 asm.set_label(&mut there)?;
                 asm.test(esi, esi)?;
-                if goes_on {
-                    asm.je(again)?;
-                } else {
-                    asm.je(kept)?;
+                let next = if goes_on { again } else { kept };
+                match form {
+                    Form::Direct => asm.je(next)?,
+                    Form::Behind => {
+                        asm.jne(kept)?;
+                        asm.jmp(next)?;
+                    }
                 }
                 asm.set_label(&mut kept)?;
-                asm.cmp(qword_ptr(rsp + 0x90 + room), 16)?;
-                asm.jb(done)?;
+                let kept_room = qword_ptr(rsp + 0x90 + room);
+                match form {
+                    Form::Direct => {
+                        asm.cmp(kept_room, 16)?;
+                        asm.jb(done)?;
+                    }
+                    Form::Behind => {
+                        asm.cmp(kept_room, 15)?;
+                        asm.jbe(done)?;
+                    }
+                }
                 asm.call(free)?;
                 asm.set_label(&mut done)?;
                 asm.add(rsp, 0xc0)?;
@@ -154,19 +169,21 @@ mod tests {
 
     #[test]
     fn the_wait_is_the_fetch_that_studio_repeats() {
-        let (sample, [waits, fetch, tasks]) = studio(true, 2, 32);
-        let image = sample.image();
-        let (call, (start, end)) = mesh_wait(&image).unwrap();
-        assert_eq!(call.function, fetch as usize);
-        assert_eq!(image.function_of(call.at), Some(waits as usize));
-        assert_eq!(start, tasks as usize);
-        assert_eq!(image.bytes[end - 1], 0xc3);
-        for (goes_on, failed, room) in [(false, 2, 32), (true, 3, 32), (true, 2, 24)] {
-            let (sample, _) = studio(goes_on, failed, room);
-            assert!(
-                mesh_wait(&sample.image()).is_err(),
-                "{goes_on} {failed} {room}"
-            );
+        for form in [Form::Direct, Form::Behind] {
+            let (sample, [waits, fetch, tasks]) = studio(form, true, 2, 32);
+            let image = sample.image();
+            let (call, (start, end)) = mesh_wait(&image).unwrap();
+            assert_eq!(call.function, fetch as usize);
+            assert_eq!(image.function_of(call.at), Some(waits as usize));
+            assert_eq!(start, tasks as usize);
+            assert_eq!(image.bytes[end - 1], 0xc3);
+            for (goes_on, failed, room) in [(false, 2, 32), (true, 3, 32), (true, 2, 24)] {
+                let (sample, _) = studio(form, goes_on, failed, room);
+                assert!(
+                    mesh_wait(&sample.image()).is_err(),
+                    "{form:?} {goes_on} {failed} {room}"
+                );
+            }
         }
     }
 }

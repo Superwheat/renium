@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use memchr::memmem;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use super::flow::{Code, Range, instructions};
@@ -451,25 +451,58 @@ impl<'a> PeImage<'a> {
 
     /// The functions that use every one of these texts.
     pub(crate) fn users_of_all(&self, texts: &[&str]) -> Vec<usize> {
-        let texts = texts
-            .iter()
-            .enumerate()
-            .flat_map(|(index, text)| self.text(text).into_iter().map(move |rva| (rva, index)))
-            .collect::<HashMap<_, _>>();
-        let mut used = HashMap::<usize, HashSet<usize>>::new();
-        for (text, site) in self.references(&texts.keys().copied().collect::<Vec<_>>()) {
-            if let Some(function) = self.function_of(site) {
-                used.entry(function).or_default().insert(texts[&text]);
-            }
+        let users = |text: &&str| {
+            let places = self.text(text);
+            let uses = self.uses(&places).into_iter();
+            let functions = uses.filter_map(|(_, site)| self.function_of(site));
+            (!places.is_empty()).then(|| functions.collect::<BTreeSet<_>>())
+        };
+        let all = texts.iter().filter_map(users).reduce(|all, by| &all & &by);
+        all.into_iter().flatten().collect()
+    }
+
+    /// Where code uses a text that lies at these places, as (place, site)
+    /// pairs: it takes the address or, where no code does, copies the text
+    /// piece by piece.
+    pub(crate) fn uses(&self, places: &[usize]) -> Vec<(usize, usize)> {
+        let uses = self.references(places);
+        if uses.is_empty() && !places.is_empty() {
+            self.reads(places)
+        } else {
+            uses
         }
-        let wanted = texts.values().collect::<HashSet<_>>().len();
-        let mut functions = used
-            .into_iter()
-            .filter(|(_, texts)| texts.len() == wanted)
-            .map(|(function, _)| function)
-            .collect::<Vec<_>>();
-        functions.sort_unstable();
-        functions
+    }
+
+    fn reads(&self, places: &[usize]) -> Vec<(usize, usize)> {
+        const CHUNK: usize = 1 << 20;
+        const DISTANCE: usize = 4;
+        let Ok((section, code)) = self.section_bytes(b".text") else {
+            return Vec::new();
+        };
+        let named = |(at, by): (usize, &[u8])| {
+            let by = i32::from_le_bytes(by.try_into().ok()?);
+            let place = (at + DISTANCE).wrapping_add_signed(by as isize);
+            places.contains(&place).then_some((place, at))
+        };
+        // The same bytes may be a part of something else.
+        let read = |(place, at): (usize, usize)| {
+            let code = instructions(self, self.function_of(at)? as u64)?;
+            let mut around = (code.iter()).filter(|i| (i.ip()..i.next_ip()).contains(&(at as u64)));
+            let read = around.find(|i| {
+                i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() == place as u64
+            })?;
+            Some((place, read.ip() as usize))
+        };
+        (0..code.len().div_ceil(CHUNK))
+            .into_par_iter()
+            .flat_map_iter(|chunk| {
+                let start = chunk * CHUNK;
+                let end = (start + CHUNK + DISTANCE - 1).min(code.len());
+                (section.virtual_address + start..).zip(code[start..end].windows(DISTANCE))
+            })
+            .filter_map(named)
+            .filter_map(read)
+            .collect()
     }
 
     /// The slots in read-only data that point at one of `targets`.
@@ -858,5 +891,24 @@ mod tests {
                 (".?AVListener@RBX@@", 0x90, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_text_is_used_by_who_takes_its_address_or_copies_it() {
+        const TEXTS: [&str; 2] = ["a text long enough for its own memory", "another one"];
+        let mut sample = Sample::new();
+        let [text, other] = TEXTS.map(|text| sample.text(text));
+        let copies = sample.function(|asm| {
+            asm.copy_at(rax, text)?;
+            asm.lea_at(rcx, other)?;
+            asm.ret()
+        }) as usize;
+        assert_eq!(sample.image().users_of_all(&TEXTS), [copies]);
+        let takes = sample.function(|asm| {
+            asm.lea_at(rcx, text)?;
+            asm.ret()
+        });
+        assert_eq!(sample.image().users_of_all(&TEXTS[..1]), [takes as usize]);
+        assert!(sample.image().users_of_all(&TEXTS).is_empty());
     }
 }
