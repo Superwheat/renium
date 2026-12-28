@@ -46,6 +46,7 @@
 - **Many agents on one computer.** Renium's background process takes up to 512 commands at the same time (was 16, and it refused the rest). One agent's commands no longer ask the Studios of all the others whether they still answer, and pushes and pulls of different Studios no longer wait for one another.
 - **`rbx perf` records every frame of a busy server.** Studio lost most frames of a slow game, sometimes all of them. `--a --b` now also gives a verdict there and in the Edit window.
 - **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts. A Studio with `rbx fps unlock` no longer has a file rewritten five times a second.
+- **Errors of Roblox's own chat.** The one it writes at the start of some tests takes one line now and says that it is not the game's.
 
 ### Bug fixes
 
