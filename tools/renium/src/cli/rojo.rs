@@ -554,6 +554,58 @@ mod tests {
     }
 
     #[test]
+    fn what_rojo_leaves_unsaid_is_no_mistake() -> Result<()> {
+        let root = temp_dir("rojo-unsaid");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        put(
+            &root,
+            &[
+                (
+                    "default.project.json",
+                    r#"{"name":"Unsaid","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"DevPackages","Lib":{"$path":"src"}},"Workspace":{"Gone":{"$className":"Folder","$path":"gone"}}}}"#,
+                ),
+                (
+                    "src/Gui.model.json",
+                    r#"{"className":"ScreenGui","children":[{"className":"TextLabel"}]}"#,
+                ),
+            ],
+        );
+        let project = root.join("default.project.json");
+        let loaded = config::load_project(Some(&project), None)?;
+        let place = root.join("game.rbxlx");
+        build_once(
+            &loaded,
+            &BuildArgs::of(&loaded, &place),
+            &place,
+            false,
+            None,
+        )?;
+        let text = fs::read_to_string(&place)?;
+        for name in ["TextLabel", "Gone", "Lib"] {
+            let named = format!("<string name=\"Name\">{name}</string>");
+            assert!(text.contains(&named), "{name}");
+        }
+        fs::write(
+            &project,
+            r#"{"name":"Unsaid","tree":{"$className":"DataModel","ReplicatedStorage":{"Lib":{"$path":"gone"}}}}"#,
+        )?;
+        let loaded = config::load_project(Some(&project), None)?;
+        assert!(
+            build_once(
+                &loaded,
+                &BuildArgs::of(&loaded, &place),
+                &place,
+                false,
+                None
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn each_kind_of_new_project_builds() -> Result<()> {
         for (kind, file) in [
             (RojoKind::Place, "game.rbxl"),
