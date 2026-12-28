@@ -362,7 +362,7 @@ impl BrokenReference {
 /// by store, with the side that brought each back) hold into their own
 /// store, which no store's merge has seen.
 fn broken_references(
-    merged: &BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &PathMap<SnapshotEntry>,
     lost: &BTreeMap<String, LostTargets>,
     restored: &BTreeMap<PathBuf, HashMap<String, ConflictSide>>,
     holders: &mut BTreeMap<PathBuf, SettingsBytecode>,
@@ -462,7 +462,7 @@ fn read_where_rewritten(
 /// The merge as the settlement rewrites it.
 struct MergeOutcome<'a> {
     sides: &'a SnapshotSides<'a>,
-    merged: &'a mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &'a mut PathMap<SnapshotEntry>,
     changes: &'a mut MergeChanges,
 }
 
@@ -601,7 +601,7 @@ impl MergeOutcome<'_> {
 /// store that the merge changed for a side can have lost one.
 fn lost_targets(
     baseline: &ProjectSnapshot,
-    merged: &BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &PathMap<SnapshotEntry>,
     changes: &MergeChanges,
 ) -> Result<BTreeMap<String, LostTargets>> {
     let changed_stores = changes
@@ -690,7 +690,7 @@ fn refer_to_what_stayed(
         }
         for (store, references) in cleared {
             let holders = &holders[&store].instances;
-            let read = |side: &BTreeMap<_, _>| settings_document(side.get(&store));
+            let read = |side: &PathMap<_>| settings_document(side.get(&store));
             let before = read(outcome.merged)?;
             let (on_side, on_other) = (read(&side.entries)?, read(&other.entries)?);
             let rows = [&on_side, &on_other, &before]
@@ -852,7 +852,7 @@ fn decide(
 /// runs again until a round restores nothing.
 pub(super) fn settle_references_between_stores(
     sides: &SnapshotSides<'_>,
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     conflicts: &mut ConflictLog,
     changes: &mut MergeChanges,
 ) -> Result<()> {
@@ -907,7 +907,7 @@ pub(super) fn settle_references_between_stores(
 /// stands any more. It takes the path of the last sync or of Studio, where one
 /// of these leads to something, and to the target where the files know its id.
 pub(super) fn refer_to_where_it_stands(
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     otherwise: Vec<(PathBuf, Vec<NamedOtherwise>)>,
     changes: &mut MergeChanges,
 ) -> Result<()> {
@@ -969,7 +969,7 @@ type StoreTree = (Arc<SettingsBytecode>, Vec<Vec<usize>>);
 /// the `trees` of the services read so far.
 fn standing_at<'a>(
     reference: &Value,
-    merged: &BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &PathMap<SnapshotEntry>,
     trees: &'a mut HashMap<String, Option<StoreTree>>,
 ) -> Result<Option<&'a str>> {
     let reference = reference.as_object().context("A reference is an object")?;

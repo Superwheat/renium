@@ -1461,7 +1461,7 @@ pub(crate) fn infer_editor_source_path_spec_in_service(
     named_source_path_spec(&naming, service_dir, service, source_path)
 }
 
-fn named_source_path_spec(
+pub(crate) fn named_source_path_spec(
     naming: &config::ProjectScriptNaming,
     service_dir: &Path,
     service: &str,

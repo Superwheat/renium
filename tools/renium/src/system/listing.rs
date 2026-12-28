@@ -24,7 +24,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn of(kind: fs::FileType) -> Option<Self> {
+    pub(crate) fn of(kind: fs::FileType) -> Option<Self> {
         match kind {
             of if of.is_symlink() => Some(Self::Link),
             of if of.is_dir() => Some(Self::Folder),
@@ -97,6 +97,12 @@ pub(crate) fn stop_holding() {
 /// The folders are listed anew from here on: this thread changed files.
 pub(crate) fn list_again() {
     HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| *held = Held::default()));
+}
+
+/// What `held_once` gave is read again from here on: this thread wrote files
+/// that were there before. The listings stand.
+pub(crate) fn read_again() {
+    HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| held.answers.clear()));
 }
 
 /// What `read` gives for `asked`, read once while `ListedOnce` lives, unless

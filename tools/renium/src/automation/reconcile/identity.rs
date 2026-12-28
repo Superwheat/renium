@@ -210,7 +210,7 @@ impl StudioCheckpoint {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PairRecord {
     pub(crate) version: u8,
     pub(crate) identity: PairIdentity,
@@ -386,18 +386,32 @@ pub(crate) fn load_record(context: &BoundContext, key: &str) -> Result<Option<Pa
     Ok(record)
 }
 
+/// The record read or written last, with the bytes that say it.
+static LAST_RECORD: Mutex<Option<(FileBytes, PairRecord)>> = Mutex::new(None);
+
 pub(super) fn read_record(context: &BoundContext, key: &str) -> Result<Option<PairRecord>> {
     let path = record_path(context, key);
-    let bytes = match fs::read(&path) {
+    let bytes = match contents::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).with_context(|| format!("Failed to read {}", path.display()));
         }
     };
-    let mut record: PairRecord = rmp_serde::from_slice(&bytes)
-        .with_context(|| format!("Failed to decode {}", path.display()))?;
-    record.upgrade();
+    let last = LAST_RECORD.lock_recover();
+    let known = last.as_ref().filter(|(read, _)| *read == bytes);
+    let known = known.map(|(_, record)| record.clone());
+    drop(last);
+    let mut record = match known {
+        Some(record) => record,
+        None => {
+            let mut record: PairRecord = rmp_serde::from_slice(&bytes)
+                .with_context(|| format!("Failed to decode {}", path.display()))?;
+            record.upgrade();
+            *LAST_RECORD.lock_recover() = Some((bytes, record.clone()));
+            record
+        }
+    };
     if let Some(baseline) = record.baseline.as_mut()
         && baseline.migrate_store_paths(Path::new(&context.root))?
     {
@@ -440,7 +454,12 @@ pub(super) fn write_full_record(
 pub(crate) fn write_record(context: &BoundContext, key: &str, record: &PairRecord) -> Result<()> {
     let path = record_path(context, key);
     let encoded = rmp_serde::to_vec(record).context("Failed to encode reconciliation state")?;
+    let encoded = FileBytes::from(encoded);
     atomic_write_file(&path, &encoded)?;
+    // Conflicts are not written with all they say.
+    if record.conflicts.is_empty() {
+        *LAST_RECORD.lock_recover() = Some((encoded, record.clone()));
+    }
     if let Some(baseline) = &record.baseline {
         let _ = baseline.prune(Path::new(&context.root), key);
     } else {

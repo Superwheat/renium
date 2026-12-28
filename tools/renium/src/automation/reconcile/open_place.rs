@@ -89,7 +89,7 @@ struct OpenPlace {
     scopes: BTreeSet<PathBuf>,
     /// What a Studio opened without, of the files synced before, each with
     /// its digest at that sync; none for one that was deleted.
-    lost: BTreeMap<PathBuf, Option<String>>,
+    lost: PathMap<Option<String>>,
     /// The digest of the file as Renium made it.
     #[serde(default)]
     made: Option<u64>,
@@ -196,7 +196,7 @@ impl PlaceState {
         let mut hashes = Arc::unwrap_or_clone(std::mem::take(&mut held.hashes));
         hashes.retain(|path, _| !assumed.contains_key(path) && !renamed.contains(path));
         for (path, digest) in read {
-            hashes.entry(path).or_insert(digest);
+            hashes.or_insert(path, digest);
         }
         held.hashes = Arc::new(hashes);
         log_reconcile_timing("place file read", started);
@@ -210,7 +210,7 @@ impl PlaceState {
         context: &BoundContext,
         (held, last): (&SyncedFiles, Option<&SyncedFiles>),
         assumed: &BTreeMap<PathBuf, Assumed>,
-    ) -> Result<(BTreeMap<PathBuf, String>, HashSet<PathBuf>)> {
+    ) -> Result<(PathMap<String>, HashSet<PathBuf>)> {
         let services = services_for_snapshot_paths(context, &assumed.keys().cloned().collect());
         let place = crate::snapshot::place_import::place_files(
             (
@@ -229,8 +229,8 @@ impl PlaceState {
                 _ => None,
             }
         };
-        let (mut read, mut renamed) = (BTreeMap::new(), HashSet::new());
-        let (mut stores, mut named) = (BTreeMap::new(), HashSet::new());
+        let (mut read, mut renamed) = (PathMap::new(), HashSet::new());
+        let (mut stores, mut named) = (PathMap::new(), HashSet::new());
         for (path, how) in assumed {
             let Some(bytes) = file(path) else {
                 continue;
@@ -461,9 +461,9 @@ impl PlaceState {
 }
 
 /// Files by their digests, none for one that is gone.
-pub(super) type Digests = BTreeMap<PathBuf, Option<String>>;
+pub(super) type Digests = PathMap<Option<String>>;
 
-fn take_digests(hashes: &mut BTreeMap<PathBuf, String>, changed: Digests) {
+fn take_digests(hashes: &mut PathMap<String>, changed: Digests) {
     for (path, digest) in changed {
         match digest {
             Some(digest) => hashes.insert(path, digest),
@@ -489,13 +489,10 @@ fn gone_between([was, now]: [FileBytes; 2]) -> Result<HashSet<String>> {
 }
 
 /// Where `now` differs from `last`.
-pub(super) fn changed_digests(
-    last: &BTreeMap<PathBuf, String>,
-    now: &BTreeMap<PathBuf, String>,
-) -> Digests {
-    (last.keys().chain(now.keys()))
-        .filter(|path| last.get(*path) != now.get(*path))
-        .map(|path| (path.clone(), now.get(path).cloned()))
+pub(super) fn changed_digests(last: &PathMap<String>, now: &PathMap<String>) -> Digests {
+    (last.beside(now))
+        .filter(|(_, [last, now])| last != now)
+        .map(|(path, [_, now])| (path.clone(), now.cloned()))
         .collect()
 }
 
@@ -674,7 +671,7 @@ fn unique_id(row: &SettingsBytecodeInstance) -> Option<&str> {
 /// What the `last` sync and `held` have of the stores that differ there and
 /// are none of these, where one of these has instances without a known id.
 fn changed_since(
-    stores: &BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>,
+    stores: &PathMap<(SettingsBytecode, SettingsBytecode)>,
     (held, last): (&SyncedFiles, Option<&SyncedFiles>),
 ) -> Result<Vec<(SettingsBytecode, SettingsBytecode)>> {
     let mut opened = stores.values().flat_map(|(_, opened)| &opened.instances);
@@ -702,7 +699,7 @@ fn changed_since(
 /// in another store, also one of the `others`, that has them no more, as their
 /// UniqueIds tell.
 fn name_moved(
-    stores: &mut BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>,
+    stores: &mut PathMap<(SettingsBytecode, SettingsBytecode)>,
     others: &[(SettingsBytecode, SettingsBytecode)],
 ) {
     let ids = |store: &SettingsBytecode| {
@@ -743,7 +740,7 @@ fn name_moved(
 /// knows it by there. The other stores are as `held` has them.
 fn name_targets(
     root: &Path,
-    opened: &mut BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>,
+    opened: &mut PathMap<(SettingsBytecode, SettingsBytecode)>,
     held: &SyncedFiles,
 ) -> Result<()> {
     let Some(first) = opened.keys().next() else {
@@ -958,13 +955,12 @@ fn missing(
     context: &BoundContext,
     last: &SyncedFiles,
     held: &SyncedFiles,
-) -> Result<BTreeMap<PathBuf, Option<String>>> {
-    let differing = (last.hashes.keys().chain(held.hashes.keys()))
-        .filter(|path| last.hashes.get(*path) != held.hashes.get(*path))
+) -> Result<PathMap<Option<String>>> {
+    let differing = (last.hashes.unlike(&held.hashes))
         .filter(|path| {
             let file = file_digest(context, path);
-            file.as_ref() != held.hashes.get(*path)
-                && (file.is_none() || last.hashes.contains_key(*path))
+            file.as_ref() != held.hashes.get(path)
+                && (file.is_none() || last.hashes.contains_key(path))
         })
         .cloned();
     let (stores, mut missing) =
@@ -1077,10 +1073,7 @@ impl Learned {
 /// What differs between the sides of a push that has Studio hold the files
 /// alone, each as Studio's own change too.
 pub(super) fn replaced_in_studio([files, studio]: [&ProjectSnapshot; 2]) -> MergeChanges {
-    let differing = (files.entries.keys().chain(studio.entries.keys()))
-        .filter(|path| files.entries.get(*path) != studio.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let differing = files.unlike(studio).cloned().collect::<HashSet<_>>();
     MergeChanges {
         editor: differing.clone(),
         studio: differing,
@@ -1323,14 +1316,12 @@ pub(crate) fn remember_place(
     root: &Path,
     place: &Path,
     scopes: &[PathBuf],
-    files: &BTreeMap<PathBuf, PublishEntryState>,
+    files: &PathMap<PublishEntryState>,
 ) -> Result<()> {
     let Some(state) = PlaceState::of(root, place.to_str())? else {
         return Ok(());
     };
-    state
-        .held()?
-        .remember(scopes, &[], files, BTreeMap::new())?;
+    state.held()?.remember(scopes, &[], files, PathMap::new())?;
     let known = state.known.clone().unwrap_or_default();
     let (mut built, mut assumed, elsewhere) = (known.scopes, known.assumed, known.elsewhere);
     built.extend(scopes.iter().cloned());
@@ -1663,7 +1654,7 @@ mod tests {
             let scopes = ["src", "instances"].map(PathBuf::from);
             let files = capture_snapshot(&root, &scopes)?;
             let digests = file_digests(&files).into_iter();
-            last.advance(&scopes, &[], digests, BTreeMap::new())
+            last.advance(&scopes, &[], digests, PathMap::new())
                 .map(drop)
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
@@ -1785,7 +1776,7 @@ mod tests {
         let place = root.join("place.rbxl");
         fs::write(&place, "saved")?;
         let built = ["src", "instances"].map(PathBuf::from);
-        remember_place(&root, &place, &built, &BTreeMap::new())?;
+        remember_place(&root, &place, &built, &PathMap::new())?;
         let state = PlaceState::of(&root, place.to_str())?.unwrap();
         let last = SyncedFiles::default();
         let found = ["instances/Lighting.renium", "src/Lighting/Made.luau"].map(PathBuf::from);

@@ -605,7 +605,7 @@ fn carry_project_edits_into_stage(
             );
         };
         let single = |entry: &SnapshotEntry| ProjectSnapshot {
-            entries: BTreeMap::from([(path.clone(), entry.clone())]),
+            entries: PathMap::from([(path.clone(), entry.clone())]),
         };
         let studio = capture_snapshot(&stage.project_root, std::slice::from_ref(path))?;
         let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -744,16 +744,9 @@ pub(crate) fn capture_changed_studio_services(
         return Ok(None);
     }
     let current_editor = capture_snapshot(root, stage.publish_paths())?;
-    let uncaptured_stage_diffs = studio
-        .entries
-        .keys()
-        .chain(editor.entries.keys())
-        .chain(current_editor.entries.keys())
+    let uncaptured_stage_diffs = (editor.unlike(&studio))
+        .chain(current_editor.unlike(&studio))
         .filter(|path| !scope_set.contains(path))
-        .filter(|path| {
-            editor.entries.get(*path) != studio.entries.get(*path)
-                || current_editor.entries.get(*path) != studio.entries.get(*path)
-        })
         .cloned()
         .collect::<HashSet<_>>();
     if !uncaptured_stage_diffs.is_empty() {
@@ -761,13 +754,7 @@ pub(crate) fn capture_changed_studio_services(
         apply_snapshot_paths(&stage.project_root, &uncaptured_stage_diffs, &studio)?;
     }
     if editor != current_editor {
-        let changed = current_editor
-            .entries
-            .keys()
-            .chain(editor.entries.keys())
-            .filter(|path| editor.entries.get(*path) != current_editor.entries.get(*path))
-            .cloned()
-            .collect::<Vec<_>>();
+        let changed = editor.unlike(&current_editor).cloned().collect::<Vec<_>>();
         stage.accept_project_changes(root, &changed)?;
     }
     log_global(

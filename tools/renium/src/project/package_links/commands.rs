@@ -40,6 +40,7 @@ use crate::system::files::{
     absolutize_under, ensure_existing_ancestor_inside, exact_path_key, fnv1a_hex, path_key,
     resolve_link_project_root, validate_filesystem_instance_name,
 };
+use crate::system::path_map::PathMap;
 
 use super::{
     GLOBAL_LINK_PREFIX, LinkEntry, LinkLock, LinkLockEntry, LinkManifest, LinkResolveOptions,
@@ -1750,7 +1751,7 @@ pub(super) fn apply_project_links_inner(
         .apply()?;
     }
 
-    let mut studio_overrides = BTreeMap::new();
+    let mut studio_overrides = PathMap::new();
     if args.check {
         drop_documents(documents);
     } else {

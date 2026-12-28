@@ -99,7 +99,7 @@ use crate::system::files::{
     local_state_of, path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
-use crate::system::listing::{ListedOnce, Listing, list_again};
+use crate::system::listing::{ListedOnce, Listing, list_again, read_again};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -5746,17 +5746,19 @@ impl FolderSpellings {
             let service_dir = crate::project::storage::source_directory(store);
             crate::bytecode::edit::prune_removed_source_dirs(&service_dir, removals);
         }
-        list_again();
+        if !removals.is_empty() {
+            list_again();
+        }
         Ok(())
     }
 
     /// `written`, the outcome of writing the edit's files, with the folders
     /// that took its spelling renamed back where it failed.
     fn applied(&self, written: Result<()>) -> Result<()> {
-        list_again();
         let Err(error) = written else {
             return Ok(());
         };
+        list_again();
         let mut failed = Vec::new();
         for (folder, held, respelled) in self.0.values().rev() {
             if *respelled && let Err(rename) = fs::rename(folder, folder.with_file_name(held)) {
@@ -6014,6 +6016,8 @@ fn write_file_mutations(
         .iter()
         .map(|path| read_file_if_present(path))
         .collect::<io::Result<Vec<_>>>()?;
+    let in_place =
+        removals.is_empty() && case_moves.is_empty() && originals.iter().all(Option::is_some);
     let kept = kept_removals(writes, &paths, &originals);
     let removed = removals
         .iter()
@@ -6102,6 +6106,10 @@ fn write_file_mutations(
         }
         Ok(())
     })();
+    match in_place {
+        true => read_again(),
+        false => list_again(),
+    }
     let Err(error) = apply else {
         if let Some(in_line) = in_line {
             in_line.after_write(writes.keys().chain(removals));

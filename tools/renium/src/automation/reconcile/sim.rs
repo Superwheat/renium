@@ -154,7 +154,7 @@ impl Tree {
 
     /// Every service the tree holds: each root is one, with one store.
     pub(super) fn snapshot(&self, mut noise: Option<&mut Rng>) -> ProjectSnapshot {
-        let mut entries = BTreeMap::new();
+        let mut entries = PathMap::new();
         for (root, root_node) in self.nodes.iter().filter(|(_, node)| node.parent.is_none()) {
             self.service_snapshot(root, &root_node.name, noise.as_deref_mut(), &mut entries);
         }
@@ -166,7 +166,7 @@ impl Tree {
         root: &str,
         service: &str,
         mut noise: Option<&mut Rng>,
-        entries: &mut BTreeMap<PathBuf, SnapshotEntry>,
+        entries: &mut PathMap<SnapshotEntry>,
     ) {
         let mut order = vec![root.to_string()];
         let mut index = 0;
@@ -1641,7 +1641,7 @@ fn edit_one(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> String {
     format!("{kind} of {id}")
 }
 
-fn settled_of(snapshot: &ProjectSnapshot) -> BTreeMap<PathBuf, PublishEntryState> {
+fn settled_of(snapshot: &ProjectSnapshot) -> PathMap<PublishEntryState> {
     snapshot
         .entries
         .iter()
@@ -3815,7 +3815,7 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
     let moved = [(path.clone(), Some(SnapshotEntry::file(was.clone())))].into();
     for (edits, is_changed) in [(&[bright, anew][..], true), (&[anew], false)] {
         let mut studio = side(&store(edits));
-        let left = LeftAlone::default().since(&moved, &mut studio);
+        let left = LeftAlone::default().since(&moved, &mut studio, |_| true);
         let left = left.unwrap().unwrap();
         assert_eq!(left.changed.contains(&path), is_changed);
         assert_eq!(left.new, left.changed);
@@ -3867,19 +3867,14 @@ pub(super) fn pulled_over(
     let in_service = |folder: &&Path| folder.components().count() > 2;
     for (entry, from, to) in moved {
         for folder in from.ancestors().skip(1).take_while(in_service) {
-            let mut below = pulled.entries.range(folder.to_path_buf()..).skip(1);
-            if below
-                .next()
-                .is_some_and(|(path, _)| path.starts_with(folder))
-            {
+            if pulled.entries.below(folder).next().is_some() {
                 break;
             }
             pulled.entries.remove(folder);
         }
         let Some(entry) = entry else { continue };
         for folder in to.ancestors().skip(1).take_while(in_service) {
-            let held = pulled.entries.entry(folder.to_path_buf());
-            held.or_insert(SnapshotEntry::Directory);
+            (pulled.entries).or_insert(folder.to_path_buf(), SnapshotEntry::Directory);
         }
         pulled.entries.insert(to, entry);
     }
@@ -4045,7 +4040,7 @@ pub(super) fn unsettled(
         .entries
         .retain(|path, _| crate::snapshot::export::is_store_path(path));
     for (path, entry) in pulled.entries {
-        studio.entries.entry(path).or_insert(entry);
+        studio.entries.or_insert(path, entry);
     }
     let studio = &studio;
     let mut sent = super::replacement::snapshot_differences_prepared(files, studio, None, true)?

@@ -375,7 +375,7 @@ fn stores_compared_of(
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     args: &crate::cli::PushEditorChangesArgs,
 ) -> Result<StoresRead> {
-    let paths = project_replacement_paths(project, studio);
+    let paths = unlike_paths(project, studio);
     Ok(match stores_read_of(unenforced, &paths, project, studio) {
         StoresRead::ChangedOfBoth if crate::editor::sync::project_pushes_stores_as_held(args)? => {
             StoresRead::ChangedOfBoth
@@ -610,8 +610,7 @@ fn scoped_push_capture_services(
     for of in [&mut moved.services, &mut moved.referring] {
         of.retain(|service| services.contains(service));
     }
-    let captured = moved.captured().len();
-    (captured > 0 && captured < services.len()).then_some(moved)
+    Some(moved)
 }
 
 /// `baseline` as Studio holds it now, which `moved` since in `services`, with
@@ -825,7 +824,7 @@ fn collect_delta_bulk_differences(
     prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     bulk_patches: &mut BulkPatches,
 ) -> Result<HashSet<PathBuf>> {
-    let paths = project_replacement_paths(project, studio);
+    let paths = unlike_paths(project, studio);
     let told = bulk_differences(
         &differing_stores(&paths, (project, studio)),
         (project, studio),
@@ -994,7 +993,7 @@ struct ExtractedZeroCapture {
     prepared_documents: HashMap<String, Arc<SettingsBytecode>>,
     service_rows: HashMap<String, (PathBuf, Vec<usize>)>,
     terrain_restore: Option<(PathBuf, usize)>,
-    extra_before: BTreeMap<PathBuf, SnapshotEntry>,
+    extra_before: PathMap<SnapshotEntry>,
     extra_mutation_paths: HashSet<PathBuf>,
     virtual_files: Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
@@ -1350,7 +1349,7 @@ fn reconstruct_zero_capture_before(
     old_columns_map: &Map<String, Value>,
     terrain_restore: Option<&(PathBuf, usize)>,
     before_terrain_grids: Option<&Value>,
-    extra_before: BTreeMap<PathBuf, SnapshotEntry>,
+    extra_before: PathMap<SnapshotEntry>,
     extra_mutation_paths: HashSet<PathBuf>,
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     use crate::settings::bytecode::blocks::bulk_diff::{
@@ -1779,7 +1778,7 @@ fn prepare_replace_push_differences(
     prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     bulk_patches: &mut BulkPatches,
 ) -> Result<(HashSet<PathBuf>, HashSet<String>, StoresRead)> {
-    let paths = project_replacement_paths(project, studio);
+    let mut paths = unlike_paths(project, studio);
     let stores_read = stores_read_of(unenforced, &paths, project, studio);
     let imported = ImportedStores::default();
     let imports_heavy =
@@ -1817,6 +1816,19 @@ fn prepare_replace_push_differences(
         })
         .map(|(path, change)| settings_service_name(path, &change.current, &change.previous))
         .collect::<Result<HashSet<_>>>()?;
+    // All that such a service holds goes along with it.
+    let mut along = HashSet::new();
+    if !native_services.is_empty() {
+        along = project_replacement_paths(project, studio);
+        along.retain(|path| {
+            let services = services_for_snapshot_paths(context, &HashSet::from([path.clone()]));
+            !crate::snapshot::export::is_store_path(path)
+                && services
+                    .iter()
+                    .any(|service| native_services.contains(service))
+        });
+        paths.extend(along.iter().cloned());
+    }
     let diff_paths = paths
         .iter()
         .filter(|path| {
@@ -1829,10 +1841,7 @@ fn prepare_replace_push_differences(
             if let Some(change) = prepared_settings.get(*path) {
                 return !settings_documents_equivalent(&change.current, &change.previous);
             }
-            let native = services_for_snapshot_paths(context, &HashSet::from([(*path).clone()]))
-                .iter()
-                .any(|service| native_services.contains(service));
-            native
+            along.contains(*path)
                 || !entries_equivalent(path, studio.entries.get(*path), project.entries.get(*path))
         })
         .cloned()
@@ -2186,12 +2195,7 @@ fn collect_prior_differing_services(
         drop(prior);
         return Vec::new();
     }
-    let paths: BTreeSet<&PathBuf> = prior.entries.keys().chain(studio.entries.keys()).collect();
-    let differing: HashSet<PathBuf> = paths
-        .into_par_iter()
-        .filter(|path| prior.entries.get(*path) != studio.entries.get(*path))
-        .cloned()
-        .collect();
+    let differing = prior.unlike(studio).cloned().collect();
     let mut changed = services_for_snapshot_paths(context, &differing)
         .into_iter()
         .collect::<Vec<_>>();
@@ -2842,7 +2846,7 @@ fn push_compared_project(
         })
         .collect::<studio_order::HeldNames>();
     let left = (left.filter(|_| left_counts).zip(moved))
-        .map(|(left, moved)| left.since(&moved, &mut studio))
+        .map(|(left, moved)| left.since(&moved, &mut studio, captured))
         .transpose()?
         .flatten();
     let (mut left, compared) = still_left(context, (&project, &studio), left)?;
@@ -3623,7 +3627,7 @@ pub(crate) fn push_targeted(
 struct ChosenPush<'a> {
     root: &'a Path,
     paths: &'a [PathBuf],
-    sent: &'a BTreeMap<PathBuf, PublishEntryState>,
+    sent: &'a PathMap<PublishEntryState>,
     /// The stores of which it sends a part.
     partly_sent: &'a [PathBuf],
     synced: &'a SyncedFiles,
@@ -4095,10 +4099,7 @@ pub(super) fn replaced_note(places: &[String]) -> Option<String> {
 /// stamps, or what it wrote over that itself.
 pub(super) fn hold_what_was_sent(
     (root, paths): (&Path, &[PathBuf]),
-    (stamped, sent): (
-        &[Option<LocalFileStamp>],
-        &BTreeMap<PathBuf, PublishEntryState>,
-    ),
+    (stamped, sent): (&[Option<LocalFileStamp>], &PathMap<PublishEntryState>),
     written: &[crate::editor::types::StoreWrite],
 ) -> Result<bool> {
     let now = stamps(root, paths)?;
@@ -4110,7 +4111,7 @@ pub(super) fn hold_what_was_sent(
         return Ok(true);
     }
     let now = crate::snapshot::export::collect_publish_hashes(root, &touched)?;
-    let digest = |files: &BTreeMap<_, _>, path| publish_digest(files.get(path)).map(str::to_owned);
+    let digest = |files: &PathMap<_>, path| publish_digest(files.get(path)).map(str::to_owned);
     Ok(touched.iter().all(|path| {
         let at = root.join(path);
         let writes = written.iter().filter(|write| write.path == at);
@@ -5094,7 +5095,7 @@ pub(super) fn publish_baseline(
     files: &ProjectSnapshot,
     covered: &ScopeSet,
     paths: &[PathBuf],
-) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
+) -> Result<PathMap<PublishEntryState>> {
     let (read, unread): (Vec<_>, Vec<_>) = paths.iter().cloned().partition(|path| {
         !derived_project_path(path)
             && covered.contains(path)
@@ -5178,15 +5179,8 @@ fn publish_native_import_readback(
     let current = capture_snapshot(root, paths)?;
     history::ensure_published_state(&published, &current)?;
     let written = ScopeSet::new(&published.changed_roots);
-    let saved = held
-        .entries
-        .keys()
-        .chain(current.entries.keys())
-        .find(|path| {
-            !written.contains(path)
-                && !derived_project_path(path)
-                && held.entries.get(*path) != current.entries.get(*path)
-        });
+    let saved =
+        (held.unlike(&current)).find(|path| !written.contains(path) && !derived_project_path(path));
     if let Some(path) = saved {
         bail!(
             "{} was saved while the import's state was written",
@@ -5553,7 +5547,7 @@ pub(crate) fn capture_studio_services_in_memory_options(
     if let Some(writer) = &sourcemap {
         writer.request_finish();
     }
-    let mut entries = BTreeMap::new();
+    let mut entries = PathMap::new();
     let mut documents = HashMap::new();
     for (projection, settings_path, store) in projections {
         for (path, bytes) in projection {
@@ -5936,7 +5930,7 @@ mod stores_read_tests {
         let desired_bytes = encode_settings_bytecode(&doc).unwrap();
         fs::write(root.join(&store_rel), &desired_bytes).unwrap();
         let held_project = ProjectSnapshot {
-            entries: BTreeMap::from([(store_rel.clone(), SnapshotEntry::file(desired_bytes))]),
+            entries: PathMap::from([(store_rel.clone(), SnapshotEntry::file(desired_bytes))]),
         };
         let context = BoundContext {
             id: 1,
@@ -6017,7 +6011,7 @@ mod stores_read_tests {
             &Map::new(),
             alone.terrain_restore.as_ref(),
             Some(&before_grids),
-            BTreeMap::new(),
+            PathMap::new(),
             HashSet::new(),
         )
         .unwrap();
@@ -6081,6 +6075,27 @@ mod stores_read_tests {
     }
 
     #[test]
+    fn a_push_captures_what_studio_moved_of_the_services_it_sends() {
+        let held = ProjectSnapshot::default();
+        let services = ["Workspace".to_string()];
+        let captured = |scope: Value| {
+            let state = json!({ "pushProofMatches": false, "pushProofScope": scope });
+            scoped_push_capture_services(&services, Vec::new(), true, Some(&held), &state)
+                .map(|moved| Vec::from_iter(moved.captured()))
+        };
+        assert_eq!(captured(json!({ "services": [] })), Some(Vec::new()));
+        assert_eq!(
+            captured(json!({ "services": ["Lighting"] })),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            captured(json!({ "services": ["Lighting", "Workspace"] })),
+            Some(services.to_vec())
+        );
+        assert_eq!(captured(json!({ "unknown": "observation ended" })), None);
+    }
+
+    #[test]
     fn hybrid_route_plans_delta_beside_bulk_and_drops_bulk_on_whole_replan() {
         use crate::settings::bytecode::{
             SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
@@ -6120,7 +6135,7 @@ mod stores_read_tests {
         let mut last_sync = observed.clone();
         last_sync.instances[1].name = "Part0".into();
         let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
-            entries: BTreeMap::from([(
+            entries: PathMap::from([(
                 store_rel.clone(),
                 SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
             )]),
@@ -6409,7 +6424,7 @@ mod stores_read_tests {
         };
 
         let project = ProjectSnapshot {
-            entries: BTreeMap::from([
+            entries: PathMap::from([
                 (
                     ws_rel.clone(),
                     SnapshotEntry::file(encode_settings_bytecode(&ws_desired).unwrap()),
@@ -6422,7 +6437,7 @@ mod stores_read_tests {
             ]),
         };
         let studio = ProjectSnapshot {
-            entries: BTreeMap::from([
+            entries: PathMap::from([
                 (
                     ws_rel.clone(),
                     SnapshotEntry::file(encode_settings_bytecode(&ws_observed).unwrap()),

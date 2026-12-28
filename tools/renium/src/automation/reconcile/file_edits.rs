@@ -27,7 +27,7 @@ pub(super) struct MergedEdits {
     /// The changes `merged` makes in Studio's stores, where they were compared.
     prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
     unsent: Vec<PathBuf>,
-    own: BTreeMap<PathBuf, String>,
+    own: PathMap<String>,
     undecided: Vec<PathBuf>,
     /// The scripts left out with the stores of these (`scripts_placed_by`).
     placed: Vec<PathBuf>,
@@ -102,14 +102,7 @@ pub(super) fn held_at_last_sync(
     path: &Path,
     entry: Option<&SnapshotEntry>,
 ) -> bool {
-    use std::ops::Bound;
-    let synced = || {
-        files
-            .hashes
-            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
-            .next()
-            .is_some_and(|(file, _)| file.starts_with(path))
-    };
+    let synced = || files.hashes.at_and_below(path).next().is_some();
     match entry {
         None => !synced(),
         Some(SnapshotEntry::Directory) => synced(),
@@ -787,7 +780,7 @@ impl MergedEdits {
         let mut own = std::mem::take(&mut self.own);
         let told = std::mem::take(&mut push.left.told).into_iter();
         for (path, told) in told.filter(|(path, _)| !push.left.new.contains(path)) {
-            own.entry(path).or_insert(told);
+            own.or_insert(path, told);
         }
         let paths = push.stage.publish_paths().to_vec();
         let links = (self.changes.editor.iter())

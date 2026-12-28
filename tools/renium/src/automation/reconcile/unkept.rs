@@ -324,7 +324,10 @@ impl Known {
         files: impl FnOnce() -> Option<SnapshotEntry>,
         took: impl Fn(&Unkept, &[String]) -> bool,
     ) -> Result<()> {
-        let Some((target, files)) = self.known_target(path).zip(files()) else {
+        let Some(target) = self.known_target(path) else {
+            return Ok(());
+        };
+        let Some(files) = files() else {
             return Ok(());
         };
         let files = decoded_settings_document(Some(&files))?;

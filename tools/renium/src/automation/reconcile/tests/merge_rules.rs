@@ -661,7 +661,7 @@ fn a_merge_reads_the_instances_that_differ_and_leaves_the_others() -> Result<()>
             instance.settings_id.insert_str(0, ids);
         }
         ProjectSnapshot {
-            entries: BTreeMap::from([(path.clone(), reference_merge_store(instances))]),
+            entries: PathMap::from([(path.clone(), reference_merge_store(instances))]),
         }
     };
     let (merged, conflicts, changes) = merge_snapshots_with_changes(
@@ -724,7 +724,7 @@ fn a_reference_cleared_in_an_instance_no_side_changed_is_pushed() -> Result<()> 
             instance("other", "Other", "NumberValue", Some(0), other),
         ];
         ProjectSnapshot {
-            entries: BTreeMap::from([
+            entries: PathMap::from([
                 (workspace.clone(), reference_merge_store(parts)),
                 (storage.clone(), reference_merge_store(values)),
             ]),
@@ -769,7 +769,7 @@ fn flat_script_beside_children_is_not_deleted_when_studio_comes_from_baseline() 
         reference_merge_store(rows)
     };
     let base = ProjectSnapshot {
-        entries: BTreeMap::from([
+        entries: PathMap::from([
             (store_path.clone(), store(false)),
             (main_flat.clone(), text("print('main')\n")),
             (helper, text("return 1\n")),

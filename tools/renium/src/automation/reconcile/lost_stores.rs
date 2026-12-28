@@ -14,7 +14,6 @@ use crate::settings::bytecode::{settings_reference_index, visit_reference_object
 use crate::settings::instance::remove_instances_at_indices;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
-use std::ops::Bound;
 
 /// The stores of `services`, there or not.
 fn stores_of(root: &Path, source: &Path, services: &[String]) -> impl Iterator<Item = PathBuf> {
@@ -199,9 +198,7 @@ pub(super) fn scripts_in_other_form(
     let holds_scripts = |path: &Path| {
         let init = script_file_form(path, true);
         let folder = init.as_deref().unwrap_or(path).parent().unwrap_or(path);
-        let from = (Bound::Included(folder), Bound::Unbounded);
-        (scripts.entries.range::<Path, _>(from))
-            .take_while(|(other, _)| other.starts_with(folder))
+        (scripts.entries.at_and_below(folder))
             .any(|(other, _)| other != path && is_source_path(other))
     };
     let goes = |path: &PathBuf| {
@@ -335,7 +332,7 @@ pub(super) fn leave_what_a_push_moved(
         let has_file = |path: &Path| files.entries.contains_key(path);
         let mut moved = script_paths_by_settings_id(&last.entries, store)?;
         moved.retain(|_, path| {
-            last.entries.contains_key(path)
+            last.entries.contains_key(&*path)
                 && !given(path)
                 && !has_file(path)
                 && !other_file_form(path).is_some_and(|other| has_file(&other))

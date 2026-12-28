@@ -330,9 +330,6 @@ local function world(options: { [string]: any }?): any
 		ScriptEditorService = {
 			FindScriptDocument = noop,
 			GetScriptDocuments = empty,
-			TextDocumentDidChange = quiet,
-			TextDocumentDidOpen = quiet,
-			TextDocumentDidClose = quiet,
 		},
 		RunService = { Heartbeat = { Wait = noop, Connect = quiet.Connect } },
 		CollectionService = {
@@ -1181,7 +1178,6 @@ do
 			captureTerrainProof = function()
 				return "terrain-digest"
 			end,
-			observeProofDocuments = empty,
 		})
 	end
 	local function import(tracker: any, id: string)

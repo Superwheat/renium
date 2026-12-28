@@ -18,7 +18,7 @@ impl std::error::Error for SkippedPushReview {}
 
 #[derive(Default)]
 pub(crate) struct AppliedEditorChanges {
-    pub(crate) accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
+    pub(crate) accepted: PathMap<Option<PublishEntryState>>,
     pub(crate) summary: Map<String, Value>,
     /// The project paths at which Studio holds other than the files after
     /// the push: it deferred fields of instances the push imported there.
@@ -32,19 +32,10 @@ pub(crate) fn accepted_editor_entries(
     previous: &ProjectSnapshot,
     current: &ProjectSnapshot,
     generated: &ProjectSnapshot,
-) -> BTreeMap<PathBuf, Option<PublishEntryState>> {
-    previous
-        .entries
-        .keys()
-        .chain(current.entries.keys())
-        .chain(generated.entries.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|path| {
-            let entry = generated
-                .entries
-                .get(path)
-                .or_else(|| current.entries.get(path));
+) -> PathMap<Option<PublishEntryState>> {
+    together([previous, current, generated].map(|files| &files.entries))
+        .map(|(path, [_, current, generated])| {
+            let entry = generated.or(current);
             (root.join(path), entry.map(entry_publish_state))
         })
         .collect()
@@ -55,22 +46,22 @@ fn editor_acknowledgment_uses_captured_and_generated_bytes_including_deletions()
     let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
     let removed = PathBuf::from("src/removed.luau");
     let previous = ProjectSnapshot {
-        entries: BTreeMap::from([
+        entries: PathMap::from([
             (path.clone(), SnapshotEntry::file(b"old")),
             (removed.clone(), SnapshotEntry::file(b"removed")),
         ]),
     };
     let current = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::file(b"captured"))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(b"captured"))]),
     };
     let generated = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::file(b"generated"))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(b"generated"))]),
     };
     let root = Path::new("project");
     let accepted = accepted_editor_entries(root, &previous, &current, &generated);
-    assert!(matches!(accepted.get(&root.join(removed)), Some(None)));
+    assert!(matches!(accepted.get(root.join(removed)), Some(None)));
     assert!(
-        matches!(accepted.get(&root.join(path)), Some(Some(PublishEntryState::File { length: 9, sha256 })) if *sha256 == crate::system::files::sha256_hex(b"generated"))
+        matches!(accepted.get(root.join(path)), Some(Some(PublishEntryState::File { length: 9, sha256 })) if *sha256 == crate::system::files::sha256_hex(b"generated"))
     );
 }
 
@@ -289,9 +280,8 @@ fn new_folders(
     mapped.extend(services.iter().map(|service| source.join(service)));
     let is_new = |folder: &&Path| {
         let path = loaded.root.join(folder);
-        let held = held.entries.range(folder.to_path_buf()..).next();
         path.is_dir()
-            && !held.is_some_and(|(path, _)| path.starts_with(folder))
+            && held.entries.at_and_below(folder).next().is_none()
             && !mapped.iter().any(|source| source.starts_with(&path))
     };
     (described.iter())
@@ -1588,7 +1578,7 @@ pub(super) fn unlike_on_disk(
     roots: &[PathBuf],
     expected: &ProjectSnapshot,
     in_scope: impl Fn(&Path) -> bool,
-) -> Result<BTreeMap<PathBuf, Option<Kind>>> {
+) -> Result<PathMap<Option<Kind>>> {
     let _span = crate::app::profile::span("files compared with a snapshot");
     let (parts, standing) = parts_and_places(root, roots)?;
     let as_expected = |(path, kind): &(PathBuf, Kind)| -> Result<bool> {
@@ -1633,9 +1623,9 @@ pub(super) fn unlike_on_disk(
 fn parts_and_places(
     root: &Path,
     roots: &[PathBuf],
-) -> Result<(BTreeMap<PathBuf, SnapshotEntry>, Vec<(PathBuf, Kind)>)> {
+) -> Result<(PathMap<SnapshotEntry>, Vec<(PathBuf, Kind)>)> {
     let mut read = config::ProjectParts::default();
-    let (mut parts, mut paths) = (BTreeMap::new(), Vec::new());
+    let (mut parts, mut paths) = (PathMap::new(), Vec::new());
     for path in roots.iter().filter(|path| !derived_project_path(path)) {
         match read.read(root, path)? {
             Some(part) => _ = parts.insert(path.clone(), SnapshotEntry::file(part)),
@@ -1718,7 +1708,7 @@ fn captured_as_listed(root: &Path, roots: &[PathBuf]) -> Result<(ProjectSnapshot
     };
     let read = (standing.into_par_iter().map(read)).collect::<Result<Vec<_>>>()?;
     let whole = read.iter().all(Option::is_some);
-    let mut entries = (read.into_iter().flatten()).collect::<BTreeMap<_, _>>();
+    let mut entries = (read.into_iter().flatten()).collect::<PathMap<_>>();
     entries.extend(parts);
     Ok((ProjectSnapshot { entries }, whole))
 }

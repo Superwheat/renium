@@ -9,7 +9,7 @@ use crate::system::files::atomic_write_note;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Kept {
     service: String,
-    files: BTreeMap<PathBuf, String>,
+    files: PathMap<String>,
     /// Whether the last capture found nothing there that the files cannot say.
     said: bool,
     /// What the files held when a sync told that they cannot say it.
@@ -31,13 +31,6 @@ pub(crate) struct Aside(BTreeMap<PathBuf, Kept>);
 
 fn aside_path(state: &Path) -> PathBuf {
     state.with_extension("").with_extension("aside")
-}
-
-fn below<'a>(
-    files: &'a BTreeMap<PathBuf, String>,
-    path: &'a Path,
-) -> impl Iterator<Item = (&'a PathBuf, &'a String)> {
-    (files.range(path.to_path_buf()..)).take_while(move |(file, _)| file.starts_with(path))
 }
 
 impl Aside {
@@ -67,7 +60,7 @@ impl Aside {
 
     /// Gives `files`, the digests of a sync, those of the one before where it
     /// went past them.
-    pub(crate) fn put_back(&self, files: &mut BTreeMap<PathBuf, String>) {
+    pub(crate) fn put_back(&self, files: &mut PathMap<String>) {
         for (path, kept) in &self.0 {
             files.retain(|file, _| !file.starts_with(path));
             files.extend(kept.files.clone());
@@ -163,9 +156,9 @@ pub(crate) fn keep_aside(
             }
             continue;
         }
-        let files = below(&last.hashes, path)
+        let files = (last.hashes.at_and_below(path))
             .map(|(file, digest)| (file.clone(), digest.clone()))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<PathMap<_>>();
         if !files.is_empty() {
             let kept = Kept {
                 service: unheld.service.clone(),

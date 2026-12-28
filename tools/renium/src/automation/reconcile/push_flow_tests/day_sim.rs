@@ -37,7 +37,7 @@ const PLAIN: &str = "-- same";
 
 struct Away {
     store: Vec<u8>,
-    scripts: BTreeMap<PathBuf, String>,
+    scripts: PathMap<String>,
     /// The scripts whose file has its other form since all below them went.
     above: Vec<PathBuf>,
 }
@@ -220,15 +220,11 @@ fn captured(
     // A capture leaves a folder that holds nothing where it stands.
     for (path, entry) in &files.entries {
         let empty = matches!(entry, SnapshotEntry::Directory)
-            && !(files.entries.range(path.clone()..).skip(1))
-                .take_while(|(below, _)| below.starts_with(path))
+            && !(files.entries.below(path))
                 .any(|(_, entry)| !matches!(entry, SnapshotEntry::Directory));
         for above in path.ancestors().filter(|_| empty) {
             if files.entries.contains_key(above) {
-                captured
-                    .entries
-                    .entry(above.into())
-                    .or_insert(SnapshotEntry::Directory);
+                (captured.entries).or_insert(above.into(), SnapshotEntry::Directory);
             }
         }
     }
@@ -735,7 +731,7 @@ impl<'a> Day<'a> {
         if store.is_file() {
             let mut away = Away {
                 store: fs::read(&store)?,
-                scripts: BTreeMap::new(),
+                scripts: PathMap::new(),
                 above: Vec::new(),
             };
             fs::remove_file(&store)?;

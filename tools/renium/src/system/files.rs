@@ -125,18 +125,12 @@ pub(crate) fn ends_with_ignore_ascii_case(value: &str, suffix: &str) -> bool {
 }
 
 pub(crate) fn path_key(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
-    for character in raw.chars() {
-        if character == '\\' && cfg!(windows) {
-            out.push('/');
-        } else if cfg!(windows) {
-            out.push(character.to_ascii_lowercase());
-        } else {
-            out.push(character);
-        }
+    let mut key = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        key.make_ascii_lowercase();
+        key = key.replace('\\', "/");
     }
-    out
+    key
 }
 
 pub(crate) fn exact_path_key(path: &Path) -> String {

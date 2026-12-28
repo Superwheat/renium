@@ -399,8 +399,8 @@ fn new_instances_left_in_the_store_file_are_pushed_as_the_whole_document_pushes_
         let mut run = || -> Result<()> {
             let store =
                 |document| anyhow::Ok(SnapshotEntry::file(in_blocks(document, block_rows)?));
-            let observed = BTreeMap::from([(PathBuf::from(STORE), store(&studio)?)]);
-            let mut desired = BTreeMap::from([(PathBuf::from(STORE), store(&files)?)]);
+            let observed = PathMap::from([(PathBuf::from(STORE), store(&studio)?)]);
+            let mut desired = PathMap::from([(PathBuf::from(STORE), store(&files)?)]);
             desired.extend((scripts.iter()).map(|path| {
                 let text = format!("print({:?})\n", path.file_name());
                 (path.clone(), SnapshotEntry::file(text.into_bytes()))
