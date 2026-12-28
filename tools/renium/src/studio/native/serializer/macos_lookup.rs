@@ -14,7 +14,7 @@ use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
 use super::super::probes::{DOES_TASKS, FETCHES_CONTENT, NativeOperation, Unjudged};
 use super::image::{Image, Member, View, one, template};
-use super::{panels, settings_wait};
+use super::{panels, saves, settings_wait};
 use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
@@ -35,6 +35,7 @@ pub(super) struct Build {
     text: Found<Text>,
     mesh_wait: Found<Vec<panels::Call>>,
     settings_wait: Found<Vec<panels::Call>>,
+    saves: Found<saves::Saves>,
     members: OnceLock<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
 }
@@ -129,6 +130,7 @@ impl Build {
             text: OnceLock::new(),
             mesh_wait: OnceLock::new(),
             settings_wait: OnceLock::new(),
+            saves: OnceLock::new(),
             members: OnceLock::new(),
             properties: Mutex::default(),
         }
@@ -204,6 +206,9 @@ impl Build {
         kept(&self.settings_wait, || {
             settings_wait::settings_wait(&self.image).map(|call| vec![call])
         })
+    }
+    pub fn saves(&self) -> Result<saves::Saves> {
+        kept(&self.saves, || saves::saves(&self.image))
     }
 
     /// What an operation finds in this build, and the functions among it that a
@@ -316,6 +321,17 @@ impl Build {
             }
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())
+            }
+            NativeOperation::SeparateSaves => {
+                let saves::Saves { request, checks } = self.saves()?;
+                (
+                    json!({
+                        "requestCallRva": rva(request.at),
+                        "requestFunctionRva": rva(request.function),
+                        "publishCheckRvas": checks.iter().map(|check| rva(check.at)).collect::<Vec<_>>(),
+                    }),
+                    Vec::new(),
+                )
             }
             NativeOperation::TestPanels
             | NativeOperation::MeshWait

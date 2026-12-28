@@ -71,7 +71,6 @@ pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
 mod samples;
-#[cfg(not(target_os = "macos"))]
 pub(crate) mod saves;
 pub(crate) mod sessions;
 mod start_memory;
@@ -396,8 +395,6 @@ fn collected_text(result: &Value) -> String {
     lines.join("\n")
 }
 
-/// Whether Play can keep its saves apart from the real ones on this system.
-const SEPARATE_SAVES: bool = cfg!(not(target_os = "macos"));
 /// The most characters a Luau run prints in text mode. Results past it are
 /// rare (2 of 735 measured agent calls) and cost a reader thousands of
 /// tokens each.
@@ -1588,20 +1585,6 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
-        if !SEPARATE_SAVES {
-            let way = match probe(&args)?["placeId"].as_i64() {
-                Some(1..) => {
-                    "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
-                }
-                _ if !args.seed.is_empty() => {
-                    "Change the loaded data instead, as in --setup 'DataService.get(me).Coins = 5'"
-                }
-                _ => {
-                    "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
-                }
-            };
-            bail!("Separate saves need Studio on Windows or Linux; nothing was started. {way}");
-        }
         let daemon = daemon_control_request(op::CAP, None, stop_parameters.clone(), false)?;
         anyhow::ensure!(
             daemon["separateSaves"] == true,
@@ -3540,10 +3523,7 @@ pub(crate) fn start_stop_play_result(
     bridge: &BridgeServer,
     wait: PollWait<'_>,
 ) -> Result<Value> {
-    let result = play_result(args, bridge, wait)?;
-    #[cfg(not(target_os = "macos"))]
-    let result = saves::with_report(result, bridge);
-    Ok(result)
+    Ok(saves::with_report(play_result(args, bridge, wait)?, bridge))
 }
 
 fn play_result(
@@ -4023,7 +4003,6 @@ fn attach_play_readiness(
             || sessions::over(bridge, edit_runtime_id).is_some()
     };
     let unready = |spawns| {
-        #[cfg(not(target_os = "macos"))]
         if saves::is_reading(bridge) {
             let reading = "the game still reads its saves".to_string();
             return Some((reading, PLAYERS_USABLE_TIMEOUT));
@@ -4563,7 +4542,6 @@ enum AttemptOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Saves {
     mode: SavesMode,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     block_http: bool,
 }
 
@@ -4771,7 +4749,6 @@ fn start_attempt(
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
         ensure_same_session(&running, args)?;
-        #[cfg(not(target_os = "macos"))]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
@@ -4787,7 +4764,6 @@ fn start_attempt(
         close_leftover_test_processes(bridge, &launch.edit_runtime_id, LEFTOVER_GRACE, wait);
     let waited_ms = waited.elapsed().as_millis();
     let own_processes = plan.players().is_some();
-    #[cfg(not(target_os = "macos"))]
     let (hold, preparing) = (
         saves::prepare(
             bridge,
@@ -4802,7 +4778,6 @@ fn start_attempt(
     let applied_device = device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
     let requested = Instant::now();
     let launched = launch_play_session(bridge, launch, plan, wait);
-    #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
     let note = || {
         let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
@@ -4821,7 +4796,6 @@ fn start_attempt(
             let edit = &launch.edit_runtime_id;
             let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
             sessions::runs_in(edit, servers.into_iter().map(|server| server.id).collect());
-            #[cfg(not(target_os = "macos"))]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
             }
@@ -4842,7 +4816,6 @@ fn start_attempt(
                 if state.is_running() {
                     let running = state.into_status(bridge);
                     ensure_same_session(&running, args)?;
-                    #[cfg(not(target_os = "macos"))]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
@@ -5424,9 +5397,7 @@ fn restart_play_result(
     } else {
         remembered_plan
     };
-    let kept = remembered.map(|(_, saves)| saves);
-    #[cfg(not(target_os = "macos"))]
-    let kept = kept.or_else(|| {
+    let kept = remembered.map(|(_, saves)| saves).or_else(|| {
         saves::is_separate(bridge, &edit_runtime_id).then_some(Saves {
             mode: SavesMode::Copy,
             block_http: false,
@@ -9295,7 +9266,6 @@ mod play_state_tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn an_older_daemon_is_never_asked_for_separate_saves() {
         use clap::Parser;
         crate::daemon::TEST_DAEMON.set(Some(|operation, _| {

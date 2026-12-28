@@ -65,6 +65,8 @@ void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
 extern "C" bool ReniumSignInKept();
 extern "C" void ReniumKeepSignIn();
+const char* ReniumSaves(const std::string&, unsigned, std::uint64_t&);
+extern "C" bool ReniumTakeOverSaves();
 const char* ReniumPace(const std::string&);
 const char* ReniumPaceProblem();
 extern "C" bool ReniumStudioAudio(unsigned, unsigned*, unsigned*, unsigned*, bool*, char*, std::size_t);
@@ -2344,7 +2346,7 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        request.command < 1 || request.command == 2 || request.command > 11 ||
+        request.command < 1 || request.command == 2 || request.command > 12 ||
         (request.command < 4 && request.pathLength == 0) ||
         request.pathLength >= (request.command == 3 ? renium_terrain::MostInput + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
@@ -2519,6 +2521,15 @@ static bool HandleClient(int client)
         WriteExact(client, &response, sizeof(response));
         return false;
     }
+    if (request.command == 12)
+    {
+        if (const auto problem = ReniumSaves(path, request.reserved, response.outputSize))
+            SetError(response, problem);
+        else
+            response.status = 0;
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
     if (request.command == 1 && path.front() != '/')
     {
         SetError(response, "serializer output path must be absolute");
@@ -2626,6 +2637,9 @@ static void* RunServer(void*)
 #ifndef RENIUM_NATIVE_HELPER_TEST
 __attribute__((constructor)) static void StartReniumHelper()
 {
+    // A test never begins with the real saves instead of its own.
+    if (!ReniumTakeOverSaves())
+        _exit(1);
     // The program that keeps a Studio without a window in this folder starts
     // its processes and signs them in.
     if (!getenv("RENIUM_NATIVE_DIR"))

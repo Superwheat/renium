@@ -245,6 +245,11 @@ pub(super) fn conditional_target(word: u32, address: u64) -> Option<u64> {
     Some(address.wrapping_add_signed(delta * 4))
 }
 
+/// Whether the program stops at this instruction.
+pub(super) fn traps(word: u32) -> bool {
+    word & 0xffe0_001f == 0xd420_0000 || word >> 16 == 0
+}
+
 /// The page an ADRP names.
 pub(super) fn page(word: u32, address: u64) -> Option<u64> {
     (word & 0x9f00_0000 == 0x9000_0000).then(|| {
@@ -469,7 +474,7 @@ impl<'a> Flow<'a> {
                 if word & 0xffff_fc1f == RETURN & 0xffff_fc1f {
                     outcome.exit = Some(state);
                     break;
-                } else if word & 0xffe0_001f == 0xd420_0000 || word >> 16 == 0 {
+                } else if traps(word) {
                     break;
                 } else if let Some(target) =
                     jump.filter(|target| word >> 31 == 0 && within(*target))

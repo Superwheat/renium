@@ -1,30 +1,11 @@
 //! What a test with its own saves changes in Studio: how requests are set up,
 //! and the checks that keep an unpublished place from its saved data.
+use super::super::save_requests::{OPTIONS, REFUSALS, option_setter};
 use super::engine::only;
-use super::flow::{Kind, Trace, Value, decisions, not_followed, trace};
+use super::flow::{Kind, Value, decisions, not_followed, trace};
 use super::image::PeImage;
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
-
-const NO_BODY: u64 = 44;
-const UPLOAD: u64 = 46;
-const POST: u64 = 47;
-const HTTP_GET: u64 = 80;
-const URL: u64 = 10002;
-const POST_FIELDS: u64 = 10015;
-const CUSTOM_REQUEST: u64 = 10036;
-/// curl's public option numbers, by the names Studio reports them with.
-const OPTIONS: [(&str, u64); 8] = [
-    ("CURLOPT_URL", URL),
-    ("CURLOPT_PROXY", 10004),
-    ("CURLOPT_POSTFIELDS", POST_FIELDS),
-    ("CURLOPT_HTTPHEADER", 10023),
-    ("CURLOPT_COOKIEFILE", 10031),
-    ("CURLOPT_CUSTOMREQUEST", CUSTOM_REQUEST),
-    ("CURLOPT_SOCKOPTFUNCTION", 20148),
-    ("CURLOPT_OPENSOCKETFUNCTION", 20163),
-];
-const METHOD_OPTIONS: [u64; 6] = [NO_BODY, UPLOAD, POST, HTTP_GET, POST_FIELDS, CUSTOM_REQUEST];
 
 /// The function that sets one option of a request.
 pub(crate) fn request_option(image: &PeImage<'_>) -> Result<usize> {
@@ -48,47 +29,14 @@ pub(crate) fn request_option(image: &PeImage<'_>) -> Result<usize> {
                 .filter(|(texts, _)| texts.iter().any(|text| used.contains(&(*text, builder))))
                 .map(|(_, option)| *option)
                 .collect::<Vec<_>>();
-            option_setter(&trace, &named)
+            let sent = trace
+                .calls()
+                .filter_map(|call| Some((call.target.constant()?, call.arguments[1].constant()?)));
+            option_setter(&sent.collect::<Vec<_>>(), &named)
         })
         .collect::<Result<Vec<_>>>()?;
-    let setter = only("function that sets a request's options", builders)?;
+    let setter = only("function that sets a request's options", builders)? as usize;
     image.require_executable_rva(setter)?;
-    Ok(setter)
-}
-
-/// The function that is handed every option this builder names.
-fn option_setter(trace: &Trace, named: &[u64]) -> Result<usize> {
-    const FEWEST: usize = 4;
-    let sent = trace
-        .calls()
-        .filter_map(|call| {
-            Some((
-                call.target.constant()? as usize,
-                call.arguments[1].constant()?,
-            ))
-        })
-        .collect::<Vec<_>>();
-    let setter = only(
-        "function that is handed every named option",
-        sent.iter().map(|(target, _)| *target).filter(|target| {
-            named
-                .iter()
-                .all(|option| sent.contains(&(*target, *option)))
-        }),
-    )?;
-    anyhow::ensure!(
-        named.len() >= FEWEST,
-        "Studio names only {} of its request options",
-        named.len()
-    );
-    let mut after_url = sent
-        .iter()
-        .filter(|(target, _)| *target == setter)
-        .skip_while(|(_, option)| *option != URL);
-    anyhow::ensure!(
-        !after_url.any(|(_, option)| METHOD_OPTIONS.contains(option)),
-        "Studio sets a request's method after its URL"
-    );
     Ok(setter)
 }
 
@@ -102,10 +50,6 @@ pub(crate) struct PublishCheck {
 }
 
 pub(crate) fn publish_checks(image: &PeImage<'_>) -> Result<Vec<PublishCheck>> {
-    const REFUSALS: [&str; 2] = [
-        "You must publish this place to the web to access DataStore.",
-        "You must publish this place to use MemoryStoreService.",
-    ];
     let mut checks = Vec::new();
     for refusal in REFUSALS {
         let sites = image.references(&image.text(refusal));

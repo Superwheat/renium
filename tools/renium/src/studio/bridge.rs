@@ -2172,7 +2172,6 @@ impl BridgeServer {
                 skip_waits: crate::studio::native::serializer::skip_waits,
                 pending: Default::default(),
                 prepare: Box::new(|pid, place_name| {
-                    #[cfg(not(target_os = "macos"))]
                     crate::studio::automation::saves::adopt(pid)?;
                     let title = crate::studio::native::serializer::target_name(pid, place_name)?;
                     crate::studio::native::serializer::prepare_context(pid, &title)
