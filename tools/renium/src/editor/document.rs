@@ -52,7 +52,7 @@ pub(crate) fn ensure_editor_source_target_in_bytecode(
     spec: &EditorSourcePathSpec,
 ) -> Result<EditorSourceEnsureResult> {
     let mut index = EditorDocumentIndex::new(document);
-    ensure_editor_source_target_with_index(document, spec, &HashSet::new(), &mut index)
+    ensure_editor_source_target_with_index(document, spec, &|_| false, &mut index)
 }
 
 /// Gives an instance another class, without the properties only its old one
@@ -101,6 +101,8 @@ pub(crate) fn restore_script(
 #[derive(Default)]
 pub(crate) struct EditorDocumentIndex {
     pub(crate) children: Vec<Vec<usize>>,
+    /// The RunContexts read of the scripts in a document without values.
+    pub(crate) contexts: HashMap<usize, Option<String>>,
     names: RefCell<HashMap<usize, ChildNames>>,
     ids: Option<HashSet<String>>,
 }
@@ -226,14 +228,14 @@ impl EditorDocumentIndex {
         document: &SettingsBytecode,
         parent: usize,
         name: &str,
-        reserved: &HashSet<String>,
+        reserved: &dyn Fn(&str) -> bool,
     ) -> String {
         let parent = &document.instances[parent].settings_id;
         let ids = self.ids(document);
         (0_usize..)
             .map(|twin| fnv1a_hex(format!("{parent}\0{name}\0{twin}").as_bytes()))
             .map(|key| format!("editor:{key}"))
-            .find(|candidate| !ids.contains(candidate) && !reserved.contains(candidate))
+            .find(|candidate| !ids.contains(candidate) && !reserved(candidate))
             .expect("a document holds fewer instances than there are ids")
     }
 
@@ -243,7 +245,7 @@ impl EditorDocumentIndex {
         name: String,
         class_name: String,
         parent: usize,
-        reserved: &HashSet<String>,
+        reserved: &dyn Fn(&str) -> bool,
     ) -> Result<usize> {
         let settings_id = self.next_settings_id(document, parent, &name, reserved);
         let ids = self.ids(document);
@@ -296,7 +298,7 @@ impl EditorDocumentIndex {
 pub(crate) fn ensure_editor_source_target_with_index(
     document: &mut SettingsBytecode,
     spec: &EditorSourcePathSpec,
-    reserved: &HashSet<String>,
+    reserved: &dyn Fn(&str) -> bool,
     index: &mut EditorDocumentIndex,
 ) -> Result<EditorSourceEnsureResult> {
     let mut changed = false;
@@ -607,13 +609,9 @@ mod tests {
                 let parent = rng.below(document.instances.len());
                 let name = NAMES[rng.below(NAMES.len())].to_string();
                 index
-                    .add(
-                        &mut document,
-                        name,
-                        "Folder".to_string(),
-                        parent,
-                        &HashSet::new(),
-                    )
+                    .add(&mut document, name, "Folder".to_string(), parent, &|_| {
+                        false
+                    })
                     .map_err(|error| error.to_string())?;
             }
             for parent in 0..document.instances.len() {

@@ -403,10 +403,9 @@ pub(crate) fn editor_source_index(
         return None;
     }
     if let Some(expected) = spec.run_context.as_deref() {
-        let actual = instance
-            .properties
-            .get("RunContext")
-            .and_then(run_context_name);
+        let held = instance.properties.get("RunContext");
+        let read = || children.contexts.get(&index)?.as_deref();
+        let actual = held.and_then(run_context_name).or_else(read);
         if source_context(actual) != source_context(Some(expected)) {
             return None;
         }
@@ -720,7 +719,7 @@ fn merge_source_files(
             target.clone()
         } else {
             let index = index.get_or_insert_with(|| EditorDocumentIndex::new(document));
-            ensure_editor_source_target_with_index(document, spec, &HashSet::new(), index)?.target
+            ensure_editor_source_target_with_index(document, spec, &|_| false, index)?.target
         };
         let settings_id = target
             .settings_id

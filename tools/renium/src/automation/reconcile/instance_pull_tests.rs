@@ -453,6 +453,113 @@ fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
     }
 }
 
+/// A Workspace with `count` parts of one name.
+fn namesakes(count: usize, values: impl Fn(usize) -> Value) -> SettingsBytecode {
+    let mut rows = vec![row("ws", "Workspace", "Workspace", None, json!({}))];
+    rows.extend((0..count).map(|at| row(&format!("p{at}"), "P", "Part", Some(0), values(at))));
+    settings_document(rows)
+}
+
+/// As a place opened anew has it: its instances under other ids.
+fn opened(place: &SettingsBytecode) -> SettingsBytecode {
+    let mut opened = place.clone();
+    for row in &mut opened.instances {
+        row.settings_id = format!("new-{}", row.settings_id);
+    }
+    opened
+}
+
+/// Studio fills values in while it opens a place, so its store has other
+/// blocks than the files' with the same instances at the same places.
+#[test]
+fn a_store_with_values_studio_filled_in_takes_the_files_ids() {
+    let files = namesakes(
+        3_000,
+        |at| json!({"UniqueId": unique_id(&format!("{at:032x}"))}),
+    );
+    let mut studio = opened(&files);
+    for (at, row) in studio.instances.iter_mut().enumerate().skip(1) {
+        let filled = json!(format!("{at:0>64}").repeat(4));
+        row.properties.insert("CollisionGroup".into(), filled);
+    }
+    let store = PathBuf::from("instances/Workspace.renium");
+    let holds = |place: &SettingsBytecode| ProjectSnapshot {
+        entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
+    };
+    let none = (|_: &Path| None, |_: &Path| None);
+    let aligned = unlike_rows::with_the_files_ids(&holds(&files), &holds(&studio), none);
+    let aligned = merge::settings_document(aligned.entries.get(&store)).unwrap();
+    let ids = |place: &SettingsBytecode| unlike_rows::ids_of(place);
+    assert!(ids(&aligned) == ids(&files));
+}
+
+/// Same-named siblings without a UniqueId are told by what they hold.
+#[test]
+fn siblings_told_by_their_values_alone_have_an_order() {
+    let files = namesakes(3, |at| json!({"Transparency": at as f64 / 4.0}));
+    let same = opened(&files);
+    let mut turned = same.clone();
+    turned.instances.swap(1, 2);
+    let order = |studio: &SettingsBytecode| {
+        studio_order::order_of_copies(&encoded(&files), &encoded(studio)).unwrap()
+    };
+    assert!(order(&same).is_none());
+    assert!(order(&turned).is_some());
+}
+
+/// Studio may fill a value in that the files hold for a namesake, and may have
+/// the namesakes in another order: one is never taken for another whose value
+/// it lacks.
+#[test]
+fn namesakes_with_filled_in_values_are_told_apart() {
+    use crate::settings::equivalence::ids_told_in_order;
+
+    let value = |held: Option<usize>| match held {
+        Some(held) => json!({"Transparency": held as f64 / 4.0}),
+        None => json!({}),
+    };
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for case in 0..27 * 8 {
+        let held = [1, 3, 9].map(|step| (case / step % 3 > 0).then_some(case / step % 3));
+        let fills = [27, 54, 108].map(|step| (case / step % 2 > 0).then_some(1));
+        let filled = [0, 1, 2].map(|at| held[at].or(fills[at]));
+        let files = namesakes(3, |at| value(held[at]));
+        for order in orders {
+            let studio = opened(&namesakes(3, |at| value(filled[order[at]])));
+            let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+            assert!(ids.is_some() || order != orders[0], "{held:?} {filled:?}");
+            for (at, id) in ids.iter().flatten().skip(1).enumerate() {
+                let of_files = held[id[1..].parse::<usize>().unwrap()];
+                assert!(
+                    of_files.is_none() || of_files == filled[order[at]],
+                    "{held:?} {filled:?} {order:?} {ids:?}"
+                );
+            }
+        }
+    }
+}
+
+/// What names one of two namesakes that hold the same tells which it is.
+#[test]
+fn a_reference_tells_namesakes_of_an_opened_place() {
+    let named = |id: &str| json!({"Value": {"_type": "Ref", "settingsId": id}});
+    let mut files = namesakes(2, |_| json!({}));
+    files
+        .instances
+        .push(row("v", "V", "ObjectValue", Some(0), named("p1")));
+    let mut studio = opened(&files);
+    studio.instances[3].properties = named("new-p0").as_object().unwrap().clone();
+    let ids = unlike_rows::ids_under(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids.unwrap(), ["ws", "p1", "p0", "v"]);
+}
+
 /// A capture has a folder for every service, and Git keeps no empty one. It
 /// also gives the scripts of a project on Windows other line ends.
 #[test]
