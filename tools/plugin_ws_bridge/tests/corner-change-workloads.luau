@@ -2770,6 +2770,33 @@ do
 		observer.stop()
 	end
 
+	-- A first push has read all of Studio itself: the next pull hears from there
+	-- on what the push wrote.
+	for _, kept in { true, false } do
+		context = start()
+		local observer = context.observer
+		testGame.ItemChanged:Fire(corner, "TopLeftRadius")
+		observer.getState({ services = watched, trackingGuardId = "whole", nativeAttributeRelay = true, deferNativeTracking = true })
+		context.relay = createdRelays[#createdRelays]
+		createdRelays.arm(observer, context.relay, watched, "whole")
+		local before = observer.getState({ start = false, capturePushProof = true, keepForPull = kept })
+		assert(before.verifiedPushProof ~= nil and before.keptForPull == (if kept then true else nil), "the proof is kept for a pull")
+		context.generations.ReplicatedStorage += 1
+		observer.noteBulkExportChange("ReplicatedStorage", "Transparency", { moving })
+		context.proof = assert(observer.capturePushProof())
+		observer.getState({ start = false, releaseTrackingGuardId = "whole", retainPushProof = context.proof })
+		testGame.ItemChanged:Fire(beam, "Width0")
+		context.proof = before.verifiedPushProof
+		answer = scope(context)
+		if kept then
+			assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage.Beam:values,ReplicatedStorage.Left.Duplicate:values",
+				`pull after a first push: {touched(answer, "ReplicatedStorage")}`)
+		else
+			assert(answer.unknown == "proof retired", "a proof nobody keeps is not answered for")
+		end
+		observer.stop()
+	end
+
 	context = start()
 	workspace.Terrain = instance("Terrain", "Terrain", workspace)
 	testGame.ItemChanged:Fire(corner, "TopLeftRadius")

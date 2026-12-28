@@ -605,19 +605,6 @@ impl VerifiedFullPush {
         }
     }
 
-    /// What `ask` says of it while its pull goes by `proof`, where there is one.
-    pub(super) fn going_by<T>(&mut self, proof: Option<Value>, ask: impl Fn(&Self) -> T) -> T {
-        let Some((proof, pulled)) = proof.zip(self.pulled.as_mut()) else {
-            return ask(self);
-        };
-        let own = std::mem::replace(&mut pulled.proof, proof);
-        let answer = ask(self);
-        if let Some(pulled) = &mut self.pulled {
-            pulled.proof = own;
-        }
-        answer
-    }
-
     /// A baseline used again lasts as long as a new one.
     pub(crate) fn renew(&mut self) {
         self.expires = Instant::now() + BASELINE_IDLE;
@@ -1479,6 +1466,33 @@ pub(crate) fn capture_push_proof_for_settlement(
         .get("verifiedPushProof")
         .filter(|value| !value.is_null())
         .cloned())
+}
+
+/// Has the plugin keep Studio's proof of now for what was just `pulled`, where
+/// that has none yet. An import that settles by it asks `for_settlement`.
+pub(super) fn prove_pulled(
+    bridge: &BridgeServer,
+    guard: &StudioChangeGuard,
+    pulled: Option<&mut Pulled>,
+    for_settlement: bool,
+) -> Result<()> {
+    let Some(pulled) = pulled.filter(|pulled| pulled.proof.is_null()) else {
+        return Ok(());
+    };
+    let mut state = studio_change_state(
+        bridge,
+        &guard.runtime_id,
+        json!({
+            "start": false,
+            "capturePushProof": true,
+            "keepForPull": true,
+            "keepForSettlement": for_settlement,
+        }),
+    )?;
+    if state["keptForPull"] == true {
+        pulled.proof = state["verifiedPushProof"].take();
+    }
+    Ok(())
 }
 
 /// Holds `entry` as the runtime's baseline, dropping expired ones and the

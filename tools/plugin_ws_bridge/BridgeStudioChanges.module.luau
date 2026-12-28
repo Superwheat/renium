@@ -6559,6 +6559,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if params.keepForSettlement == true and verifiedPushProof ~= nil then
 				keptPushProof = verifiedPushProof
 			end
+			if params.keepForPull == true and response.verifiedPushProof ~= nil then
+				proofNotes.pulled = verifiedPushProof
+				response.keptForPull = true
+			end
 			if params.scopeFrom ~= nil then
 				local differs, laid, nonProp, terrainDiffers = nil, "proof retired", nil, false
 				if held == nil then
