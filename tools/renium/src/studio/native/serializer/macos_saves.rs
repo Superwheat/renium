@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
+
 use super::super::arm64_flow::{
     Flow, Outcome, Root, Source, Value, branch_target, conditional_target, traps,
 };
@@ -19,14 +21,14 @@ const JUMP: u32 = 0xd61f_0000;
 const RETURN_OR_JUMP: u32 = 0xffbf_fc1f;
 
 /// A branch that refuses a place without an id, and what lets it pass instead.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Check {
     pub at: u64,
     refuses: u32,
     passes: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Saves {
     pub request: Call,
     pub checks: Vec<Check>,
@@ -84,7 +86,7 @@ fn request(image: &Image) -> Result<Call> {
         "call that hands on a request's option",
     )?;
     Ok(Call {
-        what: "request",
+        what: "request".into(),
         at,
         function: calls[&at],
     })

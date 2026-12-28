@@ -5,10 +5,11 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::ops::{Deref, DerefMut, RangeInclusive};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use super::super::arm64_flow::{Flow, Root, Source, Value, branch_target, page};
 use super::{read_u32, read_u64};
@@ -86,6 +87,7 @@ pub(super) struct Section {
 }
 
 pub(super) struct Image {
+    pub path: PathBuf,
     bytes: Mapping,
     pub base: u64,
     pub uuid: [u8; 16],
@@ -101,6 +103,7 @@ pub(super) struct Image {
 
 /// A reflected member: the words of its descriptor and of the objects that
 /// one owns, as its registration leaves them or as a running Studio has them.
+#[derive(Deserialize, Serialize)]
 pub(super) struct Member {
     pub descriptor: u64,
     pub words: BTreeMap<u64, u64>,
@@ -297,12 +300,12 @@ fn rebase(bytes: &mut [u8]) -> Result<()> {
 
 impl Image {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::parse(
-            Mapping::open(path).with_context(|| format!("Could not read {}", path.display()))?,
-        )
+        let bytes = Mapping::open(path);
+        let bytes = bytes.with_context(|| format!("Could not read {}", path.display()))?;
+        Self::parse(path, bytes)
     }
 
-    fn parse(mut bytes: Mapping) -> Result<Self> {
+    fn parse(path: &Path, mut bytes: Mapping) -> Result<Self> {
         rebase(&mut bytes)?;
         let word = |at: usize| read_u32(&bytes, at).context("Studio executable is truncated");
         let long = |at: usize| read_u64(&bytes, at).context("Studio executable is truncated");
@@ -432,6 +435,7 @@ impl Image {
         };
         let (allocators, stream_writers) = (called(NEW), called(STREAM_WRITE));
         let mut image = Self {
+            path: path.to_owned(),
             base,
             uuid: uuid.context("Studio executable has no UUID")?,
             text: text.context("Studio executable has no code")?,

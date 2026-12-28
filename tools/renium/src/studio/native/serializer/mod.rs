@@ -9,8 +9,8 @@ pub(crate) use functions::FunctionFailure;
 pub(crate) use gamepad::*;
 #[cfg(windows)]
 pub(crate) mod host;
-#[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod kept;
 #[cfg(target_os = "linux")]
 mod linux;
