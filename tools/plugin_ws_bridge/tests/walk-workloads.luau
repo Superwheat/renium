@@ -30,7 +30,8 @@ local function new(class, parent, props)
 	return instance
 end
 function Fake:IsA(class)
-	return self.ClassName == class or class == "BasePart" and (self.ClassName == "Part" or self.ClassName == "SpawnLocation")
+	local isPart = self.ClassName == "Part" or self.ClassName == "SpawnLocation"
+	return self.ClassName == class or class == "BasePart" and isPart or class == "PVInstance" and (isPart or self.ClassName == "Model")
 end
 function Fake:GetChildren()
 	return table.clone(self.children)
@@ -759,6 +760,21 @@ part(Workspace, "Laser", Vector3.new(0, 2, -10), Vector3.new(60, 4, 1), kill)
 Workspace:FindFirstChild("Laser").CanCollide = false
 table.clear(Workspace:FindFirstChild("Laser").children)
 says(go({ { 0, 3, -20 } }), "touching Workspace.Laser", "a killer found by its touch alone")
+
+-- A chest on a patch of sand, whose prompt does not reach to the edge of it.
+for reach, near in { [10] = 8, [30] = 40 } do
+	scene()
+	part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(400, 1, 400))
+	local chest = new("Model", Workspace, { Name = "Chest" })
+	part(chest, "Sand", Vector3.new(0, 0.15, -40), Vector3.new(14, 0.3, 14))
+	local box = part(chest, "Box", Vector3.new(0, 1.8, -40), Vector3.new(4, 3, 3))
+	new("ProximityPrompt", box, { Enabled = true, MaxActivationDistance = reach })
+	local used = go({ "Chest" }, { near = "own" })
+	arrives(used, 1, `a prompt that reaches {reach} studs`)
+	local gap = (character.root.Position - box.Position).Magnitude
+	assert(gap < reach and gap <= near, `stands {gap} studs from a prompt that reaches {reach}`)
+	assert(string.find(used.reached[1], "Workspace.Chest", 1, true), used.reached[1])
+end
 
 for name, height in { Figure = 5, Crate = 12 } do
 	scene()

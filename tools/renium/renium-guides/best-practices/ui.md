@@ -11,7 +11,7 @@ Good: it looks like the game's other screens and works on the smallest phone.
    - What is laid out for the phone is small on a PC. A `UIScale` in the window, which its script sets to `math.clamp(workspace.CurrentCamera.ViewportSize.Y / 700, 1, 1.5)`, enlarges it with its size limit.
    - On a phone the window lies over the HUD's buttons: its script hides those while it is open.
    - Title, close button and rows end on the same left and right edge. A switch answers on its whole row.
-   - One action stands out. Price, owned, equipped and cannot afford look different at a glance.
+   - One action and the best reward stand out. Price, owned, equipped and cannot afford look different at a glance.
 3. Prove it in one message on the smallest phone: `play -s --device "Samsung Galaxy A06"`, `inp -p 1 click HUD.Shop --shot`, `move` to the last item of the list (it scrolls there, buys nothing), `click Shop.Close click HUD.Shop`, and last `dev set "iPhone 14" "HD 1080" --shot`, a common phone and the screen most PC players have.
    - Judge the pictures before you stop that Play. A fix of the layout shows in it at once, in cloned cards and rows too: `ba - --push` or `bs` with all fixes, then `dev set "Samsung Galaxy A06" off --shot`. No new start.
    - What a script sets (`CellSize`, the camera of a ViewportFrame): try two or three values there, `lc 'me.PlayerGui.Shop.Window.Cards.Dog.View.CurrentCamera.CFrame *= CFrame.new(0, 0, -2)' --shot`, and write the one that fits into the file.
