@@ -1355,7 +1355,7 @@ pub(super) enum Commands {
     #[command(
         name = "vci",
         alias = "vc-init",
-        about = "Configure Git for .renium files"
+        about = "Hold the .renium stores as text in Git, for diffs, blame and reviews"
     )]
     VcInit(VcInitArgs),
     #[command(
@@ -1364,6 +1364,13 @@ pub(super) enum Commands {
         about = "Render a .renium file as text"
     )]
     VcTextconv(VcTextconvArgs),
+    #[command(
+        name = "vcf",
+        alias = "vc-filter",
+        hide = true,
+        about = "Give Git the text of the stores; `rbx vci` sets it up"
+    )]
+    VcFilter,
     #[command(name = "v", alias = "view", about = "View a .renium or model file")]
     View(ViewArgs),
     #[command(name = "vcm", alias = "vc-merge", about = "Merge .renium files")]

@@ -224,6 +224,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::RojoUpload(args) => rojo::upload(args, project),
         Commands::VcInit(args) => vc_init(args),
         Commands::VcTextconv(args) => vc_textconv(args),
+        Commands::VcFilter => crate::project::git_filter::serve(),
         Commands::View(args) => view_command(args),
         Commands::VcMerge(args) => vc_merge(args),
         Commands::CursorPoll(args) => cursor_poll(args),

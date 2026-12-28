@@ -481,6 +481,46 @@ fn the_history_of_a_mapped_script(fx: &Fixture, project: &str) {
 }
 
 #[test]
+fn a_mapped_folder_git_does_not_hold_is_empty_in_a_revision() {
+    let fx = empty_folder("revision-packages");
+    let commit = |text: &str| {
+        write_files(&fx, &[("src/Main.server.luau", text)]);
+        for args in [&["add", "-A"][..], &["commit", "-qm", "all"]] {
+            assert!(super::files::git(&fx.root, args));
+        }
+    };
+    write_files(
+        &fx,
+        &[
+            (
+                "default.project.json",
+                r#"{"name": "game", "tree": {
+                    "$className": "DataModel",
+                    "ServerScriptService": {"Server": {"$path": "src"}},
+                    "ReplicatedStorage": {"Packages": {"$path": "Packages"}}
+                }}"#,
+            ),
+            (".gitignore", "Packages\n"),
+            ("Packages/Signal.luau", "return {}\n"),
+        ],
+    );
+    assert!(super::files::git(&fx.root, &["init", "-q"]));
+    commit("print(1)\n");
+    commit("print(2)\n");
+    let project = fx.path("default.project.json");
+    let compared = |range| fx.text(&["cmp", range, "--full", "--project", &project]);
+    let two = compared("HEAD~1..HEAD").ok();
+    assert_eq!([&two["changed"], &two["added"]], [1, 0], "{two}");
+    assert_eq!(two["notInGit"], json!(["Packages"]));
+    let project = compared("HEAD").ok();
+    assert_eq!(
+        [&project["changed"], &project["added"]],
+        [0, 1],
+        "{project}"
+    );
+}
+
+#[test]
 fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
     let fx = empty_folder("folders-mapped");
     write_files(

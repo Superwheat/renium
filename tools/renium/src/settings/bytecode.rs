@@ -832,6 +832,7 @@ pub(crate) fn is_null_reference_value(value: &Value) -> bool {
 
 pub(crate) fn decode_settings_bytecode(bytes: &[u8]) -> Result<SettingsBytecode> {
     let _span = crate::app::profile::span("store decode");
+    let bytes = &*super::text::as_store(bytes)?;
     if blocks::is_block_store(bytes) {
         return blocks::BlockStore::open(bytes)?.decode();
     }
@@ -846,6 +847,7 @@ pub(crate) fn decode_settings_bytecode(bytes: &[u8]) -> Result<SettingsBytecode>
 /// resolves the handle.
 pub(crate) fn decode_settings_bytecode_holding(bytes: &[u8]) -> Result<SettingsBytecode> {
     let _span = crate::app::profile::span("store decode");
+    let bytes = &*super::text::as_store(bytes)?;
     if blocks::is_block_store(bytes) {
         return blocks::BlockStore::open(bytes)?.holding().decode();
     }
@@ -862,6 +864,10 @@ pub(crate) fn decode_settings_bytecode_holding(bytes: &[u8]) -> Result<SettingsB
 /// decodes one. A store that cannot be read counts as holding them: its
 /// decode is the one to say why.
 pub(crate) fn holds_any_string_set(bytes: &[u8], required: &[Vec<String>]) -> bool {
+    let Ok(bytes) = super::text::as_store(bytes) else {
+        return true;
+    };
+    let bytes = &*bytes;
     if blocks::is_block_store(bytes) {
         return blocks::BlockStore::open(bytes)
             .and_then(|store| store.holds_any(required))
@@ -888,6 +894,7 @@ fn decode_settings_bytecode_if_contains_any_string_set(
     bytes: &[u8],
     required: &[Vec<String>],
 ) -> Result<Option<SettingsBytecode>> {
+    let bytes = &*super::text::as_store(bytes)?;
     if blocks::is_block_store(bytes) {
         return blocks::decode_if_contains(bytes, required);
     }
@@ -944,6 +951,7 @@ fn decode_settings_bytecode_document(
 }
 
 fn decode_settings_bytecode_structure(bytes: &[u8]) -> Result<SettingsBytecode> {
+    let bytes = &*super::text::as_store(bytes)?;
     if blocks::is_block_store(bytes) {
         return blocks::BlockStore::open(bytes)?.structure();
     }

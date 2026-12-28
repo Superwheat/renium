@@ -93,6 +93,7 @@ pub(crate) fn read_row_chunks_with<T>(
 pub(crate) fn decode_for_property_edit(
     bytes: &[u8],
 ) -> Result<(SettingsBytecode, RetainedPropertyColumns)> {
+    let bytes = &*super::super::text::as_store(bytes)?;
     if super::blocks::is_block_store(bytes) {
         let (document, store) = super::blocks::EditedStore::decode(bytes)?;
         let columns = RetainedPropertyColumns {
@@ -239,6 +240,7 @@ pub(crate) fn decode_rows(
     #[cfg(test)]
     ROW_DECODE_CALLS.set(ROW_DECODE_CALLS.get() + 1);
     let _span = crate::app::profile::span("store rows decode");
+    let bytes = &*super::super::text::as_store(bytes)?;
     if super::blocks::is_block_store(bytes) {
         return super::blocks::decode_rows(bytes, rows);
     }
@@ -421,6 +423,7 @@ fn row_digests_of(
     use super::captured::{UNIQUE_ID, attributes_digest, is_digested, row_digest, value_digest};
 
     let _span = crate::app::profile::span("store instance digests");
+    let bytes = &*super::super::text::as_store(bytes)?;
     if super::blocks::is_block_store(bytes) {
         return super::blocks::BlockStore::open(bytes)?
             .holding()
