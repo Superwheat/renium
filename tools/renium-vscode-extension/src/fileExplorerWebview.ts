@@ -1676,6 +1676,7 @@ tree.addEventListener('contextmenu',function(e){
   if(n&&n.kind!=='service'&&linkSt==='broken')html+='<div class="mi" data-c="relinkLink">Relink Package</div>';
   if(canDesyncPackage(n))html+='<div class="mi" data-c="desyncPackageLink">Unlink Roblox Package</div>';
   if(n&&n.kind!=='service'&&n.canDelete!==false)html+='<div class="mi" data-c="deleteInstance">Delete</div>';
+  html+='<div class="mi" data-c="showHistory">Show History</div>';
   html+='<div class="mi" data-c="copyPath">Copy Roblox Path</div>';
   classPicker.classList.add('hidden');
   menu.innerHTML=html; menu.style.left=e.clientX+'px'; menu.style.top=e.clientY+'px'; menu.classList.remove('hidden');
