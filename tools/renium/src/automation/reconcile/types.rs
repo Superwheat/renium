@@ -192,6 +192,23 @@ impl Pulled {
         self
     }
 
+    /// Follows the files, which held `before`, to what a push `wrote` into them
+    /// itself.
+    pub(super) fn follow_written(
+        mut self,
+        before: &ProjectSnapshot,
+        wrote: &ProjectSnapshot,
+    ) -> Self {
+        for (path, now) in &wrote.entries {
+            let was = || before.entries.get(path).cloned();
+            self.files.or_insert_with(path.clone(), was);
+            if (self.files.get(path)).is_some_and(|was| was.as_ref() == Some(now)) {
+                self.files.remove(path);
+            }
+        }
+        self
+    }
+
     /// Leaves out the stores that a pull of what Studio holds would leave as the
     /// project `now` has them: a place opened again gives its instances other
     /// ids and spells some values otherwise.
@@ -595,6 +612,22 @@ impl LeftAlone {
 impl VerifiedFullPush {
     pub(crate) fn expired(&self) -> bool {
         Instant::now() >= self.expires
+    }
+
+    /// The files `project` right after a push, before Studio's proof of them.
+    pub(super) fn unproven(project: ProjectSnapshot, pulled: Option<Pulled>) -> Self {
+        Self {
+            connections: Vec::new(),
+            input: Value::Null,
+            project,
+            paths: Vec::new(),
+            proof: Value::Null,
+            expires: Instant::now(),
+            sourcemap: None,
+            pulled,
+            left: LeftAlone::default(),
+            relay: None,
+        }
     }
 
     /// A baseline used again lasts as long as a new one.

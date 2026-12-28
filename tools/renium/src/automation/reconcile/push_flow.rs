@@ -3432,7 +3432,7 @@ fn push_compared_project(
         );
         return Ok(pushed.summary);
     }
-    let no_generated = pushed.generated.entries.is_empty();
+    let pulled = pulled.map(|pulled| pulled.follow_written(&project, &pushed.generated));
     let expected_after_push = expect_generated(
         project,
         pushed.generated,
@@ -3462,15 +3462,32 @@ fn push_compared_project(
         })
         .transpose()?;
     let phase = Instant::now();
-    let (mut readback_stage, mut readback, settle_verified_capture) = capture_push_readback(
-        context,
-        bridge,
+    let left = VerifiedFullPush::unproven(expected_after_push, pulled);
+    let names_changes = !settle_native_import
+        && replacement.is_none()
+        && !has_adapters
+        && link_enforcement.is_none();
+    let (mut readback_stage, mut readback, settle_verified_capture) = read_back_push(
+        (context, bridge),
         &verification_services,
-        &src_dir,
-        requires_stage.then_some(&stage),
-        import_readback,
-        link_enforcement.is_none(),
+        names_changes.then_some(&left),
+        || {
+            capture_push_readback(
+                context,
+                bridge,
+                &verification_services,
+                &src_dir,
+                requires_stage.then_some(&stage),
+                import_readback,
+                link_enforcement.is_none(),
+            )
+        },
     )?;
+    let VerifiedFullPush {
+        project: expected_after_push,
+        pulled,
+        ..
+    } = left;
     if let Some(enforcement) = &link_enforcement {
         super::staging::pack_read_only_link_scripts_with(
             enforcement,
@@ -3496,7 +3513,8 @@ fn push_compared_project(
             policy,
         )
     })?;
-    unkept.extend(readback_stage.found_unkept(&verification_paths));
+    let found = readback_stage.iter();
+    unkept.extend(found.flat_map(|stage| stage.found_unkept(&verification_paths)));
     unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
     log_reconcile_timing("full push verification", phase);
     if !pending_fields.is_empty() {
@@ -3508,16 +3526,16 @@ fn push_compared_project(
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
         return Ok(pushed.summary);
     }
-    if settle_verified_capture {
+    if let Some(stage) = readback_stage.as_mut().filter(|_| settle_verified_capture) {
         let phase = Instant::now();
-        stage_verified_import_readback(&mut readback_stage, &readback, current.entries.keys())?;
+        stage_verified_import_readback(stage, &readback, current.entries.keys())?;
         log_reconcile_timing("full push stage verified readback", phase);
     }
     let files_held = expected_after_push == current;
-    let published = (files_held && settle_native_import)
-        .then(|| {
+    let published = (readback_stage.filter(|_| files_held && settle_native_import))
+        .map(|stage| {
             settle_native_import_files(
-                readback_stage,
+                stage,
                 (&root, &source_paths),
                 &mut history,
                 &mut current,
@@ -3545,7 +3563,7 @@ fn push_compared_project(
             .map_or(&expected_after_push, |_| &current),
     )?;
     let kept_sourcemap = published.as_ref().and_then(import_settle::pulled_sourcemap);
-    let pulled = pulled.filter(|_| no_generated && published.is_none());
+    let pulled = pulled.filter(|_| published.is_none());
     retain_full_push(
         bridge,
         cache_input.as_ref(),
@@ -4941,6 +4959,28 @@ fn log_native_settlement_fallbacks(services: &[String], verified: &HashSet<&str>
             ),
         );
     }
+}
+
+/// What Studio has of `services` after a push: what changed there where the
+/// pull that the files `left` go back to tells that, and else the `whole` of
+/// them, with the stage of that capture and whether it settles an import.
+fn read_back_push(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    services: &[String],
+    left: Option<&VerifiedFullPush>,
+    whole: impl FnOnce() -> Result<(ExportProjectStage, ProjectSnapshot, bool)>,
+) -> Result<(Option<ExportProjectStage>, ProjectSnapshot, bool)> {
+    let proof = |left: &&VerifiedFullPush| {
+        (left.pulled.as_ref()).is_some_and(|pulled| !pulled.proof.is_null())
+    };
+    if let Some(left) = left.filter(proof)
+        && let Some(changed) =
+            super::coordinator::read_back_changed(context, bridge, services, left)?
+    {
+        return Ok((None, changed, false));
+    }
+    let (stage, readback, settles) = whole()?;
+    Ok((Some(stage), readback, settles))
 }
 
 /// What Studio has after a push. `staged` is the stage of a push that needs
