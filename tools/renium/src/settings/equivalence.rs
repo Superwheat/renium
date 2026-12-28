@@ -205,12 +205,7 @@ fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<Settings
     let store = RowBatches::open_holding(reference)?;
     let ids = store.ids();
     let mut seen = AHashSet::with_capacity(ids.len());
-    // Another session gives its own ids to other instances again.
-    let told_by_ids = |row: &usize| {
-        std::iter::successors(Some(*row), |row| store.structure()[*row].parent_index)
-            .all(|row| !ids[row].starts_with("debug:"))
-    };
-    if !ids.iter().all(|id| seen.insert(id.as_str())) || !rows.iter().all(told_by_ids) {
+    if !ids.iter().all(|id| seen.insert(id.as_str())) {
         return Ok(None);
     }
     let roots = SettingsBytecode {
@@ -220,6 +215,37 @@ fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<Settings
             .cloned()
             .collect(),
     };
+    // Another session gives its own ids to other instances again. There an
+    // instance is told by a name and class no sibling has, or its UniqueId:
+    // here no row holds another one in the other store.
+    let instances = store.structure();
+    let mut of_session = (rows.iter())
+        .flat_map(|row| std::iter::successors(Some(*row), |row| instances[*row].parent_index))
+        .filter(|row| ids[*row].starts_with("debug:"))
+        .collect::<BTreeSet<_>>();
+    let named = |row: usize| {
+        let instance = &instances[row];
+        let class = instance.class_name.as_str();
+        (instance.parent_index, instance.name.as_str(), class)
+    };
+    let mut namesakes = (of_session.iter())
+        .map(|row| (named(*row), 0_usize))
+        .collect::<AHashMap<_, _>>();
+    for row in 0..instances.len() {
+        if let Some(count) = namesakes.get_mut(&named(row)) {
+            *count += 1;
+        }
+    }
+    of_session.retain(|row| namesakes[&named(*row)] > 1);
+    if !of_session.is_empty() {
+        let unique_ids = store.unique_ids()?;
+        let index = persistent_identity_index_from_slice(&unique_ids);
+        let told =
+            |row: &usize| (unique_ids[*row].as_deref()).is_some_and(|id| index[id] == Some(*row));
+        if !of_session.iter().all(told) {
+            return Ok(None);
+        }
+    }
     let mut held = store.read(&rows)?;
     let mut now = RowBatches::open_holding(observed)?.read(&rows)?;
     for instance in held.iter_mut().chain(&mut now) {
@@ -11779,6 +11805,19 @@ mod tests {
                     json!({"VersionNumber": 1}),
                 ),
                 instance("debug:0_7", "Decal", Some(2), json!({"Transparency": 0})),
+                instance("debug:0_8", "Fire", Some(2), json!({"Heat": 1})),
+                instance("debug:0_9", "Fire", Some(2), json!({"Heat": 2})),
+                instance(
+                    "debug:0_10",
+                    "Fire",
+                    Some(2),
+                    json!({
+                        "Heat": 3,
+                        "UniqueId": {"_type": "UniqueId", "value": "00000000000000000000000000000b01"},
+                    }),
+                ),
+                instance("debug:0_11", "Smoke", Some(7), json!({"Opacity": 1})),
+                instance("debug:0_12", "Smoke", Some(8), json!({"Opacity": 1})),
             ];
             instances.extend((0..9_000).map(|index| {
                 let id = format!("store:{index}");
@@ -11813,7 +11852,11 @@ mod tests {
                 false,
             ),
             (vec![(4, "VersionNumber", json!(2))], true, true),
-            (vec![(5, "Transparency", json!(0.5))], false, false),
+            (vec![(5, "Transparency", json!(0.5))], true, false),
+            (vec![(6, "Heat", json!(5))], false, false),
+            (vec![(8, "Heat", json!(5))], true, false),
+            (vec![(9, "Opacity", json!(0.5))], false, false),
+            (vec![(10, "Opacity", json!(0.5))], true, false),
             (
                 vec![
                     (4, "VersionNumber", json!(2)),
