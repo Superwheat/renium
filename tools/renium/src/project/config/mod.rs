@@ -3162,12 +3162,15 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
 
 /// Whether `outer` syncs the folder of the project file at `path`.
 pub(crate) fn maps_project(outer: &LoadedProject, path: &Path) -> bool {
+    if outer.path == path {
+        return false;
+    }
     let source = absolute_path(&outer.root.join(&outer.project.source_root));
     let of_service = (path.strip_prefix(source).ok())
         .and_then(|inside| inside.iter().next()?.to_str())
         .is_some_and(crate::rbx::model::is_service_class);
     let mut sources = projection_source_owner_paths(outer).into_iter();
-    outer.path != path && (of_service || sources.any(|source| path.starts_with(source)))
+    of_service || sources.any(|source| path.starts_with(source))
 }
 
 /// Whether a project in a folder around `loaded` maps it.
@@ -3327,7 +3330,8 @@ fn try_resolve_project_path_for_place(
     let named_root = named_root.map(real);
     let user_stands_here = start.is_none_or(Path::is_relative) || named_root.is_some();
     let start = resolution_start(start)?;
-    let start_dir = if start.is_file() {
+    let is_file = start.is_file();
+    let start_dir = if is_file {
         start
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -3342,9 +3346,17 @@ fn try_resolve_project_path_for_place(
     {
         return project_file_in_place(&place.root).map(Some);
     }
+    // A file in a library belongs to the project of the command that maps it.
+    let project = crate::app::context::project_override().map(|project| real(&project));
+    let of_library = |found: &PathBuf, folder: &Path| {
+        (is_file || *folder != *start_dir)
+            && project.as_ref() != Some(&real(found))
+            && super::storage::is_mapped_library(found)
+    };
     let mut current = start_dir.clone();
     loop {
-        let found = project_file_in(&current, &start_dir, place, user_stands_here)?;
+        let found = project_file_in(&current, &start_dir, place, user_stands_here)?
+            .filter(|found| !of_library(found, &current));
         if found.is_some()
             || named_root.as_deref() == Some(real(&current).as_path())
             || !current.pop()
