@@ -88,10 +88,19 @@ STUDIO bool studioEnds(Game* game) { return studioEnd(game) == game; }
 
 STUDIO void studioWaits(int* waits) { ++*waits; }
 
+// The settings never come.
+struct Account
+{
+    virtual bool knowsSettings() { return false; }
+};
+static Account account;
+static Account* volatile signedIn = &account;
+
 STUDIO int studioLetsPlayerIn()
 {
     int waits = 0;
-    studioWaits(&waits);
+    if (!signedIn->knowsSettings())
+        studioWaits(&waits);
     return waits;
 }
 
@@ -104,7 +113,6 @@ static void write(const Program& studio)
         {"batch", reinterpret_cast<std::uintptr_t>(studioBatch)},
         {"allows", reinterpret_cast<std::uintptr_t>(studioAllows)},
         {"end", reinterpret_cast<std::uintptr_t>(studioEnd)},
-        {"settings", reinterpret_cast<std::uintptr_t>(studioWaits)},
     };
     std::filesystem::create_directories(placesFile(studio).parent_path());
     std::ofstream file(placesFile(studio));
@@ -115,6 +123,17 @@ static void write(const Program& studio)
             if ((now & 0x7c000000) == 0x14000000 && now == branch(now, at, function))
                 file << name << std::hex << ' ' << at - studio.start << ' ' << function - studio.start << '\n';
     }
+    // The branch on the first answer: cbz, cbnz, tbz or tbnz.
+    auto at = reinterpret_cast<std::uintptr_t>(studioLetsPlayerIn);
+    const auto word = [&] { return *reinterpret_cast<const std::uint32_t*>(at); };
+    while ((word() & 0xfffffc1f) != 0xd63f0000)
+        at += 4;
+    while ((word() & 0x7c000000) != 0x34000000)
+        at += 4;
+    const bool isBit = word() & 0x02000000;
+    const auto distance = static_cast<std::int32_t>(word() << (isBit ? 13 : 8)) >> (isBit ? 18 : 13);
+    const auto yes = at + (word() & 0x01000000 ? distance * 4 : 4);
+    file << "settings " << at - studio.start << ' ' << yes - studio.start << '\n';
 }
 
 static Panel panel(std::uint32_t kind, const char* file) { return {kind, file}; }

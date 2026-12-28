@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use memchr::memmem;
 
-use super::{launch_ticket_dir, take_turn, vinegar};
+use super::{launch_dir, take_turn, vinegar};
 use crate::automation::presence::WaitNote;
 use crate::studio::automation::PollWait;
 use crate::studio::diagnosis::is_logging_in;
@@ -34,7 +34,7 @@ pub(crate) fn take(wait: PollWait<'_>) -> Result<Option<File>> {
     let mut note = WaitNote::new();
     while is_due() {
         if turn.is_none() {
-            turn = take_turn(&launch_ticket_dir()?, "sign-in.lock")?;
+            turn = take_turn(&launch_dir()?, "sign-in.lock")?;
         }
         let mut studios = vinegar::studios().into_iter();
         if turn.is_some() && !studios.any(|(pid, _)| is_logging_in(pid)) {

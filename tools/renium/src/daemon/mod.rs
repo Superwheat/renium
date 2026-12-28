@@ -1067,10 +1067,10 @@ fn linux_state(pid: u32, wanted: char) -> bool {
     linux_stat(pid).is_some_and(|stat| stat[0].starts_with(wanted))
 }
 
-/// What Linux tells of a process after its name: its state first, the number
-/// of its threads at 17, and when it started at 19. The first thread is asked,
-/// because the line of the process itself adds up all its threads, of which a
-/// Studio has hundreds.
+/// What Linux tells of a process after its name: its state first, its flags at
+/// 6, the number of its threads at 17, and when it started at 19. The first
+/// thread is asked, because the line of the process itself adds up all its
+/// threads, of which a Studio has hundreds.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_stat(pid: u32) -> Option<Vec<String>> {
     let stat = fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat")).ok()?;
