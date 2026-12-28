@@ -1563,20 +1563,6 @@ pub(crate) fn rbx_canonical_property_descriptor_for_serialized_name<'db>(
     exact
 }
 
-/// The names that some property serializes as.
-static SERIALIZED_AS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    let database = rbx_reflection_database::get().into_iter();
-    let classes = database.flat_map(|database| database.classes.values());
-    let properties = classes.flat_map(|class| class.properties.values());
-    let names = properties.filter_map(|property| match &property.kind {
-        RbxPropertyKind::Canonical {
-            serialization: RbxPropertySerialization::SerializesAs(name),
-        } => Some(*name),
-        _ => None,
-    });
-    names.collect()
-});
-
 pub(crate) fn rbx_logical_property_name<'db>(
     database: &'db ReflectionDatabase<'db>,
     class_name: &str,
@@ -1596,26 +1582,7 @@ pub(crate) fn rbx_logical_property_name<'db>(
                     .properties
                     .get(*alias_for)
                     .map(|property| property.name),
-                RbxPropertyKind::Canonical { .. } if !SERIALIZED_AS.contains(property.name) => {
-                    Some(property.name)
-                }
-                // A serialized alias can also be listed as its own canonical
-                // property (Use2022MaterialsXml); the logical name is the one
-                // that serializes as it.
-                RbxPropertyKind::Canonical { .. } => Some(
-                    database
-                        .superclasses_iter(class_descriptor)
-                        .flat_map(|class| class.properties.values())
-                        .find(|candidate| {
-                            matches!(
-                                &candidate.kind,
-                                RbxPropertyKind::Canonical {
-                                    serialization: RbxPropertySerialization::SerializesAs(name)
-                                } if *name == property.name
-                            )
-                        })
-                        .map_or(property.name, |canonical| canonical.name),
-                ),
+                RbxPropertyKind::Canonical { .. } => Some(property.name),
                 _ => None,
             };
         }
@@ -5540,6 +5507,25 @@ mod tests {
             json_to_rbx_property_variant(&value, descriptor, database, &refs),
             Some(RbxVariant::Int64(7))
         );
+    }
+
+    /// Beside the value of a store, a place built over one from Studio would
+    /// hold it twice.
+    #[test]
+    fn the_name_a_value_is_saved_under_is_no_value_of_its_own() {
+        let database = rbx_reflection_database::get().unwrap();
+        for class in database.classes.values() {
+            for property in class.properties.values() {
+                if let RbxPropertyKind::Canonical {
+                    serialization: RbxPropertySerialization::SerializesAs(name),
+                } = &property.kind
+                    && let Some(saved) = class.properties.get(*name)
+                {
+                    let is_alias = matches!(saved.kind, RbxPropertyKind::Alias { .. });
+                    assert!(is_alias, "{}.{name}", class.name);
+                }
+            }
+        }
     }
 
     #[test]

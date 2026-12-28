@@ -48118,8 +48118,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "Use2022Materials"
             }
           }
         },
@@ -48296,7 +48296,7 @@
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "Use2022MaterialsXml": {
+        "Use2022Materials": {
           "Bool": false
         },
         "WoodName": {
