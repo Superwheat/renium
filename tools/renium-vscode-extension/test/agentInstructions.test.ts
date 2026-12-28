@@ -29,7 +29,8 @@ test("Renium guide uses one marked pointer in project instructions", () => {
   const claude = path.join(project, "CLAUDE.md");
   fs.writeFileSync(agents, "# Old\n\nrenium-0.1.4\n");
   fs.writeFileSync(claude, "Read and follow AgEnTs.Md.\n");
-  assert.deepEqual(ensureReniumAgentInstructions(extension, project), [
+  assert.deepEqual(ensureReniumAgentInstructions(extension, project), [], "nobody asked for guides");
+  assert.deepEqual(ensureReniumAgentInstructions(extension, project, true), [
     path.join(project, "RENIUM.md"),
     path.join(project, "RENIUM", "data.md"),
     agents,

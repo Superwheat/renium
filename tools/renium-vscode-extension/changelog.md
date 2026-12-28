@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Rojo and GitHub
+
+- **One project for Rojo and Renium.** `rbx init` in a Rojo folder no longer copies `default.project.json` into a project file of its own. It writes a `renium.project.jsonc` that names the Rojo file, and both programs read the one tree, so a team can use either. What a pull changes there, and in `.meta.json` and `.model.json` files, is written the way Rojo reads it. Before, one changed color could make Rojo refuse the whole project. A model, text, or CSV file that the tree names by its own `$path` takes changes back too. `rbx ir --apply` still turns the project into Renium's own for good, and `rbx init --rojo game.project.json` picks one of several.
+- **More of what Rojo projects say.** Renium now follows references by `Rojo_Id` and `Rojo_Target_` attributes, `servePlaceIds` and `blockedPlaceIds`, `ignoreTrees` and `ignoreProperties` of `syncbackRules`, and sync rules that name a folder. An optional `$path` that is missing no longer leaves an empty folder.
+- **Game changes on GitHub.** `rbx vci --github` writes a workflow that tells on each pull request what it changes in the game: scripts, instances, and their values. GitHub itself shows Renium's stores only as binary files. The diff of a store in the VS Code extension shows its text now too.
+- **Guides for agents only where there is an agent.** `rbx init` writes `AGENTS.md`, `CLAUDE.md`, `RENIUM.md`, and `RENIUM/` only when a coding agent runs it or one is installed. `rbx init --guides always` or `never` decides it yourself, and so does `rbx cfg set agentGuides never`. A command in a Rojo folder no longer adds them.
+- **Places a project stays out of.** `servePlaceIds` and `blockedPlaceIds` also work in `renium.project.jsonc`, and `isA` in `filters` takes a class with all that inherit from it.
+
 ### Improvements
 
 - **Use Studio's plugins from the command line.** `rbx sp` lists the buttons, menus, and panels of every plugin in Studio. `rbx sp "Tag Editor"` presses a button, `rbx sp "Tag Editor" click Search text Lava --shot` clicks and types in a panel and takes its picture, and `rbx sp view click Workspace.Wall` uses a plugin's tool in the 3D view. It also answers questions and gives files to the file dialogs a plugin opens (`--file`).

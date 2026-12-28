@@ -1,6 +1,8 @@
+import * as childProcess from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { URLSearchParams } from "url";
+import { promisify } from "util";
 import * as vscode from "vscode";
 
 import {
@@ -22,7 +24,7 @@ import {
 import { emptyGitViewState, type GitViewActions, type GitViewState } from "./gitView";
 import { projectProcessOwner } from "./processSupervisor";
 import { loadProjectSourceGraph } from "./sharedConfig";
-import { filesystemPathKey, isPathInside } from "./utils";
+import { filesystemPathKey, isPathInside, isReniumSettingsFileName } from "./utils";
 
 export type GitSyncConfig = {
   gitPath: string;
@@ -41,7 +43,12 @@ export type GitSyncConfig = {
   outputBehavior: "onStart" | "onError" | "silent";
 };
 
+/** The text of a store as it is in the working tree. */
+const WORKING_STORE_SCHEME = "renium-store";
+const execFile = promisify(childProcess.execFile);
+
 type GitControllerConfig = {
+  cliPath: string;
   projectRoot: string;
   services: string[];
   gitSync: GitSyncConfig;
@@ -114,15 +121,39 @@ export class GitController<TConfig extends GitControllerConfig> {
           if (!repoRoot || !relPath) {
             return "";
           }
-          return await this.gitOutput(this.host.getConfig(), repoRoot, ["show", `HEAD:${relPath}`], "read HEAD version");
+          const cfg = this.host.getConfig();
+          if (uri.scheme === WORKING_STORE_SCHEME) {
+            const { stdout } = await execFile(cfg.cliPath, ["vct", path.join(repoRoot, relPath)], {
+              maxBuffer: 1 << 29,
+              windowsHide: true,
+            });
+            return stdout.trim();
+          }
+          const asText = isReniumSettingsFileName(relPath) ? this.storeTextArgs(cfg.cliPath) : ["show"];
+          return await this.gitOutput(cfg, repoRoot, [...asText, `HEAD:${relPath}`], "read HEAD version");
         } catch {
           return "";
         }
       },
     };
-    this.host.context.subscriptions.push(
-      vscode.workspace.registerTextDocumentContentProvider("renium-githead", provider),
-    );
+    for (const scheme of ["renium-githead", WORKING_STORE_SCHEME]) {
+      this.host.context.subscriptions.push(
+        vscode.workspace.registerTextDocumentContentProvider(scheme, provider),
+      );
+    }
+  }
+
+  /** Has git show a store as text, also where `rbx vci` never ran. */
+  private storeTextArgs(cliPath: string): string[] {
+    const storage = this.host.context.globalStorageUri.fsPath;
+    const attributes = path.join(storage, "store.gitattributes");
+    fs.mkdirSync(storage, { recursive: true });
+    fs.writeFileSync(attributes, "*.renium diff=renium\n");
+    return [
+      "-c", `core.attributesFile=${attributes}`,
+      "-c", `diff.renium.textconv="${cliPath.replace(/\\/g, "/")}" vct`,
+      "show", "--textconv",
+    ];
   }
 
   private async openGitDiff(filePath: string, expectedProjectRoot: string): Promise<void> {
@@ -154,7 +185,10 @@ export class GitController<TConfig extends GitControllerConfig> {
       await vscode.window.showTextDocument(headUri, { preview: true });
       return;
     }
-    await vscode.commands.executeCommand("vscode.diff", headUri, vscode.Uri.file(absFile), title);
+    const working = isReniumSettingsFileName(absFile)
+      ? headUri.with({ scheme: WORKING_STORE_SCHEME })
+      : vscode.Uri.file(absFile);
+    await vscode.commands.executeCommand("vscode.diff", headUri, working, title);
   }
 
   public async openGitSync(): Promise<void> {
