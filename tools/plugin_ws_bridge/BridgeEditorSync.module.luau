@@ -3519,6 +3519,7 @@ local function recordProtectedWrite(stats, change, kind, name, value, deleted)
 		row.deleted = true
 	end
 	table.insert(stats.protectedWrites, row)
+	return row
 end
 
 local function errorContains(err, phrases)
@@ -3546,16 +3547,24 @@ local PROTECTED_WRITE_ERRORS = {
 
 -- A value Studio keeps another one for does not end the push, which names it
 -- as `notKept`; neither does one a script cannot set, nor one without a
--- `detail`, which the class does not have.
-local function recordRefusedWrite(stats, change, kind, name, value, detail, message)
+-- `detail`, which the class does not have. The row tells what `instance`
+-- `holds` instead: anything else found there later is an edit.
+local function recordRefusedWrite(stats, change, kind, name, value, detail, message, instance, ctx)
 	local kept = detail ~= nil and string.find(tostring(detail), "did not retain", 1, true) == nil
 	if kept and not errorContains(detail, PROTECTED_WRITE_ERRORS[kind]) then
 		error(message)
 	end
-	recordProtectedWrite(stats, change, kind, name, value, value == nil)
+	local row = recordProtectedWrite(stats, change, kind, name, value, value == nil)
 	if not kept then
-		stats.protectedWrites[#stats.protectedWrites].notKept = message
+		row.notKept = message
 	end
+	local okRead, held = detail ~= nil, nil
+	if kind == "attribute" then
+		held = instance:GetAttribute(name)
+	elseif okRead then
+		okRead, held = readProperty(instance, name)
+	end
+	row.holds = if okRead then ctx.serializeValue(held) else nil
 	stats.noops += 1
 end
 
@@ -3827,15 +3836,14 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 	local okWrite, err = writeDecodedProperty(instance, propertyName, decoded, ctx, stats, nativeFont)
 	if okWrite then
 		if decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table" then
-			recordProtectedWrite(stats, change, "property", propertyName, rawValue)
-			local row = stats.protectedWrites[#stats.protectedWrites]
+			local row = recordProtectedWrite(stats, change, "property", propertyName, rawValue)
 			row.missing = true
 			row.notKept = `Studio does not have {table.concat(rawValue.pathSegments, ".")}; \`rbx ps\` sends both`
 		end
 		return
 	end
 	recordRefusedWrite(stats, change, "property", propertyName, rawValue, err,
-		`Failed to write {propertyName} on {instance:GetFullName()}: {err}`)
+		`Failed to write {propertyName} on {instance:GetFullName()}: {err}`, instance, ctx)
 end
 
 local resetValues: { [string]: { [string]: { value: any } } } = {}
@@ -3900,7 +3908,7 @@ local function resetProperty(instance, propertyName, change, ctx, stats, unreada
 	local okWrite, err = writePropertyForSync(instance, propertyName, defaultValue, ctx)
 	if not okWrite then
 		recordRefusedWrite(stats, change, "property", propertyName, ctx.serializeValue(defaultValue), err,
-			`Failed to reset {propertyName} on {instance:GetFullName()}: {err}`)
+			`Failed to reset {propertyName} on {instance:GetFullName()}: {err}`, instance, ctx)
 		return
 	end
 	stats.propertyUpdated += 1
@@ -3917,7 +3925,7 @@ local function deleteAttribute(instance, attributeName, change, ctx, stats)
 		return
 	end
 	recordRefusedWrite(stats, change, "attribute", attributeName, nil, err,
-		`Failed to delete attribute {attributeName} on {instance:GetFullName()}: {err}`)
+		`Failed to delete attribute {attributeName} on {instance:GetFullName()}: {err}`, instance, ctx)
 end
 
 local function applyChangedAttribute(instance, attributeName, rawValue, change, ctx, stats)
@@ -3939,7 +3947,7 @@ local function applyChangedAttribute(instance, attributeName, rawValue, change, 
 		return
 	end
 	recordRefusedWrite(stats, change, "attribute", attributeName, rawValue, err,
-		`Failed to write attribute {attributeName} on {instance:GetFullName()}: {err}`)
+		`Failed to write attribute {attributeName} on {instance:GetFullName()}: {err}`, instance, ctx)
 end
 
 local function recordVerifyMismatch(stats, change, name: string, detail: string)
@@ -12356,7 +12364,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					service = serviceName, pathSegments = pathSegments, pathOrdinals = pathOrdinals,
 					className = instance.ClassName,
 				}
-				recordRefusedWrite(stats, change, col.kind, col.propName, ctx.serializeValue(desired), message, message)
+				recordRefusedWrite(stats, change, col.kind, col.propName, ctx.serializeValue(desired), message, message,
+					instance, ctx)
 			end
 
 			local function applyColumn(col: any, first: number, last: number)
