@@ -26,7 +26,7 @@ To change finished ground give `from`, `to` and `height(x, z, y, material)`: whe
 - A ProximityPrompt on a wall or behind a counter: `RequiresLineOfSight` off. Of two in reach with one key only one shows, so the second gets another key.
 - Doors 5 wide and 8 high, rooms 12 high or more (the camera is behind the player), corridors 8 wide, tables 3 high, seats 2.
 
-**New buildings and scenery:** one Model per house or tree in one Folder, a little above the ground; `rbx bs Workspace.Houses --where is:Model --ground --push` sets each down. Then look at the Folder: what rests on a slope on one side and hangs on the other needs a base below. Clone the game's own trees; else `rbx as "pine tree"` and `rbx ai ID`.
+**New buildings and scenery:** one `l --edit` script makes all of it, `pl -s Workspace` and two pictures follow in the same message, and no other guide is needed. One Model per house or tree in one Folder, a little above the ground; `rbx bs Workspace.Houses --where is:Model --ground --push` sets each down. Then look at the Folder: what rests on a slope on one side and hangs on the other needs a base below. Clone the game's own trees; else `rbx as "pine tree"` and `rbx ai ID`.
 
 **Ways to climb:** the default character is 5.4 studs tall, walks 16 studs a second and jumps 7 up. From the very edge it clears 13 studs to a platform 10 lower, 11 at the same height, 10 at 3 higher, 9 at 6 higher. Leave 2 of them unused. Terrain it walks up to 56 degrees and climbs by jumping to 72.
 

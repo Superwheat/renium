@@ -21,9 +21,11 @@ A page per kind of work: the calls that work best, the numbers agents get wrong,
 
 Do what was asked and nothing more. How an asked thing looks and answers belongs to it and has to be finished, not a first draft. That is a few more parts and lines in the first write, no script and no test round of its own:
 
-- Several shapes instead of one block, a rim or trim on what is large, two or three colors that go together and one accent, a material where a face is wide. Strong colors and Neon only on small things.
+- Several shapes instead of one block, a trim on what is large, two or three colors that go together and one accent, a material on wide faces. Strong colors and Neon only on small things. Of several alike build one and clone it.
 - What a player does shows at once where it happens: the pad they reach lights up, the one they hit flinches, what they cannot buy is gray.
-- In a game that exists the nearest thing of its kind is the model: size, colors, font, sounds, where messages stand, how long a prompt is held.
+- In a game that exists the nearest thing of its kind is the model: size, colors, font, sounds, how long a prompt is held. The first look shows it: `rbx tr Workspace Map --depth 2 -F tree,props`, `rbx ui StarterGui.Shop`.
+
+Scripts are as short as the job allows: no guard for what cannot happen, no type, tag, attribute, option or cleanup that nothing uses, nothing prepared for later. What a client sends the server still checks.
 
 See each asked thing work once, then stop: one case stands for all that run the same code, so take the likeliest to fail. A clean reply is proof of what it says, and what Roblox does by itself needs no test. Fix every fault a reply names (`looksWrong`, `changed`, new errors; on a map only what stands out) or know why it is meant.
 
@@ -36,7 +38,7 @@ See each asked thing work once, then stop: one case stands for all that run the 
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
-"No errors" proves nothing else. After its answer every command that touches a Play tells what you have not heard yet: `[error]` lines of the server and all clients, also from your own chunks, `[player]` lines when the character was hurt, fell or died, and `[sound]` lines for what players hear as wrong. A test in which an `[error]` or `[player]` line came proves nothing until you know why. They go to stderr: in a shell never send it to `/dev/null` or through `head` and `grep`. After a fix repeat only what failed. When the check itself breaks, change the method. If a reply said that the place is not saved, end the work with `rbx save`: it saves in the background, so never ask the user to do it (Team Create needs no save). Then read the request again line by line and answer: first the answer or the change the user sees, then only a cause, a limit, what you could not check, or what the user must do. One sentence is enough for a small change. No test list.
+"No errors" proves nothing else. After its answer every command that touches a Play tells what you have not heard yet: `[error]` lines of the server and all clients, also from your own chunks, `[player]` lines when the character was hurt, fell or died, and `[sound]` lines for what players hear as wrong. A test in which an `[error]` or `[player]` line came proves nothing until you know why. They go to stderr: in a shell never send it to `/dev/null` or through `head` and `grep`. After a fix repeat only what failed. When the check itself breaks, change the method. If a reply said that the place is not saved, end the work with `rbx save`: it saves in the background, so never ask the user to do it (Team Create needs no save). Then read the request again line by line and answer: first the answer or the change the user sees, then only a cause, a limit, what you could not check, or what the user must do. One sentence is enough for a small change. No test list, no closing question.
 
 ## Calling rbx
 
@@ -74,7 +76,7 @@ See each asked thing work once, then stop: one case stands for all that run the 
 
 ## Instances
 
-- Look: `rbx tr Workspace Lobby --depth 2`, `rbx in Workspace Lobby.Door -F props,attrs`, `rbx ui StarterGui.Shop` (a whole UI with layout, text, colors).
+- Look: `rbx tr Workspace Lobby --depth 2 -F tree,props` (place, size, color and material of each part; without `-F` the names), `rbx in Workspace Lobby.Door -F props,attrs`, `rbx ui StarterGui.Shop` (a whole UI with layout, text, colors).
 - Make or change many: `rbx ba - --push` and below it the tree, as `tr` and `ui` print it:
   ```
   Workspace.Props
