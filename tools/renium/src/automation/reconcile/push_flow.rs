@@ -2947,17 +2947,17 @@ fn push_compared_project(
         )
     });
     let edits = edits.transpose()?.flatten();
+    let edits = edits.map(|edits| edits.beside(&bulk_patches));
     let hold = |stage: &mut ExportProjectStage, paths: &HashSet<PathBuf>| {
         let services = services_for_snapshot_paths(context, paths);
         stage.hold((&root, &src_dir), &services, &project)
     };
-    if let Some(mut edits) = edits {
-        if let super::file_edits::FileEdits::Merged(edits) = &mut edits {
-            // What was prepared beside a patch lacks the patch's values.
-            (edits.prepared).retain(|path, _| !bulk_patches.contains_key(path));
-            if requires_stage && !holds_files {
-                hold(&mut stage, edits.sent())?;
-            }
+    if let Some(edits) = edits {
+        if let super::file_edits::FileEdits::Merged(edits) = &edits
+            && requires_stage
+            && !holds_files
+        {
+            hold(&mut stage, edits.sent())?;
         }
         let push = super::file_edits::EditsPush {
             stage: &stage,
