@@ -453,6 +453,36 @@ fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
     }
 }
 
+/// A capture has a folder for every service, and Git keeps no empty one. It
+/// also gives the scripts of a project on Windows other line ends.
+#[test]
+fn an_empty_folder_or_other_line_ends_have_no_service_read_again() {
+    let text = |text: &str| Some(SnapshotEntry::file(text.as_bytes().to_vec()));
+    let folder = || Some(SnapshotEntry::Directory);
+    let script = "src/ServerStorage/Own.luau";
+    for (path, studio, files, is_left) in [
+        ("src/ServerStorage", folder(), None, true),
+        ("src/ServerStorage", None, folder(), true),
+        (script, text("return 1\n"), text("return 1\r\n"), true),
+        (script, text("return 1\n"), text("return 2\r\n"), false),
+        (script, text("return 1"), text("return 1\n"), false),
+        (script, text("return 1\n"), None, false),
+        (script, None, text("return 1\n"), false),
+    ] {
+        let holds = |entry: Option<SnapshotEntry>| ProjectSnapshot {
+            entries: entry
+                .map(|entry| (PathBuf::from(path), entry))
+                .into_iter()
+                .collect(),
+        };
+        let files = holds(files);
+        let mut pulled = types::Pulled::captured(&holds(studio), &files);
+        assert_eq!(pulled.files.len(), 1);
+        pulled.leave_alike(&files);
+        assert_eq!(pulled.files.is_empty(), is_left, "{path}");
+    }
+}
+
 #[test]
 fn a_difference_studio_did_not_name_falls_back() {
     let p1 = [touched("p1", &P1, &["Transparency"])];
