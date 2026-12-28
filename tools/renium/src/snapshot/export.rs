@@ -1370,6 +1370,9 @@ impl ExportProjectStage {
         preserved.extend(conflicts.iter().cloned());
         preserved.sort_unstable();
         preserved.dedup();
+        let is_part = |path: &&PathBuf| config::project_part(path).is_some();
+        let parts = operation_paths.iter().filter(is_part).cloned();
+        let parts = parts.collect::<Vec<_>>();
         let operation_paths =
             self.stage_project_files(project_root, operation_paths, &mut current, &mut staged)?;
         let mut directory_swaps = publish_directory_swaps(
@@ -1398,7 +1401,7 @@ impl ExportProjectStage {
             .collect::<Vec<_>>();
         normalize_owned_paths(&mut write_paths);
         let written = match self.keeps_written {
-            true => capture_snapshot(&self.project_root, &operation_paths)?,
+            true => capture_snapshot(&self.project_root, &[&operation_paths[..], &parts].concat())?,
             false => ProjectSnapshot::default(),
         };
         // A directory swap also replaces its directory entries. Recheck that
@@ -2609,7 +2612,7 @@ pub(crate) struct PublishedProjectChanges {
     /// the files hold otherwise.
     pub(crate) unlike: BTreeMap<PathBuf, FileBytes>,
     /// What the publish wrote at the `changed_roots`, which somebody may have
-    /// edited since.
+    /// edited since, and the parts of project files among it.
     pub(crate) written: ProjectSnapshot,
 }
 
@@ -2677,6 +2680,8 @@ impl PublishedProjectChanges {
     pub(crate) fn take_pulled(&mut self) -> (Vec<PathBuf>, ProjectSnapshot, Vec<PathBuf>) {
         let mut paths = self.changed_roots.clone();
         let mut studio = std::mem::take(&mut self.written);
+        let is_part = |path: &&PathBuf| config::project_part(path).is_some();
+        paths.extend(studio.entries.keys().filter(is_part).cloned());
         for (path, entry) in std::mem::take(&mut self.studio_overrides) {
             match entry {
                 Some(entry) => studio.entries.insert(path.clone(), entry),
