@@ -631,8 +631,10 @@ fn service_of_root_file(loaded: &LoadedProject, path: &Path) -> Result<Option<St
         return Ok(metadata_sidecar_target(loaded, name)?.into_iter().next());
     }
     match matching_sync_rule(loaded, name, path)? {
+        // Any other name is no place for an instance, as of a wally.toml.
         Some(rule) if makes_an_instance(rule) => {
-            sync_rule_instance_name(rule, name, path).map(Some)
+            let name = sync_rule_instance_name(rule, name, path)?;
+            Ok(Some(name).filter(|name| crate::rbx::model::is_service_class(name)))
         }
         _ => Ok(None),
     }
@@ -3017,7 +3019,10 @@ fn stage_source_directory(
         folders: listing.folders_under(&source),
         links: listing.links_under(&source).iter().collect(),
     };
-    let claims = Claims::below(loaded, &source, owns_source);
+    let mut claims = Claims::below(loaded, &source, owns_source);
+    if !loaded.keeps_sources_apart() {
+        claims.owners = Arc::default();
+    }
     stage_standing(loaded, stage, &claims, target, standing)
 }
 

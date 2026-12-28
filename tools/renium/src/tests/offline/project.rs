@@ -1142,6 +1142,64 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
     assert!(warned.contains("map different things"), "{warned}");
 }
 
+/// As in Knit, whose library maps its packages beside itself and in itself.
+#[test]
+fn a_folder_can_stand_in_two_places_of_a_rojo_project() {
+    let fx = empty_folder("rojo-twice");
+    write_files(
+        &fx,
+        &[
+            (
+                "lib.project.json",
+                r#"{"name": "Packages", "tree": {"$path": "src/Packages", "Knit": {"$path": "src"}}}"#,
+            ),
+            (
+                "default.project.json",
+                r#"{"name": "game", "tree": {"$className": "DataModel",
+                    "ReplicatedStorage": {"$path": "DevPackages", "Packages": {"$path": "lib.project.json"}},
+                    "ServerStorage": {"All": {"$path": "src"}, "Inner": {"$path": "src/Packages"}}
+                }}"#,
+            ),
+            ("src/init.luau", "return 'knit'\n"),
+            ("src/wally.toml", "[package]\nname = 'a/b'\n"),
+            ("src/Packages/Comm.luau", "return 'comm'\n"),
+            (
+                "src/Packages/Label.model.json",
+                r#"{"className": "Folder", "children": [{"className": "Part"}]}"#,
+            ),
+        ],
+    );
+    let root = fx.path("");
+    let place = fx.path("twice.rbxlx");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let named = |name: &str| {
+        text.matches(&format!("<string name=\"Name\">{name}</string>"))
+            .count()
+    };
+    assert_eq!(
+        ["Comm", "Part", "wally", "Knit", "Packages"].map(named),
+        [4, 4, 2, 1, 3],
+        "{text}"
+    );
+
+    let pull = |text: String| {
+        fs::write(&place, text).unwrap();
+        fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+    };
+    let comm = || fs::read_to_string(fx.path("src/Packages/Comm.luau")).unwrap();
+    pull(text.replace("'comm'", "'talk'")).ok();
+    assert_eq!(comm(), "return 'talk'\n");
+    // The one that changed counts, unless another did too.
+    let text = text.replace("'comm'", "'talk'");
+    let two = (text.replacen("'talk'", "'one'", 1)).replacen("'talk'", "'two'", 1);
+    let refused = pull(two).err();
+    assert!(refused.contains("hold it differently"), "{refused}");
+    assert_eq!(comm(), "return 'talk'\n");
+    pull(text.replacen("'talk'", "'one'", 1)).ok();
+    assert_eq!(comm(), "return 'one'\n");
+}
+
 #[test]
 fn a_converted_rojo_project_builds_what_rojo_builds() {
     let fx = empty_folder("rojo-same");

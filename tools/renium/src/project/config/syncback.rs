@@ -49,7 +49,7 @@ use super::projection::{
 use super::projection_references::{canonicalize_projection_references, way_to};
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookups, Studio, cannot_say, described_as_held, files_of, lookups,
+    Composed, Lookups, Studio, cannot_say, described_as_held, documents_alike, files_of, lookups,
     projected_parts_alike, studio_place,
 };
 use super::{
@@ -731,13 +731,40 @@ struct ReversePlan {
     unheld: Vec<Unheld>,
 }
 
+/// Whether two contents of the file at `path` say the same: those of a store
+/// also where the instance it is for has another name.
+fn files_alike(path: &Path, one: &[u8], other: &[u8]) -> Result<bool> {
+    if one == other || !path_extension_is(path, &["renium"]) {
+        return Ok(one == other);
+    }
+    let [one, mut other] = [one, other].map(decode_settings_bytecode);
+    let one = one?;
+    if let (Some(root), Ok(other)) = (one.instances.first(), &mut other)
+        && let Some(named) = other.instances.first_mut()
+    {
+        named.name.clone_from(&root.name);
+    }
+    Ok(documents_alike(one, other?))
+}
+
 impl ReversePlan {
+    /// Of two places that fill one file, the one that changed it counts.
     fn write(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
-        if self.writes.get(&path).is_some_and(|held| *held != bytes) {
-            bail!(
-                "Two places of the project fill {}; map it to one instance only",
-                path.display()
-            );
+        if let Some(held) = self.writes.get(&path).filter(|held| **held != bytes) {
+            let stands = read_file_if_present(&path)?;
+            let is_as_it_stands = |bytes: &[u8]| match &stands {
+                Some(stands) => files_alike(&path, stands, bytes),
+                None => Ok(false),
+            };
+            if is_as_it_stands(&bytes)? || files_alike(&path, held, &bytes)? {
+                return Ok(());
+            }
+            if !is_as_it_stands(held)? {
+                bail!(
+                    "Two places of the project fill {} and hold it differently; make them alike in Studio, or map it to one instance only",
+                    path.display()
+                );
+            }
         }
         self.writes.insert(path, bytes);
         Ok(())

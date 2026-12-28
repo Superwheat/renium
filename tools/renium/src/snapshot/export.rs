@@ -5693,7 +5693,7 @@ fn scope_export_project(loaded: &mut config::LoadedProject, services: &[String])
     let source_root = loaded.root.join(&loaded.project.source_root);
     let folders = (services.iter())
         .map(|service| crate::system::files::absolutize_for_daemon(&source_root.join(service)))
-        .chain(owners)
+        .chain(owners.into_iter().filter(|_| !loaded.shares_with_rojo()))
         .collect::<Vec<_>>();
     for path in others {
         if folders.iter().any(|folder| path.starts_with(folder))
