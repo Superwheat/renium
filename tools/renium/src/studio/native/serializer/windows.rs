@@ -2,6 +2,7 @@ use super::gamepad::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, HeldControls,
     NativeInput, VIRTUAL_DEVICE_ID,
 };
+use super::kept::Kept;
 use super::probes::{NativeOperation, Unjudged};
 use super::types::{CAPTURE_ROW_SIZE, NativeCapture, NativeReadReceipt};
 use super::x64;
@@ -1178,20 +1179,52 @@ fn discover_instance_layout(
 }
 
 /// What Studio's data section points to outside of Studio's program.
-fn data_pointers(
-    memory: &ProcessMemory,
-    module: &ModuleEntry,
-    data: PeSection,
-) -> Result<Vec<usize>> {
-    let bytes = memory
-        .read_vec(module.base + data.virtual_address, data.virtual_size)
-        .context("Could not read Studio's data section")?;
-    let (words, _) = bytes.as_chunks();
-    let image = module.base..module.base + module.size;
-    Ok((words.iter())
-        .map(|word| u64::from_le_bytes(*word) as usize)
-        .filter(|word| likely_pointer(*word) && !image.contains(word))
-        .collect())
+struct DataPointers {
+    to: Vec<usize>,
+    /// The place of each in the section.
+    at: Vec<usize>,
+    /// The places at which searches before this one found what they looked for.
+    /// They are the same in every run of a program, and a look at everything
+    /// else reads Studio some thousand times.
+    known: BTreeSet<usize>,
+    kept: Option<Kept>,
+}
+
+impl DataPointers {
+    fn read(memory: &ProcessMemory, module: &ModuleEntry, data: PeSection) -> Result<Self> {
+        let bytes = memory
+            .read_vec(module.base + data.virtual_address, data.virtual_size)
+            .context("Could not read Studio's data section")?;
+        let (words, _) = bytes.as_chunks();
+        let image = module.base..module.base + module.size;
+        let (at, to) = (words.iter().enumerate())
+            .map(|(at, word)| (at, u64::from_le_bytes(*word) as usize))
+            .filter(|(_, word)| likely_pointer(*word) && !image.contains(word))
+            .unzip();
+        let kept = Kept::new(&module.path, &"open places");
+        let known = kept.as_ref().and_then(Kept::read).unwrap_or_default();
+        Ok(Self {
+            to,
+            at,
+            known,
+            kept,
+        })
+    }
+
+    fn known(&self) -> impl Iterator<Item = usize> {
+        (0..self.at.len()).filter(|index| self.known.contains(&self.at[*index]))
+    }
+
+    fn found(&self, outer: usize) {
+        let to = self.to.iter().zip(&self.at);
+        let at = to.filter(|(to, _)| **to == outer).map(|(_, at)| *at);
+        let at = at.collect::<BTreeSet<_>>();
+        if let Some(kept) = &self.kept
+            && at.is_disjoint(&self.known)
+        {
+            let _ = kept.write(&(&at | &self.known));
+        }
+    }
 }
 
 fn is_data_model_pointer(
@@ -1230,9 +1263,9 @@ fn find_active_data_model(
     required_path: Option<&[String]>,
 ) -> Result<ActiveDataModel> {
     let _profile = crate::app::profile::span("native search for the open place");
-    let pointers = data_pointers(memory, module, layout.data)?;
+    let pointers = DataPointers::read(memory, module, layout.data)?;
     let mut mentions: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (at, outer) in pointers.iter().enumerate() {
+    for (at, outer) in pointers.to.iter().enumerate() {
         mentions.entry(*outer).or_default().push(at);
     }
     let expected_vtable = layout.data_model_vtable.map(|rva| module.base + rva);
@@ -1241,9 +1274,14 @@ fn find_active_data_model(
     let mut seen = HashSet::new();
     // While a test runs, Studio points mostly to its client and only once to the
     // edited place.
-    for once in [false, true] {
-        let named = mentions.iter().filter(|(_, at)| (at.len() < 2) == once);
-        let mut next = named.map(|(outer, _)| *outer).collect::<Vec<_>>();
+    let mentioned = |once| {
+        let mentioned = (mentions.iter()).filter(move |(_, at)| (at.len() < 2) == once);
+        mentioned.map(|(outer, _)| *outer).collect::<Vec<_>>()
+    };
+    let known = || pointers.known().map(|at| pointers.to[at]).collect();
+    let looks: [&dyn Fn() -> Vec<usize>; 3] = [&known, &|| mentioned(false), &|| mentioned(true)];
+    for look in looks {
+        let mut next = look();
         while let Some(outer) = next.pop() {
             if !seen.insert(outer) || !is_data_model_pointer(memory, module, expected_vtable, outer)
             {
@@ -1251,7 +1289,7 @@ fn find_active_data_model(
             }
             // Studio keeps its open places in a row.
             let beside = (mentions[&outer].iter()).flat_map(|at| [at + 1, at.wrapping_sub(1)]);
-            next.extend(beside.filter_map(|at| pointers.get(at)));
+            next.extend(beside.filter_map(|at| pointers.to.get(at)));
             for (layout, name, roots) in discover_instance_layout(memory, module, outer) {
                 let Some(owner) = data_model_owner(memory, module, outer, layout) else {
                     continue;
@@ -1313,7 +1351,9 @@ fn find_active_data_model(
             candidates[1].1
         );
     }
-    Ok(candidates.remove(0).2)
+    let model = candidates.remove(0).2;
+    pointers.found(model.outer);
+    Ok(model)
 }
 
 fn studio_title_base(title: &str) -> &str {
