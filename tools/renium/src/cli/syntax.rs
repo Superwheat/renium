@@ -95,13 +95,6 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         let loaded = config::load_project(project, folder)
             .context("--types and --strict check the scripts of a project")?;
         let analysis = Analysis::of(&loaded, &files, args.strict)?;
-        let asked = match named.is_empty() {
-            true if whole_project.is_some() => Some(vec![loaded.project.source_root.clone()]),
-            true => None,
-            false => Some(named),
-        };
-        let shown = |path: PathBuf| path.display().to_string();
-        let asked = asked.map(|asked| asked.into_iter().map(shown).collect());
         let is_changed = || match named.is_empty() {
             true => whole_project.is_none(),
             false => {
@@ -110,6 +103,13 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         };
         let last = (!args.all && analysis.is_long() && is_changed())
             .then(|| LastCommit::of(&loaded, args.strict));
+        let asked = match named.is_empty() {
+            true if whole_project.is_some() => Some(vec![loaded.project.source_root.clone()]),
+            true => None,
+            false => Some(named),
+        };
+        let shown = |path: PathBuf| path.display().to_string();
+        let asked = asked.map(|asked| asked.into_iter().map(shown).collect());
         analysis.tell(&mut result, asked, last.flatten().as_ref());
     }
     let mut printed = result.clone();
