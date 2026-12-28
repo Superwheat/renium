@@ -457,17 +457,18 @@ impl<'t> StructurePull<'t> {
     /// Whether a change Studio reports since the pull's proof leaves its
     /// capture what a whole pull would capture.
     pub(crate) fn holds(&self, entry: &TouchedInstance) -> bool {
+        let is_named = |known: &TouchedInstance| {
+            known.path_segments == entry.path_segments && known.path_ordinals == entry.path_ordinals
+        };
         entry.kind == "values"
             && entry.fields.is_some()
             && names_refused(entry, true).is_none()
             && (self.camera.as_ref() == Some(&entry.path_segments)
-                || (self.roots.iter().map(|root| root.entry))
-                    .chain(self.alone.iter().map(|(alone, _)| *alone))
-                    .any(|known| {
-                        known.path_segments == entry.path_segments
-                            && known.path_ordinals == entry.path_ordinals
-                    })
-                || (self.roots.iter()).any(|root| stands_within(entry, root.entry)))
+                || (self.roots.iter())
+                    .any(|root| is_named(root.entry) || stands_within(entry, root.entry))
+                // The text of a script read by itself is not read with it.
+                || names_refused(entry, false).is_none()
+                    && self.alone.iter().any(|(alone, _)| is_named(alone)))
     }
 
     /// Whether `holds` is true of all Studio reports in `since` for the services

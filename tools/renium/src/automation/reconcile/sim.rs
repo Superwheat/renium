@@ -3479,13 +3479,16 @@ fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 #[test]
 fn seeded_baselines_answer_as_captures_do() {
     run_seeds(80, run_baseline_seed);
+    run_seeds_and(160, &[374, 566, 639, 1_510_026_021], run_scoped_pull_seed);
+    if std::env::var_os("RENIUM_SIM_SEED").is_some() {
+        return;
+    }
     for (index, what) in ["pull dropped", "pull kept"].iter().enumerate() {
         assert!(
             BASELINE_OUTCOMES[index].load(std::sync::atomic::Ordering::Relaxed) > 0,
             "no seed reached: {what}"
         );
     }
-    run_seeds_and(160, &[374, 566, 639], run_scoped_pull_seed);
     for (count, what) in (SCOPED_COUNTS.iter().zip(SCOPED_OUTCOMES))
         .chain(INSTANCE_COUNTS.iter().zip(INSTANCE_OUTCOMES))
         .chain(STRUCTURE_COUNTS.iter().zip(STRUCTURE_OUTCOMES))
@@ -3636,6 +3639,9 @@ fn run_live_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 #[test]
 fn seeded_live_starts_compare_what_a_capture_compares() {
     run_seeds(160, run_live_start_seed);
+    if std::env::var_os("RENIUM_SIM_SEED").is_some() {
+        return;
+    }
     for (count, what) in LIVE_START_COUNTS.iter().zip(LIVE_START_OUTCOMES) {
         assert!(
             count.load(std::sync::atomic::Ordering::Relaxed) > 0,
