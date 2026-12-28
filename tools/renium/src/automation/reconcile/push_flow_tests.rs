@@ -5230,9 +5230,16 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
 }
 
 /// A push of one service sends nothing of another that the files changed too, and
-/// what Studio holds stays known.
+/// what Studio holds stays known by its very bytes, also where the other gained an
+/// instance.
 #[test]
 fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
+    [false, true]
+        .into_iter()
+        .try_for_each(pushes_by_name_beside)
+}
+
+fn pushes_by_name_beside(gains: bool) -> Result<()> {
     use crate::tests::support::{settings_document, settings_instance};
 
     let fixture = Fixture::new()?;
@@ -5245,8 +5252,12 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
         (names.into_iter().zip(&stores)).try_for_each(|(name, store)| {
             let mut row = settings_instance("sent", "Sent", "StringValue", Some(0));
             row.properties.insert("Value".into(), json!(value));
-            settings_document(vec![settings_instance("root", name, name, None), row])
-                .write_file(&root.join(store))
+            row.properties.insert("VertexCount".into(), json!(7));
+            let mut rows = vec![settings_instance("root", name, name, None), row];
+            if gains && (name, value) == (names[1], "second") {
+                rows.push(settings_instance("new", "New", "Folder", Some(0)));
+            }
+            settings_document(rows).write_file(&root.join(store))
         })
     };
     write("first")?;
