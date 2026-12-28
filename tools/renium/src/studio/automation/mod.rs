@@ -3992,7 +3992,7 @@ fn unusable_player(
                 Ok(state) => (
                     state["waiting"].as_str()?.to_string(),
                     match &state {
-                        state if state["hasLeft"] == true => Duration::ZERO,
+                        state if state["isFinal"] == true => Duration::ZERO,
                         state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
                         _ => PLAYERS_USABLE_TIMEOUT,
                     },

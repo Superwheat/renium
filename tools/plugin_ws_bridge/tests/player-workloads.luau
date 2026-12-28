@@ -324,6 +324,8 @@ do
 	humanoid.Died.fire()
 	game.spawn(0)
 	look()
+	local lost = game.watcher.playerState({ within = 10 })
+	assert(lost.isFinal and lost.waiting == "fell out of the map and died", "a fall is not waited for again")
 	root = game.player.Character:FindFirstChild("HumanoidRootPart")
 	root.Position = Vector3.new(1, 2.504, 3)
 	game.player.Character:FindFirstChild("Humanoid").Died.fire()
