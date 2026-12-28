@@ -1386,7 +1386,7 @@ mod tests {
         assert_eq!(told, Some((pid, Some(place))));
         let session = of(pid).unwrap();
         assert_eq!(session.save().unwrap_err().to_string(), "no save here");
-        (session.publish(Some((5, 6)), false, CAPTURE_LIMIT)).unwrap();
+        (session.publish(Some((5, 6)), false, Duration::from_secs(60))).unwrap();
         assert!(
             is_foreign("renium-engine.exe", pid),
             "of another home folder"

@@ -212,24 +212,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_editor_that_stays_open_holds_nobody_up() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let folder = crate::tests::support::temp_dir("opener");
-        let file = folder.join("Main.luau");
+        let file = crate::tests::support::temp_dir("opener").join("Main.luau");
         let opener = |text: &str| {
-            let path = folder.join("opener.sh");
-            fs::write(
-                &path,
-                format!(
-                    "#!/bin/sh
-{text}
-"
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(&file, text).unwrap();
             let started = Instant::now();
-            let opened = open_with(path.to_str().unwrap(), &file);
+            let opened = open_with("sh", &file);
             (opened.is_ok(), started.elapsed() < Duration::from_secs(10))
         };
         assert_eq!(opener("sleep 20"), (true, true));
