@@ -2111,9 +2111,12 @@ fn store_after(
     took: Option<(&Path, &studio_order::Took)>,
 ) -> Result<Vec<u8>> {
     let after = with_change(held, sides, (None, unsent))?;
+    if same_structure_frame(&held.bytes, &after.bytes) {
+        return Ok(after.bytes.to_vec());
+    }
     let took = took.unwrap_or((Path::new(""), studio_order::Took::PUSH));
-    let stores = [held, &after, sides[1]].map(|store| store.bytes.as_slice());
-    let ordered = studio_order::stood_behind(stores, took)?;
+    let stores = [held, &after].map(|store| store.bytes.as_slice());
+    let ordered = studio_order::stood_behind(stores, Some(&sides[1].rows()?.at), took)?;
     Ok(ordered.unwrap_or_else(|| after.bytes.to_vec()))
 }
 
@@ -3564,7 +3567,8 @@ fn settled_beside(
 /// the other two, the last sync's and Studio's: without what the files alone
 /// have, and with the last sync's of what both changed.
 fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
-    let [mut base, studio, files] = stores.map(|store| Store::of(store.clone()));
+    let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
+    let mut base = with_new_on_both(&base, [&studio, &files])?;
     let with_own = |base: &Arc<Store>| {
         let with_own = with_change(base, [&studio, &files], (None, &AHashSet::new()))?;
         // Those that both sides have elsewhere fell with what the files alone
@@ -3585,6 +3589,33 @@ fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
     own.retain(|id| had.get(id).is_none());
     own.extend(fell);
     with_change(&base, [&own_beside, &files], (None, &own))
+}
+
+/// `base` with the instances that are new on both sides, each without the values
+/// in which these differ.
+fn with_new_on_both(base: &Arc<Store>, [studio, files]: [&Arc<Store>; 2]) -> Result<Arc<Store>> {
+    let [theirs, here] = [studio.rows()?, files.rows()?];
+    let mut new = gone_between(theirs, base.rows()?);
+    new.retain(|id| theirs.place(id) == here.place(id));
+    if new.is_empty() {
+        return Ok(Arc::clone(base));
+    }
+    let (there, mut is) = (studio.values_of(&new)?, files.values_of(&new)?);
+    let mut new = new.iter().collect::<Vec<_>>();
+    new.sort_unstable_by_key(|id| theirs.at[*id]);
+    base.changed(&[], |both| {
+        for id in new {
+            let parent = theirs.parent(id).filter(|id| both.at.contains_key(*id));
+            if let (Some(parent), Some(was), Some(mut held)) =
+                (parent, there.get(id), is.remove(id))
+            {
+                (held.properties).retain(|name, value| was.properties.get(name) == Some(value));
+                (held.attributes).retain(|name, value| was.attributes.get(name) == Some(value));
+                both.add(held, parent);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The store `base` with the instances `ids` below what holds them in `files`,

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::thread::JoinHandle;
 
 use super::common_state::with_ids_since;
-use super::lost_stores::gone_with_stores;
+use super::lost_stores::{folders_of, gone_with_stores};
 use super::*;
 use crate::bytecode::references::PlacedStores;
 use crate::project::storage;
@@ -1098,7 +1098,8 @@ pub(super) fn learn_studio(
     };
     state.leave_found(studio, files)?;
     let known = ScopeSet::new(state.known.iter().flat_map(|open| &open.scopes));
-    let within = ScopeSet::new(compared.map_or(&[][..], |(paths, _)| paths));
+    let scopes = compared.map_or(&[][..], |(paths, _)| paths);
+    let within = ScopeSet::new(scopes);
     let has_file = |path: &Path| files.entries.contains_key(path);
     let own = (studio.entries.keys())
         .filter(|path| !last.hashes.contains_key(*path) && !is_store_path(path));
@@ -1159,10 +1160,12 @@ pub(super) fn learn_studio(
             })
         })
         .collect::<Vec<_>>();
+    let folders = folders_of(&lost);
+    let told = |path: &&PathBuf| !lost.contains(path) && !folders.contains(path);
     let mut learned = Learned {
         file: state.file.digest,
         changed: forms,
-        compared: compared.map_or(Vec::new(), |(paths, _)| paths.to_vec()),
+        compared: scopes.iter().filter(told).cloned().collect(),
         ..Default::default()
     };
     for (path, held) in found.into_iter().flatten() {
