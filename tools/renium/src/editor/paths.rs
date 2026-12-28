@@ -1,7 +1,5 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,7 +26,7 @@ use crate::system::files::{
     check_utf8_name, ends_with_ignore_ascii_case, normalized_child_stem_key, path_key,
     sanitize_name, strip_extended_prefix,
 };
-use crate::system::listing::Listing;
+use crate::system::listing::{ListedFiles, Listing};
 
 pub(crate) const SOURCE_PATH_CONTEXT_PROPERTY: &str = "RunContext";
 
@@ -281,16 +279,16 @@ pub(crate) fn project_script_path(
     )
 }
 
-/// The files of a service: those of the listing this thread holds of its
+/// The files of a service who asks after a few: those of the listing this thread holds of its
 /// folder, else those of the folders asked about, each listed once a second
 /// file of it is: Windows takes as long to list a folder as to say whether one
 /// file is there.
-struct ListedFiles {
-    held: Option<AHashSet<PathBuf>>,
-    folders: RefCell<HashMap<PathBuf, Option<HashSet<OsString>>>>,
+struct AskedFiles {
+    held: Option<ListedFiles>,
+    folders: RefCell<HashMap<PathBuf, Option<ListedFiles>>>,
 }
 
-impl ListedFiles {
+impl AskedFiles {
     fn of(service_dir: &Path) -> Self {
         Self {
             held: Listing::held_files(service_dir),
@@ -299,11 +297,10 @@ impl ListedFiles {
     }
 
     fn has(&self, path: &Path) -> bool {
-        // A link and another spelling of the name lead to a file as well.
         if let Some(held) = &self.held {
-            return held.contains(path) || path.is_file();
+            return held.has(path);
         }
-        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        let Some(folder) = path.parent() else {
             return false;
         };
         let mut folders = self.folders.borrow_mut();
@@ -312,11 +309,12 @@ impl ListedFiles {
             return path.is_file();
         };
         let files = files.get_or_insert_with(|| {
-            let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-            let files = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()));
-            files.map(|entry| entry.file_name()).collect()
+            Listing::level(folder).map_or_else(
+                |_| ListedFiles::unknown(folder),
+                |level| ListedFiles::of(&level, folder),
+            )
         });
-        files.contains(name) || path.is_file()
+        files.has(path)
     }
 }
 
@@ -357,17 +355,17 @@ pub(crate) fn editor_run_context_value(name: &str) -> Value {
     })
 }
 
-pub(crate) fn build_editor_source_path_map(
+fn build_editor_source_path_map(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
+    listed: &ListedFiles,
 ) -> HashMap<String, EditorSourceTarget> {
     let children_by_parent = settings_children_by_parent(document);
     let Some(root_index) = editor_service_root_index(document, service) else {
         return HashMap::new();
     };
     let mut map = HashMap::new();
-    let listed = ListedFiles::of(service_dir);
     let mut walk = EditorSourceMapWalk {
         document,
         is_file: &|path| listed.has(path),
@@ -500,7 +498,7 @@ pub(crate) struct ServiceScripts {
     service: String,
     service_dir: PathBuf,
     links: Option<LinkEnforcement>,
-    files: Vec<SourceFile>,
+    files: SourceFiles,
 }
 
 /// The file of each instance that is a script, where the store of `service`
@@ -555,7 +553,7 @@ impl ServiceScripts {
         let service = crate::bytecode::edit::bytecode_service_name(document, settings, "");
         let mut files = service_source_files(&service, &service_dir)?;
         if let Some(loaded) = loaded {
-            files = config::scripts_of_folder(&loaded, &service_dir, files)?;
+            files.scripts = config::scripts_of_folder(&loaded, &service_dir, files.scripts)?;
         }
         let scripts = (document.instances.iter().enumerate())
             .filter(|(_, instance)| {
@@ -563,12 +561,9 @@ impl ServiceScripts {
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let found = (files.iter())
-            .map(|(path, _)| path.as_path())
-            .collect::<AHashSet<_>>();
-        let is_file = |path: &Path| found.contains(path) || path.is_file();
+        let is_file = |path: &Path| files.listed.has(path);
         let places = source_paths_among(document, &service, &service_dir, &scripts, &is_file);
-        let mut missing = (files.iter())
+        let mut missing = (files.scripts.iter())
             .map(|(path, _)| path_key(path))
             .collect::<AHashSet<_>>();
         let mut fileless = Vec::new();
@@ -677,27 +672,35 @@ pub(crate) fn packed_link_enforcement(src_root: &Path) -> Result<Option<LinkEnfo
 
 type SourceFile = (PathBuf, EditorSourcePathSpec);
 
+/// The script files of a service with the instance each one's path names.
+#[derive(Default)]
+struct SourceFiles {
+    scripts: Vec<SourceFile>,
+    listed: ListedFiles,
+}
+
 /// A script file and the place its store gives it.
 pub(crate) type FileMove = (PathBuf, PathBuf);
 
-/// The script files of a service with the instance each one's path names.
-fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceFile>> {
+fn service_source_files(service: &str, service_dir: &Path) -> Result<SourceFiles> {
     if !service_dir.is_dir() {
-        return Ok(Vec::new());
+        return Ok(SourceFiles::default());
     }
-    let mut files = Vec::new();
+    let mut scripts = Vec::new();
     let naming = config::script_naming_throughout(service_dir);
-    for file in Listing::of(service_dir).all_under(service_dir)? {
+    let listing = Listing::of(service_dir);
+    for file in listing.all_under(service_dir)? {
         let spec = match &naming {
             Some(naming) => named_source_path_spec(naming, service_dir, service, file),
             None => infer_editor_source_path_spec_in_service(service_dir, service, file),
         };
         if let Some(spec) = spec {
             check_utf8_name(file)?;
-            files.push((file.clone(), spec));
+            scripts.push((file.clone(), spec));
         }
     }
-    Ok(files)
+    let listed = ListedFiles::of(&listing, service_dir);
+    Ok(SourceFiles { scripts, listed })
 }
 
 /// Gives `document` the scripts that `files` hold, as a push does: a file it
@@ -709,12 +712,12 @@ fn merge_source_files(
     service: &str,
     service_dir: &Path,
     link_enforcement: Option<&LinkEnforcement>,
-    files: &[SourceFile],
+    files: &SourceFiles,
 ) -> Result<MergedScripts> {
-    let source_paths = build_editor_source_path_map(document, service, service_dir);
+    let source_paths = build_editor_source_path_map(document, service, service_dir, &files.listed);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
-    for (path, spec) in files {
+    for (path, spec) in &files.scripts {
         let target = if let Some(target) = source_paths.get(&path_key(path)) {
             target.clone()
         } else {
@@ -908,7 +911,7 @@ pub(crate) fn selected_editor_source_paths(
     selected: &[usize],
 ) -> Vec<Option<PathBuf>> {
     const ASKED_ALONE: usize = 8;
-    let listed = ListedFiles::of(service_dir);
+    let listed = AskedFiles::of(service_dir);
     let is_file: &dyn Fn(&Path) -> bool = match selected.len() > ASKED_ALONE {
         true => &|path| listed.has(path),
         false => &|path| path.is_file(),
@@ -965,7 +968,7 @@ fn source_paths_for_rows(
     let _span = crate::app::profile::span("script paths");
     let mut out = vec![None; document.instances.len()];
     let contains_source = rows_with_sources(document, selected);
-    let listed = ListedFiles::of(service_dir);
+    let listed = AskedFiles::of(service_dir);
     let mut walk = EditorSourcePathWalk {
         document,
         naming: config::script_naming_throughout(service_dir),

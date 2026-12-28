@@ -8,13 +8,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
-use crate::system::files::{is_kept_stage, unless_gone};
+use crate::system::files::{FOLDERS_PER_TASK, exact_path_key, is_kept_stage, unless_gone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -31,6 +31,11 @@ impl Kind {
             of if of.is_file() => Some(Self::File),
             _ => None,
         }
+    }
+
+    /// What stands at `path`, or where a link there leads.
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        Self::of(fs::metadata(path).ok()?.file_type())
     }
 }
 
@@ -260,9 +265,8 @@ impl Listing {
     }
 
     /// The files below `folder`, where this thread holds a listing of it.
-    pub(crate) fn held_files(folder: &Path) -> Option<AHashSet<PathBuf>> {
-        let listing = Self::held(&[folder])?;
-        Some(listing.under(folder).iter().cloned().collect())
+    pub(crate) fn held_files(folder: &Path) -> Option<ListedFiles> {
+        Some(ListedFiles::of(&*Self::held(&[folder])?, folder))
     }
 
     /// The files below `folder`, where every folder there could be read.
@@ -306,7 +310,8 @@ impl Listing {
         let mut listing = Self::default();
         let (mut read, mut depth) = (Vec::new(), roots.to_vec());
         while !depth.is_empty() {
-            let entries = depth.into_par_iter().map(|folder| {
+            let folders = depth.into_par_iter().with_min_len(FOLDERS_PER_TASK);
+            let entries = folders.map(|folder| {
                 let entries = entries_of(&folder);
                 (folder, entries)
             });
@@ -328,6 +333,66 @@ impl Listing {
         }
         listing
     }
+}
+
+/// The files below a folder as they were listed, for who asks after many.
+#[derive(Default)]
+pub(crate) struct ListedFiles {
+    folder: PathBuf,
+    files: AHashSet<PathBuf>,
+    /// The files in small letters, for a system to which a name in other ones
+    /// is the same.
+    small: OnceLock<AHashSet<String>>,
+    /// Whether something was not read, or is a link, which may lead to a file.
+    may_hold_more: bool,
+}
+
+impl ListedFiles {
+    pub(crate) fn of(listing: &Listing, folder: &Path) -> Self {
+        let unread = || (listing.unread.iter()).any(|(at, _)| at.starts_with(folder));
+        Self {
+            folder: folder.to_path_buf(),
+            files: listing.under(folder).iter().cloned().collect(),
+            small: OnceLock::new(),
+            may_hold_more: !listing.links_under(folder).is_empty() || unread(),
+        }
+    }
+
+    /// Those of a folder that could not be read.
+    pub(crate) fn unknown(folder: &Path) -> Self {
+        Self {
+            folder: folder.to_path_buf(),
+            may_hold_more: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a file, or a link to one, stands at `path`.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        self.files.contains(path) || self.may_have(path) && path.is_file()
+    }
+
+    fn may_have(&self, path: &Path) -> bool {
+        let Ok(name) = path.strip_prefix(&self.folder) else {
+            return true;
+        };
+        self.may_hold_more
+            || !name.as_os_str().is_ascii()
+            || (self.small)
+                .get_or_init(|| {
+                    self.files
+                        .iter()
+                        .map(|file| in_small_letters(file))
+                        .collect()
+                })
+                .contains(&in_small_letters(path))
+    }
+}
+
+fn in_small_letters(path: &Path) -> String {
+    let mut text = exact_path_key(path);
+    text.make_ascii_lowercase();
+    text
 }
 
 /// The name of what stands in a folder, in order.

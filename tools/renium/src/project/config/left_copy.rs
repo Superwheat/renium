@@ -133,7 +133,7 @@ pub(super) fn leave(project: &Path, kept: CachedProjection) -> Result<()> {
         of: LeftOf::now(project, &kept.project_hash)?,
         started: started(),
         namings: script_namings_below(folder),
-        files: files_of(folder),
+        files: (kept.left_files).unwrap_or_else(|| files_of(folder)),
         inputs: kept.inputs,
         root: kept.root,
         services: kept.services,
@@ -187,5 +187,6 @@ pub(super) fn take(
         inputs: Arc::new(inputs),
         services: left.services,
         standing: BTreeMap::new(),
+        left_files: Some(left.files),
     })
 }

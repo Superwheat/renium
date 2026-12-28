@@ -28,10 +28,10 @@ use crate::settings::equivalence::migrate_legacy_property;
 use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    KEPT_STAGE_PREFIX, atomic_write_file, canonical_path, clear_directory, create_unique_directory,
-    exact_path_key, hex, normalized_child_stem_key, path_extension_is, sanitize_name,
-    service_settings_path, sha256_hex, sweep_abandoned, symlink_refusal, unless_gone,
-    validate_filesystem_instance_name,
+    FILES_PER_TASK, FOLDERS_PER_TASK, KEPT_STAGE_PREFIX, atomic_write_file, canonical_path,
+    clear_directory, create_unique_directory, exact_path_key, hex, normalized_child_stem_key,
+    path_extension_is, sanitize_name, service_settings_path, sha256_hex, sweep_abandoned,
+    symlink_refusal, unless_gone, validate_filesystem_instance_name,
 };
 use crate::system::listing::{Listing, held_once, list_again};
 use crate::system::text::few;
@@ -878,6 +878,7 @@ pub(crate) fn rewrite_staged_stores(
         let kept = kept.as_mut().and_then(|kept| kept.as_mut());
         if let Some(kept) = kept.filter(|kept| kept.copy.0 == stage.root) {
             kept.services.remove(&service);
+            kept.left_files = None;
         }
         atomic_write_file(&service_settings_path(&stage.root.join(&service)), &bytes)?;
     }
@@ -917,6 +918,7 @@ impl CachedProjection {
                 inputs,
                 services: BTreeMap::new(),
                 standing: BTreeMap::new(),
+                left_files: None,
             };
             Ok((kept, true))
         };
@@ -1062,6 +1064,7 @@ impl CachedProjection {
         if moved.is_empty() && !stale.iter().any(holds) {
             return Ok(());
         }
+        self.left_files = None;
         self.leave_to_readers(loaded, &stale)?;
         let mut writes = Vec::with_capacity(moved.len());
         for (source, relative) in moved {
@@ -1116,6 +1119,7 @@ impl CachedProjection {
             if next.is_empty() {
                 break;
             }
+            self.left_files = None;
             let mut services = Vec::with_capacity(next.len());
             for service in next {
                 let standing = self.standing.remove(&service);
@@ -1309,7 +1313,7 @@ fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
     let mut inputs = ProjectionInputs {
         taken: SystemTime::now(),
         roots: HashMap::new(),
-        stamps: HashMap::new(),
+        stamps: HashMap::default(),
     };
     for root in &roots {
         if roots
@@ -1353,10 +1357,11 @@ pub(super) fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> 
     let mut found = root.into_iter().collect::<Vec<_>>();
     let mut level = 0;
     while level < found.len() {
-        let folders = found[level..]
-            .par_iter()
+        let folders = (found[level..].iter())
             .filter(|(_, stamp)| matches!(stamp, ProjectionInputStamp::Directory));
-        let below = folders.map(|(folder, _)| {
+        let folders = folders.map(|(folder, _)| folder).collect::<Vec<_>>();
+        let folders = folders.par_iter().with_min_len(FOLDERS_PER_TASK);
+        let below = folders.map(|folder| {
             let entries = fs::read_dir(folder).into_iter().flatten().flatten();
             let entries = entries.filter(|entry| {
                 let name = entry.file_name();
@@ -3175,7 +3180,8 @@ fn stage_standing(
     drop(sorting);
     let copying = crate::app::profile::span("source files copied");
     create_folders(made)?;
-    (copied.par_iter()).try_for_each(|(file, staged)| copy_source_file(file, staged))?;
+    let copied = copied.par_iter().with_min_len(FILES_PER_TASK);
+    copied.try_for_each(|(file, staged)| copy_source_file(file, staged))?;
     drop(copying);
     let _describing = crate::app::profile::span("described files staged");
     for (file, relative, staged, rule) in transformed {
@@ -3226,7 +3232,8 @@ fn create_folders(folders: HashSet<PathBuf>) -> Result<()> {
         depths.entry(depth).or_default().push(folder);
     }
     for folders in depths.into_values() {
-        folders.par_iter().try_for_each(fs::create_dir_all)?;
+        let folders = folders.par_iter().with_min_len(FILES_PER_TASK);
+        folders.try_for_each(fs::create_dir_all)?;
     }
     Ok(())
 }
