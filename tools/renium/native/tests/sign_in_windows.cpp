@@ -138,7 +138,7 @@ int wmain(int count, wchar_t** arguments)
                 command += L" " + std::to_wstring(value);
             STARTUPINFOW startup{sizeof(startup)};
             PROCESS_INFORMATION child{};
-            CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child);
+            CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
             CloseHandle(child.hThread);
             children.push_back(child.hProcess);
         }
