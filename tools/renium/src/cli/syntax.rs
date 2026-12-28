@@ -15,7 +15,6 @@ use crate::automation::luau_types::{Analysis, LastCommit};
 use crate::automation::requires::{astray_sources, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
-use crate::system::listing::Listing;
 use crate::system::tools::child_command;
 
 #[derive(Args)]
@@ -161,14 +160,25 @@ fn is_of_the_project(name: &OsStr) -> bool {
     !name.starts_with('.') && !["_Index", "node_modules"].contains(&&*name)
 }
 
-/// The Luau files below a folder, but what Wally and npm put there.
-fn scripts_below(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    walkdir::WalkDir::new(folder)
-        .into_iter()
-        .filter_entry(|entry| entry.depth() == 0 || is_of_the_project(entry.file_name()))
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file() && is_luau_source(entry.path()))
-        .map(walkdir::DirEntry::into_path)
+/// What `of` gives for each Luau file below a folder, but those Wally and npm
+/// put there, in no order: a file is taken while the folders are still read,
+/// until this is `left`.
+fn scripts_below<T: Send>(
+    folder: &Path,
+    left: &AtomicBool,
+    of: &(impl Fn(PathBuf) -> T + Sync),
+) -> Vec<T> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let entries = entries.filter(|entry| is_of_the_project(&entry.file_name()));
+    let entries = entries.filter_map(|entry| Some((entry.path(), entry.file_type().ok()?)));
+    let entries = entries.collect::<Vec<_>>().into_par_iter();
+    let found = entries.map(|(path, kind)| match kind {
+        _ if left.load(Ordering::Relaxed) => Vec::new(),
+        kind if kind.is_dir() => scripts_below(&path, left, of),
+        kind if kind.is_file() && is_luau_source(&path) => vec![of(path)],
+        _ => Vec::new(),
+    });
+    found.flatten_iter().collect()
 }
 
 fn expand_folders(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
@@ -178,7 +188,7 @@ fn expand_folders(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
             files.push(path);
             continue;
         }
-        let mut found = scripts_below(&path).collect::<Vec<_>>();
+        let mut found = scripts_below(&path, &AtomicBool::new(false), &|file| file);
         if found.is_empty() {
             bail!("No .luau or .lua files under {}", path.display());
         }
@@ -204,11 +214,10 @@ fn changed_luau_files_or_every(
     let left = AtomicBool::new(false);
     std::thread::scope(|threads| {
         let every = threads.spawn(|| {
-            let mut files = project_luau_files(project, &scope)?;
-            files.sort_unstable();
-            files.dedup();
-            let check = |file| (!left.load(Ordering::Relaxed)).then(|| Checked::read(file));
-            Ok(files.into_par_iter().filter_map(check).collect())
+            let mut every = project_scripts(project, &scope, &left, &Checked::read)?;
+            every.sort_unstable_by(|one, other| one.file.cmp(&other.file));
+            every.dedup_by(|one, other| one.file == other.file);
+            Ok(every)
         });
         let changed = changed_luau_files(&scope);
         let needed = matches!(&changed, Ok(files) if files.as_ref().is_none_or(Vec::is_empty));
@@ -249,10 +258,24 @@ fn changed_luau_files(scope: &Path) -> Result<Option<Vec<PathBuf>>> {
     Ok(Some(changed_luau_paths(&listing, &top)))
 }
 
+/// Every Luau file of a project, in the order of their paths.
+pub(crate) fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = project_scripts(project, scope, &AtomicBool::new(false), &|file| file)?;
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
+}
+
 /// Without git nothing says which files changed, so the whole project is
 /// checked: every Luau file under its source folder, the paths its tree
-/// names and its mounts.
-pub(crate) fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBuf>> {
+/// names and its mounts, as `scripts_below` gives them. A file that two of
+/// those have is there twice.
+fn project_scripts<T: Send>(
+    project: Option<&Path>,
+    scope: &Path,
+    left: &AtomicBool,
+    of: &(impl Fn(PathBuf) -> T + Sync),
+) -> Result<Vec<T>> {
     use crate::project::config;
     let Some(loaded) = config::try_load_project(project, None)? else {
         bail!(
@@ -261,29 +284,25 @@ pub(crate) fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result
         );
     };
     let source_root = loaded.root.join(&loaded.project.source_root);
-    let ours = |file: &&PathBuf| {
-        let below = file.strip_prefix(&source_root).unwrap_or(file);
-        is_luau_source(file) && below.iter().all(is_of_the_project)
-    };
-    let mut files = match source_root.is_dir() {
-        true => {
-            let listing = Listing::of(&source_root);
-            let listed = listing.under(&source_root).iter();
-            listed.filter(ours).cloned().collect()
-        }
-        false => Vec::new(),
+    // The source folder has the scripts of a folder in it, but behind a link.
+    let is_among = |root: &Path| {
+        let below = root.strip_prefix(&source_root);
+        let mut above = root.ancestors().take_while(|at| *at != source_root);
+        below.is_ok_and(|below| below.iter().all(is_of_the_project))
+            && above.all(|at| !at.is_symlink())
     };
     let nodes = config::project_tree_nodes(&loaded.project.tree);
     let nodes = nodes.into_iter().filter_map(|(_, node)| node.path);
     let mounts = (loaded.project.mounts.iter()).map(|mount| mount.source.clone());
-    for root in nodes.chain(mounts).map(|source| loaded.root.join(source)) {
-        match root.is_file() {
-            true if is_luau_source(&root) => files.push(root),
-            true => {}
-            false => files.extend(scripts_below(&root)),
-        }
-    }
-    Ok(files)
+    let roots = nodes.chain(mounts).map(|source| loaded.root.join(source));
+    let mut roots = roots.filter(|root| !is_among(root)).collect::<Vec<_>>();
+    roots.push(source_root.clone());
+    let found = roots.into_par_iter().map(|root| match root.is_file() {
+        true if is_luau_source(&root) => vec![of(root)],
+        true => Vec::new(),
+        false => scripts_below(&root, left, of),
+    });
+    Ok(found.flatten_iter().collect())
 }
 
 fn changed_luau_paths(listing: &[u8], top: &Path) -> Vec<PathBuf> {
@@ -438,6 +457,45 @@ fn compact_check_result(result: &mut Value) {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn every_script_of_a_project_is_found_once() {
+        let root = crate::tests::support::temp_dir("project-scripts");
+        let project = root.join("renium.project.jsonc");
+        let sources = ["src/own", "src/_Index/kit", "lib", "one.luau"];
+        let mounts = sources.map(|source| {
+            let name = source.rsplit('/').next().unwrap().replace('.', "");
+            serde_json::json!({"source": source, "target": format!("Lighting.{name}")})
+        });
+        let text = serde_json::json!({"schemaVersion": 1, "mounts": mounts});
+        for (file, text) in [
+            ("renium.project.jsonc", text.to_string().as_str()),
+            ("lib/.git/a.luau", ""),
+            ("lib/b.lua", ""),
+            ("one.luau", ""),
+            ("src/.hidden/a.luau", ""),
+            ("src/Lighting/c.luau", ""),
+            ("src/Lighting/c.txt", ""),
+            ("src/_Index/kit/d.luau", ""),
+            ("src/_Index/other/a.luau", ""),
+            ("src/own/node_modules/a.luau", ""),
+            ("src/own/sub/e.luau", ""),
+        ] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let found = super::project_luau_files(Some(&project), &root).unwrap();
+        let expected = [
+            "lib/b.lua",
+            "one.luau",
+            "src/Lighting/c.luau",
+            "src/_Index/kit/d.luau",
+            "src/own/sub/e.luau",
+        ];
+        assert_eq!(found, expected.map(|file| root.join(file)));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn rejects_native_luau_statement_ambiguity_without_execution() {
