@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::recording_audio::{AudioSource, FilmSound, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
+use super::recording_event::Event;
+use super::recording_jumps::Jumps;
+use super::recording_notes::Notes;
 #[cfg(not(target_os = "macos"))]
 use super::recording_nvidia::{Nvidia, Session};
 use super::recording_picture::Picture;
@@ -56,8 +59,10 @@ struct StartRequest {
     output: Option<PathBuf>,
     #[serde(default = "default_fps")]
     fps: f64,
-    #[serde(default = "default_max_seconds")]
-    max_seconds: f64,
+    max_seconds: Option<f64>,
+    /// The recording begins when this holds, within `timeout` seconds.
+    when: Option<String>,
+    timeout: Option<f64>,
     #[serde(default = "default_quality")]
     quality: f32,
     size: Option<String>,
@@ -90,11 +95,15 @@ struct ActiveRecording {
     fps: f64,
     started_unix_ms: u64,
     max_seconds: f64,
+    /// It ends by itself some time after this happened.
+    event: Option<Arc<Event>>,
     stop: Arc<AtomicBool>,
     /// None where the system lets Renium copy no window: then only the motion
     /// is watched.
     worker: Option<JoinHandle<Result<FinishedRecording>>>,
     view: Option<View>,
+    /// The client whose screen it shows, by runtime and selector.
+    client: Option<(String, Option<String>)>,
     /// What its view told when Play ended before the recording did.
     said: Option<Result<Value>>,
 }
@@ -106,10 +115,9 @@ impl ActiveRecording {
         if !bridge.is_connected(&view.runtime) {
             return Some(Err(anyhow!("what it watched has closed")));
         }
-        Some(view.give_back(
-            bridge,
-            Some((self.started_unix_ms + action_ms, self.max_seconds)),
-        ))
+        let event = self.event.as_ref().and_then(|event| event.began());
+        let started = event.unwrap_or(self.started_unix_ms);
+        Some(view.give_back(bridge, Some((started + action_ms, self.max_seconds))))
     }
 }
 
@@ -131,6 +139,33 @@ pub(super) fn judge_ending(bridge: &BridgeServer, ending: &[Value]) {
         active.said = active.judge(bridge, 0);
         ACTIVE.lock_recover().push(active);
     }
+}
+
+/// Whether one is still being written.
+pub(crate) fn runs() -> bool {
+    let active = ACTIVE.lock_recover();
+    let mut workers = active.iter().filter_map(|active| active.worker.as_ref());
+    workers.any(|worker| !worker.is_finished())
+}
+
+/// The recording of this Studio that is over but was never ended, which a new
+/// one replaces. One that still runs is in its way.
+fn left_over(pid: u32) -> Result<Option<ActiveRecording>> {
+    let mut slot = ACTIVE.lock_recover();
+    let Some(at) = slot.iter().position(|active| active.pid == Some(pid)) else {
+        return Ok(None);
+    };
+    let active = &slot[at];
+    if active.worker.as_ref().is_some_and(|run| !run.is_finished()) {
+        let ago = now_ms().saturating_sub(active.started_unix_ms) / 1000;
+        bail!(
+            "Recording conflict: {id} is still active: started {ago} s ago in {root}, for {most} s of film. `rbx re {id}` ends it",
+            id = active.id,
+            root = active.root.display(),
+            most = active.max_seconds,
+        );
+    }
+    Ok(Some(slot.remove(at)))
 }
 
 /// What starts, judges or ends a recording of the project at `root` takes its
@@ -188,7 +223,7 @@ fn recording_with_cap_status(
     Ok(finished)
 }
 
-type Timed = (Picture, Instant);
+pub(super) type Timed = (Picture, Instant);
 
 /// Where the pictures of a recording come from.
 enum Source {
@@ -202,6 +237,8 @@ enum Source {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Take {
+    /// The next one before the recording begins.
+    Early,
     Next,
     Held,
 }
@@ -228,7 +265,7 @@ const BACKGROUND_FPS: f64 = 15.0;
 /// A picture that stands longer than this between two changes does not move.
 const STILL: Duration = Duration::from_millis(400);
 
-fn queue_depth(picture: &Picture) -> usize {
+pub(super) fn queue_depth(picture: &Picture) -> usize {
     (QUEUE_BYTES / picture.bytes().len()).clamp(1, 120)
 }
 
@@ -300,6 +337,9 @@ struct RecordingOptions {
     audio: bool,
     audio_pid: Option<u32>,
     audio_tap: Cell<Option<AudioSourceRx>>,
+    /// How many seconds the game's clock is ahead of this computer's.
+    ahead: f64,
+    event: Option<Arc<Event>>,
 }
 
 /// A picture in H.264, and the how manieth it is of those that were coded.
@@ -367,10 +407,6 @@ impl EncodedFrame {
 }
 
 fn default_fps() -> f64 {
-    60.0
-}
-
-fn default_max_seconds() -> f64 {
     60.0
 }
 
@@ -795,7 +831,10 @@ impl Video for Written {
             ..
         } = *self;
         // A graphics card takes a third of a second to close its encoder.
-        thread::spawn(move || drop(coder));
+        thread::spawn(move || {
+            drop(coder);
+            crate::daemon::memory::release_libraries();
+        });
         let mut writer = writer.context("The recording holds no frame")?;
         let has_sound = sound.is_some();
         if let Some(sound) = sound {
@@ -1006,6 +1045,19 @@ impl AudioTrack {
         }
     }
 
+    /// Begins later than it was started, with what `idle` kept.
+    fn begin(&mut self, started: Instant) {
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.begin(started);
+        }
+    }
+
+    fn idle(&mut self) {
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.idle();
+        }
+    }
+
     fn poll(&mut self, elapsed_ms: u64, video: &mut dyn Video) {
         let Some(recorder) = self.recorder.as_mut() else {
             return;
@@ -1155,7 +1207,7 @@ fn drive_recording(
     let (stop, ready, temp_path) = control;
     let size = first.0.size();
     let (audio_rx, audio_error, encoder_audio_error) = audio_setup;
-    let (picture, started) = if options.filmed {
+    let (picture, started) = if options.filmed || options.event.is_some() {
         first
     } else {
         let opened = Instant::now();
@@ -1169,8 +1221,33 @@ fn drive_recording(
         encoder_audio_error,
         started,
     );
+    let mut kept = VecDeque::new();
+    let (picture, started) = match &options.event {
+        None => (picture, started),
+        Some(event) => {
+            let _ = ready.send(Ok(started));
+            kept = event.come((picture, started), stop, || {
+                audio_track.idle();
+                capture(Take::Early)
+            })?;
+            let first = kept.pop_front().context("Studio drew nothing")?;
+            audio_track.begin(first.1);
+            first
+        }
+    };
+    let mut capture = |take| match kept.pop_front() {
+        Some(picture) => Ok(Some(picture)),
+        None => capture(take),
+    };
     let mut room = Vec::new();
-    video.add(picture.planes(size, &mut room), Duration::ZERO)?;
+    let mut jumps = Jumps::default();
+    let planes = picture.planes(size, &mut room);
+    video.add(planes, Duration::ZERO)?;
+    jumps.see(planes, size, 0);
+    let began = now_ms() as f64 / 1000.0 - started.elapsed().as_secs_f64();
+    if let Some(event) = &options.event {
+        event.begins(began);
+    }
     let mut encoding = Duration::ZERO;
     let mut changes = Changes::default();
     changes.see(picture, Duration::ZERO);
@@ -1222,8 +1299,10 @@ fn drive_recording(
         resized_frames += usize::from(picture.size() != size);
         let step = ((at.as_secs_f64() * options.fps).round() as u64).max(last_step + 1);
         let encode_started = Instant::now();
-        video.add(picture.planes(size, &mut room), shown(step))?;
+        let planes = picture.planes(size, &mut room);
+        video.add(planes, shown(step))?;
         encoding += encode_started.elapsed();
+        jumps.see(planes, size, step);
         changes.see(picture, at);
         audio_track.poll(millis_u64(at), video.as_mut());
         last_step = step;
@@ -1235,10 +1314,11 @@ fn drive_recording(
     let (audio, audio_error, heard) = audio_track.finish(duration_ms, video.as_mut());
     let encoder = video.name();
     video.end(duration)?;
-    fs::OpenOptions::new()
-        .write(true)
-        .open(temp_path)
-        .and_then(|file| file.sync_all())
+    let notes = Notes {
+        server_time: began + options.ahead,
+        jumps: jumps.end(),
+    };
+    (notes.add_to(temp_path))
         .with_context(|| format!("Failed to write {}", temp_path.display()))?;
     publish_temp(temp_path, &options.output)?;
     Ok(FinishedRecording {
@@ -1296,7 +1376,7 @@ fn record_shown(
                 options.audio_tap.set(Some(sound));
             }
             let next = |take| {
-                let drawn = film.lock_recover().next(take == Take::Next)?;
+                let drawn = film.lock_recover().next(take != Take::Held)?;
                 let picture = |(pixels, at)| Ok((Picture::new(pixels, false)?, at));
                 drawn.map(picture).transpose()
             };
@@ -1308,7 +1388,7 @@ fn record_shown(
                 if take == Take::Next && !std::mem::replace(&mut begun, true) {
                     tap.begin();
                 }
-                let limit = Duration::from_millis(if take == Take::Next { 100 } else { 0 });
+                let limit = Duration::from_millis(if take == Take::Held { 0 } else { 100 });
                 let drawn = tap.next(&window, limit)?;
                 Ok(drawn.map(|(picture, at)| (Picture::Drawn(picture), at)))
             };
@@ -1357,7 +1437,12 @@ fn first_picture(
         None => Ok(why),
     };
     if let Some(mut film) = film {
-        let (pixels, at) = film.next(true)?.context("Studio drew nothing")?;
+        let (mut pixels, _) = film.next(true)?.context("Studio drew nothing")?;
+        // A busy engine says late that it draws, and what it drew is over by then.
+        while let Ok(Some((newer, _))) = film.next(false) {
+            pixels = newer;
+        }
+        let at = Instant::now();
         if !fits(pixels.0 as usize, pixels.1 as usize) {
             refuse(format!("Studio drew {}x{}", pixels.0, pixels.1))?;
         }
@@ -1401,8 +1486,8 @@ fn record_pipelined(
         let producer = scope.spawn(|| produce(sender, &done));
         let result = record_file(
             |take| match take {
-                Take::Next => receiver.recv().context("Capture worker stopped")?.map(Some),
                 Take::Held => receiver.try_recv().ok().transpose(),
+                _ => receiver.recv().context("Capture worker stopped")?.map(Some),
             },
             (first, Instant::now()),
             options,
@@ -1693,9 +1778,20 @@ pub(crate) fn start(
     if !request.fps.is_finite() || !(1.0..=60.0).contains(&request.fps) {
         bail!("Invalid record-start fps; expected a number from 1 through 60");
     }
-    if !request.max_seconds.is_finite() || !(1.0..=300.0).contains(&request.max_seconds) {
+    let waits = match request.when {
+        Some(_) => request.timeout.unwrap_or(120.0),
+        None => 0.0,
+    };
+    ensure!(
+        (0.0..=240.0).contains(&waits),
+        "--timeout takes up to 240 seconds; `rbx wait EXPR` waits longer, before `rbx rs --when`"
+    );
+    let own = if request.when.is_some() { 10.0 } else { 60.0 };
+    let max_seconds = request.max_seconds.unwrap_or(own);
+    if !(1.0..=300.0).contains(&max_seconds) {
         bail!("Invalid record-start maxSeconds; expected a number from 1 through 300");
     }
+    let event = request.when.map(Event::new).transpose()?;
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
     }
@@ -1745,14 +1841,14 @@ pub(crate) fn start(
     // Longer than the recording, which ends by itself without a word.
     let watched = |size| {
         Some(Watched {
-            seconds: request.max_seconds + 5.,
+            seconds: waits + max_seconds + 5.,
             sounds: view_target == BridgeTarget::Client,
             size,
         })
     };
     let id = automation_token("recording");
     if let Some(refused) = refused {
-        if use_studio && request.view.look_at.is_none() && !simulated() {
+        if event.is_some() || use_studio && request.view.look_at.is_none() && !simulated() {
             bail!(
                 "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
             );
@@ -1766,24 +1862,31 @@ pub(crate) fn start(
             pid: None,
             fps: request.fps,
             started_unix_ms: now_ms(),
-            max_seconds: request.max_seconds,
+            max_seconds,
+            event: None,
             stop: Arc::default(),
             worker: None,
             view: View::take(bridge, view_target, player, &request.view, watched(None))?,
+            client: None,
             said: None,
         };
         ACTIVE.lock_recover().push(recording);
         return Ok(json!({
             "recordingId": id,
             "target": target,
-            "maxSeconds": request.max_seconds,
+            "maxSeconds": max_seconds,
             "note": format!("{refused}, so there is no video; `rbx re` tells what is wrong with the motion and the sounds"),
         }));
     }
-    let same = |recording: &&ActiveRecording| recording.pid == Some(pid);
-    if let Some(current) = ACTIVE.lock_recover().iter().find(same) {
-        bail!("Recording conflict: {} is still active", current.id);
-    }
+    let left = left_over(pid)?;
+    let left = left.map(|mut left| {
+        let _ = left.judge(bridge, 0);
+        format!(
+            "The recording {} from before, which nobody ended, is in {}",
+            left.id,
+            left.output.display()
+        )
+    });
     // Meanwhile the view gets ready.
     #[cfg(not(target_os = "macos"))]
     let session = Cell::new(Some(thread::spawn(Session::new)));
@@ -1838,7 +1941,7 @@ pub(crate) fn start(
             let _ = view.give_back(bridge, None);
         }
     };
-    let film = window.film(request.fps, request.max_seconds, request.audio);
+    let film = window.film(request.fps, waits + max_seconds, request.audio);
     let (source, first) = first_picture(&window, film, request.fps, size, &|| {
         drawn_viewport_size(bridge, view_target, player)
     })
@@ -1854,11 +1957,13 @@ pub(crate) fn start(
         cost: Arc::default(),
         output: output.clone(),
         fps: request.fps,
-        max_seconds: request.max_seconds,
+        max_seconds,
         quality: request.quality,
         audio: request.audio,
         audio_pid,
         audio_tap: Cell::new(audio_tap.map(attached)),
+        ahead: view.as_ref().map_or(0.0, |view| view.ahead),
+        event: event.clone(),
     };
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
@@ -1893,6 +1998,10 @@ pub(crate) fn start(
         }
     };
     let started_unix_ms = now_ms() - millis_u64(started.elapsed());
+    if let Some(event) = &event {
+        let of = json!({ "player": player, "client": request.client });
+        event.watch(root.to_path_buf(), of, waits);
+    }
     let mut said = view.as_ref().map(|view| view.said.clone());
     let played = view
         .as_ref()
@@ -1907,10 +2016,15 @@ pub(crate) fn start(
         pid: Some(pid),
         fps: request.fps,
         started_unix_ms,
-        max_seconds: request.max_seconds,
+        max_seconds,
+        event: event.clone(),
         stop,
         worker: Some(worker),
         view,
+        client: (view_target == BridgeTarget::Client && !request.view.no_ui)
+            .then(|| bridge.play_runtime_for_selector(view_target, player))
+            .flatten()
+            .map(|runtime| (runtime, player.map(str::to_string))),
         said: None,
     });
     let mut result = json!({
@@ -1919,10 +2033,20 @@ pub(crate) fn start(
         "path": output.display().to_string(),
         "target": target,
         "fps": request.fps,
-        "maxSeconds": request.max_seconds,
+        "maxSeconds": max_seconds,
         "mimeType": "video/mp4",
         "client": view_target == BridgeTarget::Client,
     });
+    let begins = event.map(|_| {
+        result["startedUnixMs"].take();
+        format!(
+            "It begins when that holds, within {waits} s. `rbx re` waits for it and the {max_seconds} s after it"
+        )
+    });
+    let notes = begins.into_iter().chain(left).collect::<Vec<_>>();
+    if !notes.is_empty() {
+        result["note"] = json!(notes.join(". "));
+    }
     match played {
         Some(Ok(mut played)) => {
             for key in ["actionUnixMs", "effect"] {
@@ -1988,7 +2112,21 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
         };
         slot.remove(index)
     };
-    active.stop.store(true, Ordering::Relaxed);
+    match (&active.event, &active.worker) {
+        (Some(_), Some(worker)) => {
+            while !worker.is_finished() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        _ => active.stop.store(true, Ordering::Relaxed),
+    }
+    let screen = (active.client.as_ref())
+        .filter(|(runtime, _)| bridge.is_connected(runtime))
+        .map(|(_, player)| {
+            let look = json!({ "ui": true });
+            let seen = looks::ask(bridge, BridgeTarget::Client, player.as_deref(), look);
+            looks::lines(&seen, None)
+        });
     let said = (active.said.take())
         .or_else(|| active.judge(bridge, request.action_ms.unwrap_or_default()));
     let mut result = match active.worker.take() {
@@ -2018,6 +2156,13 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
         }
         if let Some(wrong) = looks::told(bridge, wrong, true) {
             result["looksWrong"] = json!(wrong);
+        }
+    }
+    let screen = screen.and_then(|screen| looks::told(bridge, screen, false));
+    for line in screen.into_iter().flatten() {
+        match result["looksWrong"].as_array_mut() {
+            Some(lines) => lines.push(json!(line)),
+            None => result["looksWrong"] = json!([line]),
         }
     }
     Ok(result)
@@ -2151,6 +2296,8 @@ mod tests {
             audio: false,
             audio_pid: None,
             audio_tap: Cell::new(None),
+            ahead: 0.0,
+            event: None,
         }
     }
 
@@ -2260,9 +2407,11 @@ mod tests {
             fps: 60.0,
             started_unix_ms: 0,
             max_seconds: 10.0,
+            event: None,
             stop: AtomicBool::new(false).into(),
             worker: None,
             view: None,
+            client: None,
             said: None,
         };
         let finished = FinishedRecording {
@@ -2373,7 +2522,7 @@ mod tests {
             video,
             (None, None, None),
             |take| match take {
-                Take::Next => bail!("it takes another picture"),
+                Take::Early | Take::Next => bail!("it takes another picture"),
                 Take::Held => Ok(late
                     .next()
                     .map(|late| (drawn(*late as u8), at + Duration::from_millis(*late)))),
@@ -2466,9 +2615,11 @@ mod tests {
                 fps: 30.0,
                 started_unix_ms: 0,
                 max_seconds: 5.0,
+                event: None,
                 stop,
                 worker: Some(worker),
                 view: None,
+                client: None,
                 said: None,
             });
             let other = Path::new("another project");
@@ -2485,7 +2636,7 @@ mod tests {
                     output: bad_review.then(|| root.join("sheet.txt")),
                     ..Default::default()
                 };
-                super::super::recording_review::attach_review(&mut result, &selection);
+                super::super::recording_review::attach_review(&mut result, Some(&selection));
             }
             assert_eq!(result["width"], 64);
             assert_eq!(result["height"], 32);
@@ -2600,7 +2751,7 @@ mod tests {
         let temp = temp_path_for(&output);
         let options = RecordingOptions {
             fps: 30.0,
-            max_seconds: 0.4,
+            max_seconds: 30.0,
             audio: true,
             ..options(&output)
         };
@@ -2614,6 +2765,7 @@ mod tests {
         let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 17) % 255) as u8, x as u8, 200, 255]);
         let mut n = 0u32;
+        let stop = AtomicBool::new(false);
         let res = drive_recording(
             video,
             (Some(tap_rx), None, None),
@@ -2622,12 +2774,13 @@ mod tests {
                     Ok(None)
                 } else {
                     n += 1;
+                    stop.store(n >= 12, Ordering::Relaxed);
                     Ok(Some((frame(n), Instant::now())))
                 }
             },
             (frame(0), Instant::now()),
             &options,
-            (&AtomicBool::new(false), ready_tx, &temp),
+            (&stop, ready_tx, &temp),
         )?;
         assert!(output.is_file());
         assert!(res.frames > 1);

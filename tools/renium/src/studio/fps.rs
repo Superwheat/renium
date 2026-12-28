@@ -19,7 +19,7 @@ use crate::system::files::atomic_write_file;
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
-const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
+pub(crate) const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]
@@ -231,10 +231,7 @@ fn background_command() -> Result<Command> {
 
 fn validate_studio(pid: u32) -> Result<String> {
     #[cfg(windows)]
-    let studio = crate::studio::input::process_executable_path(pid)?
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(crate::studio::is_studio_program);
+    let studio = crate::studio::is_studio(&crate::studio::input::process_executable_path(pid)?);
     #[cfg(not(windows))]
     let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
     anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");

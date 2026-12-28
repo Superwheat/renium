@@ -362,6 +362,12 @@ pub(crate) fn configure(cli: &Cli) {
     }
 }
 
+/// For the helper in a Studio's Wine, whose log goes into that of Renium.
+#[cfg(windows)]
+pub(crate) fn log_everything() {
+    LOG_LEVEL.store(5, Ordering::Relaxed);
+}
+
 pub(crate) fn global_log_enabled(level: u8) -> bool {
     LOG_LEVEL.load(Ordering::Relaxed) >= level
 }
@@ -386,7 +392,10 @@ fn acts_on_a_terminal(ch: char) -> bool {
 }
 
 fn escaped(text: &str, kept: impl Fn(char) -> bool) -> Cow<'_, str> {
-    if !text.chars().any(|ch| acts_on_a_terminal(ch) && !kept(ch)) {
+    let printed = |all, byte: u8| all & (b' '..=b'~').contains(&byte);
+    if text.bytes().fold(true, printed)
+        || !text.chars().any(|ch| acts_on_a_terminal(ch) && !kept(ch))
+    {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());

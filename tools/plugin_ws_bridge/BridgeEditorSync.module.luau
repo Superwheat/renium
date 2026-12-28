@@ -86,7 +86,6 @@ local SESSION_TTL_SECONDS = 120
 local NATIVE_WRITE_SECONDS = 35
 local TRANSACTION_OUTCOME_TTL_SECONDS = 300
 local MAX_TRANSACTION_OUTCOMES = 64
-local REQUEST_LEASE_CANCELLATION_TTL_SECONDS = 120
 local MAX_RECONCILE_SESSIONS = 16
 local MAX_BINARY_IMPORT_SESSIONS = 4
 local BINARY_IMPORT_CHUNK_BYTES = 2097152
@@ -1851,7 +1850,6 @@ local function propertyValuesEqual(instance: Instance, name: string, current: an
 end
 
 BridgeEditorSync.decodeValue = decodeValue
-BridgeEditorSync.valuesEqual = valuesEqual
 
 local function readProperty(instance: Instance, propertyName: string): (boolean, any)
 	if instance == Workspace and propertyName == "CollisionGroupData" then
@@ -2729,19 +2727,20 @@ local function normalizedSource(source: string): string
 	return (string.gsub(string.gsub(source, "\r\n", "\n"), "\r", "\n"))
 end
 
-local function verifySourceWrite(instance: Instance, expectedSource: string)
+-- Whether a reader of the script finds it written.
+local function verifySourceWrite(instance: Instance, expectedSource: string): boolean
 	local okRead, appliedSource = readScriptSource(instance)
 	if not okRead then
 		error(`Failed to verify Source for {instance:GetFullName()}: {appliedSource}`)
 	end
 	if normalizedSource(appliedSource) == normalizedSource(expectedSource) then
-		return
+		return true
 	end
 	-- An editor tab restored on reopen can lag behind the property it shows;
 	-- the property is what the write targeted and what the place saves.
 	local okProperty, propertySource = BridgeScriptDocuments.readPropertySource(instance)
 	if okProperty and normalizedSource(propertySource) == normalizedSource(expectedSource) then
-		return
+		return false
 	end
 	error(
 		`Source verification failed for {instance:GetFullName()}: expected {#expectedSource} bytes, got {#appliedSource} bytes`
@@ -2759,10 +2758,10 @@ local function writeSourceIfChanged(
 	nextSource: string,
 	action: string,
 	ctx: { [string]: any }
-): boolean
+): (boolean, boolean)
 	local okRead, currentSource = readScriptSource(instance)
 	if okRead and normalizedSource(currentSource) == normalizedSource(nextSource) then
-		return false
+		return false, true
 	end
 
 	local okWrite, writeError = setSource(instance, nextSource, ctx)
@@ -2770,8 +2769,7 @@ local function writeSourceIfChanged(
 		error(`Failed to {action} Source for {instance:GetFullName()}: {writeError}`)
 	end
 	markLiveMutation(ctx, instance)
-	verifySourceWrite(instance, nextSource)
-	return true
+	return true, verifySourceWrite(instance, nextSource)
 end
 
 local function applySourceChange(
@@ -2839,10 +2837,14 @@ local function applySourceChange(
 	assertSourceContainer(instance, ctx)
 
 	local nextSource = tostring(change.source or "")
-	if writeSourceIfChanged(instance, nextSource, "write", ctx) then
+	local written, held = writeSourceIfChanged(instance, nextSource, "write", ctx)
+	if written then
 		stats.sourceUpdated += 1
 	else
 		stats.noops += 1
+	end
+	if held then
+		stats.sourcesHeld += 1
 	end
 end
 
@@ -6828,10 +6830,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	local api = {}
 	local cancellationGeneration = 0
 	local activeOperation = nil
-	local currentRequestLeaseByThread = {}
-	local cancelledLeaseAllowedByThread = {}
-	local activeRequestLeaseCounts = {}
-	local cancelledRequestLeases = {}
+	local currentRequestLeaseId, assertRequestLeaseActive = ctx.leases.current, ctx.leases.assertActive
 	local transactionOutcomes = BridgeConnection.createTransactionOutcomeStore(
 		TRANSACTION_OUTCOME_TTL_SECONDS,
 		MAX_TRANSACTION_OUTCOMES
@@ -6905,68 +6904,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			elapsedMs = (now - operation.startedAt) * 1000,
 			phaseMs = (now - operation.phaseStartedAt) * 1000,
 		}
-	end
-
-	local function pruneCancelledRequestLeases()
-		local now = os.clock()
-		for leaseId, expiresAt in pairs(cancelledRequestLeases) do
-			if expiresAt <= now then
-				cancelledRequestLeases[leaseId] = nil
-			end
-		end
-	end
-
-	local function currentRequestLeaseId(requestThread: thread?): string?
-		return currentRequestLeaseByThread[requestThread or coroutine.running()]
-	end
-
-	local function assertRequestLeaseActive(leaseId: string?)
-		pruneCancelledRequestLeases()
-		local thread = coroutine.running()
-		if
-			leaseId ~= nil
-			and cancelledRequestLeases[leaseId] ~= nil
-			and cancelledLeaseAllowedByThread[thread] ~= leaseId
-		then
-			error("Renium request lease was cancelled")
-		end
-	end
-
-	function api.assertCurrentRequestLeaseActive(requestThread: thread?)
-		assertRequestLeaseActive(currentRequestLeaseId(requestThread))
-	end
-
-	function api.withRequestLease(leaseId: string?, allowCancelled: boolean, operation, ...)
-		if leaseId ~= nil and (type(leaseId) ~= "string" or leaseId == "" or #leaseId > 128) then
-			error("Invalid request lease id")
-		end
-		local thread = coroutine.running()
-		local previousLeaseId = currentRequestLeaseByThread[thread]
-		local previousCancelledLease = cancelledLeaseAllowedByThread[thread]
-		local arguments = table.pack(...)
-		currentRequestLeaseByThread[thread] = leaseId
-		cancelledLeaseAllowedByThread[thread] = if allowCancelled and leaseId ~= nil then leaseId else nil
-		if leaseId ~= nil then
-			activeRequestLeaseCounts[leaseId] = (activeRequestLeaseCounts[leaseId] or 0) + 1
-		end
-		local results = table.pack(xpcall(function()
-			assertRequestLeaseActive(leaseId)
-			local operationResults = table.pack(operation(table.unpack(arguments, 1, arguments.n)))
-			if not allowCancelled then
-				assertRequestLeaseActive(leaseId)
-			end
-			return table.unpack(operationResults, 1, operationResults.n)
-		end, debug.traceback))
-		if leaseId ~= nil then
-			local remaining = activeRequestLeaseCounts[leaseId] - 1
-			activeRequestLeaseCounts[leaseId] = if remaining > 0 then remaining else nil
-		end
-		currentRequestLeaseByThread[thread] = previousLeaseId
-		cancelledLeaseAllowedByThread[thread] = previousCancelledLease
-		if not results[1] then
-			error(results[2], 0)
-		end
-		return table.unpack(results, 2, results.n)
 	end
 
 	local function transactionOutcomeOrNotFound(transactionId: string): { [string]: any }
@@ -7723,12 +7660,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return transactionOutcomeOrNotFound(transactionId)
 	end
 
-	function api.cancelRequestLease(leaseId: string): { [string]: any }
-		if leaseId == "" or #leaseId > 128 then
-			error("Invalid request lease id")
-		end
-		pruneCancelledRequestLeases()
-		cancelledRequestLeases[leaseId] = os.clock() + REQUEST_LEASE_CANCELLATION_TTL_SECONDS
+	function api.cancelRequestLease(leaseId: string)
 		for _, session in pairs(binaryExports) do
 			if type(session) == "table" and session.leaseId == leaseId then
 				session.cancelled = true
@@ -7750,10 +7682,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				session.cancelRequested = true
 			end
 		end
-		return {
-			ok = true,
-			active = (activeRequestLeaseCounts[leaseId] or 0) > 0,
-		}
 	end
 
 	function api.finishRequestLeaseCancellation(leaseId: string): { [string]: any }
@@ -11409,6 +11337,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			sourceCreated = 0,
 			sourceUpdated = 0,
 			sourceDeleted = 0,
+			sourcesHeld = 0,
 			instanceCreated = 0,
 			instanceReplaced = 0,
 			instanceDeleted = 0,
@@ -11865,7 +11794,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					and params.expectedTerrainDigest ~= ""
 				then params.expectedTerrainDigest
 				else nil
-			local initialNoYieldUntil: number? = if params.commit == true or expectedTerrainDigest ~= nil
+			local initialNoYieldUntil: number? = if params.commit ~= nil or expectedTerrainDigest ~= nil
 				then os.clock() + 0.50
 				else nil
 			session.bulkTrees = session.bulkTrees or {}
@@ -12437,7 +12366,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				stats.verified += verified
 			end
 
-			if (params.commit == true or expectedTerrainDigest ~= nil) and type(ctx.captureTerrainProof) == "function" then
+			if (params.commit ~= nil or expectedTerrainDigest ~= nil) and type(ctx.captureTerrainProof) == "function" then
 				local treeState = session.bulkTrees[serviceName]
 				local terrainNodeId = if treeState ~= nil then treeState.terrainNodeId else nil
 				local prevMutated = session.mutated
@@ -12721,6 +12650,22 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		stats.followers = TransactionState.followerCount(session)
 		ctx.updateStatus()
 		return stats
+	end
+
+	-- The bytes of a copy of each instance `places` name, without what stands
+	-- below it and named by its number.
+	function api.serializedCopies(places: { any }): string
+		local copies = {}
+		for index, instance in ipairs(NativeSerialization.chosenRoots(places)) do
+			local copy = Instance.fromExisting(instance)
+			copy.Name, copy.Archivable = tostring(index), true
+			copies[index] = copy
+		end
+		local payload = SerializationService:SerializeInstancesAsync(copies)
+		for _, copy in copies do
+			copy:Destroy()
+		end
+		return buffer.tostring(EncodingService:Base64Encode(payload))
 	end
 
 	function api.requestCancellation()

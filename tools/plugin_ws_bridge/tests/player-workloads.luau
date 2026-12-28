@@ -6,7 +6,7 @@ local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local State = Enum.HumanoidStateType
 local source = fs.readFile("tools/plugin_ws_bridge/BridgePlayer.module.luau")
 local clock, ping, workspace, floor
-local isLoaded, loaded, sampled
+local isLoaded, loaded, sampled, heartbeat
 
 local function signal()
 	local handlers = {}
@@ -94,8 +94,8 @@ function Fake:GetPivot()
 end
 
 local function client()
-	clock, ping = 0, 0.004
-	workspace = new("Workspace")
+	clock, ping, heartbeat = 0, 0.004, signal()
+	workspace = new("Workspace", nil, nil, { FallenPartsDestroyHeight = -500 })
 	function workspace:Raycast()
 		return if floor then { Instance = floor } else nil
 	end
@@ -112,6 +112,7 @@ local function client()
 						LocalPlayer = player,
 						RequestQueueSize = 7,
 						InstanceCount = 900,
+						Heartbeat = heartbeat,
 						FindFirstChildOfClass = function() return shown.replicator end,
 					}
 				end,
@@ -133,9 +134,14 @@ local function client()
 	local watcher = module.create(function() return shown.cover end, function() return 5000 + clock * 1000 end)
 	local function spawn(height)
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
-		local root = new("Part", character, "HumanoidRootPart", { Position = Vector3.new(0, 3, 0), Anchored = false })
+		local root = new("Part", character, "HumanoidRootPart", {
+			Position = Vector3.new(0, 3, 0),
+			Anchored = false,
+			AssemblyLinearVelocity = Vector3.zero,
+		})
 		new("Humanoid", character, "Humanoid", {
 			Died = signal(),
+			HealthChanged = signal(),
 			Health = 100,
 			MaxHealth = 100,
 			RootPart = root,
@@ -149,10 +155,11 @@ local function client()
 		player.CharacterAdded.fire(character)
 		return character, character:FindFirstChild("Humanoid")
 	end
-	local function ready(within, events, spawns)
+	local function ready(within, events, spawns, frame)
 		local waiting
 		while clock <= within do
-			clock += 1 / 60
+			clock += frame or 1 / 60
+			heartbeat.fire(frame or 1 / 60)
 			for at, event in events or {} do
 				if clock >= at then
 					events[at] = nil
@@ -183,6 +190,23 @@ do
 		end,
 	})
 	assert(after - landed < 2 / 60, `a small place waits for nothing but the landing, took {after - landed} s more`)
+	for within, waited in { [5] = 0.3, [0.1] = 0.1, [4] = 0.3 } do
+		local asked = client()
+		if within ~= 4 then
+			asked.spawn(0)
+		end
+		local told
+		local answer = coroutine.wrap(function()
+			told = asked.watcher.playerState({ within = within })
+		end)
+		answer()
+		while not told do
+			clock += 1 / 60
+			heartbeat.fire(1 / 60)
+			answer()
+		end
+		assert(clock >= waited and clock < waited + 2 / 60 and (told.waiting == nil) == (within == 5), `answered after {clock} s`)
+	end
 end
 
 do
@@ -221,6 +245,7 @@ do
 	assert(after > 0.89 and after < 0.94, `the last arrival decides, got {after}`)
 	for index = 1, 5 do
 		clock += 0.1
+		heartbeat.fire(0.1)
 		new("ScreenGui", game.player:FindFirstChild("PlayerGui"), "Notice")
 		game.player:SetAttribute("Loaded", index)
 		game.spawn(0)
@@ -264,12 +289,57 @@ do
 	assert(waiting == "has no character", "a character that Studio is about to spawn is waited for")
 	after = game.ready(10)
 	assert(after > 5 and after < 5.1, `a game that takes the character away is not waited for, took {after}`)
+	game = client()
+	after = game.ready(20, { [9] = function() game.spawn(0) end }, nil, 0.5)
+	assert(after > 9, `a slow computer's character is waited for, took {after}`)
+	game = client()
+	local character, humanoid = game.spawn(5)
+	character.position = Vector3.new(0, 50, 0)
+	after = game.ready(20, {
+		[2] = function() character.position = Vector3.new(0, 20, 0) end,
+		[3] = function() humanoid.FloorMaterial = Enum.Material.Plastic end,
+	}, nil, 0.8)
+	assert(after > 3, `a fall on a slow computer is waited for, took {after}`)
+end
+
+do
+	local game = client()
+	local told, look = {}, nil
+	game.watcher.tellTo({
+		add = function(_, entry) table.insert(told, entry.message) end,
+		beforeAnswers = function(act) look = act end,
+	})
+	local character, humanoid = game.spawn(5)
+	local root = character:FindFirstChild("HumanoidRootPart")
+	for _, health in { 100, 60, 80, 0 } do
+		humanoid.HealthChanged.fire(health)
+	end
+	look()
+	root.AssemblyLinearVelocity = Vector3.new(0, -60, 0)
+	look()
+	floor = nil
+	look()
+	look()
+	root.Position = Vector3.new(0, -498, 0)
+	humanoid.Died.fire()
+	game.spawn(0)
+	look()
+	root = game.player.Character:FindFirstChild("HumanoidRootPart")
+	root.Position = Vector3.new(1, 2.504, 3)
+	game.player.Character:FindFirstChild("Humanoid").Died.fire()
+	assert(table.concat(told, "|") == "Player1 was hurt: health 60/100"
+		.. "|Player1 falls at 0,3,0, and nothing is below"
+		.. "|Player1 fell out of the map and died"
+		.. "|Player1 died at 1,2.5,3", table.concat(told, "|"))
 end
 
 do
 	local game = client()
 	local character, humanoid = game.spawn(5)
 	clock = 1
+	for _ = 1, 60 do
+		heartbeat.fire(1 / 60)
+	end
 	local function waiting()
 		return game.watcher.playerState({}).waiting
 	end

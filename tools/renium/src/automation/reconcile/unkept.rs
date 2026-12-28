@@ -5,9 +5,11 @@
 //! Live Sync does not send it forever. A push that is asked for sends it again,
 //! and names it again unless Studio takes it.
 
+use super::common_state::PlacesTaken;
 use super::*;
 use crate::editor::types::PendingImportFields;
 use crate::rbx::encode::other_content_uri_name;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::held::resolve;
 use crate::snapshot::export::is_store_path;
@@ -200,6 +202,9 @@ impl Unkept {
     }
 }
 
+/// Reads the store at a path of a project.
+type ReadStore<'a> = &'a dyn Fn(&Path) -> Result<Option<FileBytes>>;
+
 /// The values a pair knows as not kept.
 #[derive(Clone)]
 pub(crate) struct Known {
@@ -228,6 +233,10 @@ impl Known {
         })
     }
 
+    pub(crate) fn has_any_in(&self, service: &str) -> bool {
+        (self.rows.iter()).any(|row| row.is_of(std::slice::from_ref(&service.to_string())))
+    }
+
     pub(crate) fn save(&self) -> Result<()> {
         if self.changed {
             atomic_write_file(&self.path, &serde_json::to_vec(&self.rows)?)?;
@@ -249,7 +258,7 @@ impl Known {
         let last_sync = self.path.with_extension("pull.rmp");
         let synced = std::cell::LazyCell::new(|| {
             let bytes = SyncedFiles::read(last_sync).ok()??.kept(path)?;
-            decoded_settings_document(Some(&SnapshotEntry::File(bytes))).ok()
+            decoded_settings_document(Some(&SnapshotEntry::file(bytes))).ok()
         });
         let (files, studio) = (files()?, studio()?);
         if files == studio {
@@ -258,10 +267,43 @@ impl Known {
             }
             return Ok(None);
         }
-        let files = decoded_settings_document(Some(&SnapshotEntry::File(files)))?;
-        let mut studio = decoded_settings_document(Some(&SnapshotEntry::File(studio)))?;
+        let files = decoded_settings_document(Some(&SnapshotEntry::file(files)))?;
+        let mut studio = decoded_settings_document(Some(&SnapshotEntry::file(studio)))?;
         let given = self.give(&target, (&files, &|| synced.as_ref()), &mut studio);
         given.then(|| encode_settings_bytecode(&studio)).transpose()
+    }
+
+    /// Forgets the references that Studio holds after all, to an instance it
+    /// has at another place than the files. `store` reads the store at a path
+    /// from the project at `root` and from Studio.
+    pub(crate) fn forget_followed(&mut self, root: &Path, store: [ReadStore<'_>; 2]) -> Result<()> {
+        if !self.rows.iter().any(|row| row.files["_type"] == "Ref") {
+            return Ok(());
+        }
+        let last = types::last_synced_files(&self.path.with_extension("pull.rmp"));
+        let Some(last) = last else {
+            return Ok(());
+        };
+        let mut apart = Vec::new();
+        for path in last.hashes.keys().filter(|path| is_store_path(path)) {
+            let [files, studio] = store;
+            if let (Some(was), Some(is)) = (files(path)?.or_else(|| last.kept(path)), studio(path)?)
+                && !same_structure_frame(&was, &is)
+            {
+                let [was, is] = [was, is].map(|store| SettingsBytecode::decode_structure(&store));
+                apart.push((root.join(path), [was?, is?]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        let count = self.rows.len();
+        self.rows.retain(|row| {
+            let mut there = Map::from_iter([(row.name.clone(), row.files.clone())]);
+            let followed = places.name_in_values(&mut there);
+            let holds = |held: &Value| followed && row.same(&there[&row.name], held);
+            !row.studio.as_ref().is_some_and(holds)
+        });
+        self.changed |= self.rows.len() < count;
+        Ok(())
     }
 
     /// What the store at `path` holds, where any of these is in it. The project
@@ -282,7 +324,10 @@ impl Known {
         files: impl FnOnce() -> Option<SnapshotEntry>,
         took: impl Fn(&Unkept, &[String]) -> bool,
     ) -> Result<()> {
-        let Some((target, files)) = self.known_target(path).zip(files()) else {
+        let Some(target) = self.known_target(path) else {
+            return Ok(());
+        };
+        let Some(files) = files() else {
             return Ok(());
         };
         let files = decoded_settings_document(Some(&files))?;
@@ -347,7 +392,7 @@ impl Known {
                 stored.set(stored.get() + 1);
                 Some(held)
             })?;
-            studio.extend(left.map(|store| (path.clone(), Some(SnapshotEntry::File(store)))));
+            studio.extend(left.map(|store| (path.clone(), Some(SnapshotEntry::file(store)))));
         }
         Ok(Some((studio, stored.get() == rows.count())))
     }
@@ -367,7 +412,7 @@ impl Known {
     pub(crate) fn forget_replaced(files: &SyncedFiles, stores: &[(PathBuf, String)]) -> Result<()> {
         let mut known = Self::read(files.unkept_path())?;
         for (path, _) in stores {
-            let synced = || files.kept(path).map(SnapshotEntry::File);
+            let synced = || files.kept(path).map(SnapshotEntry::file);
             known.forget(path, synced, |_, _| false)?;
         }
         known.save()
@@ -504,7 +549,7 @@ pub(super) fn leave_unsent(
                     && wanted.is_some_and(|wanted| !row.same(&wanted, held))
             })
         })?;
-        (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::File(bytes))));
+        (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::file(bytes))));
     }
     Ok(())
 }
@@ -521,14 +566,25 @@ pub(super) fn stand_in(
     if known.rows.is_empty() {
         return Ok(());
     }
+    let store = |side: &ProjectSnapshot, path: &Path| match side.entries.get(path) {
+        Some(SnapshotEntry::File(store)) => Ok(Some(store.clone())),
+        _ => Ok(None),
+    };
+    known.forget_followed(
+        root,
+        [&|path| store(files, path), &|path| store(studio, path)],
+    )?;
     for (path, held) in &mut studio.entries {
         let (Some(SnapshotEntry::File(wanted)), SnapshotEntry::File(bytes)) =
             (files.entries.get(path), &*held)
         else {
             continue;
         };
-        if let Some(bytes) = known.stand_in(path, || Ok(wanted.clone()), || Ok(bytes.clone()))? {
-            *held = SnapshotEntry::File(bytes);
+        if !is_store_path(path) {
+            continue;
+        }
+        if let Some(bytes) = known.stand_in(path, || Ok(wanted.to_vec()), || Ok(bytes.to_vec()))? {
+            *held = SnapshotEntry::file(bytes);
         }
     }
     known.save()
@@ -673,7 +729,7 @@ fn take(
     let bytes = encode_settings_bytecode(&held)?;
     observed
         .entries
-        .insert(path.to_path_buf(), SnapshotEntry::File(bytes));
+        .insert(path.to_path_buf(), SnapshotEntry::file(bytes));
     Ok(Some(unkept))
 }
 

@@ -359,6 +359,7 @@ impl Host {
             .command(pid)?
             .arg(wine.prefix.join(FOLDER).join(PROGRAM))
             .args([wire::COMMAND, &range])
+            .args(crate::app::profile::enabled().then_some(wire::LOGS))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

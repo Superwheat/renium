@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use super::file_edits::{digests_of, held_at_last_sync};
 use super::moves_across::names_to;
 use super::*;
@@ -8,8 +10,8 @@ use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
 use crate::editor::paths::{
-    infer_editor_source_path_spec_in_service, packed_link_enforcement, packed_link_scripts,
-    place_key, script_place, selected_editor_source_paths,
+    infer_editor_source_path_spec_in_service, named_source_path_spec, packed_link_enforcement,
+    packed_link_scripts, place_key, script_place, selected_editor_source_paths,
 };
 use crate::project::package_links::LinkEnforcement;
 use crate::project::storage;
@@ -19,7 +21,7 @@ use crate::settings::tree::{
 };
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
-    absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key, sha256_hex,
+    absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key,
 };
 
 /// Where an instance stands: the name `Folders` has for the folder of its
@@ -30,16 +32,31 @@ type Place = Vec<String>;
 /// its name, and one the project maps below a service by its path.
 struct Folders<'a> {
     root: &'a Path,
+    source: &'a Path,
     named: BTreeMap<String, PathBuf>,
     names: HashMap<String, String>,
+    /// What each folder asked for is in.
+    inside: RefCell<HashMap<PathBuf, Option<Inside>>>,
+}
+
+/// Where a folder is: how far above it the folder of a store is, itself or
+/// one it is in, the key that has in `Folders::names`, and how the script files
+/// in it are named.
+#[derive(Clone)]
+struct Inside {
+    levels: usize,
+    key: String,
+    naming: Arc<config::ProjectScriptNaming>,
 }
 
 impl<'a> Folders<'a> {
-    fn of(root: &'a Path, source: &Path) -> Result<Self> {
+    fn of(root: &'a Path, source: &'a Path) -> Result<Self> {
         let mut folders = Self {
             root,
+            source,
             named: BTreeMap::new(),
             names: HashMap::new(),
+            inside: RefCell::default(),
         };
         for folder in storage::service_directories(source)? {
             folders.add(&service_settings_path(&folder));
@@ -59,6 +76,7 @@ impl<'a> Folders<'a> {
             [] => storage::store_service_name(store)?,
             _ => path_key(&folder),
         };
+        self.inside.get_mut().clear();
         let name = self.names.entry(path_key(&folder)).or_insert(name);
         (self.named.entry(name.clone())).or_insert(folder);
         Some(name.clone())
@@ -67,22 +85,44 @@ impl<'a> Folders<'a> {
     fn script_files(&self) -> Vec<PathBuf> {
         let outer = self.named.values();
         let outer = outer.filter(|folder| self.above(folder).is_none());
-        crate::automation::tools::script_files_below(&outer.cloned().collect::<Vec<_>>())
+        let outer = outer.cloned().collect::<Vec<_>>();
+        crate::automation::tools::script_files_below(self.source, &outer)
+    }
+
+    /// Where the folder of `path` is.
+    fn inside(&self, path: &Path) -> Option<Inside> {
+        let folder = path.parent()?;
+        if let Some(found) = self.inside.borrow().get(folder) {
+            return found.clone();
+        }
+        let above = folder.ancestors().take_while(|above| *above != self.root);
+        let mut keys = above.map(path_key).enumerate();
+        let found = keys.find(|(_, key)| self.names.contains_key(key));
+        let found = found.map(|(levels, key)| Inside {
+            levels,
+            key,
+            naming: config::cached_script_naming(folder),
+        });
+        let mut inside = self.inside.borrow_mut();
+        inside.insert(folder.to_path_buf(), found.clone());
+        found
     }
 
     /// The innermost of the folders that `path` is in, and its name.
     fn above<'p>(&self, path: &'p Path) -> Option<(&'p Path, &String)> {
-        (path
-            .ancestors()
-            .skip(1)
-            .take_while(|above| *above != self.root))
-        .find_map(|above| Some((above, self.names.get(&path_key(above))?)))
+        let Inside { levels, key, .. } = self.inside(path)?;
+        Some((path.ancestors().nth(levels + 1)?, &self.names[&key]))
     }
 
     /// Where the script of the file at `path` stands.
     fn place(&self, path: &Path) -> Option<Place> {
-        let (folder, name) = self.above(path)?;
-        let spec = infer_editor_source_path_spec_in_service(folder, name, path)?;
+        let Inside {
+            levels,
+            key,
+            naming,
+        } = self.inside(path)?;
+        let (folder, name) = (path.ancestors().nth(levels + 1)?, &self.names[&key]);
+        let spec = named_source_path_spec(&naming, folder, name, path)?;
         let names = std::iter::once(name.clone()).chain(spec.parent_components);
         Some(names.chain([spec.instance_stem]).collect())
     }
@@ -329,27 +369,56 @@ pub(crate) fn place_script_files(
     Ok(gone)
 }
 
-/// `follow_moved_files` before a command edits a store, `settings_file` or
-/// another of its project: the edit would drop the instances whose files are
-/// gone.
-pub(crate) fn follow_moves_offline(settings_file: &Path) -> Result<()> {
-    let Some(loaded) = config::try_load_project(None, settings_file.parent())? else {
-        return Ok(());
+/// What `lock` takes for an edit of the store at `settings_file` or another
+/// of its project, after `follow_moved_files`: the edit would drop the
+/// instances whose files are gone. The files are looked at under the locks, so
+/// what was listed for that still stands for the edit. Where some may have
+/// moved the locks are given back first: what follows them takes its own.
+pub(crate) fn locked_in_line<T>(settings_file: &Path, lock: impl Fn() -> Result<T>) -> Result<T> {
+    let locked = lock()?;
+    let Some(files) = OutOfLine::of(settings_file)? else {
+        return Ok(locked);
     };
-    let source = absolutize_under(&loaded.root, &loaded.project.source_root);
-    let now = InLine::now(&loaded.root, &source)?;
-    if now.is_kept() {
-        IN_LINE.set(Some(now));
-        return Ok(());
+    drop(locked);
+    files.follow()?;
+    lock()
+}
+
+/// A project whose script files may have moved since the last command.
+struct OutOfLine {
+    root: PathBuf,
+    source: PathBuf,
+    now: InLine,
+}
+
+impl OutOfLine {
+    /// None where the files stand as the last command left them, and where the
+    /// project was never synced.
+    fn of(settings_file: &Path) -> Result<Option<Self>> {
+        let Some(loaded) = config::try_load_project(None, settings_file.parent())? else {
+            return Ok(None);
+        };
+        let source = absolutize_under(&loaded.root, &loaded.project.source_root);
+        let now = InLine::now(&loaded.root, &source)?;
+        if now.is_kept() {
+            IN_LINE.set(Some(now));
+            return Ok(None);
+        }
+        let root = loaded.root;
+        Ok(latest_record(&root).map(|_| Self { root, source, now }))
     }
-    if let Some(synced) = latest_sync(&loaded.root)? {
-        IN_LINE.set(Some(now.clone()));
+
+    fn follow(self) -> Result<()> {
+        let Some(synced) = latest_sync(&self.root)? else {
+            return Ok(());
+        };
+        IN_LINE.set(Some(self.now.clone()));
         // What the running command sends is all that its own entry holds.
         let _command = crate::app::context::run_as("mv");
-        follow_moves((&loaded.root, &source), &synced, None, Reach::Moves)?;
-        IN_LINE.take().unwrap_or(now).keep();
+        follow_moves((&self.root, &self.source), &synced, None, Reach::Moves)?;
+        IN_LINE.take().unwrap_or(self.now).keep();
+        Ok(())
     }
-    Ok(())
 }
 
 /// The script files and the stores of a project after a check for moved
@@ -368,8 +437,8 @@ thread_local! {
 
 impl InLine {
     fn now(root: &Path, source: &Path) -> Result<Self> {
-        let root = absolutize_for_daemon(root);
-        let folders = Folders::of(&root, &absolutize_for_daemon(source))?;
+        let [root, source] = [root, source].map(absolutize_for_daemon);
+        let folders = Folders::of(&root, &source)?;
         let scripts = folders.script_files();
         let mut now = Self {
             state: root.join(".renium").join(RECORD_DIR).join("in-line"),
@@ -449,7 +518,7 @@ fn follow_all_moves(
     loop {
         looks += 1;
         match follow_as_found(folders, synced, bridge, reach, (&mut followed, gone)) {
-            Err(error) if looks < 20 && error.is::<FileIsBack>() => {}
+            Err(error) if looks < 20 && error.is::<FileIsBack>() => list_again(),
             Err(error) => return Err(error),
             Ok(apart) => {
                 // One that is there again is back, or another script took its name.
@@ -460,6 +529,7 @@ fn follow_all_moves(
                     return Ok((followed, apart));
                 }
                 back = there;
+                list_again();
             }
         }
     }
@@ -484,6 +554,7 @@ fn follow_as_found(
         refuse_twins(root, files.iter().filter(|path| new(path)))?;
     }
     if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
+        list_again();
         files = folders.script_files();
     }
     let missing = |files: &[PathBuf]| {
@@ -495,17 +566,19 @@ fn follow_as_found(
     let mut gone = missing(&files);
     let paths = gone.iter().map(|(path, _)| path);
     if still_gone(root, paths.collect()).len() < gone.len() {
+        list_again();
         files = folders.script_files();
         gone = missing(&files);
     }
     // A store that gives a script another place than the last sync did, such
     // as after a move no sync has sent.
+    let hashing = crate::app::profile::span("stores hashed");
     let mut edited = folders.named.keys().cloned().collect::<BTreeSet<_>>();
     let mut changed = (edited.iter())
         .filter(|folder| {
             let store = folders.store(folder);
             let last = (store.strip_prefix(root).ok()).and_then(|path| synced.hashes.get(path));
-            fs::read(&store).is_ok_and(|bytes| Some(&sha256_hex(&bytes)) != last)
+            contents::sha256(&store).is_ok_and(|(now, _)| Some(&now) != last)
         })
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -514,13 +587,14 @@ fn follow_as_found(
             .filter(|folder| {
                 let store = folders.store(folder);
                 let last = (store.strip_prefix(root).ok()).and_then(|path| synced.kept(path));
-                !(last.zip(fs::read(&store).ok())).is_some_and(|(last, now)| {
+                !(last.zip(contents::read(&store).ok())).is_some_and(|(last, now)| {
                     crate::settings::bytecode::blocks::same_structure_frame(&last, &now)
                 })
             })
             .cloned()
             .collect();
     }
+    drop(hashing);
     let apart = !edited.is_empty();
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = some_gone && some_new;
@@ -836,7 +910,7 @@ pub(super) fn join_forms<'a>(
             continue;
         }
         let unedited = |file: &Path| -> Result<bool> {
-            let held = SnapshotEntry::File(fs::read(file)?);
+            let held = SnapshotEntry::file(fs::read(file)?);
             Ok(held_at_last_sync(synced, place, Some(&held)))
         };
         if unedited(&form)? {
@@ -1443,16 +1517,20 @@ impl Stores<'_> {
             let Some(at) = self.folders.place(path) else {
                 continue;
             };
-            self.files.insert(place_key(&at));
+            let key = place_key(&at);
+            self.files.insert(key.clone());
             let synced = self.is_synced(path);
             let synced_as = || other_file_form(path).is_some_and(|other| self.is_synced(&other));
             if self.away.contains(&at[0]) && (synced || synced_as()) {
                 continue;
             }
+            if synced && !edited.contains(&at[0]) {
+                places.insert(key, path);
+                continue;
+            }
             let store = self.store(&at[0])?;
             let row = store.at(&at);
-            let script = row.is_some_and(|row| store.is_script(row));
-            if (!synced || edited.contains(&at[0])) && !script {
+            if !row.is_some_and(|row| store.is_script(row)) {
                 let new = if row.is_some() {
                     &mut over_folders
                 } else {
@@ -1463,7 +1541,7 @@ impl Stores<'_> {
                     at,
                 });
             } else {
-                places.insert(place_key(&at), path);
+                places.insert(key, path);
             }
         }
         let mut left = Vec::new();
@@ -1659,7 +1737,10 @@ impl Stores<'_> {
             known.extend(texts.filter_map(|(script, text)| text.map(|_| script)));
         }
         paired.by_name();
-        paired.by_folder_left(&known);
+        // It can have gone to a service whose files are away as well.
+        if self.away.is_empty() {
+            paired.by_folder_left(&known);
+        }
         Ok(paired)
     }
 
@@ -1868,7 +1949,7 @@ impl Stores<'_> {
         let Some(kept) = kept.transpose()?.and_then(|path| self.synced.kept(path)) else {
             return Ok(());
         };
-        let last = settings_document(Some(&SnapshotEntry::File(kept)))?;
+        let last = settings_document(Some(&SnapshotEntry::file(kept)))?;
         let mut rows = (document.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.clone(), row))
             .collect();
@@ -1966,6 +2047,15 @@ impl Stores<'_> {
                 if std::iter::successors(above(row), above).any(|row| rows.contains_key(&row)) {
                     continue;
                 }
+                // The folder moved with the one above it, which stays for what
+                // it is itself.
+                if let Some(above) = folder.parent().filter(|above| folders.contains(*above)) {
+                    let above = names_of(above.strip_prefix(self.root)?);
+                    let mut moved = self.followed.iter().filter(|moved| moved.from != moved.to);
+                    if moved.any(|moved| stands_in(&moved.from, &above)) {
+                        continue;
+                    }
+                }
                 ops.push(json!({ "op": "remove", "service": name, "path": store.id(*row) }));
                 let at = names_of(folder.strip_prefix(self.root)?);
                 self.followed.push(Followed {
@@ -1989,8 +2079,7 @@ impl Stores<'_> {
         let below = format!("{}\0", place_key(place));
         let mut moved = self.went.iter();
         let folder = folder.strip_prefix(self.root)?;
-        let files = self.synced.hashes.range(folder.to_path_buf()..);
-        let mut files = files.take_while(|(path, _)| path.starts_with(folder));
+        let mut files = self.synced.hashes.at_and_below(folder);
         Ok(moved.any(|[from, _]| place_key(from).starts_with(&below))
             || files.any(|(path, _)| {
                 !is_source_path(path) && !is_store_path(path) && !config::only_gives_values(path)
@@ -2084,6 +2173,7 @@ impl Stores<'_> {
             if holds {
                 fs::create_dir_all(form.parent().context("A script file has a folder")?)?;
             }
+            list_again();
             fs::rename(path, &form)?;
             if !holds {
                 let _ = fs::remove_dir(path.parent().context("A script file has a folder")?);
@@ -2134,7 +2224,7 @@ impl Stores<'_> {
                 continue;
             };
             let id = store.id(row).to_string();
-            let step = match self.moved_folder(row, (&from, &moving.to))? {
+            let step = match self.moved_folder(row, [&moving.at, &from, &moving.to])? {
                 Some(folder) => folder,
                 None => Step {
                     id,
@@ -2149,12 +2239,12 @@ impl Stores<'_> {
         // A folder goes where most of its scripts went, and one folder there.
         let mut ways = ways.into_values().collect::<Vec<_>>();
         ways.sort_by_key(|(scripts, _)| std::cmp::Reverse(*scripts));
-        let (mut from, mut to) = (HashSet::new(), HashSet::new());
+        let (mut leaving, mut to) = (HashSet::new(), HashSet::new());
         let mut steps = ways.into_iter().map(|(_, step)| step).collect::<Vec<_>>();
         steps.retain(|step| {
             let ends = (place_key(&step.from), place_key(&step.to));
-            !from.contains(&ends.0) && !to.contains(&ends.1) && {
-                from.insert(ends.0);
+            !leaving.contains(&ends.0) && !to.contains(&ends.1) && {
+                leaving.insert(ends.0);
                 to.insert(ends.1)
             }
         });
@@ -2166,8 +2256,13 @@ impl Stores<'_> {
         let from = from.collect::<HashSet<_>>();
         steps.retain(|step| !below(&step.from, &from));
         // What goes below a place that another leaves waits until it has left.
-        if steps.iter().any(|step| !below(&step.to, &from)) {
-            steps.retain(|step| !below(&step.to, &from));
+        let waits = |step: &Step| {
+            let own = place_key(&step.from);
+            let mut above = (1..step.to.len()).map(|end| place_key(&step.to[..end]));
+            above.any(|place| place != own && leaving.contains(&place))
+        };
+        if !steps.iter().all(waits) {
+            steps.retain(|step| !waits(step));
         }
         self.apply(steps, tried)
     }
@@ -2205,12 +2300,21 @@ impl Stores<'_> {
 
     /// The highest folder above the script at `row` that went as a whole:
     /// its directory is gone, nothing stands at its new place, where no script
-    /// has its file either, and the names below are the same.
-    fn moved_folder(&mut self, row: usize, (from, to): (&Place, &Place)) -> Result<Option<Step>> {
+    /// has its file either, and the names below are the same. Where the script
+    /// `was` by its file counts too: what is above it may have moved without its
+    /// directory.
+    fn moved_folder(&mut self, row: usize, [was, from, to]: [&Place; 3]) -> Result<Option<Step>> {
         let most = same_ends(from, to).0.min(from.len().min(to.len()) - 2);
+        let along = same_ends(was, from).0.min(was.len() - 2);
         for levels in (1..=most).rev() {
             let (from, to) = (&from[..from.len() - levels], &to[..to.len() - levels]);
-            if self.folders.path(from).is_dir()
+            let stayed = levels <= along && {
+                let old = &was[..was.len() - levels];
+                place_key(old) != place_key(to)
+                    && (self.folders.path(old).is_dir() || stands_in(was, &to.to_vec()))
+            };
+            if stayed
+                || self.folders.path(from).is_dir()
                 || self.files.contains(&place_key(to))
                 || self.store(&to[0])?.at(to).is_some()
             {
@@ -2316,6 +2420,7 @@ impl Stores<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::files::sha256_hex;
     use crate::tests::support::{project_dir, settings_instance};
 
     #[test]
@@ -2333,7 +2438,7 @@ mod tests {
         crate::system::files::atomic_write_file(&file, b"return 1")?;
         let place = PathBuf::from("src/ReplicatedStorage/Box/Shop.luau");
         let synced = SyncedFiles {
-            hashes: Arc::new(BTreeMap::from([(place.clone(), sha256_hex(b"return 1"))])),
+            hashes: Arc::new(PathMap::from([(place.clone(), sha256_hex(b"return 1"))])),
             ..Default::default()
         };
         follow_moves((&root, &source), &synced, None, Reach::Moves)?;
@@ -2425,7 +2530,7 @@ mod tests {
             ("Plain", "src/shared/Plain2.luau"),
             ("Old/One", "src/shared/old/One.luau"),
         ];
-        let mut hashes = BTreeMap::new();
+        let mut hashes = PathMap::new();
         for (stood, now) in files {
             let text = format!("return '{stood}'");
             write(now, &text)?;
@@ -2588,7 +2693,7 @@ mod tests {
             }
             write_store(&store, &document)?;
             let held = [("Q_2", "Q2"), ("Q_4", "Q4"), ("D/A", "A"), ("D_2/B", "B")];
-            let mut hashes = BTreeMap::new();
+            let mut hashes = PathMap::new();
             for (file, id) in held.into_iter().chain([("Q", "Q1"), ("Q_3", "Q3")]) {
                 let file = PathBuf::from(format!("{service}/{file}.luau"));
                 if !["Q1", "Q3"].contains(&id) {
@@ -2741,6 +2846,74 @@ mod tests {
             left.sort_unstable();
             assert_eq!(held, left);
             fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    /// What the store holds below ReplicatedStorage once the scripts of `rows`,
+    /// which stood in `files`, stand where the second of each says.
+    fn after_moves(rows: &[(&str, &str, usize)], files: &[[&str; 2]]) -> Result<Vec<String>> {
+        let root = project_dir("where-scripts-go");
+        let folder = root.join("src/ReplicatedStorage");
+        let store = service_settings_path(&folder);
+        let mut document = new_store_document(&store, "ReplicatedStorage")?;
+        (document.instances).extend(
+            rows.iter().map(|(name, class, parent)| {
+                settings_instance(*name, *name, *class, Some(*parent))
+            }),
+        );
+        write_store(&store, &document)?;
+        let mut hashes = PathMap::new();
+        for [stood, stands] in files {
+            let text = format!("return '{stood}'");
+            let now = folder.join(format!("{stands}.luau"));
+            crate::system::files::atomic_write_file(&now, text.as_bytes())?;
+            let stood = format!("src/ReplicatedStorage/{stood}.luau").into();
+            hashes.insert(stood, sha256_hex(text.as_bytes()));
+        }
+        let synced = SyncedFiles {
+            hashes: Arc::new(hashes),
+            ..Default::default()
+        };
+        follow_moves((&root, &root.join("src")), &synced, None, Reach::Whole)?;
+        let document = SettingsBytecode::read_file(&store)?;
+        let mut held = (1..document.instances.len())
+            .map(|row| {
+                let id = &document.instances[row].settings_id;
+                format!("{}: {id}", names_to(&document, row)[1..].join("/"))
+            })
+            .collect::<Vec<_>>();
+        held.sort();
+        fs::remove_dir_all(root)?;
+        Ok(held)
+    }
+
+    #[test]
+    fn a_script_waits_for_the_one_that_leaves_its_new_folder() -> Result<()> {
+        let rows = [
+            ("Box", "Folder", 0),
+            ("Inner", "ModuleScript", 1),
+            ("Tool", "ModuleScript", 0),
+            ("Sword", "ModuleScript", 0),
+        ];
+        for (folder, main) in [("Case", "Case/Main"), ("Box", "Tool/Main")] {
+            let inner = format!("{folder}/Inner");
+            let files = [
+                ["Box/Inner", &inner],
+                ["Tool", main],
+                ["Sword", "Tool/Sword"],
+            ];
+            let mut held = after_moves(&rows, &files)?;
+            let new = held.iter().position(|row| row.starts_with("Tool: "));
+            held.remove(new.context("the new folder")?);
+            let mut stand = [
+                format!("{inner}: Inner"),
+                format!("{main}: Tool"),
+                format!("{folder}: Box"),
+                "Tool/Sword: Sword".into(),
+            ];
+            stand.sort();
+            assert_eq!(held, stand);
         }
         Ok(())
     }

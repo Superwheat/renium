@@ -1,9 +1,22 @@
 use super::*;
-use std::path::PathBuf;
-
 use mp4::{AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
 use openh264::encoder::{Encoder, EncoderConfig, IntraFramePeriod, Profile};
 use openh264::formats::{RgbSliceU8, YUVBuffer};
+
+fn review(
+    video: &Path,
+    page: Option<u32>,
+    frame: Option<u32>,
+    output: Option<PathBuf>,
+) -> Result<Value> {
+    let selection = ReviewSelection {
+        page,
+        frame,
+        output,
+        ..Default::default()
+    };
+    super::review(&[video], &selection, Tell::Pictures)
+}
 
 struct Fixture(PathBuf);
 
@@ -201,7 +214,11 @@ fn recording_review_reads_a_stream_whose_pictures_arrive_one_sample_late() {
         assert!(lit(&result["path"], inside), "frame {frame}");
         assert!(!lit(&result["path"], outside), "frame {frame}");
     }
-    let sheet = review_selected(&video, None, None, None, &[6, 7, 12], &[]).unwrap();
+    let picked = ReviewSelection {
+        frames: vec![6, 7, 12],
+        ..Default::default()
+    };
+    let sheet = super::review(&[&video], &picked, Tell::Pictures).unwrap();
     let frames = sheet["frames"].as_array().unwrap();
     assert_eq!(
         frames
@@ -242,4 +259,108 @@ fn recording_review_refuses_a_trimmed_video_and_rounds_frame_times() {
     assert_eq!(milliseconds(2, 3), Some(667));
     assert_eq!(milliseconds(989, 29_970), Some(33));
     assert_eq!(milliseconds(u64::MAX, 1), None);
+}
+
+fn selected(videos: &[&Path], selection: &ReviewSelection) -> Value {
+    super::review(videos, selection, Tell::Pictures).unwrap()
+}
+
+fn numbers(value: &Value) -> Vec<u64> {
+    let items = value.as_array().unwrap().iter();
+    items.map(|item| item.as_u64().unwrap()).collect()
+}
+
+#[test]
+fn films_stand_side_by_side_with_a_row_for_each_moment() {
+    let fixture = Fixture::new();
+    let long = fixture.0.join("long.mp4");
+    fs::rename(fixture.video(29), &long).unwrap();
+    let short = fixture.video(9);
+    let compared = selected(&[&long, &short], &ReviewSelection::default());
+    assert_eq!(compared["mode"], "compare");
+    assert_eq!(compared["columns"].as_array().unwrap().len(), 2);
+    let rows = numbers(&compared["rowsMs"]);
+    assert_eq!((rows.len(), rows[0]), (4, 0));
+    assert!(rows[3] <= 1100, "both films show {rows:?}");
+    let at = ReviewSelection {
+        at_ms: vec![100, 0],
+        ..Default::default()
+    };
+    let picked = selected(&[&long, &short], &at);
+    assert_eq!(
+        numbers(&picked["rowsMs"]),
+        [83, 0],
+        "in the order asked for"
+    );
+    let (info, pixels) = png_pixels(Path::new(picked["path"].as_str().unwrap()));
+    let row = info.height as usize / 2;
+    let shown = |x: usize, y: usize| pixels[(y * info.width as usize + x) * 3];
+    let half = info.width as usize / 2;
+    assert!(shown(9, 9) < 60 && shown(half + 9, 9) < 60, "blue in both");
+    assert!(shown(9, row + 9) > 190 && shown(half + 9, row + 9) > 190);
+}
+
+#[test]
+fn a_part_and_many_moments_are_shown() {
+    let fixture = Fixture::new();
+    let video = fixture.video(29);
+    let corner = ReviewSelection {
+        frame: Some(1),
+        crop: Some("0.5,0.5,0.5,0.5".into()),
+        ..Default::default()
+    };
+    let corner = selected(&[&video], &corner);
+    let (info, _) = png_pixels(Path::new(corner["path"].as_str().unwrap()));
+    assert_eq!((info.width, info.height), (32, 24));
+    let many = ReviewSelection {
+        frames: (1..=20).collect(),
+        ..Default::default()
+    };
+    let many = selected(&[&video], &many);
+    assert_eq!(many["frames"].as_array().unwrap().len(), 20);
+    assert_eq!(many["more"].as_array().unwrap().len(), 1);
+    assert!(Path::new(many["more"][0].as_str().unwrap()).exists());
+}
+
+#[test]
+fn what_a_film_knows_is_told_and_shown_with_it() {
+    use crate::studio::automation::recording_jumps::Jumps;
+    let fixture = Fixture::new();
+    let video = fixture.video(29);
+    let plain = fs::read(&video).unwrap();
+    assert_eq!(Notes::of(&video), None);
+    let mut jumps = Jumps::default();
+    for step in 0..60u64 {
+        let ground = 40 + (step / 4) as u8;
+        let mut luma = vec![ground; 640 * 360];
+        if step == 20 {
+            for row in luma.chunks_exact_mut(640).skip(100).take(120) {
+                row[200..400].fill(220);
+            }
+        }
+        jumps.see(&luma, (640, 360), step);
+    }
+    let notes = Notes {
+        server_time: 1000.5,
+        jumps: jumps.end(),
+    };
+    assert_eq!(notes.jumps.len(), 1);
+    notes.add_to(&video).unwrap();
+    assert_eq!(json!(Notes::of(&video)), json!(notes));
+    assert!(fs::read(&video).unwrap().starts_with(&plain));
+    let told = selected(&[&video], &ReviewSelection::default());
+    let lines = told["jumps"].as_array().unwrap();
+    let line = lines[0].as_str().unwrap();
+    assert!(
+        line.starts_with("#21 ") && line.contains("for one frame"),
+        "{line}"
+    );
+    assert!(Path::new(told["jumpsPicture"].as_str().unwrap()).exists());
+    let at = |at| ReviewSelection {
+        at_game: vec![at],
+        ..Default::default()
+    };
+    assert_eq!(selected(&[&video], &at(1000.6))["frames"][0]["frame"], 2);
+    let gone = super::review(&[&video], &at(999.0), Tell::Pictures).unwrap_err();
+    assert!(gone.to_string().contains("is not in this film"), "{gone}");
 }

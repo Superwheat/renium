@@ -269,10 +269,10 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
     let snapshot = |document: &SettingsBytecode, edited: bool| {
         let stored = |document: &SettingsBytecode| {
             in_blocks(document, BLOCK_ROWS[blocks])
-                .map(SnapshotEntry::File)
+                .map(SnapshotEntry::file)
                 .map_err(|error| format!("{error:#}"))
         };
-        let mut entries = BTreeMap::from([(store.clone(), stored(document)?)]);
+        let mut entries = PathMap::from([(store.clone(), stored(document)?)]);
         if beside.is_some() {
             entries.insert(other.clone(), stored(&other_store(edited))?);
         }
@@ -280,14 +280,14 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
             if let Some(text) = if edited { files } else { earlier } {
                 entries.insert(
                     store.with_file_name(name),
-                    SnapshotEntry::File(text.clone().into_bytes()),
+                    SnapshotEntry::file(text.clone().into_bytes()),
                 );
             }
         }
         if another_file {
             entries.insert(
                 store.with_file_name("notes.txt"),
-                SnapshotEntry::File(vec![u8::from(edited)]),
+                SnapshotEntry::file(vec![u8::from(edited)]),
             );
         }
         Ok::<_, String>(ProjectSnapshot { entries })

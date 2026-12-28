@@ -170,6 +170,20 @@ fn free_names(code: &str) -> Vec<String> {
     found.unwrap_or_default()
 }
 
+/// The numbers of the players a condition or chunk names: 2 for `p2`.
+pub(super) fn numbered_players(luau: &str) -> impl Iterator<Item = u32> {
+    let names = [free_names(luau), free_names(&format!("return {luau}"))];
+    names
+        .into_iter()
+        .flatten()
+        .filter_map(|name| numbered(&name))
+}
+
+fn numbered(name: &str) -> Option<u32> {
+    let number = name.strip_prefix('p')?;
+    (number.len() == 1).then(|| number.parse().ok()).flatten()
+}
+
 /// Asks the plugin to declare the names the chunk of `request` uses without
 /// declaring them, and tells it who `me` is on the server when that is not the
 /// first player, and which saves the game has touched when one of the names is
@@ -343,9 +357,16 @@ impl<'a> Explainer<'a> {
             result["ok"] = json!(false);
             result["error"] = json!(failed);
         }
-        if !self.unnamed.is_empty() {
-            let said = self.unnamed.iter().map(|name| self.unnamed_said(name).0);
-            result["note"] = json!(said.collect::<Vec<_>>().join("; "));
+        let results = result["results"].to_string();
+        let is_told = |name: &&Value| {
+            let returned = name["returned"].as_str();
+            returned.is_some_and(|returned| results.contains(returned))
+        };
+        let untold = self.unnamed.iter().filter(|name| !is_told(name));
+        let said = untold.map(|name| self.unnamed_said(name).0);
+        let said = said.collect::<Vec<_>>();
+        if !said.is_empty() {
+            result["note"] = json!(said.join("; "));
         }
     }
 
@@ -466,7 +487,8 @@ impl<'a> Explainer<'a> {
     fn unnamed_said(&self, unnamed: &Value) -> (String, bool) {
         let name = unnamed["name"].as_str().unwrap_or_default();
         if let Some(why) = unnamed["why"].as_str() {
-            return (format!("`{name}` {why}"), unnamed["lasting"] == true);
+            let lasting = unnamed["lasting"] == true || numbered(name) > Some(1) && self.alone();
+            return (format!("`{name}` {why}"), lasting);
         }
         let place = find_modules(self.bridge, name, None).unwrap_or_default();
         let Some(path) = place["paths"][0].as_str() else {
@@ -492,6 +514,17 @@ impl<'a> Explainer<'a> {
                 true,
             ),
         }
+    }
+
+    /// Whether this is ordinary Play, which no second player can join.
+    fn alone(&self) -> bool {
+        let edit = self
+            .bridge
+            .runtime_pin_for_selector(BridgeTarget::Edit, None);
+        let launched = edit
+            .ok()
+            .and_then(|edit| sessions::launched_as(&edit.runtime_id));
+        launched.is_some_and(|(plan, _)| plan == PlayLaunchPlan::Play)
     }
 
     /// Why a condition can never hold, when it cannot: a name nothing has, or

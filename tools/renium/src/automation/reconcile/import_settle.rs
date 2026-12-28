@@ -763,10 +763,7 @@ fn publish_checked(
     if let Some(vs) = stage.virtual_scripts() {
         for (rel, state) in vs.staged_entries.lock_recover().iter() {
             if matches!(state, crate::snapshot::export::PublishEntryState::Directory) {
-                staged
-                    .entries
-                    .entry(rel.clone())
-                    .or_insert(SnapshotEntry::Directory);
+                (staged.entries).or_insert(rel.clone(), SnapshotEntry::Directory);
             }
         }
         for rel in vs.skipped_paths.lock_recover().iter() {
@@ -788,12 +785,8 @@ fn publish_checked(
     };
     let container = stage.container().to_path_buf();
     let written = std::cell::Cell::new(false);
-    let (published, _) = crate::snapshot::export::finish_export_publication(
-        Some(stage),
-        root,
-        false,
-        None,
-        || {
+    let published =
+        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, || {
             stable()?;
             #[cfg(test)]
             crate::snapshot::export::publication_step(
@@ -807,24 +800,24 @@ fn publish_checked(
                 journal.record.container = Some(container);
                 Ok(())
             })
-        },
-        || {
+        })
+        .and_then(|published| {
             written.set(true);
-            stable()
-        },
-    )
-    .map_err(|error| {
-        let newer = error.is::<NewerProjectFiles>()
-            || error.is::<crate::snapshot::export::ProjectFilesChanged>();
-        if newer {
-            NewerProjectFiles {
-                written: written.get(),
+            stable()?;
+            Ok(published)
+        })
+        .map_err(|error| {
+            let newer = error.is::<NewerProjectFiles>()
+                || error.is::<crate::snapshot::export::ProjectFilesChanged>();
+            if newer {
+                NewerProjectFiles {
+                    written: written.get(),
+                }
+                .into()
+            } else {
+                error
             }
-            .into()
-        } else {
-            error
-        }
-    })?;
+        })?;
     let expected_snapshot = ProjectSnapshot {
         entries: accepted_files()
             .map(|(path, entry)| (path.clone(), entry.clone()))
@@ -1393,13 +1386,12 @@ mod tests {
         let context = context(&root);
         let expected = begin_test(&context)?;
         let mut published = expected.clone();
-        published.entries.insert(
-            "src/A.luau".into(),
-            SnapshotEntry::File(b"accepted".to_vec()),
-        );
         published
             .entries
-            .insert("src/B.luau".into(), SnapshotEntry::File(b"new".to_vec()));
+            .insert("src/A.luau".into(), SnapshotEntry::file(b"accepted"));
+        published
+            .entries
+            .insert("src/B.luau".into(), SnapshotEntry::file(b"new"));
         accepted(published.entries.iter())?;
         fs::write(root.join("src/A.luau"), "accepted")?;
         ensure_original_or_accepted_files(&root, &["src".into()])?;
@@ -1601,7 +1593,7 @@ mod tests {
     const SAVED: &str = "saved while down";
     const SAVED_BEFORE: &str = "saved before the kill";
 
-    type Tree = BTreeMap<PathBuf, String>;
+    type Tree = PathMap<String>;
 
     fn tree(files: &[(&str, &str)]) -> Tree {
         files
@@ -1691,7 +1683,7 @@ mod tests {
         let mut before = expected.clone();
         before.entries.insert(
             "src/Workspace/Replaced.luau".into(),
-            SnapshotEntry::File(b"before the push".to_vec()),
+            SnapshotEntry::file(b"before the push"),
         );
         let verification_paths = expected.entries.keys().cloned().collect::<HashSet<_>>();
         let history = history::SyncHistory::begin(

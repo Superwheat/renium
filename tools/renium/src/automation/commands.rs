@@ -9,16 +9,18 @@ use serde_json::{Map, Value, json};
 
 use super::presence::STUDIO_CONNECT_WAIT;
 use super::tools::{ScriptMapping, has_script_extension, resolve_read_target};
-use super::{client, op};
+use super::{Failure, client, op};
 use crate::app;
 use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
 use crate::project::config;
+use crate::studio::automation::recording_review::{Tell, review};
 use crate::studio::headless::Session;
 use crate::studio::renium::Kind;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
+use crate::system::picture::shares;
 
 const STATUS_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -259,6 +261,12 @@ pub(crate) struct InputArgs {
         help = "Record input and return a contact sheet at the requested offsets"
     )]
     frames_ms: Option<String>,
+    #[arg(
+        long,
+        value_name = "X,Y,WIDTH,HEIGHT",
+        help = "Show only this part of the frames, as large as fits: in pixels, in those of a smaller copy (100,50,300,200@1148), or as shares (0.25,0,0.5,1)"
+    )]
+    crop: Option<String>,
     #[arg(
         long,
         value_name = "FILE.png",
@@ -802,46 +810,14 @@ fn script_file_for_multi_edit(
         return Ok(None);
     }
     let loaded = config::load_project(project, None)?;
-    let root = loaded.root.clone();
+    let source = loaded.root.join(&loaded.project.source_root);
+    let mapping = ScriptMapping::new(&loaded.root, &source);
+    let told = |failure: Failure| anyhow!(failure.0.m);
     if !is_file {
-        let source = root.join(&loaded.project.source_root);
-        candidate = resolve_read_target(&ScriptMapping::new(&root, &source), argument)
-            .map_err(|failure| anyhow!(failure.0.m))?;
+        candidate = resolve_read_target(&mapping, argument).map_err(told)?;
     }
-    let absolute = std::fs::canonicalize(&candidate).unwrap_or(candidate.clone());
-    let relative =
-        crate::project::sourcemap::path_to_sourcemap_relative(&root, &absolute).to_lowercase();
-    let sourcemap = match crate::project::sourcemap::load_existing_sourcemap_root(&root)? {
-        Some(sourcemap) => sourcemap,
-        None => {
-            crate::project::sourcemap::generate_project_sourcemap(&root)?;
-            crate::project::sourcemap::load_existing_sourcemap_root(&root)?
-                .context("The sourcemap could not be generated")?
-        }
-    };
-    fn search(
-        node: &crate::project::sourcemap::SourcemapNode,
-        relative: &str,
-        trail: &mut Vec<String>,
-    ) -> Option<String> {
-        if node
-            .file_paths
-            .iter()
-            .any(|path| path.replace('\\', "/").to_lowercase() == relative)
-        {
-            return Some(trail.join("."));
-        }
-        for child in &node.children {
-            trail.push(child.name.clone());
-            if let Some(found) = search(child, relative, trail) {
-                return Some(found);
-            }
-            trail.pop();
-        }
-        None
-    }
-    let mut trail = Vec::new();
-    let Some(instance_path) = search(&sourcemap, &relative, &mut trail) else {
+    let absolute = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    let Some(instance_path) = mapping.instance_path(&absolute).map_err(told)? else {
         bail!(
             "{argument} is not a script the project maps to an instance; pass the instance path (ServerScriptService.Main) or -c CLASS to create a new script"
         );
@@ -1134,7 +1110,7 @@ fn stands_alone(kind: &str, next: Option<&String>) -> bool {
     }
 }
 
-fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
+pub(crate) fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
     let mut actions = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
@@ -1305,6 +1281,7 @@ fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
 struct TrailingInputOptions {
     profile: Option<f64>,
     frames_ms: Option<String>,
+    crop: Option<String>,
     failure_shot: Option<Option<PathBuf>>,
     actions: Vec<String>,
     player: Option<String>,
@@ -1358,6 +1335,7 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
         };
         match flag {
             "--frames-ms" => lifted.frames_ms = Some(value()?),
+            "--crop" => lifted.crop = Some(value()?),
             "--profile" => {
                 lifted.profile = Some(
                     value()?
@@ -1394,24 +1372,41 @@ fn lift_trailing_input_options(tokens: &[String]) -> Result<TrailingInputOptions
 }
 
 fn frame_offsets(times: &str) -> Result<Vec<u64>> {
-    const USAGE: &str = "Use --frames-ms 0,100,250,600 (at most 12 offsets within 60 seconds)";
+    const USAGE: &str = "Use --frames-ms 0,100,250,600 (at most 48 offsets within 60 seconds)";
     let offsets = times
         .split(',')
         .map(|s| s.trim().parse::<u64>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| anyhow::anyhow!(USAGE))?;
     anyhow::ensure!(
-        (1..=12).contains(&offsets.len()) && offsets.iter().all(|ms| *ms <= 60_000),
+        (1..=48).contains(&offsets.len()) && offsets.iter().all(|ms| *ms <= 60_000),
         USAGE
     );
     Ok(offsets)
 }
 
+/// The last of the moments `--frames-ms` names, when they and the part are good.
+fn check_frames(times: &str, crop: Option<&str>) -> Result<u64> {
+    if let Some(crop) = crop {
+        shares(crop, (4096, 4096))?;
+    }
+    Ok(frame_offsets(times)?.into_iter().max().unwrap_or_default())
+}
+
+/// Finds what `sc` would refuse before the steps ahead of it run.
+pub(crate) fn check_shot(args: &ShotArgs) -> Result<()> {
+    match &args.frames_ms {
+        Some(times) => check_frames(times, args.crop.as_deref()).map(drop),
+        None => Ok(()),
+    }
+}
+
 /// Records the client or view `what` names while `dispatch` acts on it, which
 /// is given the running recording and tells when it began, and shows the
-/// moments at `times` after that, in a picture at `output`.
+/// moments at `times` after that, or this part of them, in a picture at
+/// `output`.
 fn record_action(
-    (times, output): (&str, Option<&Path>),
+    (times, crop, output): (&str, Option<&str>, Option<&Path>),
     project: Option<&Path>,
     mut what: Value,
     dispatch: impl FnOnce(&Value) -> Result<Value>,
@@ -1475,19 +1470,17 @@ fn record_action(
     let file = video["path"]
         .as_str()
         .context("Recording has no path. Check `rbx rf --help`")?;
-    let review = Instant::now();
+    let reviewed = Instant::now();
     let at = at.with_context(|| {
         format!("No input was sent. Review the recording with `rbx rf \"{file}\"`")
     })?;
-    let sample = offsets.iter().map(|delay| at + delay).collect::<Vec<_>>();
-    let mut sheet = match crate::studio::automation::recording_review::review_selected(
-        Path::new(file),
-        None,
-        None,
-        output,
-        &[],
-        &sample,
-    ) {
+    let sample = crate::cli::ReviewSelection {
+        at_ms: offsets.iter().map(|delay| at + delay).collect(),
+        crop: crop.map(str::to_owned),
+        output: output.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let mut sheet = match review(&[Path::new(file)], &sample, Tell::Lines(at)) {
         Ok(sheet) => sheet,
         Err(error) => {
             result["framesReviewError"] = json!(format!("{error:#}"));
@@ -1498,9 +1491,12 @@ fn record_action(
     for frame in sheet["frames"].as_array_mut().into_iter().flatten() {
         frame["relativeMs"] = json!(frame["timestampMs"].as_i64().unwrap_or_default() - at as i64);
     }
+    if !sheet["jumps"].is_null() {
+        result["jumps"] = sheet["jumps"].take();
+    }
     sheet["actionMs"] = json!(at);
     sheet["requestedMs"] = json!(offsets);
-    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":ended.duration_since(action).as_millis(),"encode":review.duration_since(ended).as_millis(),"review":review.elapsed().as_millis()});
+    sheet["phasesMs"] = json!({"start":action.duration_since(started).as_millis(),"actionsAndCapture":ended.duration_since(action).as_millis(),"encode":reviewed.duration_since(ended).as_millis(),"review":reviewed.elapsed().as_millis()});
     sheet["video"] = json!(file);
     result["framesReview"] = sheet;
     Ok(result)
@@ -1523,7 +1519,7 @@ fn add_wrong(result: &mut Value, more: &mut Value) {
 /// `sc --frames-ms`: the moments after an effect is played, or after the Luau
 /// of `--run` starts.
 pub(crate) fn shot_frames(args: &ShotArgs, times: &str) -> Result<()> {
-    let last = frame_offsets(times)?.into_iter().max().unwrap_or_default();
+    let last = check_frames(times, args.crop.as_deref())?;
     let code = args
         .run
         .as_deref()
@@ -1534,7 +1530,8 @@ pub(crate) fn shot_frames(args: &ShotArgs, times: &str) -> Result<()> {
         "view": args.view, "play": code.is_none(),
     });
     let output = args.path.as_deref().or(args.output.as_deref());
-    let mut result = record_action((times, output), None, what, |recording| {
+    let asked = (times, args.crop.as_deref(), output);
+    let mut result = record_action(asked, None, what, |recording| {
         let mut said = json!({ "actionUnixMs": recording["startedUnixMs"] });
         for key in ["actionUnixMs", "effect", "looksWrong", "view"] {
             if !recording[key].is_null() {
@@ -1609,6 +1606,7 @@ fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)
     args.profile = lifted.profile.or(args.profile);
     args.failure_shot = lifted.failure_shot.take().or(args.failure_shot.take());
     args.frames_ms = lifted.frames_ms.take().or(args.frames_ms.take());
+    args.crop = lifted.crop.take().or(args.crop.take());
     args.player = lifted.player.take().or(args.player.take());
     args.result = lifted.result.take().or(args.result.take());
     args.sample.append(&mut lifted.sample);
@@ -1646,8 +1644,12 @@ fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)
             || args.frames_ms.is_some(),
         "--look-at and --no-ui are for a picture: add --shot, or --frames-ms 0,100,250 for the frames after the input"
     );
-    if let Some(times) = &args.frames_ms {
-        frame_offsets(times)?;
+    match (&args.frames_ms, &args.crop) {
+        (Some(times), crop) => drop(check_frames(times, crop.as_deref())?),
+        (None, Some(crop)) => bail!(
+            "--crop shows a part of the frames of --frames-ms 0,100,250; for one picture add `rbx sc -p 1 --crop {crop}`"
+        ),
+        (None, None) => {}
     }
     if let Some(code) = &args.result {
         crate::studio::automation::returning_luau_body(code, "result expression")?;
@@ -1718,7 +1720,8 @@ pub(crate) fn input(mut args: InputArgs, project: Option<&Path>) -> Result<()> {
     };
     let input = if let Some(times) = args.frames_ms.as_deref() {
         let client = json!({"player":args.player,"client":true,"fps":60,"view":args.view});
-        record_action((times, None), project, client, |recording| {
+        let asked = (times, args.crop.as_deref(), None);
+        record_action(asked, project, client, |recording| {
             let mut result = dispatch()?;
             if !recording["view"].is_null() {
                 result["view"] = recording["view"].clone();
@@ -2237,7 +2240,7 @@ mod open_check_tests {
             }
             json!({"recordingId":"r"})
         }));
-        let outcome = record_action(("0", None), None, json!({}), |_| bail!("no input"));
+        let outcome = record_action(("0", None, None), None, json!({}), |_| bail!("no input"));
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(outcome.unwrap_err().to_string(), "no input");
 
@@ -2248,7 +2251,8 @@ mod open_check_tests {
             (json!({}), "`rbx inp click PATH shot A.png`"),
             (json!({ "play": false }), "`rbx sc --no-settle`"),
         ] {
-            let refused = record_action(("0", None), None, what, |_| unreachable!()).unwrap_err();
+            let refused =
+                record_action(("0", None, None), None, what, |_| unreachable!()).unwrap_err();
             let refused = refused.to_string();
             assert!(refused.contains("so there is no video. Take") && refused.ends_with(instead));
         }
@@ -2325,7 +2329,8 @@ mod open_check_tests {
             );
         }
         assert!(ask(&["--run", "f()"]).unwrap_err().contains("--frames-ms"));
-        assert!(ask(&["--frames-ms", "0", "--crop", "Hud"]).is_err());
+        let crop = ask(&["--frames-ms", "0", "--crop", "Hud"]).unwrap_err();
+        assert!(crop.contains("X,Y,WIDTH,HEIGHT"), "{crop}");
         assert!(
             ask(&["--frames-ms", "0", "--run", "f("])
                 .unwrap_err()
@@ -2498,7 +2503,7 @@ mod open_check_tests {
             _ => json!({"path": "none.mp4", "audio": true, "heard": {"hits": [0.1]}}),
         }));
         let acted = |_: &Value| Ok(json!({"ok": true, "actionUnixMs": 1200}));
-        let result = record_action(("0,10", None), None, json!({"player": "1"}), acted);
+        let result = record_action(("0,10", None, None), None, json!({"player": "1"}), acted);
         crate::daemon::TEST_DAEMON.set(None);
         let result = result.unwrap();
         assert_eq!(

@@ -236,10 +236,12 @@ fn standing(target: HWND) -> Option<Place> {
     let root = unsafe { GetAncestor(target, GA_ROOT) };
     let (left, top, right, bottom) = screen_client_rect(target)?;
     let frame = screen_client_rect(root)?;
-    let (inside_x, inside_y, width, height) =
+    let (inside_x, inside_y, width, mut height) =
         visible_region_in_root(target, root, frame.2 - frame.0, frame.3 - frame.1).ok()?;
     let (inside_x, inside_y) = (inside_x as i32, inside_y as i32);
-    let (x, y) = (frame.0 + inside_x, frame.1 + inside_y);
+    let (x, mut y) = (frame.0 + inside_x, frame.1 + inside_y);
+    let scale = scale(target);
+    let edge = (8.0 * scale) as i32;
     let mut branch = target;
     while !branch.is_null() && branch != root {
         let mut above = unsafe { GetWindow(branch, GW_HWNDPREV) };
@@ -251,7 +253,11 @@ fn standing(target: HWND) -> Option<Place> {
                 && t < y + height
                 && b > y
             {
-                return None;
+                // The buttons that close a test's window reach into its view.
+                if t > y || b - y > edge {
+                    return None;
+                }
+                (y, height) = (b, height - (b - y));
             }
             above = unsafe { GetWindow(above, GW_HWNDPREV) };
         }
@@ -261,8 +267,8 @@ fn standing(target: HWND) -> Option<Place> {
         view: target as i64,
         window: root as i64,
         size: (right - left, bottom - top),
-        scale: scale(target),
-        shown: (inside_x, inside_y, width, height),
+        scale,
+        shown: (inside_x, y - frame.1, width, height),
     })
 }
 

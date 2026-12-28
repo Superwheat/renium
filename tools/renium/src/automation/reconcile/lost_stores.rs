@@ -14,7 +14,6 @@ use crate::settings::bytecode::{settings_reference_index, visit_reference_object
 use crate::settings::instance::remove_instances_at_indices;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
-use std::ops::Bound;
 
 /// The stores of `services`, there or not.
 fn stores_of(root: &Path, source: &Path, services: &[String]) -> impl Iterator<Item = PathBuf> {
@@ -147,7 +146,7 @@ pub(super) fn with_stores_never_had(
         let folder = source.join(&service);
         crate::editor::paths::remove_scripts_without_files(&mut store, &service, &folder, scripts)?;
         let (files, stores) = given.get_or_insert_with(|| (project.clone(), Vec::new()));
-        let store = SnapshotEntry::File(encode_settings_bytecode(&store)?);
+        let store = SnapshotEntry::file(encode_settings_bytecode(&store)?);
         files.entries.insert(path.clone(), store);
         stores.push(path.clone());
     }
@@ -199,9 +198,7 @@ pub(super) fn scripts_in_other_form(
     let holds_scripts = |path: &Path| {
         let init = script_file_form(path, true);
         let folder = init.as_deref().unwrap_or(path).parent().unwrap_or(path);
-        let from = (Bound::Included(folder), Bound::Unbounded);
-        (scripts.entries.range::<Path, _>(from))
-            .take_while(|(other, _)| other.starts_with(folder))
+        (scripts.entries.at_and_below(folder))
             .any(|(other, _)| other != path && is_source_path(other))
     };
     let goes = |path: &PathBuf| {
@@ -316,7 +313,7 @@ pub(super) fn leave_what_moved(
                 }
             }
         }
-        let held = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+        let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
         files.entries.insert(store.clone(), held);
     }
     Ok(went)
@@ -335,7 +332,7 @@ pub(super) fn leave_what_a_push_moved(
         let has_file = |path: &Path| files.entries.contains_key(path);
         let mut moved = script_paths_by_settings_id(&last.entries, store)?;
         moved.retain(|_, path| {
-            last.entries.contains_key(path)
+            last.entries.contains_key(&*path)
                 && !given(path)
                 && !has_file(path)
                 && !other_file_form(path).is_some_and(|other| has_file(&other))
@@ -354,7 +351,7 @@ pub(super) fn leave_what_a_push_moved(
                 .collect::<Vec<_>>();
             if !rows.is_empty() {
                 remove_instances_at_indices(&mut document, &rows, true)?;
-                let held = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+                let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
                 side.entries.insert(store.clone(), held);
             }
         }

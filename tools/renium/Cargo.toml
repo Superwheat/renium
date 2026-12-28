@@ -24,7 +24,7 @@ renium-plugin-sdk = { path = "../renium-plugin-sdk" }
 full_moon = { version = "2.2.0", features = ["luau"] }
 mlua = { version = "0.11.6", features = ["luau", "vendored", "serialize", "error-send"] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
-serde_json = "1.0.145"
+serde_json = { version = "1.0.145", features = ["raw_value"] }
 ureq = { version = "=2.10.1", features = ["json", "proxy-from-env"] }
 url = "=2.4.1"
 rayon = "1.11.0"
@@ -116,12 +116,6 @@ codegen-units = 16
 # took 60% of every release build.
 [profile.release.package."*"]
 codegen-units = 1
-
-# Renium's own code spends its time in its dependencies, the disk and Studio:
-# built for size it runs as fast and the program is a fifth smaller.
-[profile.release.package.renium]
-codegen-units = 16
-opt-level = "s"
 
 [profile.fast]
 inherits = "release"

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
@@ -15,7 +16,7 @@ use super::{
     AdapterSpec, LoadedProject, ScriptExtensionPolicy, load_nested_project, parse_jsonc_value,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum AdapterFormat {
     Text,
     Csv,

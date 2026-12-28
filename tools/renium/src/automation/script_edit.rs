@@ -53,7 +53,7 @@ pub(crate) struct ScriptEditArgs {
     )]
     file: String,
     #[arg(
-        help = "Text to find and its replacement, in pairs applied in order: OLD must occur exactly once in the file as the earlier pairs left it, an empty NEW deletes it",
+        help = "Text to find and its replacement, in pairs applied in order: OLD must occur exactly once in the file as the earlier pairs left it, an empty NEW deletes it. Or blocks of <<<<<<< SEARCH, OLD, =======, NEW, >>>>>>> REPLACE, given as one text or piped in for -",
         value_name = "OLD NEW",
         num_args = 0..,
         trailing_var_arg = true,
@@ -206,6 +206,75 @@ fn option_hint(value: &str) -> &'static str {
     }
 }
 
+const BLOCK: [&str; 3] = ["<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE"];
+
+/// The pairs of a text that marks each off by the lines of `BLOCK`. A block
+/// without NEW takes the lines of its OLD out.
+fn block_pairs(text: &str, file: &str) -> Result<Vec<Pair>> {
+    let mut pairs = Vec::new();
+    let mut lines = text.lines();
+    while let Some(first) = lines.find(|line| !line.trim().is_empty()) {
+        let mut until = |mark: &str| {
+            let mut part = Vec::new();
+            loop {
+                match lines.next()? {
+                    line if line.trim_end() == mark => return Some(part.join("\n")),
+                    line => part.push(line),
+                }
+            }
+        };
+        let read = (first.trim() == BLOCK[0])
+            .then(|| until(BLOCK[1]).zip(until(BLOCK[2])))
+            .flatten();
+        let Some((old, new)) = read else {
+            bail!(
+                "Block {} of {file} is not {}, OLD, {}, NEW, {}, each mark on a line of its own",
+                pairs.len() + 1,
+                BLOCK[0],
+                BLOCK[1],
+                BLOCK[2]
+            );
+        };
+        if old.is_empty() {
+            bail!("Pair {} of {file} has an empty OLD", pairs.len() + 1);
+        }
+        pairs.push(marked_pair(old, new));
+    }
+    Ok(pairs)
+}
+
+fn marked_pair(mut old: String, new: String) -> Pair {
+    if new.is_empty() {
+        old.push('\n');
+    }
+    Pair {
+        old,
+        new,
+        pattern: None,
+    }
+}
+
+/// The pair of a text that has only the mark between OLD and NEW.
+fn halves(text: &str) -> Option<Pair> {
+    let lines = text.lines().collect::<Vec<_>>();
+    let mut parts = lines
+        .split(|line| line.trim_end() == BLOCK[1])
+        .map(|part| part.join("\n"));
+    let (old, new) = parts.next().zip(parts.next())?;
+    (parts.next().is_none() && !old.is_empty()).then(|| marked_pair(old, new))
+}
+
+/// Puts the blocks piped in for a lone `-` in its place.
+fn read_blocks(args: &mut ScriptEditArgs, stdin: &mut dyn Read) -> Result<()> {
+    let mut edits = args.edits.iter();
+    let lone = edits.next().is_some_and(|value| value == "-")
+        && edits.next().is_none_or(|next| option_named(next).is_some());
+    if lone && !args.new {
+        args.edits[0] = crate::app::context::read_given_text(stdin)?;
+    }
+    Ok(())
+}
+
 /// The files and pairs of a command line. Everything after the first OLD
 /// reaches this as plain values, so `-f FILE`, `--all`, `--no-push` and
 /// `--place` are read here, and only where an OLD would start: a NEW may be
@@ -243,7 +312,7 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         file: args.file,
         pairs: Vec::new(),
     };
-    let mut values = args.edits.into_iter();
+    let mut values = args.edits.into_iter().peekable();
     while let Some(value) = values.next() {
         match value.as_str() {
             "--all" => request.all = true,
@@ -296,13 +365,20 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
             _ if request.to.is_some() => bail!(
                 "--to takes one FILE with its lines or parts and the module they go to (rbx se Shop:120-310 --to ShopPrices), no OLD NEW pairs"
             ),
+            _ if value.trim_start().starts_with(BLOCK[0]) => {
+                target.pairs.extend(block_pairs(&value, &target.file)?);
+            }
             "" => bail!(
                 "Pair {} of {} has an empty OLD",
                 target.pairs.len() + 1,
                 target.file
             ),
             _ => {
-                let Some(new) = values.next().filter(|new| option_named(new).is_none()) else {
+                let Some(new) = values.next_if(|new| option_named(new).is_none()) else {
+                    if let Some(pair) = halves(&value) {
+                        target.pairs.push(pair);
+                        continue;
+                    }
                     bail!(
                         "Pair {} of {} has no NEW: values come in OLD NEW pairs, and an empty NEW (\"\") deletes OLD{}",
                         target.pairs.len() + 1,
@@ -1749,7 +1825,8 @@ fn new_source(request: &Request, stdin: &mut dyn Read) -> Result<String> {
     Ok(source)
 }
 
-pub(crate) fn check(args: ScriptEditArgs) -> Result<()> {
+pub(crate) fn check(mut args: ScriptEditArgs) -> Result<()> {
+    crate::app::context::with_stdin_reader(|stdin| read_blocks(&mut args, stdin))?;
     let request = edit_request(args)?;
     if !request.new {
         return Ok(());
@@ -2013,11 +2090,12 @@ pub(crate) fn script_edit_command(args: ScriptEditArgs, project: Option<&Path>) 
 /// `script_edit_command` with the stdin a new script's source is read from
 /// and the push to Studio given by the caller.
 pub(crate) fn run(
-    args: ScriptEditArgs,
+    mut args: ScriptEditArgs,
     project: Option<&Path>,
     stdin: &mut dyn Read,
     push: Push,
 ) -> Result<()> {
+    read_blocks(&mut args, stdin)?;
     let request = edit_request(args)?;
     if let Some(place) = &request.place {
         crate::studio::target::choose_place(place, request.project.as_deref().or(project))?;
@@ -2310,6 +2388,70 @@ mod tests {
 
     const A: &str = "local a = 1\nreturn a\n";
     const B: &str = "local b = 1\nlocal c = 1\nreturn b + c\n";
+
+    #[test]
+    fn blocks_of_search_and_replace_are_pairs() {
+        const BLOCKS: &str = "<<<<<<< SEARCH\nlocal b = 1\n=======\nlocal b = 2\nlocal d = 3\n>>>>>>> REPLACE\n\n<<<<<<< SEARCH\nlocal c = 1\n=======\n>>>>>>> REPLACE\n";
+        let project = Project::new("se-blocks", &[("A.luau", A), ("B.luau", B)]);
+        let ran = project.text(&[
+            "src/B.luau",
+            BLOCKS,
+            "return b + c",
+            "return b + d",
+            "-f",
+            "src/A.luau",
+            "a = 1",
+            "a = 2",
+        ]);
+        assert_eq!(ran.error, None, "{}", ran.stdout);
+        assert_eq!(
+            project.read("B.luau"),
+            "local b = 2\nlocal d = 3\nreturn b + d\n"
+        );
+        assert_eq!(project.read("A.luau"), "local a = 2\nreturn a\n");
+
+        let mut piped = parsed(&["src/B.luau", "-", "--no-push"]).unwrap();
+        read_blocks(&mut piped, &mut BLOCKS.as_bytes()).unwrap();
+        let request = edit_request(piped).unwrap();
+        assert!(request.no_push);
+        assert_eq!(request.targets[0].pairs.len(), 2);
+
+        let project = Project::new("se-halves", &[("A.luau", A), ("B.luau", B)]);
+        let ran = project.text(&[
+            "src/B.luau",
+            "local b = 1\nlocal c = 1\n=======\nlocal b, c = 1, 2",
+            "-f",
+            "src/A.luau",
+            "local a = 1\n=======\n",
+        ]);
+        assert_eq!(ran.error, None, "{}", ran.stdout);
+        assert_eq!(project.read("B.luau"), "local b, c = 1, 2\nreturn b + c\n");
+        assert_eq!(project.read("A.luau"), "return a\n");
+
+        for (text, told) in [
+            ("=======\nb", "Pair 1 of src/B.luau has no NEW"),
+            (
+                "a\n=======\nb\n=======\nc",
+                "Pair 1 of src/B.luau has no NEW",
+            ),
+            (
+                "<<<<<<< SEARCH\na\n>>>>>>> REPLACE",
+                "Block 1 of src/B.luau is not <<<<<<< SEARCH, OLD,",
+            ),
+            (
+                "<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\nlocal c",
+                "Block 2 of src/B.luau is not",
+            ),
+            (
+                "<<<<<<< SEARCH\n=======\nb\n>>>>>>> REPLACE",
+                "Pair 1 of src/B.luau has an empty OLD",
+            ),
+        ] {
+            let refused = edit_request(parsed(&["src/B.luau", text]).unwrap());
+            let refused = refused.err().unwrap().to_string();
+            assert!(refused.starts_with(told), "{refused}");
+        }
+    }
 
     #[test]
     fn one_pair_that_does_not_apply_leaves_every_file_as_it_was() {

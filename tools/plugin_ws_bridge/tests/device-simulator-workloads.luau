@@ -339,7 +339,7 @@ local function dataModel(role)
 				end,
 				time = os.time,
 			},
-			script = { Parent = { BridgeValueCodec = codec, BridgeRun = { encode = function(value) return value end } } },
+			script = { Parent = { BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = { encode = function(value) return value end } } },
 			task = taskLibrary,
 			require = function(module) return module end,
 		},
@@ -393,7 +393,6 @@ end
 
 local function startPlay()
 	advance(3)
-	device(edit, { action = "capture-status" })
 	local started = edit.api.startStopPlay({ start = true, launchNonce = "launch" })
 	assert(started.ok, started.error)
 	advance(0.2)
@@ -557,6 +556,36 @@ levelNoted = nil
 ownDeviceIsBack("a Play somebody else ended while it was recorded")
 same(renderSettings.QualityLevel.Value, 4, "its graphics level")
 same(levelFound, 4, "the level that Studio finds as its simulator ends")
+
+do
+	local function frames()
+		local job
+		return { Connect = function(_, run)
+			job = run
+			return { Disconnect = function()
+				job = nil
+			end }
+		end }, function()
+			return job and job()
+		end
+	end
+	local before, begin = frames()
+	local after, over = frames()
+	local undo = {}
+	renderSettings.QualityLevel = levels[0]
+	local lent = quality().whileDrawn(undo, 21, before, after)
+	begin()
+	same(renderSettings.QualityLevel.Value, 21, "the level of a frame that is drawn")
+	over()
+	same(renderSettings.QualityLevel.Value, 0, "the level between two frames, where Studio would keep another one")
+	begin()
+	quality().putBack(table.clone(lent))
+	same(renderSettings.QualityLevel.Value, 0, "the level after a Play that ended with a frame")
+	begin()
+	undo[1]()
+	begin()
+	same(renderSettings.QualityLevel.Value, 0, "the level after the picture")
+end
 
 do
 	local ownSimulator = simulator

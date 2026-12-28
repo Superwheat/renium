@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::cli::DoArgs;
-use crate::cli::queue::{StepKind, meant, step_kind, uses_files};
+use crate::cli::queue::{self, Ground, StepKind, meant, step_kind, uses_files};
 use crate::studio::automation::{MAX_RUN_SECONDS, sessions::STUDIO_CLOSED};
 use crate::studio::bridge::ENDED;
 use crate::studio::diagnosis::NOT_OPEN;
@@ -36,6 +36,7 @@ mod worker;
 use batch::{Queued, named};
 use checks::{Check, Line};
 use replay::{Ran, Running};
+use turns::{Stop, Turn};
 pub(crate) use worker::run_worker;
 
 const MAX_IDLE_WORKERS: usize = 4;
@@ -119,7 +120,7 @@ pub(crate) fn run_checks(args: DoArgs) -> Result<()> {
         &step,
         &mut Running {
             worker: &mut worker,
-            cancelled: &AtomicBool::new(false),
+            turn: &Turn::default(),
             owned: &mut OwnedSteps::default(),
             images: None,
         },
@@ -151,7 +152,7 @@ se src/ServerScriptService/Pay.server.luau --new <<'EOF'
 print(\"paid\")
 EOF
 l --server 'return #workspace:GetChildren()'
-After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
+After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed click, wait or walk also holds back the later ones in that Play, recordings, perf and what would end it (play -x, --leave, and play -r where a step was held back); Luau, pictures and reads still run. Without its start nothing runs in a Play. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
 
 fn tool(base: &Path) -> Value {
     let mut place = String::from(
@@ -189,7 +190,7 @@ fn tool(base: &Path) -> Value {
                 },
                 "images":{"type":"string","enum":["all","full","last","none"],"description":"Inline captures at a size that keeps small text readable (all, the default), at every pixel (full), only the last, or only their paths"},
                 "outputMode":{"type":"string","enum":["text","json","pretty"],"description":"Default --output-mode across steps"},
-                "more":{"type":"string","description":"Read the next page using only the returned token"},
+                "more":{"type":"string","description":"Read the next page, or wait for a call that still runs, using only the returned token"},
                 "timing":{"type":"boolean","description":"Per-step queue, startup and execution times"},
                 "cwd": {
                     "type": "string",
@@ -212,7 +213,9 @@ struct Server {
     workers: Mutex<Vec<(worker::Worker, Instant)>>,
     starting: Mutex<Option<JoinHandle<()>>>,
     resting: AtomicBool,
-    calls: Mutex<HashMap<String, Arc<turns::Turn>>>,
+    /// The calls whose client waits for an answer.
+    calls: Mutex<HashMap<String, Arc<Turn>>>,
+    patience: Duration,
     replies: replies::Replies,
     stopped: batch::StoppedBatches,
     memory: replay::Memory,
@@ -392,6 +395,7 @@ impl Server {
             starting: Mutex::default(),
             resting: AtomicBool::new(false),
             calls: Mutex::new(HashMap::new()),
+            patience: turns::PATIENCE,
             replies: Default::default(),
             stopped: Default::default(),
             memory: Default::default(),
@@ -506,9 +510,7 @@ impl Server {
         // The end of stdin is the client leaving: nobody reads an answer any
         // more, so the running commands are stopped instead of waited for.
         server.shutting_down.store(true, Ordering::Relaxed);
-        for turn in server.calls.lock_recover().values() {
-            turn.cancel();
-        }
+        server.turns.cancel();
         for call in calls {
             let _ = call.join();
         }
@@ -586,32 +588,40 @@ impl Server {
         let server = Arc::clone(self);
         let (begun, begins) = mpsc::channel();
         let running = thread::spawn(move || {
-            let call = match server.read_call(&params) {
-                Err(page) if params["arguments"]["more"].is_string() => {
-                    return outlet.send(reply(&id, page));
-                }
-                call => call,
+            let call = match (
+                server.read_call(&params),
+                params["arguments"]["more"].as_str(),
+            ) {
+                (Err(page), Some(token)) => return server.tell_more(token, page, id, outlet),
+                (call, _) => call,
             };
             let meant_to_write = call.is_err() && meant_to_write(&params["arguments"]);
             let steps = call.as_ref().map(|call| call.steps.as_slice());
-            let (turn, earlier) = server.turns.arrive(steps.unwrap_or_default(), began);
-            let key = id.to_string();
-            server
-                .calls
-                .lock_recover()
-                .insert(key.clone(), Arc::clone(&turn));
-            let mut owned = turn.owned.lock_recover();
+            let writing = turns::begun(began, &params["arguments"]);
+            let arrival = server.turns.arrive(steps.unwrap_or_default(), writing);
+            let turn = &arrival.turn;
+            server.ask(turn, id, outlet);
+            let mut leaving = turn.leaving();
+            let owned = &mut leaving.owned;
             let _ = begun.send(());
-            let resumed = call.as_ref().ok().and_then(|c| c.arguments.resume.clone());
-            for earlier in earlier {
-                let left = earlier.owned.lock_recover().clone();
-                let answered = resumed.as_ref().is_some_and(|t| left.tokens.contains(t));
-                if !answered && earlier.unread_at(began) {
-                    owned.follow(left);
+            for (earlier, told) in arrival.ended {
+                turn.said.lock_recover().content.push(text_content(told));
+                if let Some(left) = server.left_by(turn, &earlier) {
+                    owned.follow(left.of_an_ended_call(), true);
                 }
             }
-            let result = match call {
-                Ok(call) => Ok(server.run_call(call, began, &mut owned, &turn.cancelled)),
+            let resumed = call.as_ref().ok().and_then(|c| c.arguments.resume.clone());
+            for earlier in arrival.latest {
+                let Some(left) = server.left_by(turn, &earlier) else {
+                    break;
+                };
+                let answered = resumed.as_ref().is_some_and(|t| left.tokens.contains(t));
+                if !answered && earlier.unread_at(writing) {
+                    owned.follow(left, earlier.unread_at(began));
+                }
+            }
+            let answer = match call {
+                Ok(call) => Ok(server.run_call(call, began, owned, turn)),
                 Err(refusal) => {
                     if meant_to_write {
                         owned.missed(StepKind::Edit, "a step could not be read".into());
@@ -619,21 +629,78 @@ impl Server {
                     refusal
                 }
             };
-            server.calls.lock_recover().remove(&key);
-            if !turn.cancelled.load(Ordering::Relaxed) {
-                outlet.send(reply(&id, result));
-            }
-            turn.settle();
+            server.tell(turn.finish(answer));
         });
         let _ = begins.recv();
         running
     }
 
+    /// Sends the next page of an answer, or lets the request wait for a call
+    /// that still runs.
+    fn tell_more(&self, token: &str, page: Reply, id: Value, outlet: Outlet) {
+        match self.turns.known_as(token).filter(|_| page.is_ok()) {
+            Some(turn) => self.ask(&turn, id, outlet),
+            None => outlet.send(reply(&id, page)),
+        }
+    }
+
+    fn ask(&self, turn: &Arc<Turn>, id: Value, outlet: Outlet) {
+        let mut calls = self.calls.lock_recover();
+        calls.insert(id.to_string(), Arc::clone(turn));
+        drop(calls);
+        self.tell(turn.ask(id, outlet));
+    }
+
+    fn tell(&self, answered: Option<(turns::Asked, Reply)>) {
+        if let Some((asked, answer)) = answered {
+            self.calls.lock_recover().remove(&asked.id.to_string());
+            asked.outlet.send(reply(&asked.id, answer));
+        }
+    }
+
+    /// Answers a client that has waited long enough with what there is.
+    /// `notes` reads what the command that runs has said.
+    fn let_go_of(&self, turn: &Turn, notes: &dyn Fn() -> String) {
+        let Some(asked) = turn.due(self.patience) else {
+            return;
+        };
+        let mut said = std::mem::take(&mut *turn.said.lock_recover());
+        said.content.push(text_content(turn.goes_on(&notes())));
+        let answer = (self.replies).finish(said.content, said.images, &said.reasons);
+        self.tell(Some((asked, Ok(answer))));
+    }
+
+    /// Whether a command has to stop.
+    fn stops(&self, stop: Stop, notes: &dyn Fn() -> String) -> bool {
+        self.let_go_of(stop.turn, notes);
+        stop.now()
+    }
+
+    /// What an earlier call left, once it is done.
+    fn left_by(&self, turn: &Turn, earlier: &Arc<Turn>) -> Option<OwnedSteps> {
+        turn.waits_for(Some(earlier));
+        let left = earlier.left(|| {
+            self.let_go_of(turn, &String::new);
+            turn.is_ended()
+        });
+        turn.waits_for(None);
+        left
+    }
+
     /// Ends the recordings and Play sessions a cancelled batch started.
-    fn end_owned(&self, owned: &mut OwnedSteps, worker: &mut Option<worker::Worker>, cwd: &Path) {
-        let keep_going = AtomicBool::new(false);
+    fn end_owned(
+        &self,
+        owned: &mut OwnedSteps,
+        worker: &mut Option<worker::Worker>,
+        cwd: &Path,
+        turn: &Turn,
+    ) {
+        let stop = Stop {
+            turn,
+            cleans_up: true,
+        };
         for end in owned.endings() {
-            self.run_step(worker, &end, None, cwd, &keep_going);
+            self.run_step(worker, &end, None, cwd, stop);
         }
     }
 
@@ -746,13 +813,7 @@ impl Server {
         })
     }
 
-    fn run_call(
-        &self,
-        call: Call,
-        began: Instant,
-        owned: &mut OwnedSteps,
-        cancelled: &AtomicBool,
-    ) -> Value {
+    fn run_call(&self, call: Call, began: Instant, owned: &mut OwnedSteps, turn: &Turn) -> Value {
         let Call {
             batch,
             options,
@@ -765,19 +826,20 @@ impl Server {
         let opened = self.memory.open();
         let mut as_sent = steps;
         let steps = with_values(&as_sent, keep.as_ref());
-        let held = owned.cause.clone();
+        let held = owned.told_before();
         let mut worker = None;
-        let mut refused = self.refused(&mut worker, &steps, cancelled);
-        let mut content = Vec::new();
+        let stop = Stop {
+            turn,
+            cleans_up: false,
+        };
+        let mut refused = self.refused(&mut worker, &steps, stop);
+        let mut failed = false;
         let mut failures = Vec::new();
-        let mut reasons = Vec::new();
         let mut told: Vec<(usize, String)> = Vec::new();
         let mut skipped = Vec::new();
         let mut unmade = Unmade::default();
         let mut gaps = Vec::new();
         let mut rest = Vec::new();
-        let mut images = Vec::new();
-        let cleanup_token = AtomicBool::new(false);
         let numbered =
             steps.len() > 1 && (arguments.output_mode.as_deref()).is_none_or(|mode| mode == "text");
         for (index, (step, sent)) in steps.iter().zip(&mut as_sent).enumerate() {
@@ -787,17 +849,22 @@ impl Server {
                 owned.failed(kind, &step.args);
                 failures.push(step.number);
                 gaps.push((rest.len(), step.number));
-                reasons.push(reason(step.number, &answer));
-                content.push(text_content(format!("step {}: {answer}", step.number)));
+                failed = true;
+                let mut said = turn.said.lock_recover();
+                said.reasons.push(reason(step.number, &answer));
+                let answer = format!("step {}: {answer}", step.number);
+                said.content.push(text_content(answer));
                 continue;
             }
             let mut args = step.args.clone();
-            let cancelled_now = cancelled.load(Ordering::Relaxed);
+            let cancelled_now = turn.is_cancelled();
             let owned_cleanup = owned.cleanup(&args);
-            let runs = if cancelled_now {
+            let runs = if turn.is_ended() {
+                false
+            } else if cancelled_now {
                 owned_cleanup
             } else {
-                !owned.holds(kind)
+                !owned.holds(kind, &args)
             };
             if !runs {
                 unmade.add(kind, step);
@@ -810,6 +877,8 @@ impl Server {
                 owned.pin_cleanup(&mut args, cancelled_now);
             }
             let projection = step_projection(&mut args);
+            let later = steps[index + 1..].iter().map(|step| step.number);
+            turn.begins((steps.len() > 1).then_some(step.number), later.collect());
             let queued = began.elapsed();
             let acquiring = Instant::now();
             if arguments.timing
@@ -825,7 +894,7 @@ impl Server {
                 step,
                 &mut Running {
                     worker: &mut worker,
-                    cancelled,
+                    turn,
                     owned: &mut *owned,
                     images: arguments.images,
                 },
@@ -834,20 +903,25 @@ impl Server {
                 Some(again) => Step {
                     text: std::mem::take(&mut again.text),
                     failed: again.failed,
-                    cancelled: cancelled.load(Ordering::Relaxed),
+                    cancelled: stop.now(),
                 },
                 None => self.run_step(
                     &mut worker,
                     &args,
                     step.stdin.as_deref(),
                     &step.cwd,
-                    if owned_cleanup {
-                        &cleanup_token
-                    } else {
-                        cancelled
+                    Stop {
+                        turn,
+                        cleans_up: owned_cleanup,
                     },
                 ),
             };
+            let mut said = turn.said.lock_recover();
+            let turns::Said {
+                content,
+                images,
+                reasons,
+            } = &mut *said;
             let started = self.memory.note_session(&args, &answer);
             let early = unmade.seen_by(kind, step, answer.failed);
             let due_again = early || due_again(kind, answer.failed, &rest);
@@ -864,13 +938,16 @@ impl Server {
                             .then(|| checks::facts(&args, &answer.text)),
                     }],
                 };
+                let errors = checks::errors(&answer.text);
                 ran.extend(lines.into_iter().map(|line| Ran {
                     number: step.number,
                     line,
+                    errors: errors.clone(),
                 }));
             }
             owned.after(&args, &answer);
             if answer.failed {
+                failed = true;
                 unmade.add(kind, step);
                 say_once(numbered, &mut told, step.number, &mut answer.text);
                 reasons.push(reason(step.number, &answer.text));
@@ -893,7 +970,7 @@ impl Server {
                     ),
                 };
                 add_images(
-                    &mut images,
+                    images,
                     captures,
                     content.len(),
                     arguments.images == Some(Images::Last),
@@ -908,9 +985,16 @@ impl Server {
                 content.push(text_content(json!({"step":step.number,"batchQueueMs":queued.as_millis(),"workerStartupMs":startup.as_millis(),"executionMs":executing.elapsed().as_millis()}).to_string()));
             }
         }
-        if batch && cancelled.load(Ordering::Relaxed) {
-            self.end_owned(owned, &mut worker, &cwd);
+        if batch && turn.is_cancelled() {
+            self.end_owned(owned, &mut worker, &cwd, turn);
         }
+        let worker_version = worker.as_ref().and_then(|w| w.version.clone());
+        if let Some(worker) = worker {
+            self.return_worker(worker);
+        }
+        let notice = self.update_notice(&cwd, stop, worker_version.as_deref());
+        let mut said = std::mem::take(&mut *turn.said.lock_recover());
+        let content = &mut said.content;
         if !failures.is_empty() || !skipped.is_empty() {
             let resumes = !rest.is_empty() || keep.is_some() && !gaps.is_empty();
             let more = resumes
@@ -931,32 +1015,29 @@ impl Server {
                     &mut owned.tokens,
                 ));
             }
-            reasons.extend(more.then(|| message.clone()));
+            failed |= more;
+            said.reasons.extend(more.then(|| message.clone()));
             content.push(text_content(message));
         }
-        if let Some(check) = keep.filter(|_| reasons.is_empty()) {
+        if let Some(check) = keep.filter(|_| !failed) {
             let name = check.name.clone();
             let kept = replay::keep(check, ran, &opened, &cwd);
             content.push(text_content(
                 kept.unwrap_or_else(|error| format!("{name} is not kept: {error:#}")),
             ));
         }
-        let worker_version = worker.as_ref().and_then(|w| w.version.clone());
-        if let Some(worker) = worker {
-            self.return_worker(worker);
-        }
         let overlap = self.calls.lock_recover().len() > 1;
         if let Some(hint) = record_single_step_streak(
             &mut self.single_step_streak.lock_recover(),
             &steps[0].args,
             began,
-            steps.len() != 1 || !reasons.is_empty() || overlap,
+            steps.len() != 1 || failed || overlap,
         ) {
             content.push(text_content(hint.to_string()));
         }
         content.extend(self.condition_hint(&steps));
-        content.extend(self.update_notice(&cwd, cancelled, worker_version.as_deref()));
-        self.replies.finish(content, images, &reasons)
+        content.extend(notice);
+        (self.replies).finish(said.content, said.images, &said.reasons)
     }
 
     /// Says once how to wait for a condition, after a wait for a fixed time.
@@ -972,14 +1053,9 @@ impl Server {
         hint.then(|| text_content("Wait for readiness with wait --server EXPR --result EXPR, wait -p 1 Shop.Window --shot or inp wait-for PATH 5s. Clicks, --read, --result and --shot on a client need no wait before them: they wait for a still screen.".into()))
     }
 
-    fn update_notice(
-        &self,
-        cwd: &Path,
-        cancelled: &AtomicBool,
-        worker_version: Option<&str>,
-    ) -> Option<Value> {
+    fn update_notice(&self, cwd: &Path, stop: Stop, worker_version: Option<&str>) -> Option<Value> {
         let notice = crate::app::update::take_mcp_update_notice()?;
-        let version = self.run_step_subprocess(&["--version".into()], None, cwd, cancelled);
+        let version = self.run_step_subprocess(&["--version".into()], None, cwd, stop);
         let installed = version.text.split_whitespace().nth(1).unwrap_or_default();
         if version.failed || semver::Version::parse(installed).is_err() {
             return None;
@@ -995,10 +1071,10 @@ impl Server {
         &self,
         worker: &mut Option<worker::Worker>,
         steps: &[Queued],
-        cancelled: &AtomicBool,
+        stop: Stop,
     ) -> HashMap<usize, String> {
         let mut refused = HashMap::new();
-        if !self.use_workers || steps.len() < 2 || cancelled.load(Ordering::Relaxed) {
+        if !self.use_workers || steps.len() < 2 || stop.now() {
             return refused;
         }
         for (index, step) in steps.iter().enumerate() {
@@ -1008,7 +1084,7 @@ impl Server {
                 break;
             }
             let input = step.stdin.as_deref();
-            let answer = self.run_in_worker(worker, &step.args, input, &step.cwd, cancelled, true);
+            let answer = self.run_in_worker(worker, &step.args, input, &step.cwd, stop, true);
             let Some(answer) = answer.filter(|_| worker.is_some()) else {
                 break;
             };
@@ -1028,8 +1104,9 @@ impl Server {
         args: &[String],
         input: Option<&str>,
         cwd: &Path,
-        cancelled: &AtomicBool,
+        stop: Stop,
     ) -> Step {
+        stop.turn.runs(args);
         let in_worker = if worker::is_update_command(args) {
             if let Some(active) = worker.take() {
                 active.shutdown();
@@ -1037,12 +1114,12 @@ impl Server {
             self.shutdown_workers();
             None
         } else if self.use_workers && worker::uses_persistent_worker(args) {
-            self.run_in_worker(worker, args, input, cwd, cancelled, false)
+            self.run_in_worker(worker, args, input, cwd, stop, false)
         } else {
             None
         };
         let mut step =
-            in_worker.unwrap_or_else(|| self.run_step_subprocess(args, input, cwd, cancelled));
+            in_worker.unwrap_or_else(|| self.run_step_subprocess(args, input, cwd, stop));
         if step.failed
             && let Some(told) = given::shell_line(args)
         {
@@ -1057,7 +1134,7 @@ impl Server {
         args: &[String],
         input: Option<&str>,
         cwd: &Path,
-        cancelled: &AtomicBool,
+        stop: Stop,
         check: bool,
     ) -> Option<Step> {
         for attempt in 0..2 {
@@ -1073,7 +1150,8 @@ impl Server {
                     worker.insert(spawned.ok()?)
                 }
             };
-            match active.run_step(args, input, cwd, cancelled, check) {
+            let notes = active.notes();
+            match active.run_step(args, input, cwd, &|| self.stops(stop, &notes), check) {
                 worker::WorkerRun::Completed(step) => {
                     if !active.is_alive() {
                         *worker = None;
@@ -1093,7 +1171,7 @@ impl Server {
         args: &[String],
         input: Option<&str>,
         cwd: &Path,
-        cancelled: &AtomicBool,
+        stop: Stop,
     ) -> Step {
         let mut command = Command::new(&self.program);
         command
@@ -1137,7 +1215,7 @@ impl Server {
         }
         let stdout = Capture::start(child.stdout.take());
         let stderr = Capture::start(child.stderr.take());
-        let ending = wait(&mut child, cancelled);
+        let ending = wait(&mut child, &|| self.stops(stop, &String::new));
         let drained = Instant::now() + OUTPUT_DRAIN;
         let output = [stdout.finish(drained), stderr.finish(drained)];
         let mut text = output
@@ -1191,13 +1269,13 @@ impl Server {
     }
 }
 
-fn wait(child: &mut Child, cancelled: &AtomicBool) -> Ending {
+fn wait(child: &mut Child, stops: &dyn Fn() -> bool) -> Ending {
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     let mut pause = Duration::from_millis(1);
     let ending = loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ending::Exited(status),
-            Ok(None) if cancelled.load(Ordering::Relaxed) => break Ending::Cancelled,
+            Ok(None) if stops() => break Ending::Cancelled,
             Ok(None) if Instant::now() >= deadline => break Ending::TimedOut,
             Ok(None) => {}
             Err(error) => break Ending::Lost(error),
@@ -1491,6 +1569,8 @@ fn collect_image_paths_from_json(value: &Value, out: &mut Vec<String>) {
                 "file",
                 "review",
                 "framesReview",
+                "more",
+                "jumpsPicture",
                 "devices",
                 "clients",
             ] {
@@ -1548,7 +1628,7 @@ fn extract_step_images(
     let detail = full
         || args
             .iter()
-            .any(|arg| arg.split('=').next() == Some("--crop"))
+            .any(|arg| matches!(arg.split('=').next(), Some("--crop" | "--levels")))
         || matches!(
             step_subcommand(args),
             Some((
@@ -1644,10 +1724,24 @@ fn with_step_place(args: &[String], place: Option<&str>) -> Vec<String> {
 enum Hold {
     #[default]
     Nothing,
+    /// After a write that failed in an earlier call: a Play start, until a
+    /// write goes through.
+    Starts,
     /// After a failed check or act: what pushes, saves or publishes.
     Pushes,
     /// After a write that failed or was skipped: a Play start as well.
     PushesAndStarts,
+}
+
+#[derive(Clone)]
+struct LostGround {
+    cause: String,
+    /// Whether there is no Play at all, or an older one.
+    no_play: bool,
+    /// Whether steps that act in that Play or end it wait, so that it stays.
+    waits: bool,
+    /// Whether the agent may have read of it.
+    known: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1655,6 +1749,9 @@ struct OwnedSteps {
     hold: Hold,
     /// What set the hold, as a later call tells it.
     cause: String,
+    /// The places whose Play is not as the steps after a failed click, wait,
+    /// walk or start need it, each with that step.
+    ground: HashMap<String, LostGround>,
     tokens: Vec<String>,
     play: HashMap<String, PlayCleanup>,
     recording: HashMap<String, String>,
@@ -1718,15 +1815,34 @@ impl PlayCleanup {
 }
 
 impl OwnedSteps {
-    fn follow(&mut self, earlier: Self) {
-        if earlier.hold == Hold::PushesAndStarts {
-            self.hold = earlier.hold;
+    /// Goes on where an earlier call ended. `unread` tells that its answer
+    /// cannot have been read, otherwise it is only likely.
+    fn follow(&mut self, earlier: Self, unread: bool) {
+        if matches!(earlier.hold, Hold::Starts | Hold::PushesAndStarts) {
+            self.hold = if unread { earlier.hold } else { Hold::Starts };
             self.cause = earlier.cause;
         }
+        self.ground
+            .extend(earlier.ground.into_iter().map(|(place, lost)| {
+                let known = lost.known || !unread;
+                (place, LostGround { known, ..lost })
+            }));
         self.tokens.extend(earlier.tokens);
         self.play.extend(earlier.play);
         self.recording.extend(earlier.recording);
         self.graphics.extend(earlier.graphics);
+    }
+
+    /// What goes on after a call was ended. What it did not get to holds nothing
+    /// back.
+    fn of_an_ended_call(self) -> Self {
+        Self {
+            tokens: self.tokens,
+            play: self.play,
+            recording: self.recording,
+            graphics: self.graphics,
+            ..Self::default()
+        }
     }
 
     /// The commands that end the recordings and Play sessions left open.
@@ -1739,30 +1855,77 @@ impl OwnedSteps {
         ends
     }
 
-    fn holds(&self, kind: StepKind) -> bool {
-        match kind {
-            StepKind::Push => self.hold != Hold::Nothing,
-            StepKind::Start => self.hold == Hold::PushesAndStarts,
-            _ => false,
+    /// What an earlier call left undone.
+    fn told_before(&self) -> String {
+        let lost = self.ground.values().next().map(|lost| &lost.cause);
+        match lost {
+            Some(lost) if self.cause.is_empty() => lost.clone(),
+            _ => self.cause.clone(),
         }
     }
 
+    fn holds(&self, kind: StepKind, args: &[String]) -> bool {
+        match kind {
+            StepKind::Push => self.hold >= Hold::Pushes,
+            StepKind::Start if matches!(self.hold, Hold::Starts | Hold::PushesAndStarts) => true,
+            _ => self.lost_ground(kind, args).is_some(),
+        }
+    }
+
+    fn lost_ground(&self, kind: StepKind, args: &[String]) -> Option<&String> {
+        let lost = self.ground.get(&option_value(args, &["--place"]))?;
+        let needs = match queue::ground(args) {
+            Ground::Lays if kind == StepKind::Start => {
+                lost.waits && !(lost.known && restarts_play(args))
+            }
+            Ground::Lays | Ground::Needs => true,
+            Ground::Asks => lost.no_play,
+            Ground::Ends => (lost.waits || !lost.no_play) && !lost.known,
+            Ground::Leaves => false,
+        };
+        needs.then_some(&lost.cause)
+    }
+
     fn failed(&mut self, kind: StepKind, args: &[String]) {
-        self.missed(kind, format!("`{}` failed", shown(args)));
+        self.lacks(kind, args, format!("`{}` failed", shown(args)));
     }
 
     fn skipped(&mut self, kind: StepKind, args: &[String]) {
-        let why = match self.cause.as_str() {
+        let cause = self.lost_ground(kind, args).unwrap_or(&self.cause);
+        let why = match cause.as_str() {
             "" => String::new(),
             cause => format!("{cause}, so "),
         };
-        self.missed(kind, format!("{why}`{}` did not run", shown(args)));
+        self.lacks(kind, args, format!("{why}`{}` did not run", shown(args)));
+        if queue::ground(args) != Ground::Leaves
+            && let Some(lost) = self.ground.get_mut(&option_value(args, &["--place"]))
+        {
+            lost.waits |= !lost.no_play;
+        }
+    }
+
+    fn lacks(&mut self, kind: StepKind, args: &[String], cause: String) {
+        if queue::ground(args) == Ground::Lays {
+            let place = option_value(args, &["--place"]);
+            let no_play = is_play_start_step(args);
+            let before = self.ground.get(&place);
+            if no_play || before.is_none() {
+                let lost = LostGround {
+                    cause: cause.clone(),
+                    no_play,
+                    waits: before.is_some_and(|lost| lost.waits),
+                    known: false,
+                };
+                self.ground.insert(place, lost);
+            }
+        }
+        self.missed(kind, cause);
     }
 
     fn missed(&mut self, kind: StepKind, cause: String) {
         let hold = match kind {
             StepKind::Read | StepKind::Look => Hold::Nothing,
-            _ if kind.writes() => Hold::PushesAndStarts,
+            _ if kind.writes() || self.hold == Hold::Starts => Hold::PushesAndStarts,
             _ => Hold::Pushes,
         };
         if hold > self.hold {
@@ -1785,10 +1948,22 @@ impl OwnedSteps {
                 step_kind(args)
             };
             self.failed(kind, args);
+            if launched
+                && answer["stopped"] != true
+                && let Some(lost) = self.ground.get_mut(&option_value(args, &["--place"]))
+            {
+                lost.no_play = false;
+            }
+        } else if self.hold == Hold::Starts && step_kind(args).writes() {
+            self.hold = Hold::Nothing;
+            self.cause.clear();
         }
         let studio_closed = [NOT_OPEN, STUDIO_CLOSED, ENDED]
             .iter()
             .any(|said| step.text.contains(said));
+        if !step.failed && (start || is_play_stop_step(args)) {
+            self.ground.remove(&option_value(args, &["--place"]));
+        }
         if studio_closed || start && (answer["stopped"] == true || step.failed && !launched) {
             self.play.remove(&option_value(args, &["--place"]));
         }
@@ -1980,6 +2155,15 @@ pub(crate) fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
+/// Whether a start gives the steps after it a new Play in any case.
+fn restarts_play(args: &[String]) -> bool {
+    let (index, _) = step_subcommand(args).unwrap_or_default();
+    let options = args[index..].iter();
+    options
+        .map(String::as_str)
+        .any(|arg| arg == "-r" || arg == "--restart")
+}
+
 fn is_play_stop_step(args: &[String]) -> bool {
     let Some((index, cmd)) = step_subcommand(args) else {
         return false;
@@ -2057,6 +2241,141 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("the server returns once its input has ended")
             .unwrap();
+    }
+
+    /// A client of a server whose commands are waits of some seconds.
+    struct Client {
+        server: Arc<Server>,
+        answers: Arc<Batch>,
+        calls: Vec<JoinHandle<()>>,
+    }
+
+    impl Client {
+        fn new(patience: Duration) -> Self {
+            let program = if cfg!(windows) { "ping" } else { "sleep" };
+            let base = std::env::current_dir().unwrap();
+            let mut server = Server::with_workers(program.into(), base, false).unwrap();
+            server.patience = patience;
+            Self {
+                server: Arc::new(server),
+                answers: Arc::default(),
+                calls: Vec::new(),
+            }
+        }
+
+        fn send(&mut self, id: u64, arguments: Value) {
+            let message = json!({
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "rbx", "arguments": arguments},
+            });
+            let outlet = Outlet::Batch(Arc::clone(&self.answers));
+            self.calls.extend(self.server.answer(&message, outlet));
+        }
+
+        fn run(&mut self, id: u64, seconds: &[u64]) {
+            let steps = seconds.iter().map(|seconds| match cfg!(windows) {
+                true => json!(["-n", seconds.max(&1).to_string(), "127.0.0.1"]),
+                false => json!([seconds.to_string()]),
+            });
+            self.send(id, json!({ "steps": steps.collect::<Vec<_>>() }));
+        }
+
+        fn told(&self, id: u64) -> String {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                let mut answers = self.answers.answers.lock_recover();
+                if let Some(at) = answers.iter().position(|answer| answer["id"] == id) {
+                    let answer = answers.remove(at);
+                    let content = answer["result"]["content"].as_array().unwrap();
+                    let texts = content.iter().map(|part| part["text"].as_str().unwrap());
+                    return texts.collect::<Vec<_>>().join("\n");
+                }
+                drop(answers);
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("call {id} got no answer");
+        }
+    }
+
+    impl Drop for Client {
+        fn drop(&mut self) {
+            self.server.turns.cancel();
+            for call in self.calls.drain(..) {
+                let _ = call.join();
+            }
+        }
+    }
+
+    fn token(told: &str) -> Value {
+        let (_, more) = told.split_once("Continue with ").expect(told);
+        let more = more.split_once(" to wait").unwrap().0;
+        serde_json::from_str(more).unwrap()
+    }
+
+    #[test]
+    fn a_long_call_answers_early_and_makes_way_for_the_next() {
+        let read = Duration::from_millis(600);
+        let mut client = Client::new(Duration::from_millis(400));
+        client.run(1, &[60, 0]);
+        let long = client.told(1);
+        assert!(long.starts_with("step 1 `60"), "{long}");
+        assert!(long.contains("s and goes on, then step 2. "), "{long}");
+        client.send(2, token(&long));
+        assert_eq!(token(&client.told(2)), token(&long));
+
+        thread::sleep(read);
+        client.send(3, json!({"args": ["--version"]}));
+        assert!(!client.told(3).contains("Ended"));
+        client.send(4, token(&long));
+        assert_eq!(token(&client.told(4)), token(&long));
+
+        thread::sleep(read);
+        client.run(5, &[0]);
+        let next = client.told(5);
+        let ended = "Ended your earlier call in step 1 `60";
+        assert!(next.starts_with(ended), "{next}");
+        assert!(next.contains("`; step 2 did not run"), "{next}");
+        client.send(6, token(&long));
+        assert!(client.told(6).starts_with("Nothing goes by this token"));
+        // What is done meanwhile waits for its client.
+        client.run(7, &[2]);
+        let more = token(&client.told(7));
+        let mut answers = (8..).map(|id| {
+            client.send(id, more.clone());
+            client.told(id)
+        });
+        assert!(answers.any(|told| !told.contains("Continue with")));
+    }
+
+    #[test]
+    fn a_call_that_was_ended_holds_nothing_back() {
+        let mut owned = OwnedSteps::default();
+        owned.recording.insert("film".into(), String::new());
+        owned.failed(StepKind::Edit, &["se".into()]);
+        assert!(owned.hold == Hold::PushesAndStarts);
+        let left = owned.of_an_ended_call();
+        assert!(left.hold == Hold::Nothing && left.recording.len() == 1);
+    }
+
+    #[test]
+    fn a_call_behind_a_long_one_says_so_and_ends_nothing() {
+        let mut client = Client::new(Duration::from_millis(400));
+        client.run(1, &[60]);
+        client.run(2, &[60]);
+        assert!(client.told(1).starts_with("`60"));
+        let behind = client.told(2);
+        assert!(
+            behind.starts_with("this call has not begun: in an earlier one `60"),
+            "{behind}"
+        );
+        // It was sent before anybody knew that the first one takes long.
+        assert!(!behind.contains("Ended"), "{behind}");
+        thread::sleep(Duration::from_millis(600));
+        client.run(3, &[0]);
+        let next = client.told(3);
+        assert!(next.contains("Ended your earlier call in `60"), "{next}");
+        assert!(next.contains("call before its first step"), "{next}");
     }
 
     #[test]
@@ -2326,18 +2645,17 @@ mod tests {
     fn a_failure_holds_pushes_and_a_failed_write_play_starts_too() {
         const STARTED: &str = r#"{"ok":true,"launchNonce":"play-1"}"#;
         const TESTED: &str = r#"{"ok":false,"launchNonce":"play-1","stopped":true}"#;
-        let ran = |steps: &[&str], one_call: bool| {
-            let mut owned = OwnedSteps::default();
+        let ran = |mut owned: OwnedSteps, steps: &[&str], one_call: bool| {
             let mut ran = String::new();
             for command in steps {
                 if !one_call {
                     let earlier = std::mem::take(&mut owned);
-                    owned.follow(earlier);
+                    owned.follow(earlier, true);
                 }
                 let words = command.trim_start_matches('!').split_whitespace();
                 let args = meant(words.map(str::to_string).collect());
                 let kind = step_kind(&args);
-                let held = owned.holds(kind);
+                let held = owned.holds(kind, &args);
                 ran.push(if held { '-' } else { 'x' });
                 if held {
                     owned.skipped(kind, &args);
@@ -2419,6 +2737,76 @@ mod tests {
             ),
             (
                 &[
+                    "play -s",
+                    "!wait -p 1 Shop",
+                    "sc -p 1",
+                    "inp -p 1 click Shop",
+                    "l return(1)",
+                    "rs -p 1",
+                    "co",
+                    "play -r",
+                    "inp -p 1 click Shop",
+                ],
+                "xxx-x-x--",
+                "xxx-x-x--",
+                1,
+                "`wait -p 1 Shop` failed",
+            ),
+            (
+                &[
+                    "play -s -p 2",
+                    "!inp -p 1 click Shop",
+                    "play --leave -p 2",
+                    "l return(1)",
+                    "play -x",
+                    "play -s",
+                    "l return(1)",
+                    "test",
+                    "play -r -p 2",
+                    "play --leave -p 2",
+                    "play -x",
+                    "ps",
+                ],
+                "xx-x--------",
+                "xx-x-------x",
+                1,
+                "`inp -p 1 click Shop` failed, so `ps` did not run",
+            ),
+            (
+                &[
+                    "play -s",
+                    "!inp -p 1 click Shop --shot-before",
+                    "wait -p 1 Shop",
+                    "--place 5 inp -p 1 click Shop",
+                    "ui",
+                    "play -x",
+                    "play -r",
+                    "!l error(1)",
+                    "inp -p 1 click Shop",
+                ],
+                "xx-xx----",
+                "xx-xx----",
+                1,
+                "`inp -p 1 click Shop --shot-before` failed",
+            ),
+            (
+                &[
+                    "play -s",
+                    "!se A.luau a b",
+                    "play -r",
+                    "inp -p 1 click Shop",
+                    "sc -p 1",
+                    "l return(1)",
+                    "play -s",
+                    "play -x",
+                ],
+                "xx--x--x",
+                "xx--x--x",
+                0,
+                "`se A.luau a b` failed",
+            ),
+            (
+                &[
                     "!ps Main.luau",
                     "play -s",
                     "do shop",
@@ -2470,9 +2858,22 @@ mod tests {
             ),
         ] {
             let expected = (one_call.to_owned(), open, cause.to_owned());
-            assert_eq!(ran(steps, true), expected, "{steps:?}");
-            let (ran, ..) = ran(steps, false);
+            let fresh = OwnedSteps::default;
+            assert_eq!(ran(fresh(), steps, true), expected, "{steps:?}");
+            let (ran, ..) = ran(fresh(), steps, false);
             assert_eq!(ran, separate_calls, "{steps:?}");
+        }
+        for (steps, expected) in [
+            (&["play -s", "inp -p 1 click Shop", "ps"][..], "---"),
+            (&["l return(1)", "play -r", "sc -p 1"], "x-x"),
+            (&["!se A.luau a b", "play -s"], "x-"),
+            (&["se A.luau a b", "play -s", "inp -p 1 click Shop"], "xxx"),
+        ] {
+            let mut earlier = OwnedSteps::default();
+            earlier.failed(StepKind::Push, &["se".into(), "A.luau".into()]);
+            let mut owned = OwnedSteps::default();
+            owned.follow(earlier, false);
+            assert_eq!(ran(owned, steps, true).0, expected, "{steps:?}");
         }
     }
 

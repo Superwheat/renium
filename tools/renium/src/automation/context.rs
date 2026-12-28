@@ -380,7 +380,7 @@ fn studio_candidates(
                     return Ok(Some(shown.title));
                 }
                 // One without a window that another home folder's Renium opened.
-                #[cfg(windows)]
+                #[cfg(not(target_os = "linux"))]
                 if crate::studio::input::process_executable_path(pid).is_ok_and(|program| {
                     crate::studio::headless::is_foreign(&program.to_string_lossy(), pid)
                 }) {

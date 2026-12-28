@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::network::Preset;
-use super::validate_luau_syntax;
+use super::{play_names, validate_luau_syntax};
 use crate::cli::StartStopPlayArgs;
 use crate::system::files::{atomic_write_file, write_bytes_if_changed};
 
@@ -72,7 +72,7 @@ pub(crate) fn one_line(source: &str) -> String {
 
 /// The parts of the last start, kept in `.renium/last-start.json`. The daemon
 /// keeps its players, mode and saves, and a stop answers with the device.
-#[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub(super) struct LastStart {
     until: Option<String>,
@@ -130,8 +130,41 @@ impl LastStart {
         atomic_write_file(&last_start_path(root), &serde_json::to_vec_pretty(self)?)
     }
 
+    /// Without the Luau that asks for a player the restart leaves out, and a
+    /// line that names it.
+    fn for_players(&self, players: Option<u32>) -> (Self, Option<String>) {
+        let mut last = self.clone();
+        let players = players.unwrap_or(u32::MAX);
+        let mut left = Vec::new();
+        for (flag, part) in [
+            ("until", &mut last.until),
+            ("client-until", &mut last.client_until),
+            ("setup", &mut last.setup),
+            ("teardown", &mut last.teardown),
+        ] {
+            let missing = part
+                .as_deref()
+                .and_then(|luau| play_names::numbered_players(luau).max())
+                .filter(|number| *number > players);
+            if let Some(number) = missing
+                && let Some(luau) = part.take()
+            {
+                left.push(format!("--{flag} {} (no p{number})", one_line(&luau)));
+            }
+        }
+        let said = (!left.is_empty()).then(|| format!("left out: {}", left.join(" ")));
+        (last, said)
+    }
+
     /// Fills the parts `args` leaves open, each as a whole, and names them.
     pub(super) fn repeat_in(&self, args: &mut StartStopPlayArgs) -> Option<String> {
+        let (last, left) = self.for_players(args.players);
+        let repeated = last.fill(args);
+        let said = [repeated, left].into_iter().flatten().collect::<Vec<_>>();
+        (!said.is_empty()).then(|| said.join("; "))
+    }
+
+    fn fill(&self, args: &mut StartStopPlayArgs) -> Option<String> {
         let mut named = Vec::new();
         let mut name = |flag: &str, value: Option<String>| {
             if let Some(value) = value {
@@ -244,6 +277,36 @@ mod tests {
         assert_eq!(changed.at.as_deref(), Some("0,5,0"));
         assert_eq!(changed.net, Some(Preset::Off));
         assert_eq!(changed.fixture.setup.as_deref(), Some("shared.x = 1"));
+
+        LastStart::of(&play(&[
+            "play",
+            "-s",
+            "-p",
+            "2",
+            "--until",
+            "DataService.get(p1) and DataService.get(p2)",
+            "--setup",
+            "stand(p1, workspace.Shop)",
+        ]))
+        .save(&root)
+        .unwrap();
+        for (players, until, said) in [
+            (
+                "1",
+                None,
+                "--setup stand(p1, workspace.Shop) (--plain starts without); left out: --until DataService.get(p1) and DataService.get(p2) (no p2)",
+            ),
+            (
+                "2",
+                Some("DataService.get(p1) and DataService.get(p2)"),
+                "--until DataService.get(p1) and DataService.get(p2) --setup stand(p1, workspace.Shop) (--plain starts without)",
+            ),
+        ] {
+            let mut again = play(&["play", "-r", "-p", players]);
+            let repeated = LastStart::read(&root).repeat_in(&mut again);
+            assert_eq!(repeated.as_deref(), Some(said));
+            assert_eq!(again.until.as_deref(), until);
+        }
 
         LastStart::of(&play(&["play", "-s"])).save(&root).unwrap();
         let mut nothing = play(&["play", "-r"]);

@@ -406,7 +406,7 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
         ] = sides
             && let Some(held) = with_ids_since(held, studio)?
         {
-            (baseline.to_mut().entries).insert(store.clone(), SnapshotEntry::File(held));
+            (baseline.to_mut().entries).insert(store.clone(), SnapshotEntry::file(held));
         }
     }
     let last = (baseline.entries.iter())
@@ -462,28 +462,21 @@ fn merge_each_path(
         studio,
         ..
     } = *sides;
-    let mut paths = baseline
-        .into_iter()
-        .flat_map(|snapshot| snapshot.entries.keys())
-        .chain(editor.entries.keys())
-        .chain(studio.entries.keys())
-        .cloned()
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.dedup();
-    let mut merged = BTreeMap::new();
+    let nothing = PathMap::new();
+    let known = baseline.map_or(&nothing, |snapshot| &snapshot.entries);
+    let mut merged = PathMap::new();
     let mut changes = MergeChanges::default();
-    for path in paths {
-        let base = baseline.and_then(|snapshot| snapshot.entries.get(&path));
-        let editor_entry = editor.entries.get(&path);
-        let studio_entry = studio.entries.get(&path);
-        let result = if known_differences.is_some_and(|paths| !paths.contains(&path)) {
+    let mut otherwise = Vec::new();
+    for (path, sides_there) in together([known, &editor.entries, &studio.entries]) {
+        let [base, editor_entry, studio_entry] = sides_there;
+        let result = if known_differences.is_some_and(|paths| !paths.contains(path)) {
             MergedEntry {
                 value: editor_entry.cloned(),
                 editor_changed: false,
                 studio_changed: false,
                 aligned_studio: None,
                 editor_script_paths: None,
+                named_otherwise: Vec::new(),
             }
         } else if path
             .file_name()
@@ -491,11 +484,11 @@ fn merge_each_path(
             .is_some_and(is_service_settings_file_name)
         {
             pass("store merge", || {
-                merge_settings_entry(&path, sides, base.is_none(), conflicts)
+                merge_settings_entry(path, sides, base.is_none(), conflicts)
             })?
         } else {
             merge_entry(
-                &path,
+                path,
                 base,
                 editor_entry,
                 studio_entry,
@@ -512,11 +505,14 @@ fn merge_each_path(
                 changes.aligned_studio.insert(path.clone(), document);
             }
         }
+        if !result.named_otherwise.is_empty() {
+            otherwise.push((path.clone(), result.named_otherwise));
+        }
         if let Some(paths) = result.editor_script_paths {
             changes.editor_script_paths.insert(path.clone(), paths);
         }
         if let Some(value) = result.value {
-            merged.insert(path, value);
+            merged.insert(path.clone(), value);
         }
     }
     pass("merge: references between stores", || {
@@ -525,7 +521,8 @@ fn merge_each_path(
             &mut merged,
             conflicts,
             &mut changes,
-        )
+        )?;
+        reference_settlement::refer_to_where_it_stands(&mut merged, otherwise, &mut changes)
     })?;
     keep_directories_implied_by_files(&mut merged, sides, &mut changes);
     pass("merge: script paths settled", || {
@@ -540,7 +537,7 @@ fn merge_each_path(
 /// deletion) would otherwise drop the folder the files hold it in and fail the
 /// readback against the folder Studio recreated around the script.
 fn keep_directories_implied_by_files(
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     sides: &SnapshotSides<'_>,
     changes: &mut MergeChanges,
 ) {
@@ -556,7 +553,7 @@ fn keep_directories_implied_by_files(
 
 fn keep_directories_implied_by_file(
     file: &Path,
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     sides: &SnapshotSides<'_>,
     changes: &mut MergeChanges,
 ) {
@@ -590,7 +587,7 @@ fn keep_directories_implied_by_file(
 }
 
 pub(crate) fn script_paths_by_settings_id(
-    entries: &BTreeMap<PathBuf, SnapshotEntry>,
+    entries: &PathMap<SnapshotEntry>,
     settings_path: &Path,
 ) -> Result<HashMap<String, PathBuf>> {
     let Some(entry) = entries.get(settings_path) else {
@@ -709,6 +706,37 @@ pub(crate) fn source_paths_by_settings_index(
     Ok(paths)
 }
 
+/// The folder of the scripts of the store at `settings_path`, and the root of
+/// its project unless the folder is named from there.
+fn folder_of_scripts(settings_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    if settings_path
+        .file_name()
+        .is_some_and(|name| name == crate::system::files::SERVICE_SETTINGS_FILE_NAME)
+    {
+        let folder = settings_path
+            .parent()
+            .context("A service settings path has no parent")?;
+        return Ok((folder.to_path_buf(), None));
+    }
+    let project = crate::app::context::project_override()
+        .context("Script reconciliation requires the selected project")?;
+    let root = project.parent().context("Selected project has no root")?;
+    Ok((
+        crate::project::storage::source_directory(&root.join(settings_path)),
+        Some(root.to_path_buf()),
+    ))
+}
+
+/// The same folder from the root of the project.
+pub(super) fn script_folder_in_project(settings_path: &Path) -> Result<PathBuf> {
+    let (folder, root) = folder_of_scripts(settings_path)?;
+    let Some(root) = root else {
+        return Ok(folder);
+    };
+    (folder.strip_prefix(&root).map(Path::to_path_buf))
+        .context("Script source is outside its project")
+}
+
 /// The files of the scripts at `rows`.
 pub(super) fn source_paths_of_rows(
     document: &SettingsBytecode,
@@ -718,26 +746,7 @@ pub(super) fn source_paths_of_rows(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let (service_dir, project_root) = if settings_path
-        .file_name()
-        .is_some_and(|name| name == crate::system::files::SERVICE_SETTINGS_FILE_NAME)
-    {
-        (
-            settings_path
-                .parent()
-                .context("A service settings path has no parent")?
-                .to_path_buf(),
-            None,
-        )
-    } else {
-        let project = crate::app::context::project_override()
-            .context("Script reconciliation requires the selected project")?;
-        let root = project.parent().context("Selected project has no root")?;
-        (
-            crate::project::storage::source_directory(&root.join(settings_path)),
-            Some(root.to_path_buf()),
-        )
-    };
+    let (service_dir, project_root) = folder_of_scripts(settings_path)?;
     let service = document
         .instances
         .iter()
@@ -768,7 +777,7 @@ pub(super) fn source_paths_of_rows(
 /// The entry of the script at `path`, which another tool may have written in
 /// the other form of its file.
 pub(super) fn script_entry<'a>(
-    entries: &'a BTreeMap<PathBuf, SnapshotEntry>,
+    entries: &'a PathMap<SnapshotEntry>,
     path: &Path,
 ) -> Option<&'a SnapshotEntry> {
     let entry = entries.get(path);
@@ -790,9 +799,9 @@ fn unnamed_script(
 pub(crate) fn changed_script_source_ids(
     settings_path: &Path,
     baseline: &SettingsBytecode,
-    baseline_entries: &BTreeMap<PathBuf, SnapshotEntry>,
+    baseline_entries: &PathMap<SnapshotEntry>,
     observed: &SettingsBytecode,
-    observed_entries: &BTreeMap<PathBuf, SnapshotEntry>,
+    observed_entries: &PathMap<SnapshotEntry>,
 ) -> Result<HashSet<String>> {
     let baseline_indices = baseline
         .instances
@@ -874,7 +883,7 @@ fn source_merged_by_identity(
 /// the nearest folder some side knows.
 fn place_directories_above(
     file: &Path,
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     sides: &SnapshotSides<'_>,
     touched: &mut BTreeSet<PathBuf>,
 ) {
@@ -908,20 +917,12 @@ fn place_directories_above(
 /// script goes), so it is kept.
 fn drop_directories_emptied_above(
     file: &Path,
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     sides: &SnapshotSides<'_>,
     touched: &mut BTreeSet<PathBuf>,
 ) {
-    // What a folder holds sorts right behind it.
-    let holds_something = |entries: &BTreeMap<PathBuf, SnapshotEntry>, folder: &Path| {
-        entries
-            .range::<Path, _>((
-                std::ops::Bound::Excluded(folder),
-                std::ops::Bound::Unbounded,
-            ))
-            .next()
-            .is_some_and(|(path, _)| path.starts_with(folder))
-    };
+    let holds_something =
+        |entries: &PathMap<SnapshotEntry>, folder: &Path| entries.below(folder).next().is_some();
     let stands_empty = |snapshot: &ProjectSnapshot, folder: &Path| {
         matches!(snapshot.entries.get(folder), Some(SnapshotEntry::Directory))
             && !holds_something(&snapshot.entries, folder)
@@ -949,7 +950,7 @@ fn drop_directories_emptied_above(
 /// folders that leaves empty.
 pub(crate) fn settle_script_paths(
     sides: &SnapshotSides<'_>,
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     conflicts: &mut ConflictLog,
     changes: &mut MergeChanges,
 ) -> Result<()> {
@@ -1037,10 +1038,14 @@ pub(crate) fn settle_script_paths(
                 None => Ok(None),
             })
             .collect::<Result<Vec<_>>>()?;
-        let paths = (read.iter())
-            .map(|store| match store {
-                Some(store) => script_paths_of(store, &settings_path),
-                None => Ok(HashMap::new()),
+        let selection = crate::app::context::thread_selection();
+        let paths = (read.par_iter())
+            .map(|store| {
+                let _selected = crate::app::context::select_as(selection.clone());
+                match store {
+                    Some(store) => script_paths_of(store, &settings_path),
+                    None => Ok(HashMap::new()),
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let [baseline_paths, editor_paths, studio_paths, merged_paths] =
@@ -1091,7 +1096,7 @@ pub(crate) fn settle_script_paths(
             },
             |path| studio.entries.contains_key(path),
         );
-        let no_text = SnapshotEntry::File(Vec::new());
+        let no_text = SnapshotEntry::file(Vec::new());
         let mut one_sided = Vec::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
@@ -1133,14 +1138,18 @@ pub(crate) fn settle_script_paths(
                 moved().or_else(|| editor.entries.get(editor_path)),
                 studio.entries.get(studio_path),
             );
-            let source = source_merged_by_identity(
-                (desired, editor_path),
-                (id, merged_store, &names),
-                base,
-                sources,
-                conflicts,
-                &mut identity_conflicts,
-            );
+            let source = match (base, sources) {
+                // The last sync tells no text of it, so none removed it.
+                (None, (Some(text), None) | (None, Some(text))) => Some(text.clone()),
+                _ => source_merged_by_identity(
+                    (desired, editor_path),
+                    (id, merged_store, &names),
+                    base,
+                    sources,
+                    conflicts,
+                    &mut identity_conflicts,
+                ),
+            };
             // One side removed the file, the other moved the script.
             let gone =
                 source.is_none() && base.is_some() && sources.0.is_none() != sources.1.is_none();
@@ -1256,7 +1265,7 @@ pub(crate) fn settle_script_paths(
 /// what it changed on either side, in line with them.
 pub(super) fn settle_placed_scripts(
     sides: &SnapshotSides<'_>,
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    merged: &mut PathMap<SnapshotEntry>,
     changes: &mut MergeChanges,
     placed: &[PathBuf],
     vacated: &[PathBuf],
@@ -1297,7 +1306,7 @@ pub(crate) fn merge_entry(
     conflicts: &mut ConflictLog,
 ) -> MergedEntry {
     // A part of the project file that no sync had yet gave nothing.
-    let nothing = SnapshotEntry::File(b"{}".to_vec());
+    let nothing = SnapshotEntry::file(b"{}");
     let (base, first_pairing) = match base {
         None if config::project_part(path).is_some() => (Some(&nothing), false),
         _ => (base, first_pairing),
@@ -1324,6 +1333,7 @@ pub(crate) fn merge_entry(
         value,
         aligned_studio: None,
         editor_script_paths: None,
+        named_otherwise: Vec::new(),
     }
 }
 
@@ -1404,7 +1414,7 @@ fn merged_values(
     studio: Option<&SnapshotEntry>,
 ) -> Option<(SnapshotEntry, bool)> {
     let text = |entry: Option<&SnapshotEntry>| match entry {
-        Some(SnapshotEntry::File(bytes)) => String::from_utf8(bytes.clone()).ok(),
+        Some(SnapshotEntry::File(bytes)) => String::from_utf8(bytes.to_vec()).ok(),
         _ => None,
     };
     let (base, editor, studio) = (text(base)?, text(editor)?, text(studio)?);
@@ -1413,7 +1423,7 @@ fn merged_values(
     let mut clashed = false;
     let merged = config::merged_json(Some(&base?), Some(&mine?), Some(&theirs?), &mut clashed)?;
     let written = config::jsonc_holding(&editor, &merged).ok()?;
-    Some((SnapshotEntry::File(written.into_bytes()), clashed))
+    Some((SnapshotEntry::file(written.into_bytes()), clashed))
 }
 
 /// A script both sides edited since the last sync, merged line by line (see
@@ -1451,7 +1461,7 @@ fn merged_source(
     let (base, editor_text, studio) = (text(base)?, text(editor)?, text(studio)?);
     let merged = text_merge::merge_script_lines(&base, &editor_text, &studio)?;
     let merged = with_line_endings_of(merged, std::str::from_utf8(editor).ok()?);
-    Some(SnapshotEntry::File(merged.into_bytes()))
+    Some(SnapshotEntry::file(merged.into_bytes()))
 }
 
 pub(crate) fn is_source_path(path: &Path) -> bool {
@@ -1697,6 +1707,7 @@ pub(crate) fn merge_settings_entry(
             studio_changed: false,
             aligned_studio: None,
             editor_script_paths: None,
+            named_otherwise: Vec::new(),
         });
     }
     let open_before = conflicts.open().len();
@@ -1727,6 +1738,7 @@ pub(crate) fn merge_settings_entry(
             studio_changed: false,
             aligned_studio: None,
             editor_script_paths: None,
+            named_otherwise: named_otherwise(&editor_doc, &[&studio_doc]),
         });
     }
     pass("store merge: derived properties removed", || {
@@ -1736,6 +1748,7 @@ pub(crate) fn merge_settings_entry(
     let mut names = (rows.as_ref()).map_or_else(Default::default, |rows| rows.names());
     let editor_script_paths;
     let mut taken_from_files = false;
+    let mut otherwise = Vec::new();
     let (merged, editor_equivalent, studio_equivalent, aligned_studio) = if first_pairing {
         let previous_conflicts = conflicts.open().len();
         super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
@@ -1821,6 +1834,7 @@ pub(crate) fn merge_settings_entry(
             super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
         });
         pass("store merge: equivalent values aligned", || {
+            otherwise = named_otherwise(&editor_doc, &[&base_doc, &studio_doc]);
             follow_moved_targets(&mut base_doc, [&mut editor_doc, &mut studio_doc]);
             super::silence::say_what_studio_held(&mut base_doc, [&editor_doc, &studio_doc]);
             align_equivalent_values(&base_doc, &mut editor_doc);
@@ -1957,7 +1971,8 @@ pub(crate) fn merge_settings_entry(
                 encoded
             }
         })
-        .with_context(|| format!("Failed to merge {}", path.display()))?,
+        .with_context(|| format!("Failed to merge {}", path.display()))?
+        .into(),
     );
     let studio_changed = studio.is_none() || !studio_equivalent;
     Ok(MergedEntry {
@@ -1971,6 +1986,7 @@ pub(crate) fn merge_settings_entry(
                 None => document,
             }),
         editor_script_paths: Some(editor_script_paths),
+        named_otherwise: otherwise,
     })
 }
 

@@ -70,6 +70,25 @@ fn a_place_build_finds_a_reference_by_its_service_and_id_before_its_path() {
 }
 
 #[test]
+fn a_pulled_reference_into_another_service_builds_in_a_mapped_project() {
+    let fx = outside_reference_fixture("mapped-session-id");
+    let mut workspace = fx.read_store("Workspace");
+    workspace.instances[6].properties.insert(
+        "Value".to_string(),
+        json!({"_type": "Ref", "debugId": "0_34523", "pathSegments": UTIL, "pathOrdinals": [1, 1, 1]}),
+    );
+    fx.write_store("Workspace", &workspace);
+    fs::create_dir(fx.path("kits")).unwrap();
+    fs::write(fx.path("kits/Kit.luau"), "return {}\n").unwrap();
+    let project = json!({"tree": {"ServerStorage": {"Kits": {"$path": "kits"}}}});
+    fs::write(fx.path("renium.project.jsonc"), project.to_string()).unwrap();
+    assert_eq!(
+        built_reference_target(&fx, "Workspace.Target").as_deref(),
+        Some("ServerScriptService.Tools.Util")
+    );
+}
+
+#[test]
 fn a_batch_resolves_references_against_what_it_leaves() {
     let fx = Fixture::new("batch-forward");
     let result = run_batch(

@@ -3,8 +3,6 @@
 //! have it, and puts what comes behind it, so the state it holds of Studio
 //! has to stand in that order and not in the files'.
 
-use std::ops::Bound;
-
 use super::merge::{script_paths_of, scripts_document};
 use super::unlike_rows::{
     ids_of, ids_under, store_changed, under_ids_of, with_ids, with_the_files_ids, with_values_of,
@@ -231,7 +229,7 @@ impl Places {
 
     /// Has the references of `store` that lead to these places name the other
     /// ones, and answers whether it holds one.
-    pub(crate) fn refer(&self, store: &mut Vec<u8>) -> Result<bool> {
+    pub(crate) fn refer(&self, store: &mut FileBytes) -> Result<bool> {
         if self.0.is_empty() || !reads_in_blocks(store) {
             return Ok(false);
         }
@@ -256,7 +254,7 @@ impl Places {
             }
         }
         if refers {
-            *store = edited.encode(&document)?;
+            *store = edited.encode(&document)?.into();
         }
         Ok(refers)
     }
@@ -358,16 +356,8 @@ pub(super) fn studios_order(
     studio: &ProjectSnapshot,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) -> Result<StudiosOrder> {
-    (files.entries.par_iter())
-        .filter_map(|(path, files)| {
-            let (SnapshotEntry::File(files), Some(SnapshotEntry::File(studio))) =
-                (files, studio.entries.get(path))
-            else {
-                return None;
-            };
-            if files == studio || !is_store_path(path) {
-                return None;
-            }
+    (files.unlike_stores(studio).into_par_iter())
+        .filter_map(|(path, [files, studio])| {
             let order = match prepared.get(path) {
                 Some(change) => Ok(in_studios_order(&change.current, &change.previous)),
                 None => order_of_copies(files, studio),
@@ -385,23 +375,28 @@ pub(super) fn order_of_copies(files: &[u8], studio: &[u8]) -> Result<Option<InSt
     let read = |store: &[u8]| SettingsBytecode::held_structure(store);
     let (here, there) = rayon::join(|| read(files), || read(studio));
     let (here, there) = (here?, there?);
-    let told = here.instances.len() == there.instances.len()
-        && (rows_by_id(&here.instances, &there.instances).iter())
-            .zip(&here.instances)
-            .all(|(was, now)| {
-                was.is_some_and(|was| {
-                    let was = &there.instances[was];
-                    was.name == now.name && was.class_name == now.class_name
-                })
-            });
-    if told {
+    let rows = rows_by_id(&here.instances, &there.instances);
+    let paired = rows.iter().flatten().count();
+    let counts = [&here, &there].map(|side| side.instances.len());
+    let alike = (rows.iter().zip(&here.instances)).all(|(was, now)| {
+        was.is_none_or(|was| {
+            let was = &there.instances[was];
+            was.name == now.name && was.class_name == now.class_name
+        })
+    });
+    if alike && counts == [paired; 2] {
         return Ok(in_studios_order(&here, &there));
     }
     let mut names = ahash::AHashSet::with_capacity(here.instances.len());
     if (here.instances.iter()).all(|row| names.insert((row.parent_index, row.name.as_str()))) {
         return Ok(None);
     }
-    let read = |store: &[u8]| settings_document(Some(&SnapshotEntry::File(store.to_vec())));
+    // Where one side alone has instances the other lacks, none of them is one
+    // of the other's under another id.
+    if alike && counts.contains(&paired) {
+        return Ok(in_studios_order(&here, &there));
+    }
+    let read = |store: &[u8]| settings_document(Some(&SnapshotEntry::file(store.to_vec())));
     let (here, there) = rayon::join(|| read(files), || read(studio));
     let (here, mut there) = (here?, there?);
     if settings_documents_positionally_equivalent(&here, &there)
@@ -529,16 +524,9 @@ fn stores_in_disorder(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
 ) -> Result<BTreeMap<PathBuf, [Arc<SettingsBytecode>; 2]>> {
-    (studio.entries.par_iter())
-        .filter_map(|(path, studio)| {
-            let (SnapshotEntry::File(studio), Some(SnapshotEntry::File(files))) =
-                (studio, files.entries.get(path))
-            else {
-                return None;
-            };
-            if studio == files || !is_store_path(path) || same_structure_frame(files, studio) {
-                return None;
-            }
+    (files.unlike_stores(studio).into_par_iter())
+        .filter(|(_, [files, studio])| !same_structure_frame(files, studio))
+        .filter_map(|(path, [files, studio])| {
             let read = |store: &[u8]| SettingsBytecode::held_structure(store);
             let pair = read(files).and_then(|files| Ok([files, read(studio)?]));
             let pair = pair.map(|[files, studio]| {
@@ -582,7 +570,7 @@ pub(super) fn stores_beside(
 
 /// The stores whose order the references and script files of a held copy of
 /// Studio go by, wherever that is not the one the copy has them in.
-pub(super) type HeldNames = BTreeMap<PathBuf, Vec<u8>>;
+pub(super) type HeldNames = BTreeMap<PathBuf, FileBytes>;
 
 /// Has the references and the script files of `studio` name each instance by
 /// the place it has in the files, as those do, or by Studio's in a store that
@@ -766,7 +754,7 @@ pub(super) fn as_last_synced(
     move_files(&mut before, moves);
     for (path, synced) in stores {
         if let Some(SnapshotEntry::File(store)) = before.entries.get_mut(&path) {
-            *store = in_order(store, &synced)?;
+            *store = in_order(store, &synced)?.into();
         }
     }
     (before.entries.par_iter_mut()).try_for_each(|(path, entry)| match entry {
@@ -786,7 +774,7 @@ pub(super) fn ids_in_kept_order(
     synced: &SyncedFiles,
     (captured, held): (
         impl Fn(&Path) -> bool + Sync,
-        impl Fn(&Path) -> Option<Vec<u8>> + Sync,
+        impl Fn(&Path) -> Option<FileBytes> + Sync,
     ),
 ) -> Result<HashMap<PathBuf, Vec<String>>> {
     let kept = kept_order(&synced.path)?;
@@ -825,11 +813,14 @@ fn ids_by_contents([files, studio]: [&[u8]; 2]) -> Result<Option<Vec<String>>> {
 /// `synced` copy hold the same ones as Studio, and else by what they hold too.
 fn ids_told_as_kept(
     [files, studio]: [&[u8]; 2],
-    synced: Option<Vec<u8>>,
+    synced: Option<FileBytes>,
     apart: &Apart,
 ) -> Result<Option<Vec<String>>> {
     let there = SettingsBytecode::held_structure(studio)?;
-    for held in [Some(files), synced.as_deref()].into_iter().flatten() {
+    for held in [Some(files), synced.as_ref().map(|synced| &synced[..])]
+        .into_iter()
+        .flatten()
+    {
         let read = |rows: &[usize]| decode_rows_with_structure(studio, &there.instances, rows);
         if let Some((fits, ids)) = ids_as_kept(held, (&there, read), apart)? {
             return Ok(fits.then_some(ids));
@@ -852,7 +843,7 @@ pub(super) fn stores_in_kept_order(
     let held = |path: &Path| synced.kept(path);
     for (path, ids) in ids_in_kept_order(files, studio, synced, (|_| true, held))? {
         if let Some(SnapshotEntry::File(store)) = studio.entries.get_mut(&path) {
-            *store = with_ids(store, &ids)?;
+            *store = with_ids(store, &ids)?.into();
             let store = SnapshotEntry::File(store.clone());
             apart.entries.insert(path, store);
         }
@@ -893,7 +884,7 @@ pub(super) fn stand_as_studio(
         if let (Some(SnapshotEntry::File(store)), SnapshotEntry::File(stands)) =
             (side.entries.get_mut(&path), &stands.entries[&path])
         {
-            *store = in_order(store, &*SettingsBytecode::held_structure(stands)?)?;
+            *store = in_order(store, &*SettingsBytecode::held_structure(stands)?)?.into();
         }
     }
     Ok(())
@@ -1008,7 +999,7 @@ pub(crate) fn stage_in_kept_order(
 }
 
 fn stage_in_order(staged: &Path, store: &[u8], order: InStudio) -> Result<()> {
-    let mut ordered = in_order(store, &order.store)?;
+    let mut ordered = in_order(store, &order.store)?.into();
     Places(order.places.into_iter().collect()).refer(&mut ordered)?;
     write_bytes_if_changed(staged, &ordered)
 }
@@ -1071,7 +1062,7 @@ pub(super) fn aligned_as_the_files(
     files: &ProjectSnapshot,
     studio: &mut ProjectSnapshot,
     kept: impl Fn(&Path) -> Option<Vec<String>> + Sync,
-    synced: impl Fn(&Path) -> Option<Vec<u8>> + Sync,
+    synced: impl Fn(&Path) -> Option<FileBytes> + Sync,
     named: (impl Fn(&Path) -> bool + Sync, &HeldNames),
     beside: &StudiosOrder,
 ) -> Result<(ProjectSnapshot, Option<Vec<PathBuf>>)> {
@@ -1102,7 +1093,7 @@ pub(super) fn named_in(store: &SettingsBytecode, row: usize) -> (&str, Option<&s
 fn places_of_the_gone(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
-    synced: impl Fn(&Path) -> Option<Vec<u8>>,
+    synced: impl Fn(&Path) -> Option<FileBytes>,
 ) -> Result<Places> {
     let mut places = Places::default();
     for (path, entry) in &files.entries {
@@ -1162,12 +1153,7 @@ fn move_files(side: &mut ProjectSnapshot, moves: Vec<(PathBuf, PathBuf)>) {
     }
     for (from, _) in &moves {
         for folder in from.ancestors().skip(1) {
-            let behind = (Bound::Excluded(folder), Bound::Unbounded);
-            let mut behind = entries.range::<Path, _>(behind);
-            if behind
-                .next()
-                .is_some_and(|(path, _)| path.starts_with(folder))
-            {
+            if entries.below(folder).next().is_some() {
                 break;
             }
             entries.remove(folder);
@@ -1191,7 +1177,7 @@ pub(super) fn in_order_of_the_files(
         let Some(SnapshotEntry::File(store)) = ordered.entries.get_mut(path) else {
             continue;
         };
-        *store = in_order(store, files)?;
+        *store = in_order(store, files)?.into();
     }
     Ok(Some((ordered, stores.into_keys().collect())))
 }
@@ -1264,14 +1250,14 @@ pub(super) fn name_in_order(changes: &mut EditorChangeSet, order: &StudiosOrder)
 pub(super) fn stand_in_order(
     held: &mut ProjectSnapshot,
     order: &StudiosOrder,
-) -> Result<BTreeMap<PathBuf, Option<SnapshotEntry>>> {
-    let mut files = BTreeMap::new();
+) -> Result<PathMap<Option<SnapshotEntry>>> {
+    let mut files = PathMap::new();
     for (path, order) in order {
         let Some(SnapshotEntry::File(store)) = held.entries.get(path) else {
             continue;
         };
         let ordered = in_order(store, &order.store)?;
-        let was = (held.entries).insert(path.clone(), SnapshotEntry::File(ordered));
+        let was = (held.entries).insert(path.clone(), SnapshotEntry::file(ordered));
         files.insert(path.clone(), was);
     }
     Ok(files)
@@ -1784,9 +1770,7 @@ fn a_change_names_an_instance_by_its_place_in_studio() {
         path: state.clone(),
         ..Default::default()
     };
-    let synced = synced
-        .remember(sent, &[], &hashes, BTreeMap::new())
-        .unwrap();
+    let synced = synced.remember(sent, &[], &hashes, PathMap::new()).unwrap();
     let now = ["new", "first", "second", "third"];
     store(&now).write_file(&written).unwrap();
     let rows = (now.iter().enumerate()).map(|(at, id)| {
@@ -1917,7 +1901,7 @@ fn what_a_push_brings_back_stands_last_in_studio() {
         encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
     };
     let side = |store: &[u8]| ProjectSnapshot {
-        entries: [(path.clone(), SnapshotEntry::File(store.to_vec()))].into(),
+        entries: [(path.clone(), SnapshotEntry::file(store.to_vec()))].into(),
     };
     let ids = |side: &ProjectSnapshot| match &side.entries[&path] {
         SnapshotEntry::File(store) => (SettingsBytecode::decode_structure(store).unwrap())
@@ -2088,7 +2072,7 @@ fn what_jumped_tells_studios_order() {
     let path = PathBuf::from("instances/Workspace.renium");
     let bytes = |lists: &Lists| encode_settings_bytecode(&document(lists)).unwrap();
     let side = |store: Vec<u8>| ProjectSnapshot {
-        entries: [(path.clone(), SnapshotEntry::File(store))].into(),
+        entries: [(path.clone(), SnapshotEntry::file(store))].into(),
     };
     let jumped = AtomicUsize::new(0);
     run_seeds(200, |seed, log| {

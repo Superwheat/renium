@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use super::luau_names::{Definition, Names, Use, names, undefined};
-use super::requires::{edits_for_place, required_at, way_to, words};
+use super::luau_words::words;
+use super::requires::{edits_for_place, required_at, way_to};
 use crate::app::mcp::checks::quoted;
 
 /// What a value may call for the module to make it anew: it gives the same

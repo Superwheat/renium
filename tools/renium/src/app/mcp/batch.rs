@@ -61,6 +61,10 @@ impl StoppedBatches {
                 named(gaps.iter().map(|gap| gap.1)),
             )
         };
+        if !gaps.is_empty() {
+            // Whoever goes on with an earlier call has not read of these.
+            tokens.clear();
+        }
         tokens.push(token.clone());
         let mut kept = self.0.lock_recover();
         if kept.len() == MAX_STOPPED {

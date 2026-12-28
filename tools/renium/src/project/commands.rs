@@ -2,6 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -58,6 +59,7 @@ use crate::system::files::{
     absolutize_under, canonical_path, exact_path_key as path_slash, path_key,
     service_settings_path, strip_extended_prefix,
 };
+use crate::system::listing::list_again;
 fn structural_source_root(
     project: Option<&Path>,
     project_root: &Path,
@@ -137,159 +139,250 @@ impl Drop for Structures {
     }
 }
 
-/// The project staged, with the stores of `services` read beside the staging,
-/// which spends its time reading the project's folders. A project that needs
-/// no temporary stage resolves its targets in those stores; the stores of
-/// another are left to be read from its stage. A folder the project maps gets
-/// its store when one of the paths `named` leads into it.
-fn stage_reading(
-    loaded: &config::LoadedProject,
-    services: &[&str],
-    named: &[&str],
-) -> Result<(config::ProjectionStage, Structures)> {
-    let source_root = loaded.root.join(&loaded.project.source_root);
-    let mapped = MappedStores::of(&loaded.root);
-    for service in services {
+/// The project as a structural command reads it: each service is composed when
+/// it is asked for, and each store read once.
+struct Staged {
+    loaded: config::LoadedProject,
+    own: Rc<Option<config::OwnFiles>>,
+    stages: HashMap<String, config::ProjectionStage>,
+    structures: Structures,
+}
+
+impl Staged {
+    fn of(loaded: config::LoadedProject) -> Result<Self> {
+        Ok(Self {
+            own: config::own_files(&loaded)?,
+            loaded,
+            stages: HashMap::new(),
+            structures: Structures::default(),
+        })
+    }
+
+    /// With the store of `service` read beside the look into the project's
+    /// folders. A folder the project maps gets its store when one of the paths
+    /// `named` leads into it.
+    fn reading(loaded: config::LoadedProject, service: &str, named: &[&str]) -> Result<Self> {
+        let source_root = loaded.root.join(&loaded.project.source_root);
+        let mapped = MappedStores::of(&loaded.root);
         for (store, _) in (named.iter()).filter_map(|path| mapped.place(Some(service), path)) {
             // A folder without scripts is told of where a target is not found.
             let _ = find_service_store(&store);
         }
-    }
-    // A service that stays without a store is told where a target is not found.
-    let stores = (services.iter())
-        .map(|service| service_settings_path(&source_root.join(service)))
-        .filter(|store| find_service_store(store).is_ok())
-        .collect::<Vec<_>>();
-    let (stage, read) = std::thread::scope(|scope| {
-        let reading = scope.spawn(|| {
-            (stores.iter())
-                .filter_map(|store| Some((path_key(store), read_store_ahead(store).ok()?)))
-                .collect::<HashMap<_, _>>()
+        // A service that stays without a store is told where a target is not found.
+        let store = service_settings_path(&source_root.join(service));
+        let is_there = find_service_store(&store).is_ok();
+        let (own, read) = std::thread::scope(|scope| {
+            let reading = scope.spawn(|| is_there.then(|| read_store_ahead(&store).ok()));
+            (config::own_files(&loaded), reading.join())
         });
-        let stage = config::stage_project(loaded);
-        (stage, reading.join())
-    });
-    let read = read.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    let mut stage = stage?;
-    let mut structures = Structures(read);
-    if stage.is_temporary() {
-        structures = Structures::default();
-        // An edit finds an instance of the stage by its id in a store.
-        let mut taken = false;
-        for store in crate::project::storage::store_files(&loaded.root)? {
-            if crate::project::storage::service_for_store(&source_root, &store)
-                .is_some_and(|service| services.contains(&service.as_str()))
-            {
-                taken |= take_in_script_files(&store)?;
+        let read = read.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let read = read.flatten().map(|read| (path_key(&store), read));
+        let staged = Self {
+            own: own?,
+            loaded,
+            stages: HashMap::new(),
+            structures: Structures(read.into_iter().collect()),
+        };
+        if staged.composes(service) {
+            // An edit finds an instance of the stage by its id in a store.
+            for store in crate::project::storage::store_files(&staged.loaded.root)? {
+                let of = crate::project::storage::service_for_store(&source_root, &store);
+                if of.as_deref() == Some(service) {
+                    take_in_script_files(&store)?;
+                }
             }
         }
-        if taken {
-            stage = config::stage_project(loaded)?;
+        Ok(staged)
+    }
+
+    /// For a command that puts something into `parent`, which is made where
+    /// it is missing.
+    fn for_parent(
+        loaded: config::LoadedProject,
+        service: &str,
+        parent: &Target<'_>,
+    ) -> Result<Self> {
+        let mut staged = match parent.is_given() {
+            true => Self::reading(loaded, service, parent.path.as_slice())?,
+            false => Self::of(loaded)?,
+        };
+        let to_make = staged.ready_parent(service, service, parent)?;
+        staged.make_parent(service, to_make)?;
+        Ok(staged)
+    }
+
+    /// Whether `service` has more than its own folder and store.
+    fn composes(&self, service: &str) -> bool {
+        (self.own.as_ref().as_ref()).is_some_and(|own| !own.hold(service))
+    }
+
+    fn stage(&mut self, service: &str) -> Result<&config::ProjectionStage> {
+        if !self.stages.contains_key(service) {
+            let stage = config::stage_some(&self.loaded, self.own.as_ref().as_ref(), &[service])?;
+            self.stages.insert(service.to_string(), stage);
         }
+        Ok(&self.stages[service])
     }
-    Ok((stage, structures))
-}
 
-/// `stage_reading` for a command that puts something into `parent`.
-fn stage_for_parent(
-    loaded: &config::LoadedProject,
-    service: &str,
-    parent: &Target<'_>,
-) -> Result<(config::ProjectionStage, Structures)> {
-    let given = parent.is_given().then_some(service);
-    let (mut stage, mut structures) =
-        stage_reading(loaded, given.as_slice(), parent.path.as_slice())?;
-    let to_make = ready_parent(
-        loaded,
-        (&mut stage, &mut structures),
-        service,
-        service,
-        parent,
-    )?;
-    make_parent(loaded, to_make, (stage, structures))
-}
-
-/// Makes the parent that `ready_parent` found missing, and stages it.
-fn make_parent(
-    loaded: &config::LoadedProject,
-    to_make: Option<(PathBuf, String)>,
-    staged: (config::ProjectionStage, Structures),
-) -> Result<(config::ProjectionStage, Structures)> {
-    let Some((store, path)) = to_make else {
-        return Ok(staged);
-    };
-    make_parent_folders(&store, &path)?;
-    Ok((config::stage_project(loaded)?, Structures::default()))
-}
-
-/// Readies the store of `service` for the instances of `from` that a copy or
-/// a move puts into `parent`. Returns the store and the path of a parent that
-/// is still to be made.
-fn ready_parent(
-    loaded: &config::LoadedProject,
-    (stage, structures): (&mut config::ProjectionStage, &mut Structures),
-    from: &str,
-    service: &str,
-    parent: &Target<'_>,
-) -> Result<Option<(PathBuf, String)>> {
-    let path = parent.path.or(parent.id);
-    if path.is_some_and(|id| stage.canonical_identity(service, id).is_some()) {
-        return Ok(None);
+    /// The instances of `service`, with the store they stand in.
+    fn instances(&mut self, service: &str) -> Result<(PathBuf, &SettingsBytecode)> {
+        let store = service_settings_path(&self.stage(service)?.root().join(service));
+        let document = self.structures.read(&store)?;
+        Ok((store, document))
     }
-    let mapped = path.and_then(|path| MappedStores::of(&loaded.root).place(Some(service), path));
-    let (store, path) = match &mapped {
-        Some((store, below)) => (store.clone(), Some(below.as_str())),
-        None => (
-            config::project_structural_store_path(loaded, &[service.to_string()])?,
-            path,
-        ),
-    };
-    let written = || fs::metadata(&store).and_then(|store| store.modified()).ok();
-    let before = written();
-    add_engine_instances(&store, path.as_slice(), false)?;
-    if stage.is_temporary() {
-        if service != from || mapped.is_some() {
+
+    /// Makes the parent that `ready_parent` found missing.
+    fn make_parent(&mut self, service: &str, to_make: Option<(PathBuf, String)>) -> Result<()> {
+        if let Some((store, path)) = to_make {
+            make_parent_folders(&store, &path)?;
+            list_again();
+            self.stages.remove(service);
+            self.structures = Structures::default();
+        }
+        Ok(())
+    }
+
+    /// Readies the store of `service` for the instances of `from` that a copy
+    /// or a move puts into `parent`. Returns the store and the path of a parent
+    /// that is still to be made.
+    fn ready_parent(
+        &mut self,
+        from: &str,
+        service: &str,
+        parent: &Target<'_>,
+    ) -> Result<Option<(PathBuf, String)>> {
+        let path = parent.path.or(parent.id);
+        if let Some(id) = path
+            && self
+                .stage(service)?
+                .canonical_identity(service, id)
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let mapped = MappedStores::of(&self.loaded.root);
+        let mapped = path.and_then(|path| mapped.place(Some(service), path));
+        let (store, path) = match &mapped {
+            Some((store, below)) => (store.clone(), Some(below.as_str())),
+            None => (
+                config::project_structural_store_path(&self.loaded, &[service.to_string()])?,
+                path,
+            ),
+        };
+        let written = || fs::metadata(&store).and_then(|store| store.modified()).ok();
+        let before = written();
+        add_engine_instances(&store, path.as_slice(), false)?;
+        if self.composes(service) && (service != from || mapped.is_some()) {
             take_in_script_files(&store)?;
         }
         if written() != before {
-            *stage = config::stage_project(loaded)?;
+            list_again();
+            self.stages.remove(service);
+            self.structures.0.remove(&path_key(&store));
         }
+        let Some(path) = path.filter(|_| store.is_file()) else {
+            return Ok(None);
+        };
+        let document = self.structures.read(&store)?;
+        let is_missing = (Target::path(path).new_place(document, &store)).is_some();
+        Ok(is_missing.then(|| (store, path.to_string())))
     }
-    if written() != before {
-        structures.0.remove(&path_key(&store));
+
+    /// Returns the target's projected path plus the settings ID it resolved to,
+    /// so a dotted path given in place of an ID works everywhere an ID does.
+    fn resolve(
+        &mut self,
+        service: &str,
+        target: &Target<'_>,
+        target_use: TargetUse,
+    ) -> Result<(Vec<String>, Vec<usize>, Option<String>)> {
+        if !target.is_given() {
+            return Ok((vec![service.to_string()], vec![1], None));
+        }
+        let _span = crate::app::profile::span("projected target resolve");
+        let (settings, document) = self.instances(service)?;
+        let index = match target_use {
+            TargetUse::Parent => target.find_as_parent(document, &settings)?,
+            _ => target.find(document, &settings)?,
+        };
+        let settings_id = document.instances[index].settings_id.clone();
+        let path = build_editor_instance_paths_for_indices(document, service, &[index])
+            .remove(&index)
+            .with_context(|| format!("Cannot resolve the projected path for '{settings_id}'"))?;
+        Ok((path.path_segments, path.path_ordinals, Some(settings_id)))
     }
-    let Some(path) = path.filter(|_| store.is_file()) else {
-        return Ok(None);
-    };
-    let document = structures.read(&store)?;
-    let is_missing = (Target::path(path).new_place(document, &store)).is_some();
-    Ok(is_missing.then(|| (store, path.to_string())))
+
+    /// The store that holds the target, with its path and its id there.
+    fn store_of(
+        &mut self,
+        service: &str,
+        target: &Target<'_>,
+        target_use: TargetUse,
+        override_packages: bool,
+    ) -> Result<(PathBuf, Vec<String>, Option<String>)> {
+        let _span = crate::app::profile::span("projected store resolve");
+        let (target, target_ordinals, resolved_id) = self.resolve(service, target, target_use)?;
+        let settings_id = resolved_id.as_deref();
+        let links = build_loaded_package_enforcement(&self.loaded, override_packages)?;
+        if target_use == TargetUse::Changed {
+            links.reject_read_only_package_subtree(service, &target, &target_ordinals)?;
+        } else {
+            links.reject_read_only_package_path(service, &target, &target_ordinals)?;
+        }
+        if settings_id.is_none() && target_ordinals.iter().any(|ordinal| *ordinal > 1) {
+            bail!(
+                "Projected path '{}' selects a duplicate sibling that cannot map to one filesystem owner",
+                target.join(".")
+            );
+        }
+        self.stage(service)?;
+        let (loaded, stage) = (&self.loaded, &self.stages[service]);
+        let defined_elsewhere = || {
+            let target = target.join(".");
+            let file = stage.source_of(&target).unwrap_or(&loaded.path);
+            anyhow!(
+                "{target} is defined in {}, not in the {service} store; change it there",
+                path_slash(file.strip_prefix(&loaded.root).unwrap_or(file))
+            )
+        };
+        if stage.target_is_transformed(&target)
+            || target_use != TargetUse::Parent
+                && config::staged_target_is_declarative(loaded, stage, &target, false)?
+        {
+            return Err(defined_elsewhere());
+        }
+        let Some(settings_id) = settings_id else {
+            let store = config::project_structural_store_path(loaded, &target)?;
+            return Ok((real_store(store)?, target, None));
+        };
+        let store = config::project_structural_store(loaded, &target)?;
+        let canonical_id = match stage.canonical_identity(&target[0], settings_id) {
+            Some((source, _)) if path_key(source) != path_key(&store) => bail!(
+                "Projected instance '{}' resolves to a different canonical store",
+                target.join(".")
+            ),
+            Some((_, canonical_id)) => canonical_id.to_string(),
+            None => {
+                let document = self.structures.read(&store)?;
+                let mut ids = document
+                    .instances
+                    .iter()
+                    .map(|instance| &instance.settings_id);
+                if !ids.any(|id| id == settings_id) {
+                    return Err(defined_elsewhere());
+                }
+                settings_id.to_string()
+            }
+        };
+        Ok((real_store(store)?, target, Some(canonical_id)))
+    }
 }
 
-/// Returns the target's projected path plus the settings ID it resolved to,
-/// so a dotted path given in place of an ID works everywhere an ID does.
-fn projected_structural_target(
-    stage: &config::ProjectionStage,
-    service: &str,
-    target: &Target<'_>,
-    target_use: TargetUse,
-    structures: &mut Structures,
-) -> Result<(Vec<String>, Vec<usize>, Option<String>)> {
-    let settings = service_settings_path(&stage.root().join(service));
-    if !target.is_given() {
-        return Ok((vec![service.to_string()], vec![1], None));
+fn real_store(store: PathBuf) -> Result<PathBuf> {
+    match store.exists() {
+        true => Ok(canonical_path(&store)?),
+        false => Ok(store),
     }
-    let _span = crate::app::profile::span("projected target resolve");
-    let document = structures.read(&settings)?;
-    let index = match target_use {
-        TargetUse::Parent => target.find_as_parent(document, &settings)?,
-        _ => target.find(document, &settings)?,
-    };
-    let settings_id = document.instances[index].settings_id.clone();
-    let path = build_editor_instance_paths_for_indices(document, service, &[index])
-        .remove(&index)
-        .with_context(|| format!("Cannot resolve the projected path for '{settings_id}'"))?;
-    Ok((path.path_segments, path.path_ordinals, Some(settings_id)))
 }
 
 /// What a structural command does with the instance it resolves.
@@ -304,87 +397,10 @@ enum TargetUse {
     Changed,
 }
 
-fn projected_structural_store(
-    loaded: &config::LoadedProject,
-    stage: &config::ProjectionStage,
-    service: &str,
-    target: &Target<'_>,
-    target_use: TargetUse,
-    override_packages: bool,
-    structures: &mut Structures,
-) -> Result<(PathBuf, Vec<String>, Option<String>)> {
-    let _span = crate::app::profile::span("projected store resolve");
-    let (target, target_ordinals, resolved_id) =
-        projected_structural_target(stage, service, target, target_use, structures)?;
-    let settings_id = resolved_id.as_deref();
-    let links = build_loaded_package_enforcement(loaded, override_packages)?;
-    if target_use == TargetUse::Changed {
-        links.reject_read_only_package_subtree(service, &target, &target_ordinals)?;
-    } else {
-        links.reject_read_only_package_path(service, &target, &target_ordinals)?;
-    }
-    if settings_id.is_none() && target_ordinals.iter().any(|ordinal| *ordinal > 1) {
-        bail!(
-            "Projected path '{}' selects a duplicate sibling that cannot map to one filesystem owner",
-            target.join(".")
-        );
-    }
-    let defined_elsewhere = || {
-        let target = target.join(".");
-        let file = stage.source_of(&target).unwrap_or(&loaded.path);
-        anyhow!(
-            "{target} is defined in {}, not in the {service} store; change it there",
-            path_slash(file.strip_prefix(&loaded.root).unwrap_or(file))
-        )
-    };
-    if stage.target_is_transformed(&target)
-        || target_use != TargetUse::Parent
-            && config::staged_target_is_declarative(loaded, stage, &target, false)?
-    {
-        return Err(defined_elsewhere());
-    }
-    let store = if settings_id.is_none() {
-        config::project_structural_store_path(loaded, &target)?
-    } else {
-        config::project_structural_store(loaded, &target)?
-    };
-    let canonical_id = settings_id
-        .map(|settings_id| {
-            if let Some((source, canonical_id)) = stage.canonical_identity(&target[0], settings_id)
-            {
-                if path_key(source) != path_key(&store) {
-                    bail!(
-                        "Projected instance '{}' resolves to a different canonical store",
-                        target.join(".")
-                    );
-                }
-                Ok(canonical_id.to_string())
-            } else {
-                let document = structures.read(&store)?;
-                if document
-                    .instances
-                    .iter()
-                    .any(|instance| instance.settings_id == settings_id)
-                {
-                    Ok(settings_id.to_string())
-                } else {
-                    Err(defined_elsewhere())
-                }
-            }
-        })
-        .transpose()?;
-    let store = if store.exists() {
-        canonical_path(&store)?
-    } else {
-        store
-    };
-    Ok((store, target, canonical_id))
-}
-
 /// Where `mv`, `rn` and `rm` find what they are given: in the staged project,
 /// or with `--src-root` in the stores of that folder.
 struct ProjectStores {
-    staged: Option<(config::LoadedProject, config::ProjectionStage)>,
+    staged: Option<Staged>,
     src_root: PathBuf,
     override_packages: bool,
     structures: Structures,
@@ -399,29 +415,26 @@ impl ProjectStores {
         override_packages: bool,
     ) -> Result<Self> {
         let loaded = structural_project(project, &target.project_root, src_root)?;
-        let (staged, structures) = match loaded {
-            Some(loaded) => {
-                let named = (targets.iter()).filter_map(|target| target.path);
-                let named = named.collect::<Vec<_>>();
-                let (stage, structures) = stage_reading(&loaded, &[&target.service], &named)?;
-                (Some((loaded, stage)), structures)
-            }
-            None => (None, Structures::default()),
-        };
-        let src_root = match &staged {
-            Some((_, stage)) => stage.root().to_path_buf(),
-            None => structural_source_root(project, &target.project_root, src_root)?,
-        };
+        let named = (targets.iter()).filter_map(|target| target.path);
+        let named = named.collect::<Vec<_>>();
         Ok(Self {
-            staged,
-            src_root,
+            src_root: match &loaded {
+                Some(_) => PathBuf::new(),
+                None => structural_source_root(project, &target.project_root, src_root)?,
+            },
+            staged: loaded
+                .map(|loaded| Staged::reading(loaded, &target.service, &named))
+                .transpose()?,
             override_packages,
-            structures,
+            structures: Structures::default(),
         })
     }
 
     /// The instances of `service` as the targets name them.
     fn read(&mut self, service: &str) -> Result<&SettingsBytecode> {
+        if let Some(staged) = &mut self.staged {
+            return Ok(staged.instances(service)?.1);
+        }
         let store = service_settings_path(&self.src_root.join(service));
         self.structures.read(&store)
     }
@@ -434,7 +447,7 @@ impl ProjectStores {
         target: &Target<'_>,
         target_use: TargetUse,
     ) -> Result<(PathBuf, String)> {
-        let Some((loaded, stage)) = &self.staged else {
+        let Some(staged) = &mut self.staged else {
             let store = service_settings_path(&self.src_root.join(service));
             let document = self.structures.read(&store)?;
             let index = match target_use {
@@ -444,18 +457,11 @@ impl ProjectStores {
             let id = document.instances[index].settings_id.clone();
             return Ok((store, id));
         };
-        let (store, _, id) = projected_structural_store(
-            loaded,
-            stage,
-            service,
-            target,
-            target_use,
-            self.override_packages,
-            &mut self.structures,
-        )?;
+        let (store, _, id) =
+            staged.store_of(service, target, target_use, self.override_packages)?;
         let id = match id {
             Some(id) => id,
-            None => service_root_settings_id(self.structures.read(&store)?, service)?,
+            None => service_root_settings_id(staged.structures.read(&store)?, service)?,
         };
         Ok((store, id))
     }
@@ -594,19 +600,12 @@ fn projected_unlink_store(
     target: &ProjectInstanceArgs,
     override_packages: bool,
 ) -> Result<(PathBuf, Option<String>, Option<anyhow::Error>)> {
-    let loaded = load_structural_project(project, &target.project_root)?;
-    let stage = config::stage_project(&loaded)?;
-    let mut structures = Structures::default();
+    let mut staged = Staged::of(load_structural_project(project, &target.project_root)?)?;
     let mut deferred = None;
     if !override_packages {
-        let (path, ordinals, _) = projected_structural_target(
-            &stage,
-            &target.service,
-            &required(target)?,
-            TargetUse::Source,
-            &mut structures,
-        )?;
-        let enforcement = build_loaded_package_enforcement(&loaded, false)?;
+        let (path, ordinals, _) =
+            staged.resolve(&target.service, &required(target)?, TargetUse::Source)?;
+        let enforcement = build_loaded_package_enforcement(&staged.loaded, false)?;
         let refusal = enforcement.reject_read_only_package_path(&target.service, &path, &ordinals);
         if enforcement.unlink_matches_package(&target.service, &path, &ordinals) {
             deferred = refusal.err();
@@ -614,15 +613,8 @@ fn projected_unlink_store(
             refusal?;
         }
     }
-    let (settings_file, _, settings_id) = projected_structural_store(
-        &loaded,
-        &stage,
-        &target.service,
-        &required(target)?,
-        TargetUse::Source,
-        true,
-        &mut structures,
-    )?;
+    let (settings_file, _, settings_id) =
+        staged.store_of(&target.service, &required(target)?, TargetUse::Source, true)?;
     Ok((settings_file, settings_id, deferred))
 }
 
@@ -677,18 +669,15 @@ pub(crate) fn create_instance_command(
         ..Target::default()
     };
     let loaded_project = structural_project(project, &args.project_root, args.src_root.as_deref())?;
-    let settings_file = if let Some(loaded) = loaded_project.as_ref() {
-        let (stage, mut structures) = stage_for_parent(loaded, &args.service, &parent)?;
-        let (settings_file, _, parent_settings_id) = projected_structural_store(
-            loaded,
-            &stage,
+    let settings_file = if let Some(loaded) = loaded_project {
+        let mut staged = Staged::for_parent(loaded, &args.service, &parent)?;
+        let (settings_file, _, parent_settings_id) = staged.store_of(
             &args.service,
             &parent,
             TargetUse::Parent,
             args.override_packages,
-            &mut structures,
         )?;
-        drop(structures);
+        drop(staged);
         return bytecode_add_instance(BytecodeAddInstanceArgs {
             input: BytecodeFileArgs::settings_file(settings_file),
             service_hint: Some(args.service),
@@ -763,23 +752,15 @@ pub(crate) fn clone_instance_command(
     };
     let name = placed_with_name(&mut target, args.name)?;
     let loaded = load_structural_project(project, &target.project_root)?;
-    let (mut stage, mut structures) = stage_reading(
-        &loaded,
-        &[&target.service],
-        target.target.as_deref().as_slice(),
-    )?;
-    let (source_file, _, source_id) = projected_structural_store(
-        &loaded,
-        &stage,
+    let mut staged = Staged::reading(loaded, &target.service, target.target.as_deref().as_slice())?;
+    let (source_file, _, source_id) = staged.store_of(
         &target.service,
         &required(&target)?,
         TargetUse::Source,
         args.override_packages,
-        &mut structures,
     )?;
     let source_id = source_id.context("Source instance has no canonical id")?;
-    let source_store = service_settings_path(&stage.root().join(&target.service));
-    let own = structures.read(&source_store)?;
+    let (source_store, own) = staged.instances(&target.service)?;
     place_parent(
         &mut args.destination,
         parent.as_mut(),
@@ -794,28 +775,19 @@ pub(crate) fn clone_instance_command(
         beside = parent_id(own, required(&target)?.find(own, &source_store)?)?;
         (target.service.as_str(), Target::id(&beside))
     };
-    let to_make = ready_parent(
-        &loaded,
-        (&mut stage, &mut structures),
-        &target.service,
-        parent_service,
-        &parent,
-    )?;
-    let (stage, mut structures) = make_parent(&loaded, to_make, (stage, structures))?;
-    let (parent_file, _, parent_id) = projected_structural_store(
-        &loaded,
-        &stage,
+    let to_make = staged.ready_parent(&target.service, parent_service, &parent)?;
+    staged.make_parent(parent_service, to_make)?;
+    let (parent_file, _, parent_id) = staged.store_of(
         parent_service,
         &parent,
         TargetUse::Parent,
         args.override_packages,
-        &mut structures,
     )?;
     let parent_id = match parent_id {
         Some(id) => id,
-        None => service_root_settings_id(structures.read(&parent_file)?, parent_service)?,
+        None => service_root_settings_id(staged.structures.read(&parent_file)?, parent_service)?,
     };
-    drop(structures);
+    drop(staged);
     let (mut result, document) = crate::bytecode::edit::clone_stored_instance(
         (&source_file, &target.service),
         &source_id,
@@ -901,10 +873,7 @@ pub(crate) fn move_instances_command(args: MoveInstanceArgs, project: Option<&Pa
     place_parent(&mut to, parent.as_mut(), &target.project_root, own)?;
     let (target_service, parent) = destination(&to, parent.as_deref(), service, own)?;
     let to_make = match &mut stores.staged {
-        Some((loaded, stage)) => {
-            let read = (stage, &mut stores.structures);
-            ready_parent(loaded, read, service, target_service, &parent)?
-        }
+        Some(staged) => staged.ready_parent(service, target_service, &parent)?,
         None => None,
     };
     let is_new = to_make.is_some();
@@ -1318,17 +1287,14 @@ pub(crate) fn import_model_command(
         id: args.parent_settings_id.as_deref(),
         ..Target::default()
     };
-    let (stage, mut structures) = stage_for_parent(&loaded, &args.service, &parent)?;
-    let (settings_file, _, parent_settings_id) = projected_structural_store(
-        &loaded,
-        &stage,
+    let mut staged = Staged::for_parent(loaded, &args.service, &parent)?;
+    let (settings_file, _, parent_settings_id) = staged.store_of(
         &args.service,
         &parent,
         TargetUse::Parent,
         args.override_packages,
-        &mut structures,
     )?;
-    drop(structures);
+    drop(staged);
     bytecode_import_model(BytecodeImportModelArgs {
         input: BytecodeFileArgs::settings_file(settings_file),
         service: args.service,
@@ -1446,18 +1412,12 @@ pub(crate) fn export_model_command(
 ) -> Result<()> {
     let mut target = args.target;
     place_project_target(&mut target, None)?;
-    let loaded = load_structural_project(project, &target.project_root)?;
-    let stage = config::stage_project(&loaded)?;
-    let mut structures = Structures::default();
-    let settings_file = service_settings_path(&stage.root().join(&target.service));
-    let (_, _, settings_id) = projected_structural_target(
-        &stage,
-        &target.service,
-        &required(&target)?,
-        TargetUse::Source,
-        &mut structures,
-    )?;
-    drop(structures);
+    let mut staged = Staged::of(load_structural_project(project, &target.project_root)?)?;
+    let (_, _, settings_id) =
+        staged.resolve(&target.service, &required(&target)?, TargetUse::Source)?;
+    let settings_file =
+        service_settings_path(&staged.stage(&target.service)?.root().join(&target.service));
+    staged.structures = Structures::default();
     if localization::is_table(&args.output) {
         let document = SettingsBytecode::read_file(&settings_file)?;
         let mut held = document.instances.iter();
@@ -1510,9 +1470,11 @@ pub(crate) fn import_path_command(
         || PathBuf::from("src"),
         |project| project.project.source_root.clone(),
     );
-    let (destination, src_dir) = if let Some(path_json) = args.path_json.as_deref() {
+    let place = args.path_json.as_deref().map(parse_path_segments);
+    let place = place.transpose()?;
+    let (destination, src_dir) = if let Some(place) = &place {
         let loaded = loaded.as_ref().context("No Renium project was found")?;
-        let destination = import_path_json_destination(&source, loaded, path_json)?;
+        let destination = import_path_json_destination(&source, loaded, place)?;
         (destination, configured_src_dir)
     } else {
         let destination = args
@@ -1529,29 +1491,39 @@ pub(crate) fn import_path_command(
             loaded = Some(config::load_project(None, Some(&root))?);
         }
         let project = loaded.as_ref().context("No Renium project was found")?;
-        let projection = config::stage_project(project)?;
+        let services = (files.iter())
+            .map(|(_, target)| config::services_of_source(project, target))
+            .collect::<Result<Vec<_>>>()?;
+        let services = services.into_iter().flatten().collect();
+        let projection = config::stage_to_read(project, Some(&services))?;
         for (_, target) in &files {
             validate_import_destination_ownership(project, &projection, target)?;
         }
     }
     let PreparedImportPaths {
         writes,
-        results: file_results,
+        named,
         mut changed_paths,
-    } = prepare_import_path_files(&root, &files)?;
-    let mut result = json!({
-        "ok": true,
-        "source": source,
-        "destination": destination,
-        "files": file_results,
-        "dryRun": args.dry_run,
-    });
+    } = prepare_import_path_files(&root, &files, &destination)?;
+    let mut result = json!({ "ok": true });
+    if files.iter().any(|(_, target)| *target != destination) {
+        result["destination"] = json!(path_to_sourcemap_relative(&root, &destination));
+    }
+    for (action, mut names) in named {
+        let more = names.len().saturating_sub(IMPORTED_LISTED);
+        if more > 0 && action != "overwrite" {
+            names.truncate(IMPORTED_LISTED);
+            names.push(format!("+{more} more"));
+        }
+        result[action] = json!(names);
+    }
     if args.dry_run {
+        result["dryRun"] = json!(true);
         return print_json_output(&result, false);
     }
     apply_file_mutations(&writes, &[])?;
-    if let (Some(path_json), Some(project)) = (args.path_json.as_deref(), loaded.as_ref()) {
-        match crate::bytecode::edit::register_imported_script(project, path_json, &destination) {
+    if let (Some(place), Some(project)) = (&place, loaded.as_ref()) {
+        match crate::bytecode::edit::register_imported_script(project, place, &destination) {
             Ok(Some(instance)) => {
                 changed_paths.extend(
                     instance["changedPaths"]
@@ -1563,7 +1535,7 @@ pub(crate) fn import_path_command(
                 );
                 changed_paths.sort();
                 changed_paths.dedup();
-                result["storeInstance"] = instance;
+                result["settingsId"] = instance["settingsId"].clone();
             }
             Ok(None) => {}
             Err(error) => result["storeInstanceError"] = json!(format!("{error:#}")),
@@ -1663,14 +1635,13 @@ fn validate_import_destination_ownership(
 fn import_path_json_destination(
     source: &Path,
     loaded: &config::LoadedProject,
-    raw: &str,
+    segments: &[String],
 ) -> Result<PathBuf> {
-    let segments = parse_path_segments(raw)?;
     if segments.len() < 2 {
         bail!("--path-json must include a service and target name");
     }
     let mut relative = PathBuf::new();
-    for segment in &segments {
+    for segment in segments {
         if segment.trim().is_empty()
             || segment == "."
             || segment == ".."
@@ -1701,18 +1672,24 @@ fn import_path_json_destination(
     Ok(destination)
 }
 
+/// So many files of an imported folder are named one by one.
+pub(crate) const IMPORTED_LISTED: usize = 20;
+
 struct PreparedImportPaths {
     writes: BTreeMap<PathBuf, Vec<u8>>,
-    results: Vec<Value>,
+    /// The files by what the import does to them, those of a folder by their
+    /// paths in it.
+    named: BTreeMap<&'static str, Vec<String>>,
     changed_paths: Vec<PathBuf>,
 }
 
 fn prepare_import_path_files(
     root: &Path,
     files: &[(PathBuf, PathBuf)],
+    folder: &Path,
 ) -> Result<PreparedImportPaths> {
     let mut writes = BTreeMap::new();
-    let mut results = Vec::with_capacity(files.len());
+    let mut named = BTreeMap::<_, Vec<_>>::new();
     let mut changed_paths = Vec::with_capacity(files.len());
     for (source, destination) in files {
         let bytes =
@@ -1729,10 +1706,9 @@ fn prepare_import_path_files(
         } else {
             "create"
         };
-        results.push(json!({
-            "path": path_to_sourcemap_relative(root, destination),
-            "action": action,
-        }));
+        let below = if destination == folder { root } else { folder };
+        let name = path_to_sourcemap_relative(below, destination);
+        named.entry(action).or_default().push(name);
         if action != "unchanged" {
             writes.insert(destination.clone(), bytes);
             changed_paths.push(destination.clone());
@@ -1740,7 +1716,7 @@ fn prepare_import_path_files(
     }
     Ok(PreparedImportPaths {
         writes,
-        results,
+        named,
         changed_paths,
     })
 }

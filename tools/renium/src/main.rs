@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::FromArgMatches;
@@ -198,6 +199,20 @@ fn build_worker_threads() {
     BUILDING_WORKER_THREADS.get_or_init(|| ());
 }
 
+/// What the caller has open besides the three streams, such as a lock of its
+/// shell, is not for the programs that start from here: a background process or
+/// a Studio would keep it for as long as it runs.
+#[cfg(unix)]
+fn keep_open_files_from_programs() {
+    let open = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    for file in open.filter_map(|file| file.file_name().to_str()?.parse().ok()) {
+        if file > libc::STDERR_FILENO {
+            // SAFETY: this sets a flag of the descriptor.
+            unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+}
+
 /// An empty or relative folder variable counts as unset, as the XDG
 /// specification has it, and without HOME the account's own folder stands.
 #[cfg(unix)]
@@ -216,21 +231,28 @@ fn settle_folder_variables() {
 fn main() -> ExitCode {
     settle_allocator();
     #[cfg(unix)]
-    settle_folder_variables();
+    {
+        keep_open_files_from_programs();
+        settle_folder_variables();
+    }
     #[cfg(target_os = "linux")]
     system::desktop::join();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let code = main_result();
     let discarding = app::profile::span("free discarded data");
     project::config::drop_projection_cache();
     system::files::wait_for_discards();
     drop(discarding);
-    // A command that ran in this process says where its time went, like one
-    // the daemon served.
+    report_profile(started);
+    code
+}
+
+/// A command that ran in this process says where its time went, like one the
+/// daemon served.
+fn report_profile(started: Instant) {
     if let Some(profile) = app::profile::report("command in this process", started) {
         eprintln!("{}", profile.trim_end());
     }
-    code
 }
 
 /// Every open chat keeps an MCP server, which only passes commands on: it
@@ -437,6 +459,7 @@ pub(crate) fn run_worker_step(
     check: bool,
     session: &mut WorkerSession,
 ) -> (bool, bool) {
+    let started = Instant::now();
     session.restore_env();
     app::output::reset_for_step();
     app::context::reset_for_step();
@@ -460,7 +483,8 @@ pub(crate) fn run_worker_step(
             run_cli_from_args(raw_args, Some(session))
         }
     }));
-    system::files::wait_for_discards();
+    system::files::wait_for_discards_in_projects();
+    report_profile(started);
     session.restore_env();
     match outcome {
         Ok(Ok(())) => (true, false),
@@ -784,6 +808,14 @@ fn a_shot_needs_no_path_and_leaves_the_next_argument_alone() {
     let (_, input) = matches.subcommand().unwrap();
     let actions = input.get_many::<String>("actions").unwrap();
     assert!(actions.eq(["click", "Shop.Open", "--shot"]));
+    let line = [
+        "sp", "Fruit", "click", "Kind", "--shot", "text", "-5", "--all",
+    ];
+    let (_, matches) = parse(&line);
+    let (_, plugins) = matches.subcommand().unwrap();
+    let actions = plugins.get_many::<String>("actions").unwrap();
+    assert!(actions.eq(["click", "Kind", "text", "-5"]));
+    assert!(plugins.get_flag("all") && plugins.contains_id("shot"));
 }
 
 fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> {
@@ -800,7 +832,19 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
             Some("--shot" | "--failure-shot") => {
                 !image
                     && !next.starts_with('-')
-                    && named(i, &["wait", "wait-until", "inp", "input", "dev", "device"])
+                    && named(
+                        i,
+                        &[
+                            "wait",
+                            "wait-until",
+                            "inp",
+                            "input",
+                            "dev",
+                            "device",
+                            "sp",
+                            "studio-plugins",
+                        ],
+                    )
             }
             _ => false,
         }
@@ -1134,6 +1178,7 @@ fn run_cli_from_args(
     let dispatched = app::profile::span("command");
     let running = context::run_as(running);
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
+    daemon::tell_last();
     drop(running);
     drop(dispatched);
     match session {
@@ -1512,5 +1557,18 @@ mod startup_policy_tests {
             .map(|value| value.to_string_lossy().into_owned())
             .collect();
         assert_eq!(rendered, ["rbx", "--daemon=test", "--place=123", "status"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_caller_has_open_stays_out_of_the_programs_started_here() {
+        use std::os::fd::AsRawFd;
+
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let file = null.as_raw_fd();
+        unsafe { libc::fcntl(file, libc::F_SETFD, 0) };
+        super::keep_open_files_from_programs();
+        let flags = unsafe { libc::fcntl(file, libc::F_GETFD) };
+        assert_eq!(flags, libc::FD_CLOEXEC);
     }
 }

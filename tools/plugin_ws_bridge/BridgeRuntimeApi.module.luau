@@ -1,6 +1,7 @@
 local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local BridgeRun = require(script.Parent.BridgeRun)
+local BridgeNews = require(script.Parent.BridgeNews)
 local BridgePace = require(script.Parent.BridgePace)
 local BridgeWatchdog = if type(script.Parent) == "table"
 	then (if script.Parent.BridgeWatchdog ~= nil then require(script.Parent.BridgeWatchdog) else nil)
@@ -211,34 +212,35 @@ end
 -- chunk and says by its name that nothing changed. So is one for the
 -- InsertionHash that Studio's first save of a place adds. A waypoint also drops
 -- the steps the user can still redo, so while there are some it takes a change
--- that was seen; reading then costs the user nothing. Two steps in a row differ
--- in name, which is how `changedAt` tells that the second was kept.
+-- that was seen; reading then costs the user nothing. A chunk that undoes or
+-- redoes itself gets no step while there is more to redo. Two steps in a row
+-- differ in name, which is how `changedAt` tells that the second was kept.
 local insertionHash: Instance? = nil
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
 	local canUndo, last = history:GetCanUndo()
 	local name = if last == "rbx l" then "rbx l " else "rbx l"
-	if not history:GetCanRedo() then
+	local canRedo = history:GetCanRedo()
+	local changed = not canRedo
+	local connections = {}
+	if changed then
 		local hash = game:GetService("InsertService"):FindFirstChild("InsertionHash")
 		if not canUndo or hash ~= insertionHash then
 			insertionHash = hash
 			history:SetWaypoint("rbx l (read)")
 		end
-		return function()
-			history:SetWaypoint(name)
+	else
+		for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
+			table.insert(connections, signal:Connect(function()
+				changed = true
+			end))
 		end
-	end
-	local changed = false
-	local connections = {}
-	for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
-		table.insert(connections, signal:Connect(function()
-			changed = true
-		end))
 	end
 	return function()
 		for _, connection in connections do
 			connection:Disconnect()
 		end
-		if changed then
+		local _, now = history:GetCanUndo()
+		if changed and (not history:GetCanRedo() or canRedo and now == last) then
 			history:SetWaypoint(name)
 		end
 	end
@@ -538,6 +540,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return true
 	end
 
+	local inPlay = runtimeContext.bridgeRole == "play-server" or runtimeContext.bridgeRole == "play-client"
+	local news = BridgeNews.create()
+	local function isError(entry): boolean
+		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
+	end
 	local function appendConsoleEntry(message, messageType)
 		local text = truncateText(tostring(message), CONSOLE_MESSAGE_BYTE_LIMIT)
 		if takesStackLine(text, consoleTypeName(messageType)) then
@@ -559,6 +566,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			consoleBuffer[consoleStart] = entry
 			consoleStart = (consoleStart % CONSOLE_BUFFER_LIMIT) + 1
 			consoleDropped = true
+		end
+		if inPlay and isError(entry) then
+			news.add("error", entry)
 		end
 	end
 
@@ -612,7 +622,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 	historyLoading = false
 
-	local api = {}
+	local api = { news = news }
 
 	local function dropDetachedRunner(name)
 		local entry = detachedRunners[name]
@@ -636,21 +646,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return folder
 	end
 
-	local lastStepSeq = 0
-	local function isError(entry): boolean
-		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
-	end
-	local function unreportedErrors()
-		local errors = {}
-		for position = consoleCount, 1, -1 do
-			local entry = consoleEntryAt(position)
-			if entry.seq <= lastStepSeq then break end
-			if isError(entry) then
-				table.insert(errors, 1, entry)
-			end
-		end
-		return errors
-	end
 	local leftNames = {}
 	local closing = false
 	if runtimeContext.bridgeRole == "play-server" then
@@ -691,8 +686,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if runContext ~= nil then
 			runner.RunContext = runContext
 		end
+		news.sent(runnerSequence + 1, params.by)
 		local logError = nil
-		local earlierErrors = #unreportedErrors()
 		local runErrors = {}
 		local logConnection = LogService.MessageOut:Connect(function(message, messageType)
 			if not string.find(string.lower(consoleTypeName(messageType)), "error", 1, true) then
@@ -776,14 +771,13 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			task.delay(keepAliveSeconds, function()
 				retainedRunners[runner] = nil
 				runner:Destroy()
+				if params.goesOn then
+					news.add("ended", { key = tostring(params.by), message = params.file or "a chunk" }, params.by)
+				end
 			end)
 		else
 			runner.Enabled = false
 			runner:Destroy()
-		end
-		-- A failed run tells these itself, so the next step does not.
-		if problem ~= nil and earlierErrors == 0 and #unreportedErrors() == #runErrors then
-			lastStepSeq = consoleSeq
 		end
 		return {
 			ok = problem == nil,
@@ -1756,11 +1750,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return false
 	end
 
-	-- The windows and controls called `name` at any depth of the GUI that have
+	-- The windows and controls called `name` at any depth of `root` that have
 	-- `property`: those the player sees, or all when none shows.
-	local function namedInside(playerGui, name: string, property: string?): { any }
+	local function namedInside(root, name: string, property: string?): { any }
 		local named, shown = {}, {}
-		for _, object in if playerGui:FindFirstChild(name, true) then playerGui:GetDescendants() else {} do
+		for _, object in if root:FindFirstChild(name, true) then root:GetDescendants() else {} do
 			if
 				object.Name == name
 				and (object:IsA("GuiObject") or object:IsA("LayerCollector"))
@@ -1777,8 +1771,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	-- What `pathText` names, from PlayerGui unless it starts at another root
 	-- (StarterGui holds what the player's copy was made of):
 	-- the instances its segments lead to, and the index of the first segment
-	-- that named nothing under them, past the last when all did. A name alone,
-	-- or with one of its properties, is found at any depth of the GUI.
+	-- that named nothing under them, past the last when all did. The last name,
+	-- or the one before a property, is found at any depth of what stands before
+	-- it, alone at any depth of the GUI.
 	local function locate(pathText: string)
 		local localPlayer = game:GetService("Players").LocalPlayer
 		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -1813,8 +1808,16 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				end
 				table.move(named, 1, #named, #matches + 1, matches)
 			end
-			if #matches == 0 and found.index == 1 and ordinal == nil and #segments <= 2 then
-				matches = namedInside(playerGui, name, segments[2])
+			if #matches == 0 and ordinal == nil and #segments - found.index <= 1 then
+				for _, node in found.nodes do
+					local isProperty = pcall(function()
+						return node[name]
+					end)
+					if found.index == 1 or not isProperty and (node:IsA("GuiObject") or node:IsA("LayerCollector")) then
+						local inside = namedInside(node, name, segments[found.index + 1])
+						table.move(inside, 1, #inside, #matches + 1, matches)
+					end
+				end
 			end
 			if #matches == 0 then
 				break
@@ -2919,7 +2922,26 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			local player = if RunService:IsRunning() then game:GetService("Players").LocalPlayer else nil
 			local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
 			local opened = {}
-			if params.preview then
+			local function show(clone)
+				token = game:GetService("HttpService"):GenerateGUID(false)
+				previews[token] = clone
+				task.delay(75, function()
+					remove(token)
+				end)
+				for _, child in clone:GetDescendants() do
+					if child:IsA("LuaSourceContainer") then
+						child:Destroy()
+					end
+				end
+			end
+			local panel = params.preview and string.match(params.preview, "^PluginGuiService%.(.+)$")
+			if panel then
+				root = runtimeContext.copyOfPanel(panel)
+				show(root)
+				root.Parent = game:GetService("CoreGui")
+				RunService.Heartbeat:Wait()
+				RunService.Heartbeat:Wait()
+			elseif params.preview then
 				local asked = if player then (string.gsub(params.preview, "^StarterGui%.", "")) else params.preview
 				local found, target = pcall(resolveGui, root, asked)
 				if not found then
@@ -2937,16 +2959,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				for _, index in way do
 					window = window:GetChildren()[index]
 				end
-				token = game:GetService("HttpService"):GenerateGUID(false)
-				previews[token] = clone
-				task.delay(75, function()
-					remove(token)
-				end)
-				for _, child in clone:GetDescendants() do
-					if child:IsA("LuaSourceContainer") then
-						child:Destroy()
-					end
-				end
+				show(clone)
 				clone.Enabled = true
 				if not player then
 					clone.DisplayOrder = 1000000
@@ -3376,7 +3389,12 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		inWorld = standsInWorld,
 		layerOf = layerOf,
 		pathOf = pathOf,
+		path = guiOrdinalPath,
+		resolve = resolveGui,
+		visible = isEffectivelyVisible,
+		intoView = scrollGuiIntoView,
 		label = guiLabel,
+		texts = guiTexts,
 		imageState = imageState,
 		find = findTarget,
 		read = read,
@@ -5205,24 +5223,7 @@ updateMouse()
 	end
 
 	function api.getConsoleOutput(params)
-		if params.stepErrors then
-			local errors = unreportedErrors()
-			lastStepSeq = consoleSeq
-			return { ok = true, errors = errors }
-		end
 		local sinceSeq = tonumber(params.sinceSeq) or tonumber(params.since) or tonumber(params.cursorSeq) or 0
-		local earlierErrors
-		if params.sinceStep then
-			sinceSeq, earlierErrors = lastStepSeq, 0
-			for position = 1, consoleCount do
-				local entry = consoleEntryAt(position)
-				if entry.seq > sinceSeq then break end
-				earlierErrors += if isError(entry) then 1 else 0
-			end
-		end
-		if params.markStep then
-			lastStepSeq = consoleSeq
-		end
 		local limit = if params.clear == true
 			then CONSOLE_BUFFER_LIMIT
 			else math.clamp(tonumber(params.limit) or 200, 1, CONSOLE_BUFFER_LIMIT)
@@ -5277,7 +5278,6 @@ updateMouse()
 			truncated = truncated,
 			hasMore = hasMore,
 			epoch = consoleEpoch,
-			earlierErrors = earlierErrors,
 		}
 	end
 
@@ -6049,7 +6049,7 @@ updateMouse()
 		local env = setmetatable({}, { __index = baseEnv })
 		env.plugin = plugin
 		env.storedInstance = runtimeContext.storedInstance
-		env.ownEdit = runtimeContext.ownEdit(params.expected)
+		env.ownEdit = runtimeContext.ownEdit(params.tracking ~= nil)
 		env.task = trackedTask
 		env.coroutine = trackedCoroutine
 		env.spawn = trackedTask.spawn
@@ -6507,6 +6507,11 @@ updateMouse()
 		local action = "status"
 		if shouldStart then
 			action = "start"
+			-- A switch of the device during the test needs Studio's own, which Studio
+			-- tells only before.
+			if not deviceSession and not api.isPlayModeRunning() then
+				api.deviceSimulator({ action = "capture-status" })
+			end
 			local requestedLaunchNonce = tostring(params.launchNonce or "")
 			if
 				requestedLaunchNonce ~= ""

@@ -5,7 +5,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,18 +17,38 @@
 #include <vector>
 #include <atomic>
 #include <dlfcn.h>
+#include "renium_studio_plugins.h"
+
+namespace {
+// Laid out like QtPrivate::QSlotObjectBase, which Qt frees after its call.
+struct QtCall {
+    std::atomic<int> references{1};
+    void (*run)(int, QtCall*, void*, void**, bool*) = [](int what, QtCall* self, void*, void**, bool*) {
+        if (what == 0) delete self;
+        if (what == 1) self->task();
+    };
+    std::function<void()> task;
+};
 
 // Qt's Cocoa event source can keep servicing render events without draining
 // libdispatch's main queue. Run-loop blocks run between those source batches,
 // on the same UI thread that serializes closing a DataModel. Waking the loop
-// neither activates a window nor injects input.
-void ReniumStudioUiTask(void* context, void (*task)(void*)) {
+// neither activates a window nor injects input. A Studio without a window has
+// an event loop of Qt's own, which runs no such blocks.
+void QueueOnUiThread(std::function<void()> task) {
+    if (getenv("RENIUM_NATIVE_DIR")) {
+        const auto application = static_cast<void**>(dlsym(RTLD_DEFAULT, "_ZN16QCoreApplication4selfE"));
+        const auto invoke = reinterpret_cast<bool(*)(void*, QtCall*, int, void*)>(dlsym(RTLD_DEFAULT,
+            "_ZN11QMetaObject16invokeMethodImplEP7QObjectPN9QtPrivate15QSlotObjectBaseEN2Qt14ConnectionTypeEPv"));
+        if (!application || !*application || !invoke) throw std::runtime_error("Qt's event queue is unavailable");
+        invoke(*application, new QtCall{.task = std::move(task)}, 2, nullptr); // Qt::QueuedConnection
+        return;
+    }
     auto loop = CFRunLoopGetMain();
-    CFRunLoopPerformBlock(loop, kCFRunLoopCommonModes, ^{ task(context); });
+    CFRunLoopPerformBlock(loop, kCFRunLoopCommonModes, ^{ task(); });
     CFRunLoopWakeUp(loop);
 }
 
-namespace {
 template <typename Fn>
 void RunOnUiThread(Fn&& fn) {
     if ([NSThread isMainThread]) {
@@ -42,8 +64,7 @@ void RunOnUiThread(Fn&& fn) {
     };
     auto state = std::make_shared<State>();
     auto task = std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(fn));
-    auto loop = CFRunLoopGetMain();
-    CFRunLoopPerformBlock(loop, kCFRunLoopCommonModes, ^{
+    QueueOnUiThread([state, task] {
         std::unique_lock lock(state->mutex);
         if (state->abandoned) return;
         lock.unlock();
@@ -58,7 +79,6 @@ void RunOnUiThread(Fn&& fn) {
         state->done = true;
         state->cv.notify_one();
     });
-    CFRunLoopWakeUp(loop);
     std::unique_lock lock(state->mutex);
     if (!state->cv.wait_for(lock, std::chrono::seconds(3), [&] { return state->done; })) {
         state->abandoned = true;
@@ -127,6 +147,10 @@ void handle(Request& r) {
 }
 
 
+void ReniumStudioUiTask(void* context, void (*task)(void*)) {
+    QueueOnUiThread([context, task] { task(context); });
+}
+
 // Resolve Qt's existing top-level widget to the Cocoa window already owned by
 // the daemon. Qt 5's public list/QString ABI is independent of Studio.
 void* ReniumStudioWindowWidget(std::uint32_t number) {
@@ -181,13 +205,18 @@ void ReniumStudioAction(const std::string& payload, std::vector<unsigned char>& 
             if (!enabled(action)) throw std::runtime_error("Studio action is disabled right now");
             // Studio saves inside its action, for seconds in a large place, so
             // the caller has its answer first.
-            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+            QueueOnUiThread([activate, action] {
                 try { activate(action, 0); } catch (...) {} // QAction::Trigger
             });
-            CFRunLoopWakeUp(CFRunLoopGetMain());
         }
     });
     output.resize(sizeof(*r)); std::memcpy(output.data(), r.get(), sizeof(*r));
+}
+
+void ReniumStudioPluginsRequest(const std::string& payload, std::vector<unsigned char>& output) {
+    auto answer = std::make_shared<std::string>();
+    RunOnUiThread([answer, payload] { *answer = renium_plugins::ReniumStudioPlugins(payload); });
+    output.assign(answer->begin(), answer->end());
 }
 
 namespace {

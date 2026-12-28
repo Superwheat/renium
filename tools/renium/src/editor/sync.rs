@@ -74,13 +74,17 @@ use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_
 use crate::settings::equivalence::drop_settings_document;
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
-use crate::studio::bridge::BridgeTarget;
-use crate::studio::bridge::{BridgeServer, MAX_BRIDGE_CHUNK_BYTES, MAX_BRIDGE_REQUEST_BYTES};
+use crate::studio::bridge::{
+    BridgeApplicationError, BridgeServer, BridgeTarget, MAX_BRIDGE_CHUNK_BYTES,
+    MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one,
+};
 use crate::studio::native::editor::{
-    INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply, send_editor_change_batches,
+    Ending, FieldCheck, INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply,
+    send_editor_change_batches,
 };
 use crate::studio::native::import::{
-    BinaryImportSelection, build_editor_binary_import_with_documents, select_editor_binary_import,
+    AskedBeside, BinaryImportSelection, build_editor_binary_import_with_documents,
+    select_editor_binary_import,
 };
 use crate::system::LockRecover;
 use crate::system::files::{
@@ -97,6 +101,10 @@ struct EditorTransaction<'a> {
     mutation_started: Option<&'a std::sync::atomic::AtomicBool>,
     bridge: &'a BridgeServer,
     id: String,
+    /// What begins it in Studio, until that is sent.
+    unsent: Option<Value>,
+    /// Whether the plugin does several steps of a push in one request.
+    joins: bool,
     plugin_session_id: Option<String>,
     active: bool,
     package_mutation: bool,
@@ -136,6 +144,8 @@ struct EditorCommitStatus {
     auto_desynced_packages: Vec<String>,
     auto_desync_confirmed: bool,
     read_back: Option<Value>,
+    /// How the tracking lease ended that the commit gave back.
+    released: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -282,6 +292,23 @@ fn property_change_can_modify_package_root(change: &EditorPropertyChange) -> boo
 const ABANDONED_TRANSACTION: &str = "Studio released the failed transaction; unresolved Studio edits and rollback data are retained only in this plugin session and can be lost when the plugin reloads or Studio closes. Recovery has at most eight scheduled opportunities while the original Studio ownership remains valid. Local data release is scheduled 30 minutes after terminal transfer and waits for the exclusive gate. Package contents are not confirmed restored";
 const NATIVE_OUTCOME_UNKNOWN: &str = "Native work has an unknown terminal outcome; rollback remains blocked because a native write may still be running. Restart Studio to clear this operation";
 
+/// The rows that write the voxels of Terrain, which only Studio's own setter
+/// does.
+fn terrain_rows(changes: &EditorChangeSet) -> impl Iterator<Item = &EditorPropertyChange> {
+    changes.property_changes.iter().filter(|change| {
+        change.class_name == "Terrain"
+            && (change.properties.keys().chain(&change.reset_properties))
+                .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
+    })
+}
+
+/// Whether Renium does nothing in Studio between the begin of the push and its
+/// first change, as long as that goes into no package.
+fn begins_with_a_change(changes: &EditorChangeSet, import: Option<&EditorBinaryImport>) -> bool {
+    terrain_rows(changes).next().is_none()
+        && import.is_none_or(|import| !import.is_native_replacement() && !import.has_packages())
+}
+
 fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) -> Result<Value> {
     let result =
         if crate::settings::held::payload_len(&parameters)? + 65536 > MAX_BRIDGE_REQUEST_BYTES {
@@ -296,6 +323,22 @@ fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) 
             error
         }
     })
+}
+
+/// Studio's answer to the `steps` that it ran with the begin of a push.
+fn first_answer(mut first: Value, steps: &[(&str, Value)]) -> Result<Value> {
+    if let Some(error) = first["error"].as_str() {
+        let message = crate::app::output::without_plugin_line(error).to_owned();
+        let method = steps[0].0.to_owned();
+        return Err(BridgeApplicationError { method, message }.into());
+    }
+    Ok(first["answer"].take())
+}
+
+/// The result of the Luau that went along with the commit of a push.
+fn what_was_read(answer: Option<Value>) -> Option<Value> {
+    let read = answer.filter(|read| read["ok"] == true);
+    read.map(|mut read| read["results"][0].take())
 }
 
 fn editor_transaction_state(result: &Value) -> Option<&str> {
@@ -355,6 +398,8 @@ pub(super) mod transaction_recovery_tests {
             mutation_started: None,
             bridge,
             id: "retained".into(),
+            unsent: None,
+            joins: false,
             plugin_session_id: Some("original-plugin-session".into()),
             active: true,
             package_mutation: true,
@@ -378,8 +423,56 @@ pub(super) mod transaction_recovery_tests {
         json!({"ok": true, "result": {"state": state}})
     }
 
+    /// Each request takes a frame of Studio, so one goes with the question
+    /// that follows. Nothing that changes Studio goes before its answer.
     #[test]
-    fn small_changes_after_each_other_go_to_studio_in_one_request() {
+    fn a_waiting_step_goes_with_the_next_question() {
+        const FIRST: &str = "getStudioChangeState";
+        const QUESTION: &str = "getLiveSourceBatch";
+        const CHANGE: &str = "commitEditorTransaction";
+        let answer = |result: Value| json!({"ok": true, "result": result});
+        let rows = json!({"rows": []});
+        let first = |held: bool, next: Option<&Value>| {
+            let mut result = json!({ "held": held });
+            if let Some(next) = next {
+                result["next"] = next.clone();
+            }
+            (FIRST, answer(result))
+        };
+        let asked = (QUESTION, answer(rows.clone()));
+        let changed = (CHANGE, answer(rows.clone()));
+        for (method, answers, goes_on) in [
+            (QUESTION, vec![first(true, Some(&rows))], true),
+            // An older plugin does the first step alone.
+            (QUESTION, vec![first(true, None), asked.clone()], true),
+            (QUESTION, vec![first(false, Some(&rows))], false),
+            (CHANGE, vec![first(true, None), changed], true),
+            (CHANGE, vec![first(false, None)], false),
+        ] {
+            let count = answers.len();
+            let (bridge, peer) = scripted_bridge(answers);
+            let _step = BridgeServer::ask_beside(FIRST, json!({"start": true}), |answer| {
+                anyhow::ensure!(answer?["held"] == true, "refused");
+                Ok(())
+            });
+            let given = bridge.call(method, json!({"selectors": []}));
+            assert_eq!(
+                given.ok(),
+                goes_on.then(|| rows.clone()),
+                "{method}, {count}"
+            );
+            let sent = peer.join().unwrap();
+            let next = &sent[0]["next"];
+            assert_eq!(next["method"] == QUESTION, method == QUESTION, "{next}");
+        }
+        let (bridge, peer) = scripted_bridge(vec![asked]);
+        drop(BridgeServer::ask_beside(FIRST, json!({}), |_| Ok(())));
+        assert_eq!(bridge.call(QUESTION, json!({})).unwrap(), rows);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn small_changes_beside_a_large_one_go_to_studio_in_one_request() {
         let modes = [
             "deleteInstances",
             "upsertInstances",
@@ -387,7 +480,7 @@ pub(super) mod transaction_recovery_tests {
             "reconcileService",
             "upsertInstances",
         ];
-        let changes = EditorChangeSet {
+        let mut changes = EditorChangeSet {
             instance_changes: Vec::from(modes.map(|mode| EditorInstanceChange {
                 mode: mode.into(),
                 service: "Workspace".into(),
@@ -401,13 +494,15 @@ pub(super) mod transaction_recovery_tests {
             "applyEditorChanges",
             json!({"ok": true, "result": {"ok": true}}),
         );
-        let (bridge, peer) = scripted_bridge(vec![answer; 3]);
+        let large = vec![EditorInstanceDescriptor::default(); INSTANCE_BATCH_SIZE + 1];
+        changes.instance_changes[4].instances = large;
+        let (bridge, peer) = scripted_bridge(vec![answer; 4]);
         send_editor_change_batches(&bridge, &changes, None, None).unwrap();
         let sent = peer.join().unwrap();
         let sent = sent
             .iter()
             .map(|asked| asked["instanceChanges"].as_array().unwrap().len());
-        assert_eq!(sent.collect::<Vec<_>>(), [3, 1, 1]);
+        assert_eq!(sent.collect::<Vec<_>>(), [3, 1, 1, 1]);
     }
 
     #[test]
@@ -481,11 +576,247 @@ pub(super) mod transaction_recovery_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn more_coins() -> EditorChangeSet {
+        EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                service: "Workspace".into(),
+                settings_id: None,
+                path_segments: vec!["Workspace".into(), "Coins".into()],
+                path_ordinals: vec![1, 1],
+                class_name: "IntValue".into(),
+                properties: Map::from_iter([("Value".into(), json!(3))]),
+                reset_properties: Vec::new(),
+                attributes: Map::new(),
+                deleted_attributes: Vec::new(),
+                attributes_complete: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_push_is_checked_by_the_request_that_commits_it() {
+        for held in [true, false] {
+            let mut began = state_response("open");
+            began["result"]["first"] = json!({"answer": {"ok": true}});
+            let mut committed = state_response(if held { "committed" } else { "open" });
+            let others = if held {
+                json!([])
+            } else {
+                json!(["Coins.Value"])
+            };
+            committed["result"]["checked"] = json!({
+                "ok": true, "verifyOnly": true, "errors": 0,
+                "verified": usize::from(held), "verifyMismatches": others,
+            });
+            let (bridge, peer) = scripted_bridge(vec![
+                ("beginEditorTransaction", began),
+                ("commitEditorTransaction", committed),
+            ]);
+            let changes = more_coins();
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let mut transaction =
+                EditorTransaction::begin(&bridge, &changes, None, None, None).unwrap();
+            let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, None);
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            let mut sent = sent.unwrap();
+            let check = sent.unchecked.map(|check| (check, &mut sent.summary));
+            let mut transaction = transaction.unwrap();
+            let done = transaction.commit_with_options(false, None, None, check);
+            let verified = sent.summary.get("fieldVerifiedServices");
+            assert_eq!(transaction.active, !held, "Studio left it open");
+            assert_eq!(verified, held.then(|| json!(["Workspace"])).as_ref());
+            match done {
+                Ok(_) => assert!(held),
+                Err(error) => assert!(format!("{error:#}").contains("Coins.Value")),
+            }
+            transaction.active = false;
+            let asked = peer.join().unwrap().remove(1);
+            assert_eq!(asked["check"]["verifyOnly"], true);
+            assert_eq!(asked["check"]["transactionId"], asked["transactionId"]);
+            let row = &asked["check"]["propertyChanges"][0];
+            assert_eq!(row["properties"], json!({"Value": 3}));
+        }
+    }
+
+    /// Studio commits an edited value with the request that writes it, after a
+    /// look at what it holds, unless something of the push is left to Renium.
+    #[test]
+    fn an_edited_value_and_its_commit_are_one_request() {
+        let committed = json!({
+            "ok": true, "state": "committed", "verifiedPushProof": 7,
+            "checked": {
+                "ok": true, "verifyOnly": true, "errors": 0,
+                "verified": 1, "verifyMismatches": [],
+            },
+        });
+        let read = json!({"ok": true, "results": [[{"path": "Workspace.Crate"}]]});
+        for ends in [true, false] {
+            let mut applied = json!({
+                "ok": true, "errors": 0, "attributeUpdated": 1, "sourcesHeld": 0,
+                "next": if ends { read.clone() } else { json!({"ok": false}) },
+            });
+            if ends {
+                applied["commitResult"] = committed.clone();
+            }
+            let mut began = state_response("open");
+            began["result"]["first"] = json!({"answer": applied});
+            let mut answers = vec![
+                (
+                    "getEditorMutationPackages",
+                    json!({"ok": true, "result": {"packages": []}}),
+                ),
+                ("beginEditorTransaction", began),
+            ];
+            if !ends {
+                let mut alone = committed.clone();
+                alone["next"] = read.clone();
+                let alone = json!({"ok": true, "result": alone});
+                answers.push(("commitEditorTransaction", alone));
+            }
+            let (bridge, peer) = scripted_bridge(answers);
+            let (root, mut args) = edited_crate();
+            args.yes = true;
+            args.read_back = Some("return {}".into());
+            args.inline_release_tracking = Some(json!({"releaseTrackingGuardId": "push"}));
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let summary = push_editor_changes_with_warm_bridge(args, &bridge);
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            let (summary, asked) = (summary.unwrap(), peer.join().unwrap());
+            assert_eq!(summary["fieldVerifiedServices"], json!(["Workspace"]));
+            assert_eq!(summary["verifiedPushProof"], 7);
+            assert_eq!(summary["readBack"], json!([{"path": "Workspace.Crate"}]));
+            let applied = &asked[1]["first"]["params"];
+            assert_eq!(applied["next"]["method"], "executeLuau");
+            let commits = [Some(&applied["commit"]), asked.get(2)];
+            for commit in commits.into_iter().flatten() {
+                assert_eq!(commit["releaseTracking"]["releaseTrackingGuardId"], "push");
+                let row = &commit["check"]["propertyChanges"][0];
+                assert_eq!(row["attributes"], json!({"Tier": 2}));
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// The new instances of a push, the values that Studio's reader leaves out
+    /// of them and the commit are one request.
+    #[test]
+    fn new_instances_and_their_commit_are_one_request() {
+        let path = vec!["ReplicatedStorage".to_string(), "New".to_string()];
+        let mut import = super::sync_tests::replacement_fixture();
+        import.post_apply_properties_by_class =
+            [("Part".into(), ["CastShadow".into()].into())].into();
+        let group = &mut import.groups[0];
+        group.additive = true;
+        group.root_paths = vec![crate::editor::types::EditorBinaryRootPath {
+            path_segments: path.clone(),
+            path_ordinals: vec![1, 1],
+        }];
+        group.instance_identities = Some(crate::editor::types::EditorBinaryStructure {
+            strings: vec!["New".into(), "Part".into()],
+            nodes: String::new(),
+        });
+        let changes = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                service: path[0].clone(),
+                class_name: "Part".into(),
+                path_segments: path,
+                path_ordinals: vec![1, 1],
+                properties: Map::from_iter([
+                    ("Anchored".into(), json!(true)),
+                    ("CastShadow".into(), json!(false)),
+                ]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(ends_with_a_change(&changes, Some(&import)));
+        import.pending_encode = Some(crate::editor::types::PendingNativeImportEncode::new(
+            thread::spawn(|| bail!("nothing to load")),
+            Default::default(),
+        ));
+        assert!(!ends_with_a_change(&changes, Some(&import)));
+        import.pending_encode = None;
+        let checked = json!({
+            "ok": true, "verifyOnly": true, "errors": 0,
+            "verified": 1, "verifyMismatches": [],
+        });
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"answer": {"ok": true, "next": {
+            "ok": true, "imported": 1, "next": {
+                "ok": true, "errors": 0,
+                "commitResult": {"ok": true, "state": "committed", "checked": checked},
+            },
+        }}});
+        let (bridge, peer) = scripted_bridge(vec![("beginEditorTransaction", began)]);
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let transaction = EditorTransaction::begin(&bridge, &changes, Some(&import), None, None);
+        let mut transaction = transaction.unwrap();
+        let ending = Ending {
+            release: None,
+            read_back: None,
+        };
+        let sent = send_changes(
+            &bridge,
+            transaction.as_mut(),
+            &changes,
+            Some(&mut import),
+            Some(ending),
+        );
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        let sent = sent.unwrap();
+        assert_eq!(
+            sent.summary["fieldVerifiedServices"],
+            json!(["ReplicatedStorage"])
+        );
+        let mut transaction = transaction.unwrap();
+        transaction
+            .commit_response(sent.committed.unwrap())
+            .unwrap();
+        let asked = peer.join().unwrap();
+        let mut step = &asked[0]["first"];
+        for method in ["beginEditorBinaryImport", "finishEditorBinaryImport"] {
+            assert_eq!(step["method"], method);
+            step = &step["params"]["next"];
+        }
+        assert_eq!(step["method"], "applyEditorChanges");
+        let beside = json!({"CastShadow": false});
+        let (written, check) = (&step["params"], &step["params"]["commit"]["check"]);
+        for rows in [written, check] {
+            assert_eq!(rows["propertyChanges"][0]["properties"], beside);
+        }
+    }
+
+    #[test]
+    fn a_push_whose_first_change_fails_with_its_begin_is_taken_back() {
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"error": "no such parent"});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("beginEditorTransaction", began),
+            ("rollbackEditorTransaction", state_response("rolledBack")),
+        ]);
+        let changes = more_coins();
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let mut transaction =
+            EditorTransaction::begin(&bridge, &changes, None, None, None).unwrap();
+        let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, None);
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        let sent = EditorTransaction::finish(transaction.as_mut(), sent.map(|_| ()));
+        assert!(format!("{:#}", sent.unwrap_err()).contains("no such parent"));
+        assert!(!transaction.unwrap().active);
+        let asked = peer.join().unwrap();
+        assert_eq!(
+            asked[0]["first"]["params"]["transactionId"],
+            asked[1]["transactionId"]
+        );
+    }
+
     #[test]
     fn a_commit_reads_back_what_studio_holds() {
         for in_one_request in [true, false] {
             let read = json!({"ok": true, "results": [[{"path": "Workspace.Part"}]]});
             let mut committed = state_response("committed");
+            committed["result"]["releaseResult"] = json!({"retainedPushProof": 7});
             let mut responses = Vec::new();
             if in_one_request {
                 committed["result"]["next"] = read;
@@ -494,10 +825,14 @@ pub(super) mod transaction_recovery_tests {
             }
             responses.insert(0, ("commitEditorTransaction", committed));
             let (bridge, peer) = scripted_bridge(responses);
-            let status = transaction(&bridge).commit_with_options(false, Some("return {}"));
-            let read = status.unwrap().read_back;
-            assert_eq!(read, Some(json!([{"path": "Workspace.Part"}])));
+            let (code, release) = ("return {}", json!({"releaseTrackingGuardId": "push"}));
+            let status =
+                transaction(&bridge).commit_with_options(false, Some(code), Some(&release), None);
+            let status = status.unwrap();
+            assert_eq!(status.read_back, Some(json!([{"path": "Workspace.Part"}])));
+            assert_eq!(status.released, Some(json!({"retainedPushProof": 7})));
             let asked = peer.join().unwrap();
+            assert_eq!(asked[0]["releaseTracking"], release);
             assert_eq!(asked[0]["next"]["method"], "executeLuau");
             assert_eq!(asked[0]["next"]["params"]["code"], "return {}");
         }
@@ -587,8 +922,10 @@ pub(super) mod transaction_recovery_tests {
             let (bridge, peer) = scripted_plugin(many_at_once, began());
             crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
             let transaction = EditorTransaction::begin(&bridge, &changes, None, None, None);
+            let mut transaction = transaction.unwrap().unwrap();
+            transaction.start((&changes, None), &[]).unwrap();
             crate::editor::native_roots::RECORDED_WRITES.set(None);
-            std::mem::forget(transaction.unwrap());
+            std::mem::forget(transaction);
             let asked = peer.join().unwrap().remove(0);
             let copied = json!([
                 { "service": "Lighting", "names": [], "ordinals": [] },
@@ -788,6 +1125,7 @@ pub(super) mod transaction_recovery_tests {
                 "generations": {"ReplicatedStorage": 7},
                 "hasPackageLinks": {"ReplicatedStorage": false},
                 "absentRoots": [[]],
+                "next": {"packages": []},
             }});
             let lacking = json!({"ok": true, "result": {"packages": [], "missing": [1, 2, 3, 4]}});
             for synced in [false, true] {
@@ -876,6 +1214,35 @@ pub(super) mod transaction_recovery_tests {
         let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
         assert!(format!("{error:#}").contains("enough"), "{error:#}");
         assert_eq!(peer.join().unwrap()[1]["changeCount"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_instance_and_the_packages_around_it_are_one_question() {
+        let answer = json!({"ok": true, "result": {
+            "generations": {"Workspace": 7},
+            "hasPackageLinks": {"Workspace": false},
+            "absentRoots": [["Lid"]],
+            "next": {"packages": []},
+        }});
+        let refusal = json!({"ok": false, "error": "enough"});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("getEditorServiceChangeGenerations", answer),
+            ("requestEditorPushReview", refusal),
+        ]);
+        let (root, mut args) = edited_crate();
+        args.edited_values.clear();
+        args.target_settings_ids = vec!["Lid".to_string()];
+        args.exact_target_ids = false;
+        args.yes = false;
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        let next = &peer.join().unwrap()[0]["next"];
+        assert_eq!(next["method"], "getEditorMutationPackages");
+        assert_eq!(
+            next["params"]["targets"][0]["pathSegments"],
+            json!(["Workspace", "Crate"])
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1043,6 +1410,143 @@ pub(super) mod transaction_recovery_tests {
             for target in targets.flatten() {
                 assert_eq!(target["lookUp"].as_bool(), looks_up.then_some(true));
             }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Each request takes a frame of Studio. A plugin that does not end a push
+    /// itself is asked for each step.
+    #[test]
+    fn a_push_of_scripts_ends_with_the_request_that_sends_them() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("ends-with-its-scripts");
+        let script = root.join("src/ReplicatedStorage/Main.luau");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "return 2\n").unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        settings_document(vec![
+            settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            settings_instance("main", "Main", "ModuleScript", Some(0)),
+        ])
+        .write_file(&root.join("instances/ReplicatedStorage.renium"))
+        .unwrap();
+        let answer = |result: Value| json!({"ok": true, "result": result});
+        let holds = |source: &str| {
+            answer(json!({"rows": [
+                {"index": 0, "source": source, "className": "ModuleScript"}
+            ]}))
+        };
+        let committed = json!({"ok": true, "state": "committed", "verifiedPushProof": 7});
+        for (with_begin, ends) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut applied = json!({"ok": true, "sourceUpdated": 1});
+            if ends {
+                applied["sourcesHeld"] = json!(1);
+                applied["commitResult"] = committed.clone();
+                applied["commitResult"]["releaseResult"] =
+                    json!({"ok": true, "retainedPushProof": 7});
+            }
+            let mut began = state_response("open");
+            if with_begin {
+                began["result"]["first"] = json!({"answer": applied});
+            }
+            let mut answers = vec![
+                ("getLiveSourceBatch", holds("return 1\n")),
+                ("beginEditorTransaction", began),
+            ];
+            if !with_begin {
+                answers.push(("applyEditorChanges", answer(applied)));
+            }
+            if !ends {
+                answers.push(("getLiveSourceBatch", holds("return 2\n")));
+                answers.push(("commitEditorTransaction", answer(committed.clone())));
+            }
+            let (bridge, peer) = scripted_bridge(answers);
+            let project = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+            args.changed_paths = vec![script.clone()];
+            args.yes = true;
+            args.inline_release_tracking = Some(json!({"releaseTrackingGuardId": "push"}));
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let summary = push_editor_changes_with_warm_bridge(args, &bridge);
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            let (summary, asked) = (summary.unwrap(), peer.join().unwrap());
+            let first = &asked[1]["first"];
+            assert_eq!(first["method"], "applyEditorChanges");
+            let sent = if with_begin {
+                &first["params"]
+            } else {
+                &asked[2]
+            };
+            assert_eq!(
+                sent["commit"]["releaseTracking"]["releaseTrackingGuardId"],
+                "push"
+            );
+            assert_eq!(summary["sourceVerified"], 1);
+            assert_eq!(summary["verifiedPushProof"], 7);
+            assert_eq!(summary.contains_key("_inlineReleaseResult"), ends);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_new_model_holds_is_looked_up_only_where_studio_has_the_model() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("new-model-looked-up");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let store = root.join("instances/Workspace.renium");
+        settings_document(vec![
+            settings_instance("root", "Workspace", "Workspace", None),
+            settings_instance("lamp", "Lamp", "Model", Some(0)),
+            settings_instance("left", "Bulb", "Folder", Some(1)),
+            settings_instance("right", "Bulb", "Folder", Some(1)),
+        ])
+        .write_file(&store)
+        .unwrap();
+        let found = |missing: &[usize], unsure: &[usize]| {
+            let found = json!({ "packages": [], "missing": missing, "unsure": unsure });
+            json!({ "ok": true, "result": found })
+        };
+        let refusal = json!({"ok": false, "error": "enough"});
+        for has_model in [false, true] {
+            let look_up = "getEditorMutationPackages";
+            let answers = match has_model {
+                true => vec![
+                    (look_up, found(&[], &[])),
+                    (look_up, found(&[], &[1, 2, 3])),
+                    (look_up, found(&[], &[1, 2, 3])),
+                ],
+                false => vec![
+                    (look_up, found(&[1], &[])),
+                    ("getEditorServiceChangeGenerations", refusal.clone()),
+                ],
+            };
+            let (bridge, peer) = scripted_bridge(answers);
+            let project = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+            args.changed_paths = vec![store.clone()];
+            args.target_settings_ids = ["lamp", "left", "right"].map(String::from).to_vec();
+            args.exact_target_ids = true;
+            args.yes = true;
+            args.found = Some(found_reordered("Workspace", None));
+            let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+            assert_eq!(error.is::<NamesakesNotPlaced>(), has_model, "{error:#}");
+            let asked = peer.join().unwrap();
+            let bulbs = asked.iter().map(|asked| {
+                let targets = asked["targets"].as_array().into_iter().flatten();
+                let bulbs = targets.filter(|target| target["parentSettingsId"] == "lamp");
+                bulbs.count()
+            });
+            let expected = if has_model { vec![0, 2, 2] } else { vec![0, 0] };
+            assert_eq!(bulbs.collect::<Vec<_>>(), expected);
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -1260,31 +1764,29 @@ fn ask_for_values(
     }
 }
 
-/// The packages that the `targets` of the push `args` are in. The places that
-/// Studio lacks go to `missing`; what holds what is sent has to be there.
-fn owners_of_targets(
-    mut targets: Vec<Value>,
+/// Whether the push names files whose instances, or what holds these, Studio
+/// may lack.
+fn names_files(args: &PushEditorChangesArgs) -> bool {
+    !sends_an_edit(args)
+        && args.told.is_some()
+        && (args.target_settings_ids.is_empty() || args.targets_extend_paths)
+}
+
+/// Adds to the `targets` of the push `args` what it asks of them beside their
+/// packages, and what has to hold them in Studio.
+fn complete_targets(
+    targets: &mut Vec<Value>,
     changes: &EditorChangeSet,
     args: &PushEditorChangesArgs,
-    missing: &mut HashSet<(Vec<String>, Vec<usize>)>,
-    bridge: &BridgeServer,
-) -> Result<Vec<EditorPackageTarget>> {
-    let own = targets.len();
+) {
     if args.sent_edit.is_none()
         && args.sends_parts_of_stores()
         && let Some(found) = &args.found
     {
-        ask_for_values(
-            &mut targets,
-            changes,
-            found.lock_recover().own_places.as_ref(),
-        );
+        ask_for_values(targets, changes, found.lock_recover().own_places.as_ref());
     }
-    let edits = sends_an_edit(args);
-    let names_files = !edits
-        && args.told.is_some()
-        && (args.target_settings_ids.is_empty() || args.targets_extend_paths);
-    for change in (changes.instance_changes.iter()).filter(|_| edits || names_files) {
+    let tells = sends_an_edit(args) || names_files(args);
+    for change in changes.instance_changes.iter().filter(|_| tells) {
         let above = change.instances.iter().filter(|row| row.anchor_only);
         targets.extend(above.map(|row| {
             json!({
@@ -1294,8 +1796,48 @@ fn owners_of_targets(
             })
         }));
     }
-    let timeout = Some(Duration::from_secs(20));
-    let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+}
+
+/// The question for the packages of a push that `makes` new instances below
+/// `holders`, to go beside the one for these instances.
+pub(crate) fn asked_beside_roots(
+    args: &PushEditorChangesArgs,
+    changes: &EditorChangeSet,
+    holders: Vec<Value>,
+    makes: impl Fn(&[String], &[usize]) -> bool,
+) -> Option<AskedBeside> {
+    let mut targets = holders;
+    targets.extend(editor_mutation_package_targets(changes, None, makes));
+    complete_targets(&mut targets, changes, args);
+    (1..=INSTANCE_BATCH_SIZE)
+        .contains(&targets.len())
+        .then_some(AskedBeside {
+            targets,
+            answer: Value::Null,
+        })
+}
+
+/// The packages that the `targets` of the push `args` are in, which Studio
+/// may have told `beside` another answer. The places that it lacks go to
+/// `missing`; what holds what is sent has to be there.
+fn owners_of_targets(
+    mut targets: Vec<Value>,
+    changes: &EditorChangeSet,
+    args: &PushEditorChangesArgs,
+    missing: &mut HashSet<(Vec<String>, Vec<usize>)>,
+    (bridge, beside): (&BridgeServer, Option<AskedBeside>),
+) -> Result<Vec<EditorPackageTarget>> {
+    let own = targets.len();
+    complete_targets(&mut targets, changes, args);
+    let mut beside = beside.filter(|beside| !beside.answer.is_null() && beside.targets == targets);
+    let found = mutation_packages(bridge, &targets, |params| match beside.take() {
+        Some(beside) => Ok(beside.answer),
+        None => {
+            let timeout = Some(Duration::from_secs(20));
+            let edit = BridgeTarget::Edit;
+            bridge.call_for_selector_with_timeout(PACKAGES_QUESTION, params, edit, None, timeout)
+        }
+    })?;
     for held in found.held {
         if let Some(id) = targets[held.number - 1]["settingsId"].as_str() {
             held.tell(id, args);
@@ -1317,7 +1859,7 @@ fn owners_of_targets(
     if synced_before(args, &lacking)? {
         return Err(EditedAreMissing(lacking).into());
     }
-    if names_files {
+    if names_files(args) {
         let lacks = |path: &[String], ordinals: &[usize]| {
             let place = (path.to_vec(), ordinals.to_vec());
             above.contains(&place) || missing.contains(&place)
@@ -1424,7 +1966,13 @@ fn look_up_edited_instances(
                 Ok(target)
             })
             .collect::<Result<Vec<_>>>()?;
-        let (missing, unsure) = tell_apart(rows, targets, &change.service, args, bridge)?;
+        let (missing, unsure) = tell_apart(
+            &rows.iter().collect::<Vec<_>>(),
+            targets,
+            &change.service,
+            args,
+            bridge,
+        )?;
         let unsure_anchors = (unsure.iter())
             .map(|at| &rows[*at])
             .filter(|row| row.anchor_only)
@@ -1535,21 +2083,20 @@ fn look_up_reordered(
         if parents.as_ref().is_some_and(Vec::is_empty) {
             continue;
         }
-        let find = |rows: &[EditorInstanceDescriptor]| -> Result<()> {
-            let is_apart = |row: &EditorInstanceDescriptor| {
-                row.ambiguous_siblings && may_stand_elsewhere(row, Some(parents))
-            };
-            if !rows.iter().any(is_apart) {
-                return Ok(());
-            }
+        let is_apart = |row: &EditorInstanceDescriptor| {
+            row.ambiguous_siblings && may_stand_elsewhere(row, Some(parents))
+        };
+        // Whether Studio has one of `rows` that is no anchor.
+        let find = |rows: &[&EditorInstanceDescriptor]| -> Result<bool> {
             let targets = rows.iter().map(|row| look_up_target(row, service));
             let targets = targets.collect::<Result<Vec<_>>>()?;
-            let (_, unsure) = tell_apart(rows, targets, service, args, bridge)?;
+            let (missing, unsure) = tell_apart(rows, targets, service, args, bridge)?;
             anyhow::ensure!(
                 unsure.iter().all(|at| rows[*at].anchor_only),
                 NamesakesNotPlaced::default()
             );
-            Ok(())
+            let mut rows = rows.iter().enumerate();
+            Ok(rows.any(|(at, row)| !row.anchor_only && !missing.contains(&at)))
         };
         let (made, by_place) = (changes.instance_changes.iter())
             .filter(|change| change.service == *service)
@@ -1567,10 +2114,23 @@ fn look_up_reordered(
             for row in &mut rows {
                 (changes.places).stand(&row.path_segments, &mut row.path_ordinals);
             }
-            find(&rows)?;
+            if rows.iter().any(is_apart) {
+                find(&rows.iter().collect::<Vec<_>>())?;
+            }
         }
-        for change in made.iter().filter(|_| args.edited_values.is_empty()) {
-            find(&change.instances)?;
+        let made = made.iter().filter(|_| args.edited_values.is_empty());
+        for change in made.filter(|change| change.instances.iter().any(is_apart)) {
+            // Studio has nothing below a new instance that it lacks.
+            let new = (change.instances.iter().filter(|row| !row.anchor_only))
+                .map(|row| row.settings_id.as_str())
+                .collect::<HashSet<_>>();
+            let is_below = |row: &&EditorInstanceDescriptor| {
+                (row.parent_settings_id.as_deref()).is_some_and(|parent| new.contains(parent))
+            };
+            let (below, top) = change.instances.iter().partition::<Vec<_>, _>(is_below);
+            if find(&top)? && !below.is_empty() {
+                find(&change.instances.iter().collect::<Vec<_>>())?;
+            }
         }
     }
     Ok(())
@@ -1594,7 +2154,7 @@ fn store_with(bytes: &[u8], ids: &HashSet<&str>) -> Result<SettingsBytecode> {
 /// Studio has not another. Returns the places of the rows that Studio lacks,
 /// and of those that several instances could be or that are new.
 fn tell_apart(
-    rows: &[EditorInstanceDescriptor],
+    rows: &[&EditorInstanceDescriptor],
     mut targets: Vec<Value>,
     service: &str,
     args: &PushEditorChangesArgs,
@@ -1657,7 +2217,7 @@ fn tell_apart(
                     };
                 }
             }
-            if may_stand_elsewhere(&rows[*at], reordered.as_ref()) {
+            if may_stand_elsewhere(rows[*at], reordered.as_ref()) {
                 target["unplaced"] = json!(true);
             }
             target["matchProperties"] = properties.into();
@@ -1681,6 +2241,24 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     runtime_id: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<EditorMutationPackages> {
+    let edit = BridgeTarget::Edit;
+    mutation_packages(bridge, targets, |params| match runtime_id {
+        Some(id) => {
+            bridge.call_for_runtime_with_timeout(PACKAGES_QUESTION, params, edit, id, timeout)
+        }
+        None => {
+            bridge.call_for_selector_with_timeout(PACKAGES_QUESTION, params, edit, None, timeout)
+        }
+    })
+}
+
+pub(crate) const PACKAGES_QUESTION: &str = "getEditorMutationPackages";
+
+fn mutation_packages(
+    bridge: &BridgeServer,
+    targets: &[Value],
+    mut ask: impl FnMut(Value) -> Result<Value>,
+) -> Result<EditorMutationPackages> {
     let mut packages = BTreeMap::new();
     let (mut missing, mut unsure, mut held) = (Vec::new(), Vec::new(), Vec::new());
     let mut before = 0;
@@ -1690,25 +2268,8 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     };
     while before < targets.len() {
         let chunk = batch_of_whole_groups(&targets[before..], most);
-        let params = json!({ "targets": chunk });
-        let value = if let Some(runtime_id) = runtime_id {
-            bridge.call_for_runtime_with_timeout(
-                "getEditorMutationPackages",
-                params,
-                BridgeTarget::Edit,
-                runtime_id,
-                timeout,
-            )?
-        } else {
-            bridge.call_for_selector_with_timeout(
-                "getEditorMutationPackages",
-                params,
-                BridgeTarget::Edit,
-                None,
-                timeout,
-            )?
-        };
-        let result: EditorMutationPackages = serde_json::from_value(value)
+        let answer = ask(json!({ "targets": chunk }))?;
+        let result: EditorMutationPackages = serde_json::from_value(answer)
             .context("Studio returned invalid mutation package targets")?;
         missing.extend(result.missing.iter().map(|number| before + number));
         unsure.extend(result.unsure.iter().map(|number| before + number));
@@ -1796,16 +2357,11 @@ pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
         return false;
     }
     use crate::studio::native::serializer::{ensure_history_suppression, target_name};
-    let edit = || {
-        let info = bridge
-            .cached_bridge_info_for_target(BridgeTarget::Edit)
-            .ok()?;
-        let pid = bridge
-            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-            .ok()?;
-        Some((pid, target_name(pid, &info.place_name).ok()?))
+    let Ok(info) = bridge.cached_bridge_info_for_target(BridgeTarget::Edit) else {
+        return false;
     };
-    edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id);
+    pid.is_ok_and(|pid| ensure_history_suppression(pid, || target_name(pid, &info.place_name)))
 }
 
 /// The instances right below each service that a push changes something in, for
@@ -2089,6 +2645,65 @@ impl<'a> EditorTransaction<'a> {
             parameters["hasInstanceChanges"] = json!(copies);
             parameters["mutationRoots"] = json!(mutation_roots(changes, binary_import));
         }
+        let waits = begins_with_a_change(changes, binary_import);
+        let mut transaction = Self {
+            mutation_started,
+            bridge,
+            id,
+            unsent: Some(parameters),
+            joins: false,
+            plugin_session_id: None,
+            active: false,
+            package_mutation: false,
+            package_dialog: None,
+            auto_desynced_packages: Vec::new(),
+            auto_desynced_package_targets: Vec::new(),
+            package_runtime: None,
+            auto_desync_confirmed: false,
+        };
+        if !waits {
+            transaction.start((changes, binary_import), &[])?;
+        }
+        Ok(Some(transaction))
+    }
+
+    /// Sends the next `steps` of the push of `changes`, and begins it in Studio
+    /// first where nothing did.
+    fn send(
+        &mut self,
+        changes: &EditorChangeSet,
+        mut steps: Vec<(&str, Value)>,
+    ) -> Result<Vec<Value>> {
+        let first = self.start((changes, None), &steps)?.transpose()?;
+        if self.package_mutation {
+            // Studio may ask about the package before it takes them.
+            for (_, params) in &mut steps {
+                params.as_object_mut().and_then(|p| p.remove("commit"));
+            }
+        }
+        self.bridge.finish_in_turn(steps, first, None)
+    }
+
+    /// Begins it in Studio, if nothing did, with the first `steps` of the push
+    /// in the same request: each takes a frame of Studio. Gives what Studio
+    /// answers to these, or nothing where it left them: it does where they go
+    /// into a package, which is taken out of its sync first.
+    fn start(
+        &mut self,
+        (changes, binary_import): (&EditorChangeSet, Option<&EditorBinaryImport>),
+        steps: &[(&str, Value)],
+    ) -> Result<Option<Result<Value>>> {
+        let Some(mut parameters) = self.unsent.take() else {
+            return Ok(None);
+        };
+        // The begin goes from another thread.
+        self.bridge.send_waiting()?;
+        let (bridge, mutation_started) = (self.bridge, self.mutation_started);
+        let native_properties_available = parameters["nativePropertiesAvailable"] == true;
+        if !steps.is_empty() && fit_in_one(steps, crate::settings::held::payload_len(&parameters)?)?
+        {
+            parameters["first"] = in_one(steps);
+        }
         if let Some(started) = mutation_started {
             started.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -2099,16 +2714,7 @@ impl<'a> EditorTransaction<'a> {
             #[cfg(not(test))]
             let mocked = false;
             let terrain_change = (!mocked && native_properties_available)
-                .then(|| {
-                    changes.property_changes.iter().find(|change| {
-                        change.class_name == "Terrain"
-                            && change
-                                .properties
-                                .keys()
-                                .chain(change.reset_properties.iter())
-                                .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-                    })
-                })
+                .then(|| terrain_rows(changes).next())
                 .flatten();
             terrain_change.and_then(|change| {
                 let info = bridge
@@ -2129,7 +2735,7 @@ impl<'a> EditorTransaction<'a> {
         };
         #[cfg(not(target_os = "macos"))]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
-            let id = &id;
+            let id = &self.id;
             let lease = bridge.active_request_lease();
             let begin_handle = scope.spawn(crate::studio::bridge::for_request(move || {
                 let _lease = bridge.inherit_request_lease(lease)?;
@@ -2159,45 +2765,32 @@ impl<'a> EditorTransaction<'a> {
             (result, prewarmed)
         });
         #[cfg(target_os = "macos")]
-        let result = begin_editor_transaction(bridge, &id, parameters);
-        let result = result?;
+        let result = begin_editor_transaction(bridge, &self.id, parameters);
+        let mut result = result.inspect_err(|error| {
+            // Studio may have begun it without an answer reaching Renium.
+            self.active = !steps.is_empty() && !error.is::<BridgeApplicationError>();
+        })?;
         if result.get("studioChanged").and_then(Value::as_bool) == Some(true) {
             if let Some(started) = mutation_started {
                 started.store(false, std::sync::atomic::Ordering::Release);
             }
             return Err(StudioChangedBeforePush.into());
         }
-        let package_mutation = result
-            .get("packageMutation")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut transaction = Self {
-            mutation_started,
-            bridge,
-            id,
-            plugin_session_id: result
-                .get("pluginSessionId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            active: true,
-            package_mutation,
-            package_dialog: None,
-            auto_desynced_packages: Vec::new(),
-            auto_desynced_package_targets: Vec::new(),
-            package_runtime: None,
-            auto_desync_confirmed: false,
-        };
+        let package_mutation = result["packageMutation"] == true;
+        self.plugin_session_id = result["pluginSessionId"].as_str().map(str::to_owned);
+        self.active = true;
+        self.package_mutation = package_mutation;
+        if let Some(first) = result
+            .as_object_mut()
+            .and_then(|result| result.remove("first"))
+        {
+            self.joins = true;
+            return Ok(Some(first_answer(first, steps)));
+        }
 
         // A newly imported package has no live root for native desync preflight.
         // Its first edits can still open Studio's package notice on Windows/macOS.
-        if package_mutation
-            || binary_import.is_some_and(|import| {
-                import
-                    .groups
-                    .iter()
-                    .any(|group| !group.package_roots.is_empty())
-            })
-        {
+        if package_mutation || binary_import.is_some_and(EditorBinaryImport::has_packages) {
             let watcher_started = Instant::now();
             // With the popup disabled inside Studio no dialog can appear, so the
             // accessibility watcher and its slow final pass are unnecessary.
@@ -2217,7 +2810,7 @@ impl<'a> EditorTransaction<'a> {
             #[cfg(not(target_os = "macos"))]
             let suppressed = false;
             if !suppressed {
-                transaction.package_dialog = Some(
+                self.package_dialog = Some(
                     studio_pid_for_bridge(bridge)
                         .and_then(crate::studio::input::watch_package_changes_dialog)
                         .context("Package changes cannot be applied without a dialog watcher")?,
@@ -2229,42 +2822,16 @@ impl<'a> EditorTransaction<'a> {
             );
         }
 
-        if (!native_history_suppress
-            && (binary_import.is_some()
-                || package_mutation
-                || !changes.instance_changes.is_empty()
-                || changes.property_changes.iter().any(|change| {
-                    change
-                        .properties
-                        .keys()
-                        .chain(change.reset_properties.iter())
-                        .any(|name| super::native_roots::is_property(&change.class_name, name))
-                })))
-            || changes.property_changes.iter().any(|change| {
-                change.class_name == "Terrain"
-                    && change
-                        .properties
-                        .keys()
-                        .chain(change.reset_properties.iter())
-                        .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-            })
-        {
+        // Other native writes note the recording themselves.
+        if let Some(change) = terrain_rows(changes).next() {
             #[cfg(test)]
             let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
             #[cfg(not(test))]
             let mocked = false;
             if !mocked {
-                let terrain_write = changes.property_changes.iter().any(|change| {
-                    change.class_name == "Terrain"
-                        && change
-                            .properties
-                            .keys()
-                            .chain(change.reset_properties.iter())
-                            .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-                });
                 let token = match result.get("historyRecording").and_then(Value::as_str) {
                     Some(token) => Some(token),
-                    None if terrain_write && native_properties_available => {
+                    None if native_properties_available => {
                         anyhow::bail!(
                             "Terrain sync needs the Studio history hook; reload the plugin or check native compatibility"
                         );
@@ -2280,19 +2847,7 @@ impl<'a> EditorTransaction<'a> {
                     #[cfg(not(target_os = "macos"))]
                     let mut registered_terrain = false;
                     #[cfg(not(target_os = "macos"))]
-                    if terrain_write
-                        && native_properties_available
-                        && let Some(change) = changes.property_changes.iter().find(|change| {
-                            change.class_name == "Terrain"
-                                && change
-                                    .properties
-                                    .keys()
-                                    .chain(change.reset_properties.iter())
-                                    .any(|name| {
-                                        matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid")
-                                    })
-                        })
-                    {
+                    if native_properties_available {
                         let (mut batch, mut terrain) = match prewarmed_terrain.take() {
                             Some(Ok(prepared)) => prepared,
                             Some(Err(error)) => return Err(error),
@@ -2319,7 +2874,7 @@ impl<'a> EditorTransaction<'a> {
                         };
                         batch.register_history_token(pid, &title, token, true)?;
                         terrain.write(token, None, None)?;
-                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
+                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":self.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                         registered_terrain = true;
                     }
                     #[cfg(target_os = "macos")]
@@ -2329,34 +2884,18 @@ impl<'a> EditorTransaction<'a> {
                             pid,
                             &title,
                             token,
-                            terrain_write && native_properties_available,
+                            native_properties_available,
                         )?;
-                        for change in changes
-                            .property_changes
-                            .iter()
-                            .filter(|_| native_properties_available)
-                        {
-                            if change.class_name == "Terrain"
-                                && change
-                                    .properties
-                                    .keys()
-                                    .chain(change.reset_properties.iter())
-                                    .any(|name| {
-                                        matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid")
-                                    })
-                            {
-                                let mut terrain =
-                                    crate::studio::native::serializer::prepare_terrain(
-                                        pid,
-                                        &title,
-                                        &change.path_segments,
-                                        &change.path_ordinals,
-                                        crate::studio::native::field_batch::NATIVE_LIMIT,
-                                    )?;
-                                terrain.write(token, None, None)?;
-                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
-                                break;
-                            }
+                        if native_properties_available {
+                            let mut terrain = crate::studio::native::serializer::prepare_terrain(
+                                pid,
+                                &title,
+                                &change.path_segments,
+                                &change.path_ordinals,
+                                crate::studio::native::field_batch::NATIVE_LIMIT,
+                            )?;
+                            terrain.write(token, None, None)?;
+                            bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":self.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                         }
                     }
                 }
@@ -2371,7 +2910,7 @@ impl<'a> EditorTransaction<'a> {
         }))
         .context("Studio returned invalid transaction package targets")?;
         if let Err(error) = ensure_packages_owned(&packages.packages) {
-            if let Err(rollback_error) = transaction.rollback() {
+            if let Err(rollback_error) = self.rollback() {
                 return Err(error.context(format!(
                     "Rollback after refusing a foreign package also failed: {rollback_error:#}"
                 )));
@@ -2405,7 +2944,7 @@ impl<'a> EditorTransaction<'a> {
                     .place_name,
             )?;
             log_timing("native editor package title lookup", started);
-            transaction.package_runtime = Some((pid, title.clone()));
+            self.package_runtime = Some((pid, title.clone()));
             for root in &packages.packages {
                 let action_started = Instant::now();
                 let result = (|| {
@@ -2427,12 +2966,12 @@ impl<'a> EditorTransaction<'a> {
                 log_timing("native editor package desync action", action_started);
                 match result {
                     Ok(result) if result.changed => {
-                        transaction.auto_desynced_packages.push(result.path);
-                        transaction.auto_desynced_package_targets.push(root.clone());
+                        self.auto_desynced_packages.push(result.path);
+                        self.auto_desynced_package_targets.push(root.clone());
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        if let Err(rollback_error) = transaction.rollback() {
+                        if let Err(rollback_error) = self.rollback() {
                             return Err(error.context(format!(
                                 "Automatic package desync rollback also failed: {rollback_error:#}"
                             )));
@@ -2441,9 +2980,9 @@ impl<'a> EditorTransaction<'a> {
                     }
                 }
             }
-            transaction.auto_desync_confirmed = true;
+            self.auto_desync_confirmed = true;
         }
-        Ok(Some(transaction))
+        Ok(None)
     }
 
     fn restore_auto_desynced_packages(&mut self) -> Result<()> {
@@ -2555,16 +3094,24 @@ impl<'a> EditorTransaction<'a> {
     }
 
     fn commit(&mut self) -> Result<EditorCommitStatus> {
-        self.commit_with_options(false, None)
+        self.commit_with_options(false, None, None, None)
     }
 
-    /// `read_back` is Luau that reads what Studio holds then.
+    /// `read_back` is Luau that reads what Studio holds then, and `release`
+    /// gives back the tracking lease under which the push ran. Studio commits
+    /// nothing that fails the `check`, whose result goes into the summary.
     fn commit_with_options(
         &mut self,
         defer_terrain_proof: bool,
         read_back: Option<&str>,
+        release: Option<&Value>,
+        check: Option<(FieldCheck, &mut Map<String, Value>)>,
     ) -> Result<EditorCommitStatus> {
-        let mut params = json!({ "transactionId": &self.id });
+        let mut params = json!({
+            "transactionId": &self.id,
+            "releaseTracking": release,
+            "check": check.as_ref().map(|(check, _)| check.request()),
+        });
         if defer_terrain_proof {
             params["deferTerrainProof"] = Value::Bool(true);
         }
@@ -2583,11 +3130,16 @@ impl<'a> EditorTransaction<'a> {
                 return self.commit_after_error(commit_error, state_result);
             }
         };
-        let mut status = self.commit_response(answers.next().unwrap_or_default())?;
-        status.read_back = answers
-            .next()
-            .filter(|read| read["ok"] == true)
-            .map(|mut read| read["results"][0].take());
+        let mut answer = answers.next().unwrap_or_default();
+        if let Some((check, summary)) = check {
+            let answers = vec![answer["checked"].take()];
+            let checked = check.take_in(self.bridge, answers, summary);
+            if editor_transaction_state(&answer) == Some("open") {
+                checked?;
+            }
+        }
+        let mut status = self.commit_response(answer)?;
+        status.read_back = what_was_read(answers.next());
         Ok(status)
     }
 
@@ -2694,6 +3246,7 @@ impl<'a> EditorTransaction<'a> {
             auto_desynced_packages: std::mem::take(&mut self.auto_desynced_packages),
             auto_desync_confirmed: self.auto_desync_confirmed,
             read_back: None,
+            released: told("releaseResult"),
         })
     }
 
@@ -5364,7 +5917,16 @@ fn verify_pushed_sources(
     transaction_id: Option<&str>,
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
-    let mut verification = verify_editor_source_changes(bridge, changes, transaction_id)?;
+    let sent = changes.source_changes.len();
+    let held = summary.remove("sourcesHeld").and_then(|held| held.as_f64());
+    let mut verification = match held == Some(sent as f64) && sent > 0 {
+        // Studio read each back as it wrote it.
+        true => EditorSourceVerification {
+            verified: sent,
+            ..Default::default()
+        },
+        false => verify_editor_source_changes(bridge, changes, transaction_id)?,
+    };
     if !verification.failed_indexes.is_empty() {
         let retry_changes = EditorChangeSet {
             source_changes: verification
@@ -5901,6 +6463,7 @@ fn push_editor_changes_with_collected(
     changes: EditorChangeSet,
     options: CollectedPushOptions<'_>,
 ) -> Result<Map<String, Value>> {
+    crate::system::listing::stop_holding();
     push_with_root_availability(
         args,
         bridge,
@@ -5968,6 +6531,55 @@ fn push_with_root_availability(
     )
 }
 
+/// Sends the `changes` of a push, the first of them with what begins its
+/// `transaction` in Studio. What is left unchecked goes with its commit.
+fn send_changes(
+    bridge: &BridgeServer,
+    transaction: Option<&mut EditorTransaction<'_>>,
+    changes: &EditorChangeSet,
+    binary_import: Option<&mut EditorBinaryImport>,
+    ending: Option<Ending<'_>>,
+) -> Result<crate::studio::native::editor::EditorBatchResult> {
+    let Some(transaction) = transaction else {
+        return send_editor_change_batches(bridge, changes, binary_import, None);
+    };
+    let id = transaction.id.clone();
+    let mut sent = crate::studio::native::editor::send_editor_change_batches_with_options(
+        (bridge, &mut |steps| transaction.send(changes, steps)),
+        changes,
+        binary_import,
+        Some(&id),
+        ending,
+    )?;
+    // It may have had nothing to send.
+    transaction.start((changes, None), &[])?;
+    if !transaction.joins {
+        check_now(bridge, sent.unchecked.take(), &mut sent.summary)?;
+    }
+    Ok(sent)
+}
+
+/// Asks Studio for what a push wrote before anything else goes on.
+fn check_now(
+    bridge: &BridgeServer,
+    check: Option<FieldCheck>,
+    summary: &mut Map<String, Value>,
+) -> Result<()> {
+    check.map_or(Ok(()), |check| check.run(bridge, summary))
+}
+
+/// What Studio has to tell the packages of before the push. Of a push of
+/// scripts alone, all of which it `has`, it tells them as the push begins.
+fn targets_to_look_up(changes: &EditorChangeSet, has_scripts: bool) -> Vec<Value> {
+    let is_scripts_alone = changes.instance_changes.is_empty()
+        && changes.property_changes.is_empty()
+        && changes.bulk_property_patches.is_empty();
+    if has_scripts && is_scripts_alone {
+        return Vec::new();
+    }
+    editor_mutation_package_targets(changes, None, |_, _| false)
+}
+
 fn push_with_reader_platform(
     args: PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -5999,10 +6611,10 @@ fn push_with_reader_platform(
         look_up_reordered(&changes, &args, bridge)?;
     }
     let phase_started = Instant::now();
-    let unchanged_sources = if prepared_binary_import.is_none() {
+    let (unchanged_sources, has_scripts) = if prepared_binary_import.is_none() {
         drop_unchanged_source_changes(bridge, &mut changes, &args)?
     } else {
-        0
+        (0, false)
     };
     log_timing("native editor unchanged source filter", phase_started);
     let select = |changes: &EditorChangeSet, missing: Option<&_>| match prepared_binary_import {
@@ -6019,9 +6631,12 @@ fn push_with_reader_platform(
             crate::automation::reconcile::last_synced_store(&last.state, service)
         })?;
     }
-    let selected = (args.edited_values.is_empty() || !looks_up)
+    let mut selected = (args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
+    let beside = (selected.iter_mut().flatten())
+        .next()
+        .and_then(BinaryImportSelection::take_beside);
     if let Some(selection) = &selected {
         let makes = selection.as_ref().map(BinaryImportSelection::makes);
         tell_of_created(&mut changes, &stores_root, |_, segments, ordinals| {
@@ -6046,11 +6661,12 @@ fn push_with_reader_platform(
         targets.extend(editor_mutation_package_targets(&changes, None, makes));
         targets
     } else {
-        editor_mutation_package_targets(&changes, None, |_, _| false)
+        targets_to_look_up(&changes, has_scripts)
     };
     let made = missing.len();
     if !ownership_targets.is_empty() {
-        packages = owners_of_targets(ownership_targets, &changes, &args, &mut missing, bridge)?;
+        let asking = (bridge, beside);
+        packages = owners_of_targets(ownership_targets, &changes, &args, &mut missing, asking)?;
     }
     if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
         let instances = SentParts::instances_of(&changes, projection);
@@ -6270,31 +6886,33 @@ fn push_with_reader_platform(
     )?;
     let result = (|| {
         log_timing("native editor transaction begin", phase_started);
-        let can_inline_commit = can_inline_bulk_commit(
-            transaction.is_some(),
-            &changes,
-            binary_import.is_some(),
-            !pre_routed_protected_writes.is_empty(),
-            rerouted_fields,
-            offline_route,
-        );
-        let (mut summary, mut inline_commit_result, mut inline_release_result) = {
-            let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-            let phase_started = Instant::now();
-            let result = crate::studio::native::editor::send_editor_change_batches_with_options(
-                bridge,
-                &changes,
-                binary_import.as_mut(),
-                transaction_id,
-                can_inline_commit,
-                can_inline_commit
-                    .then_some(args.inline_release_tracking.as_ref())
-                    .flatten(),
-            );
-            log_timing("native editor change batches", phase_started);
-            let batch = result?;
-            (batch.summary, batch.commit_result, batch.release_result)
+        // What is still written after the commit is read after that.
+        let done = changes.deferred_native_rows.is_empty() && edited_saved_fields.is_none();
+        let read_back = (args.read_back.as_deref().filter(|_| done))
+            .map(|read| read_by_ids(read, &changes.property_changes));
+        let ending = Ending {
+            release: args.inline_release_tracking.as_ref().filter(|_| done),
+            read_back: read_back.as_deref(),
         };
+        let ends_with_a_change = done
+            && pre_routed_protected_writes.is_empty()
+            && rerouted_fields == 0
+            && !offline_route
+            && ends_with_a_change(&changes, binary_import.as_ref());
+        if let Some(history) = history_transaction.as_mut().filter(|_| ends_with_a_change) {
+            history.publish()?;
+        }
+        let phase_started = Instant::now();
+        let sent = send_changes(
+            bridge,
+            transaction.as_mut(),
+            &changes,
+            binary_import.as_mut(),
+            ends_with_a_change.then_some(ending),
+        );
+        log_timing("native editor change batches", phase_started);
+        let sent = sent?;
+        let (mut summary, mut unchecked) = (sent.summary, sent.unchecked);
         if handle_bulk_fallback_capture(&summary, transaction.as_mut())? {
             return Ok(summary);
         }
@@ -6372,6 +6990,7 @@ fn push_with_reader_platform(
             let transaction = transaction
                 .as_mut()
                 .context("Protected snapshot requires an active transaction")?;
+            check_now(bridge, unchecked.take(), &mut summary)?;
             transaction.prepare_snapshot()?;
             let result = (place.apply)(bridge, &args, &protected.writes, &mut || {
                 commit_status = Some(transaction.commit()?);
@@ -6405,17 +7024,22 @@ fn push_with_reader_platform(
                 summary.insert("verified".into(), json!(false));
             }
         } else if let Some(transaction) = transaction.as_mut() {
-            let commit_outcome = if let Some(inline_result) = inline_commit_result.take() {
-                transaction.commit_response(inline_result)
+            let commit_outcome = if let Some(committed) = sent.committed {
+                let status = transaction.commit_response(committed);
+                status.map(|status| EditorCommitStatus {
+                    read_back: what_was_read(sent.read_back),
+                    ..status
+                })
             } else {
                 let defer_terrain_proof = binary_import
                     .as_ref()
                     .is_some_and(EditorBinaryImport::is_native_replacement);
-                // What is still written after the commit is read after that.
-                let done = changes.deferred_native_rows.is_empty() && edited_saved_fields.is_none();
-                let read_back = (args.read_back.as_deref().filter(|_| done))
-                    .map(|read| read_by_ids(read, &changes.property_changes));
-                transaction.commit_with_options(defer_terrain_proof, read_back.as_deref())
+                transaction.commit_with_options(
+                    defer_terrain_proof,
+                    ending.read_back,
+                    ending.release.filter(|_| !defer_terrain_proof),
+                    unchecked.take().map(|check| (check, &mut summary)),
+                )
             };
             match commit_outcome {
                 Ok(status) => commit_status = Some(status),
@@ -6432,9 +7056,10 @@ fn push_with_reader_platform(
                 }
             }
         }
-        if let Some(status) = commit_status {
+        if let Some(mut status) = commit_status {
+            let released = status.released.take();
             add_editor_commit_status(&mut summary, status);
-            if let Some(release_result) = inline_release_result.take() {
+            if let Some(release_result) = released {
                 summary.insert("_inlineReleaseResult".to_string(), release_result);
             }
         }
@@ -6554,29 +7179,16 @@ fn ensure_editor_summary_succeeded(summary: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-fn can_inline_bulk_commit(
-    has_transaction: bool,
-    changes: &EditorChangeSet,
-    has_binary_import: bool,
-    has_pre_routed: bool,
-    rerouted_fields: usize,
-    offline_route: bool,
-) -> bool {
-    has_transaction
-        && !changes.bulk_property_patches.is_empty()
-        && changes
-            .bulk_property_patches
-            .iter()
-            .all(|patch| patch.package_targets.is_empty())
-        && changes.instance_changes.is_empty()
-        && changes.source_changes.is_empty()
-        && changes.property_changes.is_empty()
-        && changes.deferred_native_rows.is_empty()
-        && changes.settings_writes.is_empty()
-        && !has_binary_import
-        && !has_pre_routed
-        && rerouted_fields == 0
-        && !offline_route
+/// Whether Renium has nothing to do between the last change of a push and its
+/// commit as far as `changes` tell, so that Studio can do both at once.
+fn ends_with_a_change(changes: &EditorChangeSet, import: Option<&EditorBinaryImport>) -> bool {
+    changes.settings_writes.is_empty()
+        && changes.geometry_readbacks.is_empty()
+        && (changes.bulk_property_patches.iter()).all(|patch| patch.package_targets.is_empty())
+        // The scripts of an import are read before the commit.
+        && import.is_none_or(|import| {
+            import.only_adds() && !import.has_packages() && changes.source_changes.is_empty()
+        })
 }
 
 /// The native setter finds its target by path from the service root, and an
@@ -6859,9 +7471,8 @@ fn apply_deferred_native_rows(
     let mut transaction = None;
     let result = (|| {
         transaction = EditorTransaction::begin(bridge, &changes, None, guard, None)?;
-        let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-        let applied = send_editor_change_batches(bridge, &changes, None, transaction_id)?;
-        let follow_up = applied.summary;
+        let applied = send_changes(bridge, transaction.as_mut(), &changes, None, None)?;
+        let mut follow_up = applied.summary;
         let errors = follow_up
             .get("errors")
             .and_then(Value::as_f64)
@@ -6871,7 +7482,8 @@ fn apply_deferred_native_rows(
         }
         if let Some(transaction) = transaction.as_mut() {
             // The second commit retires the first one's push proof.
-            let status = transaction.commit()?;
+            let check = (applied.unchecked).map(|check| (check, &mut follow_up));
+            let status = transaction.commit_with_options(false, None, None, check)?;
             summary.remove("verifiedPushProof");
             add_editor_commit_status(summary, status);
         }
@@ -6920,7 +7532,7 @@ fn apply_deferred_native_rows(
 /// or without any weight. Gives what Studio could not load.
 pub(crate) fn load_unsized_meshes(
     bridge: &BridgeServer,
-    stores: Vec<(String, Vec<u8>)>,
+    stores: Vec<(String, crate::system::contents::FileBytes)>,
 ) -> Result<Vec<String>> {
     let mut rows = Vec::new();
     for (service, store) in stores {
@@ -7002,9 +7614,8 @@ fn apply_editor_change_with_warm_bridge(
     }
     let mut transaction = EditorTransaction::begin(bridge, &changes, None, None, None)?;
     let result = (|| {
-        let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-        let mut summary =
-            send_editor_change_batches(bridge, &changes, None, transaction_id)?.summary;
+        let sent = send_changes(bridge, transaction.as_mut(), &changes, None, None)?;
+        let mut summary = sent.summary;
         let errors = summary.get("errors").and_then(Value::as_f64).unwrap_or(0.0);
         if summary.get("ok").and_then(Value::as_bool) == Some(false) || errors > 0.0 {
             bail!("Studio rejected or failed editor {label} apply");
@@ -7019,7 +7630,8 @@ fn apply_editor_change_with_warm_bridge(
             );
         }
         if let Some(transaction) = transaction.as_mut() {
-            let status = transaction.commit()?;
+            let check = sent.unchecked.map(|check| (check, &mut summary));
+            let status = transaction.commit_with_options(false, None, None, check)?;
             add_editor_commit_status(&mut summary, status);
         }
         log_global(
@@ -7551,6 +8163,10 @@ fn fetch_live_editor_sources(
     if batch_start < indexes.len() {
         batches.push(&indexes[batch_start..]);
     }
+    if let [batch] = batches[..] {
+        // What waits for this thread's next question goes with it.
+        return fetch_live_source_batch(bridge, changes, batch, transaction_id);
+    }
     let request_lease = bridge.active_request_lease();
     let request = crate::studio::bridge::RequestBinding::of_this_thread();
     let workers = bridge.channel_count().clamp(1, batches.len().max(1));
@@ -7580,6 +8196,9 @@ pub(crate) fn live_source_texts(
     bridge: &BridgeServer,
     scripts: Vec<(String, EditorInstancePath)>,
 ) -> Result<Vec<Option<String>>> {
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
     #[cfg(test)]
     if let Some(texts) = LIVE_TEXTS.with(|slot| slot.borrow().as_ref().map(|read| read(&scripts))) {
         return Ok(texts);
@@ -7683,12 +8302,13 @@ fn fetch_live_source_batch(
 // the file has and Studio lacks is an edit: a sync compares the two texts as
 // they are, so leaving it out would make the next one see Studio differ.
 // Where the push takes an instance away or puts one, what Studio holds now is
-// another script's text. Returns how many it dropped.
+// another script's text. Returns how many it dropped, and whether Studio has
+// every script of the push.
 fn drop_unchanged_source_changes(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
     args: &PushEditorChangesArgs,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     let own = changes.source_changes.len();
     if args.replaced.is_some() {
         let removed = removed_scripts(changes);
@@ -7701,9 +8321,15 @@ fn drop_unchanged_source_changes(
         .filter_map(|(index, change)| (!change.deleted && change.source.is_some()).then_some(index))
         .collect::<Vec<_>>();
     if indexes.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
-    let sources = fetch_live_editor_sources(bridge, changes, &indexes, None)?;
+    let mut sources = fetch_live_editor_sources(bridge, changes, &indexes, None)?;
+    let live = |index: &usize| {
+        let live = sources.get(index)?.as_ref().ok()?;
+        let class = &changes.source_changes[*index].class_name;
+        (live.class_name.as_ref() == Some(class)).then_some(live)
+    };
+    let has_all = (0..own).all(|index| live(&index).is_some());
     let placed = placed_by(changes);
     let unchanged = indexes
         .iter()
@@ -7714,25 +8340,28 @@ fn drop_unchanged_source_changes(
             let mut ends = (1..=names.len().min(ordinals.len())).rev();
             *index < own
                 && !ends.any(|end| placed.contains(&(&names[..end], &ordinals[..end])))
-                && matches!(
-                    sources.get(index),
-                    Some(Ok(live))
-                        if live.class_name.as_deref() == Some(change.class_name.as_str())
-                            && studio_holds_source(
-                                change.source.as_deref().unwrap_or_default(),
-                                &live.source
-                            )
-                )
+                && live(index).is_some_and(|live| {
+                    let source = change.source.as_deref().unwrap_or_default();
+                    studio_holds_source(source, &live.source)
+                })
         })
         .collect::<HashSet<_>>();
     if let Some(replaced) = &args.replaced {
         let edited = indexes.iter().filter(|index| !unchanged.contains(index));
         let held = held_by_studio(changes, edited, &sources, args)?;
         replaced.lock_recover().extend(held);
-        changes.source_changes.truncate(own);
     }
+    for index in indexes.iter().filter(|index| !unchanged.contains(index)) {
+        let change = &changes.source_changes[*index];
+        let key = (change.service.clone(), editor_source_key(change));
+        let live = sources.remove(index).and_then(|live| live.ok());
+        changes
+            .live_sources
+            .insert(key, live.map(|live| live.source));
+    }
+    changes.source_changes.truncate(own);
     if unchanged.is_empty() {
-        return Ok(0);
+        return Ok((0, has_all));
     }
     if global_log_enabled(5) {
         for index in &unchanged {
@@ -7769,7 +8398,7 @@ fn drop_unchanged_source_changes(
         index += 1;
         keep
     });
-    Ok(unchanged.len())
+    Ok((unchanged.len(), has_all))
 }
 
 /// Where the push makes an instance, and from where to where it moves one.
@@ -11469,6 +12098,52 @@ pub(crate) mod sync_tests {
     }
 
     #[test]
+    fn the_text_of_a_mapped_script_alone_writes_no_store() {
+        use crate::cli::ProjectSourceArgs;
+
+        let root = crate::tests::support::temp_dir("mapped-script-text");
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let project = json!({
+            "schemaVersion": 1,
+            "tree": {"ReplicatedStorage": {"Shared": {"$path": "code/shared"}}},
+        });
+        write("renium.project.jsonc", &project.to_string());
+        write("src/ReplicatedStorage/Kit/Own.luau", "return 1\n");
+        write("code/shared/Part/Mapped.luau", "return 1\n");
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        let both = [
+            "src/ReplicatedStorage/Kit/Own.luau",
+            "code/shared/Part/Mapped.luau",
+        ];
+        args.changed_paths = both.map(|path| root.join(path)).to_vec();
+        let (made, _) = collect_project_editor_changes(&args).unwrap();
+        assert_eq!(made.settings_writes.len(), 2, "each store gets its script");
+        for write in made.settings_writes {
+            write.document.write_file(&write.path).unwrap();
+        }
+        write("code/shared/Part/Mapped.luau", "return 2\n");
+        for link_project_root in [None, Some(root.clone())] {
+            args.changed_paths = vec![root.join("code/shared/Part/Mapped.luau")];
+            args.link_project_root = link_project_root;
+            let (changes, _) = collect_project_editor_changes(&args).unwrap();
+            assert_eq!(changes.source_changes.len(), 1);
+            let stores = (changes.settings_writes.iter()).map(|write| &write.path);
+            assert_eq!(stores.collect::<Vec<_>>(), Vec::<&PathBuf>::new());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_named_mapped_folder_is_pushed_as_its_own_subtree() {
         use crate::cli::ProjectSourceArgs;
 
@@ -12202,7 +12877,7 @@ pub(crate) mod sync_tests {
         );
         assert_eq!(
             drop_unchanged_source_changes(&bridge, &mut changes, &args)?,
-            2
+            (2, true)
         );
         let sent = changes.source_changes.iter();
         let sent = sent.map(|sent| sent.path_segments[1].as_str());
@@ -13564,6 +14239,8 @@ mod named_script_tests {
             mutation_started: None,
             bridge: &bridge,
             id: "tx-fail-rb".into(),
+            unsent: None,
+            joins: false,
             plugin_session_id: None,
             active: true,
             package_mutation: false,

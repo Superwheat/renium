@@ -210,14 +210,8 @@ fn import_services(
     let project = (project_root, src_dir);
     let (imported, services, stage) =
         stage_services(project, flat, services, (guard, false), started)?;
-    let (published, _) = finish_export_publication(
-        Some(stage),
-        project_root,
-        false,
-        Some(src_dir),
-        || Ok(()),
-        || Ok(()),
-    )?;
+    let published =
+        finish_export_publication(Some(stage), project_root, false, Some(src_dir), || Ok(()))?;
     Ok((imported, services, published))
 }
 

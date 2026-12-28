@@ -1829,7 +1829,11 @@ pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn local_place_path_for_pid(pid: u32) -> Option<PathBuf> {
-    input_inject::studio_document_path(pid).ok().filter(|path| {
+    let path = match crate::studio::headless::of(pid) {
+        Some(session) => session.place()?.file,
+        None => input_inject::studio_document_path(pid).ok(),
+    };
+    path.filter(|path| {
         path.extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "rbxl" | "rbxlx"))

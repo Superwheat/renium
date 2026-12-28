@@ -208,7 +208,7 @@ pub(crate) fn separate_saves(
     }
     let base = ensure_library_loaded(&memory, &loaded, HELPER_TIMEOUT, &path)?;
     let start = base
-        + helper_export_rvas_for(HELPER)?
+        + helper_export_rvas_for(fnv1a(HELPER), HELPER)?
             .get("ReniumSavesStart")
             .context("The saves helper has no entry point")?;
     let mut parameters = vec![0; PARAM_SIZE];

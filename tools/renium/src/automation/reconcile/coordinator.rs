@@ -98,11 +98,7 @@ impl ReconcileCapture {
         let Some((_, standing)) = &self.apart else {
             return Vec::new();
         };
-        let (files, standing) = (&self.editor.entries, &standing.entries);
-        (files.keys().chain(standing.keys()))
-            .filter(|path| files.get(*path) != standing.get(*path))
-            .cloned()
-            .collect()
+        self.editor.unlike(standing).cloned().collect()
     }
 }
 
@@ -418,12 +414,7 @@ fn pushed_alone(
     context: &BoundContext,
     (held, editor): (&ProjectSnapshot, &ProjectSnapshot),
 ) -> Result<Option<Vec<PathBuf>>> {
-    let paths = (held.entries.keys().chain(editor.entries.keys()))
-        .filter(|path| held.entries.get(*path) != editor.entries.get(*path))
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let paths = held.unlike(editor).cloned().collect::<Vec<_>>();
     let compares = |reason: &str| {
         log_global(
             5,
@@ -463,7 +454,9 @@ fn held_comparison_files(
 ) -> Result<std::result::Result<(ExportProjectStage, ProjectSnapshot), &'static str>> {
     let root = Path::new(&context.root);
     let enforcement = packing_link_enforcement(root, Path::new(&context.source))?;
-    let stage = project_comparison_stage(context, &sync_services())?;
+    // Nobody reads the project composed in it: the files are read themselves.
+    let source = bound_context::source_dir(context)?;
+    let stage = ExportProjectStage::create_for_comparison(root, &source, &sync_services())?;
     let sorted = |paths: &[PathBuf]| {
         let mut paths = paths
             .iter()
@@ -656,9 +649,6 @@ pub(super) fn moved_services(
         Err(reason) => return Ok(Err(reason)),
     };
     let services = moved.captured();
-    if services.is_empty() {
-        return Ok(Err("Studio moved in no service".to_string()));
-    }
     if services.len() >= sync_services().len() {
         return Ok(Err("Studio moved in every service".to_string()));
     }
@@ -740,10 +730,7 @@ pub(crate) fn studio_beside_files(
     let Some(studio) = studio? else {
         return Ok(None);
     };
-    let moved = (studio.entries.keys().chain(editor.entries.keys()))
-        .filter(|path| studio.entries.get(*path) != editor.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let moved = studio.unlike(&editor).cloned().collect::<HashSet<_>>();
     let mut services = BTreeSet::from_iter(services_for_snapshot_paths(context, &moved));
     services.extend(asked);
     let scopes = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
@@ -862,7 +849,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None, None)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -935,12 +922,11 @@ fn nothing_held(
         .runtime_id
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
-    let stage = project_comparison_stage(context, &sync_services())?;
     Ok(VerifiedFullPush {
         connections: bridge.runtime_connection_signature(runtime),
         input,
         project: ProjectSnapshot::default(),
-        paths: stage.publish_paths().to_vec(),
+        paths: project_compared_paths(context)?,
         proof: Value::Null,
         expires: Instant::now() + BASELINE_IDLE,
         sourcemap: None,
@@ -1070,10 +1056,7 @@ fn studio_over_files(
         &sync_services(),
         &|paths| super::push_flow::publish_baseline(root, &editor, &read, paths),
     )?;
-    let moved = (studio.entries.keys().chain(editor.entries.keys()))
-        .filter(|path| studio.entries.get(*path) != editor.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let moved = studio.unlike(&editor).cloned().collect::<HashSet<_>>();
     apply_snapshot_paths(&stage.project_root, &moved, &studio)?;
     Ok((stage, studio, editor))
 }
@@ -1211,7 +1194,7 @@ fn take_scopes(
     let within = ScopeSet::new(scopes);
     let digests = |sync: &StoredSnapshot| {
         let digests = sync.file_digests(|path| within.contains(path));
-        digests.collect::<BTreeMap<_, _>>()
+        digests.collect::<PathMap<_>>()
     };
     let last = digests(last_sync);
     last_sync.replace_scopes(Path::new(&context.root), key, scopes, files)?;
@@ -1664,13 +1647,10 @@ impl Coordinator {
             let phase = Instant::now();
             let read = match files {
                 Some(_) => None,
-                None => {
-                    let stage = project_comparison_stage(context, &sync_services())?;
-                    Some(capture_snapshot(
-                        Path::new(&context.root),
-                        stage.publish_paths(),
-                    )?)
-                }
+                None => Some(capture_snapshot(
+                    Path::new(&context.root),
+                    &project_compared_paths(context)?,
+                )?),
             };
             let editor = files.or(read.as_ref()).context("no read of the files")?;
             log_reconcile_timing("clean restart comparison", phase);
@@ -1991,7 +1971,16 @@ impl Coordinator {
             root,
             (composed, link_enforcement.is_some()),
         )?;
-        let places = PlacesTaken::of(root, [&studio, &merged], &changes)?;
+        let places = PlacesTaken::of(
+            (root, &state),
+            [&editor, &studio, &merged],
+            (&changes, &side_differences),
+        )?;
+        let named = places.name_in(&mut merged)?;
+        changes.editor.extend(named.iter().cloned());
+        let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
+            super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
+        };
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
@@ -2014,6 +2003,10 @@ impl Coordinator {
             if changes.editor.is_empty() {
                 studio
             } else {
+                let mut studio = studio;
+                overlay_snapshot_paths(&mut studio, &merged, &named);
+                apply_snapshot_paths(&stage.project_root, &named, &merged)?;
+                stage.note_placed(named.iter().filter(|path| keeps_ids(path, &merged)));
                 publish_captured_studio(
                     context,
                     bridge,
@@ -2033,7 +2026,8 @@ impl Coordinator {
                 &changes.studio,
                 &mut args,
             )?);
-            let sent = (changes.studio.clone(), &*push_plan.changed_paths);
+            let sent = changes.studio.union(&named).cloned().collect();
+            let sent = (sent, &*push_plan.changed_paths);
             let virtual_files =
                 super::push_flow::stage_sent_paths(&stage, sent, &merged, composed)?;
             log_reconcile_timing("staged project write", phase);
@@ -2108,7 +2102,6 @@ impl Coordinator {
             // had, with what was sent. Only what Studio did not verify of that
             // is read back.
             let synced = changes.studio.union(&changes.editor).cloned().collect();
-            places.name_in(&mut merged, &changes.editor)?;
             apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
@@ -2142,13 +2135,8 @@ impl Coordinator {
             }
             stage.note_placed(
                 (changes.editor.intersection(&changes.studio))
-                    .filter(|path| !captured_again.contains(*path))
-                    .filter(|path| {
-                        super::unlike_rows::keeps_ids(
-                            editor.entries.get(*path),
-                            merged.entries.get(*path),
-                        )
-                    }),
+                    .chain(&named)
+                    .filter(|path| !captured_again.contains(*path) && keeps_ids(path, &merged)),
             );
             log_reconcile_timing("readback capture", phase);
             let phase = Instant::now();
@@ -2356,7 +2344,8 @@ impl Coordinator {
             left = baseline.replace_pushed(root, key, &scopes, &current)?;
         }
         if is_push && let Some(baseline) = record.baseline.as_mut() {
-            // A push of named files can have sent all that changed.
+            // A push of named files can have sent all that changed. Live Sync
+            // sends what is back since, also as it was.
             left.extend(baseline.catch_up(root, key, super::merge::is_source_path)?);
         }
         // The advanced paths now agree on both sides, so their recorded
@@ -2466,7 +2455,7 @@ impl Coordinator {
         if !pull_is_whole(args)? {
             (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
         }
-        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes))?
+        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes), None)?
             .context("A live pull has no plan")?
             .run(context, bridge, info, args, &mut |_: &[PathBuf]| Ok(()))?
             .context("A live pull published nothing")
@@ -2592,8 +2581,7 @@ impl Coordinator {
         }
         let settled = record.settle_review(PairRecord::clear_review);
         let root = Path::new(&context.root);
-        let stage = project_comparison_stage(context, &sync_services())?;
-        let scopes = stage.publish_paths().to_vec();
+        let scopes = project_compared_paths(context)?;
         let current = capture_snapshot(root, &scopes)?;
         let mut baseline = record.baseline.take().unwrap_or_default();
         let left = if baseline.matches(&current) {
@@ -2601,7 +2589,6 @@ impl Coordinator {
         } else {
             baseline.replace_pushed(root, key, &scopes, &current)?
         };
-        drop(stage);
         record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
         write_record(context, key, &record)?;
@@ -2747,9 +2734,7 @@ impl Coordinator {
             // A replacement sends the service's unchanged scripts too and
             // rewrites every reference into it from any service, so it plans
             // against the whole project, not the pending scopes alone.
-            let stage = project_comparison_stage(context, &sync_services())?;
-            let full = stage.publish_paths().to_vec();
-            drop(stage);
+            let full = project_compared_paths(context)?;
             inputs = incremental_push_inputs(root, baseline, key, &full, false)?;
             promoted_services = promote_heavy_deltas_to_replacement(
                 context,
@@ -2853,8 +2838,8 @@ impl Coordinator {
             plan.bulk_property_patches.extend(patch);
         }
         extend_replaced_service_references(
-            &current,
-            &prepared_settings,
+            (&current, &previous),
+            &mut prepared_settings,
             &promoted_services,
             &mut plan,
         )?;
@@ -3000,7 +2985,7 @@ impl Coordinator {
         log_reconcile_timing("incremental baseline update", phase);
         let mut accepted = accepted_editor_entries(root, &previous, files, &generated);
         for path in &deferred {
-            accepted.remove(&root.join(path));
+            accepted.remove(root.join(path));
         }
         let phase = Instant::now();
         if pending.is_empty() {
@@ -3051,7 +3036,7 @@ impl Coordinator {
             let Some(SnapshotEntry::File(bytes)) = baseline.entries.get(&relative) else {
                 continue;
             };
-            let content = String::from_utf8(bytes.clone())
+            let content = String::from_utf8(bytes.to_vec())
                 .with_context(|| format!("Baseline file {} is not UTF-8", relative.display()))?;
             files.insert(absolute.to_string_lossy().into_owned(), content);
         }
@@ -3238,18 +3223,9 @@ fn incremental_push_inputs(
         prepared = prepare(&current)?;
     }
     log_reconcile_timing("incremental settings preparation", phase);
-    let changed = previous
-        .entries
-        .keys()
-        .chain(current.entries.keys())
-        .filter(|path| {
-            !entries_equivalent(
-                path,
-                previous.entries.get(*path),
-                current.entries.get(*path),
-            )
-        })
-        .cloned()
+    let changed = (previous.entries.beside(&current.entries))
+        .filter(|(path, [was, now])| !entries_equivalent(path, *was, *now))
+        .map(|(path, _)| path.clone())
         .collect();
     Ok(IncrementalPushInputs {
         previous,
@@ -3862,7 +3838,7 @@ mod decision_tests {
             })
             .unwrap();
             ProjectSnapshot {
-                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::File(bytes))]),
+                entries: PathMap::from([(PathBuf::from(STORE), SnapshotEntry::file(bytes))]),
             }
         })
     }
@@ -4007,7 +3983,7 @@ mod pushed_alone_tests {
         let mut studio = baseline.clone();
         studio.entries.insert(
             rs_store_rel.clone(),
-            SnapshotEntry::File(studio_rs_store.clone()),
+            SnapshotEntry::file(studio_rs_store.clone()),
         );
 
         let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -4021,16 +3997,13 @@ mod pushed_alone_tests {
             conflicts.is_empty(),
             "disjoint file and Studio edits must not conflict"
         );
-        assert!(
-            merged.entries.get(&ws_script_rel)
-                == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
-        );
+        assert!(merged.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n")));
         assert!(
             merged.entries.get(&rs_linked_rel)
-                == Some(&SnapshotEntry::File(b"return 'linked-v2'\n".to_vec()))
+                == Some(&SnapshotEntry::file(b"return 'linked-v2'\n"))
         );
         assert!(merged.entries.get(&ws_store_rel) == editor.entries.get(&ws_store_rel));
-        assert!(merged.entries.get(&rs_store_rel) == Some(&SnapshotEntry::File(studio_rs_store)));
+        assert!(merged.entries.get(&rs_store_rel) == Some(&SnapshotEntry::file(studio_rs_store)));
         Ok(())
     }
 
@@ -4206,16 +4179,15 @@ mod pushed_alone_tests {
                 b"return 'v1'\n"
             );
             assert!(
-                editor.entries.get(&ws_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
+                editor.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n"))
             );
             assert!(
                 studio.entries.get(&rs_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'rs-studio'\n".to_vec()))
+                    == Some(&SnapshotEntry::file(b"return 'rs-studio'\n"))
             );
             assert!(
                 studio.entries.get(&rs_store_rel)
-                    == Some(&SnapshotEntry::File(studio_rs_store.clone()))
+                    == Some(&SnapshotEntry::file(studio_rs_store.clone()))
             );
 
             let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -4227,17 +4199,16 @@ mod pushed_alone_tests {
             )?;
             assert!(conflicts.is_empty(), "{conflicts:?}");
             assert!(
-                merged.entries.get(&ws_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
+                merged.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n"))
             );
             assert!(merged.entries.get(&ws_store_rel) == offline_editor.entries.get(&ws_store_rel));
             assert!(
                 merged.entries.get(&rs_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'rs-studio'\n".to_vec()))
+                    == Some(&SnapshotEntry::file(b"return 'rs-studio'\n"))
             );
             assert!(
                 merged.entries.get(&rs_store_rel)
-                    == Some(&SnapshotEntry::File(studio_rs_store.clone()))
+                    == Some(&SnapshotEntry::file(studio_rs_store.clone()))
             );
         }
 
@@ -4298,7 +4269,7 @@ mod pushed_alone_tests {
             Ok(bytes)
         };
         let snap = |bytes: Vec<u8>| ProjectSnapshot {
-            entries: BTreeMap::from([(store_path.clone(), SnapshotEntry::File(bytes))]),
+            entries: PathMap::from([(store_path.clone(), SnapshotEntry::file(bytes))]),
         };
 
         let base_bytes = make_store(0.25, false)?;
@@ -4320,7 +4291,7 @@ mod pushed_alone_tests {
             "one-sided v12 store merge must not hold a full aligned_studio document"
         );
         assert!(
-            merged.entries.get(&store_path) == Some(&SnapshotEntry::File(edited_bytes.clone()))
+            merged.entries.get(&store_path) == Some(&SnapshotEntry::file(edited_bytes.clone()))
         );
 
         let (merged_studio, conflicts_studio, changes_studio) = merge_snapshots_with_changes(
@@ -4334,7 +4305,7 @@ mod pushed_alone_tests {
         assert!(changes_studio.editor.contains(&store_path));
         assert!(changes_studio.studio.is_empty());
         assert!(changes_studio.aligned_studio.is_empty());
-        assert!(merged_studio.entries.get(&store_path) == Some(&SnapshotEntry::File(edited_bytes)));
+        assert!(merged_studio.entries.get(&store_path) == Some(&SnapshotEntry::file(edited_bytes)));
 
         let pkg_base = make_store(0.25, true)?;
         let pkg_removed = make_store(0.25, false)?;

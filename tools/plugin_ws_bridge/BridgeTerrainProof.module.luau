@@ -1,7 +1,8 @@
 --!strict
 -- What a proof holds of Terrain, whose voxels change with no event: a hash of
 -- all it saves, for which Studio stands still. Where the native observer tells
--- of every change of voxels, a large Terrain is hashed again only after one.
+-- of every change of voxels, Terrain is hashed again only after one, and one
+-- that has none is hashed again once it has some.
 local CollectionService = game:GetService("CollectionService")
 local EncodingService = game:GetService("EncodingService")
 local SerializationService = game:GetService("SerializationService")
@@ -9,12 +10,12 @@ local Workspace = game:GetService("Workspace")
 
 local BridgeTerrainProof = {}
 
--- Below it a hash takes less than the frame that a kept one waits for.
-local LARGE_BYTES = 8 * 1024 * 1024
+-- A Terrain that saves more has voxels.
+local EMPTY_BYTES = 64 * 1024
 local RETRY_SECONDS = 60
-local WATCHED_MOST = 64
+local WATCHED_MOST = 1024
 
-type Held = { digest: string, silent: string, connections: { RBXScriptConnection } }
+type Held = { digest: string, silent: string, isEmpty: boolean, connections: { RBXScriptConnection } }
 
 local coloredMaterials: { Enum.Material } = {}
 
@@ -48,7 +49,8 @@ function BridgeTerrainProof.create(profileStep: (string, number, { [string]: any
 	local observed: Terrain? = nil
 	local held: Held? = nil
 	local generation = 0
-	local large, offeredAt = false, -math.huge
+	local hasVoxels: boolean? = nil
+	local offeredAt = -math.huge
 
 	local function release(connections: { RBXScriptConnection })
 		for _, connection in connections do
@@ -75,7 +77,7 @@ function BridgeTerrainProof.create(profileStep: (string, number, { [string]: any
 
 	-- Whether to look for the native observer now.
 	function api.wantsObserver(): boolean
-		if not large or changing ~= nil or os.clock() - offeredAt < RETRY_SECONDS then
+		if not hasVoxels or changing ~= nil or os.clock() - offeredAt < RETRY_SECONDS then
 			return false
 		end
 		offeredAt = os.clock()
@@ -100,21 +102,28 @@ function BridgeTerrainProof.create(profileStep: (string, number, { [string]: any
 		return colorsOf(Workspace.Terrain)
 	end
 
+	-- Whether the voxels stay as they are until this says no.
+	local function keepsVoxels(terrain: Terrain, isEmpty: boolean): boolean
+		if isEmpty then
+			return terrain:CountCells() == 0
+		end
+		return changing ~= nil and not changing() and observed == terrain
+	end
+
 	function api.capture(): string
 		local terrain = Workspace.Terrain
-		if changing ~= nil and large then
-			-- Studio reports the last writes of a push by the next frame.
-			task.wait()
-			if held ~= nil and observed == terrain and changing ~= nil and not changing()
-				and held.silent == silentValues(terrain) then
-				return held.digest
-			end
+		if held ~= nil then
+			-- What was written before this is reported first.
+			task.defer(coroutine.running())
+			coroutine.yield()
+		end
+		if held ~= nil and keepsVoxels(terrain, held.isEmpty) and held.silent == silentValues(terrain) then
+			return held.digest
 		end
 		api.forget()
 		local before = generation
-		local connections = if changing ~= nil and large and not changing() and observed == terrain
-			then watch(terrain)
-			else nil
+		local isEmpty = hasVoxels == false and terrain:CountCells() == 0
+		local connections = if keepsVoxels(terrain, isEmpty) then watch(terrain) else nil
 		local silent = if connections ~= nil then silentValues(terrain) else ""
 		local started = os.clock()
 		local ok, payload = pcall(SerializationService.SerializeInstancesAsync, SerializationService, { terrain })
@@ -129,10 +138,10 @@ function BridgeTerrainProof.create(profileStep: (string, number, { [string]: any
 			EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
 		)
 		profileStep("Terrain proof hash", started, { bytes = bytes })
-		large = bytes >= LARGE_BYTES
+		hasVoxels = bytes > EMPTY_BYTES
 		if connections ~= nil then
-			if generation == before and changing ~= nil and not changing() and silent == silentValues(terrain) then
-				held = { digest = digest, silent = silent, connections = connections }
+			if generation == before and keepsVoxels(terrain, isEmpty) and silent == silentValues(terrain) then
+				held = { digest = digest, silent = silent, isEmpty = isEmpty, connections = connections }
 			else
 				release(connections)
 			end

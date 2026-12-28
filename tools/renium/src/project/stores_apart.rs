@@ -2,7 +2,6 @@
 //! has something to say of.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -13,6 +12,7 @@ use super::place_file::asked_service;
 use super::version_control::{RowsOf, rows_placed_apart};
 use crate::automation::reconcile::{rows_as_whole, under_ids_of};
 use crate::editor::sync::is_lua_source_class;
+use crate::rbx::model::ServiceFolders;
 use crate::settings::bytecode::blocks::{
     decode_rows_with_structure, external_reference_targets, reads_in_blocks, rows_referring,
 };
@@ -53,13 +53,13 @@ struct Apart {
     unsure: [Vec<bool>; 2],
 }
 
-fn store_of(root: &Path, service: &str) -> Option<Vec<u8>> {
-    std::fs::read(service_settings_path(&root.join(service))).ok()
+fn store_of(stores: ServiceFolders<'_>, service: &str) -> Option<Vec<u8>> {
+    std::fs::read(service_settings_path(&stores.folder(service))).ok()
 }
 
 impl Apart {
-    fn of(roots: [&Path; 2], service: &str) -> Option<Self> {
-        let stores = [store_of(roots[0], service)?, store_of(roots[1], service)?];
+    fn of(held: [ServiceFolders<'_>; 2], service: &str) -> Option<Self> {
+        let stores = [store_of(held[0], service)?, store_of(held[1], service)?];
         let (sides, at) = rows_placed_apart(&stores[0], &stores[1]).ok()??;
         Some(Self {
             service: service.to_string(),
@@ -127,7 +127,7 @@ fn named_twins(services: &[Apart]) -> Result<Vec<(String, String)>> {
     Ok(twins_of_all)
 }
 
-/// The twins of `services` at two source roots and, where a comparison in
+/// The twins of `services` in two projects and, where a comparison in
 /// words of what is `asked` reads them, their stores without the instances both
 /// hold the same and a comparison in words does not name. It reads the ones
 /// that differ, the twins it may pair them with, the ones that refer to any
@@ -136,12 +136,12 @@ fn named_twins(services: &[Apart]) -> Result<Vec<(String, String)>> {
 /// `asked` name and what stands beside any of them stand there without their
 /// values.
 pub(super) fn stores_apart(
-    roots: [&Path; 2],
+    held: [ServiceFolders<'_>; 2],
     services: &BTreeSet<String>,
     asked: Option<&[String]>,
 ) -> Result<[Stores; 2]> {
     let all = (services.par_iter())
-        .filter_map(|service| Apart::of(roots, service))
+        .filter_map(|service| Apart::of(held, service))
         .collect::<Vec<_>>();
     let twins = named_twins(&all)?;
     let mut stores = [(); 2].map(|()| Stores {
@@ -200,7 +200,7 @@ pub(super) fn stores_apart(
     let mut named = Named::default();
     (whole.iter().flatten()).for_each(|(_, read)| named.add_all(read));
     for service in others {
-        for store in roots.iter().filter_map(|root| store_of(root, service)) {
+        for store in (held.into_iter()).filter_map(|held| store_of(held, service)) {
             named.add_store(&store)?;
         }
     }

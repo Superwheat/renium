@@ -59,7 +59,7 @@ pub(crate) fn calls(image: &PeImage<'_>) -> Result<Vec<Call>> {
 }
 
 /// Where code calls a function.
-fn sites(image: &PeImage<'_>, function: usize) -> Vec<usize> {
+pub(super) fn sites(image: &PeImage<'_>, function: usize) -> Vec<usize> {
     const CALL: u8 = 0xe8;
     let calls = |site: &usize| {
         image

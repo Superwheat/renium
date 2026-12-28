@@ -35,7 +35,7 @@ impl Replies {
         let Some((_, text)) = pages.iter().find(|(id, _)| id == token).cloned() else {
             return tool_result(
                 vec![text_content(
-                    "No page goes by this token; the last 8 are kept. Run the command again for a narrower range.".into(),
+                    "Nothing goes by this token any more: the last 8 pages and answers are kept, none of a call that a later one ended. Run the command again.".into(),
                 )],
                 true,
             );
@@ -124,7 +124,7 @@ impl Replies {
                 if let Some(path) = image.own_path
                     && let Some(Value::String(text)) = content[image.beside].get_mut("text")
                 {
-                    for key in ["path", "shot", "framesReview"] {
+                    for key in ["path", "shot", "framesReview", "jumpsPicture"] {
                         let named = format!("\"{key}\":{path}");
                         *text = text.replacen(&format!("{named},"), "", 1);
                         *text = text.replacen(&format!(",{named}}}"), "}", 1);

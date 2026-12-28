@@ -23,7 +23,8 @@
 //!    boundary, written over the file. An edit of no rows gives the file back,
 //!    and an edit that moves an instance to another row is refused. A block
 //!    that the files before and after a step hold alike has the same
-//!    instances in both, with the same values.
+//!    instances in both, with the same values, and `rows_apart` finds those
+//!    that differ.
 //! 5. Each read of a truncated or damaged file refuses it or gives what the
 //!    intact file gives.
 //!
@@ -34,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::property_edit::{decode_for_property_edit, decode_for_row_chunks};
 use super::*;
+use crate::project::version_control::rows_apart;
 use crate::settings::codec_sim::captured_input;
 pub(crate) use crate::settings::codec_sim::same_document;
 use crate::tests::support::{SimRng, run_seeds, run_seeds_and};
@@ -633,6 +635,9 @@ fn step(
     held_alike((file, whole), (&fresh, &got)).map_err(|row| {
         format!("law 4: step {kind} of rows {rows:?} left row {row} another in a block held alike")
     })?;
+    told_apart((file, whole), (&fresh, &got)).map_err(|row| {
+        format!("law 4: step {kind} of rows {rows:?}: row {row} is told wrong by `rows_apart`")
+    })?;
     if over(&changed).ok().as_ref() != Some(&fresh) {
         return Err(format!(
             "law 4: step {kind} of rows {rows:?} written whole over the file is another file"
@@ -671,8 +676,9 @@ fn held_alike(
         .collect::<Vec<_>>()
     };
     let as_written = stores[0].blocks_beside(&stores[1], false).unwrap();
+    let in_place = stand_alike(was, now);
     let rows = (held.iter().zip(as_written).enumerate())
-        .filter(|(_, (held, as_written))| **held || *as_written)
+        .filter(|(_, (held, as_written))| **held || *as_written && !in_place)
         .flat_map(|(block, _)| stores[0].rows_of_block(block));
     for row in rows {
         if ids(was, row) != ids(now, row)
@@ -682,6 +688,35 @@ fn held_alike(
         }
     }
     Ok(())
+}
+
+/// Whether each instance stands at the same row in both.
+fn stand_alike(was: &SettingsBytecode, now: &SettingsBytecode) -> bool {
+    let [was, now] = [was, now].map(|document| {
+        let ids = document.instances.iter();
+        ids.map(|instance| instance.settings_id.as_str())
+    });
+    was.eq(now)
+}
+
+/// The first row that `rows_apart` tells wrong of two stores whose instances
+/// stand at the same rows.
+fn told_apart(
+    (before, was): (&[u8], &SettingsBytecode),
+    (after, now): (&[u8], &SettingsBytecode),
+) -> std::result::Result<(), usize> {
+    if !stand_alike(was, now) {
+        return Ok(());
+    }
+    let count = was.instances.len();
+    let Some([(_, apart), (_, others)]) = rows_apart(before, after).unwrap() else {
+        return Ok(());
+    };
+    assert_eq!(apart, others);
+    let differs = |row: &usize| !same_document(&rows_of(was, &[*row]), &rows_of(now, &[*row]));
+    let differing = (0..count).filter(differs).collect::<Vec<_>>();
+    let wrong = |row: &usize| apart.contains(row) != differing.contains(row);
+    (0..count).find(wrong).map_or(Ok(()), Err)
 }
 
 /// How often two stores of other instances held a block alike.
@@ -929,17 +964,15 @@ fn damaged(
     Ok(())
 }
 
-/// Law 2 for the search a push plan makes before it decodes a store for the
-/// instances that name one of some ids: both versions of `document`, given a
-/// reference by `long`, a pool entry's length, are found for every id their
-/// decode names by a reference or holds as an instance's, and not for an id
-/// that no string of theirs is.
-fn may_name_any_as_decoded(
+/// Law 2 for the search a push plan makes for the instances that name one of
+/// some ids, on both versions of `document`, given a reference by `long`, a
+/// pool entry's length: the rows are found that name an id or a path of no
+/// instance of it, and none that the decode does not have name it.
+fn named_as_decoded(
     document: &SettingsBytecode,
     block_rows: usize,
     long: &str,
 ) -> Result<(), String> {
-    use crate::automation::reconcile::value_references_any;
     fn targets<'v>(value: &'v Value, found: &mut Vec<&'v str>) {
         match value {
             Value::Array(items) => items.iter().for_each(|item| targets(item, found)),
@@ -964,6 +997,7 @@ fn may_name_any_as_decoded(
     ) else {
         return Ok(());
     };
+    let written = document.clone();
     crate::settings::equivalence::stabilize_settings_reference_ids(&mut document);
     let mut seen = HashSet::new();
     let mut named = Vec::new();
@@ -1002,24 +1036,77 @@ fn may_name_any_as_decoded(
     let unnamed = format!("{}~", &long[1..]);
     let absent = ["no-store-holds-this-id", unnamed.as_str()];
     for id in sampled.into_iter().chain(absent) {
-        let ids = HashSet::from([id]);
-        let names = seen.contains(id)
-            && (document.instances.iter()).any(|instance| {
-                let mut values = instance
-                    .properties
-                    .values()
-                    .chain(instance.attributes.values());
-                instance.settings_id == id || values.any(|value| value_references_any(value, &ids))
-            });
-        for (version, file) in [("v11", &v11), ("v12", &v12)] {
-            let found = may_name_any(file, &ids);
-            if names && !found || absent.contains(&id) && found {
-                return Err(format!(
-                    "law 2: the {version} search for an id of {} bytes says {found}",
-                    id.len()
-                ));
-            }
+        let by_id = |reference: &Map<String, Value>| {
+            (["settingsId", "instanceId", "debugId"].iter())
+                .any(|key| reference.get(*key).and_then(Value::as_str) == Some(id))
+        };
+        let own = (document.instances.iter()).any(|instance| instance.settings_id == id);
+        let sought = SoughtStrings::of([id].into_iter(), [].into_iter(), [].into_iter());
+        for file in [&v11, &v12] {
+            led_out_as_written(file, (&written, &document), (&sought, own), by_id)?;
         }
+    }
+    let mut paths = Vec::new();
+    for value in (written.instances.iter()).flat_map(|instance| instance.properties.values()) {
+        for_each_reference(value, &mut |reference| {
+            let path = reference.get("pathSegments").and_then(Value::as_array);
+            let path = path.map(|path| path.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+            paths.extend(
+                path.filter(|path| !path.is_empty())
+                    .map(|path| path.join("/")),
+            );
+        });
+    }
+    paths.truncate(8);
+    for path in &paths {
+        let names = path.split('/').collect::<Vec<_>>();
+        let by_path = |reference: &Map<String, Value>| {
+            let segments = reference.get("pathSegments").and_then(Value::as_array);
+            segments.is_some_and(|segments| {
+                let segments = segments.iter().filter_map(Value::as_str);
+                segments.collect::<Vec<_>>().join("/") == *path
+            })
+        };
+        let last = names[names.len() - 1];
+        let sought = SoughtStrings::of([].into_iter(), [names[0]].into_iter(), [last].into_iter());
+        for file in [&v11, &v12] {
+            led_out_as_written(file, (&written, &document), (&sought, true), by_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Law 2 for the rows `rows_led_out` finds in `file`: each has a reference
+/// that `leads` accepts in `settled`, its document with every reference by
+/// the id of its target, and unless `own` says that the target can be an
+/// instance of it, which is named by its row, each such row of `written` is
+/// among them.
+fn led_out_as_written(
+    file: &[u8],
+    (written, settled): (&SettingsBytecode, &SettingsBytecode),
+    (sought, own): (&SoughtStrings, bool),
+    leads: impl Fn(&Map<String, Value>) -> bool + Sync,
+) -> Result<(), String> {
+    let found = rows_led_out(file, sought, &leads).map_err(failed("law 2: the led out rows"))?;
+    let leads_in = |document: &SettingsBytecode, row: usize| {
+        let instance = &document.instances[row];
+        let mut led = false;
+        for value in (instance.properties.values()).chain(instance.attributes.values()) {
+            for_each_reference(value, &mut |reference| led |= leads(reference));
+        }
+        led
+    };
+    let beside = found
+        .iter()
+        .find(|row| !leads_in(settled, **row) && !leads_in(written, **row));
+    let rows = 0..written.instances.len();
+    let missed = rows
+        .filter(|row| !own && leads_in(written, *row))
+        .find(|row| !found.contains(row));
+    if beside.is_some() || missed.is_some() {
+        return Err(format!(
+            "law 2: rows led out are wrong: {beside:?} beside, {missed:?} missed"
+        ));
     }
     Ok(())
 }
@@ -1103,7 +1190,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    may_name_any_as_decoded(&oracle, block_rows, &texts[2])?;
+    named_as_decoded(&oracle, block_rows, &texts[2])?;
     edits(&store, &whole, block_rows, &texts, &mut rng)?;
     damaged(&store, &whole, &asked[..asked.len().min(3)], &mut rng)
 }
