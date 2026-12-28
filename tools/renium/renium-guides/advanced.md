@@ -86,6 +86,8 @@ rbx audio auto --global     # mute every Studio window while it is in the backgr
 rbx audio mute              # this Studio only: mute, unmute, auto, off, status
 ```
 
+The user chose what is muted, so change it only when they ask. Recordings have the sound while Renium mutes Studio.
+
 `off` ends Renium's control, `unmute` also lifts a mute from before. `--global` covers present and future windows until `rbx audio off --global`; without it the mode lasts until that Studio closes. `--player 1` is a separate test client, `--pid PID` a certain Studio. Sounds in the place and the system mixer stay as they are. On macOS `status --global` lists the windows that have to be reopened first. `rbx cfg set studioAudioMode auto --scope user` is the same setting.
 
 ## Update Renium
