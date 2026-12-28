@@ -1599,7 +1599,6 @@ mod studio_place_tests {
                 expected(77, 123),
             ]
         );
-        std::fs::remove_dir_all(outside).unwrap();
     }
 }
 
@@ -4059,7 +4058,6 @@ mod daemon_record_tests {
         assert!(next.is_ok());
         assert!(waits.get() >= 3);
         drop(next);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -4652,7 +4650,6 @@ mod tests {
         }
         assert!(init().unwrap_err().to_string().contains("already"));
         crate::daemon::TEST_DAEMON.set(None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4786,7 +4783,6 @@ mod tests {
             [fs::read(&agents).unwrap(), fs::read(&claude).unwrap()],
             before
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4802,7 +4798,6 @@ mod tests {
         fs::remove_dir(&guide).unwrap();
         refresh_agent_instructions(&root).unwrap();
         assert_eq!(fs::read(&guide).unwrap(), content);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

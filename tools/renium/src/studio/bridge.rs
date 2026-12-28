@@ -913,15 +913,6 @@ impl NativeConnectionPreparation {
         });
         #[cfg(windows)]
         crate::studio::shader_cache_windows::keep_small(pid);
-        #[cfg(target_os = "macos")]
-        thread::spawn(move || {
-            if let Err(error) = crate::studio::native::serializer::end_mesh_waits(pid) {
-                crate::app::output::log_global(
-                    4,
-                    format_args!("[renium] Studio's wait for a mesh: {error:#}"),
-                );
-            }
-        });
         let runtime = &connection.bridge_info.runtime_id;
         if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
             crate::studio::automation::test_processes::end_with_its_edit(pid);
@@ -943,7 +934,7 @@ impl NativeConnectionPreparation {
                 if let Err(error) = crate::studio::native::serializer::find_panels(pid) {
                     crate::app::output::log_global(
                         4,
-                        format_args!("[renium] Studio's panels: {error:#}"),
+                        format_args!("[renium] Studio's own calls: {error:#}"),
                     );
                 }
             });
@@ -1529,10 +1520,7 @@ impl BridgeServer {
             (Some(player), false) => {
                 format!("The window of {player} has closed; this Play has {has}")
             }
-            (None, true) => format!(
-                "No client of this Play is {selector}; none is connected yet{}",
-                studio_watchdog_stop_note().unwrap_or_default()
-            ),
+            (None, true) => format!("No client of this Play is {selector}; none is connected yet"),
             (None, false) => {
                 let of_test =
                     |client: &PlayRuntime| client.player == format!("Player{}", client.number);
@@ -2543,6 +2531,8 @@ impl BridgeServer {
                                         Self::reconnect_early_tests(pid, &all_channels);
                                     }
                                     if let Some(pid) = connection.studio_pid {
+                                        #[cfg(not(target_os = "linux"))]
+                                        crate::studio::hang_box::close_after(pid);
                                         let own_ports = all_channels
                                             .lock_recover()
                                             .iter()
@@ -3483,11 +3473,7 @@ impl BridgeServer {
 
         if matching_socket_count == 0 {
             self.selected_studio_runs()?;
-            let stop_note = studio_watchdog_stop_note().unwrap_or_default();
-            bail!(
-                "No connected {} bridge found{stop_note}",
-                Self::target_label(target)
-            );
+            bail!("No connected {} bridge found", Self::target_label(target));
         }
         bail!("Matching Studio bridge omitted its runtime identity; reinstall the Renium plugin")
     }
@@ -3678,9 +3664,8 @@ impl BridgeServer {
                     .map_or_else(|| Self::studio_pid_for_peer(&socket.peer, socket.port), Ok);
             }
         }
-        let stop_note = studio_watchdog_stop_note().unwrap_or_default();
         bail!(
-            "No connected {} bridge{} found{stop_note}",
+            "No connected {} bridge{} found",
             Self::target_label(target),
             player
                 .map(|selector| format!(" for player {selector}"))
@@ -5148,8 +5133,12 @@ impl BridgeServer {
                 }
             }
             if remaining.is_zero() {
+                let shows = (bridge_socket.studio_pid)
+                    .filter(|_| timeout >= ONLY_BUSY)
+                    .and_then(crate::studio::hang_box::told)
+                    .unwrap_or("Studio is busy or shows a dialog");
                 return Err(BridgeResponseTimeout(format!(
-                    "{method} timed out after {:.1} s on port {}: Studio is busy or shows a dialog. See `rbx status`, then run the command again",
+                    "{method} timed out after {:.1} s on port {}: {shows}. See `rbx status`, then run the command again",
                     timeout.as_secs_f64(),
                     bridge_socket.port
                 ))
@@ -5478,71 +5467,11 @@ pub(crate) fn parse_bridge_raw_chunk(mut text: String) -> Result<Option<(u64, Br
     Ok(Some((id, chunk)))
 }
 
-const STUDIO_PLUGIN_HANG_STOP_MARKER: &str =
-    "[FLog::PluginHangMonitorLog] User chose Yes in a native dialog";
-const STUDIO_RENIUM_LOAD_MARKER: &str = "loadPlugin user_Renium.rbxm";
-
-fn studio_log_shows_plugin_stopped(log_tail: &str) -> bool {
-    let Some(stop_pos) = log_tail.rfind(STUDIO_PLUGIN_HANG_STOP_MARKER) else {
-        return false;
-    };
-    if let Some(load_pos) = log_tail.rfind(STUDIO_RENIUM_LOAD_MARKER) {
-        return stop_pos > load_pos;
-    }
-    true
-}
-
-fn latest_studio_log_stopped_by_watchdog() -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Some(logs_dir) = crate::studio::diagnosis::studio_log_directory() else {
-        return false;
-    };
-    let Ok(entries) = std::fs::read_dir(&logs_dir) else {
-        return false;
-    };
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(Duration::from_secs(600))
-        .unwrap_or(std::time::UNIX_EPOCH);
-    let mut recent: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let text = name.to_str()?;
-            if !text.ends_with("_last.log") || !text.contains("_Studio_") {
-                return None;
-            }
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            if modified < cutoff {
-                return None;
-            }
-            Some((modified, entry.path()))
-        })
-        .collect();
-    recent.sort_by_key(|b| std::cmp::Reverse(b.0));
-    for (_, path) in recent.into_iter().take(4) {
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let start = len.saturating_sub(64 * 1024);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            continue;
-        }
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&buf);
-        if studio_log_shows_plugin_stopped(&text) {
-            return true;
-        }
-    }
-    false
-}
+/// Studio is only busy for as long as this, not held up by something.
+const ONLY_BUSY: Duration = Duration::from_secs(3);
 
 /// What a command is told of a runtime that is connected and answers nothing.
 fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
-    const BUSY: Duration = Duration::from_secs(3);
     let (named, close) = pid.map_or_else(
         || (String::new(), "rbx sx".to_string()),
         |pid| (format!(" (pid {pid})"), format!("rbx sx --pid {pid}")),
@@ -5552,17 +5481,16 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         BRIDGE_ROLE_PLAY_CLIENT => "The Play client",
         _ => "Studio",
     };
-    let stopped = (who == "Studio").then(studio_watchdog_stop_note).flatten();
-    let next = if let Some(stopped) = stopped {
-        stopped
-    } else if let Some(pid) = pid.filter(|pid| crate::daemon::is_suspended(*pid)) {
+    let next = if let Some(pid) = pid.filter(|pid| crate::daemon::is_suspended(*pid)) {
         format!(
             "It is suspended: `kill -CONT {pid}` lets it go on with what was sent to it. `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
         )
-    } else if silent < BUSY {
+    } else if silent < ONLY_BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
     } else if let Some(stands) = pid.and_then(crate::studio::native::serializer::wine_stands) {
         stands
+    } else if let Some(shows) = pid.and_then(crate::studio::hang_box::told) {
+        format!("{shows}. `{close} --terminate` closes Studio without saving")
     } else {
         let (cause, next) = match who {
             "Studio" => (
@@ -5625,16 +5553,4 @@ pub(crate) fn overload() -> Option<String> {
         ((idle_after - idle) * 20 < total_after - total)
             .then(|| "This computer is overloaded: every processor is busy".to_string())
     }
-}
-
-fn studio_watchdog_stop_note() -> Option<String> {
-    if !latest_studio_log_stopped_by_watchdog() {
-        return None;
-    }
-    let log_hint = crate::app::output::plugin_watchdog_log_path()
-        .map(|path| format!(" See {} for what caused the stall.", path.display()))
-        .unwrap_or_default();
-    Some(format!(
-        "It stopped the Renium plugin when 'Yes' was clicked in its 'not responding' dialog: reload the plugin under Plugins > Manage Plugins or reopen the place.{log_hint}"
-    ))
 }

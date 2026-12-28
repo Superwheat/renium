@@ -1,0 +1,506 @@
+{
+ "coins-48aa": {
+  "run": "coins-studio-mcp-31",
+  "task": "coins",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "14f53e8db76b0d8dd908e055e56cc742363aabed594472f0daa8349d9eefbf1e"
+ },
+ "coins-4f60": {
+  "run": "coins-robloxstudio-mcp-33",
+  "task": "coins",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "c3a5a0f698a80be4d7f0a186f2480bf720476604d9eb9743f94578f0a59fbb8a"
+ },
+ "coins-c6d8": {
+  "run": "coins-studio-mcp-33",
+  "task": "coins",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "b9428f5f090e6649ee1460967a1123b60c936d48104dffbfb91ef65abb952e81"
+ },
+ "coins-c762": {
+  "run": "coins-renium-31",
+  "task": "coins",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "5458233dccaa5b44e30200bf3f88a9bec65066a2cebb51604f1e4912d49917a4"
+ },
+ "coins-cbdf": {
+  "run": "coins-studio-mcp-32",
+  "task": "coins",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "c981c9d7d3ec320e40f97c006063d8f425bfdcb5da8d6ad167ad13c64d954ad7"
+ },
+ "coins-d791": {
+  "run": "coins-renium-32",
+  "task": "coins",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "dbf6e0791108e08fa8bc54d2ff2795b1a20ff9e2f11fb87e322c3c5cca6340b8"
+ },
+ "coins-e7ab": {
+  "run": "coins-robloxstudio-mcp-31",
+  "task": "coins",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "f812ca6b536f9df2d1a311f6e5eb5630131c2f85ca9ccddc66fb6b2c1cd8a140"
+ },
+ "coins-e7ff": {
+  "run": "coins-robloxstudio-mcp-32",
+  "task": "coins",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "d2395049a4d23455cd57909eace833bfc67548b88c89345cec885b5418c4a924"
+ },
+ "coins-ed40": {
+  "run": "coins-renium-33",
+  "task": "coins",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "aa900d24863608c642f362a0b076154dcbcb5bc9211736f68ec423a8c4cb6bc0"
+ },
+ "lag-0c24": {
+  "run": "lag-robloxstudio-mcp-31",
+  "task": "lag",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "b8289fc1ac6ac2ce06d40833c1345500c38e508c3b20df28f60719b941ed4b91"
+ },
+ "lag-187e": {
+  "run": "lag-studio-mcp-33",
+  "task": "lag",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "44bab84471ec18d7775abefe93ec0208b25ba2051849bbdb6e8f0a7f86e00664"
+ },
+ "lag-230a": {
+  "run": "lag-renium-31",
+  "task": "lag",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "cce0d1ca32b132cadc7ea8873b9f1741160411da9514c01d61c2595433c5716a"
+ },
+ "lag-78ba": {
+  "run": "lag-renium-33",
+  "task": "lag",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "0ef6332ab4de7c63d4f1c5ec95e2958b246c1a2863dbc9138301f2672dcaceb0"
+ },
+ "lag-7ada": {
+  "run": "lag-renium-32",
+  "task": "lag",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "aba0a42615929b1d0b74f9e3832c2e62abc269f24d3edaa228ecce8e2608def8"
+ },
+ "lag-9ec2": {
+  "run": "lag-robloxstudio-mcp-32",
+  "task": "lag",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "e35692a99a88457574a8d71038714dac5b012e4d904f8ce5b89a2c691520e9e8"
+ },
+ "lag-b428": {
+  "run": "lag-robloxstudio-mcp-33",
+  "task": "lag",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "e4de078431a4ba23ccf87125d0e8fb25f4679babc2fd84b31c2427bd12c81a5d"
+ },
+ "lag-f769": {
+  "run": "lag-studio-mcp-32",
+  "task": "lag",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "b0f0590ac234a3fc1ecc809957cf30d4645279a108ca641fd9e51b33aef70539"
+ },
+ "lag-f908": {
+  "run": "lag-studio-mcp-31",
+  "task": "lag",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "87960543e676aa64c190c6de914a22a3e0fefdf5bd1ef0de2fbffd7abc62268b"
+ },
+ "obby-3633": {
+  "run": "obby-renium-31",
+  "task": "obby",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "c0b12435c5b2e4cd8de88ba1d6e2d3b2ad6dac2140bdfdc87329391dec8a08eb"
+ },
+ "obby-5176": {
+  "run": "obby-robloxstudio-mcp-32",
+  "task": "obby",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "63ef6a42e21658162ccd904a6205bee3d26db34963fbc592feb07afe6ac83cb9"
+ },
+ "obby-5397": {
+  "run": "obby-renium-32",
+  "task": "obby",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "fd4f33b9ebc0f6fe1ac420f253bd11d862408801a84a7d6fa804ba5d94eb4a94"
+ },
+ "obby-6dd2": {
+  "run": "obby-studio-mcp-32",
+  "task": "obby",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "f0c8aedb94dba595273fca7152dd1901da266ae8dbb91175ddd5a797a3acad4a"
+ },
+ "obby-bdf6": {
+  "run": "obby-renium-33",
+  "task": "obby",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "371613da256bd518a4037b9301a98fc72cf57bf2e49c5d5516a9003a5416ba24"
+ },
+ "obby-c686": {
+  "run": "obby-robloxstudio-mcp-31",
+  "task": "obby",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "7191b7546b8f78b5290dcef8b04f975afd8cc6d65c04fc39d3ce605f8b8fa0cd"
+ },
+ "obby-db6c": {
+  "run": "obby-studio-mcp-33",
+  "task": "obby",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "0fb4253c47b74b3693356b60d0b22c04c97816d776e47f8d64815503f42ddf94"
+ },
+ "obby-dbc8": {
+  "run": "obby-studio-mcp-31",
+  "task": "obby",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "32bc7d9f1fd77f8d289afbf9430ffa9d7b38a79a5e79ff855112bfe711fd2f34"
+ },
+ "obby-faea": {
+  "run": "obby-robloxstudio-mcp-33",
+  "task": "obby",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "687f1bf9bd523c8a4797035f4ebff43bc93213b29f2a16ff6aba176b65a38a8b"
+ },
+ "pets-2844": {
+  "run": "pets-robloxstudio-mcp-31",
+  "task": "pets",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "00b14a455414a5969efc10531aca6f2a21914f182fe260f7e7819181bdaf354e"
+ },
+ "pets-5c6b": {
+  "run": "pets-renium-33",
+  "task": "pets",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "8a478692402efd8bef153b2ea93adb1b03d136f65468bb5719d68e74fd1828b0"
+ },
+ "pets-5d00": {
+  "run": "pets-renium-32",
+  "task": "pets",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "8590e540ed7371b9faf41ece61649f1403b1d5acbf681b2436152584a238b9ad"
+ },
+ "pets-88e9": {
+  "run": "pets-studio-mcp-31",
+  "task": "pets",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "8972039501405f243788ab0f774e912b60564c573805c3072dee10fa50d0b455"
+ },
+ "pets-a0bb": {
+  "run": "pets-studio-mcp-32",
+  "task": "pets",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "81d746bbe6de9f732d624d98b0d7f1087aa385db6a9a9153fd6c9cd016f6250d"
+ },
+ "pets-ac46": {
+  "run": "pets-robloxstudio-mcp-32",
+  "task": "pets",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "0115792933ca901daa659d8c0293a04b5c696c021c1f99f6fa20c251d650185d"
+ },
+ "pets-acb3": {
+  "run": "pets-studio-mcp-33",
+  "task": "pets",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "ccae515b937a3ee29bef691473d0ad28fd1f2e4c04a551cadf73b0d02ac26b79"
+ },
+ "pets-dbea": {
+  "run": "pets-renium-31",
+  "task": "pets",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "8edc893414eea29a1b64a8936f336d9134e8332e3280a37eb6848419e6f4941a"
+ },
+ "pets-ee71": {
+  "run": "pets-robloxstudio-mcp-33",
+  "task": "pets",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "3642a8e94c059dcb3ddcdbc65b7346676cd2e6f76fb4cc18518b8c92067ed788"
+ },
+ "phone-1b38": {
+  "run": "phone-studio-mcp-33",
+  "task": "phone",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "c81913e244b05586abe417407866b497eb7b29c241c3e37140a9c5a41e805d4b"
+ },
+ "phone-29d0": {
+  "run": "phone-renium-32",
+  "task": "phone",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "2438393d572832f227fd779d47dfdd344bdbce4d1601b15f18648fbf4b1bbd9b"
+ },
+ "phone-2e6d": {
+  "run": "phone-robloxstudio-mcp-33",
+  "task": "phone",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "b53ff4913661ffdb81e98d8ceda1be22dcc58a8ace002d2be1346e25a49e21fe"
+ },
+ "phone-48cf": {
+  "run": "phone-robloxstudio-mcp-31",
+  "task": "phone",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "948525ececc687492b1954257de8bdc1d0f2dd9414604e4d80666c4eb6b060fa"
+ },
+ "phone-58b0": {
+  "run": "phone-robloxstudio-mcp-32",
+  "task": "phone",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "a5f6df58de6135df71a3c231e4c934f6169c30f758bc5dcb35e84776f3eea872"
+ },
+ "phone-621e": {
+  "run": "phone-renium-33",
+  "task": "phone",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "b84d30b5c93f2c5b28258fa0040231771058abc075a376f9895a679efbe74724"
+ },
+ "phone-7526": {
+  "run": "phone-renium-31",
+  "task": "phone",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "e65390e61c264dd409992339e16a5253773ffe508e06add843f88765530433aa"
+ },
+ "phone-9536": {
+  "run": "phone-studio-mcp-32",
+  "task": "phone",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "ea05b3aef5663d8a3e0a76981fa98db02d00386c1acb41c70e1cd4643ba87ed9"
+ },
+ "phone-973b": {
+  "run": "phone-studio-mcp-31",
+  "task": "phone",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "ba8953906747fb1ee96d2d509555b0f4ecb78aa6d508a704396e1dda723094b0"
+ },
+ "saves-3fb0": {
+  "run": "saves-robloxstudio-mcp-31",
+  "task": "saves",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "97dfb5e8a9fa5007b00dd69e3bcc1f3231d486968b6063c4268e176b0cff54cf"
+ },
+ "saves-486a": {
+  "run": "saves-studio-mcp-32",
+  "task": "saves",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "1a48bfde43f65e3777e85fbc26eb31240214b0c587f57821f304f0671c0a2449"
+ },
+ "saves-4ccb": {
+  "run": "saves-renium-33",
+  "task": "saves",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "3842d581a5888a05330990978a28884e18ac36226e4198073ddd4387bde5651f"
+ },
+ "saves-636f": {
+  "run": "saves-renium-32",
+  "task": "saves",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "1a527876f1cc77ad1d190eddf1a1018d4ee1c597e0997dc97749b4876d81b608"
+ },
+ "saves-8283": {
+  "run": "saves-studio-mcp-33",
+  "task": "saves",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "a3a7e09abb5ac1fe7c4b18ab35daa826fda5a9d5581d92d997322b958071503e"
+ },
+ "saves-c23b": {
+  "run": "saves-studio-mcp-31",
+  "task": "saves",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "6f2aa1b691f394b8242fe538cd8003bc639d368e6f042ab03f878b4316d9e5ee"
+ },
+ "saves-d1f2": {
+  "run": "saves-renium-31",
+  "task": "saves",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "6c55c1c4987042a29ced76c979db1828357384bf92f0587ce0fa7df3afc6ab76"
+ },
+ "saves-d8e3": {
+  "run": "saves-robloxstudio-mcp-32",
+  "task": "saves",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "f00a92d497542096ad759e25225b94310ac6627f9085cf2840d7ed4baed34930"
+ },
+ "saves-fc03": {
+  "run": "saves-robloxstudio-mcp-33",
+  "task": "saves",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "6f32ffee7da0d6a30acdfae23925644851a69a4ae3fb1972e43ed9a2f28b58cb"
+ },
+ "sword-543c": {
+  "run": "sword-studio-mcp-33",
+  "task": "sword",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "9650c34f414d820ced3e59141d2d2c338c4ad0c31ff7fc9b337046c2d62a868a"
+ },
+ "sword-740c": {
+  "run": "sword-studio-mcp-32",
+  "task": "sword",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "0bbad897b904fab2c40386f3e377042cb92d225ece773bdabb310fafd7fa659f"
+ },
+ "sword-7886": {
+  "run": "sword-renium-33",
+  "task": "sword",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "fd2f2651f775a80c79d7cff390fd3ec7d24773620a73a6a1628db42d976195a4"
+ },
+ "sword-8abe": {
+  "run": "sword-renium-32",
+  "task": "sword",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "8bb6cc07309501d9f8348f4c06a0f573fef989909c77a2e416ae35b5f924c0a5"
+ },
+ "sword-cfaa": {
+  "run": "sword-robloxstudio-mcp-33",
+  "task": "sword",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "f6abf85f8ed39a95c45c9327930fce0389fbc2200a1970a36cb862bff147f8f8"
+ },
+ "sword-d482": {
+  "run": "sword-renium-31",
+  "task": "sword",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "0bd98fb5a3046c0c6138c7cbeb66cb36f03f577b47a86584276c2d012757ec87"
+ },
+ "sword-e11c": {
+  "run": "sword-robloxstudio-mcp-32",
+  "task": "sword",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "08f9eb0d94bbd0167ad028a765e201a8143a8ba07a7817e3c56e27e376d51252"
+ },
+ "sword-eb18": {
+  "run": "sword-robloxstudio-mcp-31",
+  "task": "sword",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "a70d9fbe72b33b45f4bbbe855ac7db7822d54d77989fc050c9c1b0de0b31c21b"
+ },
+ "sword-f71b": {
+  "run": "sword-studio-mcp-31",
+  "task": "sword",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "3dfb6a4526436b5f4d02cfe2ebac4c4e22a31924057567400db67fb2e75b739c"
+ },
+ "trading-0493": {
+  "run": "trading-robloxstudio-mcp-31",
+  "task": "trading",
+  "tool": "robloxstudio-mcp",
+  "number": 31,
+  "sha256": "6826767a7a75c812a3cd5b46b293b89db25f465a5bf297834a71c344ded69a1e"
+ },
+ "trading-16dd": {
+  "run": "trading-robloxstudio-mcp-33",
+  "task": "trading",
+  "tool": "robloxstudio-mcp",
+  "number": 33,
+  "sha256": "ed2b54e7d9f46f6ab7f03828528dc10b4606f59274eae829b43742413059c665"
+ },
+ "trading-4ac8": {
+  "run": "trading-renium-32",
+  "task": "trading",
+  "tool": "renium",
+  "number": 32,
+  "sha256": "a565842083363611216e2d58630491294e0849982f76a0b4e36d4d38454b99fd"
+ },
+ "trading-5ab6": {
+  "run": "trading-studio-mcp-32",
+  "task": "trading",
+  "tool": "studio-mcp",
+  "number": 32,
+  "sha256": "f01af503a60224b2d872596fa34ef991dae969c3384af2d19503050b3c337bc3"
+ },
+ "trading-7c94": {
+  "run": "trading-studio-mcp-31",
+  "task": "trading",
+  "tool": "studio-mcp",
+  "number": 31,
+  "sha256": "68a42bc854b588f59b73ac0db8acda57278d48e236313b4ed7e6441cf209cfeb"
+ },
+ "trading-7ed7": {
+  "run": "trading-studio-mcp-33",
+  "task": "trading",
+  "tool": "studio-mcp",
+  "number": 33,
+  "sha256": "a27212a3a1747d1c34199ed202f9d008e1caa9c6db9c8c7af1f28dff057aa211"
+ },
+ "trading-b2bd": {
+  "run": "trading-robloxstudio-mcp-32",
+  "task": "trading",
+  "tool": "robloxstudio-mcp",
+  "number": 32,
+  "sha256": "3f9913cbceec1cf90c8b0a4ed1ad12f911536af77cf410736b6affcc535215f4"
+ },
+ "trading-c3ff": {
+  "run": "trading-renium-33",
+  "task": "trading",
+  "tool": "renium",
+  "number": 33,
+  "sha256": "8be0543654e0904ecfab131eb30bb44a83693e483df68cd8ba06ec8d6aa9372c"
+ },
+ "trading-c4ba": {
+  "run": "trading-renium-31",
+  "task": "trading",
+  "tool": "renium",
+  "number": 31,
+  "sha256": "8555bdbee5263a0c48f15b3758bf838bc26f404c6548a17fdb0fe52611810dbb"
+ }
+}

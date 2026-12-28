@@ -1312,6 +1312,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     let before = written_at(file)?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
+    let began = std::time::SystemTime::now();
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
@@ -1319,16 +1320,34 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
-    wait_until_written(file, before, studio.pid)
+    wait_until_written(file, before, began, studio.pid)
 }
 
-fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> Result<()> {
+/// Waits for the save that Studio `began`, whose file was written `before`.
+fn wait_until_written(
+    file: &Path,
+    before: std::time::SystemTime,
+    began: std::time::SystemTime,
+    pid: u32,
+) -> Result<()> {
     use crate::studio::native::serializer::STUDIO_SAVE_TIMEOUT;
+    const LOG_STEP: Duration = Duration::from_millis(500);
 
     let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
+    let mut log_read = Instant::now();
     while !place_written_since(file, before).unwrap_or(false) {
         if !crate::daemon::is_process_alive(pid) {
             bail!("{}", ended_text(BridgeTarget::Edit));
+        }
+        if log_read.elapsed() >= LOG_STEP {
+            if let Some(reason) = crate::studio::diagnosis::failed_save(pid, began) {
+                let closed = crate::studio::automation::plugins::close_notice(pid);
+                let left = closed.err().map_or_else(String::new, |error| {
+                    format!(". Studio's box about it is still open: {error:#}")
+                });
+                bail!("Studio could not save the place. {reason}{left}");
+            }
+            log_read = Instant::now();
         }
         if Instant::now() >= deadline {
             bail!(
@@ -2033,7 +2052,7 @@ fn open_studio_with(
     }
     let own_place = bound_context::own_place(state, context)?;
     let own = match (reason, target.file.as_deref()) {
-        ("given" | "--place", None) => own_place.as_ref().is_some_and(|own| {
+        ("given" | "--place", None) => own_place.as_ref().map_or(reason == "given", |own| {
             own.file.is_none()
                 && own.place_id == target.place_id
                 && own.game_id.is_none_or(|game| target.game_id == Some(game))
@@ -2053,7 +2072,7 @@ fn open_studio_with(
     if let (false, "given", Some(game), Some(place)) =
         (own, reason, target.game_id, target.place_id)
     {
-        let note = open_note(parameters, own_place.is_some(), (game, place));
+        let note = open_note(parameters, (game, place));
         automation::commands::add_note(&mut result, &note);
     }
     Ok(result)
@@ -2103,21 +2122,14 @@ fn universe_confirmed(
 
 /// The note on a given place that is not the project's: what the project's
 /// next commands target instead.
-fn open_note(parameters: &Value, has_own_place: bool, (game, place): (i64, i64)) -> String {
-    let first = if has_own_place {
-        format!("Place {place} of universe {game} is not this project's")
-    } else {
-        "This project has no place of its own".to_string()
+fn open_note(parameters: &Value, (game, place): (i64, i64)) -> String {
+    let target = match parameters.get("persistentPin").and_then(Value::as_str) {
+        Some(pin) => {
+            format!("commands run with the place pin {pin} keep targeting the pinned place")
+        }
+        None => "the project's commands keep targeting its own place".to_string(),
     };
-    if let Some(pin) = parameters.get("persistentPin").and_then(Value::as_str) {
-        format!("{first}; commands run with the place pin {pin} keep targeting the pinned place.")
-    } else if has_own_place {
-        format!("{first}; the project's commands keep targeting its own place.")
-    } else {
-        format!(
-            "{first}; when more than one Studio is open, pass --place to choose the one its commands use."
-        )
-    }
+    format!("Place {place} of universe {game} is not this project's; {target}.")
 }
 
 /// Reuses a Studio that has the target open or is still starting on it, or
@@ -5599,6 +5611,12 @@ fn automation_execute_request_inner(
                 bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
             }
             let mut clients = studio_clients(bridge);
+            let is_launched = |client: &&Value| {
+                client["role"] == "edit" && launched.is_some() && client["pid"].as_u64() == launched
+            };
+            if let Some(client) = clients.iter().find(is_launched) {
+                state.confirm_studio_launch(client);
+            }
             if let Some(pid) = request.p["answers"].as_u64()
                 && let Some(client) = clients
                     .iter()
@@ -6955,9 +6973,46 @@ mod tests {
         std::fs::write(&file, "</roblox>").unwrap();
         let now = file.metadata().unwrap().modified().unwrap();
         assert!(!place_written_since(&file, now).unwrap());
-        let closed = wait_until_written(&file, now, u32::MAX - 1).unwrap_err();
+        let closed = wait_until_written(&file, now, now, u32::MAX - 1).unwrap_err();
         assert!(closed.to_string().contains("`rbx ro`"), "{closed}");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Stands in for a Studio that logs why it could not save.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_save_that_studio_gave_up_is_not_waited_for() {
+        let folder =
+            crate::system::files::create_unique_directory(&std::env::temp_dir(), "renium-save-")
+                .unwrap();
+        let [file, log] = ["Place.rbxl", "0.751_Studio_1_last.log"].map(|name| folder.join(name));
+        std::fs::write(&file, "0").unwrap();
+        let before = written_at(&file).unwrap();
+        let began = std::time::SystemTime::now();
+        let stamp = crate::app::report::utc_stamp(began + Duration::from_secs(1));
+        let stamp = stamp.replace('Z', ".000Z");
+        std::fs::write(
+            &log,
+            format!(
+                "{stamp},9.1,0a7c,6,Error [FLog::CreatorError] Error: Error saving file 'Z:/Place.rbxl' - Failed to save it.\n\
+                 {stamp},9.2,5a4c,6,Info [FLog::DataModelLocalFileSaver] displayLocalSaveResult - local save failure '' for Z:/Place.rbxl\n"
+            ),
+        )
+        .unwrap();
+        let mut studio = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::fs::File::open(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let failed = wait_until_written(&file, before, began, studio.id()).unwrap_err();
+        let took = started.elapsed();
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let said = "Studio could not save the place. Failed to save it.";
+        assert!(failed.to_string().starts_with(said), "{failed}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
     }
 
     /// Studio writes a place beside its file, then moves it over the file.
@@ -7364,6 +7419,30 @@ mod tests {
             (Some(10), Some(123), Some("cloud")),
             "a push that still carries the pin pushes into the pinned place"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_without_a_place_goes_on_with_the_one_that_was_opened_last() {
+        use crate::studio::bridge::routing_tests::fixture;
+        record_launches();
+        let root = reopen_project("given-place-first", None);
+        let state = automation::State::default();
+        let bridge = fixture();
+        let ro = |target: Option<&str>| ro((&state, &bridge), &root, (None, false), target).1;
+        let mut before = None;
+        for place in [5, 6] {
+            let opened = ro(Some(&format!("10:{place}")));
+            assert_eq!(opened["note"], Value::Null);
+            for (universe, now) in [(11, before), (10, Some(published(10, place)))] {
+                let client =
+                    json!({ "pid": std::process::id(), "placeId": place, "gameId": universe });
+                state.confirm_studio_launch(&client);
+                assert_eq!(automation::studio_target_for_root(&root), now);
+            }
+            before = Some(published(10, place));
+            assert_eq!(ro(None)["target"], json!(before));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

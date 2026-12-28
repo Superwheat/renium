@@ -2898,7 +2898,7 @@ pub(super) fn merge_base(project: Option<&Path>, one: &str, other: &str) -> Resu
 }
 
 /// The id of the commit a revision names.
-pub(super) fn commit_id(root: &Path, revision: &str) -> Result<String> {
+pub(crate) fn commit_id(root: &Path, revision: &str) -> Result<String> {
     let commit = format!("{revision}^{{commit}}");
     let asked = ["rev-parse", "--verify", &commit].map(str::to_string);
     let id = run_git_checked("git", &asked, root);
@@ -2911,13 +2911,13 @@ pub(super) fn commit_id(root: &Path, revision: &str) -> Result<String> {
 }
 
 /// Where a project lies in its Git repository.
-pub(super) struct Repository {
+pub(crate) struct Repository {
     top: PathBuf,
     inside: String,
 }
 
 impl Repository {
-    pub(super) fn of(root: &Path) -> Result<Self> {
+    pub(crate) fn of(root: &Path) -> Result<Self> {
         let asked = ["rev-parse", "--show-toplevel", "--show-prefix"].map(str::to_string);
         let told = run_git_checked("git", &asked, root)?;
         let mut lines = told.lines();
@@ -2930,7 +2930,7 @@ impl Repository {
 
     /// Puts the project's files as a commit holds them in `folder`, where the
     /// files of another one may stand from an earlier call.
-    pub(super) fn checkout(&self, commit: &str, folder: &Path) -> Result<()> {
+    pub(crate) fn checkout(&self, commit: &str, folder: &Path) -> Result<()> {
         let index = folder.join(".renium").join("index");
         fs::create_dir_all(index.with_file_name(""))?;
         let git = |arguments: &[&str]| -> Result<()> {

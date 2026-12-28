@@ -169,6 +169,21 @@ fn property_paths_use_service_class_before_display_name() -> Result<()> {
 }
 
 #[test]
+fn property_paths_go_through_instances_without_a_name() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let part = fixture.instance("Part", "Part", &[]);
+    let named = fixture.instance("Model", "Model", &[]);
+    let unnamed = fixture.instance("", "Model", &[part]);
+    let service = fixture.instance("Workspace", "Workspace", &[named, unnamed]);
+    let model = PathFixture::model(&[service]);
+    let path = ["Workspace", "", "Part"].map(String::from);
+    let resolved = properties::resolve_path(&memory, &model, &path, &[1, 1, 1])?;
+    assert_eq!(resolved[2].instance, part.instance);
+    Ok(())
+}
+
+#[test]
 fn service_capture_does_not_select_a_namesake_folder() -> Result<()> {
     let memory = ProcessMemory::open_read_only(std::process::id())?;
     let mut fixture = PathFixture::default();
@@ -301,6 +316,9 @@ impl PathFixture {
     }
 
     fn string(&mut self, value: &str) -> usize {
+        if value.is_empty() {
+            return self.words(&[0, 0, 0, 15]);
+        }
         let data = self.bytes(value.as_bytes().to_vec());
         self.words(&[data, 0, value.len(), value.len().max(16)])
     }

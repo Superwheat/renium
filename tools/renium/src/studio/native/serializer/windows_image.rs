@@ -234,7 +234,6 @@ mod tests {
             Ok(())
         };
         assert!(discover().is_err());
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 }

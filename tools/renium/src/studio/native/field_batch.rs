@@ -100,13 +100,14 @@ pub(super) fn exact_ordinal_index(ordinal: Option<usize>, matches: usize) -> Opt
 }
 
 pub(super) fn validate_property_path(segments: &[String], ordinals: &[usize]) -> Result<()> {
-    if segments.is_empty()
+    if segments.first().is_none_or(String::is_empty)
         || segments.len() > 64
-        || segments.iter().any(String::is_empty)
         || (!ordinals.is_empty() && ordinals.len() != segments.len())
         || ordinals.contains(&0)
     {
-        bail!("Property target needs 1-64 nonempty path segments and matching positive ordinals");
+        bail!(
+            "Property target needs a service, at most 64 path segments and matching positive ordinals"
+        );
     }
     Ok(())
 }

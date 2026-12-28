@@ -530,6 +530,14 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
     }
 }
 
+/// The connected Studios take values as patches, as those with our plugin do.
+pub(crate) fn take_patches(bridge: &BridgeServer) {
+    for connection in (bridge.channels[0].sockets.lock().unwrap()).values_mut() {
+        connection.bridge_info.bulk_property_patch = true;
+        (connection.io.lock().unwrap().bridge_info).bulk_property_patch = true;
+    }
+}
+
 /// What the connected Studios have open is `place` from now on.
 pub(crate) fn name_places(bridge: &BridgeServer, place: i64) {
     for connection in (bridge.channels[0].sockets.lock().unwrap()).values_mut() {

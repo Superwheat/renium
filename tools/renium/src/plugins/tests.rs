@@ -66,5 +66,4 @@ fn concurrent_claims_have_one_winner_and_corrupt_records_stay_quarantined() {
             .is_err()
     );
     assert!(registry.verify("studio-place-1", None).is_err());
-    fs::remove_dir_all(root).unwrap();
 }

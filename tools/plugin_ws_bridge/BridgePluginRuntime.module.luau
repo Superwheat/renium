@@ -278,8 +278,7 @@ function BridgePluginRuntime.start(context)
 	local StatusModule = requireChildModule("BridgeStatus")
 	local UpdateModule = requireChildModule("BridgeUpdate")
 	local ParallelModule = requireChildModule("BridgeParallel")
-	-- Studio offers to end a plugin that works for 10 s without a break, and on
-	-- a very busy computer the start alone takes as long.
+	ParallelModule.allowLongRun()
 	local pause = ParallelModule.newWorkBudget(1)
 	local WatchdogModule = requireChildModule("BridgeWatchdog")
 	Config.watchdog = WatchdogModule.new()
@@ -507,7 +506,9 @@ function BridgePluginRuntime.start(context)
 		return settings():GetService("RenderSettings")
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
-	end, Enum.QualityLevel:GetEnumItems())
+	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
+		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
+		else nil)
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local BridgePace = requireChildModule("BridgePace")
 	local pace = if RunService:IsEdit() then nil else BridgePace.create()
@@ -640,7 +641,7 @@ function BridgePluginRuntime.start(context)
 			local own = renderQuality.handle({}).settings[shown]
 			if shown == "play" and own == 0 then
 				local device = if size then RuntimeApi.enlarge(undo, size) else nil
-				local lent = renderQuality.whileDrawn(undo, level or renderQuality.maximum, RunService.RenderStepped, RunService.PreAnimation)
+				local lent = renderQuality.whileDrawn(undo, level or renderQuality.maximum)
 				if device then
 					device.quality = lent
 				end
@@ -5218,6 +5219,7 @@ function BridgePluginRuntime.start(context)
 		sessionGeneration: number?,
 		leaseId: string?
 	): any
+		ParallelModule.allowLongRun()
 		local handler = Config.bridgeMethodHandlers[method]
 		if not handler then
 			error("Unknown method: " .. tostring(method))

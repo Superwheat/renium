@@ -23,11 +23,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::probes::NativeOperation;
-use super::types::{
-    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCapture,
-    NativeInput, NativeReadReceipt,
+use super::gamepad::{
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
 };
+use super::probes::NativeOperation;
+use super::types::{NativeCapture, NativeReadReceipt};
 use super::wire::{self, GREETING, Parts, Problem};
 use super::{
     NativeCaptureRoot, NativeInstances, NativeOperationUnavailable, PackageAction,
@@ -528,6 +528,11 @@ fn served() -> Vec<u32> {
 /// What the helper of this Studio found out about it.
 pub(super) fn known(pid: u32) -> Option<Value> {
     served().contains(&pid).then(|| evidence(pid).ok())?
+}
+
+/// What `hang_box::stands` tells of a Studio in Wine.
+pub(crate) fn hang_box_stands(pid: u32, stop: bool) -> bool {
+    served().contains(&pid) && hang_box(pid, stop).unwrap_or_default()
 }
 
 type Played = std::result::Result<GamepadStateReport, (usize, Problem)>;

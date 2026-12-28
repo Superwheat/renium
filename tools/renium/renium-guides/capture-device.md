@@ -57,7 +57,7 @@ rbx rf BEFORE.mp4 AFTER.mp4 --at-ms 0,200,400 --crop 0.25,0.25,0.5,0.5    # film
 ```
 
 - For one input `rbx inp -p 1 key E --frames-ms 0,100,200,400` does it all in one call.
-- `jumps` names each place where a picture does not fit the ones around it: something shows, vanishes or moves for a frame, or changes at once and stays. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. A cut you meant is named too. So you need no script and no reading of all pages to find a flash or a pop. What fades within some frames is not a jump.
+- `jumps` names each place where a picture does not fit the ones around it: something shows, vanishes or moves for a frame, or changes at once and stays. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. A cut you meant is named too. So you need no script and no reading of all pages to find a flash or a pop. What fades within some frames is not a jump. On a slow computer Roblox changes the detail of textures and shadows by itself, which is named as a change that stays: `--level 3` keeps that out.
 - `re` takes the same `--page`, `--frame`, `--frames`, `--at-ms` and `--crop` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
 - `--crop` takes pixels of the film, pixels of a smaller copy (`240,135,480,270@960`) or shares of it, and shows that part larger. `jumps` gives the area to use.
 - Up to four films stand side by side, each row one moment of all of them. Without `--at-ms` it takes four moments that all of them have.
@@ -76,7 +76,7 @@ rbx l 'Round.start()'
 rbx re
 ```
 
-The film begins at the moment the condition holds, at most 0.05 s before it, so nothing is too late or cut off. It takes what `rbx wait` takes, a path on the screen too (`--when Shop.Window`), and watches from `rs` on, for up to 120 s (`--timeout`). `re` waits for it and for `--max-seconds` after it (10 unless given), and says so when it never came. What sets it off runs between the two.
+The film begins right before the condition holds, 0.05 to 0.1 s at 60 pictures a second, so nothing is too late or cut off. It takes what `rbx wait` takes, a path on the screen too (`--when Shop.Window`), and watches from `rs` on, for up to 120 s (`--timeout`). `re` waits for it and for `--max-seconds` after it (10 unless given), and says so when it never came. What sets it off runs between the two.
 
 ## A clip to show people
 
@@ -115,7 +115,7 @@ The first plays an effect alone, in Edit too, by its `EmitCount`, `EmitDelay` an
 
 ## What `looksWrong` tells
 
-Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. Text over the world is measured in the picture itself, against what is behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
+Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. Text of the screen without a background is measured in the picture itself, against the world behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
 
 - New faults come first. Those already told are only named for ten minutes, and `rbx ui PATH -p 1` tells them again.
 - In Play a picture of the world also says when the light was still changing or the camera stood inside a part or right before one: such a picture proves nothing about light or place, so take it again.
@@ -167,7 +167,7 @@ rbx sc -p 1
 rbx gfx restore -p 1
 ```
 
-For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. The level stays in Studio's settings after it closes, so always restore it, with the same `-p`. A restore runs in a batch even after a failed step.
+For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` on automatic graphics the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it, with the same `-p`. A restore runs in a batch even after a failed step.
 
 ## Linux
 

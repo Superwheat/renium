@@ -19,6 +19,7 @@ use super::super::sim::{
     FOLDER_ONLY, Node, Op, Side, Tree, add_second_service, edit_freely, first_tree,
 };
 use super::*;
+use crate::editor::types::{BulkColumnKind, BulkPropertyValues, EditorBulkPropertyPatch};
 use crate::tests::support::{SimRng as Rng, run_seeds_and};
 
 type Marks = BTreeMap<String, usize>;
@@ -388,6 +389,49 @@ fn clear_dangling_references(studio: &mut Tree) {
     }
 }
 
+/// Writes the values that a push sends as patches, as the plugin does.
+fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Result<()> {
+    for patch in patches {
+        let service =
+            |(_, node): &(&String, &Node)| node.parent.is_none() && node.name == patch.service;
+        let service = studio.nodes.iter().find(service);
+        let mut ids = vec![service.context("no such service")?.0.clone()];
+        for row in &patch.nodes {
+            let name = &patch.strings[row.name_idx as usize];
+            let named = (studio.children(&ids[row.parent as usize]).into_iter())
+                .filter(|id| studio.nodes[id].name == *name)
+                .nth(row.ordinal as usize - 1);
+            ids.push(named.with_context(|| format!("Studio has no {name}"))?);
+        }
+        for column in &patch.columns {
+            let BulkPropertyValues::Indexed { palette, indices } = &column.values else {
+                bail!("a patch of {}", column.property_name);
+            };
+            for (row, value) in column.rows.iter().zip(indices) {
+                let value = &palette[*value as usize];
+                let node = studio.nodes.get_mut(&ids[*row as usize]).unwrap();
+                let name = column.property_name.clone();
+                match column.kind {
+                    BulkColumnKind::Property if name == "Value" => {
+                        node.value = text(value).map(str::to_string);
+                    }
+                    BulkColumnKind::Attribute => match text(value) {
+                        Some(value) => drop(node.attributes.insert(name, value.into())),
+                        None => drop(node.attributes.remove(&name)),
+                    },
+                    BulkColumnKind::AttributesReplace => {
+                        node.attributes = (value.as_object().into_iter().flatten())
+                            .map(|(key, value)| (key.clone(), text(value).unwrap_or("?").into()))
+                            .collect();
+                    }
+                    kind => bail!("a patch of {name}, {kind:?}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Takes a push into Studio as the plugin does: the stores it sends whole,
 /// and else the instances it creates, replaces and deletes, and the sources.
 fn take_push(
@@ -395,6 +439,7 @@ fn take_push(
     studio: &mut Tree,
     input: &MutationInput<'_>,
 ) -> Result<ProjectSnapshot> {
+    take_patches(studio, &input.plan.bulk_property_patches)?;
     let stage = &input.args.project.project_root;
     let selects =
         !input.args.changed_paths.is_empty() || !input.args.target_settings_ids.is_empty();
@@ -1842,7 +1887,12 @@ impl<'a> Day<'a> {
                     if anew && captures == capture_requests() && !(unsent && wrote) {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
-                        anyhow::ensure!(made == Some(left), "pl left another sourcemap");
+                        let [left, made] = [Some(left), made]
+                            .map(|map| String::from_utf8(map.unwrap_or_default()).unwrap());
+                        anyhow::ensure!(
+                            left == made,
+                            "pl left another sourcemap: {left}\nand not {made}"
+                        );
                     }
                     for (count, reached) in WITHOUT_A_CAPTURE.iter().zip([unsent, !unsent, wrote]) {
                         count.fetch_add(reached.into(), std::sync::atomic::Ordering::Relaxed);
@@ -2413,6 +2463,7 @@ fn day_fixture() -> Result<Fixture> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);
+    crate::studio::bridge::routing_tests::take_patches(fixture.bridge.as_ref().unwrap());
     Ok(fixture)
 }
 
@@ -3326,6 +3377,43 @@ fn a_script_the_files_deleted_stays_away_when_the_place_studio_saved_it_in_opens
 }
 
 #[test]
+fn a_deleted_instance_stays_away_that_studio_got_while_its_store_was_gone() -> Result<()> {
+    for class in ["Folder", "ModuleScript"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("tool", "Tool", "ModuleScript", "root")])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let had = fs::read(&store)?;
+        fs::remove_file(&store)?;
+        let source = Some("return 2\n".to_string());
+        let grip = Node {
+            name: "Grip".into(),
+            class: class.into(),
+            parent: Some("root".into()),
+            source: source.clone().filter(|_| class == "ModuleScript"),
+            value: None,
+            attributes: BTreeMap::new(),
+        };
+        {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            nodes.insert("grip".into(), grip);
+            nodes.get_mut("tool").unwrap().source = source;
+        }
+        day.save()?;
+        day.run("ps --replace-studio")?;
+        fs::write(&store, had)?;
+        day.run("lon")?;
+        day.studio.borrow_mut().nodes.remove("grip");
+        day.run("pl")?;
+        day.reopen()?;
+        day.run("lon")?;
+        let grip = |names: &Vec<String>| names.last().is_some_and(|name| name == "Grip");
+        assert!(!day.places()?.iter().any(grip), "{class}");
+        assert!(!day.studio.borrow().nodes.contains_key("grip"), "{class}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -3847,6 +3935,43 @@ fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Res
     Ok(())
 }
 
+/// A pull of one service has no name for what the files moved to another, so it
+/// leaves the reference that Studio's new instance has to it empty.
+#[test]
+fn what_a_pull_took_with_an_empty_reference_stays_deleted() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("level", "Level", "Folder", "tool"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let source = day.root.join("src");
+        fs::create_dir_all(source.join("ServerStorage"))?;
+        fs::rename(
+            source.join("ReplicatedStorage/Tool"),
+            source.join("ServerStorage/Tool"),
+        )?;
+        let refers = Node {
+            name: "Refers".into(),
+            class: "ObjectValue".into(),
+            parent: Some("root".into()),
+            value: Some("level".into()),
+            attributes: BTreeMap::new(),
+            source: None,
+        };
+        (day.studio.borrow_mut().nodes).insert("refers".into(), refers);
+        day.run("pl ReplicatedStorage")?;
+        day.studio.borrow_mut().nodes.remove("refers");
+        day.run(command)?;
+        let [files, studio] = day.stand()?;
+        assert!(studio.contains("ServerStorage/Tool/Level"), "{command}");
+        assert!(!studio.contains("ReplicatedStorage/Refers"), "{command}");
+        assert!(command == "ps" || files == studio, "{files:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
@@ -3879,6 +4004,46 @@ fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<
             .map(str::to_string),
         );
         assert_eq!(day.stand()?, [there.clone(), there], "{command}");
+    }
+    Ok(())
+}
+
+/// A value goes along with what moves in its service, also while Studio has a
+/// change of its own that no pull took.
+#[test]
+fn a_value_goes_beside_a_move_while_studio_has_a_change_of_its_own() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("solo", "Solo", "StringValue", "root"),
+            ("lamps", "Lamps", "Folder", "root"),
+            ("cones", "Cones", "Folder", "root"),
+            ("cone", "Cone", "Folder", "cones"),
+            ("own", "Own", "StringValue", "root2"),
+        ],
+    )?;
+    let value = |day: &Day<'_>, id: &str| day.studio.borrow().nodes[id].value.clone();
+    (day.studio.borrow_mut().nodes.get_mut("own").unwrap()).value = Some("studio".into());
+    let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+    for (sent, from, parent) in [("v1", "Cones.Cone", "Lamps"), ("v2", "Lamps.Cone", "Cones")] {
+        let ops = json!([
+            {"op": "set", "service": "ReplicatedStorage", "path": "Solo", "props": {"Value": sent}},
+            {"op": "move", "service": "ReplicatedStorage", "path": from, "parent": parent},
+        ]);
+        crate::bytecode::add_batch::apply_store_batch(
+            crate::bytecode::add_batch::parse_batch_ops(&ops.to_string())?,
+            &|service: &str| -> Result<_> { Ok((store.clone(), service.to_string())) },
+            crate::bytecode::ScriptFiles::TakenIn,
+            &crate::bytecode::target::MappedStores::default(),
+            false,
+            false,
+        )?;
+        let answer = day.run_next("ps")?;
+        assert_eq!(value(&day, "solo").as_deref(), Some(sent), "{answer}");
+        assert_eq!(value(&day, "own").as_deref(), Some("studio"), "{answer}");
+        let place = format!("ReplicatedStorage/{parent}/Cone");
+        assert!(day.stand()?[1].contains(&place), "{answer}");
     }
     Ok(())
 }
@@ -3950,12 +4115,12 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 44] = [
+    const FAILED: [u64; 45] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
         6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
-        1006014513,
+        1006014513, 1203000072,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))

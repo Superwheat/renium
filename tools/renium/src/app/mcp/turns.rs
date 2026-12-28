@@ -513,5 +513,4 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
     next.turn.settle();
     drop((stopping, next));
     assert!(turns.arrive(&[], later).latest.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }

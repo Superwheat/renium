@@ -221,6 +221,7 @@ macro_rules! calls {
             platform_package_status(title: &str, target: &PackageTarget) -> PackageActionResult = super::platform_package_status;
             platform_package_action(title: &str, target: &PackageTarget, action: PackageAction, timeout: Duration) -> PackageActionResult = super::platform_package_action;
             evidence() -> Value = evidence;
+            hang_box(stop: bool) -> bool = hang_box;
             live_gamepad(runtime: &str) -> Option<String> = super::live_gamepad;
             connect_gamepad_session(runtime: &str, init: &GamepadInitialState) -> GamepadSessionReady = super::connect_gamepad_session;
             set_gamepad_slot(runtime: &str, slot: &str) -> () = super::set_gamepad_slot;
@@ -230,7 +231,7 @@ macro_rules! calls {
             prune_gamepads(active: &[String]) -> () = prune_gamepads;
             disconnect_gamepads(runtimes: &[String]) -> () = disconnect_gamepads;
             open_native_input(runtime: &str, init: &GamepadInitialState) -> () = super::open_native_input;
-            send_native_input(runtime: &str, input: NativeInput, down: bool) -> bool = super::send_native_input;
+            send_native_input(runtime: &str, input: &NativeInput, down: bool) -> bool = super::send_native_input;
             release_inputs(runtime: &str) -> () = release_inputs;
             platform_trigger_studio_action(title: &str, action: &str) -> StudioActionOutcome = super::platform_trigger_studio_action;
             platform_studio_plugins(title: &str, request: &str) -> String = super::platform_studio_plugins;

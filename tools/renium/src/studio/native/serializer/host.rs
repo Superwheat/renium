@@ -39,7 +39,7 @@ use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeRepl
 use crate::project::workflows::windows_launch;
 use crate::studio::input::Place;
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
-use crate::studio::{audio, film, fps, sound};
+use crate::studio::{audio, film, fps, hang_box, sound};
 use crate::system::LockRecover;
 
 /// Where Wine keeps the address of its system calls in every process.
@@ -115,10 +115,9 @@ fn studio_with(library: &str) -> Result<u32> {
     let range = range.context("The helper was started without its Studio")?;
     let started = Instant::now();
     loop {
-        let studios = crate::studio::performance::process_entries()?;
-        let found = studios
+        let found = crate::system::processes::running()?
             .into_iter()
-            .filter(|entry| entry.studio)
+            .filter(|process| process.is_studio())
             .find(|entry| system_calls(entry.pid).is_some_and(|address| range.contains(&address)));
         if let Some(studio) = found {
             return Ok(studio.pid);
@@ -160,6 +159,7 @@ fn end_with(pid: u32) -> Result<()> {
         while unsafe { WaitForSingleObject(studio as _, 1000) } == WAIT_TIMEOUT {
             memory::release_when_idle();
         }
+        hang_box::close_left();
         std::process::exit(0);
     });
     Ok(())
@@ -168,6 +168,10 @@ fn end_with(pid: u32) -> Result<()> {
 fn watch_auto_recovery_dialog(pid: u32) -> Result<()> {
     crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
     Ok(())
+}
+
+fn hang_box(pid: u32, stop: bool) -> Result<bool> {
+    Ok(hang_box::stands(pid, stop))
 }
 
 fn probe_studio_file(_: u32, studio: &Path, operation: NativeOperation) -> Result<Value> {
@@ -254,7 +258,6 @@ passed_by_value!(
     Option<u32>,
     Option<i64>,
     Duration,
-    NativeInput,
     NativeOperation,
     PackageAction
 );
@@ -273,6 +276,7 @@ passed_by_reference!(
     str => String,
     Path => PathBuf,
     [String] => Vec<String>,
+    NativeInput => NativeInput,
     [usize] => Vec<usize>,
     [(usize, GamepadAction)] => Vec<(usize, GamepadAction)>,
     GamepadInitialState => GamepadInitialState,

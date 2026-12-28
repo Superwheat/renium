@@ -10,7 +10,11 @@
 #include <spawn.h>
 #include <unistd.h>
 
+#if defined(__arm64__)
+#include "renium_mesh_wait_macos.h"
 #include "renium_panels_macos.h"
+#include "renium_settings_wait.h"
+#endif
 #include "renium_players_macos.h"
 
 // Studio's calls of Qt, which this library is not linked with.
@@ -76,6 +80,8 @@ void startPanels()
             before = argument;
         }
         renium_panels::start(task);
+        renium_mesh_wait::install();
+        renium_settings_wait::install();
     }
 #endif
 }
@@ -272,11 +278,12 @@ extern "C" bool ReniumLaunchGuardInstalled()
     return originalActivate && originalRunningActivate && originalOrder && originalKeyFront && originalFrontRegardless;
 }
 
-// For a Studio that began before it was known where its panels are loaded.
+// For a Studio that began before the calls in it were known.
 extern "C" bool ReniumFindPanels()
 {
 #if defined(__arm64__)
-    return renium_panels::install();
+    const bool changed[] = {renium_panels::install(), renium_mesh_wait::install(), renium_settings_wait::install()};
+    return changed[0] && changed[1] && changed[2];
 #else
     return false;
 #endif

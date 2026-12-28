@@ -12,7 +12,7 @@ use crate::app::output::log_global;
 use crate::daemon::is_process_alive;
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER};
 #[cfg(windows)]
-use crate::studio::performance::process_command_line;
+pub(crate) use crate::studio::performance::process_command_line;
 use crate::system::LockRecover;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +77,7 @@ pub(crate) fn test_role_from_command_line(command_line: &str) -> Option<&'static
 
 #[cfg(windows)]
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
-    let Ok(entries) = crate::studio::performance::process_entries() else {
+    let Ok(entries) = crate::system::processes::running() else {
         return Vec::new();
     };
     let started = |pid| {
@@ -86,7 +86,7 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
     entries
         .into_iter()
         .map(|entry| {
-            let test_role = if entry.studio {
+            let test_role = if entry.is_studio() {
                 process_command_line(entry.pid)
                     .as_deref()
                     .and_then(test_role_from_command_line)
@@ -103,7 +103,7 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
             StudioProcess {
                 pid: entry.pid,
                 parent: entry.parent,
-                studio: entry.studio,
+                studio: entry.is_studio(),
                 test_role,
                 parent_reused,
             }
@@ -132,7 +132,7 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_command_line(pid: u32) -> Option<String> {
+pub(crate) fn process_command_line(pid: u32) -> Option<String> {
     let arguments = crate::studio::input::process_arguments(pid as i32).ok()?;
     Some(arguments.join(" ".as_ref()).to_string_lossy().into_owned())
 }

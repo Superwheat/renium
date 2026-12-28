@@ -1437,7 +1437,12 @@ fn first_picture(
         None => Ok(why),
     };
     if let Some(mut film) = film {
-        let (pixels, at) = film.next(true)?.context("Studio drew nothing")?;
+        let (mut pixels, _) = film.next(true)?.context("Studio drew nothing")?;
+        // A busy engine says late that it draws, and what it drew is over by then.
+        while let Ok(Some((newer, _))) = film.next(false) {
+            pixels = newer;
+        }
+        let at = Instant::now();
         if !fits(pixels.0 as usize, pixels.1 as usize) {
             refuse(format!("Studio drew {}x{}", pixels.0, pixels.1))?;
         }
@@ -2654,7 +2659,6 @@ mod tests {
                 .unwrap()
                 .all(|entry| entry.unwrap().path().extension() == Some("mp4".as_ref()))
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     struct SyntheticToneSource {
@@ -2866,7 +2870,6 @@ mod tests {
             "{seconds} s of sound beside {} ms",
             res.duration_ms
         );
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

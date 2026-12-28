@@ -93,7 +93,14 @@ mod tests {
 
     #[test]
     fn status_on_unattached_process_does_not_load_helper() {
-        let pid = std::process::id();
+        // Another test loads the helper into this process.
+        let mut other = crate::tests::support::sleeper();
+        let pid = other.id();
+        // Its modules cannot be read in the instant it starts.
+        let started = std::time::Instant::now();
+        while fps_helper_loaded(pid).is_err() && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(!fps_helper_loaded(pid).unwrap());
         let mut backend = Backend::new(pid).unwrap();
         let status = backend.step(Action::Status).unwrap();
@@ -101,5 +108,7 @@ mod tests {
         assert!(!status.hook_installed);
         assert!(backend.controller.is_none());
         assert!(!fps_helper_loaded(pid).unwrap());
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 }

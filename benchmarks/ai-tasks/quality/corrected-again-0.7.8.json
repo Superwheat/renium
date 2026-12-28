@@ -1,0 +1,28 @@
+{
+ "../checks.py": {
+  "sha256": "00ae44a9621efd44483e64bab7790aae5e74ca57778b54dd54b6daf37dc4e9a7",
+  "why": "the coin's three seconds count from the moment it disappears, as the prompt says, and no longer from the touch; every game of 0.7.7 passes in both ways",
+  "line": 148,
+  "at": "2026-12-26 22:05"
+ },
+ "play_coins.py": {
+  "sha256": "02aa542578c62d52098cca1a9ed0958708ed47affe50125420818672896ad6b8",
+  "why": "the pick-up film starts on the side of the coin that lies towards the middle, so nobody starts beyond the edge of the baseplate, which spoiled the film of one coin game of 0.7.7; no check is concerned",
+  "at": "2026-12-27 07:41"
+ },
+ "play_pets.py": {
+  "sha256": "01f8566152c3eb9ef3ab23d7c995e0c38550992cf1e35765aff295e2dac89a40",
+  "why": "coins within 16 studs are hidden for the pictures of the three pets, because one hung in front of a pet in a game of 0.7.7; no check is concerned",
+  "at": "2026-12-27 07:41"
+ },
+ "play_sword.py": {
+  "sha256": "98e38170b5008ff7e6845b865faacf144041c1c6ce8537f3aa864749bc8779e9",
+  "why": "hitting another player: the script clicked at a spot where Roblox's own chat window lies at some window sizes, so by chance the click never reached the game, and that counted as a miss. It now clicks where no interface lies, and where no click arrives the check stays empty and the game is played anew. In 0.7.8 this had met two games; both were played and judged again from nothing before the key was opened",
+  "at": "2026-12-27 18:32"
+ },
+ "play_trading.py": {
+  "sha256": "4f3a83cbce59e6e77af2b5905e4f22e3a5f8dbe699c09cdca7f92df7ec285a82",
+  "why": "a press that did not arrive stopped the play, with the checks behind it empty. Two games of 0.7.8 met that without a fault of theirs: one switches its item buttons off when four items are offered, which now counts as a button that cannot be pressed; in the other the Trade button hangs on the body part that was clicked, and the script holds the players in the air, where their arms wave, so after a miss it now holds the arms still and presses again. Every game that came through before goes the same way as before",
+  "at": "2026-12-27 18:32"
+ }
+}

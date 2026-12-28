@@ -5197,7 +5197,6 @@ mod tests {
         assert!(synced("New.luau", None));
         assert!(!synced("Queued.luau", Some("1")));
         assert!(guard.synced(Path::new("sourcemap.json"), None));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5228,7 +5227,6 @@ mod tests {
         let (mut queued, mut blocked) = (BTreeSet::new(), PathMap::new());
         queue_scan_changes(&project, &baseline, &current, &mut queued, &mut blocked);
         assert_eq!(queued, pending);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5417,7 +5415,6 @@ mod tests {
         bridge.retire_runtime("closed");
         live.stop_ended(&root, &bridge);
         assert!(live.control(7).is_none());
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// What a push took out of Studio while its file was away is sent again,

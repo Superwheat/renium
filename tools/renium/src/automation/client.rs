@@ -66,7 +66,9 @@ fn response_limit(request: &super::Request) -> Duration {
         op::PERFORMANCE_MONITOR => Duration::from_secs(60),
         op::STUDIOS if request.p["killOrphans"] == true => Duration::from_secs(60),
         op::STUDIOS => status_response_limit(request.p["waitSeconds"].as_f64().unwrap_or(1.0)),
-        op::CAP | op::BIND | op::PROPERTY_ACCESS => Duration::from_secs(5),
+        op::CAP | op::PROPERTY_ACCESS => Duration::from_secs(5),
+        // It reads and notes files, which can take seconds on a busy computer.
+        op::BIND => Duration::from_secs(30),
         op::STUDIO_STATUS => status_response_limit(
             request.p["bridgeWaitSeconds"]
                 .as_f64()

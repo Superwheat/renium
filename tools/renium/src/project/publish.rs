@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{config, workflows};
 use crate::app;
-use crate::automation::reconcile::{canonical_string, pair_state};
+use crate::automation::reconcile::{self, canonical_string, pair_state};
 use crate::automation::{BoundContext, commands::daemon_result, live, op};
 use crate::cli::BridgeConnectionArgs;
 use crate::cloud;
@@ -20,6 +20,7 @@ use crate::editor::review::local_place_path_for_pid;
 use crate::rbx::model::RbxPlaceFormat;
 use crate::studio::automation::studio_login::StudioLogin;
 use crate::studio::bridge::{BridgeApplicationError, BridgeServer, BridgeTarget};
+use crate::studio::headless;
 use crate::system::files::{absolutize_for_daemon, atomic_write_note, create_unique_directory};
 
 const PUBLISH_SECONDS: u64 = 120;
@@ -31,7 +32,7 @@ const STUDIO_PUBLISH_HISTORY_WAIT: Duration = Duration::from_secs(3);
 #[cfg(not(target_os = "macos"))]
 const NO_DESTINATION: &str = "This place was opened from a file, and Renium has not published that file yet. `rbx publish --as PLACE_ID` publishes it to a place on Roblox, `rbx publish --as new` to a new private experience; from then on `rbx publish` alone takes this file there";
 #[cfg(target_os = "macos")]
-const NO_DESTINATION: &str = "This place was opened from a file, so Studio knows no place on Roblox for it. `rbx publish --as PLACE_ID --open-cloud` publishes it to one with an Open Cloud key";
+const NO_DESTINATION: &str = "This place was opened from a file, so Studio knows no place on Roblox for it. `rbx publish --as PLACE_ID` publishes it to one from a Studio without a window, and with `--open-cloud` and an Open Cloud key from any";
 const NEW_EXPERIENCE_URL: &str = "https://apis.roblox.com/universes/v1/universes/create";
 /// The empty baseplate from which Studio makes a new experience.
 const NEW_EXPERIENCE: &str = r#"{"templatePlaceId":95206881}"#;
@@ -440,12 +441,13 @@ pub(crate) fn studio_result(
         }
         return Ok(result);
     }
+    let engine = windowless(bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?);
     let began = SystemTime::now();
     let result = bridge
         .call_for_runtime_with_timeout(
             "publishPlace",
             json!({
-                "dryRun": dry_run,
+                "dryRun": dry_run || engine.is_some(),
                 "runtimeId": runtime,
                 "gameId": context.game_id,
                 "placeId": context.place_id,
@@ -456,7 +458,16 @@ pub(crate) fn studio_result(
         )
         .map_err(studio_failure)?;
     let result = match crate::app::output::ensure_plugin_api_ok(&result) {
-        Ok(()) => result,
+        Ok(()) => match engine.filter(|_| !dry_run) {
+            Some(engine) => {
+                engine.publish(None, true, STUDIO_PUBLISH_WAIT)?;
+                let mut result = result;
+                result["dryRun"] = json!(false);
+                result["published"] = json!(true);
+                result
+            }
+            None => result,
+        },
         Err(error) if !dry_run && save_place_api_refused(&error.to_string()) => {
             publish_with_studio_action(context, bridge, runtime, &result)?
         }
@@ -536,12 +547,12 @@ pub(crate) fn snapshot_result(
         "The snapshot output must be an absolute .rbxl path"
     );
     let beside = (parameters.get("beside").cloned())
-        .map(serde_json::from_value)
+        .map(serde_json::from_value::<Vec<String>>)
         .transpose()?;
     if let Some(asked) = beside {
         let folder = output.with_extension("");
-        let studio = crate::automation::reconcile::studio_beside_files;
-        if let Some(services) = studio(context, bridge, &folder, asked)? {
+        let studio = || reconcile::studio_beside_files(context, bridge, &folder, asked.clone());
+        if let Some(services) = reconcile::retry_where_studio_changed(studio)? {
             return Ok(json!({ "ok": true, "services": services }));
         }
     }
@@ -550,13 +561,15 @@ pub(crate) fn snapshot_result(
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .filter(|base| base.is_file());
-    let instances = crate::studio::native::editor::write_edit_place_snapshot(
-        bridge,
-        runtime,
-        &output,
-        base.as_deref(),
-        pair_state(context, bridge).ok().as_ref(),
-    )?;
+    let instances = reconcile::retry_where_studio_changed(|| {
+        crate::studio::native::editor::write_edit_place_snapshot(
+            bridge,
+            runtime,
+            &output,
+            base.as_deref(),
+            pair_state(context, bridge).ok().as_ref(),
+        )
+    })?;
     Ok(json!({
         "ok": true,
         "runtimeId": runtime,
@@ -760,21 +773,12 @@ fn publish_with_studio_action(
     }))
 }
 
-#[cfg(target_os = "macos")]
-fn studio_publish_as_result(
-    _context: &BoundContext,
-    _parameters: &Value,
-    _bridge: &BridgeServer,
-    _runtime: &str,
-    _target: (Option<i64>, i64),
-    _dry_run: bool,
-) -> Result<Value> {
-    bail!(
-        "Studio's own Publish As works on Windows and Linux; pass --open-cloud to publish from Studio through Open Cloud"
-    )
+/// A Studio without a window has no Publish command, but its engine takes a
+/// request for it.
+fn windowless(pid: u32) -> Option<headless::Session> {
+    headless::of(pid).filter(headless::Session::is_windowless)
 }
 
-#[cfg(not(target_os = "macos"))]
 fn studio_publish_as_result(
     context: &BoundContext,
     parameters: &Value,
@@ -790,34 +794,61 @@ fn studio_publish_as_result(
     let target_universe = target_universe
         .filter(|&id| id > 0)
         .context("Roblox did not tell the universe of that place; pass --universe ID")?;
-    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
-    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-    let version_type = if saved { "Saved" } else { "Published" };
+    let mut result = json!({
+        "ok": true,
+        "published": !saved && !dry_run,
+        "dryRun": dry_run,
+        "source": "studio",
+        "method": "studioPublishAs",
+        "runtimeId": runtime,
+        "sourceGameId": context.game_id,
+        "sourcePlaceId": context.place_id,
+        "gameId": target_universe,
+        "placeId": target_place,
+        "versionType": if saved { "Saved" } else { "Published" },
+        "url": format!("https://www.roblox.com/games/{target_place}"),
+    });
+    let target = (target_universe, target_place);
+    match windowless(pid) {
+        Some(engine) if !dry_run => {
+            engine.publish(Some(target), !saved, STUDIO_PUBLISH_WAIT)?;
+        }
+        Some(_) => {}
+        None => {
+            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+            native_publish_as(pid, &info.place_name, target, &mut result)?;
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+fn native_publish_as(_: u32, _: &str, _: (i64, i64), _: &mut Value) -> Result<()> {
+    bail!(
+        "Studio's own Publish As works on Windows and Linux; pass --open-cloud to publish from Studio through Open Cloud"
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_publish_as(
+    pid: u32,
+    place_name: &str,
+    (target_universe, target_place): (i64, i64),
+    result: &mut Value,
+) -> Result<()> {
+    let title = crate::studio::native::serializer::target_name(pid, place_name)?;
     let prepared = crate::studio::native::serializer::prepare_publish_as(
         pid,
         &title,
         target_universe,
         target_place,
-        !saved,
+        result["versionType"] == "Published",
     )
     .context("Studio's native Publish As API could not be prepared on this Studio process")?;
-    if dry_run {
-        return Ok(json!({
-            "ok": true,
-            "published": false,
-            "dryRun": true,
-            "source": "studio",
-            "method": "studioPublishAs",
-            "runtimeId": runtime,
-            "sourceGameId": context.game_id,
-            "sourcePlaceId": context.place_id,
-            "gameId": target_universe,
-            "placeId": target_place,
-            "versionType": version_type,
-            "window": prepared.window_title,
-            "url": format!("https://www.roblox.com/games/{target_place}"),
-        }));
+    if result["dryRun"] == true {
+        result["window"] = json!(prepared.window_title);
+        return Ok(());
     }
     let log = crate::studio::diagnosis::studio_log_for_process(
         pid,
@@ -833,22 +864,9 @@ fn studio_publish_as_result(
         .publish()
         .context("Studio's native Publish As API could not be invoked on this Studio process")?;
     let published = wait_for_studio_publish(&log, started, STUDIO_PUBLISH_WAIT)?;
-    Ok(json!({
-        "ok": true,
-        "published": !saved,
-        "dryRun": false,
-        "source": "studio",
-        "method": "studioPublishAs",
-        "runtimeId": runtime,
-        "sourceGameId": context.game_id,
-        "sourcePlaceId": context.place_id,
-        "gameId": target_universe,
-        "placeId": target_place,
-        "versionType": version_type,
-        "window": window,
-        "versionNumber": published.version,
-        "url": format!("https://www.roblox.com/games/{target_place}"),
-    }))
+    result["window"] = json!(window);
+    result["versionNumber"] = json!(published.version);
+    Ok(())
 }
 
 struct StudioPublishReport {
@@ -1621,7 +1639,6 @@ mod tests {
         let files = published_files(&root);
         assert_eq!(files["Game.rbxl"], (10, 22));
         assert_eq!(files["Test.rbxl"], (11, 21));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1674,6 +1691,5 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("publish-")
         }));
-        fs::remove_dir_all(root).unwrap();
     }
 }

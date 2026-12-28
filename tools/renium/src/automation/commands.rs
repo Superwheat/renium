@@ -2407,7 +2407,6 @@ mod open_check_tests {
                 Ok(json!({ "pin": asks, "check": false, "persistentPin": null }))
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2490,7 +2489,6 @@ mod open_check_tests {
                 "a check writes no project instructions"
             );
         }
-        std::fs::remove_dir_all(experience).unwrap();
     }
 
     #[test]

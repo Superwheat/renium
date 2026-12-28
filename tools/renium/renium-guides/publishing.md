@@ -20,7 +20,7 @@ If a collaborator still sees the old behavior, suspect the code, not the sync; `
 rbx publish --dry-run
 rbx publish                                        # the open place, under the user's Studio login
 rbx --place lobby publish
-rbx publish --as 456                               # to another place (not on a Mac); --saved only stores a version
+rbx publish --as 456                               # to another place (on a Mac only without a window); --saved only stores a version
 rbx publish --as new                               # to a new private experience of the same login (not on a Mac)
 ```
 

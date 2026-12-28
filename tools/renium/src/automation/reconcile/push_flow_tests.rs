@@ -6077,6 +6077,72 @@ fn an_undo_leaves_a_script_nobody_sent_where_it_is() -> Result<()> {
     Ok(())
 }
 
+/// An edit of an instance that got another class before, which nobody sent, has
+/// Studio make it anew with that class and all its values, and both sides hold
+/// that after it. Other edits stay out.
+#[test]
+fn an_edit_takes_along_the_class_that_nobody_sent() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    for (name, value) in [("ScrollBarThickness", json!(4)), ("Visible", json!(false))] {
+        let fixture = Fixture::new()?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+        for (name, parent) in [("Box", 0), ("Other", 0)] {
+            let row = settings_instance(name, name, "Frame", Some(parent));
+            document.instances.push(row);
+        }
+        let [first, other] = [2, 1].map(|back| document.instances.len() - back);
+        document.write_file(&root.join(&store))?;
+        let studio = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &studio)?;
+        replace_capture(studio);
+
+        let edit = |document: &SettingsBytecode| {
+            let (path, now) = (root.join(&store), encode_settings_bytecode(document)?);
+            let before = fs::read(&path)?;
+            history::keep_files([(path.as_path(), [Some(&*before), Some(&*now)])])?;
+            crate::system::files::atomic_write_file(&path, &now)
+        };
+        {
+            let _command = crate::app::context::run_as("bs");
+            document.instances[first].class_name = "ScrollingFrame".into();
+            let values = &mut document.instances[other].properties;
+            values.insert("ZIndex".into(), json!(7));
+            edit(&document)?;
+        }
+        let _command = crate::app::context::run_as("bs");
+        let values = &mut document.instances[first].properties;
+        values.insert(name.into(), value.clone());
+        edit(&document)?;
+        let sent_edit = common_state::SentEdit::of(&root.join(&store), &[]);
+        let sent_edit = sent_edit.context("it is an edit")?.merging();
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        args.merged_from = sent_edit.merged_from(root)?.map(Arc::new);
+        args.sent_edit = Some(sent_edit);
+        let sent = committed_push_to(&fixture, &["ReplicatedStorage"]);
+        let services = std::slice::from_ref(&fixture.service);
+        push_project_delta(context, bridge, services, args, None)?;
+        let plan = sent().context("nothing was sent")?;
+        let remade = plan.previous_class_names.into_iter();
+        let remade = remade.map(|((_, id), class)| (id, class));
+        let expected = [("Box".to_string(), "Frame".to_string())];
+        assert_eq!(remade.collect::<Vec<_>>(), expected, "{name}");
+        let last = synced_files(context, bridge)?;
+        let last = last.kept(&store).context("a sync knows the store")?;
+        let last = decode_settings_bytecode(&last)?.instances;
+        let held = [&last[first], &last[other]].map(|row| (&*row.class_name, &row.properties));
+        let other = Map::new();
+        let first = Map::from_iter([(name.to_string(), value)]);
+        assert_eq!(held, [("ScrollingFrame", &first), ("Frame", &other)]);
+    }
+    Ok(())
+}
+
 /// A push of a new file that holds a script of a folder that is gone moves that
 /// script. The others of the folder stay in Studio, since nobody named them.
 /// Where the script's old file stays, that is a new script's, and a push of

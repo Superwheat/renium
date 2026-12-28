@@ -368,6 +368,5 @@ mod tests {
             error.starts_with("127.0.0.1 cannot be reached: ") && !error.contains(nowhere),
             "{error}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

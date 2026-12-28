@@ -473,6 +473,8 @@ impl OpenStudio {
 }
 
 struct StudioLaunch {
+    /// The one whose own place it is.
+    context: Option<BoundContext>,
     target: StudioReopenTarget,
     started: Instant,
     result: Value,
@@ -801,6 +803,7 @@ impl State {
         self.studio_launches.lock_recover().insert(
             context.project.clone(),
             StudioLaunch {
+                context: Some(context.clone()),
                 target: target.clone(),
                 started: Instant::now(),
                 result: result.clone(),
@@ -816,11 +819,32 @@ impl State {
         self.studio_launches.lock_recover().insert(
             place_launch_key(&target),
             StudioLaunch {
+                context: None,
                 target,
                 started: Instant::now(),
                 result,
             },
         );
+    }
+
+    /// The Studio of `client` has connected. A place on Roblox that was
+    /// launched in it as a project's own is remembered from now on, as its
+    /// universe is known to be right.
+    pub fn confirm_studio_launch(&self, client: &Value) {
+        let launches = self.studio_launches.lock_recover();
+        let own = launches.values().find_map(|launch| {
+            let is_right = launch.result["pid"] == client["pid"]
+                && launch.target.place_id.is_some()
+                && launch.target.place_id == client["placeId"].as_i64()
+                && launch.target.game_id == client["gameId"].as_i64();
+            let context = launch.context.clone().filter(|_| is_right)?;
+            let open = OpenStudio::that_opened(launch.target.clone(), &launch.result);
+            Some((context, open))
+        });
+        drop(launches);
+        if let Some((context, open)) = own {
+            self.remember_studio(&context, open);
+        }
     }
 
     /// The Studio `pid` closes: it opens nothing any more, though its process

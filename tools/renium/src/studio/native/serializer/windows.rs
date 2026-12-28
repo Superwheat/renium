@@ -1,8 +1,9 @@
-use super::probes::{NativeOperation, Unjudged};
-use super::types::{
-    CAPTURE_ROW_SIZE, GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport,
-    NativeCapture, NativeInput, NativeReadReceipt, VIRTUAL_DEVICE_ID,
+use super::gamepad::{
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, HeldControls,
+    NativeInput, VIRTUAL_DEVICE_ID,
 };
+use super::probes::{NativeOperation, Unjudged};
+use super::types::{CAPTURE_ROW_SIZE, NativeCapture, NativeReadReceipt};
 use super::x64;
 use super::x64::engine::{self, ContinuationAbi, SerializerTrace, TASK_MANAGER, TaskQueue};
 use super::x64::image::{PeImage, PeSection, read_i32, read_u32, read_u64, slice};
@@ -937,9 +938,11 @@ fn read_instance_name_at(memory: &ProcessMemory, instance: usize, offset: usize)
     if !likely_pointer(name) {
         return None;
     }
-    read_msvc_string(memory, name)
-        .filter(|value| !value.is_empty())
-        .or_else(|| read_msvc_string(memory, name.checked_add(8)?))
+    let text = read_msvc_string(memory, name);
+    if text.as_deref().is_some_and(|text| !text.is_empty()) {
+        return text;
+    }
+    read_msvc_string(memory, name.checked_add(8)?).or(text)
 }
 
 fn read_instance_name(
@@ -1348,6 +1351,7 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     undo_selection::layout(path)?;
     let _ = panels::layout(path);
     let _ = panels::mesh_wait(path);
+    let _ = panels::settings_wait(path);
     observation::prepared(path)?;
     serializer_trace(path)?;
     LOADERS.get(path, loader::loader)?;

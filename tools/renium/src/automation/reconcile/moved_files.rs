@@ -2239,12 +2239,12 @@ impl Stores<'_> {
         // A folder goes where most of its scripts went, and one folder there.
         let mut ways = ways.into_values().collect::<Vec<_>>();
         ways.sort_by_key(|(scripts, _)| std::cmp::Reverse(*scripts));
-        let (mut from, mut to) = (HashSet::new(), HashSet::new());
+        let (mut leaving, mut to) = (HashSet::new(), HashSet::new());
         let mut steps = ways.into_iter().map(|(_, step)| step).collect::<Vec<_>>();
         steps.retain(|step| {
             let ends = (place_key(&step.from), place_key(&step.to));
-            !from.contains(&ends.0) && !to.contains(&ends.1) && {
-                from.insert(ends.0);
+            !leaving.contains(&ends.0) && !to.contains(&ends.1) && {
+                leaving.insert(ends.0);
                 to.insert(ends.1)
             }
         });
@@ -2256,8 +2256,13 @@ impl Stores<'_> {
         let from = from.collect::<HashSet<_>>();
         steps.retain(|step| !below(&step.from, &from));
         // What goes below a place that another leaves waits until it has left.
-        if steps.iter().any(|step| !below(&step.to, &from)) {
-            steps.retain(|step| !below(&step.to, &from));
+        let waits = |step: &Step| {
+            let own = place_key(&step.from);
+            let mut above = (1..step.to.len()).map(|end| place_key(&step.to[..end]));
+            above.any(|place| place != own && leaving.contains(&place))
+        };
+        if !steps.iter().all(waits) {
+            steps.retain(|step| !waits(step));
         }
         self.apply(steps, tried)
     }
@@ -2360,7 +2365,14 @@ impl Stores<'_> {
                 "into": service,
                 "parent": parent,
             }));
-            self.went.push([from.clone(), [folder, &[now]].concat()]);
+            let to = [folder, &[now]].concat();
+            let held = folder
+                .get(from.len())
+                .filter(|_| stands_in(&folder.to_vec(), &from));
+            let held = held.map(|name| [&to[..], std::slice::from_ref(name)].concat());
+            let back = held.map(|held| [held, folder[..=from.len()].to_vec()]);
+            self.went.push([from, to]);
+            self.went.extend(back);
         }
         if ops.is_empty() {
             return Ok(false);
@@ -2372,7 +2384,8 @@ impl Stores<'_> {
 
     /// The folder at `place` as an op names it; `ops` gains the folders that
     /// are missing on the way to it, as is one where `moving` stands, an
-    /// instance by its service and id.
+    /// instance by its service and id. What that holds on the way goes into the
+    /// folder that takes its place.
     fn folder(
         &mut self,
         place: &[String],
@@ -2385,7 +2398,23 @@ impl Stores<'_> {
         }
         let store = self.store(&place[0])?;
         if let Some(row) = (store.at(place)).filter(|row| [&place[0], store.id(*row)] != moving) {
-            return Ok(store.id(row).to_string());
+            let id = store.id(row).to_string();
+            let mut above = std::iter::successors(store.above(row, 1), |row| store.above(*row, 1));
+            let levels = above.position(|row| [&place[0], store.id(row)] == moving);
+            if let Some(levels) = levels {
+                let parent = self.folder(&place[..place.len() - 1], moving, made, ops)?;
+                if levels == 0 {
+                    ops.push(json!({
+                        "op": "move",
+                        "service": place[0],
+                        "path": id,
+                        "into": place[0],
+                        "parent": parent,
+                    }));
+                }
+                made.insert(place_key(place), id.clone());
+            }
+            return Ok(id);
         }
         let [above @ .., name] = place else {
             bail!("A place names its service");
@@ -2841,6 +2870,117 @@ mod tests {
             left.sort_unstable();
             assert_eq!(held, left);
             fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    /// What the store holds below ReplicatedStorage once the scripts of `rows`,
+    /// which stood in `files`, stand where the second of each says.
+    fn after_moves(rows: &[(&str, &str, usize)], files: &[[&str; 2]]) -> Result<Vec<String>> {
+        let root = project_dir("where-scripts-go");
+        let folder = root.join("src/ReplicatedStorage");
+        let store = service_settings_path(&folder);
+        let mut document = new_store_document(&store, "ReplicatedStorage")?;
+        (document.instances).extend(
+            rows.iter().map(|(name, class, parent)| {
+                settings_instance(*name, *name, *class, Some(*parent))
+            }),
+        );
+        write_store(&store, &document)?;
+        let mut hashes = PathMap::new();
+        for [stood, stands] in files {
+            let text = format!("return '{stood}'");
+            let now = folder.join(format!("{stands}.luau"));
+            crate::system::files::atomic_write_file(&now, text.as_bytes())?;
+            let stood = format!("src/ReplicatedStorage/{stood}.luau").into();
+            hashes.insert(stood, sha256_hex(text.as_bytes()));
+        }
+        let synced = SyncedFiles {
+            hashes: Arc::new(hashes),
+            ..Default::default()
+        };
+        follow_moves((&root, &root.join("src")), &synced, None, Reach::Whole)?;
+        let document = SettingsBytecode::read_file(&store)?;
+        let mut held = (1..document.instances.len())
+            .map(|row| {
+                let id = &document.instances[row].settings_id;
+                format!("{}: {id}", names_to(&document, row)[1..].join("/"))
+            })
+            .collect::<Vec<_>>();
+        held.sort();
+        fs::remove_dir_all(root)?;
+        Ok(held)
+    }
+
+    #[test]
+    fn a_script_waits_for_the_one_that_leaves_its_new_folder() -> Result<()> {
+        let rows = [
+            ("Box", "Folder", 0),
+            ("Inner", "ModuleScript", 1),
+            ("Tool", "ModuleScript", 0),
+            ("Sword", "ModuleScript", 0),
+        ];
+        for (folder, main) in [("Case", "Case/Main"), ("Box", "Tool/Main")] {
+            let inner = format!("{folder}/Inner");
+            let files = [
+                ["Box/Inner", &inner],
+                ["Tool", main],
+                ["Sword", "Tool/Sword"],
+            ];
+            let mut held = after_moves(&rows, &files)?;
+            let new = held.iter().position(|row| row.starts_with("Tool: "));
+            held.remove(new.context("the new folder")?);
+            let mut stand = [
+                format!("{inner}: Inner"),
+                format!("{main}: Tool"),
+                format!("{folder}: Box"),
+                "Tool/Sword: Sword".into(),
+            ];
+            stand.sort();
+            assert_eq!(held, stand);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_script_moves_below_what_it_holds() -> Result<()> {
+        let rows = [
+            ("Box", "Folder", 0),
+            ("Tool", "ModuleScript", 1),
+            ("Kid", "Folder", 2),
+            ("Deep", "ModuleScript", 3),
+            ("Low", "ModuleScript", 4),
+            ("Value", "StringValue", 3),
+            ("Own", "StringValue", 2),
+            ("Beside", "ModuleScript", 2),
+        ];
+        for to in [
+            "Case/Tool/Kid/Main",
+            "Case/Tool/Kid/Tool",
+            "Case/Tool/Kid/Deep/Main",
+            "Case/Tool/Kid/New/Main",
+        ] {
+            let files = [
+                ["Box/Tool/init", to],
+                ["Box/Tool/Kid/Deep/init", "Case/Tool/Kid/Deep/init"],
+                ["Box/Tool/Kid/Deep/Low", "Case/Tool/Kid/Deep/Low"],
+                ["Box/Tool/Beside", "Case/Tool/Beside"],
+            ];
+            let held = after_moves(&rows, &files)?.into_iter();
+            let new = ["Case/Tool: ", "Case/Tool/Kid/New: "];
+            let held = held.filter(|row| !new.iter().any(|folder| row.starts_with(folder)));
+            let mut stand = vec![
+                "Case: Box".to_string(),
+                "Case/Tool/Beside: Beside".into(),
+                "Case/Tool/Kid: Kid".into(),
+                "Case/Tool/Kid/Deep: Deep".into(),
+                "Case/Tool/Kid/Deep/Low: Low".into(),
+                "Case/Tool/Kid/Value: Value".into(),
+                format!("{to}: Tool"),
+                format!("{to}/Own: Own"),
+            ];
+            stand.sort();
+            assert_eq!(held.collect::<Vec<_>>(), stand, "{to}");
         }
         Ok(())
     }

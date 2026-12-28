@@ -306,6 +306,8 @@ pub(crate) use platform::process_arguments;
 pub use platform::restore_minimized;
 #[cfg(not(windows))]
 pub use platform::studio_window;
+#[cfg(windows)]
+pub(crate) use platform::window_titles;
 #[cfg(target_os = "linux")]
 pub use platform::{bring_back, open_behind};
 /// For the Renium outside of Wine.
@@ -765,16 +767,11 @@ pub fn resolve_key(name: &str) -> Result<KeySpec> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GamepadButtonSpec {
     pub name: &'static str,
-    #[cfg(any(not(target_os = "macos"), test))]
     pub key_code: i32,
 }
 
 pub fn resolve_gamepad_button(name: &str) -> Option<GamepadButtonSpec> {
-    let spec = |canonical: &'static str, _code: i32| GamepadButtonSpec {
-        name: canonical,
-        #[cfg(any(not(target_os = "macos"), test))]
-        key_code: _code,
-    };
+    let spec = |name: &'static str, key_code: i32| GamepadButtonSpec { name, key_code };
     match name.trim().to_ascii_uppercase().as_str() {
         "BUTTONX" => Some(spec("ButtonX", 1000)),
         "BUTTONY" => Some(spec("ButtonY", 1001)),
@@ -801,12 +798,10 @@ pub fn resolve_gamepad_stick(name: &str) -> Result<GamepadButtonSpec> {
     match trimmed.to_ascii_uppercase().as_str() {
         "L" | "LEFT" | "THUMBSTICK1" => Ok(GamepadButtonSpec {
             name: "Thumbstick1",
-            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1016,
         }),
         "R" | "RIGHT" | "THUMBSTICK2" => Ok(GamepadButtonSpec {
             name: "Thumbstick2",
-            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1017,
         }),
         _ => bail!("Unsupported gamepad stick '{trimmed}'; use L or R"),
@@ -818,12 +813,10 @@ pub fn resolve_gamepad_trigger(name: &str) -> Result<GamepadButtonSpec> {
     match trimmed.to_ascii_uppercase().as_str() {
         "L2" | "BUTTONL2" => Ok(GamepadButtonSpec {
             name: "ButtonL2",
-            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1007,
         }),
         "R2" | "BUTTONR2" => Ok(GamepadButtonSpec {
             name: "ButtonR2",
-            #[cfg(any(not(target_os = "macos"), test))]
             key_code: 1006,
         }),
         _ => bail!("Unsupported gamepad trigger '{trimmed}'; use L2 or R2"),
@@ -1894,6 +1887,10 @@ mod platform {
             );
         }
         state.windows
+    }
+
+    pub(crate) fn window_titles(pid: u32) -> impl Iterator<Item = String> {
+        windows_for_pid(pid).into_iter().map(|(_, _, title)| title)
     }
 
     fn window_class(hwnd: isize) -> String {

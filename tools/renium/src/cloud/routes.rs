@@ -3436,7 +3436,6 @@ mod tests {
             std::fs::write(&file, b"<roblox!").unwrap();
             assert!(body().unwrap_err().contains("Invalid binary place file"));
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -206,10 +206,10 @@ local simulatorService = {
 	end,
 }
 
-local function quality()
+local function quality(frames)
 	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))().create(function()
 		return renderSettings
-	end, function() end, levels)
+	end, function() end, levels, frames)
 end
 
 local function dataModel(role)
@@ -573,7 +573,8 @@ do
 	local after, over = frames()
 	local undo = {}
 	renderSettings.QualityLevel = levels[0]
-	local lent = quality().whileDrawn(undo, 21, before, after)
+	local player = quality({ before = before, after = after })
+	local lent = player.whileDrawn(undo, 21)
 	begin()
 	same(renderSettings.QualityLevel.Value, 21, "the level of a frame that is drawn")
 	over()
@@ -585,6 +586,30 @@ do
 	undo[1]()
 	begin()
 	same(renderSettings.QualityLevel.Value, 0, "the level after the picture")
+
+	local function levelAt(moment)
+		moment()
+		return renderSettings.QualityLevel.Value
+	end
+	player.handle({ action = "set", values = { play = 5 } })
+	same(player.handle({}).settings.play, 5, "the level that `rbx gfx 5 -p 1` tells")
+	same(levelAt(begin), 5, "the level of a frame after it")
+	same(levelAt(over), 0, "the level between two frames after it")
+	local film = player.handle({ action = "set", values = { play = 21 } })
+	same(levelAt(begin), 21, "the level of a film after it")
+	over()
+	player.putBack(film)
+	same(levelAt(begin), 5, "the level after that film")
+	player.handle({ action = "restore" })
+	same(renderSettings.QualityLevel.Value, 0, "the level after `rbx gfx restore`")
+	begin()
+	same(renderSettings.QualityLevel.Value, 0, "the level of a frame after `rbx gfx restore`")
+	renderSettings.QualityLevel = levels[3]
+	player.handle({ action = "set", values = { play = 7 } })
+	same(levelAt(over), 7, "a level over one that Studio keeps itself")
+	player.handle({ action = "restore" })
+	same(renderSettings.QualityLevel.Value, 3, "the level that Studio kept itself")
+	renderSettings.QualityLevel = levels[0]
 end
 
 do

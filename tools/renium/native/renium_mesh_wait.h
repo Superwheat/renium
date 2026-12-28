@@ -40,7 +40,7 @@ static bool isInTask()
 }
 
 // After each look for content, which leaves in `status` how it went.
-static void looked(std::string_view uri, int& status)
+[[maybe_unused]] static void looked(std::string_view uri, int& status)
 {
     // Studio looks every 20 ms. What comes from elsewhere may still arrive.
     constexpr int kLooks = 10;
