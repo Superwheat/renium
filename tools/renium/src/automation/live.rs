@@ -2221,11 +2221,7 @@ impl WatchProject {
 }
 
 fn absolute(path: PathBuf, root: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    }
+    crate::system::files::absolutize_under(root, &path)
 }
 
 fn ignored_under(path: &Path, root: &Path) -> bool {

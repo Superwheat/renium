@@ -29,7 +29,8 @@ use crate::settings::instance::PropertyScope;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path, discard_directory,
     ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
-    path_extension_is, path_word, service_settings_path, write_utf8_file,
+    note_reach, path_extension_is, path_word, resolve_by_name, service_settings_path,
+    write_utf8_file,
 };
 
 mod adapter_format;
@@ -524,14 +525,20 @@ impl ReniumProject {
     }
 
     /// `keep_services_apart` of a Rojo project in the folder `root`, also from
-    /// what the project files it maps, and those in them, take.
+    /// what the project files it maps, and those in them, take. Notes how far
+    /// beside the project any of that is.
     fn keep_services_apart_of_libraries(&mut self, root: &Path) {
         self.keep_services_apart();
         let services = absolute_path(&root.join(&self.source_root));
+        let own = absolute_path(root);
+        let (mut holds_services, mut reach) = (false, 0);
         let mut read = HashSet::new();
         let mut parts = parts_of(self, &[], root);
         while let Some(part) = parts.pop() {
             let source = absolute_path(&part.root.join(&part.source));
+            let (at, _) = resolve_by_name(&source);
+            let above = own.ancestors().position(|folder| at.starts_with(folder));
+            reach = reach.max(above.unwrap_or_default());
             // What is wrong with it is told where the project is put together.
             if is_nested_project_path(&source)
                 && read.insert(source.clone())
@@ -543,11 +550,14 @@ impl ReniumProject {
                     root,
                     ..part
                 });
-            } else if services.starts_with(&source) {
-                self.source_root = PathBuf::from(SOURCES_APART);
-                return;
+            } else {
+                holds_services |= services.starts_with(&source);
             }
         }
+        if holds_services {
+            self.source_root = PathBuf::from(SOURCES_APART);
+        }
+        note_reach(&own, reach);
     }
 }
 
@@ -5232,6 +5242,29 @@ fn open_in_editor(path: &Path) -> Result<()> {
     }
     println!("{}", path.display());
     Ok(())
+}
+
+/// `validate_relative_portable_path` for a folder or file that the tree maps.
+/// Rojo also takes one beside the project, such as `../shared`, which several
+/// places have in common.
+pub(crate) fn validate_mapped_source(
+    loaded: &LoadedProject,
+    path: &Path,
+    field: &str,
+) -> Result<()> {
+    let is_above = |part: &Component| *part == Component::ParentDir;
+    let above = path.components().take_while(is_above).count();
+    if above == 0 || !loaded.shares_with_rojo() {
+        return validate_relative_portable_path(path, field);
+    }
+    if absolute_path(&loaded.root).starts_with(absolute_path(&loaded.root.join(path))) {
+        bail!(
+            "{field} maps {}, the folder that holds the project itself",
+            path.display()
+        );
+    }
+    let below = path.components().skip(above).collect::<PathBuf>();
+    validate_relative_portable_path(&below, field)
 }
 
 pub fn validate_relative_portable_path(path: &Path, field: &str) -> Result<()> {

@@ -270,7 +270,7 @@ fn said(status: &Value, own: &str) -> String {
 pub(crate) fn upload(args: RojoUploadArgs, project: Option<&Path>) -> Result<()> {
     if args.cookie.is_some() && args.api_key.is_none() {
         bail!(
-            "Renium uploads with an Open Cloud key, not with a login cookie: pass --api-key KEY. A key from https://create.roblox.com/dashboard/credentials with universe-places:write replaces a place, one with asset:write a model"
+            "Renium uploads with an Open Cloud key, not with a login cookie: pass --api-key KEY. A key from https://create.roblox.com/dashboard/credentials with universe:publish publishes a place, one with universe-places:write also saves it with --skip-publish, and one with asset:write replaces a model"
         );
     }
     let before = std::env::var_os(cloud::DEFAULT_KEY_ENV);

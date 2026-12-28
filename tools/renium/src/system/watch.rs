@@ -186,7 +186,10 @@ impl FileWatcher {
             .keys()
             .filter(|root| {
                 roots.iter().any(|(ancestor, recursive)| {
-                    *recursive && ancestor != *root && root.starts_with(ancestor)
+                    let below = root.strip_prefix(ancestor).ok();
+                    let is_below =
+                        |path: &Path| path.iter().next().is_some_and(|name| name != "..");
+                    *recursive && below.is_some_and(is_below)
                 })
             })
             .cloned()

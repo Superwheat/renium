@@ -114,9 +114,11 @@ impl Journal {
             "Cannot decode the import settlement journal; run rbx pl --replace-local to recover",
         )?;
         anyhow::ensure!(
-            record.paths.iter().all(|path| path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))),
+            record.paths.iter().all(|path| {
+                let plain = path.components().filter(|part| *part != Component::CurDir);
+                let plain = plain.collect::<PathBuf>();
+                plain.as_os_str().is_empty() || is_within_reach(Path::new(&context.root), &plain)
+            }),
             "The import settlement journal names a path outside the project; run rbx pl --replace-local to recover"
         );
         Ok(Some(Self {
@@ -1032,10 +1034,22 @@ fn restore_moved_aside(root: &Path, record: &Record) -> Result<()> {
                 .is_some_and(|name| name.starts_with(crate::system::files::EXPORT_STAGE_PREFIX)),
         "The import settlement journal names a stage outside the project; run rbx pl --replace-local to recover"
     );
-    let staged = container.join(root.file_name().context("Project root has no name")?);
     let previous = container.join("previous");
-    restore_missing(&previous, root, &staged)?;
-    if accounted_for(&previous, root, record)? {
+    crate::system::files::note_reach_of_copy(container, root);
+    let moved_aside = copy_root(&previous, root);
+    match copy_root(container, root) {
+        staged if staged == container => {
+            let staged = container.join(root.file_name().context("Project root has no name")?);
+            restore_missing(&previous, root, &staged)?;
+        }
+        staged => {
+            // The folders above the project stand in the copy too.
+            let depth = staged.strip_prefix(container)?.components().count();
+            let around = root.ancestors().nth(depth).unwrap_or(root);
+            restore_missing(&previous, around, container)?;
+        }
+    }
+    if accounted_for(&previous, &moved_aside, root, record)? {
         let _ = fs::remove_dir_all(container);
     } else {
         log_global(
@@ -1058,7 +1072,12 @@ fn restore_moved_aside(root: &Path, record: &Record) -> Result<()> {
 /// the project holds nothing or what the publication put there, and is
 /// unaccounted for where it cannot. No snapshot holds a derived file, which
 /// tools rewrite at any time, so none is asked of.
-fn accounted_for(previous: &Path, root: &Path, record: &Record) -> Result<bool> {
+fn accounted_for(
+    previous: &Path,
+    moved_aside_root: &Path,
+    root: &Path,
+    record: &Record,
+) -> Result<bool> {
     if fs::symlink_metadata(previous).is_err() {
         return Ok(true);
     }
@@ -1069,9 +1088,10 @@ fn accounted_for(previous: &Path, root: &Path, record: &Record) -> Result<bool> 
         .collect::<Result<Vec<_>, _>>()?;
     let mut accounted = true;
     for entry in entries.iter().filter(|entry| !entry.file_type().is_dir()) {
-        let relative = as_recorded(&record.paths, entry.path().strip_prefix(previous)?);
+        let path = as_in_project(moved_aside_root, entry.path().to_path_buf());
+        let relative = as_recorded(&record.paths, path.strip_prefix(moved_aside_root)?);
         let scope = std::slice::from_ref(&relative);
-        let moved_aside = capture_snapshot(previous, scope)?;
+        let moved_aside = capture_snapshot(moved_aside_root, scope)?;
         let held = capture_snapshot(root, scope)?;
         let accepts = |held| {
             let accepted = record.accepted.as_ref();
@@ -1105,7 +1125,7 @@ fn as_recorded(paths: &[PathBuf], relative: &Path) -> PathBuf {
         .find_map(|scope| {
             let plain = scope
                 .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
+                .filter(|part| *part != Component::CurDir)
                 .collect::<PathBuf>();
             let rest = relative.strip_prefix(plain).ok()?;
             Some(scope.join(rest))
@@ -2048,6 +2068,37 @@ mod tests {
             }
             assert_eq!(walked.len(), 19, "{walked:?}");
         }
+        Ok(())
+    }
+
+    /// The next process does not know yet that the project maps files beside
+    /// itself.
+    #[test]
+    fn what_a_stopped_publication_moved_aside_beside_the_project_comes_back() -> Result<()> {
+        let around = crate::tests::support::temp_dir("settle-beside");
+        let root = around.join("places").join("lobby");
+        fs::create_dir_all(&root)?;
+        let context = context(&root);
+        begin_test_as(&context, true)?;
+        let mut journal = Journal::load(&context)?.context("no record")?;
+        let container = root.join(".renium").join("export-1");
+        journal.record.container = Some(container.clone());
+        let name = around.file_name().context("no name")?;
+        let put = |folder: &Path, text: &str| {
+            fs::create_dir_all(folder.join(name).join("places").join("lobby"))?;
+            fs::create_dir_all(folder.join(name).join("shared"))?;
+            fs::write(folder.join(name).join("shared").join("A.luau"), text)
+        };
+        put(&container, "accepted")?;
+        put(&container.join("previous"), "original")?;
+        fs::create_dir_all(around.join("shared"))?;
+        restore_moved_aside(&root, &journal.record)?;
+        let shared = around.join("shared").join("A.luau");
+        assert_eq!(fs::read_to_string(shared)?, "original");
+        assert!(!container.exists());
+        drop(journal);
+        finish_request(None)?;
+        fs::remove_dir_all(&around)?;
         Ok(())
     }
 

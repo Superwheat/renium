@@ -763,12 +763,7 @@ fn selected(path: &Path, scopes: &[PathBuf]) -> bool {
 fn validate_paths(root: &Path, paths: &[PathBuf]) -> Result<()> {
     let mut seen = HashSet::new();
     for path in paths {
-        if path.as_os_str().is_empty()
-            || derived_project_path(path)
-            || path
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
-        {
+        if derived_project_path(path) || !is_within_reach(root, path) {
             bail!("Invalid sync history path: {}", path.display());
         }
         // A saved symlink itself can be restored; never traverse an ancestor link.

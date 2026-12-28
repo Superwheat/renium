@@ -394,11 +394,7 @@ pub(crate) fn baseline_scopes(context: &BoundContext, paths: &[PathBuf]) -> Resu
     let project = Path::new(&context.project);
     let mut scopes = Vec::new();
     for path in paths {
-        let absolute = if path.is_absolute() {
-            path.clone()
-        } else {
-            root.join(path)
-        };
+        let absolute = absolutize_under(root, path);
         let relative = absolute.strip_prefix(root).with_context(|| {
             format!(
                 "Acknowledged path {} is outside {}",
@@ -406,15 +402,7 @@ pub(crate) fn baseline_scopes(context: &BoundContext, paths: &[PathBuf]) -> Resu
                 root.display()
             )
         })?;
-        if relative.as_os_str().is_empty()
-            || relative.components().any(|component| {
-                matches!(
-                    component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-            || derived_project_path(relative)
-            || absolute == project
+        if relative.as_os_str().is_empty() || derived_project_path(relative) || absolute == project
         {
             continue;
         }

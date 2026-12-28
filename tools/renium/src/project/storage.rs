@@ -15,7 +15,7 @@ use crate::bytecode::acquire_settings_file_locks;
 use crate::rbx::model::is_service_class;
 use crate::system::contents::Looks;
 use crate::system::files::{
-    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory,
+    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, as_in_project, create_unique_directory,
     exact_path_key as path_slash, path_key, sanitize_name,
 };
 
@@ -135,14 +135,14 @@ impl Mapped {
         instances: &Path,
     ) -> Result<()> {
         let (target, source) = (mapped.target, mapped.source);
-        if source.starts_with("..") {
+        if source.starts_with("..") && !layout.loaded.shares_with_rojo() {
             let (source, target) = (path_slash(&source), target.join("."));
             bail!(
                 "{target} is mapped to {source}, which is outside the project. Take it out of {}, then `rbx lka --source {source} --path {target}` and `rbx lk` keep a copy of it in the project",
                 layout.loaded.tree_file().display()
             );
         }
-        super::config::validate_relative_portable_path(&source, "tree source")?;
+        super::config::validate_mapped_source(&layout.loaded, &source, "tree source")?;
         let named = path_slash(&source);
         let source = absolutize_for_daemon(&mapped.root.join(source));
         if !mapped.is_folder {
@@ -230,16 +230,18 @@ pub(crate) fn project_of(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     if path.iter().any(|part| part == ".renium") {
         return None;
     }
-    let key = path_key(&path);
     let layouts = LAYOUTS.get()?.read().unwrap_or_else(|e| e.into_inner());
+    let path_in = |layout: &StoreLayout| as_in_project(&layout.project, path.clone());
     let depth = |layout: &StoreLayout| layout.project.components().count();
     let selected = crate::app::context::project_override();
     let layout = layouts
         .values()
         .filter(|layout| !layout.nested)
-        .filter(|layout| key.starts_with(&format!("{}/", path_key(&layout.project))))
+        .filter(|layout| {
+            path_key(&path_in(layout)).starts_with(&format!("{}/", path_key(&layout.project)))
+        })
         .max_by_key(|layout| (layout.is_selected(selected.as_ref()), depth(layout)))?;
-    let inside = path.components().skip(depth(layout)).collect();
+    let inside = path_in(layout).components().skip(depth(layout)).collect();
     Some((layout.project.clone(), layout.source.clone(), inside))
 }
 
@@ -512,6 +514,7 @@ pub(crate) fn source_directory(settings: &Path) -> PathBuf {
 }
 
 pub(crate) fn forget(root: &Path) {
+    crate::system::files::forget_reach(root);
     if let Some(layouts) = LAYOUTS.get() {
         let root = absolutize_for_daemon(root);
         layouts

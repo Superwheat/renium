@@ -510,6 +510,7 @@ fn add_studio_result(output: &mut Value, studio: Value) {
 }
 
 fn project_relative_path(project_root: &Path, path: &Path) -> Result<PathBuf> {
+    let path = crate::system::files::as_in_project(project_root, path.to_path_buf());
     let relative = path.strip_prefix(project_root).with_context(|| {
         format!(
             "{} is outside the project {}",

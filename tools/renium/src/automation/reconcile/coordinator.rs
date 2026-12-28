@@ -3077,11 +3077,7 @@ impl Coordinator {
         let requested = paths
             .iter()
             .filter_map(|requested| {
-                let absolute = if requested.is_absolute() {
-                    requested.clone()
-                } else {
-                    root.join(requested)
-                };
+                let absolute = absolutize_under(root, requested);
                 let relative = absolute.strip_prefix(root).ok()?.to_path_buf();
                 Some((absolute, relative))
             })

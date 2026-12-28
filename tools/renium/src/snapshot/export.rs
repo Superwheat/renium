@@ -60,7 +60,7 @@ use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary
 use crate::system::LockRecover;
 use crate::system::contents::{self, FileBytes};
 use crate::system::files::{
-    EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key, exchange,
+    EXPORT_STAGE_PREFIX, OnDrop, copy_root, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
     retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
@@ -443,11 +443,14 @@ impl ExportProjectStage {
         let mut cleanup = OnDrop::new(|| {
             let _ = fs::remove_dir_all(&container);
         });
-        let staged_root = container.join(project_name);
-        fs::create_dir_all(&staged_root)
-            .with_context(|| format!("Failed to create {}", staged_root.display()))?;
         let (loaded, clone_paths, publish_paths) =
             export_paths(project_root, src_dir, services, clone_project_data)?;
+        let staged_root = match copy_root(&container, project_root) {
+            of_its_own if of_its_own != container => of_its_own,
+            container => container.join(project_name),
+        };
+        fs::create_dir_all(&staged_root)
+            .with_context(|| format!("Failed to create {}", staged_root.display()))?;
         let publish_baseline = match baseline {
             _ if !clone_project_data => PathMap::new(),
             Some(baseline) => baseline(&publish_paths)?,
@@ -1237,7 +1240,7 @@ impl ExportProjectStage {
         }
         log_phase("current+staged hashes", phase);
         ensure_publish_entries_unchanged(&self.publish_baseline, &current, &self.publish_paths)?;
-        let backup_root = self.container.join("previous");
+        let backup_root = copy_root(&self.container.join("previous"), project_root);
         fs::create_dir_all(&backup_root)
             .with_context(|| format!("Failed to create {}", backup_root.display()))?;
         let mut settings_candidates = current
