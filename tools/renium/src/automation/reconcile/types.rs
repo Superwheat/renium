@@ -211,12 +211,22 @@ impl Pulled {
         self
     }
 
-    /// Leaves out the stores that a pull of what Studio holds would leave as the
-    /// project `now` has them: a place opened again gives its instances other
-    /// ids and spells some values otherwise.
+    /// Leaves out what a pull of what Studio holds would leave as the project
+    /// `now` has it: a place opened again gives its instances other ids and
+    /// spells some values otherwise, a script may end its lines otherwise, and
+    /// what a folder holds has paths of its own.
     pub(super) fn leave_alike(&mut self, now: &ProjectSnapshot) {
+        let holds_nothing = |entry: Option<&SnapshotEntry>| {
+            entry.is_none_or(|entry| *entry == SnapshotEntry::Directory)
+        };
         let alike = (self.files.par_iter())
             .filter(|(path, was)| {
+                let sides = [was.as_ref(), now.entries.get(*path)];
+                if sides.iter().all(|side| holds_nothing(*side))
+                    || is_source_path(path) && entries_equivalent(path, sides[0], sides[1])
+                {
+                    return true;
+                }
                 let target = crate::project::storage::store_target(path);
                 let (
                     Some(SnapshotEntry::File(was)),
