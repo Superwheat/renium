@@ -46,7 +46,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "renium-agent-docs-"));
 try {
   fs.mkdirSync(path.join(root, "src"));
   fs.writeFileSync(path.join(root, "renium.project.jsonc"), JSON.stringify({ schemaVersion: 1, sourceRoot: "src", tree: {} }));
-  childProcess.execFileSync(executable, ["init"], { cwd: root, stdio: "pipe" });
+  childProcess.execFileSync(executable, ["init", "--guides", "always"], { cwd: root, stdio: "pipe" });
   childProcess.execFileSync(executable, ["pv"], { cwd: root, stdio: "pipe" });
   // Check the instructions agents actually receive, not only their source.
   const generated = fs.readFileSync(path.join(root, "RENIUM.md"), "utf8");
