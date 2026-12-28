@@ -5416,6 +5416,71 @@ fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
     Ok(())
 }
 
+/// A script of a mapped folder asks Studio for as much as any other: the lease
+/// of its push ends with the commit.
+#[test]
+fn a_whole_push_of_a_mapped_script_asks_studio_for_no_more() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let asked = [
+        ("src/ReplicatedStorage/Main.luau", ""),
+        (
+            "lib/Main.luau",
+            r#","mounts":[{"source":"lib/Main.luau","target":"ReplicatedStorage.Main"}]"#,
+        ),
+    ]
+    .map(|(script, mounts)| -> Result<Vec<String>> {
+        let fixture = Fixture::new()?;
+        let (context, services) = (&fixture.context, sync_services());
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let config = format!(r#"{{"schemaVersion":1,"sourceRoot":"src"{mounts}}}"#);
+        fs::write(&context.project, config)?;
+        let mut rows = vec![settings_instance(
+            "root",
+            "ReplicatedStorage",
+            "ReplicatedStorage",
+            None,
+        )];
+        if mounts.is_empty() {
+            rows.push(settings_instance("main", "Main", "ModuleScript", Some(0)));
+        }
+        settings_document(rows).write_file(&root.join("instances/ReplicatedStorage.renium"))?;
+        crate::system::files::atomic_write_file(&root.join(script), b"return 1\n")?;
+        let mut args = fixture.push_args();
+        (args.yes, args.replace_studio) = (true, false);
+        let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &services)?;
+        let scopes = stage.publish_paths().to_vec();
+        let project = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &project)?;
+        let known = VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: full_push_cache_input(&args, &services)?,
+            project,
+            paths: scopes,
+            proof: json!({"held": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            relay: None,
+        };
+        (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
+        {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            let unmoved = services.iter().map(|service| (service.clone(), json!(0)));
+            tracker.edits = unmoved.collect();
+            tracker.script = Some("return 1\n");
+        }
+        fs::write(root.join(script), "return 2\n")?;
+        let summary = push_project(context, bridge, &services, args, None, (true, &[]))?;
+        assert_eq!(summary["sourceUpdated"].as_f64(), Some(1.0), "{summary:?}");
+        Ok(std::mem::take(&mut fixture.tracker.lock().unwrap().asked))
+    });
+    let [plain, mapped] = asked;
+    assert_eq!(mapped?, plain?);
+    Ok(())
+}
+
 /// What a command had Studio take beside a change of Studio's own is no such
 /// change: a push takes it back where the files do. What Studio changed itself
 /// is not removed with the instance that a command removes.

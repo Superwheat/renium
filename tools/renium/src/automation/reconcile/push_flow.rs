@@ -950,7 +950,7 @@ fn inline_release_tracking(
     services: &[String],
     guard: &StudioChangeGuard,
     tracking_release: &StudioTrackingGuardRelease<'_>,
-    requires_stage: bool,
+    transforms_files: bool,
     has_link_enforcement: bool,
 ) -> Option<Value> {
     let (scripts, values) = (&plan.changed_paths, &plan.bulk_property_patches);
@@ -960,7 +960,7 @@ fn inline_release_tracking(
         || !plan.target_settings_ids.is_empty()
         || !plan.initial_native_services.is_empty()
         || !plan.extra_property_changes.is_empty()
-        || requires_stage
+        || transforms_files
         || has_link_enforcement
         || tracking_release.guard_id.is_none()
     {
@@ -3069,7 +3069,7 @@ fn push_compared_project(
         services,
         &guard,
         &tracking_release,
-        requires_stage,
+        requires_stage && has_adapters,
         link_enforcement.is_some(),
     );
     let saved_fields = push_args.saved_fields.clone();
