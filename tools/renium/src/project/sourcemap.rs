@@ -1163,6 +1163,7 @@ pub(crate) fn keep_project_sourcemap(
     // On a thread of its own alone: the commands have the shared pool.
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
     let keep = move || {
+        crate::system::give_way();
         let file = root.join("sourcemap.json");
         let quiet = Duration::from_millis(250);
         let (mut made_of, mut last) = (MadeOf::default(), None);
