@@ -210,7 +210,7 @@ impl NativePropertyBatch {
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         let entries = self.targets.ends().collect::<Vec<_>>();
-        let bound = BoundFields::bind(fields, |field| {
+        let bound = BoundFields::bind(fields, recording, |field| {
             let entry = entries
                 .get(field.target)
                 .context("Native target is absent from the prepared batch; retry the push")?;

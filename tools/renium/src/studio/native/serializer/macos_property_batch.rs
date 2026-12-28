@@ -49,7 +49,7 @@ impl NativePropertyBatch {
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         self.memory.deadline = Instant::now() + timeout;
         let instances = self.targets.ends().collect::<Vec<_>>();
-        let bound = BoundFields::bind(fields, |field| {
+        let bound = BoundFields::bind(fields, recording, |field| {
             let (Some((instance, _)), Some(class)) =
                 (instances.get(field.target), self.classes.get(field.target))
             else {

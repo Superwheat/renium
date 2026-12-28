@@ -71,7 +71,7 @@ use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
-use crate::settings::equivalence::drop_settings_document;
+use crate::settings::equivalence::{SavedFieldDifference, drop_settings_document};
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::{
@@ -6066,16 +6066,7 @@ fn apply_saved_field_differences(
         bridge,
         summary,
         offline_receipt,
-        |runtime, field| {
-            crate::studio::automation::property_access::write_saved_field(
-                bridge,
-                runtime,
-                &field.path_segments,
-                &field.path_ordinals,
-                &field.property,
-                &field.value,
-            )
-        },
+        |runtime, fields| super::native_roots::write_saved_fields(bridge, runtime, fields),
     )
 }
 
@@ -6085,7 +6076,7 @@ fn apply_saved_field_writes(
     bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
     offline_receipt: Option<&Value>,
-    mut write: impl FnMut(&str, &crate::settings::equivalence::SavedFieldDifference) -> Result<bool>,
+    write: impl FnOnce(&str, &[&SavedFieldDifference]) -> Result<Vec<Result<bool>>>,
 ) -> Result<()> {
     let (runtime, _replacement_gate) = match offline_receipt {
         Some(receipt) => {
@@ -6110,27 +6101,36 @@ fn apply_saved_field_writes(
             (saved.runtime.as_str(), None)
         }
     };
-    let mut applied = 0u64;
-    let (mut unsupported, mut waiting, mut why) = (Vec::new(), Vec::new(), String::new());
-    for difference in &saved.fields {
-        if difference.ambiguous {
-            unsupported.push(difference.not_taken("duplicate sibling names along its path"));
-            continue;
+    let (ambiguous, fields): (Vec<_>, Vec<_>) =
+        saved.fields.iter().partition(|field| field.ambiguous);
+    let ambiguous = ambiguous.into_iter();
+    let mut unsupported = ambiguous
+        .map(|field| field.not_taken("duplicate sibling names along its path"))
+        .collect::<Vec<_>>();
+    let (mut waiting, mut why) = (Vec::new(), String::new());
+    let mut refuse = |fields: &[&SavedFieldDifference], error: anyhow::Error| {
+        let reason = format!("{error:#}");
+        let writes = fields.iter().map(|field| field.not_taken(&reason));
+        if crate::studio::native::serializer::optional_native::<()>(Err(error)).is_ok() {
+            let fields = writes
+                .flat_map(|write| crate::editor::types::PendingImportFields::of_write(&write));
+            waiting.extend(fields);
+            why = reason;
+        } else {
+            unsupported.extend(writes);
         }
-        match write(runtime, difference) {
-            Ok(true) => applied += 1,
-            Ok(false) => {}
-            Err(error) => {
-                let reason = format!("{error:#}");
-                let write = difference.not_taken(&reason);
-                if crate::studio::native::serializer::optional_native::<()>(Err(error)).is_ok() {
-                    waiting.extend(crate::editor::types::PendingImportFields::of_write(&write));
-                    why = reason;
-                } else {
-                    unsupported.push(write);
+    };
+    let mut applied = 0;
+    match write(runtime, &fields) {
+        Ok(results) => {
+            for (field, result) in fields.iter().zip(results) {
+                match result {
+                    Ok(changed) => applied += u64::from(changed),
+                    Err(error) => refuse(&[*field], error),
                 }
             }
         }
+        Err(error) => refuse(&fields, error),
     }
     if applied > 0 {
         summary.insert("savedFieldsApplied".to_string(), json!(applied));
@@ -7939,14 +7939,16 @@ fn apply_direct_saved_field(
             EditorReviewOutcome::Skipped => return Ok(Some(skipped_editor_summary(changes))),
         }
     }
-    let written = crate::studio::automation::property_access::write_saved_field(
-        bridge,
-        &runtime,
-        &change.path_segments,
-        &change.path_ordinals,
-        name,
-        value,
-    )
+    let field = SavedFieldDifference {
+        path_segments: change.path_segments.clone(),
+        path_ordinals: change.path_ordinals.clone(),
+        class_name: change.class_name.clone(),
+        property: name.clone(),
+        value: value.clone(),
+        ambiguous: false,
+    };
+    let written = super::native_roots::write_saved_fields(bridge, &runtime, &[&field])
+        .and_then(|mut results| results.remove(0))
     .with_context(|| {
         format!(
             "{label} has no plugin API and the native property writer could not set it; set it in Studio's Properties window, or edit instances/{}.renium and push it with rbx ps instances/{}.renium -u --yes",
@@ -13954,7 +13956,7 @@ mod saved_field_review_tests {
         let saved = crate::editor::types::PushSavedFields {
             project: root.clone(),
             runtime: "previous".into(),
-            fields: vec![crate::settings::equivalence::SavedFieldDifference {
+            fields: vec![SavedFieldDifference {
                 path_segments: vec!["A".into()],
                 path_ordinals: Vec::new(),
                 property: "P".into(),
@@ -13987,9 +13989,9 @@ mod saved_field_review_tests {
             &bridge,
             &mut summary,
             Some(&receipt),
-            |runtime, field| {
-                seen.push((runtime.to_owned(), field.property.clone()));
-                Ok(true)
+            |runtime, fields| {
+                seen.push((runtime.to_owned(), fields[0].property.clone()));
+                Ok(vec![Ok(true)])
             },
         )
         .unwrap();
