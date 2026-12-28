@@ -439,7 +439,7 @@ fn take_push(
     scopes: &BTreeMap<String, [PathBuf; 2]>,
     studio: &mut Tree,
     input: &MutationInput<'_>,
-) -> Result<ProjectSnapshot> {
+) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     take_patches(studio, &input.plan.bulk_property_patches)?;
     let stage = &input.args.project.project_root;
     let selects =
@@ -1037,17 +1037,26 @@ impl<'a> Day<'a> {
         self.sent.set(false);
         let (sent, tracker) = (self.sent.clone(), self.tracker.clone());
         let proved = !self.counter.is_multiple_of(4);
+        let receipts = self.counter.is_multiple_of(2);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 sent.set(true);
-                let generated = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
+                let (generated, read) = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
                 note_studio(&tracker, &studio.borrow());
                 let mut summary = summary(false);
                 if proved {
                     let version = tracker.lock_recover().studio.len();
                     summary.insert("verifiedPushProof".into(), json!({"version": version}));
                 }
-                Ok(StagedPushResult { generated, summary })
+                if receipts {
+                    let services = scopes.keys().collect::<Vec<_>>();
+                    summary.insert("fieldVerifiedServices".into(), json!(services));
+                }
+                Ok(StagedPushResult {
+                    generated,
+                    read,
+                    summary,
+                })
             }));
         });
     }

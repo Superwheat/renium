@@ -75,7 +75,7 @@ pub(super) struct EditsPush<'a> {
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
-    pub(super) bulk_eligible: bool,
+    pub(super) bulk_stores: &'a push_flow::BulkStores,
     pub(super) args: PushEditorChangesArgs,
 }
 
@@ -874,7 +874,7 @@ impl MergedEdits {
             left,
             guard,
             link_enforcement,
-            bulk_eligible,
+            bulk_stores,
             mut args,
         } = push;
         let root = Path::new(&context.root);
@@ -882,7 +882,7 @@ impl MergedEdits {
             context,
             (&merged, [aligned, studio], &merged),
             &mut changes,
-            (link_enforcement, bulk_eligible),
+            (link_enforcement, bulk_stores),
             &mut prepared,
             &mut args,
             Some(guard),
@@ -928,6 +928,7 @@ impl MergedEdits {
         let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
         let StagedPushResult {
             mut generated,
+            read,
             mut summary,
         } = push_staged_project(
             context,
@@ -979,12 +980,12 @@ impl MergedEdits {
             .studio
             .into_iter()
             .filter(|path| !verify::only_a_folder(studio, &merged, path))
+            .chain(generated.entries.keys().cloned())
             .collect::<HashSet<_>>();
-        let written = generated.entries.keys().cloned().collect();
         let unverified = push_flow::zero_capture_verification_paths(
             context,
             &summary,
-            &written,
+            &read,
             &sent,
             None,
             None,
