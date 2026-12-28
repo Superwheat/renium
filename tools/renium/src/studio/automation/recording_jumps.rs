@@ -277,7 +277,7 @@ impl Jumps {
             };
             let (into, out) = (this.change[block], next.change[block]);
             let least = into.min(out).min(last.change[block]);
-            least > 2.0 * LEAST
+            least > LEAST
                 && differs(&next.points, &last.points, block) < 0.3 * least
                 && differs(&this.points, &earlier.points, block) < 0.3 * least
         };
@@ -587,7 +587,7 @@ mod tests {
                 15..23 if picture % 2 == 0 => 460,
                 _ => 300,
             };
-            vec![([left, 80, 20, 30], 100)]
+            vec![([left, 80, 20, 30], 87)]
         });
         assert!(
             matches!(small[..], [(15..18, Kind::Flips(20..24))]),
