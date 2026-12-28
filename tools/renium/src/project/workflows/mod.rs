@@ -3582,7 +3582,7 @@ fn agent_instructions() -> Result<Vec<u8>> {
     Ok(contents)
 }
 
-fn agent_instruction_version(contents: &str) -> Option<&str> {
+pub(crate) fn agent_instruction_version(contents: &str) -> Option<&str> {
     contents
         .lines()
         .next()?
