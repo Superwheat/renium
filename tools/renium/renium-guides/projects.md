@@ -45,7 +45,7 @@ rbx mip Workspace Lobby.Props --model car.rbxm --push
 An edit inside a linked package marks it Changed and keeps the link. Tell the user which: they are in `autoDesyncedPackages`.
 
 - `rbx pp ReplicatedStorage.SharedPackage` publishes the changes, only with the user's authorization.
-- `rbx pu PATH` throws the changes away and gets the published version.
+- `rbx pu PATH` throws the changes away and gets the published version, also of a package somebody else owns.
 - `rbx pd PATH` marks it Changed without an edit.
 - `rbx upl PATH` removes the link and keeps the contents. Open the place first, because a push of an unlink made in the files alone is refused.
 

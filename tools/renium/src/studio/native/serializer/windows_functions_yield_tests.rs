@@ -361,8 +361,8 @@ fn captured_http_yield_contract() -> Result<()> {
 fn failed_qualification_clears_reserved() {
     let mut input = crate::studio::native::serializer::functions::input(
         "HttpRbxApiService",
-        "GetAsync",
-        &[serde_json::json!("/x")],
+        "GetAsyncFullUrl",
+        &[serde_json::json!("https://apis.roblox.com/x")],
     )
     .unwrap();
     input.bytes[52..56].copy_from_slice(&2u32.to_le_bytes());

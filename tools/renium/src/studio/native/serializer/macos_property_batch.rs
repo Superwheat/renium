@@ -39,6 +39,31 @@ impl NativePropertyBatch {
         })
     }
 
+    /// A package and, as the second target, the link it holds.
+    pub(super) fn package(
+        pid: u32,
+        title: &str,
+        path: NativePropertyPath<'_>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let name = path.segments.join(".");
+        // Only this way leads to a package, so it waits for a busy Studio.
+        prepare_task_context(pid, title, timeout)?;
+        let mut batch = Self::new(pid, title, &[path], timeout)?;
+        let root = batch.targets.ends().collect::<Vec<_>>();
+        let children = batch.memory.children(&root)?.remove(0);
+        let classes = batch.memory.instance_classes(&children)?;
+        let links = children.into_iter().zip(classes);
+        let links = links.filter(|(_, class)| class == "PackageLink");
+        let [(link, _)] = links.collect::<Vec<_>>()[..] else {
+            bail!("Package root {name} has no PackageLink of its own, or several");
+        };
+        let class = (batch.memory).pointer(link.0 + batch.memory.place.class)?;
+        batch.targets.add(Some(0), link);
+        batch.classes.push(class);
+        Ok(batch)
+    }
+
     /// Reads or sets as many of the first `fields` as fit in one engine task.
     /// Once `recording` is cancelled, Studio sets back what they held.
     pub(crate) fn run_fields(

@@ -1193,7 +1193,7 @@ struct PropertyPermit
     }
 };
 struct PropertyModelContext;
-#include "renium_studio_functions.h"
+#include "renium_requests_macos.h"
 #include "renium_attribute_observation_macos.h"
 
 #include "renium_property_many.h"
@@ -1605,10 +1605,9 @@ static void ExecutePropertyCall(const std::shared_ptr<PropertyCallTask>& task)
                 renium_attribute_observation::Observation::Begin(task->observation, {p.input, p.inputSize}, p.instance,
                     reinterpret_cast<void*>(p.owner), p.parentOffset, p.ancestors[p.ancestorCount - 1], ReadMemory,
                     [](void* held) { return RetainOwner(held) ? std::shared_ptr<void>(held, ReleaseOwner) : std::shared_ptr<void>{}; });
-            else if (p.operation == 9) {
-                task->function = renium_functions::Begin(reinterpret_cast<void*>(p.instance), owner,
-                    p.input, p.inputSize, ReadMemory);
-            }
+            else if (p.operation == 9)
+                task->function = renium_functions::Request(reinterpret_cast<void*>(p.instance), owner,
+                    {p.input, p.inputSize}, task->extraInput, ReadMemory);
             else if (p.operation == 6)
             {
                 renium_history::Binding binding{};
@@ -1776,11 +1775,9 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
     }
     const auto& p = task->params;
     if (p.operation > 12 || p.inputSize > sizeof(p.input) || p.ancestorCount < 2 || p.ancestorCount > 65 ||
-        (p.operation == 7 || p.operation == 10 || p.operation == 12 ? task->extraInput.empty() : !task->extraInput.empty()) ||
+        (p.operation == 7 || p.operation == 10 || p.operation == 12 ? task->extraInput.empty() : p.operation != 9 && !task->extraInput.empty()) ||
         p.timeoutMs < 1 || p.ancestors[0] != p.instance)
         throw std::runtime_error("Invalid protected-property request");
-    if (p.operation == 9)
-        renium_functions::ValidateCallContract(p.input, p.inputSize);
     if (p.operation == 11)
         task->observation = std::make_shared<renium_attribute_observation::Observation>();
     task->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(p.timeoutMs);
@@ -1890,6 +1887,7 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(task->deadline - std::chrono::steady_clock::now());
         taskLock.unlock();
         const auto value = task->function->Wait(remaining);
+        output.push_back(task->function->httpError);
         output.insert(output.end(), value.begin(), value.end());
     }
     if (error.empty() && task->observation) {
