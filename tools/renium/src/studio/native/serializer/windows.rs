@@ -1527,6 +1527,9 @@ fn helper_path(name: &str, hash: u64) -> PathBuf {
 }
 
 fn install_helper(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Windows replaces no file that Studio has loaded, so only one writes it.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock_recover();
     if fs::read(path).ok().as_deref() == Some(bytes) {
         return Ok(());
     }
