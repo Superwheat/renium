@@ -19,6 +19,7 @@
 - **Pictures and films at any graphics level.** `--level 1` shows what a weak device draws and puts Studio's own level back, `rbx sc --levels 1,8,21` shows several side by side, and `--same-as before.png --level 1` names what differs.
 - **Pictures and films that prove nothing say so.** `looksWrong` tells when the light was still changing or the camera stood inside a part or right before one, and a film of a client also names the faults of its screen and when the player only walked on the spot. `--from` says what hides the thing from there.
 - **More faults found in pictures.** `looksWrong` also names two faces in one plane that look different and flicker, and text of the screen that hardly stands out from the world behind it.
+- **`rbx ck --types` shows what is new.** While scripts are changed and not committed, it lists only the type errors and warnings that the last commit does not have and counts the others. `--all` lists every one.
 - **Pulls that find little or nothing new.** `rbx pl` now reads only what changed right after your own edits, beside edits you have not pushed, and after more than five idle minutes too. In a 209,000-instance place on Linux it takes 0.2 s when nothing is new (was 5–6 s) and 0.6 s after one value changed in Studio (was 4.4 s).
 - **Small edits in big places.** In the same place, `rbx ps` of one script takes 0.1 s (was 0.3 s), `rbx ps` after editing one or twelve scripts 0.5 s (was 1.1–1.2 s), `rbx se --push` 0.2 s (was 0.3 s), and `rbx bs`, `rbx ba`, `rbx mv`, or `rbx br` with `--push` 0.6–0.9 s (was 0.8–1.3 s).
 - **Pushes by name.** After `rbx ps` of a new script, of a folder in which only some scripts changed, or of a file without changes, the next `rbx ps` or `rbx pl` no longer reads the whole place.
@@ -43,6 +44,7 @@
 
 ### Bug fixes
 
+- **A value of a class changed before.** After `rbx bs … -p ClassName=ScrollingFrame` without `--push`, `rbx bs` or `rbx ba` with `--push` and a property only the new class has failed with "is not a property of Frame". Studio now gets the new class along with it.
 - **False alarms in `looksWrong` and `soundsWrong`.** Icons from an icon font were judged as words, buttons that only catch clicks across the whole screen counted as lying under Roblox's top bar, and a sound counted as late from 0.1 s on. None of these is named any more.
 - **Recordings that nobody ended.** One that ran out no longer blocks the next `rbx rs` in the same Studio, whose answer names its file. While one still runs, the refusal says from which project and since when, and what ends it.
 - **Films with `--size` leave the graphics level alone.** After `rbx rs --size`, a Studio on automatic graphics stayed at a raised level. It is on automatic again.
