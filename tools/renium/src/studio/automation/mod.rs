@@ -8689,6 +8689,8 @@ pub(crate) fn stop_play_session(
     let deadline = Instant::now() + STOP_TIMEOUT;
     let mut state = PlayState::read(bridge, edit_runtime_id, None)?;
     let session_device = state.status["sessionDevice"].clone();
+    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    let session = engine.ok().and_then(crate::studio::headless::of);
     let own_processes = state.status["mode"] == "multi";
     let mut ask_runtimes = state.is_running();
     let mut ask_edit = ask_runtimes
@@ -8766,7 +8768,7 @@ pub(crate) fn stop_play_session(
                     Some(error) => format!("{error:#}"),
                     None => {
                         let closing =
-                            crate::studio::diagnosis::closing(connected.iter().copied(), began);
+                            crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
                         stop_waited_for(&closing.waits, !connected.is_empty(), began)
                     }
                 };
@@ -8778,7 +8780,7 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
-    let mut closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let mut closing = crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
     let launch = launch_nonce.unwrap_or_default();
     play_news::drop_told(edit_runtime_id, &launch, &mut closing.errors);
     if let Some(silent) = frozen {
@@ -8806,8 +8808,7 @@ pub(crate) fn stop_play_session(
     }
     let closed =
         close_leftover_test_processes(bridge, edit_runtime_id, Duration::from_secs(5), wait);
-    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
-    if let Some(session) = engine.ok().and_then(crate::studio::headless::of) {
+    if let Some(session) = session {
         while session.in_test() == Some(true) && Instant::now() < deadline {
             wait(PLAY_POLL);
         }
