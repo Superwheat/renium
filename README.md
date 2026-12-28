@@ -14,6 +14,8 @@ _Your AI agent can do everything in Studio, even what Studio MCP can’t: protec
 
 **88% faster** and **2.5× more token efficient** than the default Roblox Studio MCP, and **40% faster** and **1.3× more token efficient** than [robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
+Already on Rojo? Keep `default.project.json` and [switch in one line](#switching-from-rojo).
+
 [![GitHub Release](https://github.com/Superwheat/renium/raw/badges/release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/raw/badges/canary.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](.github/assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
 
 ---
@@ -169,6 +171,26 @@ Scripts remain plain `.luau` files, while compressed stores hold the rest of the
 Live sync timings: November 2026 (Renium 0.6.18, Argon 2.0.29, Rojo 7.7.1). Size: 202,552-instance place (Renium 0.7.7, Rojo 7.8.1; Argon 2.0.29 in November 2026). Offline: December 2026, 208,921-instance public place on MacBook Pro M1 Pro. Studio MCP and robloxstudio-mcp 3.7.0: Studio 0.751 on Linux under Wine, December 2026 (Windows/macOS, Studio MCP video, and robloxstudio-mcp's 8-player limit from their docs; robloxstudio-mcp's multiplayer start finished in 1 of 3 tries under Wine, and adding/removing players was not proven).
 
 ---
+
+## Switching from Rojo
+
+From 0.7.9, Renium runs directly inside a Rojo project. Run `rbx init` in the folder to write one short `renium.project.jsonc` pointing at `default.project.json`, so both tools read the same tree and teammates can stay on Rojo (run `rbx ir --apply` when the team leaves Rojo for good). Or put one line in `rokit.toml` or `aftman.toml` so scripts, tasks, and GitHub workflows calling `rojo` run Renium instead:
+
+```toml
+[tools]
+rojo = "Superwheat/renium@0.7.9"
+```
+
+- **Rojo's commands work:** `init --kind`, `serve`, `build`, `sourcemap`, `syncback`, `upload`, `fmt-project`, and `plugin install`, with no port to enter (the plugin connects on its own). Tested with Rokit and Aftman on Linux; mise also installs Renium.
+- **Two-way sync into Rojo's files:** edits in Studio write back to scripts, `.meta.json`, `.model.json`, `.rbxm`, `.rbxmx`, `.txt`, `.csv`, and project-file values in Rojo's own formats, so Rojo still builds the project afterwards. What only Renium can hold stays in `instances/`, which Rojo ignores.
+- **Checked against Rojo 7.6.1:** across 50 project files from 25 public projects, wherever Rojo builds, Renium builds the same instances (plus `Lighting` and `TextChatService`; one project with linked package folders is still being checked). On every place project Rojo builds, pulling back unchanged changes no file, editing every script pulls each into its own file (688 of 688 in the largest), and Rojo builds it again.
+- **Speed (Linux, release median):** `NevermoreEngine` builds in **0.29 s** (Rojo **0.43 s**) with a **0.24 s** sourcemap (Rojo **0.40 s**). On a small project, Rojo is currently faster (**0.05 s** vs **0.15 s** for a build).
+- **Follow changes in Git and PRs:** Git stores Renium's stores as readable text diffs, and `rbx vci --github` adds a pull-request workflow summarizing changed scripts, instances, and values.
+- **Safe in Team Create:** respects the lock Rojo's plugin holds and holds it too, so both do not sync into one place at once.
+- **Quiet by default:** agent guides (`AGENTS.md`, `CLAUDE.md`, `RENIUM.md`) are written only where a coding agent runs or is installed.
+- **Limits:** `rbx upload` needs an Open Cloud key (no login-cookie upload); Foreman does not find Renium's release files; modules Rojo builds from `.toml` and `.json` files do not take edits back on pull (the pull names them).
+
+See the [Rojo guide](tools/renium/renium-guides/rojo.md) for the full command map.
 
 ## What Renium handles
 

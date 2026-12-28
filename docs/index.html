@@ -154,6 +154,12 @@
     .bar b { float: right; font: 15px var(--mono); line-height: 1.5 }
     .bar::after { width: var(--width, 100%); content: ""; display: block; background: currentColor; height: 10px; margin-top: 9px; border-radius: 2px; transform: scaleX(var(--grow, 1)); transform-origin: left }
     .bar + .bar { color: var(--renium); margin-top: 16px }
+    .points { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--rule) }
+    .points li { padding: 12px 0; border-bottom: 1px solid var(--rule); font-size: 14px; color: var(--text) }
+    .points strong { display: block; color: var(--ink); font-weight: 550; margin-bottom: 2px }
+    .points code, #rojo p code, #rojo small code { font: .92em var(--mono); color: var(--ink) }
+    .rojo-note { margin-top: 16px; max-width: 44ch }
+    .rojo-cmd { display: inline-block; margin-top: 18px; padding: 10px 14px; border: 1px solid var(--rule); border-radius: 8px; font: 13.5px var(--mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere }
     footer { padding-bottom: 40px }
     a { transition: color .2s ease, opacity .2s ease, background-size .3s cubic-bezier(.2, .7, .2, 1), text-underline-offset .2s ease }
     .heading a:hover { color: var(--ink); text-underline-offset: 6px }
@@ -244,6 +250,7 @@
       <p>
         <span>Keep your whole Roblox place in local files and Git.</span>
         <span>Your AI agent can do everything in Studio, even edit protected properties.</span>
+        <span>Already on Rojo? Keep <code>default.project.json</code> and switch in one line.</span>
       </p>
       <a class="download" href="https://github.com/Superwheat/renium/releases/latest">Download Renium</a>
     </div>
@@ -364,6 +371,28 @@
           <div class="bar">Import .rbxl<b>1.21 s</b></div>
           <div class="bar" style="--width: 66%">Build .rbxl<b>0.80 s</b></div>
         </figure>
+      </div>
+    </section>
+    <section id="rojo">
+      <div class="heading">
+        <h2>Coming from Rojo</h2>
+        <a href="https://github.com/Superwheat/renium/blob/main/tools/renium/renium-guides/rojo.md">Rojo guide</a>
+      </div>
+      <div class="pair sync">
+        <div>
+          <div class="metric"><strong class="leading-one">1</strong> line in rokit.toml or aftman.toml</div>
+          <code class="rojo-cmd">rojo = "Superwheat/renium@0.7.9"</code>
+          <p class="rojo-note">Scripts, tasks, and GitHub workflows calling <code>rojo</code> run Renium instead (tested with Rokit and Aftman on Linux; mise works too). Or run <code>rbx init</code> in a Rojo folder to add one short <code>renium.project.jsonc</code> pointing at <code>default.project.json</code> so teammates can stay on Rojo. Run <code>rbx ir --apply</code> when leaving Rojo for good.</p>
+          <small>Rojo’s commands work (<code>init --kind</code>, <code>serve</code>, <code>build</code>, <code>sourcemap</code>, <code>syncback</code>, <code>upload</code>, <code>fmt-project</code>, <code>plugin install</code>) with no port to enter. Agent guides are written only where a coding agent runs or is installed.</small>
+        </div>
+        <ul class="points">
+          <li><strong>Two-way sync in Rojo’s formats</strong>Edits in Studio pull back to scripts, <code>.meta.json</code>, <code>.model.json</code>, <code>.rbxm</code>, <code>.rbxmx</code>, <code>.txt</code>, <code>.csv</code>, and project values, so Rojo still builds the project. Renium-only data stays in <code>instances/</code>, which Rojo ignores.</li>
+          <li><strong>Checked across 25 public projects</strong>Across 50 project files, wherever Rojo 7.6.1 builds, Renium builds the same instances plus <code>Lighting</code> and <code>TextChatService</code> (one project with linked package folders is still being checked). Every built place pulled back unchanged, every script edit landed in its own file (688 of 688 in the largest), and Rojo built it again.</li>
+          <li><strong>Faster on large projects</strong>Linux release median: <code>NevermoreEngine</code> builds in 0.29 s (Rojo 0.43 s) with a 0.24 s sourcemap (Rojo 0.40 s). On a small project, Rojo is currently faster (0.05 s vs 0.15 s).</li>
+          <li><strong>Follow game changes in Git &amp; PRs</strong>Git stores Renium’s stores as readable text diffs, and <code>rbx vci --github</code> adds a PR workflow summarizing changed scripts, instances, and values.</li>
+          <li><strong>Team Create lock sharing</strong>Respects the lock held by Rojo’s plugin and holds it too, so both do not sync into the same place at once.</li>
+          <li><strong>Limits to know</strong><code>rbx upload</code> requires an Open Cloud key (no login-cookie upload); Foreman does not find Renium’s release files; modules made from <code>.toml</code> and <code>.json</code> files do not pull edits back (the pull names them).</li>
+        </ul>
       </div>
     </section>
   </main>
