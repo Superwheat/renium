@@ -1201,6 +1201,57 @@ fn a_folder_can_stand_in_two_places_of_a_rojo_project() {
 }
 
 #[test]
+fn a_rojo_project_builds_no_more_than_its_tree_names() {
+    let fx = empty_folder("rojo-named");
+    write_files(
+        &fx,
+        &[
+            (
+                "default.project.json",
+                r#"{"name": "Lib", "tree": {"$className": "Folder", "Inner": {"$path": "src/inner"}}}"#,
+            ),
+            (
+                "test.project.json",
+                r#"{"name": "test", "tree": {"$className": "DataModel",
+                    "ReplicatedStorage": {"Lib": {"$path": "."}},
+                    "ServerStorage": {"$path": "stored"}
+                }}"#,
+            ),
+            ("src/inner/A.luau", "return 'inner'\n"),
+            ("src/Beside.luau", "return 'beside'\n"),
+            ("src/Packages/Dep.luau", "return 'dep'\n"),
+            ("stored/Held.txt", "held"),
+            ("stored/Held.meta.json", r#"{"attributes": {"Kept": true}}"#),
+            ("stored/Lone.meta.json", r#"{"className": "ScreenGui"}"#),
+        ],
+    );
+    let project = fx.path("test.project.json");
+    let place = fx.path("named.rbxlx");
+    fx.json(&["bep", "--project", &project, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let named = |name: &str| {
+        text.matches(&format!("<string name=\"Name\">{name}</string>"))
+            .count()
+    };
+    assert_eq!(
+        [
+            "Lib", "Inner", "A", "Held", "Beside", "Dep", "Packages", "Lone"
+        ]
+        .map(named),
+        [1, 1, 1, 1, 0, 0, 0, 0],
+        "{text}"
+    );
+    assert!(text.contains("AttributesSerialize"), "{text}");
+    let checked = fx.json(&["pv", "--project", &project]).ok();
+    let warning = checked["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("stored/Lone.meta.json; add it beside the file.")
+            && !warning.contains("src/inner"),
+        "{checked}"
+    );
+}
+
+#[test]
 fn a_converted_rojo_project_builds_what_rojo_builds() {
     let fx = empty_folder("rojo-same");
     write_files(

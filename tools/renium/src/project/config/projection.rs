@@ -2944,6 +2944,12 @@ pub(super) fn is_metadata_sidecar(path: &Path) -> bool {
         .is_some_and(|name| metadata_sidecar_stem(name).is_some())
 }
 
+/// Whether a sidecar describes the folder it stands in.
+fn names_its_folder(sidecar: &Path) -> bool {
+    let name = sidecar.file_name().and_then(OsStr::to_str);
+    name.and_then(metadata_sidecar_stem) == Some("init")
+}
+
 fn metadata_sidecar_stem(name: &str) -> Option<&str> {
     [".meta.jsonc", ".meta.json"].iter().find_map(|suffix| {
         name.get(name.len().checked_sub(suffix.len())?..)
@@ -3223,7 +3229,10 @@ fn create_folders(folders: HashSet<PathBuf>) -> Result<()> {
 /// beside it once a name among them says where Roblox runs it.
 pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> {
     let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
-    let claims = projection_source_owner_paths(loaded);
+    let mut claims = projection_source_owner_paths(loaded);
+    // What a library maps for itself is built too.
+    let mapped = super::project_target_source_mappings(loaded, false)?;
+    claims.extend(mapped.iter().map(|mapping| absolute_path(&mapping.source)));
     let usual = rojo_default_sync_rules();
     let mut left = Vec::new();
     let mut builds = !claims.is_empty();
@@ -3243,7 +3252,7 @@ pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> 
             let is_service = path.is_dir()
                 && match in_source_root {
                     true => crate::project::storage::holds_service(&path),
-                    false => crate::rbx::model::is_service_class(&name),
+                    false => crate::project::storage::names_a_service(&name),
                 };
             builds |= is_service && in_source_root;
             let of_wally = ["Packages", "ServerPackages", "DevPackages"].contains(&&*name)
@@ -3284,7 +3293,7 @@ pub fn sources_without_a_service(loaded: &LoadedProject) -> Result<Vec<String>> 
             let mut position = 0;
             left.retain(|name| {
                 position += 1;
-                position <= beside || crate::rbx::model::is_service_class(name)
+                position <= beside || crate::project::storage::names_a_service(name)
             });
         }
         builds |= !left.is_empty();
@@ -3319,7 +3328,7 @@ fn named_place(path: &Path) -> Option<&'static str> {
 /// else that of the scripts in it, else where both sides reach it.
 fn usual_target(source: &Path) -> Option<Vec<String>> {
     let name = source.file_name()?.to_str()?;
-    if source.is_dir() && crate::rbx::model::is_service_class(name) {
+    if source.is_dir() && crate::project::storage::names_a_service(name) {
         return Some(vec![name.to_string()]);
     }
     if container_class("StarterPlayer", name) != "Folder" {
@@ -3463,9 +3472,13 @@ fn orphans_note(loaded: &LoadedProject, stage: &ProjectionStage) -> Option<Strin
         .orphans()
         .map(|path| exact_path_key(path.strip_prefix(&loaded.root).unwrap_or(path)))
         .collect::<Vec<_>>();
+    let other_way = match loaded.shares_with_rojo() {
+        true => "",
+        false => ", or set $className in the file to create one",
+    };
     (!orphans.is_empty()).then(|| {
         format!(
-            "No instance has the name of {}; add it beside the file, or set $className in the file to create one.",
+            "No instance has the name of {}; add it beside the file{other_way}.",
             few(&orphans)
         )
     })
@@ -3769,6 +3782,15 @@ fn apply_metadata_sidecar(
     let mut ordinals = active_target_ordinals(&target);
     ordinals.resize(target.len(), 1);
     with_target_parts(&target, &ordinals, |target| {
+        // Rojo makes no instance of such a file alone, only of a folder's own.
+        if loaded.shares_with_rojo()
+            && target.len() > 1
+            && !names_its_folder(source)
+            && stage_target_class(stage, target)?.is_none()
+        {
+            note_stage(|record| record.orphans.push(source.to_path_buf()));
+            return Ok(());
+        }
         stage_metadata_of(stage, source, target, &metadata)
     })
 }

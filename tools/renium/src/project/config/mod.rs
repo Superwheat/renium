@@ -378,6 +378,9 @@ pub struct ReniumProject {
     pub settings: Value,
 }
 
+/// The source root of a project whose tree maps the usual one, or has none.
+const SOURCES_APART: &str = "services";
+
 impl ReniumProject {
     /// A Rojo project with what this one, which goes by it, says beside it.
     fn on_top_of(self, rojo: Self) -> Self {
@@ -514,7 +517,7 @@ impl ReniumProject {
             .any(|path| covers(&path))
             || self.mounts.iter().any(|mount| covers(&mount.source))
         {
-            self.source_root = PathBuf::from("services");
+            self.source_root = PathBuf::from(SOURCES_APART);
         }
     }
 }
@@ -3492,6 +3495,7 @@ struct AskedProject {
     start: Option<PathBuf>,
     place: Option<String>,
     named_root: Option<PathBuf>,
+    chosen: Option<PathBuf>,
 }
 
 pub fn try_load_project(
@@ -3503,6 +3507,7 @@ pub fn try_load_project(
         start: start.map(Path::to_path_buf),
         place: crate::app::context::place_selector(),
         named_root: crate::app::context::named_root(),
+        chosen: crate::app::context::project_override(),
     };
     let stands = |held: &Option<LoadedProject>| {
         held.as_ref()
@@ -3623,7 +3628,7 @@ pub(crate) fn maps_project(outer: &LoadedProject, path: &Path) -> bool {
     let inside = path.strip_prefix(source).ok();
     let service = inside.and_then(|inside| inside.iter().next()?.to_str());
     (projection::source_paths(outer).iter()).any(|source| path.starts_with(source))
-        || service.is_some_and(crate::rbx::model::is_service_class)
+        || service.is_some_and(super::storage::names_a_service)
 }
 
 /// Whether a project in a folder around the one of the project file at `path`
@@ -3829,8 +3834,13 @@ fn try_resolve_project_path_for_place(
             && ((is_file || *folder != *start_dir) && super::storage::is_mapped_library(found)
                 || is_a_file_there() && is_mapped_from_around(found))
     };
+    let chosen = project.as_ref().filter(|project| project.is_file());
     let mut current = start_dir.clone();
     loop {
+        // The file a command names goes before the usual one beside it.
+        if let Some(chosen) = chosen.filter(|chosen| chosen.parent() == Some(&*real(&current))) {
+            return Ok(chosen.file_name().map(|name| current.join(name)));
+        }
         let found = project_file_in(&current, &start_dir, place, user_stands_here)?
             .filter(|found| !of_library(found, &current));
         if found.is_some()
@@ -4393,8 +4403,15 @@ fn convert_rojo_game(path: &Path, value: Value) -> Result<ReniumProject> {
     Ok(project)
 }
 
+/// A Rojo project that another one maps. Where its tree has no `$path` of its
+/// own it takes no more than its nodes name.
 fn convert_rojo_instance(path: &Path, value: Value) -> Result<ReniumProject> {
-    convert_rojo_value(path, &rojo_project_value(value)?)
+    let value = rojo_project_value(value)?;
+    let mut project = convert_rojo_value(path, &value)?;
+    if value["tree"].get("$path").is_none() {
+        project.source_root = PathBuf::from(SOURCES_APART);
+    }
+    Ok(project)
 }
 
 fn folder_name(folder: Option<&Path>) -> String {
@@ -4433,7 +4450,6 @@ fn convert_rojo_value(path: &Path, value: &Value) -> Result<ReniumProject> {
             .map(str::to_string),
         ..ReniumProject::default()
     };
-    let root = path.parent().unwrap_or_else(|| Path::new("."));
     if let Some((source_root, optional)) = rojo_path(tree_value) {
         project.source_root = PathBuf::from(source_root);
         project.optional_root = optional;
@@ -4444,7 +4460,7 @@ fn convert_rojo_value(path: &Path, value: &Value) -> Result<ReniumProject> {
             continue;
         }
         let target = std::slice::from_ref(name);
-        if let Some(converted) = convert_rojo_node(root, target, node, &mut project)? {
+        if let Some(converted) = convert_rojo_node(path, target, node, &mut project)? {
             project.tree.insert(name.clone(), converted);
         }
     }
@@ -4579,7 +4595,7 @@ fn convert_rojo_node_fields(
 /// The tree node of a Rojo node, or none for one that is only a file mapped as
 /// a mount or an adapter.
 fn convert_rojo_node(
-    root: &Path,
+    project_file: &Path,
     segments: &[String],
     value: &Value,
     project: &mut ReniumProject,
@@ -4600,7 +4616,15 @@ fn convert_rojo_node(
     }
     let mut mapped_apart = false;
     if let Some((path, optional)) = rojo_path(node) {
-        let source = PathBuf::from(path);
+        let root = project_file.parent().unwrap_or_else(|| Path::new("."));
+        let mut source = PathBuf::from(path);
+        // The folder of the project itself is what its other project file says.
+        if absolute_path(&root.join(&source)) == absolute_path(root)
+            && let Some(default) = default_project_in(root)
+            && default.file_name() != project_file.file_name()
+        {
+            source = PathBuf::from(default.file_name().unwrap_or_default());
+        }
         let file = root.join(&source);
         // One that is missing takes nothing from an instance whose class is
         // told without it.
@@ -4654,7 +4678,7 @@ fn convert_rojo_node(
         }
         let mut child_segments = segments.to_vec();
         child_segments.push(name.clone());
-        if let Some(child) = convert_rojo_node(root, &child_segments, child, project)? {
+        if let Some(child) = convert_rojo_node(project_file, &child_segments, child, project)? {
             converted
                 .children
                 .insert(name.clone(), serde_json::to_value(child)?);

@@ -526,11 +526,17 @@ pub(crate) fn service_store(folder: &Path) -> PathBuf {
     }
 }
 
+/// Whether a folder by its name alone stands for a service. `Packages` is one
+/// too, but a folder of that name holds what a package manager installs.
+pub(crate) fn names_a_service(folder: &str) -> bool {
+    folder != "Packages" && is_service_class(folder)
+}
+
 /// Whether a folder of the source root stands for a service.
 pub(crate) fn holds_service(folder: &Path) -> bool {
     let name = folder.file_name();
     service_store(folder).is_file()
-        || (name.and_then(|name| name.to_str())).is_some_and(is_service_class)
+        || (name.and_then(|name| name.to_str())).is_some_and(names_a_service)
 }
 
 /// Include services with instance data but no script directory (also after clone).
@@ -551,7 +557,7 @@ pub(crate) fn service_directories(source: &Path) -> Result<Vec<PathBuf>> {
             let entry = entry?;
             let name = entry.file_name();
             let holds_service = || match instances {
-                Some(_) => name.to_str().is_some_and(is_service_class),
+                Some(_) => name.to_str().is_some_and(names_a_service),
                 None => holds_service(&entry.path()),
             };
             if !services.contains(&name) && entry.file_type()?.is_dir() && holds_service() {
