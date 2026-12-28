@@ -4585,7 +4585,7 @@ fn config_scope_root(root: &Path, marker: &str) -> PathBuf {
     canonical_path(&root).unwrap_or(root)
 }
 
-fn find_ancestor_with(root: &Path, marker: &str) -> Option<PathBuf> {
+pub(crate) fn find_ancestor_with(root: &Path, marker: &str) -> Option<PathBuf> {
     let mut current = absolute_path(root);
     loop {
         if current.join(marker).exists() {

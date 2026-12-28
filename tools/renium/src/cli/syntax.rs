@@ -16,6 +16,7 @@ use crate::automation::luau_types::{Analysis, LastCommit};
 use crate::automation::requires::{astray_sources, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
+use crate::system::files::canonical_path;
 use crate::system::tools::child_command;
 
 #[derive(Args)]
@@ -97,9 +98,7 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         let analysis = Analysis::of(&loaded, &files, args.strict)?;
         let is_changed = || match named.is_empty() {
             true => whole_project.is_none(),
-            false => {
-                matches!(changed_luau_files(&loaded.root), Ok(Some(files)) if !files.is_empty())
-            }
+            false => changed_luau_files(&loaded.root).is_some_and(|files| !files.is_empty()),
         };
         let last = (!args.all && analysis.is_long() && is_changed())
             .then(|| LastCommit::of(&loaded, args.strict));
@@ -229,24 +228,16 @@ fn changed_luau_files_or_every(
             Ok(every)
         });
         let changed = changed_luau_files(&scope);
-        let needed = matches!(&changed, Ok(files) if files.as_ref().is_none_or(Vec::is_empty));
+        let needed = changed.as_ref().is_none_or(Vec::is_empty);
         left.store(!needed, Ordering::Relaxed);
         drop(looks);
         let every = every.join().expect("the scripts are checked");
-        Ok((changed?, every))
+        Ok((changed, every))
     })
 }
 
-fn changed_luau_files(scope: &Path) -> Result<Option<Vec<PathBuf>>> {
-    let git = |args: &[&str]| {
-        child_command("git")
-            .args(args)
-            .current_dir(scope)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| output.stdout)
-    };
+fn changed_luau_files(scope: &Path) -> Option<Vec<PathBuf>> {
+    let top = config::find_ancestor_with(&canonical_path(scope).ok()?, ".git")?;
     let status = [
         "status",
         "--porcelain",
@@ -255,17 +246,12 @@ fn changed_luau_files(scope: &Path) -> Result<Option<Vec<PathBuf>>> {
         "--",
         ".",
     ];
-    let (top, listing) = std::thread::scope(|scope| {
-        let listing = scope.spawn(|| git(&status));
-        let top = git(&["rev-parse", "--show-toplevel"]);
-        (top, listing.join().unwrap_or_default())
-    });
-    let Some(top) = top else {
-        return Ok(None);
-    };
-    let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
-    let listing = listing.context("git status failed; pass the files or folders to check")?;
-    Ok(Some(changed_luau_paths(&listing, &top)))
+    let looked = child_command("git")
+        .args(status)
+        .current_dir(scope)
+        .output();
+    let looked = looked.ok().filter(|looked| looked.status.success())?;
+    Some(changed_luau_paths(&looked.stdout, &top))
 }
 
 /// Every Luau file of a project, in the order of their paths.
