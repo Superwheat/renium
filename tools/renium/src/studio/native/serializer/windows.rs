@@ -13,6 +13,7 @@ mod task_abi;
 #[path = "windows_task_context.rs"]
 mod task_context;
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use task_context::*;
 #[path = "windows_capture_roots.rs"]
@@ -1054,9 +1055,6 @@ fn expected_data_model_names(title: &str) -> Vec<String> {
     values
 }
 
-/// Whether these are the services of a place. Studio's own DataModel, in which
-/// its dialogs run, has most of them, but no ServerScriptService, and none of
-/// Lighting in a Studio without a window.
 fn root_classes(
     memory: &ProcessMemory,
     roots: &[SharedEntry],
@@ -1070,6 +1068,8 @@ fn root_classes(
         .collect()
 }
 
+/// Whether these are the services of a place. Studio's own DataModel, in which
+/// its dialogs run, has most of them, but no ServerStorage.
 fn has_required_data_model_roots(classes: &HashMap<usize, String>) -> bool {
     [
         "Workspace",
@@ -1077,9 +1077,26 @@ fn has_required_data_model_roots(classes: &HashMap<usize, String>) -> bool {
         "MaterialService",
         "Lighting",
         "ServerScriptService",
+        "ServerStorage",
     ]
     .iter()
     .all(|required| classes.values().any(|class| class == required))
+}
+
+/// How much tells that this is a client of a running test, which has the name
+/// of the edited place too. A shared session also has a client in its edited
+/// place, but its players have no scripts there.
+fn signs_of_a_test(memory: &ProcessMemory, model: &ActiveDataModel) -> usize {
+    let below = |parent: SharedEntry| {
+        read_children(memory, parent.instance, model.layout).unwrap_or_default()
+    };
+    let plays = (service_roots(memory, model, "Players").into_iter())
+        .flat_map(below)
+        .flat_map(below)
+        .filter_map(|child| read_instance_class(memory, child.instance, model.layout))
+        .any(|class| class == "PlayerScripts");
+    let connected = model.classes.values().any(|class| class == "NetworkClient");
+    usize::from(connected) + usize::from(plays)
 }
 
 fn discover_instance_layout(
@@ -1160,25 +1177,21 @@ fn discover_instance_layout(
     candidates
 }
 
-/// What Studio's data section points to outside of Studio's program, each with
-/// what the word beside it does: the owner, where that is a shared pointer.
+/// What Studio's data section points to outside of Studio's program.
 fn data_pointers(
     memory: &ProcessMemory,
     module: &ModuleEntry,
     data: PeSection,
-) -> Result<Vec<(usize, Option<usize>)>> {
+) -> Result<Vec<usize>> {
     let bytes = memory
         .read_vec(module.base + data.virtual_address, data.virtual_size)
         .context("Could not read Studio's data section")?;
     let (words, _) = bytes.as_chunks();
     let image = module.base..module.base + module.size;
-    let pointers = (words.iter())
+    Ok((words.iter())
         .map(|word| u64::from_le_bytes(*word) as usize)
-        .map(|word| Some(word).filter(|word| likely_pointer(*word) && !image.contains(word)))
-        .chain([None])
-        .collect::<Vec<_>>();
-    let pairs = pointers.windows(2);
-    Ok(pairs.filter_map(|pair| Some((pair[0]?, pair[1]))).collect())
+        .filter(|word| likely_pointer(*word) && !image.contains(word))
+        .collect())
 }
 
 fn is_data_model_pointer(
@@ -1196,6 +1209,19 @@ fn is_data_model_pointer(
         == Some(".?AVDataModel@RBX@@")
 }
 
+/// The owner that a DataModel names itself. Studio's data section names it only
+/// for some of the open ones.
+fn data_model_owner(
+    memory: &ProcessMemory,
+    module: &ModuleEntry,
+    outer: usize,
+    layout: InstanceLayout,
+) -> Option<usize> {
+    let instance = outer.checked_add(layout.data_model_instance)?;
+    let owner = memory.read_u64(instance + layout.self_pointer + 8).ok()? as usize;
+    valid_owner(memory, owner, module.base, module.size).then_some(owner)
+}
+
 fn find_active_data_model(
     memory: &ProcessMemory,
     module: &ModuleEntry,
@@ -1203,53 +1229,69 @@ fn find_active_data_model(
     title: &str,
     required_path: Option<&[String]>,
 ) -> Result<ActiveDataModel> {
-    let mut references: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
-    for (outer, owner) in data_pointers(memory, module, layout.data)? {
-        references.entry(outer).or_default().push(owner);
+    let _profile = crate::app::profile::span("native search for the open place");
+    let pointers = data_pointers(memory, module, layout.data)?;
+    let mut mentions: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (at, outer) in pointers.iter().enumerate() {
+        mentions.entry(*outer).or_default().push(at);
     }
     let expected_vtable = layout.data_model_vtable.map(|rva| module.base + rva);
     let expected_names = expected_data_model_names(title);
     let mut candidates = Vec::new();
-    for (outer, owners) in references
-        .into_iter()
-        .filter(|(_, owners)| required_path.is_some() || owners.len() >= 2)
-    {
-        let mut owned = owners.iter().flatten().copied().peekable();
-        if owned.peek().is_none() || !is_data_model_pointer(memory, module, expected_vtable, outer)
-        {
-            continue;
-        }
-        let owner = owned.find(|owner| valid_owner(memory, *owner, module.base, module.size));
-        let Some(owner) = owner else {
-            continue;
-        };
-        for (layout, name, roots) in discover_instance_layout(memory, module, outer) {
-            let classes = root_classes(memory, &roots, layout);
-            if !has_required_data_model_roots(&classes) {
-                continue;
-            }
-            let model = ActiveDataModel {
-                outer,
-                owner,
-                roots,
-                classes: classes.into(),
-                layout,
-            };
-            if required_path
-                .is_some_and(|path| properties::resolve_path(memory, &model, path, &[]).is_err())
+    let mut seen = HashSet::new();
+    // While a test runs, Studio points mostly to its client and only once to the
+    // edited place.
+    for once in [false, true] {
+        let named = mentions.iter().filter(|(_, at)| (at.len() < 2) == once);
+        let mut next = named.map(|(outer, _)| *outer).collect::<Vec<_>>();
+        while let Some(outer) = next.pop() {
+            if !seen.insert(outer) || !is_data_model_pointer(memory, module, expected_vtable, outer)
             {
                 continue;
             }
-            let exact_name = expected_names
-                .iter()
-                .any(|expected| expected.eq_ignore_ascii_case(&name));
-            let score = usize::from(exact_name) * 1000
-                + usize::from(!name.eq_ignore_ascii_case("Game")) * 100
-                + owners.len().min(20);
-            candidates.push((score, name, model));
+            // Studio keeps its open places in a row.
+            let beside = (mentions[&outer].iter()).flat_map(|at| [at + 1, at.wrapping_sub(1)]);
+            next.extend(beside.filter_map(|at| pointers.get(at)));
+            for (layout, name, roots) in discover_instance_layout(memory, module, outer) {
+                let Some(owner) = data_model_owner(memory, module, outer, layout) else {
+                    continue;
+                };
+                let classes = root_classes(memory, &roots, layout);
+                if !has_required_data_model_roots(&classes) {
+                    continue;
+                }
+                let model = ActiveDataModel {
+                    outer,
+                    owner,
+                    roots,
+                    classes: classes.into(),
+                    layout,
+                };
+                if required_path.is_some_and(|path| {
+                    properties::resolve_path(memory, &model, path, &[]).is_err()
+                }) {
+                    continue;
+                }
+                let exact_name = expected_names
+                    .iter()
+                    .any(|expected| expected.eq_ignore_ascii_case(&name));
+                let score = (
+                    exact_name,
+                    !name.eq_ignore_ascii_case("Game"),
+                    Reverse(signs_of_a_test(memory, &model)),
+                    mentions[&outer].len(),
+                );
+                candidates.push((score, name, model));
+            }
+        }
+        let best = candidates.iter().map(|(score, ..)| *score).max();
+        if required_path.is_none()
+            && best.is_some_and(|(_, named, Reverse(signs), _)| named && signs == 0)
+        {
+            break;
         }
     }
-    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    candidates.sort_by_key(|candidate| Reverse(candidate.0));
     if required_path.is_some() {
         anyhow::ensure!(
             candidates.len() == 1,
