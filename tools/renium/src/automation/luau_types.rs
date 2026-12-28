@@ -1454,16 +1454,16 @@ mod tests {
 
     #[test]
     fn what_the_last_commit_tells_too_is_not_new() {
-        let known = |told: &str| {
+        fn known(told: &str) -> Known {
             let mut parts = told.split('|').map(str::to_string);
             let mut part = || parts.next().unwrap();
             (part(), part(), part())
-        };
-        let new = |now: &[&str], then: &[&str]| {
+        }
+        fn new<'a>(now: &[&'a str], then: &[&str]) -> Vec<&'a str> {
             let then = then.iter().map(|told| known(told)).collect::<Vec<_>>();
             let new = new_since(now.iter().map(|told| known(told)).collect(), &then);
-            new.into_iter().map(|at| now[at]).collect::<Vec<_>>()
-        };
+            new.into_iter().map(|at| now[at]).collect()
+        }
         let then = ["A|no number|f(x)", "A|no number|g(x)", "B|no key|t.a"];
         assert_eq!(new(&then, &then), [""; 0]);
         // One line more has the same error.
