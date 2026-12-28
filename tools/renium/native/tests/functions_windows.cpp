@@ -405,9 +405,6 @@ struct Receiver {
     int lastKey = 0;
     int lastState = 0;
     float lastAxes[3]{};
-    __declspec(noinline) std::string Documentation(std::string name) {
-        return "https://developer.roblox.com/" + name;
-    }
     __declspec(noinline) void GamepadConnect(int deviceId) {
         lastDevice = deviceId;
     }
@@ -541,44 +538,37 @@ int main(int argc, char** argv) {
     if (!package_flag_confirmation()) return 3;
     Receiver receiver;
     const auto identity = receiver.identity;
-    auto member = &Receiver::Documentation;
+    auto member = &Receiver::GamepadConnect;
     std::uint64_t address = 0;
     static_assert(sizeof(member) == sizeof(address));
     std::memcpy(&address, &member, sizeof(address));
     std::array<std::uint64_t, 128> descriptor{};
     descriptor[0] = 123;
     for (unsigned field : {16, 64, 768}) {
-    descriptor[field / 8] = address;
-    for (unsigned index = 0; index < 32; ++index) {
-        const std::string name(index % 2 ? 100 : 3, 'x');
+        descriptor[field / 8] = address;
         renium_functions::Input input{};
         input.descriptor = reinterpret_cast<std::uintptr_t>(descriptor.data());
         input.table = descriptor[0];
         input.field = field;
-        input.mode = 3;
+        input.mode = 6;
         input.function = address;
-        input.firstSize = static_cast<std::uint32_t>(name.size());
-        std::vector<char> bytes(sizeof(input) + name.size());
-        std::memcpy(bytes.data(), &input, sizeof(input));
-        std::memcpy(bytes.data() + sizeof(input), name.data(), name.size());
+        input.enums[0] = field;
         auto read = [&](std::uint64_t pointer, void* output, std::size_t size) {
-                if (pointer < input.descriptor || pointer + size > input.descriptor + sizeof(descriptor)) return false;
-                std::memcpy(output, reinterpret_cast<void*>(pointer), size);
-                return true;
-            };
-        auto completion = renium_functions::Begin(&receiver, {}, bytes.data(), bytes.size(), read);
-        if (completion->Wait(std::chrono::milliseconds(1)) != "https://developer.roblox.com/" + name
-            || receiver.identity != identity) {
-            std::fprintf(stderr, "Function return changed the receiver or response at call %u\n", index);
-            return 1;
-        }
+            if (pointer < input.descriptor || pointer + size > input.descriptor + sizeof(descriptor)) return false;
+            std::memcpy(output, reinterpret_cast<void*>(pointer), size);
+            return true;
+        };
+        auto call = [&] {
+            return renium_functions::Begin(&receiver, {}, reinterpret_cast<const char*>(&input), sizeof(input), read)
+                ->Wait(std::chrono::milliseconds(1));
+        };
+        if (call() != "ok" || receiver.lastDevice != static_cast<int>(field) || receiver.identity != identity) return 1;
         descriptor[field / 8 + 1] = 1;
         bool refused = false;
-        try { renium_functions::Begin(&receiver, {}, bytes.data(), bytes.size(), read); }
+        try { call(); }
         catch (const std::runtime_error&) { refused = true; }
         descriptor[field / 8 + 1] = 0;
         if (!refused || receiver.identity != identity) return 2;
-    }
     }
     auto gamepadCall = [&](std::uint32_t mode, std::uint64_t fn, std::uint32_t a, std::uint32_t b, std::uint32_t c, const void* extra, std::size_t extraSize) {
         std::array<std::uint64_t, 16> desc{};

@@ -42,7 +42,7 @@ pub(super) struct Build {
 }
 
 /// The reflected members Renium uses whatever place is open.
-const MEMBERS: [(&str, &str); 21] = [
+const MEMBERS: [(&str, &str); 19] = [
     ("RBX::Instance", "Name"),
     ("RBX::Instance", "UniqueId"),
     ("RBX::Instance", "GetDebugId"),
@@ -56,9 +56,7 @@ const MEMBERS: [(&str, &str); 21] = [
     ("RBX::MegaClusterInstance", "PhysicsGrid"),
     ("RBX::MegaClusterInstance", "AcquisitionMethod"),
     ("RBX::MegaClusterInstance", "Clear"),
-    ("RBX::HttpRbxApiService", "GetAsync"),
     ("RBX::HttpRbxApiService", "GetAsyncFullUrl"),
-    ("RBX::HttpRbxApiService", "PostAsync"),
     ("RBX::HttpRbxApiService", "PostAsyncFullUrl"),
     ("RBX::DataModel", "HttpPostAsync"),
     ("RBX::StudioPublishService", "PublishAs"),
@@ -66,11 +64,8 @@ const MEMBERS: [(&str, &str); 21] = [
     ("RBX::Stats::StatsService", "GetTotalMemoryUsageMb"),
 ];
 
-const GET: &str = "RBX::Reflection::BoundYieldFuncDesc<RBX::HttpRbxApiService, std::string (std::string, RBX::ThrottlingPriority, RBX::HttpRequestType), false, std::string, 3>";
-const POST: &str = "RBX::Reflection::BoundYieldFuncDesc<RBX::HttpRbxApiService, std::string (std::string, std::string, RBX::ThrottlingPriority, RBX::Enums::HttpContentTypeEnum::HttpContentType, RBX::HttpRequestType), false, std::string, 5>";
-
 /// The C++ types of the reflected functions Renium calls itself.
-const FUNCTIONS: [(&str, &str); 10] = [
+const FUNCTIONS: [(&str, &str); 8] = [
     (
         "Clear",
         "RBX::Reflection::BoundFuncDesc<RBX::MegaClusterInstance, void (), false, 0>",
@@ -83,10 +78,14 @@ const FUNCTIONS: [(&str, &str); 10] = [
         "GetDebugId",
         "RBX::Reflection::BoundFuncDesc<RBX::Instance, std::string (int), false, 1>",
     ),
-    ("GetAsync", GET),
-    ("GetAsyncFullUrl", GET),
-    ("PostAsync", POST),
-    ("PostAsyncFullUrl", POST),
+    (
+        "GetAsyncFullUrl",
+        "RBX::Reflection::BoundYieldFuncDesc<RBX::HttpRbxApiService, std::string (std::string, RBX::ThrottlingPriority, RBX::HttpRequestType), false, std::string, 3>",
+    ),
+    (
+        "PostAsyncFullUrl",
+        "RBX::Reflection::BoundYieldFuncDesc<RBX::HttpRbxApiService, std::string (std::string, std::string, RBX::ThrottlingPriority, RBX::Enums::HttpContentTypeEnum::HttpContentType, RBX::HttpRequestType), false, std::string, 5>",
+    ),
     (
         "HttpPostAsync",
         "RBX::Reflection::BoundYieldFuncDesc<RBX::DataModel, std::string (std::string, std::string, std::string, RBX::HttpRequestType), true, std::string, 4>",
@@ -289,12 +288,7 @@ impl Build {
                 let mut found = serde_json::Map::new();
                 let post = self.post()?;
                 let mut functions = post.functions.to_vec();
-                for name in [
-                    "GetAsync",
-                    "GetAsyncFullUrl",
-                    "PostAsync",
-                    "PostAsyncFullUrl",
-                ] {
+                for name in ["GetAsyncFullUrl", "PostAsyncFullUrl"] {
                     let call = self.call(name, &*member("RBX::HttpRbxApiService", name)?)?;
                     functions.push(call.function);
                     let call =

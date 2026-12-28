@@ -541,7 +541,7 @@ fn perform(
     let enum_items = if intent.class_name == "HttpRbxApiService"
         && matches!(
             intent.property.as_str(),
-            "GetAsync" | "GetAsyncFullUrl" | "PostAsync" | "PostAsyncFullUrl"
+            "GetAsyncFullUrl" | "PostAsyncFullUrl"
         )
         && matches!(
             intent.operation,
@@ -755,8 +755,8 @@ fn perform_reads(
     )
 }
 
-// Read the selected engine's declarations and base address; never fall back to
-// the bundled API dump.
+// Read the selected engine's declarations; never fall back to the bundled API
+// dump.
 pub(super) fn http_enum_items(bridge: &BridgeServer, scope: &Scope) -> Result<Value> {
     let code = r#"
 local values = {}
@@ -767,7 +767,6 @@ for _, name in {"ThrottlingPriority", "HttpContentType", "HttpRequestType"} do
     end
     values[name] = items
 end
-values.BaseUrl = game:GetService("ContentProvider").BaseUrl
 return values
 "#;
     let result = bridge

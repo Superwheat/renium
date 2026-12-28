@@ -287,8 +287,7 @@ pub(crate) fn validate_function_arguments(
     arguments: &[serde_json::Value],
     items: &serde_json::Value,
 ) -> Result<()> {
-    functions::input(class, name, arguments)?.validate_enums(items)?;
-    functions::validate_api_base(name, items)
+    functions::input(class, name, arguments)?.validate_enums(items)
 }
 
 /// The most instances one capture takes.

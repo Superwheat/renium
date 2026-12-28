@@ -647,7 +647,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     const bool yields = Yields(input.mode);
     const bool uncompressedPost = input.mode == 10;
     const bool plays = (input.mode >= 6 && input.mode <= 9) || input.mode == 12 || input.mode == 13;
-    if (input.mode < 1 || input.mode > 13 || (input.reserved && (input.mode == 3 || plays || input.mode == 11)) || input.field < 8 || input.field > 65520
+    if (input.mode < 1 || input.mode > 13 || input.mode == 3 || (input.reserved && (plays || input.mode == 11)) || input.field < 8 || input.field > 65520
         || input.field % 8
         || (uncompressedPost ? !ReadPostPlan(input, bytes, size, postPlan)
             : yields ? !ReadYieldSites(input, bytes, size, sites)
@@ -762,7 +762,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         }
         result->Finish("ok", true);
     }
-    else if (input.mode == 11) {
+    else {
         if (input.firstSize != 32 || input.secondSize != 0
             || input.enums[0] > 1 || input.enums[1] > 1 || input.enums[2] > 1)
             throw std::runtime_error("Invalid publish-as request");
@@ -785,14 +785,6 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         if (GuardPublishAs(&invocation))
             throw Failure(InvocationCode, "publish-as-invocation: engine fault", 2);
         result->Finish("ok", true);
-    }
-    else {
-        struct Receiver {};
-        using Function = std::string(Receiver::*)(std::string);
-        Function function;
-        static_assert(sizeof(function) == sizeof(input.function));
-        std::memcpy(&function, &input.function, sizeof(function));
-        result->Finish((reinterpret_cast<Receiver*>(target)->*function)(first), true);
     }
     return result;
 }
