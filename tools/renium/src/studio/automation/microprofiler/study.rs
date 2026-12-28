@@ -150,9 +150,10 @@ struct Beside {
 /// The entry of a scope, what it is for, and whether it runs in Parallel Luau.
 type Place = (u32, Part, bool);
 
-/// A scope that took another time than usual, and how much more or less.
+/// A scope that took another time than usual, by the entries it has, and how much
+/// more or less.
 struct Changed {
-    node: u32,
+    nodes: Vec<u32>,
     path: String,
     more: f64,
 }
@@ -259,7 +260,8 @@ pub(super) struct Study {
 
 pub(super) fn rounded(value: f64) -> f64 {
     let scale = if value.abs() < 10.0 { 1000.0 } else { 100.0 };
-    (value * scale).round() / scale
+    // No difference is not a negative one.
+    (value * scale).round() / scale + 0.0
 }
 
 /// Whether a name holds one of the words between `|`; `*` stands for any text.
@@ -576,17 +578,15 @@ impl Study {
         self.end_frame(row, begin, touched, question);
     }
 
-    /// Adds the draw calls and triangles of a stay in a scope to its frame. What
-    /// the CPU asked for, the GPU has in scopes of its own once more.
+    /// Adds what a stay in a scope drew to its frame: the whole picture with its
+    /// shadows, which no scope of theirs counts, but without Roblox's own panels.
     fn draw(&self, place: u32, drawn: [f64; 2], row: &mut Row) {
-        if drawn[0] > 0.0 && self.is_pass(place) && self.title(place).starts_with("Render/") {
-            row.drawn = [0, 1].map(|at| row.drawn[at] + drawn[at]);
-        }
-    }
-
-    /// Whether a scope draws a part of the picture that no other counts as well.
-    fn is_pass(&self, node: u32) -> bool {
-        self.nodes[node as usize].part == Part::Render && !self.title(node).ends_with("/Scene2D")
+        let way = match self.title(place) {
+            "Render/Scene" => 1.0,
+            "Render/Scene2D" => -1.0,
+            _ => return,
+        };
+        row.drawn = [0, 1].map(|at| row.drawn[at] + drawn[at] * way);
     }
 
     /// Adds a stay in a scope to this frame.
@@ -715,8 +715,8 @@ impl Node {
         for text in texts {
             for (key, value) in numbers(text) {
                 match key.as_str() {
-                    DRAW_CALLS => drawn[0] += value,
-                    TRIANGLES => drawn[1] += value,
+                    DRAW_CALLS | "Batches" => drawn[0] += value,
+                    TRIANGLES | "Triangles" => drawn[1] += value,
                     _ => {}
                 }
                 self.count(key, value);
@@ -1024,7 +1024,7 @@ impl Study {
             }
             node
         };
-        let mut found = Vec::new();
+        let mut places = Vec::new();
         for root in &tree[0] {
             if self.nodes[*root as usize].part == Part::Background {
                 continue;
@@ -1042,8 +1042,29 @@ impl Study {
                         node = inside;
                     }
                 }
-                let more = more(node);
-                found.push(Changed { node, path, more });
+                places.push((more(node), node, path));
+            }
+        }
+        places.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+        // The engine does the same work now on one thread and now on another.
+        let whose = |node: u32| match &self.nodes[node as usize] {
+            own if own.part == Part::Scripts => (0, node),
+            own => (1, own.name),
+        };
+        let mut found: Vec<Changed> = Vec::new();
+        for (more, node, path) in places {
+            let same = |known: &&mut Changed| whose(known.nodes[0]) == whose(node);
+            match found.iter_mut().find(same) {
+                Some(known) if known.nodes.contains(&node) => {}
+                Some(known) => {
+                    known.nodes.push(node);
+                    known.more += more;
+                }
+                None => found.push(Changed {
+                    nodes: vec![node],
+                    path,
+                    more,
+                }),
             }
         }
         found.sort_by(|a, b| b.more.abs().total_cmp(&a.more.abs()));
@@ -1061,8 +1082,9 @@ impl Study {
         let changed = self.changed(tree, taken, &usual).into_iter();
         let mut found: Vec<_> = changed
             .filter(|scope| scope.more >= LONGER_MS)
-            .map(|Changed { node, path, more }| {
-                let (more, usual) = (rounded(more), rounded(usual(node)));
+            .map(|Changed { nodes, path, more }| {
+                let usual = nodes.into_iter().map(&usual).sum();
+                let (more, usual) = (rounded(more), rounded(usual));
                 (more, format!("+{more} {path} (usually {usual})"))
             })
             .collect();
@@ -1099,11 +1121,12 @@ impl Study {
             Some(taken.unwrap_or_default() / frames.get(&turn)?)
         };
         let rounds = frames.keys().last().map_or(0, |last| last / variants + 1);
-        let of = |variant: usize, node: u32| {
+        let of = |variant: usize, nodes: &[u32]| {
             let round = |round: usize| {
                 let turns = round * variants..(round + 1) * variants;
                 let mut turns = turns.filter(|turn| variant_of(*turn, variants) == variant);
-                in_turn(turns.next()?, node)
+                let turn = turns.next()?;
+                nodes.iter().map(|node| in_turn(turn, *node)).sum()
             };
             (0..rounds).map(round).collect::<Vec<_>>()
         };
@@ -1115,15 +1138,15 @@ impl Study {
             .map(|variant| {
                 let changed = study.changed(
                     &tree,
-                    |node| middle(of(variant, node)),
-                    |node| middle(of(0, node)),
+                    |node| middle(of(variant, &[node])),
+                    |node| middle(of(0, &[node])),
                 );
                 changed
                     .into_iter()
                     .filter(|scope| scope.more.abs() >= CHANGED_MS)
-                    .filter(|scope| study.nodes[scope.node as usize].part != Part::Waiting)
-                    .filter_map(|Changed { node, path, .. }| {
-                        let turns = of(0, node).into_iter().zip(of(variant, node));
+                    .filter(|scope| study.nodes[scope.nodes[0] as usize].part != Part::Waiting)
+                    .filter_map(|Changed { nodes, path, .. }| {
+                        let turns = of(0, &nodes).into_iter().zip(of(variant, &nodes));
                         let turns = Vec::from_iter(turns.filter_map(|(a, b)| a.zip(b)));
                         let told = Difference::of(&turns)?.changed()?;
                         Some(format!("{told} {path}"))
@@ -1239,8 +1262,10 @@ impl Study {
     fn passes(&self, top: usize) -> Vec<String> {
         let mut passes: HashMap<&str, [f64; 4]> = HashMap::default();
         for (index, node) in self.nodes.iter().enumerate() {
-            if node.number(DRAW_CALLS) > 0.0 && self.is_pass(index as u32) {
-                let sums = passes.entry(self.title(index as u32)).or_default();
+            let title = self.title(index as u32);
+            let drew = node.part == Part::Render && node.number(DRAW_CALLS) > 0.0;
+            if drew && !title.ends_with("/Scene2D") {
+                let sums = passes.entry(title).or_default();
                 for (sum, key) in sums
                     .iter_mut()
                     .zip([DRAW_CALLS, TRIANGLES, "InstanceCount"])
@@ -2311,12 +2336,12 @@ mod tests {
     fn frames_of(marks: &[&str], did: &[(Option<usize>, u64, u64)], question: &Question) -> Study {
         use Did::{Enter, Leave};
         let marks = marks.iter().map(|mark| ("User", *mark));
-        let timers = [("Render", "Prepare"), ("Script", "Script_Boom")];
+        let timers = [("Render", "Scene"), ("Script", "Script_Boom")];
         let timers = Vec::from_iter(timers.into_iter().chain(marks));
         let frames = did.iter().map(|(mark, drew, ran)| {
             let mark = mark.map(|mark| [Enter(5, mark + 2), Leave(6, mark + 2)]);
             let mut main = Vec::from_iter(mark.into_iter().flatten());
-            let says = Did::Says("DrawCount=640 TriCount=1200000");
+            let says = Did::Says("Triangles 1200000 Batches 640");
             main.extend([Enter(10, 0), says, Leave(10 + drew, 0)]);
             if *ran > 0 {
                 main.extend([Enter(10 + drew, 1), Leave(10 + drew + ran, 1)]);
@@ -2365,7 +2390,7 @@ mod tests {
             study.changed_by(3),
             [
                 vec![],
-                vec!["-2 (3 instead of 5) main > Render/Prepare".to_owned()],
+                vec!["-2 (3 instead of 5) main > Render/Scene".to_owned()],
                 vec![]
             ]
         );

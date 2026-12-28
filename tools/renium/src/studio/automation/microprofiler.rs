@@ -368,7 +368,8 @@ pub(super) fn overview(paths: &[PathBuf], question: Question) -> Result<Value> {
         let mut line = study::overview(&bytes, &question)?;
         for key in ["held", "others", "errors"] {
             if let Some(told) = measured[key].as_str() {
-                line += &format!("; {key}: {told}");
+                let count = told.split(": ").next().unwrap_or(told);
+                line += &format!("; {key}: {count}");
             }
         }
         Ok(line)
