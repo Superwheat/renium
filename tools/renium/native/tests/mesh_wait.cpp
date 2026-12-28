@@ -97,10 +97,19 @@ static STUDIO int studioRunsTask(const char* uri, int& status)
 #ifdef _WIN32
 static STUDIO void studioWaitsForSettings(int* waits) { ++*waits; }
 
+// The settings never come.
+struct Account
+{
+    virtual bool knowsSettings() { return false; }
+};
+static Account account;
+static Account* volatile signedIn = &account;
+
 static STUDIO int studioLetsPlayerIn()
 {
     int waits = 0;
-    studioWaitsForSettings(&waits);
+    if (!signedIn->knowsSettings())
+        studioWaitsForSettings(&waits);
     return waits;
 }
 
@@ -129,7 +138,21 @@ static void leavePlaces(const BYTE* image)
                 text << name << ' ' << at << ' ' << called << '\n';
     };
     leave("fetch", reinterpret_cast<void*>(studioWaits), reinterpret_cast<void*>(studioFetches));
-    leave("settings", reinterpret_cast<void*>(studioLetsPlayerIn), reinterpret_cast<void*>(studioWaitsForSettings));
+    const auto asks = rangeOf(reinterpret_cast<void*>(studioLetsPlayerIn));
+    for (std::uint32_t at = asks.BeginAddress; at + 8 <= asks.EndAddress; ++at)
+    {
+        // test al, al or test al, 1, and the branch on it
+        const BYTE *const code = image + at, *const branch = code + 2;
+        const bool isShort = (branch[0] & 0xfe) == 0x74;
+        if ((std::memcmp(code, "\x84\xc0", 2) && std::memcmp(code, "\xa8\x01", 2))
+            || (!isShort && (branch[0] != 0x0f || (branch[1] & 0xfe) != 0x84)))
+            continue;
+        std::int32_t distance = static_cast<signed char>(branch[1]);
+        if (!isShort)
+            std::memcpy(&distance, branch + 2, sizeof(distance));
+        const std::uint32_t next = at + (isShort ? 4 : 8);
+        text << "settings " << at + 2 << ' ' << next + (branch[!isShort] & 1 ? distance : 0) << '\n';
+    }
     text << "tasks " << runs.BeginAddress << ' ' << runs.EndAddress << '\n';
 }
 

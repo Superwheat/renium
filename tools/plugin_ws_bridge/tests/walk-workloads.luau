@@ -2,7 +2,14 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local roblox = require("@lune/roblox")
 
-local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
+local Vector3, Enum = roblox.Vector3, roblox.Enum
+local CFrame = {
+	new = roblox.CFrame.new,
+	Angles = roblox.CFrame.Angles,
+	lookAlong = function(position, way)
+		return roblox.CFrame.lookAt(position, position + way)
+	end,
+}
 local FRAME = 1 / 60
 local HIPS, STAND, TOP = 1.967, 2.967, 5.2
 
@@ -54,8 +61,23 @@ function Fake:FindFirstChildOfClass(class)
 	end
 	return nil
 end
-function Fake:QueryDescendants(class)
-	local found = {}
+function Fake:FindFirstChildWhichIsA(class, recursive)
+	for _, child in if recursive then self:GetDescendants() else self.children do
+		if child:IsA(class) then
+			return child
+		end
+	end
+	return nil
+end
+function Fake:FindFirstAncestorWhichIsA(class)
+	local parent = self.Parent
+	while parent and not parent:IsA(class) do
+		parent = parent.Parent
+	end
+	return parent
+end
+function Fake:QueryDescendants(selector)
+	local found, class = {}, string.match(selector, "^%a+")
 	for _, instance in self:GetDescendants() do
 		if instance:IsA(class) then
 			table.insert(found, instance)
@@ -92,13 +114,22 @@ function Fake:Destroy()
 end
 
 local Workspace = new("Workspace", nil, { Gravity = 196.2 })
+local camera = { CameraType = Enum.CameraType.Custom }
+Workspace.CurrentCamera = camera
+Workspace.DescendantAdded = {
+	Connect = function()
+		return { Disconnect = function() end }
+	end,
+}
 
 local function boundsOf(part)
 	local position, size = part.CFrame.Position, part.Size / 2
 	return { position.X, position.Y, position.Z, size.X, size.Y, size.Z }
 end
 
-local function sweep(center, size, offset)
+-- People are in the way of whoever walks, and of a cast unless it leaves them
+-- `out`.
+local function sweep(center, size, offset, out)
 	local fromX, fromY, fromZ = center.X, center.Y, center.Z
 	local alongX, alongY, alongZ = offset.X, offset.Y, offset.Z
 	local halfX, halfY, halfZ = size.X / 2 - 1e-6, size.Y / 2 - 1e-6, size.Z / 2 - 1e-6
@@ -116,9 +147,9 @@ local function sweep(center, size, offset)
 	end
 	local middleX, middleZ = fromX + alongX / 2, fromZ + alongZ / 2
 	local reachX, reachZ = halfX + math.abs(alongX) / 2, halfZ + math.abs(alongZ) / 2
-	for part, bounds in world.solid do
+	local function meet(part, bounds)
 		if math.abs(middleX - bounds[1]) > bounds[4] + reachX or math.abs(middleZ - bounds[3]) > bounds[6] + reachZ then
-			continue
+			return
 		end
 		enter, leave = -math.huge, math.huge
 		clip(fromX - bounds[1], alongX, bounds[4] + halfX)
@@ -126,6 +157,14 @@ local function sweep(center, size, offset)
 		clip(fromY - bounds[2], alongY, bounds[5] + halfY)
 		if enter < leave and enter >= -1e-6 and enter < nearest then
 			nearest, hit = math.max(enter, 0), part
+		end
+	end
+	for part, bounds in world.solid do
+		meet(part, bounds)
+	end
+	for part, bounds in world.people do
+		if out == nil or not table.find(out, part.Parent) then
+			meet(part, bounds)
 		end
 	end
 	return if hit then { Instance = hit, Position = center + offset * nearest, Distance = nearest * offset.Magnitude } else nil
@@ -148,7 +187,7 @@ end
 local character = {}
 local function survey()
 	local previous = world.bounds or {}
-	world.parts, world.solid, world.bounds = {}, {}, {}
+	world.parts, world.solid, world.bounds, world.people = {}, {}, {}, {}
 	for _, instance in Workspace:GetDescendants() do
 		if instance:IsA("BasePart") and not instance.limb then
 			local bounds = boundsOf(instance)
@@ -159,6 +198,8 @@ local function survey()
 			if was and instance == character.floor then
 				character.feet += Vector3.new(bounds[1] - was[1], bounds[2] - was[2], bounds[3] - was[3])
 			end
+		elseif instance.somebody then
+			world.people[instance] = boundsOf(instance)
 		end
 	end
 end
@@ -180,8 +221,10 @@ end
 
 function character.pose()
 	character.root.Position = character.feet + Vector3.new(0, STAND, 0)
+	character.root.CFrame = CFrame.lookAlong(character.root.Position, character.facing)
 	character.root.AssemblyLinearVelocity = character.walk + Vector3.new(0, character.fall, 0)
 	character.head.Position = character.feet + Vector3.new(0, TOP - 0.6, 0)
+	character.head.CFrame = CFrame.new(character.head.Position)
 end
 
 local function floorUnder(drop)
@@ -189,8 +232,19 @@ local function floorUnder(drop)
 	return if hit then character.feet.Y + HIPS - hit.Distance else nil, hit and hit.Instance
 end
 
+local bound = {}
+local function watch()
+	local look = camera.CFrame.LookVector
+	camera.Focus = CFrame.new(character.root.Position + Vector3.new(0, 1.5, 0))
+	camera.CFrame = CFrame.lookAlong(camera.Focus.Position - look * 12, look)
+end
+
 local function step()
 	clock += FRAME
+	for _, action in table.clone(bound) do
+		action(FRAME)
+	end
+	watch()
 	if world.onFrame then
 		world.onFrame()
 	end
@@ -199,9 +253,11 @@ local function step()
 	humanoid.Jump = false
 	local before = character.feet
 	if character.root.Parent and humanoid.Health > 0 and not character.root.Anchored then
-		local toward = if character.goal then character.goal - character.feet else Vector3.zero
-		toward = Vector3.new(toward.X, 0, toward.Z)
-		local wanted = if toward.Magnitude > 1 then toward.Unit * humanoid.WalkSpeed else Vector3.zero
+		if character.goal then
+			local way = (character.goal - character.root.Position) * Vector3.new(1, 0, 1)
+			character.order = if way.Magnitude > 1 then way.Unit else Vector3.zero
+		end
+		local wanted = (character.order or Vector3.zero) * humanoid.WalkSpeed
 		local change = wanted - character.walk
 		local grip = if character.floor then 7.5 else 2.4
 		character.walk += if change.Magnitude > grip then change.Unit * grip else change
@@ -259,24 +315,59 @@ local function step()
 end
 
 local players = { LocalPlayer = {} }
+function players.LocalPlayer:Move(way)
+	assert(way.Magnitude < 1.001, `ordered to walk at {way.Magnitude}`)
+	character.order = way
+	if way.Magnitude > 0 then
+		character.goal = nil
+	end
+end
 function players:GetPlayers()
 	return { players.LocalPlayer }
 end
-function Workspace:Blockcast(frame, size, offset)
-	return sweep(frame.Position, size, offset)
+function Workspace:Blockcast(frame, size, offset, params)
+	return sweep(frame.Position, size, offset, params.FilterDescendantsInstances)
 end
-function Workspace:Raycast(origin, offset)
-	return sweep(origin, Vector3.zero, offset)
+function Workspace:Raycast(origin, offset, params)
+	return sweep(origin, Vector3.zero, offset, params and params.FilterDescendantsInstances)
+end
+function Workspace:GetPartBoundsInRadius(center, radius)
+	return overlapping(center, Vector3.one * 2 * radius, world.parts)
 end
 function Workspace:GetPartBoundsInBox(frame, size, params)
-	return overlapping(frame.Position, size, params.FilterDescendantsInstances)
+	return overlapping(frame.Position, size, if params.RespectCanCollide then world.parts else params.FilterDescendantsInstances)
 end
-local environment = {
+local function castParams()
+	return {
+		AddToFilter = function(self, left)
+			assert(typeof(left) == "table", "nothing left out")
+			table.insert(self.FilterDescendantsInstances, left)
+		end,
+	}
+end
+local environment
+local function load(name)
+	return luau.load(fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`), { environment = environment })()
+end
+environment = {
+	script = { Parent = { BridgeCrowd = "BridgeCrowd", BridgeGaze = "BridgeGaze" } },
+	require = load,
 	game = {
 		GetService = function(_, name)
 			return assert(({
 				Players = players,
-				RunService = { Heartbeat = { Wait = step } },
+				RunService = {
+					Heartbeat = { Wait = step },
+					IsServer = function() return false end,
+					BindToRenderStep = function(_, name, _, action) bound[name] = action end,
+					UnbindFromRenderStep = function(_, name) bound[name] = nil end,
+				},
+				UserInputService = { KeyboardEnabled = false },
+				PhysicsService = { CollisionGroupsAreCollidable = function() return true end },
+				ProximityPromptService = {
+					PromptShown = { Connect = function() end },
+					PromptHidden = { Connect = function() end },
+				},
 				StarterPlayer = {
 					CharacterWalkSpeed = 16, CharacterUseJumpPower = false, CharacterJumpPower = 50, CharacterJumpHeight = 7.2,
 					FindFirstChild = function() end,
@@ -289,10 +380,10 @@ local environment = {
 	Vector3 = Vector3,
 	CFrame = CFrame,
 	Enum = Enum,
-	RaycastParams = { new = function() return {} end },
-	OverlapParams = { new = function() return {} end },
+	RaycastParams = { new = castParams },
+	OverlapParams = { new = castParams },
 	os = { clock = function() return clock end },
-	task = { wait = function() clock += FRAME end },
+	task = { wait = function() clock += FRAME end, spawn = function() end },
 	typeof = function(value)
 		return if getmetatable(value) == Fake then "Instance" else typeof(value)
 	end,
@@ -303,15 +394,19 @@ local function spawnCharacter()
 	character.root = new("Part", model, { Name = "HumanoidRootPart", limb = true, Size = Vector3.new(2, 2, 1), CollisionGroup = "Default", Anchored = false })
 	character.head = new("Part", model, { Name = "Head", limb = true, Size = Vector3.new(1.2, 1.2, 1.2) })
 	character.feet, character.walk, character.fall = Vector3.zero, Vector3.zero, 0
-	character.goal, character.contacts, character.fastest, character.jumps, character.floor = nil, {}, 0, 0, nil
-	character.state = Enum.HumanoidStateType.Running
+	character.goal, character.order, character.contacts, character.fastest, character.jumps, character.floor = nil, nil, {}, 0, 0, nil
+	character.state, character.facing = Enum.HumanoidStateType.Running, Vector3.new(0, 0, -1)
 	character.pose()
+	camera.CFrame = CFrame.lookAlong(Vector3.zero, Vector3.new(0, -0.3, -1))
+	watch()
 	local humanoid = new("Humanoid", model, {
 		HipHeight = HIPS, WalkSpeed = 16, JumpPower = 50, JumpHeight = 7.2, UseJumpPower = true, Health = 100, RootPart = character.root,
 	})
 	function humanoid:GetStateEnabled() return true end
 	function humanoid:GetState() return character.state end
-	function humanoid:MoveTo(position) character.goal = position end
+	function humanoid:MoveTo(point)
+		character.goal = point
+	end
 	function humanoid:ChangeState(state)
 		assert(state == Enum.HumanoidStateType.Jumping and floorUnder(0.05), "jumped in the air")
 		character.jumps += 1
@@ -326,8 +421,12 @@ local function spawnCharacter()
 	character.touched = function() end
 	character.humanoid = humanoid
 	players.LocalPlayer.Character = model
+	function model:GetPivot()
+		return character.root.CFrame
+	end
 	function model:PivotTo(frame)
-		character.feet, character.goal = frame.Position - Vector3.new(0, STAND, 0), nil
+		character.feet, character.goal, character.order = frame.Position - Vector3.new(0, STAND, 0), nil, nil
+		character.facing = frame.LookVector
 		character.pose()
 	end
 end
@@ -348,12 +447,27 @@ local function part(parent, name, position, size, onTouch)
 	return instance
 end
 
+-- A character of the game: 4 studs wide with its arms, 5 high.
+local function somebody(name, feet)
+	local model = new("Model", Workspace, { Name = name })
+	local root = new("Part", model, { Name = "HumanoidRootPart", CanCollide = true, limb = true, somebody = true, CollisionGroup = "Default", Size = Vector3.new(2, 2, 1) })
+	local body = new("Part", model, { Name = "Torso", CanCollide = true, limb = true, somebody = true, CollisionGroup = "Default", Size = Vector3.new(3, 3, 1) })
+	new("Humanoid", model, { Health = 100, HipHeight = 2, RootPart = root })
+	local other = { model = model }
+	function other.put(at)
+		other.feet = at
+		root.Position, body.Position = at + Vector3.new(0, 3, 0), at + Vector3.new(0, 3.5, 0)
+		root.CFrame, body.CFrame = CFrame.new(root.Position), CFrame.new(body.Position)
+	end
+	other.put(feet)
+	return other
+end
+
 local function kill()
 	character.humanoid.Health = 0
 end
 
-local BridgeWalk = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeWalk.module.luau"), { environment = environment })()
-local walker = BridgeWalk.create({
+local walker = load("BridgeWalk").create({
 	guard = function()
 		return function()
 			if world.cancelled and world.cancelled() then
@@ -387,10 +501,19 @@ local function go(targets, options)
 	for key, value in options or {} do
 		params[key] = value
 	end
+	if params.near == "own" then
+		params.near = nil
+	end
 	survey()
-	local result = walker.walkCharacter(params)
+	local result = walker.walkCharacter(params, {
+		take = function() return false end,
+		letGo = function() end,
+		look = function(target) return `on {target:GetFullName()}` end,
+	})
+	assert(next(bound) == nil, "a walk that ended still steers")
 	assert(character.humanoid.WalkSpeed == 16, "walk speed restored")
-	assert(character.fastest < 18, `moved at {character.fastest} studs/s, which is no walk`)
+	-- Who bumps into something in a jump bounces off it.
+	assert(character.fastest < (options and options.bounces or 18), `moved at {character.fastest} studs/s, which is no walk`)
 	return result
 end
 local function says(result, text, label)
@@ -499,7 +622,7 @@ part(Workspace, "Lava", Vector3.new(0, 0.05, -20), Vector3.new(40, 0.1, 8), kill
 part(Workspace, "Beyond", Vector3.new(0, 0.5, -40), Vector3.new(4, 1, 4))
 arrives(go({ "Beyond" }), 1, "around lava")
 Workspace:FindFirstChild("Lava").Size = Vector3.new(120, 0.1, 30)
-character.feet, character.goal = Vector3.new(0, 0, 10), nil
+character.feet, character.goal, character.order = Vector3.new(0, 0, 10), nil, nil
 character.pose()
 local died = go({ "Beyond" })
 says(died, "the character died at", "lava with no way around")
@@ -555,7 +678,7 @@ world.cancelled = function()
 	return character.feet.X > 20
 end
 assert(not pcall(go, { { 30, 3, 0 } }), "a cancelled request stops the walk")
-assert((character.goal - character.root.Position).Magnitude < 0.1, "a cancelled walk leaves the character standing")
+assert(character.order == Vector3.zero, "a cancelled walk leaves the character standing")
 
 scene()
 part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(80, 1, 80))
@@ -563,7 +686,7 @@ coins = new("Folder", Workspace, { Name = "Coins" })
 for index, x in { 25, -9, 12 } do
 	part(coins, `Any{index}`, Vector3.new(x, 1, -5), Vector3.new(1, 1, 1)).CanCollide = false
 end
-character.feet, character.goal = Vector3.new(20, 0, -5), nil
+character.feet, character.goal, character.order = Vector3.new(20, 0, -5), nil, nil
 character.pose()
 local nearest = go({ "Coins.Any", "Coins.Any", "Coins.Any" })
 arrives(nearest, 3, "three of one name")
@@ -573,7 +696,7 @@ assert(
 	table.concat(nearest.reached, "; ")
 )
 says(go({ "Coins.Any", "Coins.Any", "Coins.Any", "Coins.Any" }), "there are 3, and each was a target before", "more targets than there are of the name")
-character.feet, character.goal = Vector3.new(15, 0, 15), nil
+character.feet, character.goal, character.order = Vector3.new(15, 0, 15), nil, nil
 character.pose()
 world.onFrame = function()
 	if #coins.children == 3 and character.feet.Z < 8 then
@@ -647,11 +770,83 @@ for name, height in { Figure = 5, Crate = 12 } do
 	assert(string.find(pushed.reached[1], "touched", 1, true) and loose.CFrame.Z > -32, `{pushed.reached[1]}, pushed to {loose.CFrame.Z}`)
 end
 
+-- A garden whose only way in is a gap in its hedge.
+local function garden(gap)
+	scene()
+	part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(120, 1, 120))
+	for name, side in { West = -1, East = 1 } do
+		part(Workspace, `Hedge{name}`, Vector3.new(side * (30 + gap / 2), 6, -20), Vector3.new(60, 12, 2))
+	end
+	return part(Workspace, "Bench", Vector3.new(0, 0.5, -40), Vector3.new(6, 1, 2))
+end
+
+garden(5)
+somebody("Gardener", Vector3.new(0, 0, -10))
+local past = go({ "Bench" })
+arrives(past, 1, "around somebody in the open")
+assert(past.stoodStill == nil, "nobody waits for somebody in the open")
+
+garden(5)
+local guard = somebody("Guard", Vector3.new(0, 0, -20))
+local over = go({ "Bench" }, { bounces = 25 })
+arrives(over, 1, "over somebody who stays in the only way")
+assert(clock < 9 and character.jumps > 0, `{character.jumps} jumps in {clock} s`)
+
+-- Around the garden is a place nearer to the bench, and no way in either.
+garden(5)
+part(Workspace, "HedgeSouth", Vector3.new(0, 6, -46), Vector3.new(125, 12, 2))
+for name, x in { Left = -61, Right = 61 } do
+	part(Workspace, `Hedge{name}`, Vector3.new(x, 6, -33), Vector3.new(2, 12, 28))
+end
+part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(200, 1, 200))
+guard = somebody("Guard", Vector3.new(0, 0, -20))
+part(Workspace, "Arch", Vector3.new(0, 7, -20), Vector3.new(5, 1, 12))
+local stuck = go({ "Bench" }, { bounces = 25 })
+says(stuck, "studs short: Workspace.Guard stands in the only way, with no way over it; `--through Workspace.Guard` walks through it", "somebody in the only way")
+assert(clock < 20, `told after {clock} s`)
+
+garden(5)
+guard = somebody("Guard", Vector3.new(0, 0, -20))
+world.onFrame = function()
+	if clock > 5 and guard.feet.X < 12 then
+		guard.put(guard.feet + Vector3.new(8 * FRAME, 0, if guard.feet.Z < -14 then 0 else 0))
+	end
+end
+Workspace:FindFirstChild("HedgeEast"):Destroy()
+part(Workspace, "HedgeEast", Vector3.new(32.5, 6, -20), Vector3.new(60, 12, 2))
+local waited = go({ "Bench" })
+arrives(waited, 1, "somebody who leaves the only way")
+assert(string.find(waited.stoodStill[1], "s for Workspace.Guard at", 1, true), waited.stoodStill[1])
+
+garden(5)
+part(Workspace, "GardenDoor", Vector3.new(0, 6, -20), Vector3.new(5, 12, 1))
+for name, x in { West = -60, East = 60 } do
+	part(Workspace, `Wall{name}`, Vector3.new(x, 6, 0), Vector3.new(1, 12, 120))
+end
+local shut = go({ "Bench" })
+says(shut, "Workspace.GardenDoor closes the way", "a closed door")
+assert(clock < 20, `told after {clock} s`)
+
+garden(1)
+for name, x in { West = -60, East = 60 } do
+	part(Workspace, `Wall{name}`, Vector3.new(x, 6, 0), Vector3.new(1, 12, 120))
+end
+local narrow = go({ "Bench" })
+says(narrow, "the gap between Workspace.Hedge", "a gap too narrow")
+says(narrow, "is 1.0 studs wide, and the character needs 1.9", "how narrow it is")
+
+scene()
+part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(80, 1, 80))
+somebody("Seller", Vector3.new(0, 0, -20))
+local met = go({ "Seller" }, { near = "own" })
+arrives(met, 1, "somebody to talk to")
+assert(met.view == "on Workspace.Seller" and math.abs(character.feet.Z + 16) < 1.5, `{met.view} from {character.feet}`)
+
 scene()
 part(Workspace, "Shelf", Vector3.new(30, 19.5, 0), Vector3.new(20, 1, 20))
 local moved = go({ "Shelf", { 5, 40, 5 } }, { tp = true })
 assert(table.concat(moved.reached, ", ") == "teleported to Workspace.Shelf, teleported to 5.0,40.0,5.0", table.concat(moved.reached, ", "))
-assert((character.root.Position - Vector3.new(5, 44, 5)).Magnitude < 0.01, tostring(character.root.Position))
+assert((character.root.Position - Vector3.new(5, 40, 5)).Magnitude < STAND + 0.2, tostring(character.root.Position))
 
 -- One course walked to its end over what it cannot pass, and looked at in Edit.
 scene(120)

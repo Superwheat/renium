@@ -5005,8 +5005,11 @@ function BridgePluginRuntime.start(context)
 		resolve = RuntimeApi.resolveWorldInstance,
 		pathOf = RuntimeApi.pathOf,
 	})
-	Config.bridgeMethodHandlers.walkCharacter = walker.walkCharacter
+	RuntimeApi.walk = walker.walkCharacter
+	RuntimeApi.ground = whenNeeded("BridgeWalk").ground
+	Config.bridgeMethodHandlers.walkCharacter = RuntimeApi.walkCharacter
 	Config.bridgeMethodHandlers.planCourse = walker.planCourse
+	Config.bridgeMethodHandlers.whereIs = walker.whereIs
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput
 	Config.bridgeMethodHandlers.deviceSimulator = RuntimeApi.deviceSimulator

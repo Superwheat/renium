@@ -1464,6 +1464,10 @@ function BridgeConnection.create(context)
 		if nextPorts == nil then
 			return false
 		end
+		-- Each of the two channels is asked, and the first answer moves both.
+		if table.concat(nextPorts, ",") == table.concat(ports, ",") then
+			return true
+		end
 		ports = nextPorts
 		Config.resetChannels()
 		updateStatusText()

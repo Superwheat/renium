@@ -236,13 +236,18 @@ function BridgeScreen.create(gui, followSounds, followed)
 	local function listen()
 		local from, start = os.clock(), 0
 		local tell, stop = followSounds()
-		local service, pressed, took = game:GetService("ProximityPromptService"), {}, {}
-		local held = service.PromptButtonHoldBegan:Connect(function(prompt)
-			table.insert(pressed, prompt)
-		end)
+		local service, pressed, took, paths = game:GetService("ProximityPromptService"), {}, {}, {}
+		-- A game may remove a prompt as soon as it is triggered.
+		local function press(prompt)
+			if paths[prompt] == nil then
+				paths[prompt] = gui.pathOf(prompt)
+				table.insert(pressed, prompt)
+			end
+		end
+		local held = service.PromptButtonHoldBegan:Connect(press)
 		local triggered = service.PromptTriggered:Connect(function(prompt)
 			took[prompt] = true
-			table.insert(pressed, prompt)
+			press(prompt)
 		end)
 		local heard = {}
 		function heard.stop()
@@ -254,16 +259,13 @@ function BridgeScreen.create(gui, followSounds, followed)
 			start = os.clock() - from
 			table.clear(pressed)
 			table.clear(took)
+			table.clear(paths)
 		end
 		function heard.addTo(lines)
-			local told = {}
 			for _, prompt in pressed do
-				if not told[prompt] then
-					told[prompt] = true
-					table.insert(lines, if took[prompt]
-						then `triggered {gui.pathOf(prompt)}`
-						else `{gui.pathOf(prompt)} was let go too early; it takes \`hold {prompt.KeyboardKeyCode.Name} {math.ceil(prompt.HoldDuration * 1000) + 200}\``)
-				end
+				table.insert(lines, if took[prompt]
+					then `triggered {paths[prompt]}`
+					else `{paths[prompt]} was let go too early; it takes \`hold {prompt.KeyboardKeyCode.Name} {math.ceil(prompt.HoldDuration * 1000) + 200}\``)
 			end
 			local sounds, wrong = tell(start, math.huge, true)
 			for index, said in { sounds, wrong } do
