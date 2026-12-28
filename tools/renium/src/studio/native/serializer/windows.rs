@@ -1997,14 +1997,11 @@ fn invoke_package_helper(
     memory.write(remote.address, parameters)?;
     let exit_code = remote.run(run, timeout)?;
     memory.read(remote.address, parameters)?;
-    let status = read_u32(parameters, 44)?;
-    if exit_code != 0 || status != 4 {
-        bail!(
-            "Studio package action failed with status 0x{status:X}, exit 0x{exit_code:X}, exception 0x{:X}: {}",
-            read_u32(parameters, 48)?,
-            error_text_at(parameters, 160)
-        );
-    }
+    anyhow::ensure!(
+        exit_code == 0 && read_u32(parameters, 44)? == 4,
+        "Studio did not change the package: {}",
+        refusal(&parameters[160..])
+    );
     Ok(())
 }
 

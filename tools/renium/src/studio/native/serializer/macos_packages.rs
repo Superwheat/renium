@@ -69,7 +69,7 @@ impl RunningPackage<'_> {
         let answer = native.call_function_answer(remaining)?;
         anyhow::ensure!(
             answer["httpError"] == false,
-            "Studio refused {name}: {}",
+            "Studio did not change the package: {}",
             answer["text"].as_str().unwrap_or_default()
         );
         Ok(())
