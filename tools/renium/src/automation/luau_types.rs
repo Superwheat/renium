@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_reflection::{PropertyDescriptor as RbxPropertyDescriptor, PropertyKind, PropertyTag};
 use regex::{Captures, Regex};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::luau_constants::{Constant, Constants};
@@ -23,8 +23,9 @@ use crate::app::mcp::checks::quoted;
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
 use crate::project::unit_tests::is_test;
+use crate::project::version_control::{Repository, commit_id};
 use crate::settings::bytecode::SettingsBytecode;
-use crate::system::files::{path_key, service_settings_path};
+use crate::system::files::{discard_directory, path_key, service_settings_path};
 use crate::system::tools::{fetched, fetched_program};
 
 /// The analyzer and the types of Roblox's API of this release, which
@@ -180,6 +181,8 @@ const GLOBALS: [(&str, &str); 6] = [
 const TWO_FRAMES: f64 = 0.029;
 /// The type errors listed one by one, of all the scripts and of one alone.
 const LISTED: [usize; 2] = [40, 120];
+/// So few are listed without a look at what the last commit has of them.
+const LISTED_AS_THEY_ARE: usize = 5;
 const LISTED_PLACES: usize = 8;
 /// Lint that says how code is laid out and not what is wrong with it.
 const STYLE: [&str; 6] = [
@@ -930,6 +933,99 @@ pub(crate) struct Analysis {
     pub(crate) unchecked: BTreeSet<usize>,
 }
 
+/// Something told of a script: the script, what is told, and the line of the
+/// script it is told of.
+type Known = (String, String, String);
+
+/// What the analyzer tells of a project's last commit.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct LastCommit {
+    commit: String,
+    /// The analyzer and the mode it read the scripts in.
+    checked_by: String,
+    told: Vec<Known>,
+}
+
+impl LastCommit {
+    /// `None` where the commit does not tell: without Git, or where it holds
+    /// no such project. It is read once and kept for the next check.
+    pub(crate) fn of(loaded: &config::LoadedProject, strict: bool) -> Option<Self> {
+        let commit = commit_id(&loaded.root, "HEAD").ok()?;
+        let pins = include_str!("../../type-checker.json");
+        let checked_by = format!("{} {strict} {pins}", env!("CARGO_PKG_VERSION"));
+        let kept = loaded.root.join(".renium").join("type-check.json");
+        let known = fs::read(&kept).ok();
+        let known = known.and_then(|known| serde_json::from_slice::<Self>(&known).ok());
+        if let Some(known) = known
+            && (&known.commit, &known.checked_by) == (&commit, &checked_by)
+        {
+            return Some(known);
+        }
+        static COPIES: AtomicUsize = AtomicUsize::new(0);
+        let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+        let copy = format!("renium-commit-{}-{copy}", std::process::id());
+        let folder = std::env::temp_dir().join(copy);
+        let read = (|| -> Result<_> {
+            Repository::of(&loaded.root)?.checkout(&commit, &folder)?;
+            let project = folder.join(loaded.path.file_name().context("no project file")?);
+            let files = crate::cli::syntax::project_luau_files(Some(&project), &folder)?;
+            let then = config::load_project(Some(&project), None)?;
+            Ok(Analysis::of(&then, &files, strict)?.known())
+        })();
+        discard_directory(&folder);
+        let last = Self {
+            commit,
+            checked_by,
+            told: read.ok()?,
+        };
+        // The next check reads the commit again where this cannot be kept.
+        let _ = serde_json::to_vec(&last).map(|last| fs::write(&kept, last));
+        Some(last)
+    }
+}
+
+/// Those of `now` that `then` does not have. Each one there stands for one: in
+/// the same script and line, else in the same script, else in the same line of
+/// another script, where the code came from.
+fn new_since(now: Vec<Known>, then: &[Known]) -> Vec<usize> {
+    let ways: [fn(&Known) -> [&str; 3]; 3] = [
+        |(script, text, line)| [script, text, line],
+        |(script, text, _)| [script, text, ""],
+        |(_, text, line)| ["", text, line],
+    ];
+    let mut new = (0..now.len()).collect::<Vec<_>>();
+    let mut left = then.iter().collect::<Vec<_>>();
+    for way in ways {
+        let mut free = HashMap::<_, usize>::new();
+        for known in &left {
+            *free.entry(way(known)).or_default() += 1;
+        }
+        let mut taken = HashMap::<_, usize>::new();
+        new.retain(|at| {
+            let key = way(&now[*at]);
+            let Some(free) = free.get_mut(&key).filter(|free| **free > 0) else {
+                return true;
+            };
+            *free -= 1;
+            *taken.entry(key).or_default() += 1;
+            false
+        });
+        left.retain(|known| {
+            let taken = taken.get_mut(&way(known)).filter(|taken| **taken > 0);
+            taken.map(|taken| *taken -= 1).is_none()
+        });
+    }
+    new
+}
+
+fn is_error(kind: &str) -> bool {
+    kind.ends_with("Error")
+}
+
+fn is_warning(kind: &str) -> bool {
+    !is_error(kind) && kind != "DeprecatedApi" && !STYLE.contains(&kind)
+}
+
 impl Analysis {
     pub(crate) fn of(
         loaded: &config::LoadedProject,
@@ -1009,8 +1105,27 @@ impl Analysis {
 
     /// The scripts, by their place in `scripts`, that have a type error.
     pub(crate) fn mistyped(&self) -> BTreeSet<usize> {
-        let errors = self.of_kind(|kind| kind.ends_with("Error"));
+        let errors = self.of_kind(is_error);
         errors.iter().map(|told| told.script).collect()
+    }
+
+    fn known_as(&self, told: &Told) -> Known {
+        let script = &self.scripts[told.script];
+        let line = script.text.lines().nth(told.line.saturating_sub(1));
+        let line = line.unwrap_or_default().trim();
+        (script.name.clone(), told.text.clone(), line.to_string())
+    }
+
+    fn known(&self) -> Vec<Known> {
+        let told = self.of_kind(|kind| is_error(kind) || is_warning(kind));
+        told.into_iter().map(|told| self.known_as(told)).collect()
+    }
+
+    /// Whether so much is told that nobody sees what is new in it.
+    pub(crate) fn is_long(&self) -> bool {
+        self.of_kind(|kind| is_error(kind) || is_warning(kind))
+            .len()
+            > LISTED_AS_THEY_ARE
     }
 
     /// The rows for `told`: what is said with the script and its lines, or
@@ -1066,9 +1181,38 @@ impl Analysis {
     }
 
     /// Adds what was found to the answer of `rbx ck` for the scripts `asked`,
-    /// or for those git named.
-    pub(crate) fn tell(&self, result: &mut Value, asked: Option<Vec<String>>) {
-        let errors = self.of_kind(|kind| kind.ends_with("Error"));
+    /// or for those git named: of the errors and warnings only what the `last`
+    /// commit does not have.
+    pub(crate) fn tell(
+        &self,
+        result: &mut Value,
+        asked: Option<Vec<String>>,
+        last: Option<&LastCommit>,
+    ) {
+        let mut in_last = Vec::new();
+        let mut new_of = |kind: &str, fits: fn(&str) -> bool| {
+            let told = self.of_kind(fits);
+            let Some(last) = last else {
+                return told;
+            };
+            let now = told.iter().map(|told| self.known_as(told)).collect();
+            let new = new_since(now, &last.told);
+            let known = told.len() - new.len();
+            if known > 0 {
+                let more = if known == 1 { "" } else { "s" };
+                in_last.push(format!("{known} {kind}{more}"));
+            }
+            new.into_iter().map(|at| told[at]).collect()
+        };
+        let errors = new_of("type error", is_error);
+        let warnings = new_of("warning", is_warning);
+        if let Some(last) = last.filter(|_| !in_last.is_empty()) {
+            result["asBefore"] = json!(format!(
+                "{} the last commit ({}) has too; --all lists them",
+                in_last.join(" and "),
+                &last.commit[..9]
+            ));
+        }
         if !errors.is_empty() {
             result["ok"] = json!(false);
             result["typeErrors"] = self.rows(&errors);
@@ -1076,10 +1220,6 @@ impl Analysis {
                 result["withoutTypeErrors"] = json!(self.scripts.len() - self.mistyped().len());
             }
         }
-        let kinds = |kind: &str| {
-            !kind.ends_with("Error") && kind != "DeprecatedApi" && !STYLE.contains(&kind)
-        };
-        let warnings = self.of_kind(kinds);
         if !warnings.is_empty() {
             result["warnings"] = self.rows(&warnings);
         }
@@ -1310,6 +1450,29 @@ mod tests {
             .map(|node| (&*node.name, &*node.file_paths[0]));
         let told = told.collect::<Vec<_>>();
         assert_eq!(told, [("A", "/game/a"), ("A[2]", "/copy")]);
+    }
+
+    #[test]
+    fn what_the_last_commit_tells_too_is_not_new() {
+        let known = |told: &str| {
+            let mut parts = told.split('|').map(str::to_string);
+            let mut part = || parts.next().unwrap();
+            (part(), part(), part())
+        };
+        let new = |now: &[&str], then: &[&str]| {
+            let then = then.iter().map(|told| known(told)).collect::<Vec<_>>();
+            let new = new_since(now.iter().map(|told| known(told)).collect(), &then);
+            new.into_iter().map(|at| now[at]).collect::<Vec<_>>()
+        };
+        let then = ["A|no number|f(x)", "A|no number|g(x)", "B|no key|t.a"];
+        assert_eq!(new(&then, &then), [""; 0]);
+        // One line more has the same error.
+        let now = ["A|no number|f(x)", "A|no number|h(x)", "A|no number|g(x)"];
+        assert_eq!(new(&now, &then), ["A|no number|h(x)"]);
+        // The line was written anew, and the script is another now.
+        assert_eq!(new(&["A|no number|f(y)", "C|no key|t.a"], &then), [""; 0]);
+        let now = ["A|no number|f(x)", "A|no text|f(x)", "C|no key|t.b"];
+        assert_eq!(new(&now, &then), ["A|no text|f(x)", "C|no key|t.b"]);
     }
 
     #[test]
