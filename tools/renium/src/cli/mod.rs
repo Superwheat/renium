@@ -4146,6 +4146,9 @@ pub(super) struct StudioChangeStateArgs {
     /// What the request does with the claim on Live Sync of the place.
     #[arg(skip)]
     pub(super) live_sync_lock: Option<&'static str>,
+    /// Whether that claim holds Rojo's lock of the place too.
+    #[arg(skip)]
+    pub(super) shares_with_rojo: bool,
 }
 
 impl From<LiveStartArgs> for StudioChangeStateArgs {
@@ -4167,6 +4170,7 @@ impl From<LiveStartArgs> for StudioChangeStateArgs {
             event_wait_seconds: None,
             context_bound: false,
             live_sync_lock: None,
+            shares_with_rojo: false,
         }
     }
 }

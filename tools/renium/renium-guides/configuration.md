@@ -17,7 +17,7 @@
 - A `.model.json`, `.txt` or `.csv` file that the tree names by its own `$path` takes changed values back too. When its instance is renamed or deleted in Studio, the file stays and the pull names it: change the tree then.
 - All other instances stay in `instances/`, which Rojo does not read. A teammate who syncs with Rojo needs the place itself for them, and Rojo deletes what the files do not have inside a folder mapped with `$path`: put such instances elsewhere, into a `.model.json` or `.rbxm` file, or set `"$ignoreUnknownInstances": true` on the node.
 - A folder may stand in two places of the tree, or inside another mapped folder: its files are in both. A pull writes the place that changed. When both changed one file differently, the pull stops and names it: make the two alike in Studio.
-- Only one of the two programs syncs into a Studio at a time.
+- Only one of the two programs syncs into a place at a time. In Team Create, `rbx lon` is refused while a teammate's Rojo syncs there (`liveSyncHolder` names them), and Rojo is refused while Live Sync runs.
 - When nobody uses Rojo any more, `rbx ir --apply` writes its whole project into `renium.project.jsonc`; then delete the Rojo file. `rbx ir --preview` only prints it. `rbx pv` tells when both files are there and differ.
 - A library project becomes `ReplicatedStorage.NAME`, and `rbx build -o lib.rbxm` builds it alone.
 - References by `Rojo_Id` and `Rojo_Target_NAME` attributes work as in Rojo, and `syncbackRules` hold for a pull (`ignoreTrees`, `ignoreProperties`).

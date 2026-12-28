@@ -3,6 +3,7 @@ local BridgeSessionLock = {}
 local LOCK_NAME = "__Renium_SessionLock"
 local LOCK_MARKER = "ReniumSessionLock"
 local LIVE_SYNC = "liveSync"
+local ROJO_LOCK_NAME = "__Rojo_SessionLock"
 
 -- A collaborator as the panel names them: display name, user name and id.
 function BridgeSessionLock.personText(person: { [string]: any }?): string
@@ -24,6 +25,9 @@ end
 -- A Renium older than 0.7.1 took a lock with a `Runtime` attribute for being
 -- connected at all; those say nothing about Live Sync and hold nothing here,
 -- and a lock without that attribute holds nothing for them.
+-- Rojo's plugin has such a lock too, an ObjectValue that stays in ServerStorage
+-- and points at the Player whose Rojo syncs. A collaborator's Rojo keeps Live
+-- Sync out, and Live Sync of a project that Rojo reads too keeps Rojo out.
 function BridgeSessionLock.create(
 	runtimeId: string,
 	version: string,
@@ -37,6 +41,7 @@ function BridgeSessionLock.create(
 	local liveSyncWanted = false
 	local lost = nil
 	local lostUnreported = false
+	local sharesWithRojo = false
 
 	-- An Edit window has a local player only in a Team Create session.
 	local function teamCreateActive(): boolean
@@ -105,6 +110,30 @@ function BridgeSessionLock.create(
 		return holder, older
 	end
 
+	local function rojoLock(): Instance?
+		local lock = ServerStorage:FindFirstChild(ROJO_LOCK_NAME)
+		return if lock and lock:IsA("ObjectValue") then lock else nil
+	end
+
+	-- Rojo's lock where another collaborator's Rojo holds it.
+	local function foreignRojo(): Instance?
+		local lock = rojoLock()
+		return if lock and present(lock) and lock.Value ~= Players.LocalPlayer then lock else nil
+	end
+
+	local function claimFromRojo()
+		local lock = rojoLock()
+		if lock == nil then
+			lock = Instance.new("ObjectValue")
+			lock.Name = ROJO_LOCK_NAME
+			lock.Archivable = false
+			lock.Value = Players.LocalPlayer
+			lock.Parent = ServerStorage
+		else
+			lock.Value = Players.LocalPlayer
+		end
+	end
+
 	local function owned(): Instance?
 		for _, lock in ServerStorage:GetChildren() do
 			if isSessionLock(lock) and session(lock) == runtimeId then
@@ -118,6 +147,13 @@ function BridgeSessionLock.create(
 		for _, lock in ServerStorage:GetChildren() do
 			if isSessionLock(lock) and session(lock) == runtimeId then
 				lock:Destroy()
+			end
+		end
+		if sharesWithRojo then
+			sharesWithRojo = false
+			local lock = rojoLock()
+			if lock and lock.Value == Players.LocalPlayer then
+				lock.Value = nil
 			end
 		end
 	end
@@ -137,6 +173,12 @@ function BridgeSessionLock.create(
 			described.since = since(holder)
 			described.version = tostring(holder:GetAttribute("Version") or "")
 			details.holder = described
+		else
+			local rojo = foreignRojo()
+			if rojo then
+				details.holder = person(rojo)
+				details.holder.program = "Rojo"
+			end
 		end
 		if #older > 0 then
 			details.olderSessions = {}
@@ -173,8 +215,9 @@ function BridgeSessionLock.create(
 	end
 
 	-- Claims Live Sync of the place for this session. Another collaborator's
-	-- claim stands unless `takeOver` removes it; theirs then ends.
-	function api.holdLiveSync(takeOver: boolean?): { [string]: any }
+	-- claim stands unless `takeOver` removes it; theirs then ends. Rojo asks for
+	-- its lock only as it connects, so a Rojo that syncs goes on beside.
+	function api.holdLiveSync(takeOver: boolean?, withRojo: boolean?): { [string]: any }
 		lost = nil
 		lostUnreported = false
 		if not teamCreateActive() then
@@ -203,6 +246,9 @@ function BridgeSessionLock.create(
 					lock:Destroy()
 				end
 			end
+		elseif holder == nil and not takeOver and foreignRojo() then
+			liveSyncWanted = false
+			return describe()
 		end
 		local lock = owned()
 		if lock == nil or not lock:IsA("ObjectValue") or not holdsLiveSync(lock) then
@@ -226,6 +272,9 @@ function BridgeSessionLock.create(
 		liveSyncWanted = current() == lock
 		if not liveSyncWanted then
 			removeOwnedLocks()
+		elseif withRojo then
+			sharesWithRojo = true
+			claimFromRojo()
 		end
 		return describe()
 	end
@@ -234,7 +283,7 @@ function BridgeSessionLock.create(
 	-- that was taken stays taken.
 	function api.keepLiveSync()
 		if lost == nil and teamCreateActive() and current() == nil then
-			api.holdLiveSync(false)
+			api.holdLiveSync(false, sharesWithRojo)
 		end
 	end
 
@@ -259,6 +308,9 @@ function BridgeSessionLock.create(
 	end
 
 	function api.isLockInstance(instance: Instance): boolean
+		if instance.Name == ROJO_LOCK_NAME and instance:IsA("ObjectValue") and instance.Parent == ServerStorage then
+			return true
+		end
 		local value = instance
 		while value ~= nil and value ~= ServerStorage do
 			if isSessionLock(value) then
@@ -271,7 +323,7 @@ function BridgeSessionLock.create(
 
 	-- A lock and everything inside one lie under an instance of the lock's name.
 	function api.holdsLock(root: Instance): boolean
-		return root:FindFirstChild(LOCK_NAME, true) ~= nil
+		return root:FindFirstChild(LOCK_NAME, true) ~= nil or root == ServerStorage and rojoLock() ~= nil
 	end
 
 	local checkPending = false

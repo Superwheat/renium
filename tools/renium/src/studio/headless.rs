@@ -56,7 +56,8 @@ const IDLE_SECONDS: &str = "1800";
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
-const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
+// A processor draws the first picture of a big place in a minute or more.
+const CAPTURE_LIMIT: Duration = Duration::from_secs(300);
 // A game that runs gets up to 30 s for its last moment.
 const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
