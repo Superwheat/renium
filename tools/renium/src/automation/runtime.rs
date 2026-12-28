@@ -4665,7 +4665,11 @@ fn automation_live_operation_result(
     let _transition = transition
         .as_ref()
         .map(|transition| transition.lock_recover());
-    let restore_failed = |failure: automation::Failure| {
+    let restore_failed = |mut failure: automation::Failure| {
+        failure.0.m = format!(
+            "Live Sync is off, `rbx lon` starts it again: {}",
+            failure.0.m
+        );
         state
             .live_sync()
             .note_restore_failure(context, failure.0.m.clone());
@@ -4749,9 +4753,7 @@ fn automation_live_operation_result(
     if operation == op::LIVE_STATUS
         && let Some(message) = state.live_sync().restore_failure(context)
     {
-        daemon["error"] = json!(format!(
-            "Live Sync is off, `rbx lon` starts it again: {message}"
-        ));
+        daemon["error"] = json!(message);
     }
     Ok(merge_live_status(plugin, daemon, options.compact))
 }
