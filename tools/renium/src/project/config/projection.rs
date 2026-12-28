@@ -350,6 +350,7 @@ fn unstaged_project(loaded: &LoadedProject) -> ProjectionStage {
         services: BTreeMap::new(),
         own: HashMap::new(),
         dated: BTreeMap::new(),
+        kept: None,
     }
 }
 
@@ -455,10 +456,10 @@ pub(crate) fn stage_some(
     );
     let kept = entry.try_lock().ok().and_then(|mut kept| kept.take());
     let kept = kept.filter(|kept| kept.is_of(&project));
-    let kept = kept.or_else(|| left_copy::take(loaded, &project));
+    let kept = kept.or_else(|| left_copy::take(loaded, &kept_under(loaded), &project));
     let (mut kept, _) = CachedProjection::now(loaded, project, kept, inputs, &[])?;
     kept.compose(loaded, &wanted, |named| own.hold(named), &own.source_root)?;
-    let stage = kept.stage(|service| wanted.contains(service));
+    let stage = kept.stage(&entry, |service| wanted.contains(service));
     if let Ok(mut slot) = entry.try_lock() {
         slot.get_or_insert(kept);
     }
@@ -621,10 +622,42 @@ pub fn stage_project_cached(
     loaded: &LoadedProject,
     changed_sources: &[PathBuf],
 ) -> Result<ProjectionStage> {
-    let (entry, project) = (
-        projection_cache_entry(&kept_under(loaded)),
-        hash_of(loaded)?,
-    );
+    stage_kept(loaded, &kept_under(loaded), changed_sources, |_| Ok(()))
+}
+
+/// `stage_project` for a push of what the project at `authored` holds, which
+/// lies in a folder of its own for each. The copy is kept for the next one,
+/// which composes the services anew whose files say something else.
+pub(crate) fn stage_pushed(loaded: &LoadedProject, authored: &Path) -> Result<ProjectionStage> {
+    let _span = crate::app::profile::span("project stage");
+    let key = fs::canonicalize(authored).unwrap_or_else(|_| absolute_path(authored));
+    stage_kept(loaded, &key, &[], |inputs| {
+        let ProjectionInputs { roots, stamps, .. } = inputs;
+        // The source root is there when a push sends something of it.
+        let source_root = loaded.root.join(&loaded.project.source_root);
+        stamps
+            .retain(|(root, below), _| !below.as_os_str().is_empty() || roots[root] != source_root);
+        (stamps.par_iter_mut()).try_for_each(|((root, below), stamp)| {
+            if matches!(stamp, ProjectionInputStamp::File(..)) {
+                let file = match below.as_os_str().is_empty() {
+                    true => roots[root].clone(),
+                    false => roots[root].join(below),
+                };
+                *stamp = ProjectionInputStamp::Holds(Sha256::digest(fs::read(file)?).into());
+            }
+            Ok(())
+        })
+    })
+}
+
+/// The project in the copy that is kept under `key`.
+fn stage_kept(
+    loaded: &LoadedProject,
+    key: &Path,
+    changed_sources: &[PathBuf],
+    look_into: impl FnOnce(&mut ProjectionInputs) -> Result<()>,
+) -> Result<ProjectionStage> {
+    let (entry, project) = (projection_cache_entry(key), hash_of(loaded)?);
     let mut cache = entry.lock_recover();
     let kept = cache.take().filter(|kept| kept.is_of(&project));
     if kept.is_none() && !project_requires_temporary_stage(loaded)? {
@@ -632,10 +665,11 @@ pub fn stage_project_cached(
         validate_project(loaded)?;
         return Ok(unstaged_project(loaded));
     }
-    let kept = kept.or_else(|| left_copy::take(loaded, &project));
-    let inputs = Arc::new(projection_inputs(loaded)?);
+    let kept = kept.or_else(|| left_copy::take(loaded, key, &project));
+    let mut inputs = projection_inputs(loaded)?;
+    look_into(&mut inputs)?;
     let (mut kept, other_files) =
-        CachedProjection::now(loaded, project, kept, inputs, changed_sources)?;
+        CachedProjection::now(loaded, project, kept, Arc::new(inputs), changed_sources)?;
     if other_files {
         validate_project(loaded)?;
     }
@@ -643,7 +677,7 @@ pub fn stage_project_cached(
     kept.services.retain(|service, _| present.contains(service));
     let copy = kept.copy.0.clone();
     kept.compose(loaded, &present, |named| !present.contains(named), &copy)?;
-    let stage = kept.stage(|_| true);
+    let stage = kept.stage(&entry, |_| true);
     *cache = Some(kept);
     Ok(stage)
 }
@@ -651,15 +685,13 @@ pub fn stage_project_cached(
 /// Writes staged stores as a command changed them, and has the next staging
 /// make their services again from the project's files.
 pub(crate) fn rewrite_staged_stores(
-    loaded: &LoadedProject,
     stage: &ProjectionStage,
     stores: BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
-    let key = fs::canonicalize(&loaded.path).unwrap_or_else(|_| absolute_path(&loaded.path));
-    let entry = projection_cache_entry(&key);
-    let mut kept = entry.lock_recover();
+    let mut kept = stage.kept.as_ref().map(|entry| entry.lock_recover());
     for (service, bytes) in stores {
-        if let Some(kept) = (kept.as_mut()).filter(|kept| kept.copy.0 == stage.root) {
+        let kept = kept.as_mut().and_then(|kept| kept.as_mut());
+        if let Some(kept) = kept.filter(|kept| kept.copy.0 == stage.root) {
             kept.services.remove(&service);
         }
         atomic_write_file(&service_settings_path(&stage.root.join(&service)), &bytes)?;
@@ -695,6 +727,7 @@ impl CachedProjection {
         let fresh = |inputs| {
             let kept = Self {
                 copy: Arc::new(StageRoot::of(loaded, fresh_kept_stage()?)),
+                root: loaded.root.clone(),
                 project_hash,
                 inputs,
                 services: BTreeMap::new(),
@@ -704,30 +737,50 @@ impl CachedProjection {
         let Some(mut kept) = kept else {
             return fresh(inputs);
         };
+        kept.move_to(loaded);
         let (changed, other_files) = match Arc::ptr_eq(&kept.inputs, &inputs) {
             true => (Vec::new(), false),
             false => stale_projection_inputs(loaded, &kept.inputs, &inputs),
         };
-        let Some((mut stale, texts)) = kept.touched(loaded, changed, changed_sources)? else {
+        let Some(mut touched) = kept.touched(loaded, &inputs, changed, changed_sources)? else {
             return fresh(inputs);
         };
-        let refers = |record: &StageRecord| !record.outward.is_disjoint(&stale);
-        let refers = (kept.services.iter())
-            .filter(|(_, record)| refers(record))
-            .map(|(service, _)| service.clone())
-            .collect::<Vec<_>>();
-        stale.extend(refers);
-        kept.renew(loaded, &stale, texts)?;
+        kept.renew(loaded, touched.stale, &touched.moved)?;
+        touched
+            .grown
+            .retain(|service| kept.services.contains_key(service));
+        let mut stale = BTreeSet::new();
+        for service in touched.grown {
+            if lacks_rows(&kept.copy.0.join(&service), &service)? {
+                stale.insert(service);
+            }
+        }
+        kept.renew(loaded, stale, &[])?;
         kept.inputs = inputs;
         Ok((kept, other_files))
     }
 
-    /// The services that the files changed since make stale, and the scripts
-    /// that only have another text now, each with its place in the copy. None
-    /// where a file may belong to any service.
+    /// Has the copy be one of `loaded`, the same project in a folder that may
+    /// be another one. A service that a command still reads stays behind.
+    fn move_to(&mut self, loaded: &LoadedProject) {
+        if self.root == loaded.root {
+            return;
+        }
+        let from = std::mem::replace(&mut self.root, loaded.root.clone());
+        self.services.retain(|_, record| {
+            Arc::get_mut(record)
+                .map(|record| record.move_files(&from, &loaded.root))
+                .is_some()
+        });
+        self.copy.is_now_of(loaded);
+    }
+
+    /// What the files changed since do to the copy. None where one may belong
+    /// to any service.
     fn touched(
         &self,
         loaded: &LoadedProject,
+        inputs: &ProjectionInputs,
         mut changed: Vec<PathBuf>,
         changed_sources: &[PathBuf],
     ) -> Result<Option<Touched>> {
@@ -736,62 +789,96 @@ impl CachedProjection {
         changed.retain(|source| projection_path_key(source) != project_file);
         changed.sort();
         changed.dedup();
-        let (mut stale, mut texts) = (BTreeSet::new(), Vec::new());
+        let mut touched = Touched::default();
+        let is_text = |path: &Path| path_extension_is(path, &["lua", "luau"]);
         for source in changed {
             let relatives = project_source_to_staged_relatives(loaded, &source)?;
             if relatives.is_empty() {
                 return Ok(None);
             }
-            let is_text = |path: &Path| path_extension_is(path, &["lua", "luau"]);
-            let text = source.is_file() && is_text(&source);
+            let is = Stands::at(&source);
+            let below_a_root = !inputs.roots.values().any(|root| *root == source);
+            let goes_by_its_name = below_a_root && loaded.project.sync_rules.is_empty();
             for relative in relatives {
-                let staged = self.copy.0.join(&relative);
-                if text && is_text(&relative) && staged.is_file() {
-                    texts.push((source.clone(), relative));
-                    continue;
-                }
-                let names_a_service =
-                    relative.components().count() > 1 || !source.is_file() && !staged.is_file();
-                match relative.components().next() {
-                    Some(Component::Normal(service)) if names_a_service => {
-                        stale.extend(service.to_str().map(str::to_string));
-                    }
+                let staged = Stands::at(&self.copy.0.join(&relative));
+                let depth = relative.components().count();
+                let service = match relative.components().next() {
+                    Some(Component::Normal(service)) => service.to_str().unwrap_or_default(),
                     _ => return Ok(None),
+                };
+                let text = is_text(&source) && is_text(&relative);
+                // A project inside may have rules of its own.
+                let known = (self.services.get(service))
+                    .filter(|record| {
+                        !record
+                            .transforms
+                            .iter()
+                            .any(ProjectionTransform::is_project)
+                    })
+                    .filter(|_| goes_by_its_name);
+                let follows = match (is, staged) {
+                    (Stands::File, Stands::File) => text,
+                    (Stands::File, Stands::Nowhere) => text && depth > 1 && known.is_some(),
+                    (Stands::Folder, Stands::Nowhere) => known.is_some(),
+                    // Its row goes with it where no store holds that.
+                    (Stands::Nowhere, Stands::File | Stands::Folder) => {
+                        (text || staged == Stands::Folder)
+                            && known.is_some_and(|record| record.adopted.is_empty())
+                    }
+                    _ => false,
+                };
+                if follows {
+                    if staged == Stands::Nowhere {
+                        touched.grown.insert(service.to_string());
+                    }
+                    touched.moved.push((source.clone(), relative));
+                } else if depth > 1 || is != Stands::File && staged != Stands::File {
+                    touched.stale.insert(service.to_string());
+                } else {
+                    return Ok(None);
                 }
             }
         }
-        Ok(Some((stale, texts)))
+        Ok(Some(touched))
     }
 
-    /// Takes the `stale` services out of the copy, and gives scripts there
-    /// their `texts`.
+    /// Takes the `stale` services out of the copy with those that refer into
+    /// them, and has the scripts and folders that `moved` stand there as they
+    /// do at their sources.
     fn renew(
         &mut self,
         loaded: &LoadedProject,
-        stale: &BTreeSet<String>,
-        texts: Vec<(PathBuf, PathBuf)>,
+        mut stale: BTreeSet<String>,
+        moved: &[(PathBuf, PathBuf)],
     ) -> Result<()> {
-        if texts.is_empty()
-            && !stale
-                .iter()
-                .any(|service| self.services.contains_key(service))
-        {
+        let refers = |record: &StageRecord| !record.outward.is_disjoint(&stale);
+        let refers = (self.services.iter())
+            .filter(|(_, record)| refers(record))
+            .map(|(service, _)| service.clone())
+            .collect::<Vec<_>>();
+        stale.extend(refers);
+        let holds = |service: &String| self.services.contains_key(service);
+        if moved.is_empty() && !stale.iter().any(holds) {
             return Ok(());
         }
-        self.leave_to_readers(loaded, stale)?;
-        let mut writes = Vec::with_capacity(texts.len());
-        for (source, relative) in texts {
-            match fs::read(&source) {
-                Ok(bytes) => writes.push((self.copy.0.join(relative), bytes)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("Failed to read {}", source.display()));
-                }
+        self.leave_to_readers(loaded, &stale)?;
+        let mut writes = Vec::with_capacity(moved.len());
+        for (source, relative) in moved {
+            let staged = self.copy.0.join(relative);
+            if source.is_dir() {
+                fs::create_dir_all(staged)?;
+                continue;
+            }
+            let bytes = unless_gone(fs::read(source))
+                .with_context(|| format!("Failed to read {}", source.display()))?;
+            match bytes {
+                Some(bytes) => writes.push((staged, bytes)),
+                None if staged.is_dir() => fs::remove_dir_all(staged)?,
+                None => _ = unless_gone(fs::remove_file(staged))?,
             }
         }
         write_file_transaction(&writes)?;
-        for service in stale {
+        for service in &stale {
             self.services.remove(service);
             let staged = self.copy.0.join(service);
             if staged.exists() {
@@ -842,7 +929,11 @@ impl CachedProjection {
         Ok(())
     }
 
-    fn stage(&self, wanted: impl Fn(&str) -> bool) -> ProjectionStage {
+    fn stage(
+        &self,
+        entry: &super::ProjectionCacheEntry,
+        wanted: impl Fn(&str) -> bool,
+    ) -> ProjectionStage {
         let services = (self.services.iter())
             .filter(|(service, _)| wanted(service))
             .map(|(service, record)| (service.clone(), Arc::clone(record)));
@@ -852,6 +943,7 @@ impl CachedProjection {
             services: services.collect(),
             own: HashMap::new(),
             dated: BTreeMap::new(),
+            kept: Some(Arc::clone(entry)),
         }
     }
 
@@ -874,8 +966,49 @@ impl CachedProjection {
     }
 }
 
-/// Services by their names, and scripts, each with its place in a staged copy.
-type Touched = (BTreeSet<String>, Vec<(PathBuf, PathBuf)>);
+/// What changed files do to a staged copy.
+#[derive(Default)]
+struct Touched {
+    /// The services to compose anew.
+    stale: BTreeSet<String>,
+    /// The scripts and folders to have there as they are now, each with its
+    /// place in the copy.
+    moved: Vec<(PathBuf, PathBuf)>,
+    /// The services that get one of these which the copy lacks.
+    grown: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stands {
+    File,
+    Folder,
+    Nowhere,
+}
+
+impl Stands {
+    fn at(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(found) if found.is_dir() => Self::Folder,
+            Ok(_) => Self::File,
+            Err(_) => Self::Nowhere,
+        }
+    }
+}
+
+/// Whether the folder of a staged service has a script or a folder that its
+/// store has no row for.
+fn lacks_rows(folder: &Path, service: &str) -> Result<bool> {
+    let _span = crate::app::profile::span("staged rows looked up");
+    let made = crate::rbx::model::source_rows_document(folder, service)?;
+    let store = service_settings_path(folder);
+    if !store.is_file() {
+        return Ok(true);
+    }
+    let mut store = SettingsBytecode::read_structure_file(&store)?;
+    let held = store.instances.len();
+    merge_source_only_document(&mut store, &made)?;
+    Ok(store.instances.len() > held)
+}
 
 /// The files and folders a staged copy reads. A source that is one file
 /// counts as that file alone, not as the folder it sits in.
@@ -994,7 +1127,7 @@ fn stale_projection_inputs(
     staged: &ProjectionInputs,
     current: &ProjectionInputs,
 ) -> (Vec<PathBuf>, bool) {
-    use ProjectionInputStamp::File;
+    use ProjectionInputStamp::{File, Holds};
     let mut shape_changed = false;
     let mut stale = Vec::new();
     let removed = (staged.stamps.keys()).filter(|entry| !current.stamps.contains_key(*entry));
@@ -1002,7 +1135,10 @@ fn stale_projection_inputs(
         let previous = staged.stamps.get(entry);
         (previous != Some(stamp)).then_some((
             entry,
-            matches!((previous, stamp), (Some(File(..)), File(..))),
+            matches!(
+                (previous, stamp),
+                (Some(File(..)), File(..)) | (Some(Holds(_)), Holds(_))
+            ),
         ))
     });
     for ((root, relative), rewritten) in written.chain(removed.map(|entry| (entry, false))) {

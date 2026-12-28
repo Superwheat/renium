@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::projection::{kept_under, stamps_below};
+use super::projection::stamps_below;
 use super::{
     CachedProjection, LoadedProject, ProjectScriptNaming, ProjectionInputStamp, ProjectionInputs,
     StageRecord, StageRoot, script_namings_below, take_script_namings,
@@ -49,6 +49,7 @@ struct Left {
     /// written to it.
     started: SystemTime,
     inputs: Arc<ProjectionInputs>,
+    root: PathBuf,
     services: BTreeMap<String, Arc<StageRecord>>,
     namings: Vec<(PathBuf, ProjectScriptNaming)>,
     /// The files of the copy: a system cleans old ones out of the temporary
@@ -134,16 +135,20 @@ pub(super) fn leave(project: &Path, kept: CachedProjection) -> Result<()> {
         namings: script_namings_below(folder),
         files: files_of(folder),
         inputs: kept.inputs,
+        root: kept.root,
         services: kept.services,
     };
     fs::write(folder.join(RECORD), rmp_serde::to_vec(&left)?)?;
     fs::rename(folder, place(project)).context("Another copy is there")
 }
 
-/// The copy that a process left of this project, now this one's.
-pub(super) fn take(loaded: &LoadedProject, project_hash: &str) -> Option<CachedProjection> {
-    let project = kept_under(loaded);
-    let left = place(&project);
+/// The copy that a process left of this project under `key`, now this one's.
+pub(super) fn take(
+    loaded: &LoadedProject,
+    key: &Path,
+    project_hash: &str,
+) -> Option<CachedProjection> {
+    let left = place(key);
     if !is_own(&left) {
         return None;
     }
@@ -160,7 +165,7 @@ pub(super) fn take(loaded: &LoadedProject, project_hash: &str) -> Option<CachedP
     let start = started();
     let since = (start.duration_since(left.started)).unwrap_or_else(|error| error.duration());
     if since > SAME_START
-        || left.of != LeftOf::now(&project, project_hash).ok()?
+        || left.of != LeftOf::now(key, project_hash).ok()?
         || left.files != files_of(&copy.0)
     {
         return None;
@@ -177,6 +182,7 @@ pub(super) fn take(loaded: &LoadedProject, project_hash: &str) -> Option<CachedP
     }
     Some(CachedProjection {
         copy: Arc::new(copy),
+        root: left.root,
         project_hash: project_hash.to_string(),
         inputs: Arc::new(inputs),
         services: left.services,

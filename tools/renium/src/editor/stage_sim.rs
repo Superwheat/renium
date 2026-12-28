@@ -28,7 +28,7 @@ use crate::automation::tools::script_files;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{
     LoadedProject, forget_projection, leave_projection, load_project, stage_one_service,
-    stage_project, stage_project_cached, stage_to_read,
+    stage_project, stage_project_cached, stage_pushed, stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
@@ -185,16 +185,59 @@ impl Project {
             .replace('\\', "/")
     }
 
+    /// Pushes these paths from a folder of its own, as a planned push does with
+    /// some of the scripts it sends nothing of left out, and fails where the
+    /// copy that is kept for such pushes is then not as a fresh one.
+    fn push_apart(&self, named: &[PathBuf], rng: &mut SimRng) -> Result<(), String> {
+        let sent = self.root.with_extension("sent");
+        let outcome = (|| {
+            for (folder, _) in STORES {
+                fs::create_dir_all(sent.join(folder)).map_err(text_of)?;
+            }
+            fs::write(sent.join("renium.project.jsonc"), PROJECT).map_err(text_of)?;
+            for folder in ["src", "instances"] {
+                for (path, bytes) in staged_files(&self.root.join(folder))? {
+                    let path = Path::new(folder).join(path);
+                    let is_named = named.iter().any(|named| self.root.join(&path) == *named);
+                    let is_script = path.extension().is_some_and(|ext| ext == "luau");
+                    if is_script && !is_named && rng.below(2) == 0 {
+                        continue;
+                    }
+                    let path = sent.join(path);
+                    fs::create_dir_all(path.parent().unwrap()).map_err(text_of)?;
+                    fs::write(path, bytes).map_err(text_of)?;
+                }
+            }
+            let loaded = load_project(None, Some(&sent)).map_err(text)?;
+            let moved = named.iter().map(|path| {
+                let below = path.strip_prefix(&self.root).unwrap();
+                sent.join(below)
+            });
+            let mut args = push_args(&sent);
+            args.changed_paths = moved.collect();
+            args.link_project_root = Some(self.root.clone());
+            collect_project_editor_changes(&args).map_err(text)?;
+            let kept = stage_pushed(&loaded, &self.root).map_err(text)?;
+            let fresh = stage_project(&loaded).map_err(text)?;
+            let files = [&kept, &fresh].map(|stage| staged_files(stage.root()));
+            let [held, made] = files;
+            if let Some(difference) = first_difference(&held?, &made?) {
+                return Err(format!("for a push {difference}"));
+            }
+            let (held, made) = (kept.records(), fresh.records());
+            match held == made {
+                true => Ok(()),
+                false => Err(format!("for a push the kept copy notes {held}, not {made}")),
+            }
+        })();
+        let _ = fs::remove_dir_all(&sent);
+        outcome
+    }
+
     /// The changes a push of these paths collects, and what it would send to
     /// Studio of them, without the places on disk it was read from.
     fn push(&self, named: &[PathBuf]) -> Result<(EditorChangeSet, Value), String> {
-        let mut args = PushEditorChangesArgs::new(
-            ProjectSourceArgs {
-                project_root: self.root.clone(),
-                src_root: PathBuf::from("src"),
-            },
-            BridgeConnectionArgs::local(0.1),
-        );
+        let mut args = push_args(&self.root);
         args.changed_paths = named.to_vec();
         let (changes, _) = collect_project_editor_changes(&args).map_err(text)?;
         let mut sources = serde_json::to_value(&changes.source_changes).unwrap();
@@ -262,6 +305,14 @@ impl Project {
         }
         Ok(None)
     }
+}
+
+fn push_args(root: &Path) -> PushEditorChangesArgs {
+    let project = ProjectSourceArgs {
+        project_root: root.to_path_buf(),
+        src_root: PathBuf::from("src"),
+    };
+    PushEditorChangesArgs::new(project, BridgeConnectionArgs::local(0.1))
 }
 
 fn text(error: anyhow::Error) -> String {
@@ -396,6 +447,15 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                     .map(|path| project.shown(path))
                     .collect::<Vec<_>>()
             ));
+            if !named.is_empty() && rng.below(2) == 0 {
+                match rng.below(6) {
+                    0 => forget_projection(&project.root),
+                    1 => drop(leave_projection(&project.root)),
+                    _ => {}
+                }
+                (project.push_apart(&named, &mut rng))
+                    .map_err(|difference| format!("step {step}: {difference}"))?;
+            }
             let (changes, from_kept) = project.push(&named)?;
             let loaded = load_project(Some(&project_file), None).map_err(text)?;
             let fresh = stage_project(&loaded).map_err(text)?;
@@ -455,6 +515,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
         project.wrong_store()?.map_or(Ok(()), Err)
     })();
     forget_projection(&project_file);
+    forget_projection(&project.root);
     let _ = fs::remove_dir_all(&project.root);
     outcome
 }

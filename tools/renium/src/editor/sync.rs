@@ -4658,10 +4658,9 @@ fn collect_project_editor_changes_with_documents(
     changed_sources.dedup();
     let phase_started = Instant::now();
     // A planned push reads a copy of the project that no other push sees.
-    let projection = if args.link_project_root.is_some() {
-        config::stage_project(&loaded)?
-    } else {
-        config::stage_project_cached(&loaded, &changed_sources)?
+    let projection = match &args.link_project_root {
+        Some(authored) => config::stage_pushed(&loaded, authored)?,
+        None => config::stage_project_cached(&loaded, &changed_sources)?,
     };
     log_editor_collection_timing("projection", phase_started);
     if !projection.is_temporary() {
@@ -4814,7 +4813,7 @@ fn collect_project_editor_changes_with_documents(
             encoded: None,
         });
     }
-    config::rewrite_staged_stores(&loaded, &projection, rewritten)?;
+    config::rewrite_staged_stores(&projection, rewritten)?;
     Ok((changes, Some(projection)))
 }
 
