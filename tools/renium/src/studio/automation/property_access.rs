@@ -277,43 +277,6 @@ pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) 
     }
 }
 
-/// Writes one saved field the plugin cannot set, through the same native
-/// property writer as `rbx access write`, on the pinned Edit runtime. Returns
-/// whether Studio's value changed.
-pub(crate) fn write_saved_field(
-    bridge: &BridgeServer,
-    expected_runtime: &str,
-    path: &[String],
-    ordinals: &[usize],
-    property: &str,
-    value: &Value,
-) -> Result<bool> {
-    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, expected_runtime)?;
-    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, expected_runtime)?;
-    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-    let mut native = crate::studio::native::serializer::prepare_property(
-        pid,
-        &title,
-        path,
-        ordinals,
-        property,
-        Duration::from_secs(10),
-    )?;
-    let text = saved_field_text(value, &native.class_name, property)?;
-    let before = native.read()?;
-    if crate::automation::property_access::property_text_matches(
-        &native.class_name,
-        property,
-        &text,
-        &before,
-    ) {
-        return Ok(false);
-    }
-    native.ensure_writable()?;
-    native.write(&text)?;
-    Ok(true)
-}
-
 pub(crate) fn command(args: PropertyAccessArgs) -> Result<()> {
     if let Action::Mode { mode, accept_risk } = &args.action {
         if *accept_risk && *mode != Some(Mode::ReadWrite) {
@@ -541,7 +504,7 @@ fn perform(
     let enum_items = if intent.class_name == "HttpRbxApiService"
         && matches!(
             intent.property.as_str(),
-            "GetAsync" | "GetAsyncFullUrl" | "PostAsync" | "PostAsyncFullUrl"
+            "GetAsyncFullUrl" | "PostAsyncFullUrl"
         )
         && matches!(
             intent.operation,
@@ -755,8 +718,8 @@ fn perform_reads(
     )
 }
 
-// Read the selected engine's declarations and base address; never fall back to
-// the bundled API dump.
+// Read the selected engine's declarations; never fall back to the bundled API
+// dump.
 pub(super) fn http_enum_items(bridge: &BridgeServer, scope: &Scope) -> Result<Value> {
     let code = r#"
 local values = {}
@@ -767,7 +730,6 @@ for _, name in {"ThrottlingPriority", "HttpContentType", "HttpRequestType"} do
     end
     values[name] = items
 end
-values.BaseUrl = game:GetService("ContentProvider").BaseUrl
 return values
 "#;
     let result = bridge

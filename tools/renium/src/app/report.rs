@@ -151,8 +151,13 @@ pub(crate) fn run(args: ReportArgs, global_project: Option<&Path>) -> Result<()>
     if let Some(path) = project_path
         .as_deref()
         .or(project.as_ref().map(|project| project.path.as_path()))
-        && let Ok(text) = fs::read_to_string(path)
+        && let Ok(mut text) = fs::read_to_string(path)
     {
+        if let Some(project) = (project.as_ref()).filter(|project| project.path == path)
+            && project.project.rojo_project.is_some()
+        {
+            text += &fs::read_to_string(project.tree_file()).unwrap_or_default();
+        }
         files.push((
             config::PROJECT_FILE_NAME.into(),
             redact_text(&text).into_bytes(),

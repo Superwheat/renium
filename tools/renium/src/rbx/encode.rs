@@ -2732,6 +2732,21 @@ fn value_type_named(name: &str) -> Option<RbxVariantType> {
     serde_json::from_value(name.into()).ok()
 }
 
+/// The value that a store keeps for a property, or for an attribute where no
+/// class is given; none for a reference.
+pub(crate) fn project_variant(
+    class_name: Option<&str>,
+    name: &str,
+    value: &Value,
+) -> Option<RbxVariant> {
+    let database = rbx_reflection_database::get().ok()?;
+    let descriptor =
+        class_name.and_then(|class_name| rbx_property_descriptor(database, class_name, name));
+    let refs = BytecodeModelExportRefs::default();
+    json_to_rbx_property_variant(value, descriptor, database, &refs)
+        .filter(|variant| !matches!(variant, RbxVariant::Ref(_)))
+}
+
 pub(crate) fn normalize_project_typed_value(
     class_name: Option<&str>,
     property_name: Option<&str>,

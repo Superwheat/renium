@@ -508,7 +508,7 @@ local GRAY = Color3.fromRGB(163, 162, 165)
 local function part(parent, name, position, size, props)
 	local fields = {
 		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, LocalTransparencyModifier = 0, CanCollide = true, Anchored = true,
-		Color = Color3.fromRGB(200, 120, 60), Material = Enum.Material.Plastic, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block,
+		Color = Color3.fromRGB(200, 120, 60), Material = if props and props.class == "MeshPart" then Enum.Material.Plastic else Enum.Material.Wood, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block,
 	}
 	for key, value in props or {} do
 		fields[key] = value
@@ -609,6 +609,25 @@ local framed = part(Workspace, "Framed", Vector3.new(300, 2, 100), Vector3.new(6
 new("Frame", new("SurfaceGui", framed, { Enabled = true, Face = Enum.NormalId.Front }))
 part(Workspace, "Frame", Vector3.new(300, 2.5, 100), Vector3.new(8, 5, 2), { class = "UnionOperation" })
 expect("a board in a union that is open in front of it", framed, "")
+
+-- What was given no look, and what has one.
+local bare = { Material = Enum.Material.SmoothPlastic, Color = Color3.fromRGB(255, 200, 0) }
+local placeholder = "is one plain color all over (#ffc800) and looks like a placeholder: a second color, a rim, a mark or a material would make it look finished"
+local disc = part(Workspace, "Disc", Vector3.new(-300, 1, 0), Vector3.new(0.4, 2, 2), bare)
+expect("a coin that is one yellow disc", disc, `Workspace.Disc: {placeholder}`)
+new("Decal", disc)
+expect("one with a picture on it", disc, "")
+local figure = new("Model", Workspace, { Name = "Figure" })
+local body = part(figure, "Body", Vector3.new(-320, 1, 0), Vector3.new(2, 2, 1), bare)
+part(figure, "Head", Vector3.new(-320, 2.5, 0), Vector3.new(1, 1, 1), bare)
+expect("a figure all in one color", figure, `Workspace.Figure: {placeholder}`)
+body.Color = Color3.fromRGB(40, 60, 200)
+expect("one in two colors", figure, "")
+expect("a floor", part(Workspace, "Floor", Vector3.new(-380, 0.5, 0), Vector3.new(60, 1, 60), bare), "")
+local pad = { class = "SpawnLocation", Material = bare.Material, Color = bare.Color }
+expect("the pad every new place has", part(Workspace, "SpawnLocation", Vector3.new(-440, 0.5, 0), Vector3.new(12, 1, 12), pad), "")
+local unseen = { Transparency = 1, CanCollide = false, Material = bare.Material, Color = bare.Color }
+expect("a zone nobody sees", part(Workspace, "Zone", Vector3.new(-470, 2, 0), Vector3.new(8, 4, 8), unseen), "")
 
 -- What a player should bump into.
 local shown = #Workspace.children

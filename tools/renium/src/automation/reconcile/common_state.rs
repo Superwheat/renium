@@ -1850,10 +1850,12 @@ fn versions_of(
 }
 
 /// The files below `paths` that `after`, the last sync, says otherwise than the
-/// one `before`, but for those that somebody wrote since.
+/// one `before`, but for those that somebody wrote since and `texts` has not
+/// as they were.
 pub(super) fn files_after(
     (root, paths): (&Path, &[PathBuf]),
     [before, after]: [&SyncedFiles; 2],
+    mut texts: HashMap<PathBuf, Vec<u8>>,
 ) -> Result<HashMap<PathBuf, Vec<u8>>> {
     let within = ScopeSet::new(paths);
     let mut files = HashMap::new();
@@ -1864,8 +1866,11 @@ pub(super) fn files_after(
         let bytes = if is_store_path(path) {
             after.kept(path).map(Vec::from)
         } else {
-            let on_disk = read_file_if_present(&root.join(path))?;
-            (on_disk.into_iter().chain([Vec::new()])).find(|bytes| sha256_hex(bytes) == *digest)
+            let text = match texts.remove(path) {
+                Some(text) => Some(text),
+                None => read_file_if_present(&root.join(path))?,
+            };
+            (text.into_iter().chain([Vec::new()])).find(|bytes| sha256_hex(bytes) == *digest)
         };
         files.extend(bytes.map(|bytes| (path.clone(), bytes)));
     }

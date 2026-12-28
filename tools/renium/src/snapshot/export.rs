@@ -32,7 +32,7 @@ use crate::editor::types::StoreWrite;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
-use crate::project::sourcemap::generate_project_sourcemap;
+use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
 use crate::project::storage::store_key;
 use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
@@ -693,9 +693,11 @@ impl ExportProjectStage {
         let read = ScopeSet::new(&published);
         let held = (project.entries.keys()).filter(|path| read.contains(path));
         apply_snapshot_paths(&self.project_root, &held.cloned().collect(), project)?;
+        let project_file = loaded.tree_file();
         for path in copied {
             let source = project_root.join(&path);
-            if source != loaded.path && !read.contains(&path) && source.symlink_metadata().is_ok() {
+            if source != project_file && !read.contains(&path) && source.symlink_metadata().is_ok()
+            {
                 copy_isolated_path(&source, &self.project_root.join(&path))?;
             }
         }
@@ -2496,7 +2498,9 @@ fn collect_nested_project_paths(
     if !visited.insert(project_path.clone()) {
         bail!("Nested project cycle includes {}", project_path.display());
     }
-    let loaded = config::load_project(Some(&project_path), None)?;
+    let loaded = config::load_nested_project(&project_path)?;
+    // Its paths may start from a folder around its own, whose stores are not its.
+    let stores = project_path.with_file_name("instances");
     let relative = |path: &Path| -> Result<PathBuf> {
         let path = if path.is_absolute() {
             path.to_path_buf()
@@ -2517,10 +2521,10 @@ fn collect_nested_project_paths(
     clone_paths.push(relative(&loaded.path)?);
     let source_root = loaded.root.join(&loaded.project.source_root);
     clone_paths.push(relative(&source_root)?);
-    clone_paths.push(relative(&loaded.root.join("instances"))?);
+    clone_paths.push(relative(&stores)?);
     if writable {
         publish_paths.push(relative(&source_root)?);
-        publish_paths.push(relative(&loaded.root.join("instances"))?);
+        publish_paths.push(relative(&stores)?);
     }
     let mut visit = |path: PathBuf, writable: bool| -> Result<()> {
         clone_paths.push(relative(&path)?);
@@ -2553,7 +2557,7 @@ fn collect_nested_project_paths(
     for adapter in &loaded.project.adapters {
         visit(
             loaded.root.join(&adapter.source),
-            writable && adapter.direction != config::AdapterDirection::ToProject,
+            writable && loaded.takes_back(adapter),
         )?;
     }
     for adapter in &loaded.project.adapters {
@@ -5491,7 +5495,8 @@ fn export_paths(
     if let Some(loaded) = loaded.as_mut() {
         config::validate_project_header(loaded)?;
         if config::syncs_parts(loaded) {
-            let file = loaded.path.strip_prefix(project_root)?;
+            let file = loaded.tree_file();
+            let file = file.strip_prefix(project_root)?;
             publish_paths.extend(services.iter().map(|service| file.join(service)));
         }
         scope_export_project(loaded, services);
@@ -5516,7 +5521,9 @@ fn export_paths(
     if clone_project_data {
         clone_paths.push(PathBuf::from("sourcemap.json"));
     }
-    publish_paths.push(PathBuf::from("sourcemap.json"));
+    if !loaded.as_ref().is_some_and(is_left_to_rojo) {
+        publish_paths.push(PathBuf::from("sourcemap.json"));
+    }
     normalize_owned_paths(&mut clone_paths);
     normalize_owned_paths(&mut publish_paths);
     Ok((loaded, clone_paths, publish_paths))
@@ -5551,8 +5558,8 @@ fn collect_configured_export_paths(
     clone_paths: &mut Vec<PathBuf>,
     publish_paths: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let project_file = loaded.path.strip_prefix(project_root)?.to_path_buf();
-    clone_paths.push(project_file);
+    let project_file = loaded.tree_file();
+    clone_paths.push(project_file.strip_prefix(project_root)?.to_path_buf());
     let adapter_baseline = PathBuf::from(".renium").join("adapter-baseline.json");
     if clone_project_data {
         clone_paths.push(adapter_baseline.clone());
@@ -5616,7 +5623,7 @@ fn collect_configured_export_paths(
     }
     for adapter in &loaded.project.adapters {
         clone_paths.push(adapter.source.clone());
-        if adapter.direction != config::AdapterDirection::ToProject {
+        if loaded.takes_back(adapter) {
             publish_paths.push(adapter.source.clone());
         }
         let source = loaded.root.join(&adapter.source);
@@ -5645,8 +5652,11 @@ fn staged_project(
     services: &[String],
     publish_paths: &[PathBuf],
 ) -> Result<config::LoadedProject> {
-    let staged = staged_root.join(loaded.path.strip_prefix(project_root)?);
-    write_bytes_if_changed(&staged, &serde_json::to_vec(&loaded.project)?)?;
+    // The file with the tree holds the whole project there.
+    let staged = staged_root.join(loaded.tree_file().strip_prefix(project_root)?);
+    let mut project = loaded.project.clone();
+    project.rojo_project = None;
+    write_bytes_if_changed(&staged, &serde_json::to_vec(&project)?)?;
     // A copy of this copy syncs the same parts of it.
     if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {
         fs::create_dir_all(config::remembered_files(staged_root))?;
@@ -5685,7 +5695,7 @@ fn scope_export_project(loaded: &mut config::LoadedProject, services: &[String])
     let source_root = loaded.root.join(&loaded.project.source_root);
     let folders = (services.iter())
         .map(|service| crate::system::files::absolutize_for_daemon(&source_root.join(service)))
-        .chain(owners)
+        .chain(owners.into_iter().filter(|_| !loaded.shares_with_rojo()))
         .collect::<Vec<_>>();
     for path in others {
         if folders.iter().any(|folder| path.starts_with(folder))

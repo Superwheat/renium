@@ -634,9 +634,9 @@ fn siblings_told_by_their_values_alone_have_an_order() {
     assert!(order(&turned).is_some());
 }
 
-/// Studio may fill a value in that the files hold for a namesake, and may have
-/// the namesakes in another order: one is never taken for another whose value
-/// it lacks.
+/// Studio may fill a value in that the files hold for a namesake, may leave
+/// one out, and may have the namesakes in another order: one is never taken
+/// for another whose value it lacks and a third shows, nor two for edited ones.
 #[test]
 fn namesakes_with_filled_in_values_are_told_apart() {
     use crate::settings::equivalence::ids_told_in_order;
@@ -653,24 +653,71 @@ fn namesakes_with_filled_in_values_are_told_apart() {
         [2, 0, 1],
         [2, 1, 0],
     ];
-    for case in 0..27 * 8 {
-        let held = [1, 3, 9].map(|step| (case / step % 3 > 0).then_some(case / step % 3));
-        let fills = [27, 54, 108].map(|step| (case / step % 2 > 0).then_some(1));
-        let filled = [0, 1, 2].map(|at| held[at].or(fills[at]));
+    for case in 0..6 * 6 * 6 {
+        let sides = [1, 6, 36].map(|step| {
+            let held = (case / step % 3 > 0).then_some(case / step % 3);
+            match (case / step % 6 > 2, held) {
+                (true, None) => (None, Some(1)),
+                (true, _) => (held, None),
+                (false, _) => (held, held),
+            }
+        });
+        let (held, filled) = (sides.map(|(held, _)| held), sides.map(|(_, filled)| filled));
+        let fills = sides.contains(&(None, Some(1)));
+        let leaves_out = held
+            .iter()
+            .zip(filled)
+            .any(|(held, now)| held.is_some() && now.is_none());
         let files = namesakes(3, |at| value(held[at]));
         for order in orders {
             let studio = opened(&namesakes(3, |at| value(filled[order[at]])));
             let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
-            assert!(ids.is_some() || order != orders[0], "{held:?} {filled:?}");
-            for (at, id) in ids.iter().flatten().skip(1).enumerate() {
+            let told = ids.is_some() || order != orders[0] || fills && leaves_out;
+            assert!(told, "{held:?} {filled:?}");
+            let pairs = ids.iter().flatten().skip(1).enumerate();
+            let pairs = pairs.map(|(at, id)| {
                 let of_files = held[id[1..].parse::<usize>().unwrap()];
-                assert!(
-                    of_files.is_none() || of_files == filled[order[at]],
-                    "{held:?} {filled:?} {order:?} {ids:?}"
-                );
-            }
+                (of_files, filled[order[at]])
+            });
+            let pairs = pairs.collect::<Vec<_>>();
+            let unlike = pairs.iter().filter(|(of_files, now)| of_files != now);
+            let unlike = unlike.collect::<Vec<_>>();
+            let edited =
+                |pair: &&(Option<usize>, Option<usize>)| pair.0.is_some() && pair.1.is_some();
+            let swapped = |pair: &&(Option<usize>, Option<usize>)| {
+                pair.0.is_some() && pairs.contains(&(None, pair.0))
+            };
+            assert!(
+                unlike.len() < 2 || !unlike.iter().any(|pair| edited(pair) || swapped(pair)),
+                "{held:?} {filled:?} {order:?} {ids:?}"
+            );
         }
     }
+}
+
+/// A place just opened lacks a value that the files state for several of one
+/// name, as they do of a default: their order still pairs them.
+#[test]
+fn a_value_studio_leaves_out_of_all_namesakes_tells_none_apart() {
+    use crate::settings::equivalence::ids_told_in_order;
+
+    let files = namesakes(
+        4,
+        |at| json!({"Anchored": false, "Transparency": at as f64 / 8.0}),
+    );
+    let mut studio = opened(&files);
+    for row in &mut studio.instances[1..] {
+        row.properties.remove("Anchored");
+        row.properties.insert("CastShadow".into(), json!(true));
+    }
+    let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids.unwrap(), ["ws", "p0", "p1", "p2", "p3"]);
+    studio.instances[2].properties["Transparency"] = json!(0.9);
+    let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids.unwrap(), ["ws", "p0", "p1", "p2", "p3"]);
+    studio.instances[3].properties["Transparency"] = json!(0.8);
+    let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids, None);
 }
 
 /// What names one of two namesakes that hold the same tells which it is.

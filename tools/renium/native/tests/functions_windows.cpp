@@ -34,61 +34,13 @@ static void KeepCallback(RawCallback* input, RawCallback& copy) {
     reinterpret_cast<void(*)(void*)>(table[3])(input);
     input->tagged = 0;
 }
-// The engine's invoker and the one function that hands it an answer: the two
-// return addresses a callback sees through them are the proved call site.
-__declspec(noinline) static void Invoker(RawCallback& callback, const void* payload) {
+static void Answer(RawCallback& callback, const void* payload) {
     const auto table = reinterpret_cast<std::uintptr_t*>(callback.tagged & ~std::uintptr_t{7});
-    reinterpret_cast<void(*)(void*, const void*)>(table[0])(&callback, payload);
-    reinterpret_cast<void(*)(void*)>(table[3])(&callback);
-}
-__declspec(noinline) static void Answer(RawCallback& callback, const void* payload) {
-    Invoker(callback, payload);
-    callback.tagged = 0;
-}
-static void Deliver(RawCallback& callback, std::string text) { Answer(callback, &text); }
-static renium_functions::Sites proved;
-__declspec(noinline) static void ProbeInvoke(void*, const void*) {
-    void* frames[2]{};
-    Check(renium_functions::Callback::CaptureCallerPair(frames));
-    proved = {{reinterpret_cast<std::uintptr_t>(frames[0]), reinterpret_cast<std::uintptr_t>(frames[1])}};
-}
-static void ProbeDestroy(void*) {}
-static void Calibrate() {
-    alignas(8) static const std::uintptr_t table[4]{reinterpret_cast<std::uintptr_t>(&ProbeInvoke), 0, 0,
-        reinterpret_cast<std::uintptr_t>(&ProbeDestroy)};
-    RawCallback probe{{}, reinterpret_cast<std::uintptr_t>(table) | 6};
-    Answer(probe, nullptr);
-    Check(proved.size() == 1 && proved[0][0] && proved[0][1] && proved[0][0] != proved[0][1]);
-}
-// The proved invoker entered from another function, and another invoker.
-static unsigned strays;
-__declspec(noinline) static void OtherCaller(RawCallback& callback, const void* payload) {
-    Invoker(callback, payload);
-    callback.tagged = 0; ++strays;
-}
-__declspec(noinline) static void OtherInvoker(RawCallback& callback, const void* payload) {
-    const auto table = reinterpret_cast<std::uintptr_t*>(callback.tagged & ~std::uintptr_t{7});
-    strays += 2;
     reinterpret_cast<void(*)(void*, const void*)>(table[0])(&callback, payload);
     reinterpret_cast<void(*)(void*)>(table[3])(&callback);
     callback.tagged = 0;
 }
-static void UnprovedSites() {
-    const std::string text("answer");
-    for (auto deliver : {&OtherCaller, &OtherInvoker}) {
-        auto result = std::make_shared<renium_functions::Completion>();
-        auto request = renium_functions::RegisterCompletion(result, {}, proved);
-        renium_functions::Callback callback(request, true);
-        deliver(*reinterpret_cast<RawCallback*>(&callback), &text);
-        bool refused = false;
-        try { result->Wait(std::chrono::milliseconds(0)); }
-        catch (const renium_functions::Failure& error) {
-            refused = error.code == renium_functions::PayloadCode && error.sent == 1 && std::strstr(error.what(), "yield-callback-site detector") != nullptr;
-        }
-        Check(refused && renium_functions::completions.empty());
-    }
-    Check(strays == 3);
-}
+static void Deliver(RawCallback& callback, std::string text) { Answer(callback, &text); }
 static void Get(void* target, std::string url, int priority, int request, RawCallback* success, RawCallback* failure) {
     Check(target == &calls && url == std::string(2048, 'u') && priority == 1 && request == 2);
     ++calls; KeepCallback(success, pending[0]); KeepCallback(failure, pending[1]);
@@ -104,7 +56,7 @@ static void Upload(void* target, std::string url, std::string body, std::string 
 static void GuardedPayloads() {
     auto rejected = [](const void* payload) {
         auto result = std::make_shared<renium_functions::Completion>();
-        auto request = renium_functions::RegisterCompletion(result, {}, proved);
+        auto request = renium_functions::RegisterCompletion(result);
         renium_functions::Callback callback(request, true);
         Answer(*reinterpret_cast<RawCallback*>(&callback), payload);
         bool refused = false;
@@ -154,7 +106,7 @@ static void GuardedPayloads() {
     }
     const std::string tooLarge(65537, 'r');
     auto result = std::make_shared<renium_functions::Completion>();
-    auto request = renium_functions::RegisterCompletion(result, {}, proved);
+    auto request = renium_functions::RegisterCompletion(result);
     renium_functions::Callback callback(request, true);
     Answer(*reinterpret_cast<RawCallback*>(&callback), &tooLarge);
     bool sized = false;
@@ -287,18 +239,15 @@ static void FaultGet(void*, std::string, int, int, RawCallback* success, RawCall
     RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
 }
 static std::string Request(renium_functions::Input input, const std::string& first = {}, const std::string& second = {}) {
-    input.reserved = renium_functions::NativeStringContract() | 1u << renium_functions::LayoutBits;
+    input.reserved = renium_functions::NativeStringContract();
     input.firstSize = static_cast<std::uint32_t>(first.size()); input.secondSize = static_cast<std::uint32_t>(second.size());
     std::string bytes(reinterpret_cast<const char*>(&input), sizeof(input));
     bytes += first; bytes += second;
-    bytes.append(reinterpret_cast<const char*>(proved.data()), sizeof(proved[0]));
     return bytes;
 }
 static int YieldCalls() {
-    Calibrate();
     MainThreadRetirement();
     GuardedPayloads();
-    UnprovedSites();
     for (unsigned mode : {1u, 2u, 5u}) for (unsigned outcome = 0; outcome < 4; ++outcome) {
         const std::string url(2048, 'u'), body = mode == 2 ? std::string(4096, 'b') : mode == 5 ? "multipart/form-data; boundary=x" : "";
         const auto function = mode == 1 ? reinterpret_cast<std::uintptr_t>(&Get)
@@ -405,9 +354,6 @@ struct Receiver {
     int lastKey = 0;
     int lastState = 0;
     float lastAxes[3]{};
-    __declspec(noinline) std::string Documentation(std::string name) {
-        return "https://developer.roblox.com/" + name;
-    }
     __declspec(noinline) void GamepadConnect(int deviceId) {
         lastDevice = deviceId;
     }
@@ -502,13 +448,9 @@ static int Decode(const char* hex) {
     std::memcpy(&input, bytes.data(), sizeof(input));
     try { renium_functions::ValidateCallContract(bytes.data(), bytes.size()); }
     catch (const std::exception&) { std::puts("refused"); return 0; }
-    renium_functions::Sites sites;
-    if (!renium_functions::ReadYieldSites(input, bytes.data(), bytes.size(), sites)) return 5;
-    std::printf("mode=%u first=%.*s second=%.*s sites=", input.mode,
+    std::printf("mode=%u first=%.*s second=%.*s\n", input.mode,
         static_cast<int>(input.firstSize), bytes.data() + sizeof(input),
         static_cast<int>(input.secondSize), bytes.data() + sizeof(input) + input.firstSize);
-    for (const auto& site : sites) std::printf("%llx:%llx,", static_cast<unsigned long long>(site[0]), static_cast<unsigned long long>(site[1]));
-    std::puts("");
     return 0;
 }
 
@@ -519,11 +461,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "--contract")) { std::printf("%u\n", renium_functions::NativeStringContract()); return 0; }
     if (argc > 2 && !std::strcmp(argv[1], "--decode")) return Decode(argv[2]);
     if (argc > 1) return YieldCalls();
-    // Refuse even a stale/direct helper request before any engine memory read:
-    // a wrong layout, and the right layout with no proved site or a missing one.
+    // Refuse even a stale/direct helper request before any engine memory read
+    // where it names no string layout or another one.
     const auto layout = renium_functions::NativeStringContract();
-    for (unsigned mode : {1u, 2u, 5u}) for (auto contract : {0u, 2u, layout ^ (1u << 8), layout, layout | 1u << renium_functions::LayoutBits,
-            (layout ^ (1u << 8)) | 1u << renium_functions::LayoutBits}) {
+    for (unsigned mode : {1u, 2u, 5u}) for (auto contract : {0u, 2u, layout ^ (1u << 8), layout | 1u << 26}) {
         renium_functions::Input input{};
         input.mode = mode;
         input.reserved = contract;
@@ -541,44 +482,37 @@ int main(int argc, char** argv) {
     if (!package_flag_confirmation()) return 3;
     Receiver receiver;
     const auto identity = receiver.identity;
-    auto member = &Receiver::Documentation;
+    auto member = &Receiver::GamepadConnect;
     std::uint64_t address = 0;
     static_assert(sizeof(member) == sizeof(address));
     std::memcpy(&address, &member, sizeof(address));
     std::array<std::uint64_t, 128> descriptor{};
     descriptor[0] = 123;
     for (unsigned field : {16, 64, 768}) {
-    descriptor[field / 8] = address;
-    for (unsigned index = 0; index < 32; ++index) {
-        const std::string name(index % 2 ? 100 : 3, 'x');
+        descriptor[field / 8] = address;
         renium_functions::Input input{};
         input.descriptor = reinterpret_cast<std::uintptr_t>(descriptor.data());
         input.table = descriptor[0];
         input.field = field;
-        input.mode = 3;
+        input.mode = 6;
         input.function = address;
-        input.firstSize = static_cast<std::uint32_t>(name.size());
-        std::vector<char> bytes(sizeof(input) + name.size());
-        std::memcpy(bytes.data(), &input, sizeof(input));
-        std::memcpy(bytes.data() + sizeof(input), name.data(), name.size());
+        input.enums[0] = field;
         auto read = [&](std::uint64_t pointer, void* output, std::size_t size) {
-                if (pointer < input.descriptor || pointer + size > input.descriptor + sizeof(descriptor)) return false;
-                std::memcpy(output, reinterpret_cast<void*>(pointer), size);
-                return true;
-            };
-        auto completion = renium_functions::Begin(&receiver, {}, bytes.data(), bytes.size(), read);
-        if (completion->Wait(std::chrono::milliseconds(1)) != "https://developer.roblox.com/" + name
-            || receiver.identity != identity) {
-            std::fprintf(stderr, "Function return changed the receiver or response at call %u\n", index);
-            return 1;
-        }
+            if (pointer < input.descriptor || pointer + size > input.descriptor + sizeof(descriptor)) return false;
+            std::memcpy(output, reinterpret_cast<void*>(pointer), size);
+            return true;
+        };
+        auto call = [&] {
+            return renium_functions::Begin(&receiver, {}, reinterpret_cast<const char*>(&input), sizeof(input), read)
+                ->Wait(std::chrono::milliseconds(1));
+        };
+        if (call() != "ok" || receiver.lastDevice != static_cast<int>(field) || receiver.identity != identity) return 1;
         descriptor[field / 8 + 1] = 1;
         bool refused = false;
-        try { renium_functions::Begin(&receiver, {}, bytes.data(), bytes.size(), read); }
+        try { call(); }
         catch (const std::runtime_error&) { refused = true; }
         descriptor[field / 8 + 1] = 0;
         if (!refused || receiver.identity != identity) return 2;
-    }
     }
     auto gamepadCall = [&](std::uint32_t mode, std::uint64_t fn, std::uint32_t a, std::uint32_t b, std::uint32_t c, const void* extra, std::size_t extraSize) {
         std::array<std::uint64_t, 16> desc{};

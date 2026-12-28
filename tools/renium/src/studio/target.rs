@@ -225,7 +225,7 @@ mod tests {
         assert!(place_matches(&place("Race 1/4 Mile"), "race"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     #[test]
     fn a_link_names_the_place_it_leads_to() {
         let folder = crate::tests::support::temp_dir("linked-place");

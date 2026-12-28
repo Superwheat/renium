@@ -71,7 +71,7 @@ use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
-use crate::settings::equivalence::drop_settings_document;
+use crate::settings::equivalence::{SavedFieldDifference, drop_settings_document};
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::{
@@ -86,6 +86,7 @@ use crate::studio::native::import::{
     AskedBeside, BinaryImportSelection, build_editor_binary_import_with_documents,
     select_editor_binary_import,
 };
+use crate::studio::native::serializer::PackageAction;
 use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_under, canonical_path, fnv1a_hex, is_service_settings_file_name, path_key,
@@ -1852,6 +1853,7 @@ fn owners_of_targets(
             bridge.call_for_selector_with_timeout(PACKAGES_QUESTION, params, edit, None, timeout)
         }
     })?;
+    ensure_packages_owned(&found.packages)?;
     for held in found.held {
         if let Some(id) = targets[held.number - 1]["settingsId"].as_str() {
             held.tell(id, args);
@@ -2256,14 +2258,16 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     timeout: Option<Duration>,
 ) -> Result<EditorMutationPackages> {
     let edit = BridgeTarget::Edit;
-    mutation_packages(bridge, targets, |params| match runtime_id {
+    let found = mutation_packages(bridge, targets, |params| match runtime_id {
         Some(id) => {
             bridge.call_for_runtime_with_timeout(PACKAGES_QUESTION, params, edit, id, timeout)
         }
         None => {
             bridge.call_for_selector_with_timeout(PACKAGES_QUESTION, params, edit, None, timeout)
         }
-    })
+    })?;
+    ensure_packages_owned(&found.packages)?;
+    Ok(found)
 }
 
 pub(crate) const PACKAGES_QUESTION: &str = "getEditorMutationPackages";
@@ -2304,7 +2308,6 @@ fn mutation_packages(
             }
         }
     }
-    ensure_packages_owned(packages.values())?;
     Ok(EditorMutationPackages {
         packages: packages.into_values().collect(),
         missing,
@@ -2333,6 +2336,7 @@ pub(crate) fn resolve_editor_package_target(
     bridge: &BridgeServer,
     path_segments: &[String],
     path_ordinals: &[usize],
+    action: PackageAction,
     runtime_id: &str,
     timeout: Duration,
 ) -> Result<EditorPackageTarget> {
@@ -2345,22 +2349,33 @@ pub(crate) fn resolve_editor_package_target(
         "pathOrdinals": path_ordinals,
         "includeSelf": true,
     })];
-    let mut packages = discover_editor_mutation_packages_with_timeout(
-        bridge,
-        &targets,
-        Some(runtime_id),
-        Some(timeout),
-    )?
-    .packages;
-    packages.retain(|package| {
+    let found = mutation_packages(bridge, &targets, |params| {
+        let (edit, timeout) = (BridgeTarget::Edit, Some(timeout));
+        bridge.call_for_runtime_with_timeout(PACKAGES_QUESTION, params, edit, runtime_id, timeout)
+    })?;
+    package_target(found.packages, path_segments, path_ordinals, action)
+}
+
+/// The named one of the `packages` found at its path and above it.
+fn package_target(
+    packages: Vec<EditorPackageTarget>,
+    path_segments: &[String],
+    path_ordinals: &[usize],
+    action: PackageAction,
+) -> Result<EditorPackageTarget> {
+    let (mut named, above) = (packages.into_iter()).partition::<Vec<_>, _>(|package| {
         package.path_segments == path_segments
             && (path_ordinals.is_empty() || package.path_ordinals == path_ordinals)
     });
-    match packages.len() {
-        1 => Ok(packages.pop().expect("one package target remains")),
+    match named.len() {
+        1 => {}
         0 => bail!("Target is not a Roblox package root"),
         count => bail!("Package target resolved to {count} roots; add --ords"),
     }
+    // An update puts in what the owner of the package published.
+    let updated = usize::from(action == PackageAction::Update);
+    ensure_packages_owned(above.iter().chain(&named[updated..]))?;
+    Ok(named.remove(0))
 }
 
 /// Whether the native helper keeps what Renium changes in the Edit window out
@@ -3744,13 +3759,14 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
     if let Some(loaded) = &loaded {
         let services = &mut args.services;
+        let own = loaded.own_files();
         args.changed_paths
             .retain(|path| match config::project_part(path) {
-                Some((file, service)) if file == loaded.path => {
+                Some((file, service)) if own.contains(file) => {
                     services.push(service.to_string());
                     false
                 }
-                _ if *path == loaded.path => {
+                _ if own.contains(path) => {
                     services.extend(config::services_given_values(loaded));
                     false
                 }
@@ -4666,7 +4682,7 @@ fn collect_project_editor_changes_with_documents(
         .map(|path| absolutize_under(&loaded.root, path))
         .collect::<Vec<_>>();
     if full_selection {
-        changed_sources.push(loaded.path.clone());
+        changed_sources.extend(loaded.own_files());
     }
     changed_sources.sort();
     changed_sources.dedup();
@@ -6066,16 +6082,7 @@ fn apply_saved_field_differences(
         bridge,
         summary,
         offline_receipt,
-        |runtime, field| {
-            crate::studio::automation::property_access::write_saved_field(
-                bridge,
-                runtime,
-                &field.path_segments,
-                &field.path_ordinals,
-                &field.property,
-                &field.value,
-            )
-        },
+        |runtime, fields| super::native_roots::write_saved_fields(bridge, runtime, fields),
     )
 }
 
@@ -6085,7 +6092,7 @@ fn apply_saved_field_writes(
     bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
     offline_receipt: Option<&Value>,
-    mut write: impl FnMut(&str, &crate::settings::equivalence::SavedFieldDifference) -> Result<bool>,
+    write: impl FnOnce(&str, &[&SavedFieldDifference]) -> Result<Vec<Result<bool>>>,
 ) -> Result<()> {
     let (runtime, _replacement_gate) = match offline_receipt {
         Some(receipt) => {
@@ -6110,27 +6117,36 @@ fn apply_saved_field_writes(
             (saved.runtime.as_str(), None)
         }
     };
-    let mut applied = 0u64;
-    let (mut unsupported, mut waiting, mut why) = (Vec::new(), Vec::new(), String::new());
-    for difference in &saved.fields {
-        if difference.ambiguous {
-            unsupported.push(difference.not_taken("duplicate sibling names along its path"));
-            continue;
+    let (ambiguous, fields): (Vec<_>, Vec<_>) =
+        saved.fields.iter().partition(|field| field.ambiguous);
+    let ambiguous = ambiguous.into_iter();
+    let mut unsupported = ambiguous
+        .map(|field| field.not_taken("duplicate sibling names along its path"))
+        .collect::<Vec<_>>();
+    let (mut waiting, mut why) = (Vec::new(), String::new());
+    let mut refuse = |fields: &[&SavedFieldDifference], error: anyhow::Error| {
+        let reason = format!("{error:#}");
+        let writes = fields.iter().map(|field| field.not_taken(&reason));
+        if crate::studio::native::serializer::optional_native::<()>(Err(error)).is_ok() {
+            let fields = writes
+                .flat_map(|write| crate::editor::types::PendingImportFields::of_write(&write));
+            waiting.extend(fields);
+            why = reason;
+        } else {
+            unsupported.extend(writes);
         }
-        match write(runtime, difference) {
-            Ok(true) => applied += 1,
-            Ok(false) => {}
-            Err(error) => {
-                let reason = format!("{error:#}");
-                let write = difference.not_taken(&reason);
-                if crate::studio::native::serializer::optional_native::<()>(Err(error)).is_ok() {
-                    waiting.extend(crate::editor::types::PendingImportFields::of_write(&write));
-                    why = reason;
-                } else {
-                    unsupported.push(write);
+    };
+    let mut applied = 0;
+    match write(runtime, &fields) {
+        Ok(results) => {
+            for (field, result) in fields.iter().zip(results) {
+                match result {
+                    Ok(changed) => applied += u64::from(changed),
+                    Err(error) => refuse(&[*field], error),
                 }
             }
         }
+        Err(error) => refuse(&fields, error),
     }
     if applied > 0 {
         summary.insert("savedFieldsApplied".to_string(), json!(applied));
@@ -7939,14 +7955,16 @@ fn apply_direct_saved_field(
             EditorReviewOutcome::Skipped => return Ok(Some(skipped_editor_summary(changes))),
         }
     }
-    let written = crate::studio::automation::property_access::write_saved_field(
-        bridge,
-        &runtime,
-        &change.path_segments,
-        &change.path_ordinals,
-        name,
-        value,
-    )
+    let field = SavedFieldDifference {
+        path_segments: change.path_segments.clone(),
+        path_ordinals: change.path_ordinals.clone(),
+        class_name: change.class_name.clone(),
+        property: name.clone(),
+        value: value.clone(),
+        ambiguous: false,
+    };
+    let written = super::native_roots::write_saved_fields(bridge, &runtime, &[&field])
+        .and_then(|mut results| results.remove(0))
     .with_context(|| {
         format!(
             "{label} has no plugin API and the native property writer could not set it; set it in Studio's Properties window, or edit instances/{}.renium and push it with rbx ps instances/{}.renium -u --yes",
@@ -13054,7 +13072,9 @@ pub(crate) mod sync_tests {
 
 #[cfg(test)]
 mod package_ownership_tests {
-    use super::{EditorPackageTarget, PackageCreator, ensure_packages_owned};
+    use super::{
+        EditorPackageTarget, PackageAction, PackageCreator, ensure_packages_owned, package_target,
+    };
 
     fn target(owned: Option<bool>, creator: Option<PackageCreator>) -> EditorPackageTarget {
         EditorPackageTarget {
@@ -13088,6 +13108,29 @@ mod package_ownership_tests {
         assert!(error.contains("Unlink from Package"), "{error}");
         assert!(ensure_packages_owned(&[target(Some(true), Some(group))]).is_ok());
         assert!(ensure_packages_owned(&[target(None, None)]).is_ok());
+    }
+
+    #[test]
+    fn an_update_takes_a_foreign_package_that_is_in_no_other_one() {
+        use PackageAction::{Desync, Publish, Update};
+        let named = target(Some(false), None);
+        let mut above = target(Some(false), None);
+        above.path_segments.pop();
+        for (packages, action, refused) in [
+            (vec![&named], Update, None),
+            (vec![&named], Publish, Some("does not own")),
+            (vec![&named], Desync, Some("does not own")),
+            (vec![&above, &named], Update, Some("TopbarPlus. Renium")),
+            (vec![&above], Update, Some("not a Roblox package root")),
+        ] {
+            let packages = packages.into_iter().cloned().collect();
+            let found = package_target(packages, &named.path_segments, &[], action);
+            match (found, refused) {
+                (Ok(found), None) => assert_eq!(found.path_segments, named.path_segments),
+                (Err(error), Some(part)) => assert!(error.to_string().contains(part), "{error}"),
+                (found, _) => panic!("{refused:?} instead of {}", found.is_ok()),
+            }
+        }
     }
 }
 
@@ -13954,7 +13997,7 @@ mod saved_field_review_tests {
         let saved = crate::editor::types::PushSavedFields {
             project: root.clone(),
             runtime: "previous".into(),
-            fields: vec![crate::settings::equivalence::SavedFieldDifference {
+            fields: vec![SavedFieldDifference {
                 path_segments: vec!["A".into()],
                 path_ordinals: Vec::new(),
                 property: "P".into(),
@@ -13987,9 +14030,9 @@ mod saved_field_review_tests {
             &bridge,
             &mut summary,
             Some(&receipt),
-            |runtime, field| {
-                seen.push((runtime.to_owned(), field.property.clone()));
-                Ok(true)
+            |runtime, fields| {
+                seen.push((runtime.to_owned(), fields[0].property.clone()));
+                Ok(vec![Ok(true)])
             },
         )
         .unwrap();

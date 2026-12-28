@@ -25,7 +25,7 @@ rbx build -o game.rbxl
 
 - Neither needs Studio. What the project does not hold (HttpService, PhysicsService, hulls of meshes, unions, terrain materials) comes from the place `pi` imported or from `--base`. `warning` names what the place lacks, so read it.
 - `bep -s Workspace` builds that service from the files and takes the others from the base.
-- `build` first installs the packages of `wally.toml` and compiles roblox-ts (`--wally never`, `--ts never` skip that). An `-o` file ending in `.rbxm` holds one instance, `--target SERVICE.NAME`; `--plugin` builds a Studio plugin.
+- `build` first installs the packages of `wally.toml` and compiles roblox-ts (`--wally never`, `--ts never` skip that), but not in a [Rojo project](rojo.md), whose team does it itself. An `-o` file ending in `.rbxm` holds one instance, `--target SERVICE.NAME`; `--plugin` builds a Studio plugin.
 - `rbx sm` writes `sourcemap.json` for a language server. From then on it follows every change of the files by itself, as long as VS Code or a Studio is connected to the project; without them `rbx sm --watch` does that.
 
 ## Model files
@@ -45,7 +45,7 @@ rbx mip Workspace Lobby.Props --model car.rbxm --push
 An edit inside a linked package marks it Changed and keeps the link. Tell the user which: they are in `autoDesyncedPackages`.
 
 - `rbx pp ReplicatedStorage.SharedPackage` publishes the changes, only with the user's authorization.
-- `rbx pu PATH` throws the changes away and gets the published version.
+- `rbx pu PATH` throws the changes away and gets the published version, also of a package somebody else owns.
 - `rbx pd PATH` marks it Changed without an edit.
 - `rbx upl PATH` removes the link and keeps the contents. Open the place first, because a push of an unlink made in the files alone is refused.
 

@@ -39,6 +39,8 @@ pub(super) fn probe_operation(
         | NativeOperation::Capture
         | NativeOperation::DescriptorBinding
         | NativeOperation::FunctionCalls
+        | NativeOperation::PublishAs
+        | NativeOperation::PackageActions
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
@@ -133,6 +135,8 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::Capture
         | NativeOperation::DescriptorBinding
         | NativeOperation::FunctionCalls
+        | NativeOperation::PublishAs
+        | NativeOperation::PackageActions
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
@@ -233,12 +237,8 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
             "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
         }
         NativeOperation::Gamepad => "Virtual gamepad input is only supported on Windows",
-        NativeOperation::PublishAs => "Studio native Publish As is only supported on Windows",
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
-        }
-        NativeOperation::PackageActions => {
-            "Native macOS package actions have no verified structural bindings; use the plugin package path"
         }
         NativeOperation::LayoutSaving => {
             "Saving the window layout as it changes is only supported on Windows"
@@ -263,6 +263,8 @@ mod pace;
 mod panels;
 #[path = "macos_properties.rs"]
 mod properties;
+#[path = "macos_requests.rs"]
+mod requests;
 #[path = "macos_saves.rs"]
 mod saves;
 #[path = "macos_settings_wait.rs"]
@@ -282,9 +284,10 @@ pub(crate) use panels::{find_panels, hold_panels};
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
     AttributeGuard, NativePropertyBatch, NativeTerrain, begin_attribute_relay,
-    capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_terrain,
-    register_history, set_permission,
+    capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_publish_as,
+    prepare_terrain, register_history, set_permission, studio_post,
 };
+pub(super) use properties::{platform_package_action, platform_package_status};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;
 
@@ -330,9 +333,23 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
+/// Removes the sockets of helpers whose Studio was killed or crashed.
+fn forget_dead_helpers(folder: &Path) {
+    for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let pid = (name.to_str())
+            .and_then(|name| name.strip_prefix("renium-studio-")?.strip_suffix(".sock"))
+            .and_then(|pid| pid.parse().ok());
+        if pid.is_some_and(|pid| !crate::daemon::is_process_alive(pid)) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
 /// Searches the program file for what the first commands need of it, while its
 /// Studio still starts.
 pub(crate) fn search_ahead(pid: u32) -> Result<()> {
+    forget_dead_helpers(Path::new("/tmp"));
     let mut engine = process_executable_path(pid)?;
     if engine.ends_with("RobloxStudio") {
         engine.set_extension("bin");
@@ -645,24 +662,6 @@ pub(super) fn file_build_number(executable: &Path) -> Result<u32> {
 
 pub(crate) fn history_diagnostic(_pid: u32, _title: &str) -> Result<serde_json::Value> {
     anyhow::bail!("history diagnostics are not available on macOS")
-}
-
-pub(super) fn platform_package_status(
-    _pid: u32,
-    _studio_title: &str,
-    _target: &super::PackageTarget,
-) -> Result<super::PackageActionResult> {
-    anyhow::bail!("package status reads are not available on macOS")
-}
-
-pub(super) fn platform_package_action(
-    _pid: u32,
-    _studio_title: &str,
-    _target: &super::PackageTarget,
-    _action: super::PackageAction,
-    _timeout: Duration,
-) -> Result<super::PackageActionResult> {
-    Err(unsupported(NativeOperation::PackageActions).into())
 }
 
 fn write_live_snapshot(
@@ -1656,6 +1655,31 @@ pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
 #[cfg(test)]
 mod patch_tests {
     use super::*;
+
+    #[test]
+    fn only_the_sockets_of_studios_that_are_gone_are_removed() {
+        let folder = crate::tests::support::temp_dir("dead-helpers");
+        let mut ended = Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let socket = |pid: u32| format!("renium-studio-{pid}.sock");
+        let kept = [
+            &*socket(std::process::id()),
+            "renium-studio-x.sock",
+            "other",
+        ];
+        for name in kept.iter().copied().chain([&*socket(ended.id())]) {
+            fs::write(folder.join(name), "").unwrap();
+        }
+        forget_dead_helpers(&folder);
+        let mut left = (fs::read_dir(&folder).unwrap().flatten())
+            .map(|file| file.file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        fs::remove_dir_all(folder).unwrap();
+        let mut kept = kept.map(str::to_owned);
+        kept.sort();
+        assert_eq!(left, kept);
+    }
 
     #[test]
     fn a_patch_of_another_home_is_no_leftover_of_an_update() -> Result<()> {

@@ -29,10 +29,7 @@ const STUDIO_PUBLISH_ACTION: &str = "publishToRobloxAction";
 const STUDIO_PUBLISH_WAIT: Duration = Duration::from_secs(600);
 const STUDIO_PUBLISH_VERSION_GRACE: Duration = Duration::from_secs(2);
 const STUDIO_PUBLISH_HISTORY_WAIT: Duration = Duration::from_secs(3);
-#[cfg(not(target_os = "macos"))]
 const NO_DESTINATION: &str = "This place was opened from a file, and Renium has not published that file yet. `rbx publish --as PLACE_ID` publishes it to a place on Roblox, `rbx publish --as new` to a new private experience; from then on `rbx publish` alone takes this file there";
-#[cfg(target_os = "macos")]
-const NO_DESTINATION: &str = "This place was opened from a file, so Studio knows no place on Roblox for it. `rbx publish --as PLACE_ID` publishes it to one from a Studio without a window, and with `--open-cloud` and an Open Cloud key from any";
 const NEW_EXPERIENCE_URL: &str = "https://apis.roblox.com/universes/v1/universes/create";
 /// The empty baseplate from which Studio makes a new experience.
 const NEW_EXPERIENCE: &str = r#"{"templatePlaceId":95206881}"#;
@@ -387,10 +384,6 @@ pub(crate) fn studio_result(
         }
     };
     let new_experience = parameters["newExperience"] == true;
-    ensure!(
-        !(new_experience && cfg!(target_os = "macos")),
-        "`rbx publish --as new` works on Windows and Linux"
-    );
     let target = match id("targetPlaceId") {
         _ if new_experience && dry_run => {
             return Ok(json!({
@@ -823,14 +816,6 @@ fn studio_publish_as_result(
     Ok(result)
 }
 
-#[cfg(target_os = "macos")]
-fn native_publish_as(_: u32, _: &str, _: (i64, i64), _: &mut Value) -> Result<()> {
-    bail!(
-        "Studio's own Publish As works on Windows and Linux; pass --open-cloud to publish from Studio through Open Cloud"
-    )
-}
-
-#[cfg(not(target_os = "macos"))]
 fn native_publish_as(
     pid: u32,
     place_name: &str,
@@ -1138,16 +1123,7 @@ fn open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
             let output = directory.join("place.rbxl");
             let warning = workflows::build_once(
                 loaded,
-                &workflows::BuildArgs {
-                    output: Some(output.clone()),
-                    project: Some(loaded.path.clone()),
-                    watch: false,
-                    sourcemap: false,
-                    plugin: false,
-                    target: None,
-                    wally: workflows::ToolPolicy::Auto,
-                    typescript: workflows::ToolPolicy::Auto,
-                },
+                &workflows::BuildArgs::of(loaded, &output),
                 &output,
                 false,
                 None,

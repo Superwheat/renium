@@ -444,6 +444,9 @@ fn validate_explicit_source_owners(
 }
 
 fn validate_reverse_source_owners(loaded: &LoadedProject) -> Result<()> {
+    if !loaded.keeps_sources_apart() {
+        return Ok(());
+    }
     let mut reverse_sources = project_tree_nodes(&loaded.project.tree)
         .into_iter()
         .filter_map(|(target, node)| {

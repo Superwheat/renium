@@ -937,7 +937,7 @@ pub(super) fn import_into(root: &Path, place: &Path) -> Result<()> {
         src_dir: PathBuf::from("src"),
         services: Vec::new(),
     })?;
-    crate::project::workflows::refresh_agent_instructions(root)
+    crate::project::workflows::guide_new_project(root)
 }
 
 #[cfg(test)]

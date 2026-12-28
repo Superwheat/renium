@@ -27,6 +27,11 @@ export function isReniumProjectRoot(projectRoot: string): boolean {
   return PROJECT_FILES.some((name) => fs.existsSync(path.join(projectRoot, name)));
 }
 
+/** `rbx init` adds the guides where a coding agent is. Here they are only kept up to date. */
+function hasGuides(projectRoot: string): boolean {
+  return isReniumProjectRoot(projectRoot) && fs.existsSync(path.join(projectRoot, "RENIUM.md"));
+}
+
 export function ensureReniumAgentInstructions(
   extensionRoot: string,
   projectRoot: string,
@@ -34,7 +39,7 @@ export function ensureReniumAgentInstructions(
 ): string[] {
   if (!fs.existsSync(projectRoot)
     || !fs.statSync(projectRoot).isDirectory()
-    || (!force && !isReniumProjectRoot(projectRoot))) {
+    || (!force && !hasGuides(projectRoot))) {
     return [];
   }
 

@@ -21,7 +21,6 @@ pub(crate) struct StudioProcess {
     pub(crate) parent: u32,
     pub(crate) studio: bool,
     pub(crate) test_role: Option<&'static str>,
-    pub(crate) parent_reused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,9 +79,6 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
     let Ok(entries) = crate::system::processes::running() else {
         return Vec::new();
     };
-    let started = |pid| {
-        crate::app::update::process_start_identity(pid).and_then(|ticks| ticks.parse::<u64>().ok())
-    };
     entries
         .into_iter()
         .map(|entry| {
@@ -93,19 +89,11 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
             } else {
                 None
             };
-            // Windows keeps the id of an exited parent, and a later process can
-            // reuse it; a parent younger than its child is such a reuse.
-            let parent_reused = test_role.is_some()
-                && matches!(
-                    (started(entry.parent), started(entry.pid)),
-                    (Some(parent), Some(own)) if parent > own
-                );
             StudioProcess {
                 pid: entry.pid,
                 parent: entry.parent,
                 studio: entry.is_studio(),
                 test_role,
-                parent_reused,
             }
         })
         .collect()
@@ -125,7 +113,6 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
                     .flatten()
                     .as_deref()
                     .and_then(test_role_from_command_line),
-                parent_reused: false,
             })
         })
         .collect()
@@ -187,7 +174,6 @@ fn with_launching_windows(studios: &[(u32, String, Option<String>)]) -> Vec<Stud
                 parent: window.map_or(0, |(window, ..)| *window),
                 studio: true,
                 test_role,
-                parent_reused: false,
             })
         })
         .collect()
@@ -225,6 +211,8 @@ pub(crate) fn studio_command_lines() -> Vec<(u32, String)> {
 #[cfg(target_os = "linux")]
 pub(crate) use crate::project::workflows::vinegar::studios as studio_command_lines;
 
+/// The Studio processes that came from `root`, a Studio Edit window. Another
+/// Edit window has tests of its own.
 pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<&StudioProcess> {
     let mut children = HashMap::<u32, Vec<&StudioProcess>>::new();
     for process in processes {
@@ -243,21 +231,22 @@ pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<
             if child.studio {
                 result.push(*child);
             }
-            pending.push(child.pid);
+            if !child.studio || child.test_role.is_some() {
+                pending.push(child.pid);
+            }
         }
     }
     result
 }
 
 // Walks up through live processes; a test process belongs to whichever Studio
-// that is not itself a test process it reaches first. Reaching a missing or
-// reused parent means the Edit window that launched it has exited; macOS hands
-// such children to launchd, which leads to the same answer.
+// that is not itself a test process it reaches first. Reaching a missing parent
+// means the Edit window that launched it has exited; macOS hands such children
+// to launchd, which leads to the same answer.
 pub(super) fn launching_edit(processes: &[StudioProcess], process: &StudioProcess) -> Option<u32> {
     let mut current = process;
     for _ in 0..32 {
-        let parent = processes.iter().find(|other| other.pid == current.parent);
-        let ancestor = parent.filter(|_| !current.parent_reused)?;
+        let ancestor = (processes.iter()).find(|other| other.pid == current.parent)?;
         if ancestor.studio && ancestor.test_role.is_none() {
             return Some(ancestor.pid);
         }
@@ -399,7 +388,6 @@ mod tests {
             parent,
             studio: true,
             test_role,
-            parent_reused: false,
         }
     }
 
@@ -409,7 +397,6 @@ mod tests {
             parent,
             studio: false,
             test_role: None,
-            parent_reused: false,
         }
     }
 
@@ -429,6 +416,7 @@ mod tests {
     #[test]
     fn orphans_are_test_processes_of_an_exited_edit_window() {
         let processes = [
+            other(0, 0),
             other(4, 0),
             // A restarted Edit window: the old one (pid 10) has exited.
             process(30, 4, None),
@@ -440,6 +428,8 @@ mod tests {
             process(22, 21, Some(BRIDGE_ROLE_PLAY_CLIENT)),
             // A kicked client whose server and window are both gone, without a bridge.
             process(40, 39, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+            // On Windows another process has the number of its ended parent.
+            process(41, 0, Some(BRIDGE_ROLE_PLAY_CLIENT)),
         ];
         let clients = [
             client(BRIDGE_ROLE_EDIT, "edit-new", 30, ""),
@@ -451,7 +441,7 @@ mod tests {
         let orphans = orphan_test_processes(&processes, &clients);
         assert_eq!(
             orphans.iter().map(|orphan| orphan.pid).collect::<Vec<_>>(),
-            [11, 12, 40]
+            [11, 12, 40, 41]
         );
         assert_eq!(orphans[0].runtime_id(), Some("server-old"));
         assert_eq!(orphans[1].role, BRIDGE_ROLE_PLAY_CLIENT);
@@ -470,7 +460,7 @@ mod tests {
                 windows.find(|window| window.pid == pid).unwrap(),
             )
         };
-        assert_eq!([12, 22, 40].map(edit_of), [None, Some(20), None]);
+        assert_eq!([12, 22, 40, 41].map(edit_of), [None, Some(20), None, None]);
     }
 
     #[test]
@@ -505,28 +495,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_parent_id_does_not_adopt_a_test_of_an_exited_window() {
-        // The exited Edit window's id 10 now belongs to a WebView2 helper of a
-        // newer Studio window.
-        let mut server = process(11, 10, Some(BRIDGE_ROLE_PLAY_SERVER));
-        server.parent_reused = true;
-        let processes = [
-            process(30, 4, None),
-            other(10, 30),
-            server,
-            process(12, 11, Some(BRIDGE_ROLE_PLAY_CLIENT)),
-        ];
-        let orphans = orphan_test_processes(&processes, &[]);
-        assert_eq!(
-            orphans.iter().map(|orphan| orphan.pid).collect::<Vec<_>>(),
-            [11, 12]
-        );
-        let mut adopted = processes.clone();
-        adopted[2].parent_reused = false;
-        assert!(orphan_test_processes(&adopted, &[]).is_empty());
-    }
-
-    #[test]
     fn descendants_list_only_test_processes_of_that_window() {
         let processes = [
             other(4, 0),
@@ -544,6 +512,21 @@ mod tests {
         assert_eq!(found, [11, 12, 14]);
         assert_eq!(studio_descendants(&processes, 10).len(), 4);
         assert_eq!(test_descendants(&processes, 20), [21]);
+    }
+
+    #[test]
+    fn the_test_of_a_window_that_another_window_opened_is_its_own() {
+        let processes = [
+            process(10, 4, None),
+            process(11, 10, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            other(13, 10),
+            other(19, 13),
+            process(20, 19, None),
+            process(21, 20, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            process(22, 21, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+        ];
+        assert_eq!(test_descendants(&processes, 10), [11]);
+        assert_eq!(test_descendants(&processes, 20), [21, 22]);
     }
 
     #[test]

@@ -3206,6 +3206,7 @@ pub(crate) fn studio_change_state_result(
         "contextBound": args.context_bound,
         "compact": !details,
         "liveSyncLock": args.live_sync_lock,
+        "sharesWithRojo": args.shares_with_rojo,
         "nativeTerrainRelay": claims,
     });
     let mut result = ask(&request)?;
@@ -6436,7 +6437,8 @@ fn met_condition_result(
     record
 }
 
-/// A duration given in place of a condition: `30`, `30s`, `500ms` or `2m`.
+/// A duration given in place of a condition: `30`, `30s`, `500ms` or `2m`. A
+/// bare number from 1000 on is milliseconds, as in `inp`.
 pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
     let text = condition.trim();
     let unit_start = text
@@ -6445,6 +6447,7 @@ pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
     let (number, unit) = text.split_at(unit_start);
     let value: f64 = number.parse().ok()?;
     let seconds = match unit.trim() {
+        "" if value >= 1000.0 => value / 1000.0,
         "" | "s" => value,
         "ms" => value / 1000.0,
         "m" => value * 60.0,
@@ -6454,7 +6457,7 @@ pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
 }
 
 /// The duration that `rbx wait` was given in place of a condition. A bare
-/// number is milliseconds in `inp`, so a long one has to say what it means.
+/// number that could be either has to say what it means.
 fn fixed_wait(condition: &str) -> Result<Option<f64>> {
     let text = condition.trim();
     let Some(seconds) = fixed_wait_seconds(text) else {
@@ -9012,10 +9015,16 @@ mod play_state_tests {
         assert_eq!(result_run_seconds(400.0, 50.0), 350.0);
         assert_eq!(wait_probe_run_limit(5.0, 300.0, true), 300.0);
         assert_eq!(fixed_wait_seconds("5000s"), Some(5000.0));
-        for (said, seconds) in [("30", 30.0), ("3500ms", 3.5), ("90s", 90.0), ("2m", 120.0)] {
+        for (said, seconds) in [
+            ("30", 30.0),
+            ("3500", 3.5),
+            ("3500ms", 3.5),
+            ("90s", 90.0),
+            ("2m", 120.0),
+        ] {
             assert_eq!(fixed_wait(said).unwrap(), Some(seconds));
         }
-        for said in ["3500", "90", "5000s"] {
+        for said in ["90", "999", "90000", "5000s"] {
             assert!(fixed_wait(said).is_err(), "{said}");
         }
     }
@@ -9881,7 +9890,6 @@ mod play_state_tests {
             parent,
             studio: true,
             test_role: None,
-            parent_reused: false,
         };
         let windows = HashMap::from([(11, BRIDGE_ROLE_PLAY_SERVER), (12, BRIDGE_ROLE_PLAY_CLIENT)]);
         let [edit, server, player] = [process(10, 1), process(11, 10), process(12, 11)];

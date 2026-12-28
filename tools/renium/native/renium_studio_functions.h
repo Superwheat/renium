@@ -6,7 +6,6 @@
 #include <vector>
 #ifdef _WIN32
 #include <Windows.h>
-#include <intrin.h>
 #endif
 
 namespace renium_functions {
@@ -34,7 +33,10 @@ inline std::string TooLargeText(std::size_t size) {
 // 12 is SendKeyEvent(bool down, KeyCode, bool repeated, shared_ptr<Instance>)
 // with [down, KeyCode] in enums and 13 SendMouseButtonEvent(int x, int y, int
 // button, bool down, shared_ptr<Instance>, int repeatCount) with [x, y,
-// button * 2 + down]; both name no window.
+// button * 2 + down]; both name no window. On a Mac 14 is
+// PackageUIService::PublishPackage(shared_ptr<Instance>, bool) and 15
+// SetPackageVersion(shared_ptr<Instance>, int64), of the target and with the
+// address of the service in the payload.
 // Mode 5 names the address and the content type as its two strings and takes
 // the body beside the request; `enums` then holds the live DataModel reference
 // (8 bytes) and the receiver offset, and the request type is the engine's
@@ -73,21 +75,6 @@ inline std::uint32_t NativeStringContract() {
     return 2 | static_cast<std::uint32_t>(size << 2 | capacity << 8 | data << 14 | inlineValue.capacity() << 20);
 }
 
-// A yield request carries the proved string layout in the low bits of
-// `reserved` and, above them, the number of proved call sites that follow the
-// arguments. A site is the return address into the engine's invoker, then the
-// return address into the function that hands that invoker a fresh string.
-constexpr std::uint32_t LayoutBits = 26;
-using Sites = std::vector<std::array<std::uint64_t, 2>>;
-inline bool ReadYieldSites(const Input& input, const char* bytes, std::size_t size, Sites& sites) {
-    const std::uint64_t count = input.reserved >> LayoutBits;
-    const auto arguments = sizeof(input) + std::uint64_t{input.firstSize} + input.secondSize;
-    if (!count || size != arguments + count * sizeof(Sites::value_type)) return false;
-    sites.resize(count);
-    std::memcpy(sites.data(), bytes + arguments, count * sizeof(Sites::value_type));
-    return true;
-}
-
 inline bool ReadPostPlan(const Input& input, const char* bytes, std::size_t size, PostPlan& plan) {
     const auto arguments = sizeof(input) + std::uint64_t{input.firstSize} + input.secondSize;
     if (size != arguments + sizeof(PostPlan)) return false;
@@ -106,16 +93,13 @@ inline void ValidateCallContract(const char* bytes, std::size_t size) {
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");
     std::memcpy(&input, bytes, sizeof(input));
     if (Yields(input.mode)) {
-#ifdef _WIN32
         if (input.mode == 10) {
             PostPlan plan{};
             if (input.reserved && input.reserved == NativeStringContract() && ReadPostPlan(input, bytes, size, plan)) return;
             throw Failure(DetectorCode, "post-call-contract: uncompressed Http::post plan unverified; no call executed");
         }
-        Sites sites;
-        const auto layout = input.reserved & ((1u << LayoutBits) - 1);
-        if (layout && layout == NativeStringContract() && ReadYieldSites(input, bytes, size, sites)) return;
-#endif
+        // `reserved` is the string layout the daemon read in this Studio.
+        if (input.reserved && input.reserved == NativeStringContract()) return;
         throw Failure(DetectorCode, "yield-call-contract: hidden success/error continuation ABI, ownership and execution context unverified; no call executed");
     }
 }
@@ -250,13 +234,7 @@ struct RequestPins {
     std::mutex mutex;
     std::shared_ptr<void> receiverHold;
     std::weak_ptr<Completion> result;
-    Sites sites;
     PostPlan plan{};
-    bool Proved(void* const* frames) const {
-        for (const auto& site : sites)
-            if (site[0] == reinterpret_cast<std::uintptr_t>(frames[0]) && site[1] == reinterpret_cast<std::uintptr_t>(frames[1])) return true;
-        return false;
-    }
     void Unregister() {
         std::lock_guard lock(completionsMutex);
         completions.erase(token);
@@ -268,9 +246,9 @@ struct RequestPins {
     }
     ~RequestPins() { Unregister(); }
 };
-inline std::shared_ptr<RequestPins> RegisterCompletion(const std::shared_ptr<Completion>& result, std::shared_ptr<void> hold = {}, Sites sites = {}) {
+inline std::shared_ptr<RequestPins> RegisterCompletion(const std::shared_ptr<Completion>& result, std::shared_ptr<void> hold = {}) {
     auto request = std::make_shared<RequestPins>();
-    request->receiverHold = std::move(hold); request->result = result; request->sites = std::move(sites);
+    request->receiverHold = std::move(hold); request->result = result;
     std::lock_guard lock(completionsMutex);
     if (!nextCompletion || nextCompletion > UINT64_MAX / 2)
         throw Failure(LimitCode, "yield-completion-limit: token space exhausted; requestSent=false");
@@ -295,54 +273,7 @@ struct Callback {
         std::memcpy(&key, static_cast<char*>(data) + offsetof(Capture, key), sizeof(key));
         if (key) { static_cast<Capture*>(data)->~Capture(); std::memset(data, 0, sizeof(Capture)); }
     }
-    // The value is read as a string only when the engine came here through a
-    // proved site; an answer from any other place is reported, never decoded.
-    __declspec(noinline) static bool CaptureCallerPair(void* frames[2]) noexcept {
-        CONTEXT context{};
-        RtlCaptureContext(&context);
-        auto step = [&]() -> bool {
-#if defined(_M_ARM64)
-            auto& pc = context.Pc;
-#else
-            auto& pc = context.Rip;
-#endif
-            DWORD64 imageBase = 0;
-            const auto entry = RtlLookupFunctionEntry(pc, &imageBase, nullptr);
-            if (entry) {
-                void* handlerData = nullptr;
-                DWORD64 establisherFrame = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, pc, entry,
-                    &context, &handlerData, &establisherFrame, nullptr);
-            } else {
-#if defined(_M_ARM64)
-                if (!context.Lr || context.Lr == pc) return false;
-                pc = context.Lr;
-                context.Lr = 0;
-#else
-                if (!context.Rsp) return false;
-                pc = *reinterpret_cast<const DWORD64*>(context.Rsp);
-                context.Rsp += sizeof(DWORD64);
-#endif
-            }
-            return pc != 0;
-        };
-        if (!step() || !step()) return false;
-#if defined(_M_ARM64)
-        frames[0] = reinterpret_cast<void*>(context.Pc);
-#else
-        frames[0] = reinterpret_cast<void*>(context.Rip);
-#endif
-        if (!step()) return false;
-#if defined(_M_ARM64)
-        frames[1] = reinterpret_cast<void*>(context.Pc);
-#else
-        frames[1] = reinterpret_cast<void*>(context.Rip);
-#endif
-        return true;
-    }
-    __declspec(noinline) static void Invoke(const Callback* data, const void* value) noexcept {
-        void* frames[2]{};
-        const bool located = CaptureCallerPair(frames) && frames[0] == _ReturnAddress();
+    static void Invoke(const Callback* data, const void* value) noexcept {
         try {
             std::uint64_t key = 0;
             if (!ReadCallbackBytes(reinterpret_cast<const char*>(data) + offsetof(Capture, key), &key, sizeof(key))) return;
@@ -352,11 +283,6 @@ struct Callback {
               if (it != completions.end()) request = it->second.lock(); }
             if (!request) return;
             if (auto result = request->result.lock()) {
-                if (!located || !request->Proved(frames)) {
-                    result->Fail("yield-callback-site detector: requestSent=true; the answer came from a call site whose string argument is unproved");
-                    request->Answered();
-                    return;
-                }
                 std::string text;
                 std::size_t actualSize = 0;
                 const auto copied = CopyCallbackString(value, text, actualSize);
@@ -626,9 +552,7 @@ __declspec(noinline) inline DWORD GuardPublishAs(PublishAsInvocation* call) {
     __try { InvokePublishAs(call); return 0; }
     __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
 }
-#endif
 
-#ifdef _WIN32
 template<class... Arguments>
 void CallMember(void* target, std::uint64_t function, Arguments... arguments) {
     struct Receiver {};
@@ -638,35 +562,24 @@ void CallMember(void* target, std::uint64_t function, Arguments... arguments) {
     std::memcpy(&member, &function, sizeof(member));
     (reinterpret_cast<Receiver*>(target)->*member)(std::move(arguments)...);
 }
-#endif
 
 template<class Read>
 std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     const char* bytes, std::size_t size, Read read, std::string third = {}) {
-#ifndef _WIN32
-    (void)third;
-#endif
     ValidateCallContract(bytes, size);
     Input input{};
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");
     std::memcpy(&input, bytes, sizeof(input));
-    Sites sites;
     PostPlan postPlan{};
-    const bool yields = Yields(input.mode);
     const bool uncompressedPost = input.mode == 10;
     const bool plays = (input.mode >= 6 && input.mode <= 9) || input.mode == 12 || input.mode == 13;
-    if (input.mode < 1 || input.mode > 13 || (input.reserved && (input.mode == 3 || plays || input.mode == 11)) || input.field < 8 || input.field > 65520
+    if (input.mode < 1 || input.mode > 13 || input.mode == 3 || (input.reserved && (plays || input.mode == 11)) || input.field < 8 || input.field > 65520
         || input.field % 8
         || (uncompressedPost ? !ReadPostPlan(input, bytes, size, postPlan)
-            : yields ? !ReadYieldSites(input, bytes, size, sites)
             : size != sizeof(input) + static_cast<std::uint64_t>(input.firstSize) + input.secondSize))
         throw std::runtime_error("Invalid function request");
     std::uint64_t table = 0, function = 0;
-#ifdef _WIN32
     std::int32_t adjustment = 0;
-#else
-    std::int64_t adjustment = 0;
-#endif
     // A post's function is stored without a receiver adjustment beside it.
     const bool unadjusted = input.mode == 5 || input.mode == 10;
     if (!read(input.descriptor, &table, sizeof(table)) || table != input.table
@@ -693,7 +606,6 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         bool value;
         if (second.empty()) value = get();
         else {
-#ifdef _WIN32
             std::uintptr_t candidate = 0;
             std::memcpy(&candidate, second.data(), sizeof(candidate));
             value = ConfirmPackageFlag(candidate, get, [](std::uintptr_t address) {
@@ -703,14 +615,10 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
                     && region.AllocationBase == GetModuleHandleW(nullptr)
                     && (region.Protect == PAGE_READWRITE || region.Protect == PAGE_WRITECOPY);
             });
-#else
-            throw std::runtime_error("Package flag candidate verification is unavailable on this platform");
-#endif
         }
         result->Finish(value ? "true" : "false", true);
     }
-#ifdef _WIN32
-    else if (yields) {
+    else if (Yields(input.mode)) {
         if (input.mode == 5 || input.mode == 10) {
             // The receiver is the selected DataModel, live as the task starts.
             const auto instance = reinterpret_cast<std::uintptr_t>(target);
@@ -740,7 +648,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
                 throw Failure(InvocationCode, "post-invocation: engine exception; requestSent=unknown; inspect before retrying", 2);
             }
         } else {
-            auto request = RegisterCompletion(result, std::move(hold), std::move(sites));
+            auto request = RegisterCompletion(result, std::move(hold));
             Callback success(request, true), error(request, false);
             struct Cleanup {
                 Callback* success; Callback* error;
@@ -757,9 +665,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
             }
         }
     }
-#endif
     else if (plays) {
-#ifdef _WIN32
         int values[3];
         std::memcpy(values, input.enums, sizeof(values));
         if (input.firstSize != (input.mode == 9 ? 12u : 0u) || input.secondSize != 0)
@@ -780,12 +686,8 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
             CallMember(target, input.function, values[0], values[1], axes[0], axes[1], axes[2]);
         }
         result->Finish("ok", true);
-#else
-        throw std::runtime_error("Native virtual input is unavailable on this platform");
-#endif
     }
-    else if (input.mode == 11) {
-#ifdef _WIN32
+    else {
         if (input.firstSize != 32 || input.secondSize != 0
             || input.enums[0] > 1 || input.enums[1] > 1 || input.enums[2] > 1)
             throw std::runtime_error("Invalid publish-as request");
@@ -808,23 +710,8 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         if (GuardPublishAs(&invocation))
             throw Failure(InvocationCode, "publish-as-invocation: engine fault", 2);
         result->Finish("ok", true);
-#else
-        throw std::runtime_error("Native Studio PublishAs is unavailable on this platform");
-#endif
-    }
-    else {
-#ifdef _WIN32
-        struct Receiver {};
-        using Function = std::string(Receiver::*)(std::string);
-        Function function;
-        static_assert(sizeof(function) == sizeof(input.function));
-        std::memcpy(&function, &input.function, sizeof(function));
-        result->Finish((reinterpret_cast<Receiver*>(target)->*function)(first), true);
-#else
-        using Function = std::string(*)(void*, std::string);
-        result->Finish(reinterpret_cast<Function>(input.function)(target, first), true);
-#endif
     }
     return result;
 }
+#endif
 }

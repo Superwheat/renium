@@ -849,14 +849,6 @@ fn bind_with(
         || project_root.clone(),
         |place| place.experience_root.clone(),
     );
-    if object.get("check").and_then(Value::as_bool) != Some(true)
-        && let Err(error) = workflows::ensure_agent_instructions(&experience)
-    {
-        eprintln!(
-            "[renium] warning: could not refresh project instructions in {}: {error:#}",
-            experience.display()
-        );
-    }
     if let Some(bridge) = bridge {
         super::reconcile::follow_names(state, bridge, &project_path, &project_root);
     }
@@ -882,6 +874,7 @@ fn bind_with(
     );
     let has_place = manifest_place_id.is_some() || saved_target.is_some();
     let names_place = requested_place.is_some() || has_place;
+    let refused = std::cell::Cell::new(None);
     let candidates = by_known_windows(bridge, |known| {
         let mut candidates = match bridge {
             Some(bridge) if object.get("projectOnly").and_then(Value::as_bool) != Some(true) => {
@@ -902,6 +895,12 @@ fn bind_with(
         if let (Some(bridge), None) = (bridge, &requested_runtime) {
             stay_in_opened_studio(bridge, &project_root, &mut candidates, known);
         }
+        candidates.retain(|entry| {
+            let place = entry.get("placeId").and_then(Value::as_i64).unwrap_or(0);
+            let reason = loaded.project.refuses_place(place);
+            refused.set(reason.map(|reason| (place, reason)).or(refused.get()));
+            reason.is_none()
+        });
         // Older sessions may predate the persisted `rbx so` target. An OS-reported
         // absolute document path in this root still identifies its local project.
         if (candidates.len() > 1 || !names_place) && requested_runtime.is_none() {
@@ -916,6 +915,16 @@ fn bind_with(
         return Err(ambiguous_studios(&candidates));
     }
     let candidate = candidates.first();
+    if let (None, Some((place, reason))) = (candidate, refused.get()) {
+        let file = loaded.tree_file();
+        let file = file.strip_prefix(&project_root).unwrap_or(&file).display();
+        return Err(Failure::new(
+            "bad_req",
+            format!("This project does not go into place {place}: {reason} in {file}."),
+            false,
+            "bind",
+        ));
+    }
     if let Some(client) = candidate {
         let _ = workflows::keep_place_facts(&project_root, client);
         if has_place

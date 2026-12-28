@@ -16,7 +16,7 @@ use crate::bytecode::{
     bytecode_apply_property_batch, bytecode_get_property, bytecode_set_property,
     bytecode_set_source, find_command, inspect_command, remove_unused_stores, tree_command,
 };
-use crate::cli::Commands;
+use crate::cli::{Commands, rojo};
 use crate::daemon::{bridge_daemon, cursor_poll};
 use crate::editor::history::editor_revert;
 use crate::editor::sync::{apply_editor_delete, apply_editor_property, push_editor_changes};
@@ -30,7 +30,7 @@ use crate::project::package_links::{
     link_add, link_apply, link_break, link_delete_package, link_move_target, link_pack,
     link_status, sync_wally_packages,
 };
-use crate::project::sourcemap::generate_sourcemap_command;
+use crate::project::sourcemap::{generate_sourcemap_command, rojo_sourcemap_command};
 use crate::project::version_control::{vc_init, vc_merge, vc_textconv, view_command};
 use crate::project::workflows;
 use crate::rbx::model::{
@@ -218,6 +218,10 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::LinkDeletePackage(args) => link_delete_package(args),
         Commands::BytecodeRepack(args) => bytecode_repack(args),
         Commands::GenerateSourcemap(args) => generate_sourcemap_command(args, project),
+        Commands::RojoServe(args) => rojo::serve(args, project),
+        Commands::RojoSourcemap(args) => rojo_sourcemap_command(args, project),
+        Commands::RojoSyncback(args) => rojo::syncback(args, project),
+        Commands::RojoUpload(args) => rojo::upload(args, project),
         Commands::VcInit(args) => vc_init(args),
         Commands::VcTextconv(args) => vc_textconv(args),
         Commands::View(args) => view_command(args),

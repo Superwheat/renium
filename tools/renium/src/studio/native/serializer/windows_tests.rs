@@ -15,6 +15,26 @@ fn unopened(verified: bool) -> std::mem::ManuallyDrop<ProcessMemory> {
 }
 
 #[test]
+fn a_helper_that_several_need_at_once_is_written_once() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let path = crate::tests::support::temp_dir("helper-at-once").join("helper.dll");
+    let start = std::sync::Barrier::new(8);
+    let install = || {
+        start.wait();
+        install_helper(&path, &[7; 4096]).unwrap();
+        // Loaded from now on, as far as whoever replaces it can tell.
+        let mut loaded = fs::OpenOptions::new();
+        let loaded = loaded.read(true).share_mode(FILE_SHARE_READ);
+        loaded.open(&path).unwrap()
+    };
+    std::thread::scope(|scope| {
+        let all = [(); 8].map(|()| scope.spawn(install));
+        all.map(|one| one.join().unwrap())
+    });
+}
+
+#[test]
 fn a_search_reads_a_page_once_and_forgets_it_at_its_end() {
     let memory = ProcessMemory::open_read_only(std::process::id()).unwrap();
     let value = Box::new(Cell::new(1u32));

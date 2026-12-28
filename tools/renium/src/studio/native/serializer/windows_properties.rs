@@ -10,7 +10,7 @@ mod history;
 
 #[path = "windows_functions.rs"]
 mod functions;
-use crate::studio::native::serializer::functions::{PostPlan, YieldContract};
+use crate::studio::native::serializer::functions::PostPlan;
 pub(super) use functions::binding as function_binding;
 pub(super) use functions::dispatch_code;
 
@@ -235,7 +235,8 @@ struct ReflectedFunction {
     table: usize,
     field: usize,
     function: usize,
-    yielded: Option<YieldContract>,
+    /// How the byte string lies in memory that a yielding function answers with.
+    yielded: Option<u32>,
     /// The direct post behind DataModel.HttpPostAsync.
     post: Option<Result<PostPlan>>,
 }
@@ -262,7 +263,7 @@ fn reflected_function(
         ),
         4 => format!("|{MODEL}_N{STRING}@Z$0A@"),
         5 | 10 => format!("Yield|{MODEL}?A{STRING}V34@00W4HttpRequestType@2@@Z$00"),
-        _ => format!("|{SERVICE}?A{STRING}V34@@Z$0A@"),
+        _ => anyhow::bail!("No function is called in this way"),
     };
     let (kind, function_type) = expected.split_once('|').unwrap();
     let signature = complete_reflection_type(memory, studio, descriptor)
@@ -313,7 +314,7 @@ fn reflected_function(
     let post = yielded
         .as_ref()
         .filter(|_| mode == 10)
-        .map(|contract| functions::post_plan(memory, studio, function, contract.layout));
+        .map(|layout| functions::post_plan(memory, studio, function, *layout));
     Ok(ReflectedFunction {
         table,
         field,
@@ -339,9 +340,7 @@ pub(super) fn probe_functions(
     let mut found = serde_json::Map::new();
     let mut failed = Vec::new();
     for (instance, receiver, name, mode) in [
-        (http, 0, "GetAsync", 1),
         (http, 0, "GetAsyncFullUrl", 1),
-        (http, 0, "PostAsync", 2),
         (http, 0, "PostAsyncFullUrl", 2),
         (model.outer + offset, offset, "GetFastFlag", 4),
         (model.outer + offset, offset, "HttpPostAsync", 10),
@@ -355,7 +354,7 @@ pub(super) fn probe_functions(
                 Ok(serde_json::json!({
                     "functionRva": function.function - studio.base,
                     "descriptorField": function.field,
-                    "continuationSites": function.yielded.map(|contract| contract.sites.len()),
+                    "answerLayout": function.yielded,
                     "post": post.map(|plan| serde_json::json!({
                         "constructorRva": plan.http_ctor as usize - studio.base,
                         "postRva": plan.http_post as usize - studio.base,
@@ -497,13 +496,8 @@ impl NativeProperty {
 
     pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<serde_json::Value> {
         let text = self.call_function(timeout)?;
-        Ok(
-            if matches!(read_u32(&self.parameters, INPUT + 20)?, 1 | 2 | 5 | 10) {
-                serde_json::json!({"httpError":read_u32(&self.parameters, EXCEPTION_CODE)? == 1,"text":text})
-            } else {
-                serde_json::Value::String(text)
-            },
-        )
+        let refused = read_u32(&self.parameters, EXCEPTION_CODE)? == 1;
+        Ok(serde_json::json!({"httpError": refused, "text": text}))
     }
 
     pub(super) fn package_flag(&mut self, candidate: Option<usize>) -> Result<bool> {
@@ -1040,7 +1034,7 @@ pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Va
     let descriptor =
         find_class_member_descriptor(&prepared.memory, instance, model.layout, "FinishRecording")?;
     let kind = read_rtti_type(&prepared.memory, descriptor, studio.base, studio.size);
-    let mapped = ImageView::open(&studio.path)?;
+    let mapped = prepared.memory.image(&studio.path)?;
     let image = PeImage::parse(mapped.bytes())?;
     let fields = prepared.memory.read_vec(descriptor, 512)?;
     let mut slots = Vec::new();
@@ -1104,6 +1098,7 @@ pub(super) use batch::prepare_package_flag;
 /// engine names.
 pub(crate) fn studio_post(
     pid: u32,
+    _title: &str,
     (url, content_type): (&str, &str),
     body: &[u8],
     declared: &serde_json::Value,

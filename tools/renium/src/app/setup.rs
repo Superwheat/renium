@@ -306,9 +306,7 @@ fn download_compatible_plugin(destination: &Path) -> Result<String> {
 
 /// Takes back what an installation wrote outside Studio and tells the result,
 /// `plugins` being those that were removed.
-fn finish_uninstall(plugins: &[(PathBuf, String)]) -> Result<()> {
-    let agent_hints = crate::app::agent_hints::remove()?;
-    let mcp = register::remove();
+fn finish_uninstall(plugins: &[(PathBuf, String)], plugin_only: bool) -> Result<()> {
     let folders = plugins.iter().map(|(path, _)| path.display().to_string());
     let folders = folders.collect::<Vec<_>>();
     let mut text = match folders.is_empty() {
@@ -321,9 +319,14 @@ fn finish_uninstall(plugins: &[(PathBuf, String)]) -> Result<()> {
         "action": "uninstall",
         "removed": removed,
         "removedVersion": version,
-        "agentHintsRemoved": agent_hints,
-        "mcpRemoved": mcp.changed,
     });
+    if plugin_only {
+        return emit_global_output(&response, &text);
+    }
+    let agent_hints = crate::app::agent_hints::remove()?;
+    let mcp = register::remove();
+    response["agentHintsRemoved"] = json!(agent_hints);
+    response["mcpRemoved"] = json!(mcp.changed);
     if !mcp.failed.is_empty() {
         response["mcpFailed"] = mcp.failures();
     }
@@ -344,7 +347,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
         None => match roblox_plugins_dir() {
             Err(_) if args.uninstall && !args.dry_run => {
                 let _lifecycle_lock = update::acquire_lifecycle_lock()?;
-                return finish_uninstall(&[]);
+                return finish_uninstall(&[], args.plugin_only);
             }
             found => found?,
         },
@@ -495,7 +498,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
                 removed.push((other, version));
             }
         }
-        return finish_uninstall(&removed);
+        return finish_uninstall(&removed, args.plugin_only);
     }
     let PluginSource {
         bytes,
@@ -584,21 +587,34 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
             return Err(error);
         }
     };
-    let agent_hints = crate::app::agent_hints::install(BUILD_VERSION)?;
-    let mcp = register::install(&register::setup_executable()?);
     let mut response = json!({
         "ok": true,
         "action": if args.repair { "repair" } else { "setup" },
         "source": source_label,
         "installedTo": target.display().to_string(),
         "bytes": bytes.len(),
-        "agentHints": crate::app::agent_hints::status(),
-        "agentHintsWritten": agent_hints,
-        "mcpRegistered": mcp.changed,
         "note": "Restart Roblox Studio (or toggle the plugin) to load the new version",
     });
-    if !mcp.failed.is_empty() {
-        response["mcpFailed"] = mcp.failures();
+    let mut text = format!(
+        "Installed the Studio plugin from {source_label} to {}",
+        target.display()
+    );
+    if !args.plugin_only {
+        let agent_hints = crate::app::agent_hints::install(BUILD_VERSION)?;
+        let mcp = register::install(&register::setup_executable()?);
+        response["agentHints"] = json!(crate::app::agent_hints::status());
+        response["agentHintsWritten"] = json!(agent_hints);
+        response["mcpRegistered"] = json!(mcp.changed);
+        if !mcp.failed.is_empty() {
+            response["mcpFailed"] = mcp.failures();
+        }
+        text = format!(
+            "{text}; {}",
+            crate::app::agent_hints::describe(&agent_hints)
+        );
+        if let Some(note) = mcp.describe("added to") {
+            text = format!("{text}; {note}");
+        }
     }
     #[cfg(target_os = "macos")]
     let response = if let Some(studio) = studio {
@@ -610,14 +626,6 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
     } else {
         response
     };
-    let mut text = format!(
-        "Installed the Studio plugin from {source_label} to {}; {}",
-        target.display(),
-        crate::app::agent_hints::describe(&agent_hints)
-    );
-    if let Some(note) = mcp.describe("added to") {
-        text = format!("{text}; {note}");
-    }
     emit_global_output(&response, &text)
 }
 
