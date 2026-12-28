@@ -1,9 +1,12 @@
 pub(crate) mod captures;
+#[cfg(windows)]
+mod card;
 pub(crate) mod contents;
 #[cfg(target_os = "linux")]
 pub(crate) mod desktop;
 pub(crate) mod files;
 pub(crate) mod listing;
+pub(crate) mod load;
 pub(crate) mod net;
 pub(crate) mod path_map;
 pub(crate) mod picture;

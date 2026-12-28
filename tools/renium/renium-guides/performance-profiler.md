@@ -12,9 +12,10 @@ rbx perf analyze FILE.gprx --frame 84           # one frame, by the number the l
 rbx perf analyze FILE.gprx --thread workers     # the scopes of one thread
 rbx perf analyze FILE.gprx --counter memorygpu/ # the engine's counters
 rbx perf analyze FILE.gprx --out all.json       # the split of every frame
+rbx perf analyze A.gprx B.gprx --scope pets     # a line for each of several, with that scope
 ```
 
-- A filter is part of a name, `*` stands for any text, `|` separates several. `--frame` goes with the others, `--top 1-50` sets the length of the lists.
+- A filter is part of a name, `*` stands for any text, `|` separates several. `--frame` goes with the others, `--top N` sets the length of the lists.
 - `x6` is how often a scope ran per frame, `>` leads into the scope that is all of its caller. `waitOnGpu` is waiting, not work. [What Roblox's scopes do](https://github.com/Roblox/libmp/blob/main/docs/ALL-SCOPES.md).
 - `debug.profilebegin("spawnPets")` and `debug.profileend()` give your own code a name with its exact time and allocations.
 - When you move a `.gprx`, move its `.gprx.json` along. Files that Studio saved itself, and the `.x.html` of a phone or server, are read too, with scripts by name only.

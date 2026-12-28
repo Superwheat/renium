@@ -1,5 +1,5 @@
-//! Whether B is better than A, from frames measured in turns: A, B, A, B.
-use super::study::{Pair, Row, Study, known, over, quantile, rounded};
+//! Which variant is better, from frames measured in turns: A, B, B, A.
+use super::study::{Pair, Round, Row, Study, drawn, known, over, quantile, rounded};
 use serde_json::{Map, Value, json};
 
 /// The factor a mean of so many differences less one is certain to within at
@@ -10,7 +10,7 @@ const CERTAIN: [f64; 10] = [12.71, 4.3, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26
 /// noise that is known then.
 const TURNS: usize = 8;
 
-struct Difference {
+pub(super) struct Difference {
     a: f64,
     b: f64,
     difference: f64,
@@ -37,6 +37,14 @@ impl Difference {
         }
     }
 
+    /// Between the means of two values that are known turn by turn, when there is
+    /// more than one turn.
+    pub fn of(turns: &[(f64, f64)]) -> Option<Self> {
+        let count = turns.len() as f64;
+        let sum = (turns.iter()).fold((0.0, 0.0), |sum, turn| (sum.0 + turn.0, sum.1 + turn.1));
+        (turns.len() > 1).then(|| Self::new((sum.0 / count, sum.1 / count), turns))
+    }
+
     fn less(&self) -> bool {
         -self.difference > self.noise
     }
@@ -54,6 +62,21 @@ impl Difference {
         let way = if self.less() { "less" } else { "more" };
         let [by, b, a] = [self.difference.abs(), self.b, self.a].map(rounded);
         (self.sure()).then(|| format!("{by} {unit} {way}{of}, {b} instead of {a}"))
+    }
+
+    /// `-2 (3.1 instead of 5.1)`, when it is more than noise.
+    pub fn changed(&self) -> Option<String> {
+        let [by, b, a] = [self.difference, self.b, self.a].map(rounded);
+        self.sure().then(|| format!("{by:+} ({b} instead of {a})"))
+    }
+
+    /// `3.1 ms (-2 ±0.3)`, or that it is the same as far as can be measured.
+    fn beside(&self, unit: &str) -> String {
+        let [by, b, noise] = [self.difference, self.b, self.noise].map(rounded);
+        match self.sure() {
+            true => format!("{b}{unit} ({by:+} ±{noise})"),
+            false => format!("{b}{unit} (same ±{noise})"),
+        }
     }
 
     fn json(&self) -> Value {
@@ -154,6 +177,59 @@ pub(super) fn middle(rows: &[Row]) -> String {
     format!("{gpu}, {cpu}")
 }
 
+/// What each variant takes beside the first, in a line each, and who takes less.
+pub(super) fn lines(names: &[&str], rounds: &[Round], budget: f64) -> (String, Vec<String>) {
+    let first = names[0];
+    let mut told = [
+        (format!("Less than {first}"), Vec::new()),
+        (format!("More than {first}"), Vec::new()),
+        ("Less of one, more of another".to_owned(), Vec::new()),
+        ("No difference that can be measured".to_owned(), Vec::new()),
+    ];
+    let mut lines = Vec::new();
+    for (variant, name) in names.iter().enumerate() {
+        let turns = rounds
+            .iter()
+            .map(|round| (round[0].clone(), round[variant].clone()));
+        let turns = Vec::from_iter(turns);
+        let frames = Frames {
+            all: whole(&turns),
+            turns,
+        };
+        let of = |value: Time, share| frames.difference(value, |times| quantile(times, share));
+        let over = frames.difference(Row::work, |work| over(&work, budget));
+        let values = [
+            ("CPU ".to_owned(), " ms", of(|row| Some(row.cpu()), 0.5)),
+            ("GPU ".to_owned(), " ms", of(|row| row.gpu, 0.5)),
+            ("p95 ".to_owned(), " ms", of(Row::work, 0.95)),
+            (format!("over {budget} ms "), "%", over),
+        ];
+        let known = values
+            .into_iter()
+            .filter_map(|(what, unit, by)| Some((what, unit, by?)));
+        let known = Vec::from_iter(known.filter(|(.., by)| by.a > 0.0 || by.b > 0.0));
+        let parts = known.iter().map(|(what, unit, by)| match variant {
+            0 => format!("{what}{}{unit}", rounded(by.a)),
+            _ => format!("{what}{}", by.beside(unit)),
+        });
+        let parts = Vec::from_iter(parts).join(", ");
+        lines.push(format!("{name}: {parts}{}", drawn(frames.all.1.iter())));
+        let any = |way: fn(&Difference) -> bool| known.iter().any(|(.., by)| way(by));
+        let way = match (any(Difference::less), any(Difference::more)) {
+            (true, false) => 0,
+            (false, true) => 1,
+            (true, true) => 2,
+            (false, false) => 3,
+        };
+        if variant > 0 {
+            told[way].1.push(*name);
+        }
+    }
+    let told = told.iter().filter(|(_, names)| !names.is_empty());
+    let told = told.map(|(what, names)| format!("{what}: {}", names.join(", ")));
+    (Vec::from_iter(told).join(". "), lines)
+}
+
 /// Answers for A and B by turns; frames of a turn are in order.
 pub(super) fn answer(mut turns: Vec<Pair>, budget: f64) -> Value {
     let all = whole(&turns);
@@ -204,6 +280,11 @@ pub(super) fn answer(mut turns: Vec<Pair>, budget: f64) -> Value {
         let mut shown = typical.json();
         shown["p95"] = slow.json();
         result.insert(key.into(), shown);
+    }
+    let shown = [("A", &frames.all.0), ("B", &frames.all.1)]
+        .map(|(name, rows)| format!("{name}{}", drawn(rows.iter())));
+    if shown.iter().any(|shown| shown.len() > 1) {
+        result.insert("drawn".into(), json!(shown.join("; ")));
     }
     result.insert("answer".into(), json!(told.join(". ")));
     result.insert("turns".into(), json!(count));

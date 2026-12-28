@@ -1,0 +1,208 @@
+//! What the programs on this computer take of its processors and graphics card.
+use std::collections::HashMap;
+use std::time::Instant;
+
+#[cfg(windows)]
+use super::processes::busy;
+
+/// How much of the processors, and of the graphics card, others have to take to
+/// be told.
+const TOLD: f64 = 0.1;
+const NAMED: usize = 3;
+
+struct Program {
+    name: String,
+    /// The seconds of a processor it has taken since it started.
+    seconds: f64,
+}
+
+pub(crate) struct Load {
+    at: Instant,
+    programs: HashMap<u32, Program>,
+    busy: Option<f64>,
+    #[cfg(windows)]
+    card: Option<super::card::Counter>,
+}
+
+impl Load {
+    pub(crate) fn now() -> Self {
+        Self {
+            #[cfg(windows)]
+            card: super::card::Counter::open(),
+            at: Instant::now(),
+            busy: busy(),
+            programs: programs(),
+        }
+    }
+
+    /// What programs other than `own` have taken since then, when it is enough to
+    /// slow down the others.
+    pub(crate) fn others(self, own: &[u32]) -> Option<String> {
+        let passed = self.at.elapsed().as_secs_f64();
+        let cores = std::thread::available_parallelism().ok()?.get() as f64;
+        let since = |(pid, program): (u32, Program)| {
+            let before = (self.programs.get(&pid)).filter(|before| before.name == program.name);
+            let before = before.map_or(0.0, |before| before.seconds);
+            (pid, program.name, (program.seconds - before) / passed)
+        };
+        let ran = Vec::from_iter(programs().into_iter().map(since));
+        let all = self
+            .busy
+            .zip(busy())
+            .map(|(then, now)| (now - then) / passed);
+        #[cfg(windows)]
+        let card = self.card.and_then(|card| card.others(own));
+        #[cfg(not(windows))]
+        let card = None;
+        let told = told(ran, all, own, cores).into_iter().chain(card);
+        let told = Vec::from_iter(told);
+        (!told.is_empty()).then(|| told.join("; "))
+    }
+}
+
+/// The processors that others took, by the time of each program and of `all`.
+fn told(ran: Vec<(u32, String, f64)>, all: Option<f64>, own: &[u32], cores: f64) -> Option<String> {
+    let known: f64 = ran.iter().map(|(.., took)| took).sum();
+    let (own, others): (Vec<_>, Vec<_>) = ran
+        .into_iter()
+        .partition(|(pid, name, _)| own.contains(pid) || name == "wineserver");
+    let own: f64 = own.iter().map(|(.., took)| took).sum();
+    let all = all.unwrap_or(known).max(known);
+    if all - own < cores * TOLD {
+        return None;
+    }
+    let mut names = most(others.into_iter().map(|(_, name, took)| (name, took)));
+    names.retain(|(_, took)| *took >= 0.1);
+    // Those that ended meanwhile are in no list any more.
+    names.push(("programs that ended".to_owned(), all - known));
+    let names = names.iter().filter(|(_, took)| *took >= 0.1);
+    let names = names.map(|(name, took)| format!("{name} {took:.1}"));
+    Some(format!(
+        "other programs took {:.1} of the {cores} processors: {}",
+        all - own,
+        Vec::from_iter(names).join(", ")
+    ))
+}
+
+/// The names that took most, each of all its processes.
+pub(super) fn most(took: impl Iterator<Item = (String, f64)>) -> Vec<(String, f64)> {
+    let mut sums = HashMap::<String, f64>::new();
+    for (name, took) in took {
+        *sums.entry(name).or_default() += took;
+    }
+    let mut sums = Vec::from_iter(sums);
+    sums.sort_by(|a, b| b.1.total_cmp(&a.1));
+    sums.truncate(NAMED);
+    sums
+}
+
+#[cfg(windows)]
+fn programs() -> HashMap<u32, Program> {
+    let running = super::processes::with_times().unwrap_or_default();
+    // Process 0 is what the processors do while nothing runs.
+    let running = running.into_iter().filter(|(process, _)| process.pid != 0);
+    running
+        .map(|(process, seconds)| {
+            let name = process.name;
+            (process.pid, Program { name, seconds })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn programs() -> HashMap<u32, Program> {
+    let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let read = |entry: std::fs::DirEntry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
+        let times = rest.split_whitespace().skip(11).take(2);
+        let seconds = times
+            .map_while(|time| time.parse::<f64>().ok())
+            .sum::<f64>()
+            / ticks();
+        // The kernel names what each of its threads works on.
+        let name = name.split('/').next()?.to_owned();
+        Some((pid, Program { name, seconds }))
+    };
+    processes.filter_map(read).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn ticks() -> f64 {
+    // SAFETY: sysconf only reads.
+    unsafe { libc::sysconf(libc::_SC_CLK_TCK) as f64 }
+}
+
+/// The seconds that all processors together have worked.
+#[cfg(target_os = "linux")]
+fn busy() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let times = stat.lines().next()?.split_whitespace().skip(1);
+    let times = Vec::from_iter(times.map_while(|time| time.parse::<f64>().ok()));
+    // User, nice and system, then idle and what waits for a disk, then interrupts.
+    let worked = times.iter().take(3).chain(times.iter().skip(5).take(3));
+    Some(worked.sum::<f64>() / ticks())
+}
+
+#[cfg(target_os = "macos")]
+fn programs() -> HashMap<u32, Program> {
+    let mut list = std::process::Command::new("/bin/ps");
+    let listed = list.args(["-axo", "pid=,time=,comm="]).output();
+    let listed = listed.map(|listed| listed.stdout).unwrap_or_default();
+    let read = |line: &str| {
+        let (pid, rest) = line.trim_start().split_once(' ')?;
+        let (time, name) = rest.trim_start().split_once(' ')?;
+        let (minutes, seconds) = time.rsplit_once(':')?;
+        let seconds = minutes.parse::<f64>().ok()? * 60.0 + seconds.parse::<f64>().ok()?;
+        let name = name.rsplit('/').next()?.trim().to_owned();
+        Some((pid.parse().ok()?, Program { name, seconds }))
+    };
+    String::from_utf8_lossy(&listed)
+        .lines()
+        .filter_map(read)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn busy() -> Option<f64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn others_are_named_when_they_take_much_of_the_processors() {
+        let ran = |other: f64| {
+            [
+                (1, "game", 3.0),
+                (2, "render", other),
+                (3, "render", 1.0),
+                (4, "mail", 0.02),
+            ]
+            .map(|(pid, name, took)| (pid, name.to_owned(), took))
+            .to_vec()
+        };
+        assert!(told(ran(0.2), None, &[1], 16.0).is_none());
+        assert_eq!(
+            told(ran(4.0), Some(10.5), &[1], 16.0).as_deref(),
+            Some(
+                "other programs took 7.5 of the 16 processors: render 5.0, programs that ended 2.5"
+            )
+        );
+    }
+
+    #[test]
+    fn the_time_of_a_program_grows_while_it_works() {
+        let own = || programs().remove(&std::process::id()).unwrap();
+        let (before, all) = (own(), busy());
+        let until = Instant::now() + std::time::Duration::from_millis(300);
+        while Instant::now() < until {}
+        let after = own();
+        assert!(!after.name.is_empty() && after.name == before.name);
+        assert!((0.01..60.0).contains(&(after.seconds - before.seconds)));
+        assert!(all.is_none_or(|all| busy().unwrap() > all));
+    }
+}
