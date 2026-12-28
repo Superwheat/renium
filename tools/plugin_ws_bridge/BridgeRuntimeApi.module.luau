@@ -54,6 +54,9 @@ local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "
 local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
 -- The part of the screen from which on an element counts as covering it.
 local COVER_SHARE = 0.9
+-- A loading screen has fewer elements than a game that is drawn on the
+-- interface, which stays.
+local DRAWN_GAME = 50
 local HUD_WORDS = { "gui", "frame", "screen", "main", "game", "player" }
 local ENGINE_NAMES = {
 	"SeatWeld",
@@ -1701,7 +1704,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				elseif covered == nil and hiding then
 					local path = guiOrdinalPath(playerGui, hit)
 					covered, cover = `{path} covers the screen`, hit
-					bare = #reachable(shown, layerOf(hit), 1) == 0
+					bare = #hit:QueryDescendants("GuiObject") < DRAWN_GAME and #reachable(shown, layerOf(hit), 1) == 0
 					if bare then
 						covered ..= `; \`rbx wait -p 1 'not {path}'\` waits for the end of it`
 						break
