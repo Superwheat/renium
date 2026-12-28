@@ -882,10 +882,53 @@ function BridgePluginRuntime.start(context)
 	end
 	local editorActions = {}
 	local editorActionCounter = 0
-	local function queueEditorAction(action: { [string]: any })
+	-- The scripts that close in Studio once an editor has them, by the action
+	-- that opens them there, and those that stay as nothing opened them.
+	local closesOnceOpened: { [string]: Instance } = {}
+	local staysOpen: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+	local function queueEditorAction(action: { [string]: any }, closes: Instance?)
 		editorActionCounter += 1
 		action.id = tostring(editorActionCounter)
 		editorActions[#editorActions + 1] = action
+		if closes then
+			closesOnceOpened[action.id] = closes
+		end
+		Config.studioChanges.signalChange()
+	end
+
+	-- Whether the script stands where files hold it.
+	local function revealScript(revealed: Instance, closes: boolean?): boolean
+		local pathSegments, pathOrdinals = IdentityModule.getRefPathParts(revealed)
+		local serviceName = if pathSegments then tostring(pathSegments[1] or "") else ""
+		if pathSegments == nil or pathOrdinals == nil or not ALLOWED_SERVICES[serviceName] then
+			return false
+		end
+		local state = stateByService[serviceName]
+		queueEditorAction({
+			type = "revealScript",
+			service = serviceName,
+			settingsId = if state ~= nil then IdentityModule.getCachedInstanceId(state, revealed) else nil,
+			pathSegments = pathSegments,
+			pathOrdinals = pathOrdinals,
+		}, if closes then revealed else nil)
+		return true
+	end
+
+	local function openExternally(opened: Instance)
+		local documents = requireChildModule("BridgeScriptDocuments")
+		for script in pairs(staysOpen) do
+			if not documents.isOpen(script) then
+				staysOpen[script] = nil
+			end
+		end
+		for _, script in pairs(closesOnceOpened) do
+			if script == opened then
+				return
+			end
+		end
+		if not staysOpen[opened] then
+			revealScript(opened, true)
+		end
 	end
 
 	local function selectedScriptAction()
@@ -910,9 +953,7 @@ function BridgePluginRuntime.start(context)
 			ui.showWidget()
 			return
 		end
-		local pathSegments, pathOrdinals = IdentityModule.getRefPathParts(selectedScript)
-		local serviceName = if pathSegments then tostring(pathSegments[1] or "") else ""
-		if pathSegments == nil or pathOrdinals == nil or not ALLOWED_SERVICES[serviceName] then
+		if not revealScript(selectedScript) then
 			if not ui.showWidget then return end
 			ui.notify(
 				"reveal-script",
@@ -923,24 +964,19 @@ function BridgePluginRuntime.start(context)
 				false
 			)
 			ui.showWidget()
-			return
 		end
-		local settingsId = nil
-		local state = stateByService[serviceName]
-		if state ~= nil then
-			settingsId = IdentityModule.getCachedInstanceId(state, selectedScript)
-		end
-		queueEditorAction({
-			type = "revealScript",
-			service = serviceName,
-			settingsId = settingsId,
-			pathSegments = pathSegments,
-			pathOrdinals = pathOrdinals,
-		})
 	end
 
-	local function pendingEditorActions(acknowledged: any, runtimeId: any)
-		if type(acknowledged) == "table" and #acknowledged > 0 then
+	local function pendingEditorActions(acknowledged: any, failed: any, runtimeId: any)
+		acknowledged = if type(acknowledged) == "table" then table.clone(acknowledged) else {}
+		local errors = {}
+		if type(failed) == "table" then
+			for _, failure in ipairs(failed) do
+				acknowledged[#acknowledged + 1] = failure.id
+				errors[tostring(failure.id)] = tostring(failure.error)
+			end
+		end
+		if #acknowledged > 0 then
 			if type(runtimeId) ~= "string" or runtimeId ~= Config.bridgeRuntimeId then
 				error("Editor action acknowledgment runtime does not match")
 			end
@@ -952,6 +988,25 @@ function BridgePluginRuntime.start(context)
 			for _, action in ipairs(editorActions) do
 				if not acknowledgedIds[action.id] then
 					kept[#kept + 1] = action
+					continue
+				end
+				local closes = closesOnceOpened[action.id]
+				closesOnceOpened[action.id] = nil
+				local failure = errors[action.id]
+				if failure then
+					if closes then
+						staysOpen[closes] = true
+					end
+					ui.notify(
+						"reveal-script",
+						"No editor opened " .. table.concat(action.pathSegments or {}, "."),
+						failure,
+						nil,
+						nil,
+						false
+					)
+				elseif closes then
+					task.spawn(requireChildModule("BridgeScriptDocuments").close, closes)
 				end
 			end
 			editorActions = kept
@@ -1054,6 +1109,24 @@ function BridgePluginRuntime.start(context)
 		lastAtUnix = 0,
 		lastOk = true,
 	}
+	if not Config.startedInPlayMode then
+		local StudioService = game:GetService("StudioService")
+		lifetimeConnections[#lifetimeConnections + 1] = StudioService:GetPropertyChangedSignal("ActiveScript"):Connect(function()
+			local opened = StudioService.ActiveScript
+			local liveSync = editorSyncStats.liveSync
+			-- Renium opens the scripts again that a sync of its own replaced.
+			if
+				opened == nil
+				or not Config.getBridgeSettings().openScriptsExternally
+				or type(liveSync) ~= "table"
+				or liveSync.running ~= true
+				or editorSync.operationState() ~= nil
+			then
+				return
+			end
+			openExternally(opened)
+		end)
+	end
 	local getClassPropertySchema
 	local encodeSchemaComparableValue
 	local propertyKey
@@ -4905,7 +4978,7 @@ function BridgePluginRuntime.start(context)
 		-- The answer says how the claim stands once the wait is over, so a
 		-- claim that moves during the wait is in the answer it ends.
 		if p.liveSyncLock == "acquire" or p.liveSyncLock == "takeOver" then
-			local lock = sessionLock.holdLiveSync(p.liveSyncLock == "takeOver")
+			local lock = sessionLock.holdLiveSync(p.liveSyncLock == "takeOver", p.sharesWithRojo == true)
 			ui.dismissNotification("live-sync-moved")
 			if lock.teamCreate and not lock.held then
 				return { ok = true, liveSyncLock = lock }
@@ -4924,7 +4997,7 @@ function BridgePluginRuntime.start(context)
 		end
 		local runtimeSettingChanges, runtimeSettingsSeq, runtimeSettingChangeCount =
 			Config.getPendingBridgeSettingChanges()
-		local pendingActions = pendingEditorActions(p.ackEditorActions, p.runtimeId)
+		local pendingActions = pendingEditorActions(p.ackEditorActions, p.failedEditorActions, p.runtimeId)
 		local compact = p.compact == true
 		if runtimeSettings.twoWaySync == false then
 			-- Manual pushes still need transaction guards and acknowledgements when

@@ -967,6 +967,26 @@ pub(crate) fn files_that_cannot_go(root: &Path, paths: &[PathBuf]) -> BTreeSet<P
     cannot.cloned().collect()
 }
 
+/// Those of `paths` that wait for a data file nobody can read, such as a JSON
+/// file that is half written, one of them or one `held` since earlier: it
+/// holds back the services it is in, as they are put together whole.
+pub(crate) fn files_beside_unreadable<'a>(
+    loaded: &config::LoadedProject,
+    paths: &'a [PathBuf],
+    held: impl Iterator<Item = &'a PathBuf>,
+) -> BTreeSet<PathBuf> {
+    let services = |path: &PathBuf| config::services_of_source(loaded, path).unwrap_or_default();
+    let unreadable = (paths.iter().chain(held)).filter(|path| config::is_unreadable_data(path));
+    let within = unreadable.flat_map(services).collect::<BTreeSet<_>>();
+    if within.is_empty() {
+        return BTreeSet::new();
+    }
+    let waits = |path: &&PathBuf| {
+        config::is_unreadable_data(path) || services(path).iter().any(|it| within.contains(it))
+    };
+    paths.iter().filter(waits).cloned().collect()
+}
+
 /// The entries that `files` are or are in, each after another beside it whose
 /// name is the same but for upper and lower case: only Linux keeps them apart.
 fn twins<'a>(root: &Path, files: impl Iterator<Item = &'a PathBuf>) -> Result<Vec<[PathBuf; 2]>> {
@@ -2788,6 +2808,32 @@ mod tests {
         assert_eq!(cannot, BTreeSet::from_iter(paths[2..].iter().cloned()));
         let refused = join_forms(&root, &SyncedFiles::default(), paths[3..4].iter()).unwrap_err();
         assert!(refused.to_string().contains("files of the same script"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_half_written_data_file_holds_back_only_its_services() -> Result<()> {
+        let root = project_dir("half-written");
+        let project = root.join("renium.project.jsonc");
+        let tree = r#"{"schemaVersion": 1, "tree": {
+            "ReplicatedStorage": {"Shared": {"$path": "shared"}},
+            "ServerScriptService": {"Server": {"$path": "server"}}
+        }}"#;
+        fs::write(&project, tree)?;
+        let [half, beside, apart] =
+            ["shared/Half.json", "shared/A.luau", "server/B.luau"].map(|file| root.join(file));
+        for (path, text) in [(&half, r#"{"speed": 16,"#), (&beside, ""), (&apart, "")] {
+            crate::system::files::atomic_write_file(path, text.as_bytes())?;
+        }
+        let loaded = config::load_project(Some(&project), None)?;
+        let paths = [half.clone(), beside.clone(), apart.clone()];
+        let waits = files_beside_unreadable(&loaded, &paths, [].iter());
+        assert_eq!(waits, BTreeSet::from([half.clone(), beside.clone()]));
+        let waits = files_beside_unreadable(&loaded, &paths[1..], [&half].into_iter());
+        assert_eq!(waits, BTreeSet::from([beside]));
+        fs::write(&half, r#"{"speed": 16}"#)?;
+        assert!(files_beside_unreadable(&loaded, &paths, [].iter()).is_empty());
         fs::remove_dir_all(root)?;
         Ok(())
     }

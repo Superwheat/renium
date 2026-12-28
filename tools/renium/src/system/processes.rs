@@ -1,5 +1,6 @@
 //! The programs that run on this computer.
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
@@ -8,6 +9,7 @@ use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
 
 pub(crate) struct Process {
     pub(crate) pid: u32,
+    /// The process that started it, 0 once another one has that number.
     pub(crate) parent: u32,
     /// Its program's file name.
     pub(crate) name: String,
@@ -20,13 +22,14 @@ impl Process {
 }
 
 /// How Windows lists processes: the class to ask for, the room it usually takes,
-/// and at which words of an entry the process, its parent, its name and its time in
-/// programs and in Windows stand.
+/// and at which words of an entry the process, its parent, a number that grows with
+/// every start, its name and its time in programs and in Windows stand.
 struct Listing {
     class: i32,
     bytes: usize,
     pid: usize,
     parent: usize,
+    start: usize,
     name: usize,
     times: [usize; 2],
 }
@@ -38,6 +41,7 @@ const BRIEF: Listing = Listing {
     bytes: 1 << 17,
     pid: 1,
     parent: 2,
+    start: 3,
     name: 4,
     times: [0; 2],
 };
@@ -47,6 +51,7 @@ const FULL: Listing = Listing {
     bytes: 1 << 21,
     pid: 10,
     parent: 11,
+    start: 4,
     name: 7,
     times: [5, 6],
 };
@@ -120,6 +125,7 @@ impl Listing {
     fn entries(&self, told: &[u64]) -> Option<Vec<(Process, f64)>> {
         let unit = |at: usize| Some((told.get(at / 4)? >> (at % 4 * 16)) as u16);
         let mut running = Vec::new();
+        let mut starts = HashMap::new();
         let mut at = 0;
         loop {
             let word = |index: usize| told.get(at + index).copied();
@@ -138,6 +144,7 @@ impl Listing {
                 parent: word(self.parent)? as u32,
                 name,
             };
+            starts.insert(process.pid, word(self.start)?);
             let [own, windows] = self.times.map(|at| word(at).unwrap_or(0) as f64 / TICKS);
             running.push((process, own + windows));
             match word(0)? as u32 as usize / 8 {
@@ -145,12 +152,40 @@ impl Listing {
                 next => at += next,
             }
         }
+        forget_ended_parents(running.iter_mut().map(|(process, _)| process), &starts);
         let own = std::process::id();
         running
             .iter()
             .any(|(process, _)| process.pid == own)
             .then_some(running)
     }
+}
+
+/// Windows keeps the number of a parent that has ended and gives it to a later
+/// process.
+fn forget_ended_parents<'a>(
+    running: impl Iterator<Item = &'a mut Process>,
+    starts: &HashMap<u32, u64>,
+) {
+    for process in running {
+        if starts.get(&process.parent) > starts.get(&process.pid) {
+            process.parent = 0;
+        }
+    }
+}
+
+#[test]
+fn a_process_with_the_number_of_an_ended_parent_is_no_parent() {
+    // Started in this order, 700 by a process whose number 1976 now has.
+    let started = [(4, 0), (700, 1976), (860, 700), (1500, 9), (1976, 1500)];
+    let mut running = started.map(|(pid, parent)| Process {
+        pid,
+        parent,
+        name: String::new(),
+    });
+    let starts = started.map(|(pid, _)| pid).into_iter().zip(1..).collect();
+    forget_ended_parents(running.iter_mut(), &starts);
+    assert_eq!(running.map(|process| process.parent), [0, 0, 700, 9, 1500]);
 }
 
 #[test]

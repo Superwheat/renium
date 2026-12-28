@@ -14,7 +14,10 @@ local function create(className, name, parent)
 	return value
 end
 local noSignal = { Connect = function() end }
-local storageProxy = { ChildAdded = noSignal, ChildRemoved = noSignal, GetChildren = function() return {} end }
+local storageProxy = {
+	ChildAdded = noSignal, ChildRemoved = noSignal,
+	GetChildren = function() return {} end, FindFirstChild = function() return nil end,
+}
 local module = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeSessionLock.module.luau"), {
 	environment = { game = { GetService = function(_, name)
 		return if name == "ServerStorage" then storageProxy else players
@@ -79,6 +82,10 @@ function methods:GetAttribute(name) return self.attributes[name] end
 function methods:SetAttribute(name, value) self.attributes[name] = value end
 function methods:GetChildren() return table.clone(self.children) end
 function methods:Destroy() self.Parent = nil end
+function methods:FindFirstChild(name)
+	for _, child in self.children do if child.Name == name then return child end end
+	return nil
+end
 local function childSignal()
 	local handlers = {}
 	return {
@@ -222,6 +229,32 @@ second.Value = alice
 second.Parent = sharedStorage
 assert(a.holdLiveSync(false).holder.userId == 11 and not a.inspect().held and second.Parent == sharedStorage)
 assert(a.holdLiveSync(true).held and second.Parent == nil and locks() == 1)
+-- Live Sync of a project that Rojo reads too holds Rojo's lock with its own,
+-- and gives it back. The lock object stays, as Rojo leaves it.
+bob.Parent = sharedPlayers
+gone:Destroy()
+a.releaseLiveSync()
+assert(sharedStorage:FindFirstChild("__Rojo_SessionLock") == nil, "a project without Rojo never makes Rojo's lock")
+assert(a.holdLiveSync(false, true).held)
+local rojo = sharedStorage:FindFirstChild("__Rojo_SessionLock")
+assert(rojo.Value == alice and rojo.Archivable == false and a.isLockInstance(rojo))
+assert(b.holdLiveSync(true, true).held and rojo.Value == bob)
+settle()
+assert(rojo.Value == bob, "whoever lost Live Sync leaves the lock of the one who has it")
+b.releaseLiveSync()
+assert(rojo.Value == nil and rojo.Parent == sharedStorage)
+-- A collaborator's Rojo keeps Live Sync out until it lets go or is overruled.
+rojo.Value = bob
+local besideRojo = a.holdLiveSync(false)
+assert(not besideRojo.held and besideRojo.holder.program == "Rojo" and besideRojo.holder.name == "bob")
+assert(a.holdLiveSync(true).held and rojo.Value == bob and a.inspect().holder.program == nil)
+a.releaseLiveSync()
+bob.Parent = nil
+assert(a.holdLiveSync(false).held, "the lock of a collaborator who left holds nothing")
+a.releaseLiveSync()
+rojo:Destroy()
+bob.Parent = sharedPlayers
+a.holdLiveSync(false)
 -- Disconnecting ends the claim and the requests of the connection.
 local generation = a.capture()
 a.release()

@@ -15,10 +15,10 @@ use walkdir::WalkDir;
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
-    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside, files_that_cannot_go,
-    held_pull_proof, is_source_path, lost_with_a_store, push_project_delta,
-    retry_where_studio_changed, sent_again, settle_aside, studio_change_guard_from_state,
-    unkept_note,
+    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside,
+    files_beside_unreadable, files_that_cannot_go, held_pull_proof, is_source_path,
+    lost_with_a_store, push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
+    studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -57,6 +57,8 @@ const GIT_WORK_NAMED: Duration = Duration::from_secs(5);
 const SHARED_LINK_SETTLE: Duration = Duration::from_millis(500);
 const ENABLED_FILE: &str = "live-watch-state.enabled";
 
+#[path = "live_scripts.rs"]
+mod scripts;
 #[path = "live_terrain.rs"]
 mod terrain;
 const ENABLED_MARKER_VERSION: u8 = 1;
@@ -222,9 +224,12 @@ fn collaborator_text(person: &Value) -> String {
 }
 
 /// The collaborator whose Renium runs Live Sync of a Team Create place, with
-/// how long and on which Renium.
+/// how long and on which Renium, or whose Rojo syncs it.
 pub(crate) fn live_sync_holder_text(holder: &Value) -> String {
     let mut text = collaborator_text(holder);
+    if let Some(program) = holder["program"].as_str() {
+        text.push_str(&format!(", with {program}"));
+    }
     let now = (crate::app::timing::current_millis() / 1000) as u64;
     if let Some(since) = holder["since"].as_u64().filter(|since| *since > 0) {
         let minutes = now.saturating_sub(since) / 60;
@@ -259,6 +264,10 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
             live_sync_holder_text(holder)
         ),
         (Some(_), None) => "Live Sync stopped here: a collaborator's Renium removed this session's claim on the Team Create place (a Renium older than 0.7.1 does that when its user takes the place over). `rbx lon` starts Live Sync again.".to_string(),
+        (None, Some(holder)) if holder["program"] == "Rojo" => format!(
+            "{} syncs this Team Create place with Rojo, and two syncs would overwrite each other. Ask them to press Disconnect in Rojo's panel, then run `rbx lon` again; every other command works here (`rbx ps`, `rbx pl`, `rbx l`, Play). `rbx lon --take-over` starts Live Sync all the same, but does not end theirs.",
+            collaborator_text(holder)
+        ),
         (None, Some(holder)) => format!(
             "Live Sync of this Team Create place runs in a collaborator's Renium: {}. {STAYS_CONNECTED} `rbx lon --take-over` moves Live Sync here and ends theirs.",
             live_sync_holder_text(holder)
@@ -269,13 +278,18 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
 
 /// Claims Live Sync of the Edit window's place for this session where Studio
 /// is tracked already: what Studio answers a start that claims it.
-pub(crate) fn claim_live_sync(bridge: &BridgeServer, runtime_id: &str) -> Result<Value> {
+pub(crate) fn claim_live_sync(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    shares_with_rojo: bool,
+) -> Result<Value> {
     let result = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({
             "compact": true,
             "start": false,
             "liveSyncLock": "acquire",
+            "sharesWithRojo": shares_with_rojo,
             "nativeTerrainRelay": true,
         }),
         BridgeTarget::Edit,
@@ -421,6 +435,10 @@ struct Control {
     plugin_state: Mutex<Value>,
     studio_wait_error: Mutex<Option<String>>,
     terrain_observer: Mutex<terrain::Observer>,
+    /// When the extension of an editor last asked how the session stands.
+    editor_looked: Mutex<Option<Instant>>,
+    /// While a thread opens scripts that Studio wants opened.
+    opens_scripts: AtomicBool,
     finished: Mutex<bool>,
     finished_event: Condvar,
 }
@@ -517,6 +535,8 @@ impl Control {
             plugin_state: Mutex::new(json!({})),
             studio_wait_error: Mutex::new(None),
             terrain_observer: Mutex::new(terrain::Observer::default()),
+            editor_looked: Mutex::new(None),
+            opens_scripts: AtomicBool::new(false),
             finished: Mutex::new(false),
             finished_event: Condvar::new(),
         }
@@ -1278,6 +1298,12 @@ impl Manager {
         self.sessions.lock_recover().insert(key.clone(), session);
         let alias = SessionAlias { key, session_id };
         self.aliases.lock_recover().insert(context_id, alias);
+    }
+
+    pub(crate) fn note_editor(&self, context_id: u64) {
+        if let Some(control) = self.control(context_id) {
+            control.note_editor();
+        }
     }
 
     fn control(&self, context_id: u64) -> Option<Arc<Control>> {
@@ -2793,7 +2819,10 @@ fn start_studio_event_waiter(
             let _selection = bound_context::select_for_thread(&context);
             while !control.stop.load(Ordering::Acquire) && bridge.alive.load(Ordering::Acquire) {
                 let event = match wait_for_studio_event(&context, &bridge, &control) {
-                    Ok(state) => StudioEvent::State(state),
+                    Ok(state) => {
+                        scripts::open_wanted(&context, &bridge, &control, &state);
+                        StudioEvent::State(state)
+                    }
                     Err(error) => StudioEvent::Error(error),
                 };
                 if event_sender.send(event).is_err() {
@@ -4169,7 +4198,12 @@ impl LiveLoop {
             self.push_retry_delay = next_retry_delay(self.push_retry_delay);
             self.last_event = Instant::now();
         } else {
-            let cannot = files_that_cannot_go(&self.project.root, &push.paths);
+            let mut cannot = files_that_cannot_go(&self.project.root, &push.paths);
+            let project = Some(Path::new(&self.context.project));
+            if let Ok(loaded) = config::load_project(project, None) {
+                let held = self.blocked.keys();
+                cannot.extend(files_beside_unreadable(&loaded, &push.paths, held));
+            }
             let failed = (&push.paths[..], &push.captured);
             hold_failed(failed, &cannot, &self.baseline, &mut self.blocked);
             self.push_ready = !cannot.is_empty();
@@ -4741,6 +4775,15 @@ mod tests {
         }))
         .unwrap();
         assert!(removed.contains("older than 0.7.1"), "{removed}");
+        let rojo = live_sync_refusal(&json!({
+            "teamCreate": true, "held": false,
+            "holder": { "userId": 22, "name": "bob", "displayName": "Bob B", "program": "Rojo" },
+        }))
+        .unwrap();
+        assert!(
+            rojo.starts_with("Bob B (@bob, user 22) syncs this Team Create place with Rojo"),
+            "{rojo}"
+        );
         assert_eq!(
             live_sync_holder_text(&json!({ "userId": 22, "name": "bob", "displayName": "bob" })),
             "@bob (user 22)"

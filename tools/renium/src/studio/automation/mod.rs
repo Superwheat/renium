@@ -3206,6 +3206,7 @@ pub(crate) fn studio_change_state_result(
         "contextBound": args.context_bound,
         "compact": !details,
         "liveSyncLock": args.live_sync_lock,
+        "sharesWithRojo": args.shares_with_rojo,
         "nativeTerrainRelay": claims,
     });
     let mut result = ask(&request)?;
@@ -9889,7 +9890,6 @@ mod play_state_tests {
             parent,
             studio: true,
             test_role: None,
-            parent_reused: false,
         };
         let windows = HashMap::from([(11, BRIDGE_ROLE_PLAY_SERVER), (12, BRIDGE_ROLE_PLAY_CLIENT)]);
         let [edit, server, player] = [process(10, 1), process(11, 10), process(12, 11)];

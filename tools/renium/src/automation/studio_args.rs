@@ -133,6 +133,7 @@ pub(super) fn live(operation: u16, parameters: &Value) -> Result<StudioChangeSta
             }
             _ => None,
         },
+        shares_with_rojo: boolean(object, "sharesWithRojo")?,
     })
 }
 

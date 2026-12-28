@@ -49,7 +49,9 @@ use crate::system::contents::Looks;
 use crate::system::listing::{Kind, held_once, is_private};
 use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
-pub(crate) use adapter_format::{localization_csv_to_json, localization_json_to_csv};
+pub(crate) use adapter_format::{
+    is_unreadable_data, localization_csv_to_json, localization_json_to_csv,
+};
 use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{

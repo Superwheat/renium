@@ -1599,6 +1599,16 @@ function BridgeConnection.create(context)
 					nil,
 					false
 				)
+			elseif details.holder and details.holder.program then
+				ui.notify(
+					"session-info",
+					"A collaborator syncs the place with " .. details.holder.program,
+					context.sessionPersonText(details.holder)
+						.. ". Live Sync can start here once they disconnect; everything else works.",
+					nil,
+					nil,
+					false
+				)
 			elseif details.holder then
 				ui.notify(
 					"session-info",
