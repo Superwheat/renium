@@ -1211,7 +1211,6 @@ mod tests {
             let sent = sent.map(|change| change.settings_id.as_deref());
             assert_eq!(sent.collect::<Vec<_>>(), [Some("editor:t4")]);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn with_reference(

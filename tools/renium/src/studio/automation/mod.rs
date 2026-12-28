@@ -11288,7 +11288,6 @@ mod wait_condition_tests {
                 .contains("--plain")
         );
         crate::daemon::TEST_DAEMON.set(None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

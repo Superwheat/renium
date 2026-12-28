@@ -699,7 +699,6 @@ mod tests {
                 .to_string()
                 .starts_with("Link logger reads ../Logger.luau")
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn context_of(root: &Path) -> BoundContext {
@@ -746,7 +745,6 @@ mod tests {
             projects(&context).iter().map(Path::new).collect::<Vec<_>>(),
             folders
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -782,6 +780,5 @@ mod tests {
                 }
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }

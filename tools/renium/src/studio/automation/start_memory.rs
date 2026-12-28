@@ -311,7 +311,6 @@ mod tests {
         LastStart::of(&play(&["play", "-s"])).save(&root).unwrap();
         let mut nothing = play(&["play", "-r"]);
         assert_eq!(LastStart::read(&root).repeat_in(&mut nothing), None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -341,6 +340,5 @@ mod tests {
         }
         fs::write(root.join(START_CONDITION_FILE), "\n").unwrap();
         assert_eq!(start_condition(&root), None);
-        fs::remove_dir_all(root).unwrap();
     }
 }

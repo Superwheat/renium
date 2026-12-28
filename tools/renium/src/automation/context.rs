@@ -1314,7 +1314,6 @@ mod tests {
         assert_eq!(runtime_selector(Some("Place1"), None, None), "Place1");
         let unpublished = resolve_experience_place(&root, Some("arena"));
         assert_eq!(unpublished.unwrap().unwrap().place_id, None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1393,7 +1392,6 @@ mod tests {
             runtime_selector(None, None, Some(&target)),
             target.file.unwrap().display().to_string()
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

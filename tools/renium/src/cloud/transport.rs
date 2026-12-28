@@ -1428,7 +1428,6 @@ mod tests {
         assert_eq!(decode_path_segment("%2B%2b+").as_deref(), Some("+++"));
         assert!(decode_path_segment("%+0").is_none());
         assert!(decode_path_segment("%F").is_none());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

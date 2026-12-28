@@ -116,7 +116,6 @@ fn captures_do_not_pile_up_and_recent_ones_stay() {
     );
     remove_old(&root, 100);
     assert_eq!(kept(), ["1-first-client.mp4", "2-second-client.mp4"]);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

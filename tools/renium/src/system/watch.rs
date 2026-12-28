@@ -240,7 +240,6 @@ mod tests {
             done.store(true, Ordering::Release);
             outcomes.unwrap();
         });
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -260,7 +259,6 @@ mod tests {
         std::fs::write(folder.join("a.luau"), "return 1").unwrap();
         let told = watcher.receiver().recv_timeout(Duration::from_secs(10));
         told.unwrap().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -288,7 +286,6 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

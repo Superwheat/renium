@@ -2214,6 +2214,5 @@ mod named_daemon_port_tests {
         let default = dir.join("daemon.json");
         retire_daemon_record(&default).unwrap();
         assert_eq!(last_named_daemon_port(&[default]), None);
-        fs::remove_dir_all(dir).unwrap();
     }
 }
