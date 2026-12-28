@@ -8,6 +8,16 @@ local BridgeUiFaults = {}
 local WINDOW_SHARE = 0.12
 -- The most pixels on a side of a crosshair, a dot or another small mark.
 local MARK = 40
+-- What a finger hits without aiming, as Apple asks for it and as Roblox's own
+-- buttons are, and the smallest letters one reads on a phone held in the hand.
+local FINGER = 44
+local PHONE_TEXT = 11
+-- On a PC the screen is farther away: letters lower than this share of a screen
+-- at least so high are small. A single one is a mark, such as the X that closes.
+local PC_TEXT = 0.0125
+local FULL_SCREEN = 1000
+-- What the mouse makes of the color of a button with AutoButtonColor.
+local UNDER_MOUSE = 0.7
 -- Letters closer in brightness to their ground than this are guessed, not read.
 local LEAST_CONTRAST = 1.45
 -- Signs that are the same on all sides, so that one pixel beside the middle
@@ -316,11 +326,15 @@ end
 
 -- Below this height letters are specks; above it they may be small on purpose.
 -- Next to nothing is a window that rests scaled down.
-function rules.tinyText(element, say)
+function rules.tinyText(element, say, screen)
 	if element.ink and element.color then
 		local tall = element.size or element.th
 		if tall >= 2.5 and tall < 5.5 then
 			say(element, 58, `its text is {px(tall)} high, too small to read`, { group = "tiny", at = element.front })
+		elseif screen.touch and tall >= 5.5 and tall < PHONE_TEXT - 0.5 then
+			say(element, 43, `its text is {px(tall)} high, hard to read on a phone`, { group = "small text", at = element.front })
+		elseif not screen.touch and screen.h >= FULL_SCREEN and utf8.len(element.text) ~= 1 and tall >= 5.5 and tall < PC_TEXT * screen.h - 0.5 then
+			say(element, 33, `its text is {px(tall)} high, small on a PC's full screen`, { group = "small text", at = element.front })
 		end
 	end
 end
@@ -441,6 +455,8 @@ function rules.spillingText(element, say)
 		say(element, 78, `text sticks {px(out)} out of %s`, { other = holder })
 	elseif ink.h - holder.h > 0.3 * lineHeight(element) then
 		say(element, 76, `text is {px(ink.h - holder.h)} taller than %s`, { other = holder })
+	elseif wide > -5 and #element.text > 2 and holder.w >= 40 and not holder.turned and holder.back >= 0.3 then
+		say(element, 32, if holder == element then "its text touches both sides of its box" else "its text touches both sides of %s", { other = holder, group = "tight", at = element.front })
 	end
 end
 
@@ -495,6 +511,42 @@ function rules.smallTarget(element, say, screen)
 	end
 	if short >= 2 and (short < 18 or short * long < 28 * 28) then
 		say(element, 50, `{math.round(element.w)}x{math.round(element.h)} px, too small to tap`, { group = "tap", at = element.front })
+	-- A wide one is hit well enough when it is a little too low.
+	elseif short >= 18 and short < (if long < 2 * FINGER then FINGER else 0.8 * FINGER) - 0.5 then
+		say(element, 42, `{math.round(element.w)}x{math.round(element.h)} px, small for a finger: {FINGER} is the least`, { group = "finger", at = element.front })
+	end
+end
+
+-- A list that goes on past its edge and looks as if it ended there: no item is
+-- cut by the edge, and no bar shows. A touch screen shows the bar only while
+-- one scrolls.
+function rules.hiddenRest(element, say, screen)
+	local reach = element.reach
+	if reach == nil or element.bar and not screen.touch then
+		return
+	end
+	for _, axis in AXES do
+		local rest = far(reach, axis) - far(element, axis)
+		-- Who has scrolled knows that it does.
+		if rest < 0.1 * element[axis.len] or rest < 16 or reach[axis.at] < element[axis.at] - 1 then
+			continue
+		end
+		local edge, beyond, last = far(element, axis), false, nil
+		for _, block in blocks(element) do
+			if shared(block, element, if axis == ACROSS then DOWN else ACROSS) <= 0 then
+				continue
+			elseif block[axis.at] >= edge - 5 then
+				beyond = true
+			elseif far(block, axis) > edge + 5 then
+				return
+			else
+				last = last or block
+			end
+		end
+		if beyond and last then
+			say(element, 41, `goes on for {px(rest)} past its {axis.after} edge and nothing shows it: no item is cut by the edge{if screen.touch then ", and a touch screen hides the scroll bar" else ""}`)
+			return
+		end
 	end
 end
 
@@ -874,6 +926,39 @@ local function overlaps(elements, solids, say, screen)
 	end
 end
 
+-- A window over the game's own screen that leaves pieces of a button or a text
+-- there showing. What lies under a shade is meant to be behind.
+local function cutAcross(elements, say, screen)
+	local windows, shades = {}, {}
+	for _, element in elements do
+		if element.back >= 0.25 and fills(element, screen, 0.9) then
+			table.insert(shades, element)
+		elseif element.front == element and element.solid and not element.hidden and area(element) >= WINDOW_SHARE * area(screen) and not spans(element, screen) then
+			table.insert(windows, element)
+		end
+	end
+	for _, window in windows do
+		for _, element in elements do
+			local box = if element.drawn and (element.press or element.ink) then element else element.ink
+			if box == nil or element.front == window or element.order > window.order or element.turned or not fills(element.view, box, 0.98) or fills(element, screen, 0.5) then
+				continue
+			end
+			local share = sharedArea(box, window) / math.max(area(box), 1)
+			local left = area(box) * (1 - share)
+			if share < 0.12 or share > 0.93 or left < 60 then
+				continue
+			end
+			local shaded = false
+			for _, shade in shades do
+				shaded = shaded or shade.order > element.order and shade.order < window.order
+			end
+			if not shaded then
+				say(element, 37, `%s covers {math.round(share * 100)}% of it and the rest looks cut off; hide it while the window is open`, { other = window, group = "cut across", at = window })
+			end
+		end
+	end
+end
+
 -- A button whose caption lies wholly under a bare box of its own window. A box
 -- that covers all around it as well is a page over a page, and one that shows
 -- something is a face or a lock of the button.
@@ -920,6 +1005,21 @@ end
 
 local function isFaint(color, ground): boolean
 	return color ~= nil and ground ~= nil and contrast(color, ground) < LEAST_CONTRAST
+end
+
+-- A dark card on a dark panel that the mouse makes as dark as the panel.
+function rules.gone(element, say, screen)
+	local panel = element.parent
+	while panel and panel.back < 0.95 do
+		panel = panel.parent
+	end
+	if screen.touch or not element.darkens or element.back < 0.95 or area(element) < 3000 or panel == nil or element.ground == nil or panel.ground == nil then
+		return
+	end
+	local under = { element.ground[1] * UNDER_MOUSE, element.ground[2] * UNDER_MOUSE, element.ground[3] * UNDER_MOUSE }
+	if contrast(element.ground, panel.ground) >= 1.08 and contrast(under, panel.ground) < 1.05 then
+		say(element, 31, "fades into %s under the mouse: set AutoButtonColor to false", { other = panel, group = "gone", at = element.front })
+	end
 end
 
 -- Letters in the color, or nearly the brightness, of the one plain box that is
@@ -995,6 +1095,7 @@ function BridgeUiFaults.find(elements, screen)
 		rules.offLine({ x = 0, y = 0, w = screen.w, h = screen.h, whole = true, kids = kids }, say)
 	end
 	overlaps(seen, solids, say, screen)
+	cutAcross(seen, say, screen)
 	table.sort(faults, function(a, b)
 		if a.weight ~= b.weight then
 			return a.weight > b.weight

@@ -84,6 +84,9 @@ pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     }
     if let Some(picture) = picture {
         off_center(seen, picture, &mut lines);
+        if seen["shown"].is_null() {
+            lines.extend(glaring(picture));
+        }
         if let Some(thing) = seen["shown"].as_str() {
             let white = share_of_middle(picture, |pixel| pixel.iter().all(|part| *part >= 252));
             if share_of_middle(picture, |pixel| pixel.iter().any(|part| *part >= 28)) < 0.01 {
@@ -111,6 +114,53 @@ pub(super) fn judged(said: &mut Value) -> (Vec<Line>, Value) {
     let motion = said["motion"].take();
     *said = compact_json(said.take());
     (wrong, motion)
+}
+
+/// One strong color without a pattern that fills much of a picture: a floor, a
+/// wall or a window that shouts over everything else in it.
+fn glaring((width, height, rgba): Pixels<'_>) -> Option<Line> {
+    const SHARE: f64 = 0.35;
+    let (width, height) = (width as usize, height as usize);
+    // Pixels and their summed colors for each twelfth of the color circle.
+    let mut hues = [(0_usize, [0_usize; 3]); 12];
+    let mut all = 0_usize;
+    for y in (0..height).step_by(6) {
+        for x in (0..width).step_by(6) {
+            all += 1;
+            let start = (y * width + x) * 4;
+            let [red, green, blue] = [0, 1, 2].map(|part| i32::from(rgba[start + part]));
+            let (most, least) = (red.max(green).max(blue), red.min(green).min(blue));
+            // The colors of grass, sky and wood stay below this.
+            if most < 120 || (most - least) * 100 < most * 88 {
+                continue;
+            }
+            let spread = f64::from(most - least);
+            let turn = if most == red {
+                (f64::from(green - blue) / spread).rem_euclid(6.)
+            } else if most == green {
+                f64::from(blue - red) / spread + 2.
+            } else {
+                f64::from(red - green) / spread + 4.
+            };
+            let (count, sums) = &mut hues[(turn * 2.).round() as usize % 12];
+            *count += 1;
+            for (sum, part) in sums.iter_mut().zip([red, green, blue]) {
+                *sum += part as usize;
+            }
+        }
+    }
+    let (count, sums) = hues.into_iter().max_by_key(|(count, _)| *count)?;
+    let share = count as f64 / all.max(1) as f64;
+    (share >= SHARE).then(|| {
+        let [red, green, blue] = sums.map(|sum| sum / count);
+        (
+            35.,
+            format!(
+                "the picture: {:.0}% of it is one glaring color, #{red:02x}{green:02x}{blue:02x}; keep strong colors for small things and give what is large a calmer one or a material",
+                share * 100.
+            ),
+        )
+    })
 }
 
 /// How much of the middle of a picture looks like `is`.
@@ -633,6 +683,34 @@ mod tests {
         );
         assert_eq!(told_of(90, (40, 255), cave), 0, "a white core");
         assert_eq!(told_of(9, (0, 0), json!({})), 0);
+    }
+
+    #[test]
+    fn a_large_area_in_one_strong_color_is_named_but_not_grass_or_a_small_sign() {
+        let told = |floor: [u8; 3], height: u32, seen: Value| {
+            let mut canvas = Canvas::new(800, 600, [120, 190, 225]);
+            canvas.fill([0, 600 - height, 800, height], floor);
+            lines(&seen, Some((canvas.0, canvas.1, &canvas.2)))
+        };
+        let red = told([224, 0, 0], 300, json!({}));
+        assert_eq!(red.len(), 1);
+        assert!(
+            red[0]
+                .1
+                .starts_with("the picture: 50% of it is one glaring color, #e00000")
+        );
+        assert!(told([224, 0, 0], 120, json!({})).is_empty(), "a red strip");
+        assert!(told([75, 151, 75], 500, json!({})).is_empty(), "grass");
+        assert!(
+            told([163, 162, 165], 500, json!({})).is_empty(),
+            "a baseplate"
+        );
+        assert!(told([60, 5, 5], 500, json!({})).is_empty(), "a dark room");
+        let close = json!({ "shown": "Workspace.FireTruck" });
+        assert!(
+            told([224, 0, 0], 500, close).is_empty(),
+            "a red thing up close"
+        );
     }
 
     #[test]

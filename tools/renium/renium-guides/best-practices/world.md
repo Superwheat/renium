@@ -16,7 +16,15 @@ First find where the map lives. `rbx sg -i -E 'map.*:Clone\('` shows rounds that
 
 To change finished ground give `from`, `to` and `height(x, z, y, material)`: where it returns nil the ground stays. Flatten a road by the height `path` gives, not by the land under it. In `math.noise(x / 900 + seed, z / 900)` whole numbers alone give 0. `rbx terrain` without a file judges the saved world.
 
-**New buildings and scenery:** one Model per house or tree in one Folder, a little above the ground; `rbx bs Workspace.Houses --where is:Model --ground --push` sets each down. Then look at the Folder: what rests on a slope on one side and hangs on the other needs a base below. Clone the game's own trees; else `rbx as "pine tree"` and `rbx ai ID`.
+**What you build looks made**
+- Several shapes instead of one block, a material on wide faces, a darker trim of 0.3 to 1 stud at their ends: from 12 studs behind the character the floor and the nearest wall fill the view.
+- One calm base color, a darker shade of it, one accent. Strong colors and Neon only on small things, and on what kills or can be picked up.
+- Trim, boards and bands stand out 0.05 from what they lie on: two faces in one plane flicker.
+- A building in an empty place gets ground around it and a way to its door. In a new place the side that faces -X is lit, the one that faces -Z is in the shade; the light of the place stays as it is. Inside, light comes from lamps one sees, with `Shadows` on.
+- A ProximityPrompt on a wall or behind a counter: `RequiresLineOfSight` off. Of two in reach with one key only one shows, so keep them apart.
+- Doors 5 wide and 8 high, rooms 12 high or more, corridors 8 wide, tables 3 high, seats 2.
+
+**New buildings and scenery:** one `l --edit` script makes all of it, `pl -s Workspace` and two pictures follow in the same message, and no other guide is needed. One Model per house or tree in one Folder, a little above the ground; `rbx bs Workspace.Houses --where is:Model --ground --push` sets each down. Then look at the Folder: what rests on a slope on one side and hangs on the other needs a base below. Clone the game's own trees; else `rbx as "pine tree"` and `rbx ai ID`.
 
 **Ways to climb:** the default character is 5.4 studs tall, walks 16 studs a second and jumps 7 up. From the very edge it clears 13 studs to a platform 10 lower, 11 at the same height, 10 at 3 higher, 9 at 6 higher. Leave 2 of them unused. Terrain it walks up to 56 degrees and climbs by jumping to 72.
 

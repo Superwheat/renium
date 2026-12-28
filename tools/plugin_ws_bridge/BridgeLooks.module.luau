@@ -75,6 +75,11 @@ local HOURS_A_SECOND = 0.2
 local ICON_FONT = "Icons"
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
+-- Materials without a grain, what gives a part a look beside its color, and
+-- up to how many studs a side a thing is one that somebody made to be seen.
+local BARE = { Plastic = true, SmoothPlastic = true, Neon = true }
+local MARKS = { "Decal", "SurfaceGui", "BillboardGui", "SurfaceAppearance", "ParticleEmitter", "Light", "Highlight", "Clothing", "Beam", "Trail", "SelectionBox" }
+local MADE = 24
 -- What nobody expects to be stopped by.
 local UNSOLID = {
 	Neon = true,
@@ -137,6 +142,9 @@ function BridgeLooks.wrongInWorld(thing, say)
 		say(65, `texture did not load ({thing.failed})`)
 	elseif thing.gray and thing.gray > 0 then
 		say(60, `{if thing.gray == thing.meshes then "its" else `{thing.gray} of its {thing.meshes}`} meshes have no texture and the default gray`)
+	end
+	if thing.flat then
+		say(20, `is one plain color all over ({thing.flat}) and looks like a placeholder: a second color, a rim, a mark or a material would make it look finished`)
 	end
 	if thing.spawn and thing.spawn.angle > 120 then
 		say(40, `shows its back to %s, {math.round(thing.spawn.distance)} studs away`, thing.spawn.instance)
@@ -273,6 +281,7 @@ function BridgeLooks.create(context)
 			press = (gui:IsA("GuiButton") or gui:IsA("TextBox")) and gui.Interactable,
 			anchor = { gui.AnchorPoint.X, gui.AnchorPoint.Y },
 		}
+		element.darkens = element.press and gui:IsA("GuiButton") and gui.AutoButtonColor
 		local ownScale = gui:FindFirstChildWhichIsA("UIScale")
 		element.scaled = ownScale ~= nil and ownScale.Scale == 1
 		if gui:IsA("ImageLabel") or gui:IsA("ImageButton") then
@@ -959,6 +968,26 @@ function BridgeLooks.create(context)
 		return alike < ALIKE
 	end
 
+	-- The one color of a thing whose parts have nothing else to look at.
+	local function plainColor(target, parts, size: Vector3): string?
+		local first = parts[1]
+		if first == nil or target:IsA("SpawnLocation") or math.max(size.X, size.Y, size.Z) > MADE then
+			return nil
+		end
+		for _, part in parts do
+			local textured = part:IsA("MeshPart") and part.TextureID ~= ""
+			if textured or part.Color ~= first.Color or part.MaterialVariant ~= "" or not BARE[part.Material.Name] then
+				return nil
+			end
+		end
+		for _, class in MARKS do
+			if target:FindFirstChildWhichIsA(class, true) then
+				return nil
+			end
+		end
+		return `#{string.lower(first.Color:ToHex())}`
+	end
+
 	-- `how` it was asked for: "named" itself, "listed" by what holds it, or as
 	-- the "whole" whose parts are listed too.
 	local function measure(target, spawn, how: string?)
@@ -996,12 +1025,13 @@ function BridgeLooks.create(context)
 				end
 			end
 		end
+		thing.flat = named and plainColor(target, parts, size)
 		thing.black = #parts >= 3 and dark == #parts and target:FindFirstChildWhichIsA("Clothing", true) == nil
 		thing.solid, thing.place = solid, box.Position
 		look.things[target] = thing
 		if not target:IsDescendantOf(workspace) then
 			-- A stored one may get its colors when it is placed.
-			thing.gray = 0
+			thing.gray, thing.flat = 0, nil
 			return thing
 		end
 		local params = OverlapParams.new()
