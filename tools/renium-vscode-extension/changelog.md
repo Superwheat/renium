@@ -39,6 +39,7 @@
 - **Memory of Renium's background process.** On Linux it gives back what the graphics driver and the system's libraries leave behind after a recording: it holds about 40 MB after a row of them (was 120 to 200 MB). Should the process ever hold more than 2 GB while nothing runs, whatever the reason, a new one takes its place. Commands wait for it, and Studio and Live Sync go on with it.
 - **Tests with several players on Linux start at once.** While the sign-in was about to be renewed, two of every 15 minutes, `rbx play -s -p N` waited up to a minute and then started one window after the other. Studios now take turns by themselves, and only one that Renium does not guard (`signIn` in `rbx dr`) still starts tests that way.
 - **Lighter tests on macOS.** Tests that Renium starts now leave Studio's own panels out until someone uses that window, as on Windows and Linux.
+- **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts. A Studio with `rbx fps unlock` no longer has a file rewritten five times a second.
 
 ### Bug fixes
 
