@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
@@ -1876,6 +1877,36 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The Studios of `TEST_STUDIO_WINDOWS` that another daemon serves.
+    pub(crate) static TEST_SERVED_BY_OTHERS: std::cell::Cell<&'static [u32]> =
+        const { std::cell::Cell::new(&[]) };
+}
+
+/// Whether the plugin of a Studio is connected to one of these `ports` of other
+/// daemons, with which it stays. One that a named daemon has just opened goes
+/// to the default ports first and is sent on.
+fn is_served_on(pid: u32, ports: &LazyCell<Vec<u16>>) -> bool {
+    #[cfg(test)]
+    if TEST_STUDIO_WINDOWS.get().is_some() {
+        return TEST_SERVED_BY_OTHERS.get().contains(&pid);
+    }
+    let connected = crate::daemon::transport::ports_connected_from(pid);
+    let mut of_others = connected.iter().filter(|port| ports.contains(port));
+    of_others.any(|port| !DEFAULT_BRIDGE_PORTS.contains(port) || !is_new(pid))
+}
+
+fn is_new(pid: u32) -> bool {
+    let started = crate::studio::diagnosis::studio_process_started_unix(pid);
+    started.is_some_and(|started| seconds_since(started) < STARTING_STUDIO_SECONDS)
+}
+
+fn seconds_since(unix: u64) -> u64 {
+    let now = std::time::UNIX_EPOCH.elapsed();
+    now.map_or(0, |now| now.as_secs()).saturating_sub(unix)
+}
+
 /// How long after its start a Studio counts as opening the place its command
 /// line names: the time before its plugin connects.
 const STARTING_STUDIO_SECONDS: u64 = 120;
@@ -1892,11 +1923,8 @@ fn window_place((pid, line, started): &StudioWindow) -> Option<StudioReopenTarge
             place_id: None,
         });
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
     started
-        .filter(|started| now.saturating_sub(*started) < STARTING_STUDIO_SECONDS)
+        .filter(|started| seconds_since(*started) < STARTING_STUDIO_SECONDS)
         .and_then(|_| launched_place(line))
 }
 
@@ -1907,7 +1935,8 @@ fn window_place((pid, line, started): &StudioWindow) -> Option<StudioReopenTarge
 /// tells its place until it closes. A window `clients` shows connected with
 /// another published place has moved on from the one it started on. For the
 /// project in `root` that names no place, a window is on another one where
-/// `selector` cannot mean it, or it belongs to another project.
+/// `selector` cannot mean it, or it belongs to another project. One that
+/// another daemon serves is only on a file, which no second window can open.
 pub(crate) fn place_windows(
     target: Option<&StudioReopenTarget>,
     root: &Path,
@@ -1929,6 +1958,9 @@ pub(crate) fn place_windows(
                         || json!(target.place_id) != client["placeId"])
             })
     };
+    let ports = LazyCell::new(crate::daemon::bridge_ports_of_other_daemons as fn() -> _);
+    let is_served_by_another =
+        |pid: u32| !clients.iter().any(|client| client["pid"] == pid) && is_served_on(pid, &ports);
     let (mut on, mut elsewhere) = (Vec::new(), Vec::new());
     for window in studio_windows() {
         let pid = window.0;
@@ -1965,8 +1997,10 @@ pub(crate) fn place_windows(
             }
         };
         match is_on {
-            Some(true) => on.push(pid),
+            Some(true) if wanted.is_some() => on.push(pid),
             Some(false) => elsewhere.push(pid),
+            _ if is_served_by_another(pid) => elsewhere.push(pid),
+            Some(true) => on.push(pid),
             None => {}
         }
     }

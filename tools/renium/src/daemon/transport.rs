@@ -157,15 +157,15 @@ pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
 pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
     // SAFETY: it only reads who runs this process.
     let user = unsafe { libc::geteuid() };
-    connections(port, to)
+    connections()
         .iter()
-        .any(|(owner, _)| *owner == user)
+        .any(|(ends, owner, _)| *ends == (port, to) && *owner == user)
 }
 
-/// The connections from `port` to `to`, each by its user and the number of the
-/// socket it starts at.
+/// Every connection: its own port and that of the other end, its user, and the
+/// number of the socket it starts at.
 #[cfg(target_os = "linux")]
-fn connections(port: u16, to: u16) -> Vec<(u32, String)> {
+fn connections() -> Vec<((u16, u16), u32, String)> {
     let mut found = Vec::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let table = std::fs::read_to_string(path).unwrap_or_default();
@@ -173,9 +173,9 @@ fn connections(port: u16, to: u16) -> Vec<(u32, String)> {
             let mut columns = line.split_ascii_whitespace().skip(1);
             let mut end = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
             let ends = (end()?, end()?);
-            (ends == (port, to) && columns.next() == Some("01")).then_some(())?;
+            (columns.next() == Some("01")).then_some(())?;
             let user = columns.nth(3)?.parse().ok()?;
-            Some((user, columns.nth(1)?.to_owned()))
+            Some((ends, user, columns.nth(1)?.to_owned()))
         }));
     }
     found
@@ -304,8 +304,9 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     use crate::project::workflows::vinegar::{start_ticks, studios};
     use std::collections::HashSet;
 
-    let inodes = connections(port, to).into_iter().map(|(_, inode)| inode);
-    let inodes = inodes.collect::<HashSet<_>>();
+    let inodes = (connections().into_iter())
+        .filter_map(|(ends, _, inode)| (ends == (port, to)).then_some(inode))
+        .collect::<HashSet<_>>();
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
     }
@@ -362,9 +363,33 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
     ports.filter(|port| *port != 0).collect()
 }
 
+/// The ports at the other ends of a process's connections.
+#[cfg(windows)]
+pub(crate) fn ports_connected_from(pid: u32) -> Vec<u16> {
+    let connections = windows_local_tcp_connections().unwrap_or_default();
+    let of_it = connections.into_iter().filter(|(.., owner)| *owner == pid);
+    of_it.map(|(_, to, _)| to).collect()
+}
+
+/// The ports at the other ends of a process's connections.
+#[cfg(target_os = "macos")]
+pub(crate) fn ports_connected_from(pid: u32) -> Vec<u16> {
+    let connected = sockets_of(pid).into_iter().filter(|(.., is)| *is);
+    connected.map(|(_, to, _)| to).collect()
+}
+
+/// The ports at the other ends of a process's connections.
+#[cfg(target_os = "linux")]
+pub(crate) fn ports_connected_from(pid: u32) -> Vec<u16> {
+    let held = sockets_of(pid);
+    let connections = connections().into_iter();
+    let of_it = connections.filter(|(.., inode)| held.contains(inode));
+    of_it.map(|((_, to), ..)| to).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{own_process_holds, pid_for_tcp_connection};
+    use super::{own_process_holds, pid_for_tcp_connection, ports_connected_from};
     use std::net::{TcpListener, TcpStream};
 
     #[test]
@@ -381,7 +406,9 @@ mod tests {
             );
             assert!(own_process_holds(port, to));
             assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
+            assert!(ports_connected_from(std::process::id()).contains(&to));
         }
+        assert!(ports_connected_from(u32::MAX).is_empty());
     }
 }
 

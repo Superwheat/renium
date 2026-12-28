@@ -1728,7 +1728,7 @@ mod tests {
 
     #[test]
     fn only_a_studio_that_may_have_the_place_is_waited_for() {
-        use crate::project::workflows::TEST_STUDIO_WINDOWS;
+        use crate::project::workflows::{TEST_SERVED_BY_OTHERS, TEST_STUDIO_WINDOWS};
 
         fn folder(name: &str) -> std::path::PathBuf {
             std::env::temp_dir().join(format!("renium-waits-{}-{name}", std::process::id()))
@@ -1752,6 +1752,11 @@ mod tests {
             file: Some(folder("own").join("Game.rbxl")),
             game_id: None,
             place_id: None,
+        };
+        let lobby = crate::automation::StudioReopenTarget {
+            file: None,
+            game_id: Some(10),
+            place_id: Some(20),
         };
         let missing = folder("own").join("gone.rbxl").display().to_string();
         type Windows = fn() -> Vec<(u32, String, Option<u64>)>;
@@ -1809,6 +1814,24 @@ mod tests {
                 Some(16),
             ),
             ("a file of no project", loose, None, None, "", Some(17)),
+            ("another daemon's, no place", loose, None, None, "", None),
+            (
+                "another daemon's, its own file",
+                with_own,
+                None,
+                Some(&own),
+                "",
+                Some(14),
+            ),
+            ("its own id", published, None, Some(&lobby), "", Some(18)),
+            (
+                "another daemon's, its own id",
+                published,
+                None,
+                Some(&lobby),
+                "",
+                None,
+            ),
             ("the id asked for", published, None, None, "20", Some(18)),
             (
                 "a name no id tells",
@@ -1820,6 +1843,8 @@ mod tests {
             ),
         ] {
             TEST_STUDIO_WINDOWS.set(Some(windows));
+            let of_others = case.starts_with("another daemon's");
+            TEST_SERVED_BY_OTHERS.set(if of_others { &[14, 17, 18] } else { &[] });
             let clients = connected.map(edit).unwrap_or(serde_json::json!([]));
             let clients = clients.as_array().unwrap();
             let found = super::diagnose(clients, target, &folder("own"), selector);
@@ -1831,10 +1856,11 @@ mod tests {
                 serde_json::json!(left.collect::<Vec<_>>()),
                 "{case}"
             );
-            let its_own = [14]
-                .iter()
-                .filter(|_| case == "its own")
-                .collect::<Vec<_>>();
+            let its_own: &[u32] = match case {
+                "its own" | "another daemon's, its own file" => &[14],
+                "its own id" => &[18],
+                _ => &[],
+            };
             assert_eq!(
                 found["unconnectedHere"],
                 serde_json::json!(its_own),
@@ -1846,6 +1872,7 @@ mod tests {
                 "{case}"
             );
         }
+        TEST_SERVED_BY_OTHERS.set(&[]);
         TEST_STUDIO_WINDOWS.set(Some(loose));
         let connected = edit(17);
         let found = super::diagnose(connected.as_array().unwrap(), None, &folder("own"), "");

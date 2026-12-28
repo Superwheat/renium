@@ -909,6 +909,30 @@ pub(super) fn daemon_control_endpoints() -> Vec<std::net::SocketAddr> {
     out
 }
 
+/// The bridge ports of the daemons that run beside the one commands here go
+/// to, whichever home folder they were started from.
+pub(crate) fn bridge_ports_of_other_daemons() -> Vec<u16> {
+    let own = daemon_control_endpoints();
+    update::other_processes()
+        .iter()
+        .filter_map(|(_, line)| ports_of_daemon(line))
+        .filter(|(control, _)| !own.iter().any(|own| own.port() == *control))
+        .flat_map(|(_, bridge)| bridge)
+        .collect()
+}
+
+/// The control port and the bridge ports of the daemon with this command line.
+fn ports_of_daemon(line: &str) -> Option<(u16, Vec<u16>)> {
+    (update::subcommand(line) == Some("bd")).then_some(())?;
+    let given = |name: &str| {
+        let words = line.split([' ', '=', '"']).skip_while(|word| *word != name);
+        words.skip(1).find(|word| !word.is_empty())
+    };
+    let control = given("--control-port").map_or(Ok(DEFAULT_DAEMON_CONTROL_PORT), str::parse);
+    let bridge = parse_bridge_ports(given("--ports").unwrap_or("8781,8782"));
+    Some((control.ok()?, bridge.ok()?))
+}
+
 /// The endpoints of recorded daemons whose processes still exist, once one
 /// that takes the place of another serves.
 fn recorded_daemon_endpoints() -> impl Iterator<Item = std::net::SocketAddr> {
@@ -2114,6 +2138,19 @@ mod connection_limit_tests {
 
 #[cfg(test)]
 mod named_daemon_port_tests {
+    #[test]
+    fn a_daemon_tells_its_ports_by_its_command_line() {
+        let ports = super::ports_of_daemon;
+        let named = r#""C:\Program Files\Renium\renium.exe" bd --ports 8791,8792 --wait-seconds 1 --control-port 8790 --report-port 51000"#;
+        assert_eq!(ports(named), Some((8790, vec![8791, 8792])));
+        assert_eq!(ports("renium bd"), Some((8780, vec![8781, 8782])));
+        assert_eq!(
+            ports("/opt/renium bd --control-port=9000 --ports=9001,9002"),
+            Some((9000, vec![9001, 9002]))
+        );
+        assert_eq!(ports("renium mcp --ports 8791,8792"), None);
+    }
+
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
