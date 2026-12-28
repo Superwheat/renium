@@ -403,7 +403,7 @@ const SETTLING_FRAMES: usize = 3;
 
 /// Ends what the variant before connected and started. In Edit, `script` is the
 /// plugin itself.
-const REPLACE: &str = "local before = shared.reniumVariant shared.reniumVariant = script if before then before:Destroy() end";
+const REPLACE: &str = "local before = shared.reniumVariant shared.reniumVariant = script if before then before:Destroy() end;";
 
 /// Switches between two variants while a capture runs and leaves the first on. A
 /// scope in every frame of a turn numbers it, once the variant has taken effect.
@@ -415,21 +415,27 @@ fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<(
         false => "",
     };
     let switch = |variant: usize, then: &str| {
-        let code = format!(
-            "{replace}; (function() {}\nend)() {then}",
-            variants[variant]
-        );
+        let code = turn_code(replace, variants[variant], then);
         let parameters = json!({"code": code, "timeout": 10.0 + length, "keepAlive": true});
         run_with(args, args.server, parameters)
     };
     for turn in 0..pairs * 2 {
-        let mark = format!(
-            "for _ = 1, {SETTLING_FRAMES} do task.wait() end local over = os.clock() + {length} repeat debug.profilebegin(\"renium:{turn}\") debug.profileend() task.wait() until os.clock() > over"
-        );
-        switch(usize::from(super::microprofiler::is_b(turn)), &mark)?;
+        let variant = usize::from(super::microprofiler::is_b(turn));
+        switch(variant, &numbered_frames(turn, length))?;
     }
     switch(0, "")?;
     Ok(())
+}
+
+fn turn_code(replace: &str, variant: &str, then: &str) -> String {
+    format!("{replace} (function() {variant}\nend)() {then}")
+}
+
+/// Numbers the frames of so many seconds, after those that settle.
+fn numbered_frames(turn: usize, seconds: f64) -> String {
+    format!(
+        "for _ = 1, {SETTLING_FRAMES} do task.wait() end local over = os.clock() + {seconds} repeat debug.profilebegin(\"renium:{turn}\") debug.profileend() task.wait() until os.clock() > over"
+    )
 }
 
 const SCENE: &str = include_str!("monitor/scene.luau");
@@ -860,6 +866,16 @@ mod tests {
         ] {
             let rate = other_rate(fps).unwrap();
             assert!(rate.contains(said), "{rate}");
+        }
+    }
+
+    #[test]
+    fn the_scripts_that_switch_variants_are_whole() {
+        for replace in ["", REPLACE] {
+            for then in ["", &numbered_frames(3, 0.5)] {
+                let code = turn_code(replace, "workspace.Gravity = 9 -- low", then);
+                validate_luau_syntax(&code).unwrap();
+            }
         }
     }
 
