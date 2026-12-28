@@ -447,11 +447,6 @@ fn handshake(
     // Only the handshake is bounded: on a loaded machine the next request can
     // take longer than its ten seconds.
     peer.get_ref().set_read_timeout(None).unwrap();
-    // macOS's real owner lookup deliberately accepts only Studio processes.
-    // These real sockets belong to this test executable, so supply its
-    // actual PID before exercising the busy-registry snapshot path.
-    #[cfg(target_os = "macos")]
-    runs_in(bridge, channel, &info.runtime_id, std::process::id());
     Some(peer)
 }
 
@@ -587,8 +582,6 @@ pub(crate) fn play_info(
     info
 }
 
-/// macOS tells only of Studio's own processes which connections they hold.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_studio_goes_on_to_the_daemon_that_launched_it() {
     let holder = listening_fixture();

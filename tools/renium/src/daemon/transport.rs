@@ -150,19 +150,10 @@ pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
 }
 
 /// Whether a process of this user holds the connection from `port` to `to`:
-/// Windows opens no other user's process.
-#[cfg(windows)]
+/// Windows opens no other user's process, and macOS does not tell its sockets.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
     pid_for_tcp_connection(port, to).is_ok_and(super::is_process_alive)
-}
-
-/// Whether a process of this user holds the connection from `port` to `to`:
-/// macOS tells nobody the sockets of another user's process.
-#[cfg(target_os = "macos")]
-pub(crate) fn own_process_holds(port: u16, to: u16) -> bool {
-    let running = crate::studio::diagnosis::running_processes();
-    let mut pids = running.into_iter().map(|(pid, _)| pid);
-    pids.any(|pid| sockets_of(pid).contains(&(port, to, true)))
 }
 
 /// Whether a process of this user holds the connection from `port` to `to`.
@@ -249,15 +240,12 @@ fn sockets_of(pid: u32) -> Vec<(u16, u16, bool)> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
-    let mut studios = crate::studio::diagnosis::studio_process_ids();
-    studios.retain(|pid| sockets_of(*pid).contains(&(port, to, true)));
-    match studios.as_slice() {
-        [pid] => Ok(*pid),
-        _ => bail!(
-            "Bridge port {port} mapped to {} Studio processes",
-            studios.len()
-        ),
-    }
+    let running = crate::studio::diagnosis::running_processes().into_iter();
+    // It is a Studio nearly always.
+    let (studios, others): (Vec<_>, Vec<_>) = running.partition(|(_, studio)| *studio);
+    let mut pids = studios.into_iter().chain(others).map(|(pid, _)| pid);
+    pids.find(|pid| sockets_of(*pid).contains(&(port, to, true)))
+        .with_context(|| format!("No process owns the TCP connection on local port {port}"))
 }
 
 /// The sockets a process holds, by their number.
@@ -410,9 +398,7 @@ mod linux_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
-    use super::{
-        local_tcp_ports_owned_by_pid, own_process_holds, pid_for_tcp_connection, sockets_of,
-    };
+    use super::{local_tcp_ports_owned_by_pid, pid_for_tcp_connection, sockets_of};
     use std::net::{TcpListener, TcpStream};
 
     #[test]
@@ -429,8 +415,8 @@ mod macos_tests {
             assert!(held.contains(&(to, 0, false)));
             let ports = local_tcp_ports_owned_by_pid(own);
             assert!(ports.contains(&port) && ports.contains(&to) && !ports.contains(&0));
-            assert!(pid_for_tcp_connection(port, to).is_err());
-            assert!(own_process_holds(port, to) && !own_process_holds(port, 1));
+            assert_eq!(pid_for_tcp_connection(port, to).unwrap(), own);
+            assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
             drop((socket, accepted));
         }
         assert!(sockets_of(u32::MAX).is_empty());
