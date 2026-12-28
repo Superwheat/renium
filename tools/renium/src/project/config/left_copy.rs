@@ -17,6 +17,8 @@ use super::{
     CachedProjection, LoadedProject, ProjectScriptNaming, ProjectionInputStamp, ProjectionInputs,
     StageRecord, StageRoot, script_namings_below, take_script_namings,
 };
+#[cfg(windows)]
+use crate::system::LockRecover;
 use crate::system::files::{
     KEPT_STAGE_PREFIX, LEFT_STAGE_PREFIX, canonical_path, resolved_current_executable, sha256_hex,
     unique_name,
@@ -55,6 +57,9 @@ struct Left {
     /// The files of the copy: a system cleans old ones out of the temporary
     /// folder one by one.
     files: Vec<(PathBuf, ProjectionInputStamp)>,
+    /// What its scripts were copied from.
+    #[cfg(windows)]
+    copied: Vec<(PathBuf, PathBuf)>,
 }
 
 impl LeftOf {
@@ -82,6 +87,16 @@ fn files_of(copy: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> {
     let mut files = files.collect::<Vec<_>>();
     files.sort_unstable_by(|(file, _), (other, _)| file.cmp(other));
     files
+}
+
+#[cfg(windows)]
+fn copied_into(copy: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let copied = super::COPIED_FROM.lock_recover();
+    let below = copied.iter().filter_map(|(script, source)| {
+        let script = script.strip_prefix(copy).ok()?;
+        Some((script.to_path_buf(), source.clone()))
+    });
+    below.collect()
 }
 
 fn started() -> SystemTime {
@@ -134,6 +149,8 @@ pub(super) fn leave(project: &Path, kept: CachedProjection) -> Result<()> {
         started: started(),
         namings: script_namings_below(folder),
         files: files_of(folder),
+        #[cfg(windows)]
+        copied: copied_into(folder),
         inputs: kept.inputs,
         root: kept.root,
         services: kept.services,
@@ -170,6 +187,10 @@ pub(super) fn take(
     {
         return None;
     }
+    #[cfg(windows)]
+    super::COPIED_FROM
+        .lock_recover()
+        .extend((left.copied.into_iter()).map(|(script, source)| (copy.0.join(script), source)));
     take_script_namings(&copy.0, left.namings);
     let mut inputs = Arc::into_inner(left.inputs)?;
     let taken = inputs.taken;

@@ -318,6 +318,20 @@ struct Swap {
 /// The size and last write of a file. A rename keeps both.
 type FileStamp = (u64, SystemTime);
 
+/// The folder in `container` for a copy of the project. It has the project's
+/// name, which composing gives to a tree without a name of its own.
+fn staged_root(container: &Path, project_root: &Path) -> Result<PathBuf> {
+    let name = project_root
+        .file_name()
+        .context("Project root has no directory name")?;
+    let copy = copy_root(container, project_root);
+    Ok(if copy == container {
+        copy.join(name)
+    } else {
+        copy
+    })
+}
+
 impl ExportProjectStage {
     /// The directory of the stage, which holds what its publication moved
     /// aside under `previous`.
@@ -435,9 +449,6 @@ impl ExportProjectStage {
         captured_services: Option<&[String]>,
     ) -> Result<Self> {
         let started = Instant::now();
-        let project_name = project_root
-            .file_name()
-            .context("Project root has no directory name")?;
         let container =
             create_unique_directory(&project_root.join(".renium"), EXPORT_STAGE_PREFIX)?;
         let mut cleanup = OnDrop::new(|| {
@@ -445,10 +456,7 @@ impl ExportProjectStage {
         });
         let (loaded, clone_paths, publish_paths) =
             export_paths(project_root, src_dir, services, clone_project_data)?;
-        let staged_root = match copy_root(&container, project_root) {
-            of_its_own if of_its_own != container => of_its_own,
-            container => container.join(project_name),
-        };
+        let staged_root = staged_root(&container, project_root)?;
         fs::create_dir_all(&staged_root)
             .with_context(|| format!("Failed to create {}", staged_root.display()))?;
         let publish_baseline = match baseline {

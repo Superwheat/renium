@@ -788,6 +788,39 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_next_process_reads_the_scripts_of_a_left_copy_where_the_project_has_them() -> Result<()>
+    {
+        let root = temp_dir("rojo-left");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let project =
+            r#"{"name":"L","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
+        put(
+            &root,
+            &[
+                ("default.project.json", project),
+                ("src/A.luau", "return 1"),
+            ],
+        );
+        let file = root.join("default.project.json");
+        let loaded = config::load_project(Some(&file), None)?;
+        drop(config::stage_to_read(&loaded, None)?);
+        assert!(config::leave_projection(&loaded.path).is_dir());
+        let stage = config::stage_to_read(&loaded, None)?;
+        let staged = stage.service_folders()?[0].join("A.luau");
+        let written = fs::metadata(&staged)?.modified()?;
+        fs::write(&staged, "return 2")?;
+        fs::File::options()
+            .write(true)
+            .open(&staged)?
+            .set_modified(written)?;
+        assert_eq!(config::read_script(&staged)?, "return 1");
+        Ok(())
+    }
+
     #[test]
     fn sourcemap_means_sm_unless_it_is_written_as_rojos() {
         for line in [

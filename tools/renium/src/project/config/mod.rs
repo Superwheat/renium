@@ -1258,7 +1258,7 @@ struct StageRoot(PathBuf);
 /// of which there is one.
 static STAGED_PROJECTS: Mutex<BTreeMap<OsString, PathBuf>> = Mutex::new(BTreeMap::new());
 
-/// What the scripts in the staged copies were copied from, until they are read.
+/// What the scripts in the staged copies were copied from.
 #[cfg(windows)]
 static COPIED_FROM: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
 
@@ -1273,7 +1273,7 @@ pub(crate) fn read_script(path: &Path) -> io::Result<String> {
             let file = fs::metadata(file).ok()?;
             Some((file.len(), file.modified().ok()?))
         };
-        let own = COPIED_FROM.lock_recover().remove(path);
+        let own = COPIED_FROM.lock_recover().get(path).cloned();
         if let Some(own) = own
             && let Some(copied) = state(path)
             && let Ok(text) = fs::read_to_string(&own)
