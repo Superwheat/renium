@@ -3206,6 +3206,7 @@ pub(crate) fn studio_change_state_result(
         "contextBound": args.context_bound,
         "compact": !details,
         "liveSyncLock": args.live_sync_lock,
+        "sharesWithRojo": args.shares_with_rojo,
         "nativeTerrainRelay": claims,
     });
     let mut result = ask(&request)?;

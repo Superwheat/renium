@@ -1030,6 +1030,99 @@ const SHARED_WITH_ROJO: &str = r##"{
 }
 "##;
 
+/// What a mapped folder holds comes back from a place as Rojo built it, and a
+/// library in it with a project of its own gets no file of Renium's.
+#[test]
+fn a_place_comes_back_into_folders_that_a_rojo_project_maps() {
+    let fx = empty_folder("rojo-folders");
+    let project = r#"{"name": "coins", "tree": {
+  "$className": "DataModel",
+  "ReplicatedStorage": {"Shared": {"$path": "src/shared"}},
+  "StarterGui": {"Gui": {"$path": "src/gui"}},
+  "Lighting": {"$properties": {"ClockTime": 9}}
+}}"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", project),
+            (
+                "src/gui/init.meta.json",
+                r#"{"className": "ScreenGui", "properties": {"DisplayOrder": 2}}"#,
+            ),
+            (
+                "src/gui/Title.model.json",
+                r#"{"className": "TextLabel", "properties": {"Text": "Gold"}}"#,
+            ),
+            (
+                "src/shared/Tuning.json",
+                r#"{"speed": 1.0, "names": ["a"]}"#,
+            ),
+            (
+                "src/shared/Config.luau",
+                "return 1
+",
+            ),
+            (
+                "src/shared/lib/default.project.json",
+                r#"{"name": "lib", "tree": {"$path": "src"}}"#,
+            ),
+            (
+                "src/shared/lib/src/init.luau",
+                "return 'lib'
+",
+            ),
+            (
+                "src/shared/lib/src/Inner.luau",
+                "return 'inner'
+",
+            ),
+        ],
+    );
+    let root = fx.path("");
+    fx.json(&["init", &root]).ok();
+    let place = fx.path("coins.rbxlx");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let changed = text
+        .replace(">Gold<", ">Coins<")
+        .replace(">09:00:00<", ">07:30:00<")
+        .replace("return 1", "return 2")
+        .replace("return 'inner'", "return 'other'");
+    fs::write(&place, changed).unwrap();
+    let came = fx
+        .json(&["pi", &place, "-r", &root, "--replace-local"])
+        .ok();
+    assert_eq!(came.get("warnings"), None, "{came}");
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert!(read("src/gui/Title.model.json").contains("Coins"));
+    assert!(read("default.project.json").contains(r#""ClockTime": 7.5"#));
+    let lighting = PathBuf::from(fx.path("instances/Lighting.renium"));
+    let lighting = SettingsBytecode::read_file(&lighting).unwrap();
+    assert_eq!(lighting.instances[0].properties.get("TimeOfDay"), None);
+    assert_eq!(
+        read("src/shared/Config.luau"),
+        "return 2
+"
+    );
+    assert_eq!(
+        read("src/shared/lib/src/Inner.luau"),
+        "return 'other'
+"
+    );
+    let mut library = fs::read_dir(fx.path("src/shared/lib/src"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    library.sort();
+    assert_eq!(library, ["Inner.luau", "init.luau"]);
+    assert!(
+        fx.json(&["tr", "StarterGui", "-r", &root])
+            .ok()
+            .to_string()
+            .contains("ScreenGui")
+    );
+}
+
 /// Rojo's file stays the only one with a tree: `rbx init` names it, and what
 /// changes in the place is written into it as Rojo reads it.
 #[test]
