@@ -1103,6 +1103,7 @@ pub(super) use batch::prepare_package_flag;
 /// engine names.
 pub(crate) fn studio_post(
     pid: u32,
+    _title: &str,
     (url, content_type): (&str, &str),
     body: &[u8],
     declared: &serde_json::Value,

@@ -39,6 +39,7 @@ pub(super) fn probe_operation(
         | NativeOperation::Capture
         | NativeOperation::DescriptorBinding
         | NativeOperation::FunctionCalls
+        | NativeOperation::PublishAs
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
@@ -133,6 +134,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::Capture
         | NativeOperation::DescriptorBinding
         | NativeOperation::FunctionCalls
+        | NativeOperation::PublishAs
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
@@ -233,7 +235,6 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
             "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
         }
         NativeOperation::Gamepad => "Virtual gamepad input is only supported on Windows",
-        NativeOperation::PublishAs => "Studio native Publish As is only supported on Windows",
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
         }
@@ -263,6 +264,8 @@ mod pace;
 mod panels;
 #[path = "macos_properties.rs"]
 mod properties;
+#[path = "macos_requests.rs"]
+mod requests;
 #[path = "macos_saves.rs"]
 mod saves;
 #[path = "macos_settings_wait.rs"]
@@ -282,8 +285,8 @@ pub(crate) use panels::{find_panels, hold_panels};
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
     AttributeGuard, NativePropertyBatch, NativeTerrain, begin_attribute_relay,
-    capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_terrain,
-    register_history, set_permission,
+    capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_publish_as,
+    prepare_terrain, register_history, set_permission, studio_post,
 };
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;

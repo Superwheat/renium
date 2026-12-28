@@ -26,9 +26,8 @@ pub(super) struct PostPlan {
 }
 
 impl FunctionInput {
-    // Public RTTI and callable storage alone cannot authorize hidden callbacks.
-    // Windows runs the structural detector for each image; macOS has no
-    // qualified continuation adapter and refuses here.
+    // Public RTTI and callable storage alone cannot authorize hidden callbacks:
+    // the structural detector runs for each image.
     #[cfg(windows)]
     pub(super) fn qualify_yield(
         &mut self,
@@ -103,15 +102,6 @@ impl FunctionInput {
                 "http-enum-items detector: {name}={value} is not declared by this engine"
             );
         }
-        Ok(())
-    }
-
-    #[cfg(any(target_os = "macos", test))]
-    pub(super) fn validate_call_contract(&self, name: &str) -> Result<()> {
-        ensure!(
-            !matches!(self.mode, 1 | 2 | 5 | 10),
-            "yield-call-contract: HttpRbxApiService.{name} answers later; hidden success/error continuation ABI, ownership and execution context unverified; no call executed"
-        );
         Ok(())
     }
 }
@@ -235,7 +225,7 @@ pub(super) fn package_flag_input() -> FunctionInput {
 // Internal-only as well: DataModel.HttpPostAsync / Http::post, the one engine request
 // that takes its content type as text, for the uploads Renium makes under the
 // Studio login. The body travels beside the request.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn post_input(url: &str, content_type: &str) -> Result<FunctionInput> {
     let url = roblox_url(url)?;
     ensure!(
@@ -301,7 +291,7 @@ pub(super) fn mouse_button_input(button: i32, x: i32, y: i32, down: bool) -> Fun
     played_input(13, [x, y, button * 2 + i32::from(down)])
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn publish_as_input(
     universe_id: i64,
     place_id: i64,
@@ -623,7 +613,6 @@ mod tests {
         let declared = |items: Value| request.validate_enums(&json!({ "HttpRequestType": items }));
         declared(json!([0, 2])).unwrap();
         assert!(declared(json!([2])).is_err());
-        assert!(request.validate_call_contract("HttpPostAsync").is_err());
     }
 
     #[cfg(windows)]
@@ -638,45 +627,5 @@ mod tests {
             .expect("run native function ABI regression")
             .success()
         );
-    }
-
-    #[test]
-    fn macos_yield_calls_refuse_without_a_continuation_adapter() {
-        for name in [
-            "GetAsync",
-            "GetAsyncFullUrl",
-            "PostAsync",
-            "PostAsyncFullUrl",
-        ] {
-            let args = if name.starts_with("Post") {
-                vec![
-                    json!(if name.ends_with("FullUrl") {
-                        "https://apis.roblox.com/x"
-                    } else {
-                        "/x"
-                    }),
-                    json!("{}"),
-                ]
-            } else {
-                vec![json!(if name.ends_with("FullUrl") {
-                    "https://apis.roblox.com/x"
-                } else {
-                    "/x"
-                })]
-            };
-            let input = input("HttpRbxApiService", name, &args).unwrap();
-            let error = input.validate_call_contract(name).unwrap_err().to_string();
-            assert!(error.contains("yield-call-contract"));
-            assert!(error.contains(name));
-            assert!(error.contains("no call executed"));
-        }
-        input(
-            "HttpRbxApiService",
-            "GetDocumentationUrl",
-            &[json!("reference/engine")],
-        )
-        .unwrap()
-        .validate_call_contract("GetDocumentationUrl")
-        .unwrap();
     }
 }

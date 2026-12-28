@@ -106,7 +106,6 @@ inline void ValidateCallContract(const char* bytes, std::size_t size) {
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");
     std::memcpy(&input, bytes, sizeof(input));
     if (Yields(input.mode)) {
-#ifdef _WIN32
         if (input.mode == 10) {
             PostPlan plan{};
             if (input.reserved && input.reserved == NativeStringContract() && ReadPostPlan(input, bytes, size, plan)) return;
@@ -115,7 +114,6 @@ inline void ValidateCallContract(const char* bytes, std::size_t size) {
         Sites sites;
         const auto layout = input.reserved & ((1u << LayoutBits) - 1);
         if (layout && layout == NativeStringContract() && ReadYieldSites(input, bytes, size, sites)) return;
-#endif
         throw Failure(DetectorCode, "yield-call-contract: hidden success/error continuation ABI, ownership and execution context unverified; no call executed");
     }
 }
@@ -626,9 +624,7 @@ __declspec(noinline) inline DWORD GuardPublishAs(PublishAsInvocation* call) {
     __try { InvokePublishAs(call); return 0; }
     __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
 }
-#endif
 
-#ifdef _WIN32
 template<class... Arguments>
 void CallMember(void* target, std::uint64_t function, Arguments... arguments) {
     struct Receiver {};
@@ -638,14 +634,10 @@ void CallMember(void* target, std::uint64_t function, Arguments... arguments) {
     std::memcpy(&member, &function, sizeof(member));
     (reinterpret_cast<Receiver*>(target)->*member)(std::move(arguments)...);
 }
-#endif
 
 template<class Read>
 std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     const char* bytes, std::size_t size, Read read, std::string third = {}) {
-#ifndef _WIN32
-    (void)third;
-#endif
     ValidateCallContract(bytes, size);
     Input input{};
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");
@@ -662,11 +654,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
             : size != sizeof(input) + static_cast<std::uint64_t>(input.firstSize) + input.secondSize))
         throw std::runtime_error("Invalid function request");
     std::uint64_t table = 0, function = 0;
-#ifdef _WIN32
     std::int32_t adjustment = 0;
-#else
-    std::int64_t adjustment = 0;
-#endif
     // A post's function is stored without a receiver adjustment beside it.
     const bool unadjusted = input.mode == 5 || input.mode == 10;
     if (!read(input.descriptor, &table, sizeof(table)) || table != input.table
@@ -693,7 +681,6 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         bool value;
         if (second.empty()) value = get();
         else {
-#ifdef _WIN32
             std::uintptr_t candidate = 0;
             std::memcpy(&candidate, second.data(), sizeof(candidate));
             value = ConfirmPackageFlag(candidate, get, [](std::uintptr_t address) {
@@ -703,13 +690,9 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
                     && region.AllocationBase == GetModuleHandleW(nullptr)
                     && (region.Protect == PAGE_READWRITE || region.Protect == PAGE_WRITECOPY);
             });
-#else
-            throw std::runtime_error("Package flag candidate verification is unavailable on this platform");
-#endif
         }
         result->Finish(value ? "true" : "false", true);
     }
-#ifdef _WIN32
     else if (yields) {
         if (input.mode == 5 || input.mode == 10) {
             // The receiver is the selected DataModel, live as the task starts.
@@ -757,9 +740,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
             }
         }
     }
-#endif
     else if (plays) {
-#ifdef _WIN32
         int values[3];
         std::memcpy(values, input.enums, sizeof(values));
         if (input.firstSize != (input.mode == 9 ? 12u : 0u) || input.secondSize != 0)
@@ -780,12 +761,8 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
             CallMember(target, input.function, values[0], values[1], axes[0], axes[1], axes[2]);
         }
         result->Finish("ok", true);
-#else
-        throw std::runtime_error("Native virtual input is unavailable on this platform");
-#endif
     }
     else if (input.mode == 11) {
-#ifdef _WIN32
         if (input.firstSize != 32 || input.secondSize != 0
             || input.enums[0] > 1 || input.enums[1] > 1 || input.enums[2] > 1)
             throw std::runtime_error("Invalid publish-as request");
@@ -808,23 +785,16 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         if (GuardPublishAs(&invocation))
             throw Failure(InvocationCode, "publish-as-invocation: engine fault", 2);
         result->Finish("ok", true);
-#else
-        throw std::runtime_error("Native Studio PublishAs is unavailable on this platform");
-#endif
     }
     else {
-#ifdef _WIN32
         struct Receiver {};
         using Function = std::string(Receiver::*)(std::string);
         Function function;
         static_assert(sizeof(function) == sizeof(input.function));
         std::memcpy(&function, &input.function, sizeof(function));
         result->Finish((reinterpret_cast<Receiver*>(target)->*function)(first), true);
-#else
-        using Function = std::string(*)(void*, std::string);
-        result->Finish(reinterpret_cast<Function>(input.function)(target, first), true);
-#endif
     }
     return result;
 }
+#endif
 }

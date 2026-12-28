@@ -626,6 +626,7 @@ fn answer_bytes(pid: u32, name: &str, arguments: &[u8], blobs: &[Vec<u8>]) -> Op
             decoded(arguments).and_then(|(url, content_type, declared): (String, String, Value)| {
                 said(&super::studio_post(
                     pid,
+                    "",
                     (&url, &content_type),
                     body,
                     &declared,

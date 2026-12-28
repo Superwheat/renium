@@ -1096,6 +1096,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
 
 fn main() {
     println!("cargo:rerun-if-changed=native/renium_studio_functions.h");
+    println!("cargo:rerun-if-changed=native/renium_requests_macos.h");
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
     println!("cargo:rerun-if-changed=native/renium_code_patch_macos.h");
@@ -1163,6 +1164,7 @@ fn main() {
             tests.push(("panels", Path::new("native/tests/panels.cpp")));
             tests.push(("panels-studio", Path::new("native/tests/panels_macos.mm")));
             tests.push(("saves", Path::new("native/tests/saves_macos.mm")));
+            tests.push(("requests", Path::new("native/tests/requests_macos.cpp")));
             tests.push(("mesh-wait", Path::new("native/tests/mesh_wait.cpp")));
         }
         if matches!(target_os.as_str(), "windows" | "macos") {

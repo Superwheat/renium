@@ -12,9 +12,9 @@ use rayon::prelude::*;
 
 use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
-use super::super::probes::{DOES_TASKS, FETCHES_CONTENT, NativeOperation, Unjudged};
+use super::super::probes::{DOES_TASKS, FETCHES_CONTENT, NativeOperation};
 use super::image::{Image, Member, View, one, template};
-use super::{panels, saves, settings_wait};
+use super::{panels, requests, saves, settings_wait};
 use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
@@ -35,13 +35,14 @@ pub(super) struct Build {
     text: Found<Text>,
     mesh_wait: Found<Vec<panels::Call>>,
     settings_wait: Found<Vec<panels::Call>>,
+    post: Found<requests::Post>,
     saves: Found<saves::Saves>,
     members: OnceLock<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
 }
 
 /// The reflected members Renium uses whatever place is open.
-const MEMBERS: [(&str, &str); 16] = [
+const MEMBERS: [(&str, &str); 21] = [
     ("RBX::Instance", "Name"),
     ("RBX::Instance", "UniqueId"),
     ("RBX::Instance", "GetDebugId"),
@@ -55,13 +56,21 @@ const MEMBERS: [(&str, &str); 16] = [
     ("RBX::MegaClusterInstance", "PhysicsGrid"),
     ("RBX::MegaClusterInstance", "AcquisitionMethod"),
     ("RBX::MegaClusterInstance", "Clear"),
-    ("RBX::HttpRbxApiService", "GetDocumentationUrl"),
+    ("RBX::HttpRbxApiService", "GetAsync"),
+    ("RBX::HttpRbxApiService", "GetAsyncFullUrl"),
+    ("RBX::HttpRbxApiService", "PostAsync"),
+    ("RBX::HttpRbxApiService", "PostAsyncFullUrl"),
+    ("RBX::DataModel", "HttpPostAsync"),
+    ("RBX::StudioPublishService", "PublishAs"),
     ("RBX::Stats::StatsService", "GetPaginatedMemoryByTexture"),
     ("RBX::Stats::StatsService", "GetTotalMemoryUsageMb"),
 ];
 
+const GET: &str = "RBX::Reflection::BoundYieldFuncDesc<RBX::HttpRbxApiService, std::string (std::string, RBX::ThrottlingPriority, RBX::HttpRequestType), false, std::string, 3>";
+const POST: &str = "RBX::Reflection::BoundYieldFuncDesc<RBX::HttpRbxApiService, std::string (std::string, std::string, RBX::ThrottlingPriority, RBX::Enums::HttpContentTypeEnum::HttpContentType, RBX::HttpRequestType), false, std::string, 5>";
+
 /// The C++ types of the reflected functions Renium calls itself.
-const FUNCTIONS: [(&str, &str); 5] = [
+const FUNCTIONS: [(&str, &str); 10] = [
     (
         "Clear",
         "RBX::Reflection::BoundFuncDesc<RBX::MegaClusterInstance, void (), false, 0>",
@@ -74,9 +83,17 @@ const FUNCTIONS: [(&str, &str); 5] = [
         "GetDebugId",
         "RBX::Reflection::BoundFuncDesc<RBX::Instance, std::string (int), false, 1>",
     ),
+    ("GetAsync", GET),
+    ("GetAsyncFullUrl", GET),
+    ("PostAsync", POST),
+    ("PostAsyncFullUrl", POST),
     (
-        "GetDocumentationUrl",
-        "RBX::Reflection::BoundFuncDesc<RBX::HttpRbxApiService, std::string (std::string), false, 1>",
+        "HttpPostAsync",
+        "RBX::Reflection::BoundYieldFuncDesc<RBX::DataModel, std::string (std::string, std::string, std::string, RBX::HttpRequestType), true, std::string, 4>",
+    ),
+    (
+        "PublishAs",
+        "RBX::Reflection::BoundFuncDesc<RBX::StudioPublishService, void (long long, long long, long long, bool, RBX::Reflection::Variant, bool, bool), false, 7>",
     ),
     (
         "SetEnabled",
@@ -130,6 +147,7 @@ impl Build {
             text: OnceLock::new(),
             mesh_wait: OnceLock::new(),
             settings_wait: OnceLock::new(),
+            post: OnceLock::new(),
             saves: OnceLock::new(),
             members: OnceLock::new(),
             properties: Mutex::default(),
@@ -207,6 +225,19 @@ impl Build {
             settings_wait::settings_wait(&self.image).map(|call| vec![call])
         })
     }
+    /// How `DataModel.HttpPostAsync` posts, whose descriptor names no other
+    /// function than the one behind it.
+    pub fn post(&self) -> Result<requests::Post> {
+        kept(&self.post, || {
+            let name = "HttpPostAsync";
+            let member = self.member("RBX::DataModel", name)?;
+            self.expected(name, &member)?;
+            let words = (member.descriptor..member.descriptor + 0x100).step_by(8);
+            let words = words.filter_map(|at| member.word(&self.image, at));
+            let function = one(words.filter(|word| self.image.is_code(*word)), name)?;
+            requests::post(&self.image, function)
+        })
+    }
     pub fn saves(&self) -> Result<saves::Saves> {
         kept(&self.saves, || saves::saves(&self.image))
     }
@@ -255,18 +286,25 @@ impl Build {
                 )
             }
             NativeOperation::FunctionCalls => {
-                let name = "GetDocumentationUrl";
-                if self.image.strings(name).is_empty() {
-                    return Err(Unjudged::Unsupported(
-                        "This Studio has only functions that answer later, which Renium does not call on macOS",
-                    )
-                    .into());
+                let mut found = serde_json::Map::new();
+                let post = self.post()?;
+                let mut functions = post.functions.to_vec();
+                for name in [
+                    "GetAsync",
+                    "GetAsyncFullUrl",
+                    "PostAsync",
+                    "PostAsyncFullUrl",
+                ] {
+                    let call = self.call(name, &*member("RBX::HttpRbxApiService", name)?)?;
+                    functions.push(call.function);
+                    let call =
+                        json!({"functionRva": rva(call.function), "descriptorField": call.field});
+                    found.insert(name.into(), call);
                 }
-                let call = self.call(name, &*member("RBX::HttpRbxApiService", name)?)?;
-                (
-                    json!({"function": name, "address": rva(call.function), "descriptorField": call.field}),
-                    vec![call.function],
-                )
+                let [construct, send, destroy, view] = post.functions.map(rva);
+                let post = json!({"constructorRva": construct, "postRva": send, "destructorRva": destroy, "viewRva": view, "responseOffset": post.response});
+                found.insert("HttpPostAsync".into(), post);
+                (found.into(), functions)
             }
             NativeOperation::History => {
                 let finish = member("RBX::ChangeHistoryService", "FinishRecording")?;
@@ -317,6 +355,14 @@ impl Build {
                 (
                     json!({"calls": sites.into_iter().map(rva).collect::<Vec<_>>()}),
                     Vec::new(),
+                )
+            }
+            NativeOperation::PublishAs => {
+                let member = member("RBX::StudioPublishService", "PublishAs")?;
+                let call = self.publish_as(&member)?.0;
+                (
+                    json!({"functionRva": rva(call.function), "descriptorField": call.field}),
+                    vec![call.function],
                 )
             }
             NativeOperation::PackageNotices => {
@@ -1011,8 +1057,7 @@ impl Build {
         })
     }
 
-    /// The member function one of the reflected `FUNCTIONS` calls.
-    pub fn call(&self, name: &str, member: &Member) -> Result<Bound> {
+    fn expected(&self, name: &str, member: &Member) -> Result<()> {
         let expected = FUNCTIONS
             .iter()
             .find(|function| function.0 == name)
@@ -1024,7 +1069,28 @@ impl Build {
             same_function(&kind, expected.1),
             "Unsupported native function signature: {kind}"
         );
+        Ok(())
+    }
+
+    /// The member function one of the reflected `FUNCTIONS` calls.
+    pub fn call(&self, name: &str, member: &Member) -> Result<Bound> {
+        self.expected(name, member)?;
         bound(&self.image, member)
+    }
+
+    /// `PublishAs` and the empty value it has for the fifth of its arguments,
+    /// of which the last three may be left out.
+    pub fn publish_as(&self, member: &Member) -> Result<(Bound, u64)> {
+        let call = self.call("PublishAs", member)?;
+        let defaults = member.descriptor + call.field + 16;
+        let defaults = [0, 1, 2, 3, 4, 5, 6]
+            .map(|index| member.word(&self.image, defaults + index * 8).unwrap_or(0));
+        let [required @ .., none, retry, new_place] = defaults;
+        ensure!(
+            required == [0; 4] && ![none, retry, new_place].contains(&0),
+            "Studio's PublishAs has other optional arguments"
+        );
+        Ok((call, none))
     }
 }
 
@@ -2596,7 +2662,17 @@ mod tests {
     fn a_function_type_may_only_gain_the_error_it_raises() {
         let plain = "N3RBX10Reflection13BoundFuncDescINS_19MegaClusterInstanceEFvvELb0ELi0EEE";
         let finish = "N3RBX10Reflection13BoundFuncDescINS_20ChangeHistoryServiceEFvNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEENS_5Enums24FinishRecordingOperationENS3_8optionalINS3_10shared_ptrIKNS0_10ValueTableEEEEEELb0";
-        let get = "N3RBX10Reflection13BoundFuncDescINS_17HttpRbxApiServiceEFNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEES9_ELb0E";
+        let text = "NSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEE";
+        let yields = |rest: &str| format!("N3RBX10Reflection18BoundYieldFuncDescINS_{rest}EEE");
+        let get = yields(&format!(
+            "17HttpRbxApiServiceEF{text}S9_NS_18ThrottlingPriorityENS_15HttpRequestTypeEELb0ES9_Li3"
+        ));
+        let post = yields(&format!(
+            "17HttpRbxApiServiceEF{text}S9_S9_NS_18ThrottlingPriorityENS_5Enums19HttpContentTypeEnum15HttpContentTypeENS_15HttpRequestTypeEELb0ES9_Li5"
+        ));
+        let upload = yields(&format!(
+            "9DataModelEF{text}S9_S9_S9_NS_15HttpRequestTypeEELb1ES9_Li4"
+        ));
         for (name, kind, same) in [
             ("Clear", plain.to_owned(), true),
             (
@@ -2617,12 +2693,11 @@ mod tests {
             ("Clear", plain.replace("FvvE", "FvbE"), false),
             ("FinishRecording", format!("{finish}ELi3EEE"), true),
             ("FinishRecording", format!("{finish}ES9_Li3EEE"), true),
-            ("GetDocumentationUrl", format!("{get}Li1EEE"), true),
-            (
-                "GetDocumentationUrl",
-                get.replace("ES9_E", "ES9_iE") + "Li1EEE",
-                false,
-            ),
+            ("GetAsyncFullUrl", get.clone(), true),
+            ("PostAsyncFullUrl", post.clone(), true),
+            ("HttpPostAsync", upload, true),
+            ("GetAsyncFullUrl", post, false),
+            ("PostAsyncFullUrl", get, false),
         ] {
             let expected = FUNCTIONS
                 .iter()

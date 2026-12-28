@@ -1,10 +1,11 @@
 //! macOS reflection discovery lives in the Rust host. The in-process helper
 //! performs bounded memory copies and owns only the engine's C++ ABI calls.
 use super::super::arm64_flow::Source as _;
+use super::super::functions::FunctionInput;
 use super::super::macos_deadline;
 use super::super::{NativeOperationUnavailable, TaskContextUnavailable};
 use super::image::Member;
-use super::lookup::Build;
+use super::lookup::{Bound, Build};
 use super::*;
 use crate::studio::native::field_batch::{self, NativeFieldValue, NativePropertyPath};
 use crate::system::LockRecover;
@@ -55,6 +56,7 @@ pub(super) fn probe_operation(
         | NativeOperation::Capture
         | NativeOperation::DescriptorBinding => &["Workspace"],
         NativeOperation::FunctionCalls => &["HttpRbxApiService"],
+        NativeOperation::PublishAs => &["StudioPublishService"],
         NativeOperation::History | NativeOperation::AttributeObservation => {
             &["ChangeHistoryService"]
         }
@@ -880,17 +882,22 @@ impl NativeProperty {
         name: &str,
         arguments: &[serde_json::Value],
     ) -> Result<()> {
-        let mut input = super::super::functions::input(&self.class_name, name, arguments)?;
-        input.validate_call_contract(name)?;
+        let input = super::super::functions::input(&self.class_name, name, arguments)?;
+        let member = self.function(name)?;
+        let call = self.memory.build.call(name, &member)?;
+        self.put_call(input, &member, call)
+    }
+
+    /// A reflected function of the target.
+    fn function(&self, name: &str) -> Result<Arc<Member>> {
+        let target = read_u64(&self.parameters, 8).context("Missing function target")?;
+        self.memory.reflected(self.memory.member(target, name)?)
+    }
+
+    fn put_call(&mut self, mut input: FunctionInput, member: &Member, call: Bound) -> Result<()> {
         let memory = &self.memory;
-        let instance = read_u64(&self.parameters, 8).context("Missing function target")?;
-        let member = memory.reflected(memory.member(instance, name)?)?;
-        let call = memory
-            .build
-            .call(name, &member)
-            .context("function-signature detector")?;
         let function = memory.verified(&[call.function])?[0];
-        let table = memory.table(&member)?;
+        let table = memory.table(member)?;
         input.bytes[..8].copy_from_slice(&memory.loaded(member.descriptor).to_le_bytes());
         input.bytes[8..16].copy_from_slice(&table.to_le_bytes());
         input.bytes[16..20].copy_from_slice(&(call.field as u32).to_le_bytes());
@@ -901,10 +908,14 @@ impl NativeProperty {
 
     pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<serde_json::Value> {
         self.memory.deadline = Instant::now() + timeout.min(Duration::from_secs(30));
-        String::from_utf8(self.invoke(9)?[16..].to_vec())
-            .map(serde_json::Value::String)
-            .context("Function response is not UTF-8")
+        let answer = self.invoke(9)?;
+        let (refused, text) = answer[16..]
+            .split_first()
+            .context("Studio's function returned nothing")?;
+        let text = std::str::from_utf8(text).context("Function response is not UTF-8")?;
+        Ok(serde_json::json!({ "httpError": *refused != 0, "text": text }))
     }
+
     pub(crate) fn ensure_writable(&self) -> Result<()> {
         anyhow::ensure!(
             self.writable,
@@ -943,6 +954,9 @@ impl NativeProperty {
             .memory
             .exchange(2, &self.parameters, &self.title)
             .with_context(|| {
+                if operation == 9 {
+                    return format!("Could not call {} in {}", self.class_name, self.title);
+                }
                 let action = match operation {
                     0 => "identify",
                     1 | 3 | 4 | 10 | 11 => "read",
@@ -1103,6 +1117,75 @@ fn prepare_task_context(pid: u32, title: &str, timeout: Duration) -> Result<()> 
         "Unexpected Studio preparation response"
     );
     Ok(())
+}
+
+/// Posts `body` to a Roblox address under the login of Studio and returns the
+/// answer with whether it is an HTTP error. `declared` are the HTTP enum items
+/// the engine names.
+pub(crate) fn studio_post(
+    pid: u32,
+    title: &str,
+    (url, content_type): (&str, &str),
+    body: &[u8],
+    declared: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut input = super::super::functions::post_input(url, content_type)?;
+    input.validate_enums(declared)?;
+    let service = ["HttpRbxApiService".to_string()];
+    let timeout = Duration::from_secs(3);
+    let mut native = prepare_property(pid, title, &service, &[], "Name", timeout)?;
+    let post = native.memory.build.post()?;
+    let functions = native.memory.verified(&post.functions)?;
+    for word in functions.into_iter().chain([post.response]) {
+        input.bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    native.put_input(&input.bytes);
+    native.parameters.extend_from_slice(body);
+    native.call_function_answer(Duration::from_secs(30))
+}
+
+pub(crate) struct PreparedPublishAs {
+    pub(crate) window_title: String,
+    native: NativeProperty,
+}
+
+impl PreparedPublishAs {
+    pub(crate) fn publish(mut self) -> Result<String> {
+        self.native.call_function_answer(Duration::from_secs(15))?;
+        Ok(self.window_title)
+    }
+}
+
+pub(crate) fn prepare_publish_as(
+    pid: u32,
+    title: &str,
+    universe_id: i64,
+    place_id: i64,
+    is_publish: bool,
+) -> Result<PreparedPublishAs> {
+    super::super::probes::run(pid, title, NativeOperation::PublishAs)?;
+    let service = ["StudioPublishService".to_string()];
+    let timeout = Duration::from_secs(3);
+    let mut native = prepare_property(pid, title, &service, &[], "Name", timeout)?;
+    let member = native.function("PublishAs")?;
+    let (call, none) = native.memory.build.publish_as(&member)?;
+    let none = native.memory.read(none, 16)?;
+    let kind = read_u64(&none, 0).filter(|_| read_u64(&none, 8) == Some(0));
+    let kind = kind.context("Studio's PublishAs has another optional value")?;
+    let input = super::super::functions::publish_as_input(
+        universe_id,
+        place_id,
+        0,
+        is_publish,
+        false,
+        false,
+        kind,
+    )?;
+    native.put_call(input, &member, call)?;
+    Ok(PreparedPublishAs {
+        window_title: title.to_owned(),
+        native,
+    })
 }
 
 pub(crate) fn prepare_property(

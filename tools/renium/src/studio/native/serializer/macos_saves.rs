@@ -2,7 +2,7 @@
 //! gets its options, and the checks that keep an unpublished place from its
 //! saved data. The processes of a test take both over from their editor.
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use super::super::arm64_flow::{
     Flow, Outcome, Root, Source, Value, branch_target, conditional_target, traps,
