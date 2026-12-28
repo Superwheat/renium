@@ -1734,6 +1734,7 @@ mod tests {
             r#"{"name":"lib","tree":{"$path":"src"}}"#,
         )?;
         put("Packages/_Index/a_lib@1.0.0/lib/src/init.lua", "return {}")?;
+        put("src/init.meta.json", r#"{"ignoreUnknownInstances":true}"#)?;
         put("src/One.luau", "return 1")?;
         let mapped = || -> Result<String> {
             let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
