@@ -24,6 +24,7 @@ pub(crate) mod luau_names;
 pub(crate) mod luau_outline;
 mod luau_statements;
 pub(crate) mod luau_types;
+mod luau_words;
 pub(crate) mod places;
 pub(crate) mod presence;
 pub(crate) mod property_access;
@@ -213,7 +214,15 @@ impl Failure {
         self.0.d = Some(detail);
         self
     }
+
+    /// Of a daemon that ends for another one and did nothing of the request.
+    pub fn handed_over() -> Self {
+        let message = "The Renium daemon is being replaced. Run the command again";
+        Self::new(HANDED_OVER, message, true, "retry")
+    }
 }
+
+const HANDED_OVER: &str = "handed_over";
 
 #[derive(Serialize, Deserialize)]
 pub struct Response {
@@ -270,8 +279,23 @@ impl Response {
         }
     }
 
+    /// A notice that is told after the answer.
+    pub fn last_notice(id: u64, text: &str) -> Self {
+        let mut notice = Self::notice(id, text);
+        notice.r = Some(json!({ "notice": text, "last": true }));
+        notice
+    }
+
+    pub fn is_last_notice(&self) -> bool {
+        self.r.as_ref().is_some_and(|notice| notice["last"] == true)
+    }
+
     pub fn is_notice(&self) -> bool {
         self.ok == 2
+    }
+
+    pub fn handed_over(&self) -> bool {
+        self.e.as_ref().is_some_and(|error| error.c == HANDED_OVER)
     }
 
     pub fn notice_text(&self) -> Option<&str> {

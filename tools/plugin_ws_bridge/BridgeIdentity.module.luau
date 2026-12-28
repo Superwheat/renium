@@ -266,6 +266,30 @@ function BridgeIdentity.getCachedRefPathParts(state, instance)
 	return segments, ordinals
 end
 
+-- Whether one of the `outside` instances, which a kept `state` refers to,
+-- stands elsewhere now than the state says; it then has the paths of now.
+function BridgeIdentity.followMovedPaths(state, outside: { [Instance]: boolean }): boolean
+	local now, moved = BridgeIdentity.newPathSnapshot(), false
+	for instance in pairs(outside) do
+		local segments, ordinals = BridgeIdentity.getCachedRefPathParts(now, instance)
+		local heldSegments = state.pathSegmentsByInstance[instance]
+		local heldOrdinals = state.pathOrdinalsByInstance[instance]
+		local same = segments == nil and heldSegments == nil
+		if segments ~= nil and heldSegments ~= nil and #segments == #heldSegments then
+			same = true
+			for index, segment in ipairs(segments) do
+				same = same and heldSegments[index] == segment and heldOrdinals[index] == ordinals[index]
+			end
+		end
+		moved = moved or not same
+	end
+	if moved then
+		state.pathSegmentsByInstance = now.pathSegmentsByInstance
+		state.pathOrdinalsByInstance = now.pathOrdinalsByInstance
+	end
+	return moved
+end
+
 -- Whether an instance and those above it have the names of a path.
 function BridgeIdentity.hasPathNames(instance: Instance?, pathSegments: { any }): boolean
 	for index = #pathSegments, 2, -1 do

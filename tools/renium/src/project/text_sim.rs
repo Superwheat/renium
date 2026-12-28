@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::paths::build_editor_instance_paths;
 
 pub(super) fn settings_doc_to_text_slow(document: &SettingsBytecode) -> String {
     let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
@@ -19,8 +20,7 @@ pub(super) fn settings_doc_to_text_slow(document: &SettingsBytecode) -> String {
         .find(|instance| instance.parent_index.is_none())
         .map(|instance| instance.name.as_str())
         .unwrap_or_default();
-    let (path_segments_by_index, path_ordinals_by_index) =
-        build_editor_instance_path_parts(document, service);
+    let paths = build_editor_instance_paths(document, service);
     let canonical_settings_ids_by_index = document
         .instances
         .iter()
@@ -52,7 +52,7 @@ pub(super) fn settings_doc_to_text_slow(document: &SettingsBytecode) -> String {
         let mut property_record = instance.properties.clone();
         stabilize_reference_output(
             document,
-            path_of_parts(&path_segments_by_index, &path_ordinals_by_index),
+            |index| paths[index].clone(),
             &canonical_settings_ids_by_index,
             &mut property_record,
         );
@@ -76,7 +76,7 @@ pub(super) fn settings_doc_to_text_slow(document: &SettingsBytecode) -> String {
         let mut attribute_record = instance.attributes.clone();
         stabilize_reference_output(
             document,
-            path_of_parts(&path_segments_by_index, &path_ordinals_by_index),
+            |index| paths[index].clone(),
             &canonical_settings_ids_by_index,
             &mut attribute_record,
         );

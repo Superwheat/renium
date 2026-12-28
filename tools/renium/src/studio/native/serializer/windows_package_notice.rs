@@ -88,6 +88,21 @@ fn remembered(
     }
     answer
 }
+
+/// Removes what Studios that have ended left here. Their number stands in the
+/// names, and Wine reads the whole folder for every new name.
+fn forget_ended(directory: &Path, runs: impl Fn(u32) -> bool) {
+    let mut running = HashMap::new();
+    for file in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let pid =
+            (name.to_str()).and_then(|name| name.split('-').find_map(|part| part.parse().ok()));
+        if pid.is_some_and(|pid| !*running.entry(pid).or_insert_with(|| runs(pid))) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
 fn reserve(path: &Path) -> Result<bool> {
     use std::io::Write;
     match fs::OpenOptions::new()
@@ -173,7 +188,15 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
                 && (super::super::host::serves()
                     || crate::studio::bridge::package_notice_connected(pid))
         },
-        move || remembered(&path, |read_only| enable(pid, &path, read_only)),
+        move || {
+            let answer = remembered(&path, |read_only| enable(pid, &path, read_only));
+            let runs = |pid| crate::app::update::process_start_identity(pid).is_some();
+            if let Some(directory) = path.parent() {
+                forget_ended(directory, runs);
+                forget_ended(&directory.join("answers"), runs);
+            }
+            answer
+        },
     )?;
     Ok(())
 }
@@ -238,6 +261,31 @@ mod tests {
             path.with_extension("lock"),
         ] {
             fs::remove_file(file)?;
+        }
+        fs::remove_dir(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_what_ended_studios_left_goes() -> Result<()> {
+        let directory = crate::tests::support::temp_dir("package-ended");
+        fs::create_dir_all(&directory)?;
+        let kept = [
+            "package-flag-by-name-7-900.json",
+            "package-flag-by-name-7-900.lock",
+            "attributes-7-00000000000000000000000000000008.tmp",
+            "renium-studio-helper-00000000000000ff.dll",
+        ];
+        let ended = [
+            "package-flag-by-name-8-7.submitted",
+            "attributes-8-00000000000000000000000000000007.tmp",
+        ];
+        for name in kept.iter().chain(&ended) {
+            fs::write(directory.join(name), b"")?;
+        }
+        forget_ended(&directory, |pid| pid == 7);
+        for name in kept {
+            fs::remove_file(directory.join(name))?;
         }
         fs::remove_dir(directory)?;
         Ok(())

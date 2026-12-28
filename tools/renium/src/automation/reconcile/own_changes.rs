@@ -21,8 +21,8 @@ pub(super) fn own_changes(
     [files, compared]: [&ProjectSnapshot; 2],
     merged: &ProjectSnapshot,
     (own, left): (&HashSet<PathBuf>, &LeftAlone),
-) -> Result<BTreeMap<PathBuf, String>> {
-    let mut changes = BTreeMap::new();
+) -> Result<PathMap<String>> {
+    let mut changes = PathMap::new();
     for path in own {
         let files = [compared, files][usize::from(left.new.contains(path))];
         let sides = [files, merged].map(|side| side.entries.get(path));
@@ -38,7 +38,7 @@ pub(super) fn untold_changes(
     context: &BoundContext,
     bridge: &BridgeServer,
     (paths, all): (&[PathBuf], bool),
-    now: &BTreeMap<PathBuf, String>,
+    now: &PathMap<String>,
 ) -> Result<Option<String>> {
     let told = tell_instead(&synced_files(context, bridge)?.path, paths, now)?;
     let new = (now.iter())
@@ -96,19 +96,19 @@ fn message(
 
 /// Forgets what pushes told under the `paths` that a pull took.
 pub(crate) fn forget_told_changes(synced: &Path, paths: &[PathBuf]) -> Result<()> {
-    tell_instead(synced, paths, &BTreeMap::new()).map(drop)
+    tell_instead(synced, paths, &PathMap::new()).map(drop)
 }
 
 /// Has `now` be the changes told under `paths`, and gives all told before.
 fn tell_instead(
     synced: &Path,
     paths: &[PathBuf],
-    now: &BTreeMap<PathBuf, String>,
-) -> Result<BTreeMap<PathBuf, String>> {
+    now: &PathMap<String>,
+) -> Result<PathMap<String>> {
     let path = synced.with_extension("told");
     let told = fs::read(&path).ok();
     let told = told
-        .and_then(|told| rmp_serde::from_slice::<BTreeMap<PathBuf, String>>(&told).ok())
+        .and_then(|told| rmp_serde::from_slice::<PathMap<String>>(&told).ok())
         .unwrap_or_default();
     let paths = ScopeSet::new(paths);
     let mut all = told.clone();
@@ -135,7 +135,7 @@ fn told_by(
         let SnapshotEntry::File(text) = entry else {
             return Ok(Some(String::new()));
         };
-        return Ok(Some(sha256_hex(text)));
+        return Ok(Some(text.sha256().to_owned()));
     }
     if files.is_none() && is_told_by_files(&settings_document(merged)?, path, has_file)? {
         return Ok(None);
@@ -262,7 +262,7 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             version: SETTINGS_BINARY_VERSION,
             instances,
         };
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
     };
     let icon = json!({ "_type": "Content", "value": "" });
     let hull = |fidelity: u8| {
@@ -323,7 +323,7 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             version: SETTINGS_BINARY_VERSION,
             instances,
         };
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
     };
     let sides = [1, 2].map(under);
     for (studio, differs) in [(0, false), (1, true)] {
@@ -347,13 +347,13 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
     let [lighting, workspace] = ["Lighting", "Workspace"].map(PathBuf::from);
     let of = |paths: &[&PathBuf]| {
         let changes = paths.iter().map(|path| ((*path).clone(), "changed".into()));
-        changes.collect::<BTreeMap<PathBuf, String>>()
+        changes.collect::<PathMap<String>>()
     };
     let one = std::slice::from_ref(&workspace);
     let every = [lighting.clone(), workspace.clone()];
     tell_instead(&state, &every, &of(&[&lighting])).unwrap();
     tell_instead(&state, one, &of(&[&workspace])).unwrap();
     forget_told_changes(&state, one).unwrap();
-    let told = tell_instead(&state, &[], &BTreeMap::new()).unwrap();
+    let told = tell_instead(&state, &[], &PathMap::new()).unwrap();
     assert_eq!(told, of(&[&lighting]));
 }

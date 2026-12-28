@@ -14,6 +14,9 @@ local HELD = 4
 -- run is over by then.
 local PASSING = 0.3
 local MOST_MARKERS = 6
+-- Who walked could have come this far, in studs, and came no further than that.
+local WALKED = 8
+local STAYED = 2
 local FIGURES = 8
 local FIGURE_NAME = "ReniumMotion"
 local PART = "ReniumPart"
@@ -299,10 +302,31 @@ local function isCut(step, last): boolean
 	return step.studs > math.max(3, 6 * last.studs) or step.degrees > math.max(20, 6 * last.degrees)
 end
 
+-- How many degrees a view that stood still before the frames from `first` to
+-- `last` is off once it stands still again soon after them.
+local function leftTurned(frames, first: number, last: number, cuts): number
+	local function rests(number: number): boolean
+		local before, after = frames[number - 1], frames[number + 1]
+		return before ~= nil and after ~= nil and turn(before.place, after.place) < 0.1
+	end
+	if not rests(first - 1) then
+		return 0
+	end
+	for number = last + 1, #frames - 1 do
+		if cuts[number] or frames[number].t - frames[last].t > 1 then
+			return 0
+		elseif rests(number) then
+			return (turn(frames[first - 1].place, frames[number].place))
+		end
+	end
+	return 0
+end
+
 -- When and how far a camera shakes: it turns back again and again within
--- moments, as no path and no player moves it.
-local function shakes(frames)
-	local runs, run, ways, since = {}, nil, {}, {}
+-- moments, as no path and no player moves it. Tells `say` where the view does
+-- not come back after it.
+local function shakes(frames, say)
+	local runs, run, ways, since, cuts = {}, nil, {}, {}, {}
 	local last = nil
 	for number = 2, #frames do
 		local here, there = frames[number - 1].place, frames[number].place
@@ -312,6 +336,7 @@ local function shakes(frames)
 		last = moved
 		if cut then
 			run, ways, since = nil, {}, {}
+			cuts[number] = true
 			continue
 		end
 		for way, step in { gone.X, gone.Y, gone.Z, spin.X * 20, spin.Y * 20, spin.Z * 20 } do
@@ -343,6 +368,10 @@ local function shakes(frames)
 		end
 		if one.backs > 2 and (studs > 0.05 or degrees > 0.2) then
 			table.insert(told, string.format("%.2f to %.2f s, by up to %.1f studs and %.1f degrees", from.t, to.t, studs, degrees))
+			local left = leftTurned(frames, one.first, one.last, cuts)
+			if left > 2 then
+				say(80, string.format("the view stays turned by %.0f degrees after the shake that ends at %.2f s", left, to.t))
+			end
 		end
 	end
 	return if #told > 0 then told else nil
@@ -421,7 +450,7 @@ function BridgeMotion.camera(frames, say)
 	if holds > 5 then
 		say(72, `the camera stands still in {holds} single frames of a move, which stutters; set it in RunService:BindToRenderStep`)
 	end
-	return if #spans > 0 then spans else nil, shakes(frames)
+	return if #spans > 0 then spans else nil, shakes(frames, say)
 end
 
 -- Who the camera `follows` in the frames, when that changed or is `astray`.
@@ -539,6 +568,35 @@ function BridgeMotion.create(context)
 		local lines, name = {}, target and `{api.nameOf(target)}: ` or ""
 		return lines, function(weight, text, other)
 			table.insert(lines, { w = weight, t = name .. if other then string.format(text, api.nameOf(other)) else text })
+		end
+	end
+
+	-- Follows this client's player, and gives where it walked on the spot.
+	local function strides()
+		local halts, last = {}, nil
+		return halts, function(t: number)
+			local character = Players.LocalPlayer and Players.LocalPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = humanoid and humanoid.RootPart
+			local way = if root and not humanoid.Sit then humanoid.MoveDirection else Vector3.zero
+			if way.Magnitude < 0.1 then
+				last = nil
+			elseif last == nil or ((root.Position - last.at) * LEVEL).Magnitude > STAYED then
+				last = { at = root.Position, from = t, to = t }
+			else
+				last.to = t
+				if not last.told and (t - last.from) * humanoid.WalkSpeed > WALKED then
+					last.told = true
+					local solid = RaycastParams.new()
+					solid.RespectCanCollide = true
+					solid:AddToFilter(character)
+					for _, height in { 0, -1.5 } do
+						local ahead = workspace:Raycast(root.Position + Vector3.yAxis * height, way.Unit * 5, solid)
+						last.by = last.by or ahead and ahead.Instance
+					end
+					table.insert(halts, last)
+				end
+			end
 		end
 	end
 
@@ -875,6 +933,7 @@ function BridgeMotion.create(context)
 		end
 		local camera = workspace.CurrentCamera
 		local clock, frames, played = 0, {}, {}
+		local halts, stride = strides()
 		local params = RaycastParams.new()
 		params.IgnoreWater = true
 		params.RespectCanCollide = rig ~= nil
@@ -925,6 +984,7 @@ function BridgeMotion.create(context)
 					run.to, run.weight, run.length, run.speed = t, math.max(run.weight, track.WeightCurrent), track.Length, track.Speed
 				end
 			elseif target == nil then
+				stride(t)
 				local place, before = camera.CFrame, frames[#frames]
 				local scripted, through = camera.CameraType == Enum.CameraType.Scriptable, nil
 				local way = if before then place.Position - before.place.Position else Vector3.zero
@@ -955,6 +1015,12 @@ function BridgeMotion.create(context)
 			if #kept >= 5 and rig == nil then
 				facts.shots, facts.shake = BridgeMotion.camera(kept, say)
 				facts.follows = followings(kept, say)
+				for _, halt in halts do
+					local began, ended = math.max(halt.from - start, 0), math.min(halt.to - start, seconds)
+					if ended - began > 0.5 then
+						say(84, `the player walked on the spot {during(began, ended)}{if halt.by then ", against %s" else ""}`, halt.by)
+					end
+				end
 			end
 			if #kept < 5 or rig == nil then
 				return lines, if next(facts) then facts else nil

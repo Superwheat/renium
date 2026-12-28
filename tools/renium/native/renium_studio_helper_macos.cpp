@@ -45,6 +45,7 @@
 #include <utility>
 #include <vector>
 #include "renium_code_patch_macos.h"
+#include "renium_mesh_wait_macos.h"
 #include "renium_studio_history.h"
 #include "renium_studio_terrain.h"
 #include "renium_task_context_macos.h"
@@ -52,11 +53,15 @@
 
 extern "C" bool ReniumArmLaunchGuard();
 extern "C" bool ReniumLaunchGuardInstalled();
+extern "C" bool ReniumFindPanels();
+extern "C" void ReniumHoldPanels();
+extern "C" void ReniumReleasePanelsAfter(int connection);
 void ReniumFilm(const std::string& name, double fps, int host);
 extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioAction(const std::string&, std::vector<unsigned char>&);
+void ReniumStudioPluginsRequest(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
 extern "C" bool ReniumSignInKept();
@@ -1922,14 +1927,15 @@ static Response PropertyTransport(
             return response;
         }
         const auto instance = reinterpret_cast<std::uintptr_t>(model) + layout.instanceOffset;
+        // The place found goes by its file, its window or its own name, which a
+        // save can change for a while. The answer needs where names are kept.
         std::string name;
-        const auto names = ExpectedDataModelNames(title);
+        ReadExpectedInstanceName(instance, ExpectedDataModelNames(title), name);
         std::uintptr_t owner = 0;
-        if (!ReadExpectedInstanceName(instance, names, name) ||
-            std::find(names.begin(), names.end(), name) == names.end() ||
+        if (!CachedInstanceNameOffset.load(std::memory_order_relaxed) ||
             !ReadValue(instance + 16, owner) || !LikelyPointer(owner))
         {
-            SetError(response, "Reflection target does not match the selected Studio place");
+            SetError(response, "The selected Studio place is being closed or opened");
             return response;
         }
         const std::uint64_t context[] = {
@@ -1982,6 +1988,11 @@ static Response PropertyTransport(
     else if (request.reserved == 15)
     {
         try { ReniumStudioAction(payload, output); }
+        catch (const std::exception& error) { SetError(response, error.what()); return response; }
+    }
+    else if (request.reserved == 16)
+    {
+        try { ReniumStudioPluginsRequest(payload, output); }
         catch (const std::exception& error) { SetError(response, error.what()); return response; }
     }
     else if (request.reserved == 1 && payload.size() == 12)
@@ -2334,7 +2345,7 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        request.command < 1 || request.command == 2 || request.command > 10 ||
+        request.command < 1 || request.command == 2 || request.command > 11 ||
         (request.command < 4 && request.pathLength == 0) ||
         request.pathLength >= (request.command == 3 ? renium_terrain::MostInput + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
@@ -2370,8 +2381,21 @@ static bool HandleClient(int client)
     {
         // No Studio engine calls or global application changes: arm this
         // process's AppKit guard before it starts its own test processes.
-        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 2)
+        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 4)
             SetError(response, "invalid background launch request");
+        else if (request.reserved == 4)
+        {
+            ReniumHoldPanels();
+            response.status = 0;
+            WriteExact(client, &response, sizeof(response));
+            ReniumReleasePanelsAfter(client);
+            return true;
+        }
+        else if (request.reserved == 3)
+        {
+            if (ReniumFindPanels()) response.status = 0;
+            else SetError(response, "Studio's panels are not where its lookup found them");
+        }
         else if (request.reserved == 2 ? ReniumSignInKept() : request.reserved == 1 ? ReniumLaunchGuardInstalled() : ReniumArmLaunchGuard())
             response.status = 0;
         else
@@ -2496,6 +2520,31 @@ static bool HandleClient(int client)
         WriteExact(client, &response, sizeof(response));
         return false;
     }
+    if (request.command == 11)
+    {
+        // The path holds from where to where the function goes that does a test's tasks.
+        std::intptr_t slide = 0;
+        const auto header = MainStudioImage(slide);
+        std::uintptr_t call = 0;
+        std::string error;
+        std::uint64_t ends[2]{};
+        if (request.titleLength != 0 || request.reserved != 0 || path.size() != sizeof(ends) || !header)
+            SetError(response, "invalid mesh request");
+        else if (!ResolveImageText(header, slide, request, request.executeRva, call, error))
+            SetError(response, error);
+        else
+        {
+            std::memcpy(ends, path.data(), sizeof(ends));
+            const auto image = reinterpret_cast<const char*>(call - request.executeRva);
+            if (renium_mesh_wait::install(header, call, call - request.executeRva + request.factoryRva,
+                    {image + ends[0], image + ends[1]}, error))
+                response.status = 0;
+            else
+                SetError(response, error);
+        }
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
     if (request.command == 1 && path.front() != '/')
     {
         SetError(response, "serializer output path must be absolute");
@@ -2546,11 +2595,19 @@ static void* RunServer(void*)
         return nullptr;
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    std::snprintf(
+    const char* folder = getenv("RENIUM_NATIVE_DIR");
+    const int length = std::snprintf(
         SocketPath,
         sizeof(SocketPath),
-        "/tmp/renium-studio-%d.sock",
+        "%s/renium-studio-%d.sock",
+        folder ? folder : "/tmp",
         static_cast<int>(getpid()));
+    if (length >= static_cast<int>(sizeof(SocketPath)))
+    {
+        SocketPath[0] = '\0';
+        close(server);
+        return nullptr;
+    }
     std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", SocketPath);
     unlink(SocketPath);
     if (bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
@@ -2595,9 +2652,14 @@ static void* RunServer(void*)
 #ifndef RENIUM_NATIVE_HELPER_TEST
 __attribute__((constructor)) static void StartReniumHelper()
 {
-    unsetenv("DYLD_INSERT_LIBRARIES");
-    ReniumInitializeLaunchGuard();
-    ReniumKeepSignIn();
+    // The program that keeps a Studio without a window in this folder starts
+    // its processes and signs them in.
+    if (!getenv("RENIUM_NATIVE_DIR"))
+    {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+        ReniumInitializeLaunchGuard();
+        ReniumKeepSignIn();
+    }
     pthread_t thread;
     if (pthread_create(&thread, nullptr, RunServer, nullptr) == 0)
         pthread_detach(thread);

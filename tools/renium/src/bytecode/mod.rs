@@ -33,7 +33,7 @@ pub(crate) mod value_text;
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
-use crate::automation::reconcile::{InLine, follow_moves_offline};
+use crate::automation::reconcile::{InLine, locked_in_line};
 use crate::automation::requires::{note_requires, placed_path};
 use crate::automation::tools::{has_script_extension, script_named};
 use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
@@ -62,9 +62,8 @@ use crate::cli::{
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    FileMove, ServiceScripts, StorePaths, build_editor_instance_paths,
-    build_editor_source_paths_by_index, build_editor_source_paths_by_index_with_children,
-    name_without_file_ending, script_file_names,
+    FileMove, ServiceScripts, StorePaths, StoreScripts, build_editor_instance_paths,
+    build_editor_source_paths_by_index, name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
@@ -100,6 +99,7 @@ use crate::system::files::{
     local_state_of, path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
+use crate::system::listing::{ListedOnce, Listing, list_again, read_again};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -342,8 +342,15 @@ fn canonical_stored_property_name(
 /// Script its RunContext, which names its source file. It holds the scripts
 /// that have files now, whatever tool made, renamed or removed those.
 pub(crate) fn read_store(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
-    let (document, rows, _) = with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)?;
+    let (document, rows, _) = read_placed_store(path)?;
     Ok((document, rows))
+}
+
+/// A store as `read_store` reads it, with what its script files say.
+type PlacedStore = (SettingsBytecode, Option<RowReader>, StoreScripts);
+
+fn read_placed_store(path: &Path) -> Result<PlacedStore> {
+    with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)
 }
 
 /// `read_store` of a store that a structural edit may follow on, with what
@@ -353,8 +360,8 @@ pub(crate) fn read_store_ahead(
     path: &Path,
 ) -> Result<(SettingsBytecode, Option<RetainedPropertyColumns>)> {
     let (document, stored) = with_script_contexts(read_for_structural_edit(path)?)?;
-    Ok(match ServiceScripts::merged(path, &document)? {
-        Some((document, _)) => (document, None),
+    Ok(match ServiceScripts::merged(path, &document)?.merged {
+        Some(document) => (document, None),
         None => (document, Some(stored)),
     })
 }
@@ -374,11 +381,12 @@ pub(crate) fn read_whole_store(path: &Path) -> Result<(SettingsBytecode, Option<
 fn with_scripts_of_files(
     path: &Path,
     read: (SettingsBytecode, Option<RowReader>),
-) -> Result<StoreWithFiles> {
+) -> Result<PlacedStore> {
     let (document, rows) = with_run_contexts(read)?;
-    Ok(match ServiceScripts::merged(path, &document)? {
-        Some((document, moves)) => (document, None, moves),
-        None => (document, rows, Vec::new()),
+    let mut scripts = ServiceScripts::merged(path, &document)?;
+    Ok(match scripts.merged.take() {
+        Some(document) => (document, None, scripts),
+        None => (document, rows, scripts),
     })
 }
 
@@ -409,15 +417,16 @@ pub(crate) fn read_store_with_files(path: &Path) -> Result<StoreWithFiles> {
         true => (SettingsBytecode::read_file(path)?, None),
         false => SettingsBytecode::read_by_rows(path)?,
     };
-    with_scripts_of_files(path, read)
+    let (document, rows, scripts) = with_scripts_of_files(path, read)?;
+    Ok((document, rows, scripts.moves))
 }
 
 /// The scripts and values of a store, decoded whole, as `read_store` gives
 /// them.
 fn read_decoded_store(path: &Path) -> Result<SettingsBytecode> {
     let document = SettingsBytecode::read_file(path)?;
-    let merged = ServiceScripts::merged(path, &document)?;
-    Ok(merged.map_or(document, |(document, _)| document))
+    let merged = ServiceScripts::merged(path, &document)?.merged;
+    Ok(merged.unwrap_or(document))
 }
 
 /// What the script files are to an edit of the store of their instances.
@@ -494,7 +503,8 @@ fn with_script_contexts(
 /// The document of `ServiceScripts::merged`, with its script files moved to
 /// where it places them.
 fn placed_scripts(path: &Path, document: &SettingsBytecode) -> Result<Option<SettingsBytecode>> {
-    let Some((merged, moves)) = ServiceScripts::merged(path, document)? else {
+    let StoreScripts { merged, moves, .. } = ServiceScripts::merged(path, document)?;
+    let Some(merged) = merged else {
         return Ok(None);
     };
     if !moves.is_empty() {
@@ -575,6 +585,20 @@ struct HighLevelBytecodeContext {
     canonical_settings_ids_by_index: Vec<Option<String>>,
     source_paths_by_index: Vec<Option<PathBuf>>,
     _projection: Option<config::ProjectionStage>,
+}
+
+/// Frees a store of a large place beside what follows the command.
+impl Drop for HighLevelBytecodeContext {
+    fn drop(&mut self) {
+        let store = (
+            std::mem::take(&mut self.document),
+            self.rows.take(),
+            std::mem::take(&mut self.paths),
+            std::mem::take(&mut self.canonical_settings_ids_by_index),
+            std::mem::take(&mut self.source_paths_by_index),
+        );
+        rayon::spawn(move || drop(store));
+    }
 }
 
 impl HighLevelBytecodeContext {
@@ -683,6 +707,7 @@ fn high_level_context(
     pulls: bool,
 ) -> Result<HighLevelBytecodeContext> {
     validate_filesystem_instance_name(service, "service")?;
+    let _listed = ListedOnce::begin();
     let (project_root, src_root) = configured_project_layout(project_root, src_root)?;
     let src_root = absolutize_under(&project_root, &src_root);
     let canonical_service_dir = src_root.join(service);
@@ -692,13 +717,14 @@ fn high_level_context(
     }
     let loaded = config::try_load_project(None, Some(&project_root))?
         .filter(|loaded| absolutize_under(&loaded.root, &loaded.project.source_root) == src_root);
-    let projection = loaded.as_ref().map(config::stage_project).transpose()?;
+    let staged = |loaded| config::stage_one_service(loaded, service);
+    let projection = loaded.as_ref().map(staged).transpose()?;
     let service_dir = projection
         .as_ref()
         .map_or(canonical_service_dir, |stage| stage.root().join(service));
     let projected_settings = service_settings_path(&service_dir);
-    let (document, rows) = if projected_settings.exists() {
-        read_store(&projected_settings)
+    let (document, rows, scripts) = if projected_settings.exists() {
+        read_placed_store(&projected_settings)
             .with_context(|| format!("Failed to read {}", projected_settings.display()))?
     } else if let Some(loaded) = loaded.as_ref()
         && service_dir.is_dir()
@@ -709,7 +735,7 @@ fn high_level_context(
             &config::project_script_naming(&loaded.project),
             &[],
         )?;
-        (document, None)
+        (document, None, StoreScripts::default())
     } else if loaded.is_none() {
         return Err(config::no_project(Some(&project_root)));
     } else {
@@ -723,13 +749,13 @@ fn high_level_context(
         });
         ids.collect()
     });
-    let mut source_paths_by_index = build_editor_source_paths_by_index_with_children(
-        &document,
-        service,
-        &service_dir,
-        paths.children(&document),
-    );
+    let places = scripts.places;
+    let mut source_paths_by_index = places
+        .and_then(|places| places.of(service, &service_dir))
+        .unwrap_or_else(|| build_editor_source_paths_by_index(&document, service, &service_dir));
     if let (Some(loaded), Some(projection)) = (loaded.as_ref(), projection.as_ref()) {
+        let listing = Listing::of(&src_root);
+        let real_root = canonical_path(&src_root).unwrap_or_else(|_| src_root.clone());
         let resolve = |source: &mut Option<PathBuf>| -> Result<()> {
             let staged = source.take();
             let staged = staged
@@ -737,7 +763,10 @@ fn high_level_context(
                 .map(|path| path.strip_prefix(projection.root()));
             if let Some(Ok(relative)) = staged {
                 let path = config::staged_path_to_project_source(loaded, relative)?;
-                *source = Some(canonical_path(&path).unwrap_or(path));
+                *source = Some(match path.strip_prefix(&src_root) {
+                    Ok(below) if listing.has(&path) => real_root.join(below),
+                    _ => canonical_path(&path).unwrap_or(path),
+                });
             }
             Ok(())
         };
@@ -842,6 +871,7 @@ pub(crate) fn is_property(instance: &SettingsBytecodeInstance, name: &str) -> bo
 struct Stores<'a> {
     project: &'a ProjectSourceArgs,
     opened: BTreeMap<String, HighLevelBytecodeContext>,
+    _listed: ListedOnce,
 }
 
 impl<'a> Stores<'a> {
@@ -849,6 +879,7 @@ impl<'a> Stores<'a> {
         Self {
             project,
             opened: BTreeMap::new(),
+            _listed: ListedOnce::begin(),
         }
     }
 
@@ -1828,6 +1859,7 @@ fn prints_match_lines(args: &FindArgs, mode: OutputMode) -> bool {
 
 /// The services the project holds: in a store, as a folder, or in what its
 /// project file maps.
+/// The names of all services, for a command that reads each of them next.
 fn project_services(project: &ProjectSourceArgs) -> Result<Vec<String>> {
     let (root, src) = configured_project_layout(&project.project_root, &project.src_root)?;
     let mut services =
@@ -1842,7 +1874,10 @@ fn project_services(project: &ProjectSourceArgs) -> Result<Vec<String>> {
         Some(loaded) => {
             let mounts = loaded.project.mounts.iter();
             services.extend(mounts.filter_map(|mount| mount.target.segments().into_iter().next()));
-            services.extend(loaded.project.tree.into_keys());
+            services.extend(loaded.project.tree.keys().cloned());
+            // Those that the project composes are composed at once here, and
+            // stay for the reads, which tell what is wrong with one.
+            let _ = config::stage_to_read(&loaded, None);
         }
         None if services.is_empty() => return Err(config::no_project(Some(&root))),
         None => {}
@@ -3858,7 +3893,7 @@ struct EditedStores {
     /// The edited store, and every other of the project where it renames or
     /// moves instances.
     locked: BTreeSet<PathBuf>,
-    locks: Vec<SettingsFileLock>,
+    locks: HeldStores,
     structural: bool,
 }
 
@@ -4073,7 +4108,7 @@ fn set_store_properties(
     refusals.check_first(10)?;
     drop(assigning);
     let finished = edit.finish(applied);
-    release_settings_file_locks(locks);
+    locks.release();
     finished
 }
 
@@ -5188,7 +5223,7 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
     );
     let _lock = settings_file
         .exists()
-        .then(|| lock_existing_service_store(&settings_file))
+        .then(|| lock_existing_service_stores([settings_file.as_path()]))
         .transpose()?;
     let direct = read_bytecode_document_if_present(&settings_file, &service_hint)?;
     let target = Target::of(&args.selector)?;
@@ -5198,11 +5233,11 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
             .is_none_or(|(document, _, _)| target.find(document, &settings_file).is_err());
     let (document, service, source_paths) = if use_project {
         let service = project_service.context("Project service is missing")?;
-        let context = high_level_context(Path::new("."), Path::new("src"), service, true)?;
+        let mut context = high_level_context(Path::new("."), Path::new("src"), service, true)?;
         (
-            context.document,
-            context.service,
-            Some(context.source_paths_by_index),
+            std::mem::take(&mut context.document),
+            std::mem::take(&mut context.service),
+            Some(std::mem::take(&mut context.source_paths_by_index)),
         )
     } else {
         let (document, service, _) =
@@ -5711,6 +5746,9 @@ impl FolderSpellings {
             let service_dir = crate::project::storage::source_directory(store);
             crate::bytecode::edit::prune_removed_source_dirs(&service_dir, removals);
         }
+        if !removals.is_empty() {
+            list_again();
+        }
         Ok(())
     }
 
@@ -5720,6 +5758,7 @@ impl FolderSpellings {
         let Err(error) = written else {
             return Ok(());
         };
+        list_again();
         let mut failed = Vec::new();
         for (folder, held, respelled) in self.0.values().rev() {
             if *respelled && let Err(rename) = fs::rename(folder, folder.with_file_name(held)) {
@@ -5977,6 +6016,8 @@ fn write_file_mutations(
         .iter()
         .map(|path| read_file_if_present(path))
         .collect::<io::Result<Vec<_>>>()?;
+    let in_place =
+        removals.is_empty() && case_moves.is_empty() && originals.iter().all(Option::is_some);
     let kept = kept_removals(writes, &paths, &originals);
     let removed = removals
         .iter()
@@ -6065,6 +6106,10 @@ fn write_file_mutations(
         }
         Ok(())
     })();
+    match in_place {
+        true => read_again(),
+        false => list_again(),
+    }
     let Err(error) = apply else {
         if let Some(in_line) = in_line {
             in_line.after_write(writes.keys().chain(removals));
@@ -6146,12 +6191,32 @@ impl Drop for SettingsFileLock {
     }
 }
 
-/// Releases `locks` all at once: each is a file of its own to delete, and
-/// a delete waits on the disk.
-pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
-    use rayon::prelude::*;
-    let _span = crate::app::profile::span("store locks released");
-    locks.into_par_iter().for_each(drop);
+/// The locks of the stores an edit reads and writes. While it holds them it
+/// lists each folder of the project once.
+pub(super) struct HeldStores {
+    locks: Vec<SettingsFileLock>,
+    _listed: ListedOnce,
+}
+
+impl HeldStores {
+    pub(super) fn lock<'a>(settings_files: impl IntoIterator<Item = &'a Path>) -> Result<Self> {
+        let _span = crate::app::profile::span("store locks");
+        let locks = acquire_settings_file_locks(settings_files)?;
+        // Another command may have moved files until it gave the locks back.
+        list_again();
+        Ok(Self {
+            locks,
+            _listed: ListedOnce::begin(),
+        })
+    }
+
+    /// Releases the locks all at once: each is a file of its own to delete,
+    /// and a delete waits on the disk.
+    pub(super) fn release(self) {
+        use rayon::prelude::*;
+        let _span = crate::app::profile::span("store locks released");
+        self.locks.into_par_iter().for_each(drop);
+    }
 }
 
 /// Brings in a missing service store before a command reads or edits it, so
@@ -6184,6 +6249,7 @@ fn pull_missing_service_store(settings_file: &Path) -> Result<()> {
             place.display()
         );
     }
+    list_again();
     Ok(())
 }
 
@@ -6271,25 +6337,20 @@ pub(crate) fn remove_unused_stores() {
 pub(super) fn lock_or_create_service_store(
     settings_file: &Path,
     service_hint: &str,
-) -> Result<SettingsFileLock> {
+) -> Result<HeldStores> {
     pull_missing_service_store(settings_file)?;
-    follow_moves_offline(settings_file)?;
     let service = service_hint.trim();
     let is_service = crate::project::storage::names_above(settings_file).is_empty();
     if is_service && !service.is_empty() && !settings_file.exists() {
         check_service(service)?;
     }
-    let lock = acquire_settings_file_lock(settings_file)?;
+    let held = locked_in_line(settings_file, || HeldStores::lock([settings_file]))?;
     if is_gone(settings_file) {
         make_store(settings_file, service)
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
+        list_again();
     }
-    Ok(lock)
-}
-
-pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<SettingsFileLock> {
-    let mut locks = lock_existing_service_stores([settings_file])?;
-    locks.pop().context("A store has a lock")
+    Ok(held)
 }
 
 /// Gets a service the store its instances are changed in: Studio's, or a new
@@ -6309,18 +6370,17 @@ pub(crate) fn find_service_store(settings_file: &Path) -> Result<()> {
     Err(missing_service_store_error(settings_file))
 }
 
-/// `lock_existing_service_store` for several stores at once, locked in the
+/// Locks stores that are there (`find_service_store`) for an edit, in the
 /// order `acquire_settings_file_locks` gives them.
 pub(super) fn lock_existing_service_stores<'a>(
     settings_files: impl IntoIterator<Item = &'a Path>,
-) -> Result<Vec<SettingsFileLock>> {
-    let _span = crate::app::profile::span("store locks");
+) -> Result<HeldStores> {
     let settings_files = settings_files.into_iter().collect::<Vec<_>>();
     for settings_file in &settings_files {
         find_service_store(settings_file)?;
     }
-    (settings_files.first()).map_or(Ok(()), |file| follow_moves_offline(file))?;
-    acquire_settings_file_locks(settings_files)
+    let lock = || HeldStores::lock(settings_files.iter().copied());
+    (settings_files.first()).map_or_else(lock, |file| locked_in_line(file, lock))
 }
 
 /// Where a store's lock stands in the order every command takes store locks

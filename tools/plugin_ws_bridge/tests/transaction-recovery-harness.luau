@@ -216,8 +216,13 @@ return BridgeEditorSync
 		beginNativeImportObservations = function() end,
 	}
 	h.gate = gate(h)
+	h.ctx.leases = loadModule("BridgeConnection").createRequestLeases()
 	h.api = module.create(h.ctx)
-	local withLease = h.api.withRequestLease
+	local withLease, endSessions = h.ctx.leases.with, h.api.cancelRequestLease
+	h.api.cancelRequestLease = function(leaseId)
+		h.ctx.leases.cancel(leaseId)
+		endSessions(leaseId)
+	end
 	h.api.withRequestLease = function(...)
 		local args = table.pack(...)
 		return h.gate.call(function() return withLease(table.unpack(args, 1, args.n)) end)

@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
+#include <mutex>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thread>
@@ -25,12 +26,15 @@ struct Player
 
 constexpr const char* kServer = "RENIUM_EARLY_PLAYER";
 static std::vector<Player> players;
+// The server gets further on one thread and launches players on another.
+static std::recursive_mutex playersTurn;
 static std::atomic<char> reached = kLaunched;
 
 static bool tell(const Player& player, Stage stage) { return write(player.server, &stage, 1) == 1; }
 
 static void reach(Stage stage)
 {
+    const std::lock_guard turn(playersTurn);
     for (const auto& player : players)
         tell(player, stage);
 }
@@ -72,26 +76,32 @@ static void begin(Arguments arguments, const char* launcher)
         close(ends[1]);
 }
 
+static void stop(const Player& player)
+{
+    kill(player.process, SIGKILL);
+    waitpid(player.process, nullptr, 0);
+    close(player.server);
+}
+
 // In place of a launch by Studio.
 static bool handOver(pid_t* process, char* const texts[])
 {
     Arguments asked;
     for (; *texts; ++texts)
         asked.emplace_back(*texts);
+    const std::lock_guard turn(playersTurn);
     Player player;
     if (!take(players, asked, player))
         return false;
-    const bool stands = same(player.arguments, asked) && !waitpid(player.process, nullptr, WNOHANG)
-        && tell(player, kLaunched);
-    if (!stands)
+    if (waitpid(player.process, nullptr, WNOHANG) || !tell(player, kLaunched))
     {
-        kill(player.process, SIGKILL);
-        waitpid(player.process, nullptr, 0);
+        stop(player);
+        return false;
     }
     close(player.server);
-    if (stands && process)
+    if (process)
         *process = player.process;
-    return stands;
+    return true;
 }
 
 // In a player that started early.
@@ -124,6 +134,12 @@ static std::filesystem::path file()
 {
     const char* home = getenv("HOME");
     return std::filesystem::path(home ? home : "") / "Library/Application Support/Renium/test-player.txt";
+}
+
+static std::vector<std::filesystem::path> places()
+{
+    const char* home = getenv("HOME");
+    return {std::filesystem::path(home ? home : "") / "Documents/Roblox"};
 }
 
 static void start(const Arguments& server, const char* engine, const char* launcher)

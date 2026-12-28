@@ -23,9 +23,30 @@ local FLOATS = 80
 -- Has more air below than its kind and only touches something beside it.
 local LEANS = 81
 local MOST_CHANGES = 2000
+-- What is at least this high, wide and near the ground stops a player, unless
+-- it is one of several alike: those are grass and bushes.
+local STOPS = Vector3.new(1.5, 3, 1.5)
+local NEAR_GROUND = 6
+local ALIKE = 4
+-- How many emitters a look follows through the walls around them.
+local MOST_FLOWN = 20
+local FLOWN_SECONDS = 0.01
+-- How far around the camera a client looks for what lets players through, how
+-- many parts it looks at, and how many it asks the server about.
+local WALKED = 60
+local MOST_WALKED = 600
+local MOST_SOFT = 100
 -- How far off particles are still looked at for a picture of a running game.
 local SEEN_EFFECT = 100
 local MOST_LOADED = 300
+-- Two faces this close are drawn in turn.
+local SAME_PLANE = 0.002
+local FLICKER_SECONDS = 0.05
+-- The least studs on a side of what flickers, and the share of a picture.
+local FLICKER_STUDS = 0.1
+local FLICKER_SEEN = 0.002
+-- What fills most of a picture from this near is in the way.
+local NEAR_WALL = 4
 -- What of a thing the picture has to wait for.
 local CONTENTS = {
 	MeshPart = { "MeshId", "TextureID" },
@@ -36,11 +57,42 @@ local CONTENTS = {
 	Beam = { "Texture" },
 	Trail = { "Texture" },
 }
+-- What of Lighting a game fades. Its clock always runs, so it counts only
+-- where a night falls within some seconds.
+local LIGHT = {
+	Ambient = true,
+	OutdoorAmbient = true,
+	Brightness = true,
+	ExposureCompensation = true,
+	EnvironmentDiffuseScale = true,
+	EnvironmentSpecularScale = true,
+	FogColor = true,
+	FogEnd = true,
+	FogStart = true,
+}
+local HOURS_A_SECOND = 0.2
+-- Its texts are the names of the pictures it draws.
+local ICON_FONT = "Icons"
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
+-- What nobody expects to be stopped by.
+local UNSOLID = {
+	Neon = true,
+	ForceField = true,
+	Glass = true,
+	Water = true,
+	Grass = true,
+	LeafyGrass = true,
+}
 
 local function rounded(studs: number): string
 	return string.format("%.1f", studs)
+end
+
+-- A name without its number.
+local function plainName(target): string
+	local name = string.match(target.Name, "^(.-)[%d_ ]*$")
+	return if name == "" then target.Name else name
 end
 
 -- Whether it reaches deeper into the ground than things are let into it.
@@ -68,6 +120,9 @@ function BridgeLooks.wrongInWorld(thing, say)
 		elseif thing.hangs then
 			say(79, `rests on %s on one side and hangs {rounded(thing.hangs)} studs above the ground on the other`, thing.ground, thing.hangs)
 		end
+	end
+	if thing.soft and (thing.gap or math.huge) < NEAR_GROUND then
+		say(62, "players walk through it: CanCollide is off on every part of it")
 	end
 	if thing.black then
 		say(78, "all of its parts are black")
@@ -240,7 +295,10 @@ function BridgeLooks.create(context)
 		elseif gui:IsA("ViewportFrame") or gui:IsA("VideoFrame") and gui.Video ~= "" then
 			element.art = fade
 		elseif gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox") then
-			if fade > 0.1 then
+			if string.find(gui.FontFace.Family, ICON_FONT) then
+				element.look, element.icon = gui.Text, gui.Text
+				element.art = if gui.Text == "" then 0 else fade * clearness(gui, gui.TextTransparency)
+			elseif fade > 0.1 then
 				readText(gui, element, scale)
 			end
 		elseif gui:IsA("ScrollingFrame") then
@@ -357,24 +415,34 @@ function BridgeLooks.create(context)
 			local corner, size = jump.AbsolutePosition + inset, jump.AbsoluteSize
 			table.insert(taken, { x = corner.X, y = corner.Y, w = size.X, h = size.Y, name = "Roblox's jump button", order = touch.DisplayOrder })
 		end
-		local list = game:GetService("CoreGui"):FindFirstChild("PlayerList")
-		if list and list.Enabled then
+		-- The box around each `class` that shows below `root`.
+		local function take(root, class: string, name: string)
 			local low, high = Vector2.one * math.huge, Vector2.one * -math.huge
 			local function visit(parent)
 				for _, child in parent:GetChildren() do
 					if not child:IsA("GuiObject") or not child.Visible then
 						continue
-					elseif child:IsA("Frame") and child.BackgroundTransparency < 0.95 and child.AbsoluteSize.X > 1 then
+					elseif child:IsA(class) and child.BackgroundTransparency < 0.95 and child.AbsoluteSize.X > 1 then
 						low, high = low:Min(child.AbsolutePosition), high:Max(child.AbsolutePosition + child.AbsoluteSize)
 					else
 						visit(child)
 					end
 				end
 			end
-			visit(list)
+			visit(root)
 			if low.X < high.X then
-				table.insert(taken, { x = low.X + inset.X, y = low.Y + inset.Y, w = high.X - low.X, h = high.Y - low.Y, name = "Roblox's player list" })
+				table.insert(taken, { x = low.X + inset.X, y = low.Y + inset.Y, w = high.X - low.X, h = high.Y - low.Y, name = name })
 			end
+		end
+		local core = game:GetService("CoreGui")
+		local list, own = core:FindFirstChild("PlayerList"), core:FindFirstChild("RobloxGui")
+		if list and list.Enabled then
+			take(list, "Frame", "Roblox's player list")
+		end
+		local bag = own and own:FindFirstChild("Backpack")
+		local slots = bag and bag.Visible and bag:FindFirstChild("Hotbar")
+		if slots and slots.Visible then
+			take(slots, "GuiButton", "Roblox's tool slots")
 		end
 		return taken
 	end
@@ -463,7 +531,7 @@ function BridgeLooks.create(context)
 			if #measured < 30 and inScope(ink.p) and still(ink.p) then
 				table.insert(measured, {
 					p = pathOf(ink.p), box = sides(ink.box), ink = sides(ink.ink),
-					color = ink.color, text = ink.text, across = ink.w, down = ink.h,
+					color = ink.color, text = ink.text, across = ink.w, down = ink.h, even = ink.even, bare = ink.bare,
 				})
 			end
 		end
@@ -873,6 +941,24 @@ function BridgeLooks.create(context)
 		thing.hangs = hangs
 	end
 
+	-- Whether players walk through something large that looks solid.
+	local function isSoft(thing, parts, looksSolid: number): boolean
+		local over = thing.target.Parent
+		if thing.solid or thing.blocked or thing.alive or thing.size:Min(STOPS) ~= STOPS or 2 * looksSolid < #parts or over == nil then
+			return false
+		end
+		for _, part in thing.target:GetDescendants() do
+			if part:IsA("BasePart") and part.CanCollide then
+				return false
+			end
+		end
+		local alike, name = 0, plainName(thing.target)
+		for _, other in over:GetChildren() do
+			alike += if plainName(other) == name then 1 else 0
+		end
+		return alike < ALIKE
+	end
+
 	-- `how` it was asked for: "named" itself, "listed" by what holds it, or as
 	-- the "whole" whose parts are listed too.
 	local function measure(target, spawn, how: string?)
@@ -888,7 +974,7 @@ function BridgeLooks.create(context)
 		local thing = { target = target, size = size, meshes = 0, gray = 0, lost = 0, anchored = true, named = named, listed = how == "listed" or how == "whole" }
 		local person = target:FindFirstChildWhichIsA("Humanoid", true)
 		thing.alive = person ~= nil or target:FindFirstChildWhichIsA("AnimationController", true) ~= nil
-		local dark, solid, opaque = 0, false, false
+		local dark, solid, opaque, looksSolid = 0, false, false, 0
 		for _, part in parts do
 			local color = part.Color
 			local mesh = part:IsA("MeshPart")
@@ -896,6 +982,7 @@ function BridgeLooks.create(context)
 			dark += if math.max(color.R, color.G, color.B) <= 3 / 255 and not textured then 1 else 0
 			opaque = opaque or part.Transparency < 0.5
 			solid = solid or part.CanCollide and part.Transparency < 0.5
+			looksSolid += if part.Transparency < 0.5 and not UNSOLID[part.Material.Name] then 1 else 0
 			thing.anchored = thing.anchored and realOf(part).Anchored
 			if mesh then
 				thing.meshes += 1
@@ -935,7 +1022,9 @@ function BridgeLooks.create(context)
 		end
 		thing.beside = {}
 		for _, other in workspace:GetPartBoundsInBox(box, size + Vector3.one * 0.3, params) do
-			if other.Transparency < 0.95 and not other:IsA("Terrain") then
+			if other.Transparency >= 0.95 then
+				thing.blocked = thing.blocked or other.CanCollide
+			elseif not other:IsA("Terrain") then
 				table.insert(thing.beside, other)
 				if fillsItsBox(other) then
 					local place = other.CFrame:ToObjectSpace(box)
@@ -970,6 +1059,7 @@ function BridgeLooks.create(context)
 				thing.depth, thing.gap, thing.ground = nil, nil, nil
 			end
 		end
+		thing.soft = how ~= "whole" and isSoft(thing, parts, looksSolid)
 		if how == "whole" then
 			thing.black, thing.gray, thing.lost, thing.failed, thing.inside = nil, 0, 0, nil, nil
 			return thing
@@ -1080,8 +1170,224 @@ function BridgeLooks.create(context)
 		return context.pathOf(realOf(instance))
 	end
 
-	-- The emitters in `emitters` whose particles show as black squares.
-	local function squares(emitters, seconds: number?)
+	local function looksLike(one, other): boolean
+		local a, b = one.Color, other.Color
+		return one.Material == other.Material
+			and one.MaterialVariant == other.MaterialVariant
+			and math.abs(one.Transparency - other.Transparency) < 0.05
+			and math.abs(a.R - b.R) + math.abs(a.G - b.G) + math.abs(a.B - b.B) < 0.04
+	end
+
+	-- The part of two faces in one plane that both cover, in studs along the
+	-- block of the first one, and its middle in the world.
+	local function shared(one, other)
+		local place = one.part.CFrame:ToObjectSpace(other.part.CFrame)
+		for _, axis in { place.XVector, place.YVector } do
+			if math.max(math.abs(axis.X), math.abs(axis.Y), math.abs(axis.Z)) < 0.9999 then
+				return nil
+			end
+		end
+		local own, reach = one.part.Size / 2, reachOf(place, other.part.Size)
+		local low, high = (-own):Max(place.Position - reach), own:Min(place.Position + reach)
+		local flat = Vector3.one - one.normal:Abs()
+		local size = (high - low) * flat
+		local sides = {}
+		for _, side in { size.X, size.Y, size.Z } do
+			if side >= FLICKER_STUDS then
+				table.insert(sides, side)
+			end
+		end
+		if #sides < 2 then
+			return nil
+		end
+		return sides, one.part.CFrame * ((low + high) / 2 * flat + one.normal * own)
+	end
+
+	-- Where faces of blocks lie in one plane, look different and show, so that
+	-- now one of them is drawn and now the other: both, what they share and
+	-- which side of the first it is.
+	local function flickering(parts, seconds: number)
+		local planes, found, sides = {}, {}, Enum.NormalId:GetEnumItems()
+		local deadline = os.clock() + seconds
+		for index, part in parts do
+			if index % 100 == 0 and os.clock() > deadline then
+				break
+			elseif not (part:IsA("Part") and part.Shape == Enum.PartType.Block and part.Transparency < 0.95) then
+				continue
+			end
+			local place, half = part.CFrame, part.Size / 2
+			for _, side in sides do
+				local normal = Vector3.FromNormalId(side)
+				local out = place:VectorToWorldSpace(normal)
+				local away = out:Dot(place.Position) + normal:Abs():Dot(half)
+				-- The odd shift keeps what lies on round numbers off the edge of a cell.
+				local key = 0
+				for _, number in { out.X * 50, out.Y * 50, out.Z * 50 } do
+					key = key * 128 + math.floor(number + 50.637)
+				end
+				key = key * 2 ^ 22 + math.floor(away * 10 + 0.637) % 2 ^ 22
+				local along = if math.abs(out.X) > 0.7 then Vector3.zAxis else Vector3.xAxis
+				local reach = reachOf(place, part.Size):Dot(along)
+				planes[key] = planes[key] or {}
+				table.insert(planes[key], { part = part, normal = normal, side = side, out = out, away = away, low = place.Position:Dot(along) - reach, high = place.Position:Dot(along) + reach })
+			end
+		end
+		for _, faces in planes do
+			if #faces < 2 then
+				continue
+			end
+			table.sort(faces, function(a, b)
+				return a.low < b.low
+			end)
+			for index, one in faces do
+				if os.clock() > deadline + seconds then
+					break
+				end
+				for number = index + 1, #faces do
+					local other = faces[number]
+					if other.low >= one.high then
+						break
+					elseif math.abs(one.away - other.away) > SAME_PLANE or one.out:Dot(other.out) < 0.99999 or looksLike(one.part, other.part) then
+						continue
+					end
+					local both, middle = shared(one, other)
+					if both then
+						table.insert(found, { one = one.part, other = other.part, side = one.side.Name, otherSide = other.side.Name, sides = both, area = both[1] * both[2], middle = middle, out = one.out })
+					end
+				end
+			end
+		end
+		return found
+	end
+
+	-- Lines for what flickers among `parts` where `counts` says it matters.
+	local function flickerLines(parts, seconds: number, counts)
+		local found, seen, names, known = flickering(parts, seconds), {}, {}, {}
+		table.sort(found, function(a, b)
+			return a.area > b.area
+		end)
+		for _, place in found do
+			-- Two blocks in one place share more than one side.
+			local met = known[place.one] or {}
+			if met[place.other] or not counts(place) then
+				continue
+			end
+			local covered = false
+			for _, by in workspace:GetPartBoundsInRadius(place.middle + place.out * 0.05, 0.02) do
+				covered = covered or by.Transparency < 0.1
+			end
+			if not covered then
+				known[place.one], known[place.other] = met, known[place.other] or {}
+				met[place.other], known[place.other][place.one] = true, true
+				table.insert(seen, place)
+			end
+		end
+		for index = 2, math.min(#seen, MOST_KINDS) do
+			table.insert(names, pathOf(seen[index].one))
+		end
+		local worst = seen[1]
+		if worst == nil then
+			return {}
+		end
+		local more = if #seen > 1 then `; {#seen - 1} more: {table.concat(names, ", ")}{if #seen > MOST_KINDS then ", ..." else ""}` else ""
+		return {
+			{
+				w = 74,
+				t = `{pathOf(worst.one)}: its {worst.side} side lies in the same plane as {pathOf(worst.other)} over {rounded(worst.sides[1])} x {rounded(worst.sides[2])} studs and looks different, so both flicker there; move one by 0.05{more}`,
+			},
+		}
+	end
+
+	-- The parts of `things` and those that touch them.
+	local function withNeighbors(things)
+		local own, all, params = {}, {}, OverlapParams.new()
+		params.MaxParts = 200
+		for _, thing in things do
+			for _, part in partsOf(thing) do
+				if own[part] == nil then
+					own[part] = true
+					table.insert(all, part)
+				end
+			end
+		end
+		local known, deadline = table.clone(own), os.clock() + FLICKER_SECONDS
+		for index = 1, #all do
+			if os.clock() > deadline then
+				break
+			end
+			for _, part in workspace:GetPartBoundsInBox(all[index].CFrame, all[index].Size, params) do
+				if not known[part] then
+					known[part] = true
+					table.insert(all, part)
+				end
+			end
+		end
+		return all, own
+	end
+
+	local function flickersOf(things)
+		local parts, own = withNeighbors(things)
+		return flickerLines(parts, FLICKER_SECONDS, function(place)
+			if not own[place.one] then
+				place.one, place.other, place.side = place.other, place.one, place.otherSide
+			end
+			return own[place.one]
+		end)
+	end
+
+	-- What flickers in view, as far as it is large enough to be seen there.
+	local function flickersInView(camera)
+		local eye, params = camera.CFrame.Position, OverlapParams.new()
+		params.MaxParts = 1500
+		local parts = {}
+		for _, part in workspace:GetPartBoundsInRadius(eye, 80, params) do
+			local to = part.Position - eye
+			if part.Size:Dot(part.Size) / to:Dot(to) > FLICKER_SEEN then
+				table.insert(parts, part)
+			end
+		end
+		return flickerLines(parts, FLICKER_SECONDS / 8, function(place)
+			local to = place.middle - eye
+			local _, shown = camera:WorldToViewportPoint(place.middle)
+			return shown and place.out:Dot(to) < 0 and place.area * -place.out:Dot(to.Unit) / to:Dot(to) > FLICKER_SEEN
+		end)
+	end
+
+	-- What is so near to the camera, or to the view lent to it from `place` with
+	-- `fov`, that it fills most of the picture.
+	function api.inTheWay(camera, place: CFrame?, fov: number?): string?
+		local from = place or camera.CFrame
+		local eye, counts = from.Position, {}
+		local tall = math.tan(math.rad(fov or camera.FieldOfView) / 2)
+		local wide = tall * camera.ViewportSize.X / math.max(camera.ViewportSize.Y, 1)
+		for _, part in workspace:GetPartBoundsInRadius(eye, 0.05) do
+			if part:IsA("Part") and part.Shape == Enum.PartType.Block and part.Transparency < 0.5 and part.LocalTransparencyModifier < 0.5 then
+				return `it is inside {context.pathOf(part)}`
+			end
+		end
+		local params = RaycastParams.new()
+		params.IgnoreWater = true
+		for across = -4, 4, 2 do
+			for up = -4, 4, 2 do
+				local way = from:VectorToWorldSpace(Vector3.new(wide * across / 5, tall * up / 5, -1))
+				local hit = workspace:Raycast(eye, way.Unit * NEAR_WALL, params)
+				local part = hit and hit.Instance
+				if part and part.Transparency < 0.5 and part.LocalTransparencyModifier < 0.5 then
+					counts[part] = (counts[part] or 0) + 1
+				end
+			end
+		end
+		for part, count in counts do
+			if count >= 15 then
+				return `{context.pathOf(part)} is right in front of it and fills {count * 4} % of the picture`
+			end
+		end
+		return nil
+	end
+
+	-- The emitters in `emitters` whose particles show as black squares, or fly
+	-- through walls.
+	local function particles(emitters, seconds: number?)
 		local jobs, faults = {}, {}
 		for _, emitter in emitters do
 			if emitter.LightEmission < 0.9 then
@@ -1096,11 +1402,21 @@ function BridgeLooks.create(context)
 			end
 		end
 		run(jobs, seconds)
+		local deadline = os.clock() + FLOWN_SECONDS
+		for index, emitter in emitters do
+			if index > MOST_FLOWN or os.clock() > deadline then
+				break
+			elseif emitter:IsDescendantOf(workspace) then
+				context.effects.pass(emitter, function(weight, text, other)
+					table.insert(faults, { element = emitter, weight = weight, text = text, other = other, group = "through" })
+				end)
+			end
+		end
 		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
-	local function withSquares(lines, emitters, seconds: number?)
-		local more = squares(emitters, seconds)
+	local function withParticles(lines, emitters, seconds: number?)
+		local more = particles(emitters, seconds)
 		return table.move(more, 1, #more, #lines + 1, lines)
 	end
 
@@ -1187,12 +1503,6 @@ function BridgeLooks.create(context)
 			table.move(group, 1, #group, #things + 1, things)
 		end
 		return things, ground
-	end
-
-	-- A name without its number.
-	local function plainName(target): string
-		local name = string.match(target.Name, "^(.-)[%d_ ]*$")
-		return if name == "" then target.Name else name
 	end
 
 	-- What it is one of: its plain name, or the mesh of what has no name of its
@@ -1696,10 +2006,13 @@ function BridgeLooks.create(context)
 				lines = linesFor({ target }, onlySpawn(), "named")
 			end
 			table.move(unshown(target), 1, MOST_LINES, #lines + 1, lines)
+			if target:IsDescendantOf(workspace) then
+				table.move(flickersOf({ target }), 1, 1, #lines + 1, lines)
+			end
 			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
 				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
 			end
-			return withSquares(lines, emittersIn({ target }), 1), rest
+			return withParticles(lines, emittersIn({ target }), 1), rest
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position
@@ -1726,16 +2039,103 @@ function BridgeLooks.create(context)
 			if astray then
 				table.insert(lines, { t = `the camera follows {follows}`, w = 88 })
 			end
-			return withSquares(lines, emitters)
+			table.move(flickersInView(workspace.CurrentCamera), 1, 1, #lines + 1, lines)
+			return withParticles(lines, emitters)
 		end
 		local things = if changes and changes.count > 0 then changedThings() else {}
 		api.watch()
-		return withSquares(linesFor(things, onlySpawn()), emittersIn(things), 1)
+		local lines = linesFor(things, onlySpawn())
+		table.move(flickersOf(things), 1, 1, #lines + 1, lines)
+		return withParticles(lines, emittersIn(things), 1)
+	end
+
+	-- What near the camera of a client looks solid and lets players through: the
+	-- middle of each part and its path.
+	local function softNear()
+		local params, soft = OverlapParams.new(), {}
+		params.MaxParts = MOST_WALKED
+		for _, part in workspace:GetPartBoundsInRadius(workspace.CurrentCamera.CFrame.Position, WALKED, params) do
+			if not part.CanCollide and part.Anchored and part.Transparency < 0.5 and #soft < MOST_SOFT then
+				local at, size, wide = part.Position, part.Size, STOPS.X
+				if (if size.X < wide then 1 else 0) + (if size.Y < wide then 1 else 0) + (if size.Z < wide then 1 else 0) < 2 then
+					table.insert(soft, { at.X, at.Y, at.Z, context.pathOf(part) })
+				end
+			end
+		end
+		return if #soft > 0 then soft else nil
+	end
+
+	-- Which of the parts that a client named are solid here.
+	local function solidOf(soft)
+		local solid = {}
+		for index, one in soft do
+			local at = Vector3.new(one[1], one[2], one[3])
+			for _, part in workspace:GetPartBoundsInRadius(at, 0.05) do
+				if part.CanCollide and (part.Position - at).Magnitude < 0.05 then
+					table.insert(solid, index)
+					break
+				end
+			end
+		end
+		return solid
+	end
+
+	-- What of the light changed last, each with the two last moments.
+	local fades = {}
+	function api.watchLight()
+		local Lighting = game:GetService("Lighting")
+		local hour, hourAt = Lighting.ClockTime, time()
+		local function note(name)
+			local fade, now = fades[name], time()
+			fades[name] = { at = now, before = if fade then fade.at else 0 }
+		end
+		Lighting.Changed:Connect(function(property)
+			if LIGHT[property] then
+				note(property)
+			elseif property == "ClockTime" then
+				local now = time()
+				if math.abs(Lighting.ClockTime - hour) > HOURS_A_SECOND * math.max(now - hourAt, 0.001) then
+					note(property)
+				end
+				hour, hourAt = Lighting.ClockTime, now
+			end
+		end)
+		local function follow(effect)
+			effect.Changed:Connect(function(property)
+				note(`{effect.Name}.{property}`)
+			end)
+		end
+		Lighting.ChildAdded:Connect(follow)
+		for _, effect in Lighting:GetChildren() do
+			follow(effect)
+		end
+	end
+
+	-- What makes a picture of a running game show something else than it seems.
+	local function sayView(lines)
+		local names, now = {}, time()
+		for name, fade in fades do
+			if now - fade.at < 0.15 and fade.at - fade.before < 0.2 then
+				table.insert(names, name)
+			end
+		end
+		if #names > 0 then
+			table.sort(names)
+			table.insert(lines, { w = 87, t = `the light: {table.concat(names, ", ")} still changing, so take the picture again once it has settled` })
+		end
+		local way = api.inTheWay(workspace.CurrentCamera)
+		if way then
+			table.insert(lines, { w = 89, t = `the camera: {way}` })
+		end
 	end
 
 	-- Both halves for a picture that was just taken, with the size of the screen
-	-- in the units a click takes. A fault in the looking never fails a picture.
+	-- in the units a click takes, or which of the `soft` parts of a client the
+	-- server has solid. A fault in the looking never fails a picture.
 	function api.looks(params)
+		if params.soft then
+			return { ok = true, solid = solidOf(params.soft) }
+		end
 		local _, _, screen = context.screenArea()
 		local size = screen:Max(workspace.CurrentCamera.ViewportSize)
 		local result = { ok = true, viewportWidth = size.X, viewportHeight = size.Y }
@@ -1757,6 +2157,10 @@ function BridgeLooks.create(context)
 			end)
 			begin()
 			if ok then
+				if params.target == nil and RunService:IsRunning() and RunService:IsClient() then
+					sayView(lines)
+					result.soft = softNear()
+				end
 				result.world, result.looked = lines, rest
 			else
 				result.problem = tostring(lines)

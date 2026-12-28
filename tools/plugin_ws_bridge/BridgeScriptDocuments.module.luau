@@ -215,6 +215,21 @@ function BridgeScriptDocuments.capture(serviceNames: { string }, includedKeys: {
 	return entries
 end
 
+-- The open buffers that hold other text than their script.
+function BridgeScriptDocuments.unsaved(): { [Instance]: string }
+	local unsaved = {}
+	for _, document in ipairs(ScriptEditorService:GetScriptDocuments()) do
+		if not document:IsCommandBar() then
+			local instance, source = document:GetScript(), document:GetText()
+			local readable, stored = BridgeScriptDocuments.readPropertySource(instance)
+			if not readable or stored ~= source then
+				unsaved[instance] = source
+			end
+		end
+	end
+	return unsaved
+end
+
 local function resolveEntryTarget(entry, replacements, resolveStagedPath)
 	local target = entry.instance
 	local seen = {}

@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_mesh_wait_windows.h"
 #include "renium_panels_windows.h"
 #include "renium_players_windows.h"
 #include "renium_shader_cache_windows.h"
@@ -843,6 +844,7 @@ static void startTest()
 #if defined(_M_X64)
     const auto own = renium_players::parse(GetCommandLineW());
     renium_panels::start(renium_players::value(own, "-task"), renium_players::value(own, "-parentPid"));
+    renium_mesh_wait::install();
 #endif
     renium_players::start();
 }
@@ -965,7 +967,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
-// For a Studio that began before it was known where its panels are loaded.
+// For a Studio that began before the calls in it were known.
 extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumFindPanels(
     int code,
     WPARAM wparam,
@@ -973,7 +975,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumFindPanels(
 {
 #if defined(_M_X64)
     if (code >= 0 && pinModule())
+    {
         renium_panels::install();
+        renium_mesh_wait::install();
+    }
 #endif
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }

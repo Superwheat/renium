@@ -1,5 +1,6 @@
 use super::*;
 use crate::settings::bytecode::blocks::bulk_diff::changed_along;
+use std::borrow::Cow;
 
 pub(crate) struct StagedPushResult {
     pub(crate) generated: ProjectSnapshot,
@@ -18,7 +19,7 @@ impl std::error::Error for SkippedPushReview {}
 
 #[derive(Default)]
 pub(crate) struct AppliedEditorChanges {
-    pub(crate) accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
+    pub(crate) accepted: PathMap<Option<PublishEntryState>>,
     pub(crate) summary: Map<String, Value>,
     /// The project paths at which Studio holds other than the files after
     /// the push: it deferred fields of instances the push imported there.
@@ -32,28 +33,11 @@ pub(crate) fn accepted_editor_entries(
     previous: &ProjectSnapshot,
     current: &ProjectSnapshot,
     generated: &ProjectSnapshot,
-) -> BTreeMap<PathBuf, Option<PublishEntryState>> {
-    previous
-        .entries
-        .keys()
-        .chain(current.entries.keys())
-        .chain(generated.entries.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|path| {
-            let entry = generated
-                .entries
-                .get(path)
-                .or_else(|| current.entries.get(path));
-            let state = entry.map(|entry| match entry {
-                SnapshotEntry::Directory => PublishEntryState::Directory,
-                SnapshotEntry::File(bytes) => PublishEntryState::File {
-                    sha256: crate::system::files::sha256_hex(bytes),
-                    length: bytes.len() as u64,
-                },
-                SnapshotEntry::Symlink { target, .. } => PublishEntryState::Symlink(target.clone()),
-            });
-            (root.join(path), state)
+) -> PathMap<Option<PublishEntryState>> {
+    together([previous, current, generated].map(|files| &files.entries))
+        .map(|(path, [_, current, generated])| {
+            let entry = generated.or(current);
+            (root.join(path), entry.map(entry_publish_state))
         })
         .collect()
 }
@@ -63,22 +47,22 @@ fn editor_acknowledgment_uses_captured_and_generated_bytes_including_deletions()
     let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
     let removed = PathBuf::from("src/removed.luau");
     let previous = ProjectSnapshot {
-        entries: BTreeMap::from([
-            (path.clone(), SnapshotEntry::File(b"old".to_vec())),
-            (removed.clone(), SnapshotEntry::File(b"removed".to_vec())),
+        entries: PathMap::from([
+            (path.clone(), SnapshotEntry::file(b"old")),
+            (removed.clone(), SnapshotEntry::file(b"removed")),
         ]),
     };
     let current = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::File(b"captured".to_vec()))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(b"captured"))]),
     };
     let generated = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::File(b"generated".to_vec()))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(b"generated"))]),
     };
     let root = Path::new("project");
     let accepted = accepted_editor_entries(root, &previous, &current, &generated);
-    assert!(matches!(accepted.get(&root.join(removed)), Some(None)));
+    assert!(matches!(accepted.get(root.join(removed)), Some(None)));
     assert!(
-        matches!(accepted.get(&root.join(path)), Some(Some(PublishEntryState::File { length: 9, sha256 })) if *sha256 == crate::system::files::sha256_hex(b"generated"))
+        matches!(accepted.get(root.join(path)), Some(Some(PublishEntryState::File { length: 9, sha256 })) if *sha256 == crate::system::files::sha256_hex(b"generated"))
     );
 }
 
@@ -155,6 +139,7 @@ pub(crate) fn push_staged_project(
         .filter(|(service, _)| plan.initial_native_services.contains(*service))
         .map(|(service, document)| (service.clone(), Arc::clone(document)))
         .collect::<HashMap<_, _>>();
+    stop_holding();
     #[cfg(test)]
     if let Some(result) = super::push_flow_tests::mutation(
         context,
@@ -302,9 +287,8 @@ fn new_folders(
     mapped.extend(services.iter().map(|service| source.join(service)));
     let is_new = |folder: &&Path| {
         let path = loaded.root.join(folder);
-        let held = held.entries.range(folder.to_path_buf()..).next();
         path.is_dir()
-            && !held.is_some_and(|(path, _)| path.starts_with(folder))
+            && held.entries.at_and_below(folder).next().is_none()
             && !mapped.iter().any(|source| source.starts_with(&path))
     };
     (described.iter())
@@ -483,7 +467,7 @@ pub(crate) fn redirect_staged_settings_writes(
         // Its hash guards the stage, not the original project we will publish into.
         let expected_hash = if let Some(project) = expected_project {
             match project.entries.get(&relative) {
-                Some(SnapshotEntry::File(bytes)) => Some(Sha256::digest(bytes).into()),
+                Some(SnapshotEntry::File(bytes)) => Some(bytes.digest()),
                 None => None,
                 Some(_) => bail!("Settings path {} was not a file", destination.display()),
             }
@@ -494,11 +478,10 @@ pub(crate) fn redirect_staged_settings_writes(
         write.expected_hash = expected_hash;
         let mut store = write.store_bytes()?.into_owned();
         let is_kept = kept_stores.contains(&relative);
+        let files = expected_project.and_then(|project| project.entries.get(&relative));
         if let Some(merged) = merged.filter(|_| is_kept) {
-            let [
-                Some(SnapshotEntry::File(files)),
-                Some(SnapshotEntry::File(staged)),
-            ] = [expected_project, Some(merged)].map(|side| side?.entries.get(&relative))
+            let (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(staged))) =
+                (files, merged.entries.get(&relative))
             else {
                 continue;
             };
@@ -506,10 +489,14 @@ pub(crate) fn redirect_staged_settings_writes(
             store = super::common_state::studio_store_after(files, [staged, &store], took)?;
             write.encoded = Some(store.clone());
         }
+        let store = SnapshotEntry::file(store);
+        if files == Some(&store) {
+            continue;
+        }
         if !is_kept || merged.is_some() {
             changes.settings_writes.push(write);
         }
-        (generated.entries).insert(relative, SnapshotEntry::File(store));
+        generated.entries.insert(relative, store);
     }
     Ok(generated)
 }
@@ -828,98 +815,6 @@ fn moved_script_texts(
     Ok((differ.chain(stay).collect(), unread.collect()))
 }
 
-pub(crate) fn append_recreated_reference_pushes(
-    desired: &ProjectSnapshot,
-    prepared_settings: &HashMap<PathBuf, PreparedEditorSettingsChange>,
-    plan: &mut ReconcilePushPlan,
-) -> Result<()> {
-    let _span = crate::app::profile::span("references to recreated instances");
-    let targeted = plan
-        .target_settings_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    let mut recreated = plan
-        .recreated_settings_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    recreated.extend(
-        plan.instance_deletes
-            .iter()
-            .flat_map(|change| change.instances.iter().map(|gone| (&change.service, gone)))
-            .map(|(service, gone)| (service, gone.settings_id.as_str()))
-            .filter(|(service, id)| targeted.contains(format!("{service}/{id}").as_str()))
-            .map(|(_, id)| id),
-    );
-    recreated.extend(
-        plan.previous_class_names
-            .keys()
-            .map(|(_, settings_id)| settings_id.as_str()),
-    );
-    if recreated.is_empty() {
-        return Ok(());
-    }
-    let stores = desired
-        .entries
-        .iter()
-        .filter(|(path, _)| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_service_settings_file_name)
-        })
-        .collect::<Vec<_>>();
-    // A store names another store's instance by its id, which its strings
-    // then hold: one that holds none of them is not decoded. The stores are
-    // looked through together and decoded one at a time.
-    let read = (stores.par_iter())
-        .map(|(path, entry)| {
-            prepared_settings.contains_key(*path)
-                || !matches!(entry, SnapshotEntry::File(bytes)
-                    if !crate::settings::bytecode::may_name_any(bytes, &recreated))
-        })
-        .collect::<Vec<_>>();
-    let mut referring = Vec::new();
-    for ((path, entry), _) in stores.into_iter().zip(read).filter(|(_, read)| *read) {
-        let mut decoded = None;
-        let document = match prepared_settings.get(path) {
-            Some(prepared) => &prepared.current,
-            None => &*decoded.insert(settings_document(Some(entry))?),
-        };
-        // Full-service payloads already carry every outgoing reference, including
-        // the serializer's post-apply exceptions. Only incremental services need
-        // additional referrer selections when an identity is recreated elsewhere.
-        let service = settings_service_name(path, document, document)?;
-        if !plan.initial_native_services.contains(&service) {
-            let ids = document
-                .instances
-                .par_iter()
-                .filter(|instance| {
-                    instance.class_name != "PackageLink"
-                        && instance
-                            .properties
-                            .values()
-                            .chain(instance.attributes.values())
-                            .any(|value| value_references_any(value, &recreated))
-                })
-                .map(|instance| instance.settings_id.clone())
-                .collect::<Vec<_>>();
-            referring.push((path, service, ids));
-        }
-        if let Some(decoded) = decoded {
-            drop_settings_document(decoded);
-        }
-    }
-    for (path, service, ids) in referring {
-        for id in ids {
-            plan.changed_paths.push(path.clone());
-            plan.target_settings_ids.push(format!("{service}/{id}"));
-            plan.attribute_only_instances.remove(&(service.clone(), id));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn value_references_any<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(
     value: &Value,
     settings_ids: &HashSet<S>,
@@ -999,12 +894,9 @@ const ABOVE_MAPPED: &str = "above:";
 
 /// A store's document as its service holds it: the one of a mapped folder
 /// under the instances its folder stands in.
-fn in_its_service<'a>(
-    path: &Path,
-    document: &'a SettingsBytecode,
-) -> std::borrow::Cow<'a, SettingsBytecode> {
+fn in_its_service<'a>(path: &Path, document: &'a SettingsBytecode) -> Cow<'a, SettingsBytecode> {
     let Some(target) = mapped_store_target(path) else {
-        return std::borrow::Cow::Borrowed(document);
+        return Cow::Borrowed(document);
     };
     let mut document = document.clone();
     let mapped = document.instances.len();
@@ -1022,7 +914,7 @@ fn in_its_service<'a>(
     for instance in &mut document.instances[..mapped] {
         instance.parent_index = instance.parent_index.or(parent);
     }
-    std::borrow::Cow::Owned(document)
+    Cow::Owned(document)
 }
 
 pub(crate) fn settings_service_name(
@@ -1636,112 +1528,12 @@ pub(crate) fn move_escaping_instances_before_deletes(
     *instance_changes = escapes;
 }
 
-fn file_bytes_equal(path: &Path, expected: &[u8]) -> Result<bool> {
-    use std::io::Read;
-    let file = unless_gone(fs::File::open(path));
-    let Some(mut file) = file.with_context(|| format!("Failed to read {}", path.display()))? else {
-        return Ok(false);
-    };
-    let mut buf = [0_u8; 64 * 1024];
-    let mut offset = 0_usize;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        if n == 0 {
-            return Ok(offset == expected.len());
-        }
-        let end = offset + n;
-        if end > expected.len() || buf[..n] != expected[offset..end] {
-            return Ok(false);
-        }
-        offset = end;
-    }
-}
-
-enum WalkedEntryKind {
-    Directory,
-    File(u64),
-    Symlink,
-}
-
-struct WalkedEntry {
-    relative: PathBuf,
-    path: PathBuf,
-    kind: WalkedEntryKind,
-}
-
-fn walk_dir_entries_parallel(root: &Path, dir: &Path) -> Result<Vec<WalkedEntry>> {
-    let mut results = Vec::new();
-    let root_rel = dir.strip_prefix(root)?.to_path_buf();
-    if !derived_project_path(&root_rel) {
-        results.push(WalkedEntry {
-            relative: root_rel,
-            path: dir.to_path_buf(),
-            kind: WalkedEntryKind::Directory,
-        });
-    }
-    let mut frontier = vec![dir.to_path_buf()];
-    while !frontier.is_empty() {
-        let level = frontier
-            .par_iter()
-            .map(|folder| -> Result<(Vec<WalkedEntry>, Vec<PathBuf>)> {
-                let mut entries = Vec::new();
-                let mut subdirs = Vec::new();
-                let listed = unless_gone(fs::read_dir(folder))
-                    .with_context(|| format!("Failed to read directory {}", folder.display()))?;
-                for entry in listed.into_iter().flatten() {
-                    let entry = entry?;
-                    let path = entry.path();
-                    let relative = path.strip_prefix(root)?.to_path_buf();
-                    if derived_project_path(&relative) {
-                        continue;
-                    }
-                    let Some(file_type) = unless_gone(entry.file_type())? else {
-                        continue;
-                    };
-                    if file_type.is_symlink() {
-                        entries.push(WalkedEntry {
-                            relative,
-                            path,
-                            kind: WalkedEntryKind::Symlink,
-                        });
-                    } else if file_type.is_dir() {
-                        subdirs.push(path.clone());
-                        entries.push(WalkedEntry {
-                            relative,
-                            path,
-                            kind: WalkedEntryKind::Directory,
-                        });
-                    } else if file_type.is_file() {
-                        let Some(meta) = unless_gone(fs::symlink_metadata(&path))? else {
-                            continue;
-                        };
-                        entries.push(WalkedEntry {
-                            relative,
-                            path,
-                            kind: WalkedEntryKind::File(meta.len()),
-                        });
-                    }
-                }
-                Ok((entries, subdirs))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        frontier = Vec::new();
-        for (mut entries, subdirs) in level {
-            results.append(&mut entries);
-            frontier.extend(subdirs);
-        }
-    }
-    Ok(results)
-}
-
 pub(crate) fn snapshot_matches_disk(
     root: &Path,
     roots: &[PathBuf],
     expected: &ProjectSnapshot,
 ) -> Result<bool> {
-    snapshot_matches_disk_entries(root, roots, expected, expected.entries.len())
+    unlike_on_disk(root, roots, expected, |_| true).map(|unlike| unlike.is_empty())
 }
 
 pub(crate) fn snapshot_matches_disk_subset(
@@ -1750,128 +1542,82 @@ pub(crate) fn snapshot_matches_disk_subset(
     expected: &ProjectSnapshot,
 ) -> Result<bool> {
     let scope = ScopeSet::new(roots);
-    let expected_count = expected
-        .entries
-        .keys()
-        .filter(|path| scope.contains(path))
-        .count();
-    snapshot_matches_disk_entries(root, roots, expected, expected_count)
+    unlike_on_disk(root, roots, expected, |path| scope.contains(path))
+        .map(|unlike| unlike.is_empty())
 }
 
-fn snapshot_matches_disk_entries(
+/// Where the project at `root` holds at and below `roots` something else than
+/// `expected` does, of whose paths those `in_scope` have to be there, and what
+/// stands there.
+pub(super) fn unlike_on_disk(
     root: &Path,
     roots: &[PathBuf],
     expected: &ProjectSnapshot,
-    expected_count: usize,
-) -> Result<bool> {
-    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(expected.entries.len());
-    let mut seen_non_file = 0_usize;
-    let mut seen_parts = HashSet::new();
-    let mut to_verify: Vec<(PathBuf, &[u8])> = Vec::new();
-    let mut check_file =
-        |seen: &mut HashSet<PathBuf>, relative: PathBuf, path: PathBuf, len: u64| -> Result<bool> {
-            if !seen.insert(relative.clone()) {
-                return Ok(true);
+    in_scope: impl Fn(&Path) -> bool,
+) -> Result<PathMap<Option<Kind>>> {
+    let _span = crate::app::profile::span("files compared with a snapshot");
+    let (parts, standing) = parts_and_places(root, roots)?;
+    let as_expected = |(path, kind): &(PathBuf, Kind)| -> Result<bool> {
+        let at = root.join(path);
+        match (expected.entries.get(path), kind) {
+            (Some(SnapshotEntry::File(held)), Kind::File) => {
+                unless_gone(contents::holds(&at, held))
+                    .map(|held| held == Some(true))
+                    .with_context(|| format!("Failed to read {}", at.display()))
             }
-            let Some(SnapshotEntry::File(expected_bytes)) = expected.entries.get(&relative) else {
-                return Ok(false);
-            };
-            if len != expected_bytes.len() as u64 {
-                return Ok(false);
-            }
-            to_verify.push((path, expected_bytes.as_slice()));
-            Ok(true)
-        };
-    let mut parts = config::ProjectParts::default();
-    for relative_root in roots {
-        if derived_project_path(relative_root) {
-            continue;
+            (held, Kind::Link) => Ok(held == Some(&link_at(&at)?)),
+            (held, Kind::Folder) => Ok(held == Some(&SnapshotEntry::Directory)),
+            _ => Ok(false),
         }
-        if let Some(part) = parts.read(root, relative_root)? {
-            if expected.entries.get(relative_root) != Some(&SnapshotEntry::File(part)) {
-                return Ok(false);
-            }
-            seen_non_file += usize::from(seen_parts.insert(relative_root));
-            continue;
-        }
-        let path = root.join(relative_root);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            if !seen.insert(relative_root.clone()) {
-                continue;
-            }
-            let entry = SnapshotEntry::Symlink {
-                target: fs::read_link(&path)?,
-                directory: fs::metadata(&path).is_ok_and(|target| target.is_dir()),
-            };
-            if expected.entries.get(relative_root) != Some(&entry) {
-                return Ok(false);
-            }
-            seen_non_file += 1;
-            continue;
-        }
-        if metadata.is_file() {
-            if !check_file(&mut seen, relative_root.clone(), path, metadata.len())? {
-                return Ok(false);
-            }
-            continue;
-        }
-        if !metadata.is_dir() {
-            bail!("Unsupported project entry {}", path.display());
-        }
-        for entry in walk_dir_entries_parallel(root, &path)? {
-            match entry.kind {
-                WalkedEntryKind::Directory => {
-                    if !seen.insert(entry.relative.clone()) {
-                        continue;
-                    }
-                    if expected.entries.get(&entry.relative) != Some(&SnapshotEntry::Directory) {
-                        return Ok(false);
-                    }
-                    seen_non_file += 1;
-                }
-                WalkedEntryKind::File(len) => {
-                    if !check_file(&mut seen, entry.relative, entry.path, len)? {
-                        return Ok(false);
-                    }
-                }
-                WalkedEntryKind::Symlink => {
-                    if !seen.insert(entry.relative.clone()) {
-                        continue;
-                    }
-                    let sym = SnapshotEntry::Symlink {
-                        target: fs::read_link(&entry.path)?,
-                        directory: fs::metadata(&entry.path).is_ok_and(|target| target.is_dir()),
-                    };
-                    if expected.entries.get(&entry.relative) != Some(&sym) {
-                        return Ok(false);
-                    }
-                    seen_non_file += 1;
-                }
-            }
+    };
+    let alike = (standing.par_iter().map(as_expected)).collect::<Result<Vec<_>>>()?;
+    let unlike = (standing.iter().zip(alike)).filter(|(_, alike)| !alike);
+    let mut unlike = unlike
+        .map(|((path, kind), _)| (path, Some(*kind)))
+        .collect::<BTreeMap<_, _>>();
+    let other_parts =
+        (parts.iter()).filter(|(path, part)| expected.entries.get(*path) != Some(part));
+    unlike.extend(other_parts.map(|(path, _)| (path, Some(Kind::File))));
+    let named = (expected.entries.keys()).filter(|path| in_scope(path));
+    let found = parts.len() + standing.len();
+    if !unlike.is_empty() || named.clone().count() != found {
+        let found = (standing.iter().map(|(path, _)| path)).chain(parts.keys());
+        let found = found.collect::<HashSet<_>>();
+        unlike.extend(
+            named
+                .filter(|path| !found.contains(path))
+                .map(|path| (path, None)),
+        );
+    }
+    let unlike = unlike.into_iter();
+    Ok(unlike.map(|(path, kind)| (path.clone(), kind)).collect())
+}
+
+/// The parts of project files among `roots`, and what stands at and below the
+/// others, without what is made from the files.
+#[allow(clippy::type_complexity)]
+fn parts_and_places(
+    root: &Path,
+    roots: &[PathBuf],
+) -> Result<(PathMap<SnapshotEntry>, Vec<(PathBuf, Kind)>)> {
+    let mut read = config::ProjectParts::default();
+    let (mut parts, mut paths) = (PathMap::new(), Vec::new());
+    for path in roots.iter().filter(|path| !derived_project_path(path)) {
+        match read.read(root, path)? {
+            Some(part) => _ = parts.insert(path.clone(), SnapshotEntry::file(part)),
+            None => paths.push(path),
         }
     }
-    if seen_non_file + to_verify.len() != expected_count {
-        return Ok(false);
-    }
-    to_verify
-        .into_par_iter()
-        .try_fold(
-            || true,
-            |acc, (path, expected_bytes)| -> Result<bool> {
-                if !acc {
-                    return Ok(false);
-                }
-                file_bytes_equal(&path, expected_bytes)
-            },
-        )
-        .try_reduce(|| true, |a, b| Ok(a && b))
+    let mut standing = standing_at(root, paths)?;
+    standing.retain(|(path, _)| !derived_project_path(path));
+    Ok((parts, standing))
+}
+
+fn link_at(path: &Path) -> Result<SnapshotEntry> {
+    Ok(SnapshotEntry::Symlink {
+        target: fs::read_link(path)?,
+        directory: fs::metadata(path).is_ok_and(|target| target.is_dir()),
+    })
 }
 
 /// `now`, the `roots` of a project that had the files `before`, in order. They
@@ -1883,6 +1629,7 @@ pub(crate) fn seen_whole<'a>(
     now: ProjectSnapshot,
 ) -> Result<ProjectSnapshot> {
     if misses_a_file(root, before, &now) {
+        list_again();
         return capture_snapshot(root, roots);
     }
     Ok(now)
@@ -1909,75 +1656,37 @@ pub(crate) fn misses_a_file<'a>(
 }
 
 pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<ProjectSnapshot> {
-    let mut entries = BTreeMap::new();
-    let mut files = Vec::new();
-    let mut parts = config::ProjectParts::default();
-    for relative_root in roots {
-        if derived_project_path(relative_root) {
-            continue;
-        }
-        if let Some(part) = parts.read(root, relative_root)? {
-            entries.insert(relative_root.clone(), SnapshotEntry::File(part));
-            continue;
-        }
-        let path = root.join(relative_root);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
-            }
-        };
-        check_utf8_name(relative_root)?;
-        if metadata.file_type().is_symlink() {
-            entries.insert(
-                relative_root.clone(),
-                SnapshotEntry::Symlink {
-                    target: fs::read_link(&path)?,
-                    directory: fs::metadata(&path).is_ok_and(|target| target.is_dir()),
-                },
-            );
-            continue;
-        }
-        if metadata.is_file() {
-            files.push((relative_root.clone(), path));
-            continue;
-        }
-        if !metadata.is_dir() {
-            bail!("Unsupported project entry {}", path.display());
-        }
-        for entry in walk_dir_entries_parallel(root, &path)? {
-            check_utf8_name(&entry.relative)?;
-            match entry.kind {
-                WalkedEntryKind::Directory => {
-                    entries.insert(entry.relative, SnapshotEntry::Directory);
-                }
-                WalkedEntryKind::File(_) => {
-                    files.push((entry.relative, entry.path));
-                }
-                WalkedEntryKind::Symlink => {
-                    entries.insert(
-                        entry.relative,
-                        SnapshotEntry::Symlink {
-                            target: fs::read_link(&entry.path)?,
-                            directory: fs::metadata(&entry.path)
-                                .is_ok_and(|target| target.is_dir()),
-                        },
-                    );
-                }
-            }
-        }
+    let (captured, whole) = captured_as_listed(root, roots)?;
+    if whole {
+        return Ok(captured);
     }
-    let contents = files
-        .into_par_iter()
-        .map(|(relative, path)| {
-            let read = unless_gone(fs::read(&path))
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            Ok(read.map(|bytes| (relative, SnapshotEntry::File(bytes))))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    entries.extend(contents.into_iter().flatten());
-    Ok(ProjectSnapshot { entries })
+    list_again();
+    captured_as_listed(root, roots).map(|(captured, _)| captured)
+}
+
+/// The project at and below `roots`, and whether every file the folders were
+/// listed with was still there to be read: one that moved has another path by
+/// now.
+fn captured_as_listed(root: &Path, roots: &[PathBuf]) -> Result<(ProjectSnapshot, bool)> {
+    let _span = crate::app::profile::span("files read");
+    let (parts, standing) = parts_and_places(root, roots)?;
+    let read = |(path, kind): (PathBuf, Kind)| -> Result<_> {
+        check_utf8_name(&path)?;
+        let at = root.join(&path);
+        let entry = match kind {
+            Kind::Folder => Some(SnapshotEntry::Directory),
+            Kind::Link => Some(link_at(&at)?),
+            Kind::File => unless_gone(contents::read(&at))
+                .with_context(|| format!("Failed to read {}", at.display()))?
+                .map(SnapshotEntry::file),
+        };
+        Ok(entry.map(|entry| (path, entry)))
+    };
+    let read = (standing.into_par_iter().map(read)).collect::<Result<Vec<_>>>()?;
+    let whole = read.iter().all(Option::is_some);
+    let mut entries = (read.into_iter().flatten()).collect::<PathMap<_>>();
+    entries.extend(parts);
+    Ok((ProjectSnapshot { entries }, whole))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2263,7 +1972,7 @@ mod review_threshold_tests {
             let described = HashSet::from([PathBuf::from(path)]);
             let with = |text: Option<&str>| ProjectSnapshot {
                 entries: (text.iter())
-                    .map(|text| (path.into(), SnapshotEntry::File(text.as_bytes().to_vec())))
+                    .map(|text| (path.into(), SnapshotEntry::file(text.as_bytes().to_vec())))
                     .collect(),
             };
             apply_snapshot_paths(&root, &described, &with(now))?;

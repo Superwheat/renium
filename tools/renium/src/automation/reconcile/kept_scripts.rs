@@ -58,7 +58,7 @@ pub(super) fn with_kept_scripts(
         }
         (whole.get_or_insert_with(|| files.clone()).entries).insert(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(&store)?),
+            SnapshotEntry::file(encode_settings_bytecode(&store)?),
         );
     }
     Ok(whole)
@@ -82,7 +82,7 @@ pub(super) fn give_back(
         }
         let file = root.join(path);
         let _lock = crate::bytecode::acquire_settings_file_lock(&file)?;
-        let now = unless_gone(fs::read(&file))?.map(SnapshotEntry::File);
+        let now = unless_gone(fs::read(&file))?.map(SnapshotEntry::file);
         if now.as_ref() != held {
             return Ok(false);
         }
@@ -186,9 +186,9 @@ mod tests {
                     .map(instance)
                     .collect(),
             })?;
-            let mut entries = BTreeMap::from([(STORE.into(), SnapshotEntry::File(store))]);
+            let mut entries = PathMap::from([(STORE.into(), SnapshotEntry::file(store))]);
             for file in files {
-                entries.insert(file.into(), SnapshotEntry::File(b"return 1".to_vec()));
+                entries.insert(file.into(), SnapshotEntry::file(b"return 1"));
             }
             Ok(ProjectSnapshot { entries })
         };

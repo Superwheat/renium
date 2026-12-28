@@ -17,9 +17,7 @@ use crate::bytecode::stabilize_reference_output;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
 use crate::editor::document::keep_fields_of;
-use crate::editor::paths::{
-    build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
-};
+use crate::editor::paths::{TreePaths, build_editor_source_paths_by_index};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 pub(crate) use crate::project::place_diff_words::conflict_lines;
@@ -359,69 +357,40 @@ const OUTLINE_CHILDREN: usize = 60;
 /// path. None of it reads a value, so a store read by its rows has it whole.
 struct TextLayout {
     head: String,
-    path_segments_by_index: Vec<Option<Vec<String>>>,
-    path_ordinals_by_index: Vec<Option<Vec<usize>>>,
-    canonical_settings_ids_by_index: Vec<Option<String>>,
+    paths: TreePaths,
     rows: Vec<(usize, String)>,
 }
 
 impl TextLayout {
     fn of(document: &SettingsBytecode) -> Self {
-        let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
-        for (index, instance) in document.instances.iter().enumerate() {
-            children
-                .entry(instance.parent_index)
-                .or_default()
-                .push(index);
-        }
+        let children = settings_children_by_parent(document);
         let head = format!(
             "# renium store v{}: {} instances\n",
             document.version,
             document.instances.len()
         );
-        let service = document
-            .instances
-            .iter()
-            .find(|instance| instance.parent_index.is_none())
-            .map(|instance| instance.name.as_str())
-            .unwrap_or_default();
-        let (path_segments_by_index, path_ordinals_by_index) =
-            build_editor_instance_path_parts(document, service);
-        let canonical_settings_ids_by_index = document
-            .instances
-            .iter()
-            .map(|instance| Some(instance.settings_id.clone()))
+        let roots = (0..document.instances.len())
+            .filter(|index| document.instances[*index].parent_index.is_none())
             .collect::<Vec<_>>();
-        let mut stack: Vec<(usize, String)> = Vec::new();
-        for root in children
-            .get(&None)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-        {
-            stack.push((root, String::new()));
-        }
-        let mut rows = Vec::with_capacity(document.instances.len());
-        while let Some((index, parent_path)) = stack.pop() {
-            let instance = &document.instances[index];
-            let path = if parent_path.is_empty() {
-                visible(&instance.name).into_owned()
-            } else {
-                format!("{parent_path}/{}", visible(&instance.name))
+        let service = roots
+            .first()
+            .map_or("", |root| document.instances[*root].name.as_str());
+        let mut pending = (roots.iter().rev())
+            .map(|root| (*root, None))
+            .collect::<Vec<(usize, Option<usize>)>>();
+        let mut rows = Vec::<(usize, String)>::with_capacity(document.instances.len());
+        while let Some((index, parent)) = pending.pop() {
+            let name = visible(&document.instances[index].name);
+            let path = match parent.map(|parent| rows[parent].1.as_str()) {
+                Some(above) if !above.is_empty() => format!("{above}/{name}"),
+                _ => name.into_owned(),
             };
-            if let Some(kids) = children.get(&Some(index)) {
-                for kid in kids.iter().rev() {
-                    stack.push((*kid, path.clone()));
-                }
-            }
+            pending.extend((children[index].iter().rev()).map(|kid| (*kid, Some(rows.len()))));
             rows.push((index, path));
         }
         Self {
             head,
-            path_segments_by_index,
-            path_ordinals_by_index,
-            canonical_settings_ids_by_index,
+            paths: TreePaths::of(document, service, &children),
             rows,
         }
     }
@@ -526,15 +495,28 @@ impl TextLayout {
     /// The lines of `rows`, some of the layout's, which hold their values in
     /// `document`.
     fn render(&self, document: &SettingsBytecode, rows: &[(usize, String)]) -> String {
+        use std::io::Write as _;
+
         let stabilize = |record: &mut Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
-                &self.canonical_settings_ids_by_index,
+                |index| self.paths.path(document, index),
+                &[],
                 record,
             )
         };
-        let mut out = String::new();
+        let mut out = Vec::new();
+        let value_line = |out: &mut Vec<u8>, mark: &str, key: &str, value: &Value| {
+            let _ = write!(out, "  {mark}{} = ", visible(key));
+            let from = out.len();
+            let _ = serde_json::to_writer(&mut *out, value);
+            let written = std::str::from_utf8(&out[from..]).map(visible);
+            if let Ok(Cow::Owned(escaped)) = written {
+                out.truncate(from);
+                out.extend(escaped.into_bytes());
+            }
+            out.push(b'\n');
+        };
         for (index, path) in rows {
             let instance = &document.instances[*index];
             let _ = writeln!(
@@ -559,16 +541,16 @@ impl TextLayout {
                     );
                     continue;
                 }
-                let _ = writeln!(out, "  {} = {}", visible(key), visible(&value.to_string()));
+                value_line(&mut out, "", key, value);
             }
             let attribute_record = text_record(&instance.attributes, stabilize);
             let mut attributes: Vec<(&String, &Value)> = attribute_record.iter().collect();
             attributes.sort_by(|a, b| a.0.cmp(b.0));
             for (key, value) in attributes {
-                let _ = writeln!(out, "  @{} = {}", visible(key), visible(&value.to_string()));
+                value_line(&mut out, "@", key, value);
             }
         }
-        out
+        String::from_utf8(out).expect("JSON and names are UTF-8")
     }
 
     /// `render` of `rows` in pieces that follow one another.
@@ -600,9 +582,9 @@ pub(crate) fn settings_doc_to_text(document: &SettingsBytecode) -> String {
     TextLayout::of(document).whole(document)
 }
 
-/// The rows a view or a comparison reads at a time: those of one block of a
-/// store.
-pub(super) const VIEW_ROWS_AT_ONCE: usize = 4_096;
+/// The rows a view or a comparison reads at a time: those of eight blocks of
+/// a store, which are decoded beside one another.
+pub(super) const VIEW_ROWS_AT_ONCE: usize = 32_768;
 
 /// What gives the rows of a document their values a turn at a time, as
 /// `RowReader::walk_turns` does: the reader of a store, or the DOM of a place
@@ -772,9 +754,7 @@ pub(crate) fn vc_textconv(args: VcTextconvArgs) -> Result<()> {
 struct ViewTree {
     children_by_parent: Vec<Vec<usize>>,
     source_paths: Vec<Option<PathBuf>>,
-    path_segments_by_index: Vec<Option<Vec<String>>>,
-    path_ordinals_by_index: Vec<Option<Vec<usize>>>,
-    canonical_settings_ids_by_index: Vec<Option<String>>,
+    paths: TreePaths,
 }
 
 impl ViewTree {
@@ -786,24 +766,15 @@ impl ViewTree {
             .find(|instance| instance.parent_index.is_none())
             .map(|instance| instance.name.clone())
             .unwrap_or_default();
-        let (path_segments_by_index, path_ordinals_by_index) =
-            build_editor_instance_path_parts(document, &service);
-        let canonical_settings_ids_by_index = document
-            .instances
-            .iter()
-            .map(|instance| Some(instance.settings_id.clone()))
-            .collect::<Vec<_>>();
         let source_paths = build_editor_source_paths_by_index(
             document,
             &service,
             &super::storage::source_directory(file),
         );
         Self {
+            paths: TreePaths::of(document, &service, &children_by_parent),
             children_by_parent,
             source_paths,
-            path_segments_by_index,
-            path_ordinals_by_index,
-            canonical_settings_ids_by_index,
         }
     }
 
@@ -823,8 +794,8 @@ impl ViewTree {
         let stabilized = |mut record: Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
-                &self.canonical_settings_ids_by_index,
+                |index| self.paths.path(document, index),
+                &[],
                 &mut record,
             );
             Value::Object(record)
@@ -2265,6 +2236,64 @@ fn settle_references_to_removed_instances(
             });
         }
     }
+    if !settlement.placement.kept.is_empty() {
+        refer_to_what_a_decision_kept(merged, settlement, &service);
+    }
+}
+
+/// Whether the value of a reference names nothing.
+pub(crate) fn names_nothing(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(reference)) => {
+            let mut selectors = SETTINGS_REFERENCE_SELECTOR_KEYS.iter();
+            !selectors.any(|selector| reference.contains_key(*selector))
+        }
+        Some(_) => false,
+    }
+}
+
+/// A side that removed an instance refers to nothing where it referred to it,
+/// which is no change of its own. Where a decision for the other side keeps
+/// the instance, that side's references to it come back too.
+fn refer_to_what_a_decision_kept(
+    merged: &mut [VcMergedInstance],
+    settlement: &ReferenceSettlement<'_>,
+    service: &str,
+) {
+    let (sides, placement) = (settlement.sides, &*settlement.placement);
+    let kept_by = |ours: bool, id: &str| {
+        let removal = || settlement.removals.get(id)?.side;
+        placement.kept.contains(id)
+            && sides.index(!ours, id).is_none()
+            && placement.follows.get(id).copied().or_else(removal) == Some(ours)
+    };
+    for record in merged {
+        for ours in [true, false] {
+            let rows = [ours, !ours].map(|side| {
+                let row = sides.index(side, &record.settings_id)?;
+                Some(&sides.document(side).instances[row])
+            });
+            let [Some(has), Some(lacks)] = rows else {
+                continue;
+            };
+            for (has, lacks, now) in [
+                (&has.properties, &lacks.properties, &mut record.properties),
+                (&has.attributes, &lacks.attributes, &mut record.attributes),
+            ] {
+                for (field, value) in has {
+                    let mut kept = false;
+                    for_each_reference(value, &mut |object| {
+                        let target = same_store_reference_id(object, service);
+                        kept |= target.is_some_and(|id| kept_by(ours, id));
+                    });
+                    if kept && names_nothing(lacks.get(field)) && names_nothing(now.get(field)) {
+                        now.insert(field.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Siblings of one name are told apart by their order, so what came back to
@@ -2869,7 +2898,7 @@ pub(super) fn merge_base(project: Option<&Path>, one: &str, other: &str) -> Resu
 }
 
 /// The id of the commit a revision names.
-pub(super) fn commit_id(root: &Path, revision: &str) -> Result<String> {
+pub(crate) fn commit_id(root: &Path, revision: &str) -> Result<String> {
     let commit = format!("{revision}^{{commit}}");
     let asked = ["rev-parse", "--verify", &commit].map(str::to_string);
     let id = run_git_checked("git", &asked, root);
@@ -2882,13 +2911,13 @@ pub(super) fn commit_id(root: &Path, revision: &str) -> Result<String> {
 }
 
 /// Where a project lies in its Git repository.
-pub(super) struct Repository {
+pub(crate) struct Repository {
     top: PathBuf,
     inside: String,
 }
 
 impl Repository {
-    pub(super) fn of(root: &Path) -> Result<Self> {
+    pub(crate) fn of(root: &Path) -> Result<Self> {
         let asked = ["rev-parse", "--show-toplevel", "--show-prefix"].map(str::to_string);
         let told = run_git_checked("git", &asked, root)?;
         let mut lines = told.lines();
@@ -2901,7 +2930,7 @@ impl Repository {
 
     /// Puts the project's files as a commit holds them in `folder`, where the
     /// files of another one may stand from an earlier call.
-    pub(super) fn checkout(&self, commit: &str, folder: &Path) -> Result<()> {
+    pub(crate) fn checkout(&self, commit: &str, folder: &Path) -> Result<()> {
         let index = folder.join(".renium").join("index");
         fs::create_dir_all(index.with_file_name(""))?;
         let git = |arguments: &[&str]| -> Result<()> {
@@ -3394,11 +3423,23 @@ pub(crate) fn rows_placed_apart(
         return Ok(None);
     };
     let apart = |sides: [&StoreSide; 2], at: &[Option<usize>]| {
+        let [mine, theirs] = sides.map(|side| &side.structure.instances);
+        let one = Arc::ptr_eq(&sides[0].structure, &sides[1].structure);
+        let same_place = |row: usize, at: usize| {
+            let parents = [mine[row].parent_index, theirs[at].parent_index];
+            mine[row].name == theirs[at].name
+                && mine[row].class_name == theirs[at].class_name
+                && match parents {
+                    [Some(row), Some(at)] => mine[row].settings_id == theirs[at].settings_id,
+                    parents => parents == [None, None],
+                }
+        };
         let same = |row: usize, at: usize| {
             sides[0].digests[row] == sides[1].digests[at]
                 && sides[0].unique_ids[row] == sides[1].unique_ids[at]
+                && (one || same_place(row, at))
         };
-        (at.iter().enumerate())
+        (at.par_iter().enumerate())
             .filter(|(row, at)| at.is_none_or(|at| !same(*row, at)))
             .map(|(row, _)| row)
             .collect::<Vec<_>>()
@@ -3440,8 +3481,8 @@ fn stores_beside<const N: usize>(
     );
     let (base, others) = (base?, others?);
     let intact = rayon::join(
-        || base.intact(),
-        || others.par_iter().all(BlockStore::intact),
+        || base.intact_beside(None),
+        || (others.par_iter()).all(|other| other.intact_beside(Some(&base))),
     );
     if intact != (true, true) {
         return Ok(None);
@@ -3509,12 +3550,8 @@ fn store_side(
         .into_par_iter()
         .map(|index| {
             let shared = shared.get(index) == Some(&true);
-            if shared && known.is_some() {
+            if shared && (known.is_some() || !with_unique_ids) {
                 return Ok(Vec::new());
-            }
-            if shared && !with_unique_ids {
-                let alike = ([0; 16], [0; 16], [0; 16], None);
-                return Ok(vec![alike; store.rows_of_block(index).len()]);
             }
             store.block_digests(index, &structure.instances, moved.as_ref(), shared)
         })
@@ -3523,10 +3560,18 @@ fn store_side(
     let (mut digests, mut unique_ids) = (Vec::with_capacity(count), Vec::with_capacity(count));
     let mut named = Vec::new();
     for (index, rows) in blocks.into_iter().enumerate() {
-        if let Some(known) = known.filter(|_| rows.is_empty()) {
-            let rows = store.rows_of_block(index);
-            digests.extend_from_slice(&known.digests[rows.clone()]);
-            unique_ids.extend_from_slice(&known.unique_ids[rows]);
+        if rows.is_empty() {
+            let end = store.rows_of_block(index).end;
+            match known {
+                Some(known) => {
+                    digests.extend_from_slice(&known.digests[digests.len()..end]);
+                    unique_ids.extend_from_slice(&known.unique_ids[unique_ids.len()..end]);
+                }
+                None => {
+                    digests.resize(end, [0; 16]);
+                    unique_ids.resize(end, [0; 16]);
+                }
+            }
         }
         for (digest, unique_id, _, names_another) in rows {
             digests.push(digest);

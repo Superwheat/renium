@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use ahash::{AHashMap, AHashSet};
 
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::SettingsBytecode;
@@ -22,11 +22,11 @@ pub(crate) fn assign_editor_instance_paths(
             ..Default::default()
         });
     }
-    let mut seen_names: HashMap<String, usize> = HashMap::new();
+    let mut seen_names = AHashMap::<&str, usize>::new();
     for child_index in children_by_parent.get(index).map_or(&[][..], Vec::as_slice) {
         let child = &document.instances[*child_index];
         let child_ordinal = seen_names
-            .entry(child.name.clone())
+            .entry(&child.name)
             .and_modify(|count| *count += 1)
             .or_insert(1);
         path_segments.push(child.name.clone());
@@ -94,9 +94,9 @@ pub(crate) fn editor_child_stems(
     child_indices: &[usize],
 ) -> Vec<(usize, String, usize)> {
     count_whole_store_pass();
-    let mut name_counters: HashMap<&str, usize> = HashMap::new();
-    let mut used_stem_keys = HashSet::new();
-    let mut next_suffix_by_base = HashMap::new();
+    let mut name_counters = AHashMap::<&str, usize>::with_capacity(child_indices.len());
+    let mut used_stem_keys = AHashSet::with_capacity(child_indices.len());
+    let mut next_suffix_by_base = AHashMap::new();
     let mut named_children = Vec::with_capacity(child_indices.len());
     for child_index in child_indices {
         let child = &document.instances[*child_index];

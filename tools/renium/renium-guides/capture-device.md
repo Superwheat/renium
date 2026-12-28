@@ -16,7 +16,9 @@ rbx sc thumbnail.png --look-at Workspace.Scene --from 10,6,20 --fov 50 --no-ui -
 
 - `--look-at` takes a part, model, folder, rig, effect or point, also a stored one such as `ReplicatedStorage.Models.Axe`, and shows the models of a stored folder side by side. A name that exists once needs no path. The player's camera stays as it is, so never move the camera yourself. A map so large that it is seen from far off is shown without the haze and fog of the place, and `view` says so.
 - `--no-ui` hides the interface, `--lit` lights a dark place for the picture, `--annotate PATH` draws a border around an element.
-- `--look-at`, `--from`, `--fov`, `--no-ui` and `--lit` also work on `rs`, and on `inp` with `--shot` or `--frames-ms`.
+- `--level 1` draws the picture as a weak device does, 21 at best, and puts Studio's level back. `sc --levels 1,8,21` shows them side by side.
+- `--look-at`, `--from`, `--fov`, `--no-ui`, `--lit` and `--level` also work on `rs`, and on `inp` with `--shot` or `--frames-ms`.
+- When `view.note` says that something hides the thing or fills the picture, take the picture from elsewhere.
 - A client has nothing of ServerStorage. Look at what is kept there in Edit.
 - A picture of a client waits up to 1.5 s for a still screen (`--no-settle` does not), and `--wait-assets 5` waits longer for its images.
 - Give a file name only when the user should have the file. Without one it stays outside the project, and Renium removes it later.
@@ -29,7 +31,7 @@ rbx sc --look-at Workspace.Map --no-ui before.png
 rbx sc --same-as before.png
 ```
 
-After the change it looks again from the same place and says `"same":true`, or names in `differs` what stands where the picture changed. Take both in the same Studio at the same render quality. In Play Roblox changes the quality by itself, shadows included, so fix it with `rbx gfx 3 -p 1` before the first one. What moves by itself is left out. A picture without `--look-at` compares the interface. Kept as a check (`rbx do`) it proves the look after every later change.
+After the change it looks again from the same place and says `"same":true`, or names in `differs` what stands where the picture changed. Take both in the same Studio at the same render quality. In Play Roblox changes the quality by itself, shadows included, so take the first one with `--level 3`; the second has the same. `--same-as before.png --level 1` names what only better devices show. What moves by itself is left out. A picture without `--look-at` compares the interface. Kept as a check (`rbx do`) it proves the look after every later change.
 
 ## Capture a closed window with `--preview`
 
@@ -49,17 +51,32 @@ rbx sc -p 1 --like design/Shop.html
 ```powershell
 rbx rs -p 1 --max-seconds 6
 rbx inp -p 1 hold W 700
-rbx re                        # stops, and answers with the video and up to 12 frames of it
-rbx rf VIDEO.mp4 --page 1     # 12 frames in a row; --frame 15 is one at full size, --at-ms 0,100,250 these moments
+rbx re                        # stops, and answers with the video, up to 12 frames of it and what jumps in it
+rbx rf VIDEO.mp4 --page 1     # 12 frames in a row; --frame 15 is one at full size, --at-ms 0,100,250 these moments, up to 48
+rbx rf BEFORE.mp4 AFTER.mp4 --at-ms 0,200,400 --crop 0.25,0.25,0.5,0.5    # films side by side, this part of them
 ```
 
 - For one input `rbx inp -p 1 key E --frames-ms 0,100,200,400` does it all in one call.
-- `sampled: true` means that frames are left out of the overview. Only all pages show that a short glitch never came.
-- `re` takes the same `--page`, `--frame`, `--frames` and `--at-ms` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
+- `jumps` names each place where a picture does not fit the ones around it: something shows, vanishes or moves for a frame, or changes at once and stays. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. A cut you meant is named too. So you need no script and no reading of all pages to find a flash or a pop. What fades within some frames is not a jump. On a slow computer Roblox changes the detail of textures and shadows by itself, which is named as a change that stays: `--level 3` keeps that out.
+- `re` takes the same `--page`, `--frame`, `--frames`, `--at-ms` and `--crop` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
+- `--crop` takes pixels of the film, pixels of a smaller copy (`240,135,480,270@960`) or shares of it, and shows that part larger. `jumps` gives the area to use.
+- Up to four films stand side by side, each row one moment of all of them. Without `--at-ms` it takes four moments that all of them have.
+- `--at-game 1766860000.25` takes moments by `workspace:GetServerTimeNow()`: print that in the game where something happens, and find it in the film.
+- A film of a client also says in `looksWrong` when the player walked on the spot, and against what.
 - Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it. `picturesPerSecond` is there when pictures repeat in the clip, and says how many a second were new.
 - Pictures and recordings show the game's view, never the rest of Studio's window. `viewHidden` says for how long another tab covered it: the clip stands still meanwhile.
 - Never minimize the window you record or test: it draws hardly any frames. Leave it behind the others.
 - `rs --look-at PATH` follows a thing that moves.
+
+## Start at an event: `rs --when`
+
+```powershell
+rbx rs -p 1 --when 'Round.State == "Playing"' --max-seconds 4
+rbx l 'Round.start()'
+rbx re
+```
+
+The film begins right before the condition holds, 0.05 to 0.1 s at 60 pictures a second, so nothing is too late or cut off. It takes what `rbx wait` takes, a path on the screen too (`--when Shop.Window`), and watches from `rs` on, for up to 120 s (`--timeout`). `re` waits for it and for `--max-seconds` after it (10 unless given), and says so when it never came. What sets it off runs between the two.
 
 ## A clip to show people
 
@@ -69,7 +86,7 @@ rbx inp -p 1 hold W 4000
 rbx re
 ```
 
-- `--size` has the game drawn at that size and at the best graphics level while it is recorded, whatever size Studio's window has, and then puts both back. It works for `--studio` and with a device too. An interface with sizes in pixels gets as small as on such a screen: record at 1080p when that shows.
+- `--size` has the game drawn at that size and at the best graphics level, or that of `--level`, while it is recorded, whatever size Studio's window has, and then puts both back. It works for `--studio` and with a device too. An interface with sizes in pixels gets as small as on such a screen: record at 1080p when that shows.
 - The clip has 60 different pictures a second at even times. Play the scene at full speed and use the clip as it is. A game slowed down and sped up again, or frames blended for smoothness or motion blur, get a second outline around everything that moves.
 - For a cut, copy the video where you can (`ffmpeg -c copy`), and encode it once at most, at the same size and 60 FPS.
 - `throttled` means that this computer does not draw the scene that fast at that size. Take the next smaller one.
@@ -98,9 +115,13 @@ The first plays an effect alone, in Edit too, by its `EmitCount`, `EmitDelay` an
 
 ## What `looksWrong` tells
 
-Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, and joints that cannot work. Fix each line or know why it is meant.
+Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. Text of the screen without a background is measured in the picture itself, against the world behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
 
 - New faults come first. Those already told are only named for ten minutes, and `rbx ui PATH -p 1` tells them again.
+- In Play a picture of the world also says when the light was still changing or the camera stood inside a part or right before one: such a picture proves nothing about light or place, so take it again.
+- Of the world it also names large things that look solid and let players through, and particles that fly through a wall or a roof. In Play it compares with the server: "CanCollide is on on the server and off on the client" is a script on the client.
+- Of a recorded camera it says when the view stays turned after a shake: add the shake to where the camera belongs, not to where it was the frame before.
+- `re` names the faults of the screen that was filmed.
 - `looked` says what a look at a large map has not reached yet. The same call goes on there.
 - No `looksWrong` means none of these faults. Whether it looks good you must see yourself.
 
@@ -117,6 +138,8 @@ rbx rf src/ReplicatedStorage/Sounds.luau 9120386436 step.ogg     # the sounds a 
 - `sounds` lists what played in the clip, when, how often, how loud at the player's ear and from how far. `soundsWrong` names what did not load, played twice, was cut off or crackles.
 - `heard` is measured from the sound itself: loudness in LUFS, `hits` (the seconds at which something sets in, to compare with the frames) and `silent`, the stretches without a sound. Only it has what `SoundService:PlayLocalSound` and `PlayOnRemove` play.
 - Recordings on a Mac have no sound track and no `heard`. Elsewhere it is recorded wherever the focus goes and while Renium mutes Studio too; with `rbx audio off` the speakers play it meanwhile. Read `audio` and `audioError` before you hand over a clip that needs sound. `--no-audio` leaves it out.
+- You need no recording to hear of a fault. A client listens to its own sounds for the whole test, and the next command that touches the test tells it once, as `[sound]`: what plays twice at once, is cut off, reaches no listener, is hardly heard because something else is ten times louder all the while, or is heard far off through a wall because nobody set its `RollOffMaxDistance`.
+- `rf` and the upload of a sound name files that begin or end in the middle of their wave: these click each time they play.
 - `rf` names sounds far louder or quieter than the rest with the `Volume` that evens them, sounds without the SoundGroup they are kept in, and in `notPublic` those that play only in their owner's games.
 
 ## Phones, tablets and screen sizes: `rbx dev`
@@ -144,7 +167,7 @@ rbx sc -p 1
 rbx gfx restore -p 1
 ```
 
-Raise it when a picture is blurred or has no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. The level stays in Studio's settings after it closes, so always restore it, with the same `-p`. A restore runs in a batch even after a failed step.
+For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` on automatic graphics the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it, with the same `-p`. A restore runs in a batch even after a failed step.
 
 ## Linux
 

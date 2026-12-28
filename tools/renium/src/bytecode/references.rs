@@ -811,15 +811,33 @@ impl ReferenceKeys {
         }
         for (service, document) in documents {
             let arrived = scope.and_then(|scope| scope.arrived.get(service));
-            for (row, instance) in document.instances.iter().enumerate() {
+            let rows = document.instances.par_iter().enumerate();
+            let keys = rows.fold(Self::default, |mut keys, (row, instance)| {
                 let whole = scope.is_none() || arrived.is_some_and(|rows| rows.contains(&row));
                 let wanted =
                     |object: &Map<String, Value>| whole || moved.names_object(service, object);
                 let values = instance.properties.values();
                 values
                     .chain(instance.attributes.values())
-                    .for_each(|value| self.add_value_where(service, value, &wanted));
-            }
+                    .for_each(|value| keys.add_value_where(service, value, &wanted));
+                keys
+            });
+            self.add(keys.reduce(Self::default, |mut one, other| {
+                one.add(other);
+                one
+            }));
+        }
+    }
+
+    fn add(&mut self, mut other: Self) {
+        if self.ids.len() < other.ids.len() {
+            std::mem::swap(self, &mut other);
+        }
+        self.ids.extend(other.ids);
+        self.names.extend(other.names);
+        self.paths.extend(other.paths);
+        for (service, rows) in other.rows {
+            self.rows.entry(service).or_default().extend(rows);
         }
     }
 

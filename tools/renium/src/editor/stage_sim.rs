@@ -18,18 +18,22 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
 use super::sync::{EditorSettingsTransaction, collect_project_editor_changes};
 use super::types::EditorChangeSet;
+use crate::automation::tools::script_files;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{
-    forget_projection, load_project, stage_project, stage_project_cached,
+    LoadedProject, forget_projection, leave_projection, load_project, stage_one_service,
+    stage_project, stage_project_cached, stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
 };
+use crate::system::files::service_settings_path;
 use crate::tests::support::{SimRng, run_seeds};
 
 const DEFAULT_SEEDS: u64 = 8;
@@ -89,7 +93,7 @@ impl Project {
 
     /// Writes text no earlier write of this run had, of another length than
     /// the file holds now: the kept copy tells a changed file by its size
-    /// and time.
+    /// and time. Half of the files are old, as most of a project's are.
     fn write(&mut self, path: &Path) -> Result<(), String> {
         self.counter += 1;
         let mut text = format!("return {}\n", self.counter);
@@ -98,7 +102,13 @@ impl Project {
             text.push('\n');
         }
         fs::create_dir_all(path.parent().unwrap()).map_err(text_of)?;
-        fs::write(path, text).map_err(text_of)
+        fs::write(path, text).map_err(text_of)?;
+        if self.counter.is_multiple_of(2) {
+            let written = SystemTime::now() - Duration::from_secs(3600 - self.counter);
+            let file = fs::File::options().write(true).open(path);
+            (file.and_then(|file| file.set_modified(written))).map_err(text_of)?;
+        }
+        Ok(())
     }
 
     /// One edit; returns what it did and the paths it touched.
@@ -317,6 +327,47 @@ fn first_difference(
         .map(|path| format!("the kept copy still holds {path}"))
 }
 
+/// Reads some services, each composed alone, and then all in the copy that
+/// leaves services in their own files, and fails where one differs from the
+/// same one in the `whole` project.
+fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> Result<(), String> {
+    let mut services = Vec::new();
+    for service in fs::read_dir(whole).map_err(text_of)? {
+        let service = service.map_err(text_of)?.file_name();
+        services.push(service.to_string_lossy().into_owned());
+    }
+    services.sort();
+    for service in services.iter().filter(|_| rng.below(2) == 0) {
+        let alone = stage_one_service(loaded, service).map_err(text)?;
+        same_service(service, "alone", (&alone.root().join(service), whole))?;
+    }
+    let to_read = stage_to_read(loaded, None).map_err(text)?;
+    for service in &services {
+        let folder = to_read.stores().folder(service);
+        same_service(service, "to read", (&folder, whole))?;
+    }
+    Ok(())
+}
+
+fn same_service(service: &str, how: &str, (folder, whole): (&Path, &Path)) -> Result<(), String> {
+    let read = |folder: &Path| {
+        let mut files = match folder.is_dir() {
+            true => staged_files(folder)?,
+            false => BTreeMap::new(),
+        };
+        files.retain(|path, _| path.ends_with(".luau"));
+        let store = service_settings_path(folder);
+        if store.is_file() {
+            files.insert("store.renium".into(), fs::read(store).map_err(text_of)?);
+        }
+        Ok::<_, String>(files)
+    };
+    match first_difference(&read(folder)?, &read(&whole.join(service))?) {
+        Some(difference) => Err(format!("{service} {how}: {difference}")),
+        None => Ok(()),
+    }
+}
+
 fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut rng = SimRng(seed);
     let mut project = Project::new(seed)?;
@@ -347,12 +398,37 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
             let (changes, from_kept) = project.push(&named)?;
             let loaded = load_project(Some(&project_file), None).map_err(text)?;
-            let kept = stage_project_cached(&loaded, &named).map_err(text)?;
             let fresh = stage_project(&loaded).map_err(text)?;
+            // What reads leave in the kept copy is part of the service or all
+            // of them, and older than the files of the next step.
+            let reads_first = rng.below(2) == 0;
+            if reads_first {
+                match rng.below(6) {
+                    0 => forget_projection(&project_file),
+                    1 | 2 => drop(leave_projection(&project_file)),
+                    _ => {}
+                }
+                differences_read(&loaded, fresh.root(), &mut rng)
+                    .map_err(|difference| format!("step {step}: {difference}"))?;
+            }
+            if rng.below(4) == 0 {
+                let left = leave_projection(&project_file);
+                // A system cleans old files out of the temporary folder.
+                if rng.below(3) == 0
+                    && let Some(script) = script_files(&left).first()
+                {
+                    fs::remove_file(script).map_err(text_of)?;
+                }
+            }
+            let kept = stage_project_cached(&loaded, &named).map_err(text)?;
             let difference =
                 first_difference(&staged_files(kept.root())?, &staged_files(fresh.root())?);
             if let Some(difference) = difference {
                 return Err(format!("step {step}: {difference}"));
+            }
+            if !reads_first {
+                differences_read(&loaded, fresh.root(), &mut rng)
+                    .map_err(|difference| format!("step {step}: {difference}"))?;
             }
             if rng.below(2) == 0 {
                 forget_projection(&project_file);
@@ -371,6 +447,11 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
         }
         let (changes, _) = project.push(&[])?;
         project.finish(changes)?;
+        let loaded = load_project(Some(&project_file), None).map_err(text)?;
+        let adopted = stage_project(&loaded).map_err(text)?.adopted();
+        if !adopted.is_empty() {
+            return Err(format!("the stores hold all, yet {adopted:?} count as new"));
+        }
         project.wrong_store()?.map_or(Ok(()), Err)
     })();
     forget_projection(&project_file);

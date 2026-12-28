@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,7 +9,9 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -121,18 +125,12 @@ pub(crate) fn ends_with_ignore_ascii_case(value: &str, suffix: &str) -> bool {
 }
 
 pub(crate) fn path_key(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
-    for character in raw.chars() {
-        if character == '\\' && cfg!(windows) {
-            out.push('/');
-        } else if cfg!(windows) {
-            out.push(character.to_ascii_lowercase());
-        } else {
-            out.push(character);
-        }
+    let mut key = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        key.make_ascii_lowercase();
+        key = key.replace('\\', "/");
     }
-    out
+    key
 }
 
 pub(crate) fn exact_path_key(path: &Path) -> String {
@@ -144,17 +142,30 @@ pub(crate) fn path_word(path: &Path) -> String {
     crate::app::mcp::checks::quoted(&exact_path_key(path))
 }
 
-pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
+/// A name that says which process gave it, and that no other has.
+pub(crate) fn unique_name(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let (stamp, process) = (current_millis(), std::process::id());
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{process}-{stamp}-{count}")
+}
+
+pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    create_new_directory(parent, |_| unique_name(prefix))
+}
+
+/// Makes the first folder of those `named` gives a number from 0 on that
+/// `parent` does not hold yet.
+pub(crate) fn create_new_directory(
+    parent: &Path,
+    named: impl Fn(u32) -> String,
+) -> Result<PathBuf> {
     const LIMIT: Duration = Duration::from_secs(2);
-    let stamp = current_millis();
     let started = Instant::now();
+    let mut number = 0;
     loop {
-        let path = parent.join(format!(
-            "{prefix}{}-{stamp}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = parent.join(named(number));
+        number += 1;
         // Another command removes the parent when it was the last to use it. While it
         // happens a Mac calls that an invalid argument, and Windows denies access.
         match fs::create_dir_all(parent).and_then(|()| fs::create_dir(&path)) {
@@ -183,7 +194,12 @@ const TRASH_PREFIX: &str = ".renium-trash-";
 pub(crate) const EXPORT_STAGE_PREFIX: &str = "export-";
 
 /// The deletions `discard_directory` started that may still be running.
-static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+static PENDING_DISCARDS: Mutex<Vec<Discard>> = Mutex::new(Vec::new());
+
+struct Discard {
+    parent: PathBuf,
+    deletion: JoinHandle<()>,
+}
 
 /// Removes a directory tree without making the caller wait for it. The tree is
 /// renamed aside, which is instant on one volume, and deleted on a background
@@ -192,38 +208,84 @@ static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// deletion finished are swept here too, and so are the export stages of such
 /// processes, except one that files were moved aside into.
 pub(crate) fn discard_directory(path: &Path) {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let Some(parent) = path.parent().map(Path::to_path_buf) else {
+    let Some(parent) = path.parent() else {
         let _ = fs::remove_dir_all(path);
         return;
     };
-    let trash = parent.join(format!(
-        "{TRASH_PREFIX}{}-{}-{}",
-        std::process::id(),
-        current_millis(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let target = if fs::rename(path, &trash).is_ok() {
-        trash
-    } else {
-        path.to_path_buf()
-    };
-    let background_target = target.clone();
+    let target = moved_to_trash(path, parent).unwrap_or_else(|_| path.to_path_buf());
+    remove_in_background(target, parent.to_path_buf());
+}
+
+/// Has nothing stand at `path` any more when it returns, for what is written
+/// there next. The deletion goes on in `parent`, as that of
+/// `discard_directory` does.
+pub(crate) fn clear_directory(path: &Path, parent: &Path) -> io::Result<()> {
+    match moved_to_trash(path, parent) {
+        Ok(trash) => {
+            remove_in_background(trash, parent.to_path_buf());
+            Ok(())
+        }
+        Err(_) => fs::remove_dir_all(path),
+    }
+}
+
+fn moved_to_trash(path: &Path, parent: &Path) -> io::Result<PathBuf> {
+    let trash = parent.join(unique_name(TRASH_PREFIX));
+    fs::rename(path, &trash)?;
+    Ok(trash)
+}
+
+fn remove_in_background(target: PathBuf, parent: PathBuf) {
+    let (background_target, background_parent) = (target.clone(), parent.clone());
     let spawned = std::thread::Builder::new()
         .name("renium-discard".to_string())
         .spawn(move || {
-            let _ = fs::remove_dir_all(&background_target);
-            sweep_abandoned_trash(&parent);
+            remove_folder(&background_target);
+            sweep_abandoned_trash(&background_parent);
+            remove_empty_staging(&background_parent);
         });
     match spawned {
-        Ok(handle) => {
+        Ok(deletion) => {
             let mut pending = PENDING_DISCARDS.lock_recover();
-            pending.retain(|running| !running.is_finished());
-            pending.push(handle);
+            pending.retain(|running| !running.deletion.is_finished());
+            pending.push(Discard { parent, deletion });
         }
-        Err(_) => {
-            let _ = fs::remove_dir_all(&target);
+        Err(_) => remove_folder(&target),
+    }
+}
+
+/// Removes a folder, those in it on several threads: the disk answers for one
+/// file at a time, and most of the time goes into waiting for it.
+fn remove_folder(folder: &Path) {
+    fn remove(folder: &Path) -> io::Result<()> {
+        let (mut folders, mut others) = (Vec::new(), Vec::new());
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            match entry.file_type()?.is_dir() {
+                true => folders.push(entry.path()),
+                false => others.push(entry.path()),
+            }
         }
+        folders
+            .into_par_iter()
+            .try_for_each(|folder| remove(&folder))?;
+        others.into_par_iter().try_for_each(fs::remove_file)?;
+        fs::remove_dir(folder)
+    }
+    if remove(folder).is_err() {
+        let _ = fs::remove_dir_all(folder);
+    }
+}
+
+/// Removes the folder of staged copies in a project's `.renium` once it holds
+/// none, and that one where nothing else is in it.
+fn remove_empty_staging(folder: &Path) {
+    let is_staging = |name: &OsStr| name == "build-staging" || name == "nested-syncback";
+    if folder.file_name().is_some_and(is_staging)
+        && fs::remove_dir(folder).is_ok()
+        && let Some(metadata) = folder.parent()
+    {
+        let _ = fs::remove_dir(metadata);
     }
 }
 
@@ -231,26 +293,75 @@ pub(crate) fn discard_directory(path: &Path) {
 /// this before it exits: exiting stops the background threads, and a tree
 /// they had not finished deleting would stay on disk.
 pub(crate) fn wait_for_discards() {
+    wait_for_discards_in(|_| true);
+}
+
+/// Waits for those deletions that a look into a project could still see. A
+/// process that goes on calls this when a command of it is done.
+pub(crate) fn wait_for_discards_in_projects() {
+    let temporary = std::env::temp_dir();
+    wait_for_discards_in(|parent| parent != temporary);
+}
+
+fn wait_for_discards_in(is_awaited: impl Fn(&Path) -> bool) {
     // Another caller waits here until the deletions this one took have ended.
-    for handle in PENDING_DISCARDS.lock_recover().drain(..) {
-        let _ = handle.join();
+    let mut pending = PENDING_DISCARDS.lock_recover();
+    for discard in pending.extract_if(.., |discard| is_awaited(&discard.parent)) {
+        let _ = discard.deletion.join();
     }
+}
+
+/// The folders below the system's temporary one that a process keeps staged
+/// copies of projects in.
+pub(crate) const KEPT_STAGE_PREFIX: &str = "renium-projection-";
+
+/// Those of them that a process left when it ended (`left_copy`).
+pub(crate) const LEFT_STAGE_PREFIX: &str = "renium-composed-";
+
+/// How long one is there that nobody takes.
+const LEFT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Whether a path is that of such a copy or in one.
+pub(crate) fn is_kept_stage(path: &Path) -> bool {
+    path.iter()
+        .any(|part| part.to_string_lossy().starts_with(KEPT_STAGE_PREFIX))
+}
+
+/// Removes what processes that were killed left in `parent`, while this one
+/// goes on.
+pub(crate) fn sweep_abandoned(parent: PathBuf) {
+    let sweep = std::thread::Builder::new().name("renium-sweep".to_string());
+    let _ = sweep.spawn(move || sweep_abandoned_trash(&parent));
 }
 
 fn sweep_abandoned_trash(parent: &Path) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
+    let is_own = parent.ends_with(".renium");
     let current_pid = std::process::id();
     for entry in entries.flatten() {
         let name = entry.file_name();
+        if name.to_string_lossy().starts_with(LEFT_STAGE_PREFIX) {
+            let written = entry.metadata().and_then(|folder| folder.modified()).ok();
+            let age = written.and_then(|written| written.elapsed().ok());
+            // Under another name first: a process may want it just now.
+            if age.is_some_and(|age| age > LEFT_FOR)
+                && let Ok(trash) = moved_to_trash(&entry.path(), parent)
+            {
+                remove_folder(&trash);
+            }
+            continue;
+        }
         let Some(pid) = name
             .to_str()
             .and_then(|value| {
-                value.strip_prefix(TRASH_PREFIX).or_else(|| {
+                let left = [TRASH_PREFIX, KEPT_STAGE_PREFIX];
+                let left = left.iter().find_map(|prefix| value.strip_prefix(prefix));
+                left.or_else(|| {
                     value
                         .strip_prefix(EXPORT_STAGE_PREFIX)
-                        .filter(|_| !entry.path().join("previous").exists())
+                        .filter(|_| is_own && !entry.path().join("previous").exists())
                 })
             })
             .and_then(|value| value.split_once('-'))
@@ -901,6 +1012,26 @@ fn replace_with_parts<'a>(
 }
 
 pub(crate) fn sanitize_name(input: &str) -> String {
+    sanitized_name(input).into_owned()
+}
+
+/// `sanitize_name`, which leaves nearly every name as it is.
+pub(crate) fn sanitized_name(input: &str) -> Cow<'_, str> {
+    let plain = |byte: u8| {
+        (b' '..0x7f).contains(&byte)
+            && !matches!(
+                byte,
+                b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+            )
+    };
+    let bytes = input.as_bytes();
+    if (1..=100).contains(&bytes.len())
+        && bytes.iter().copied().all(plain)
+        && !matches!(bytes.last(), Some(b' ' | b'.'))
+        && !is_windows_reserved_name(input)
+    {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         let invalid = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
@@ -928,7 +1059,7 @@ pub(crate) fn sanitize_name(input: &str) -> String {
     if is_windows_reserved_name(&final_name) {
         final_name.insert(0, '_');
     }
-    final_name
+    Cow::Owned(final_name)
 }
 
 pub(crate) fn sanitize_ascii_identifier(value: &str) -> String {
@@ -945,17 +1076,24 @@ pub(crate) fn sanitize_ascii_identifier(value: &str) -> String {
 }
 
 pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|number| {
-                matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-            })
+    let stem = name.split('.').next().unwrap_or(name);
+    let is =
+        |names: &[&str], name: &str| names.iter().any(|known| known.eq_ignore_ascii_case(name));
+    match stem.len() {
+        3 => is(&["CON", "PRN", "AUX", "NUL"], stem),
+        4 => matches!(stem.as_bytes()[3], b'1'..=b'9') && is(&["COM", "LPT"], &stem[..3]),
+        _ => false,
+    }
 }
 
 pub(crate) fn normalized_child_stem_key(value: &str) -> String {
+    if value.is_ascii() {
+        let mut key = value.to_ascii_lowercase();
+        if key.contains('\\') {
+            key = key.replace('\\', "/");
+        }
+        return key;
+    }
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if ch == '\\' {
@@ -967,13 +1105,16 @@ pub(crate) fn normalized_child_stem_key(value: &str) -> String {
     out
 }
 
+/// The stem of an instance's files beside those of its siblings before it:
+/// `used_stem_keys` are theirs, and `next_suffix_by_base` the next number for
+/// each that more than one of them would have.
 pub(crate) fn unique_child_stem(
     raw_name: &str,
     class_name: &str,
-    used_stem_keys: &mut HashSet<String>,
-    next_suffix_by_base: &mut HashMap<String, usize>,
+    used_stem_keys: &mut AHashSet<String>,
+    next_suffix_by_base: &mut AHashMap<String, usize>,
 ) -> String {
-    let base = sanitize_name(raw_name);
+    let base = sanitized_name(raw_name);
     let base_key = normalized_child_stem_key(&base);
     // `init.*` names the containing directory's own script, and a module's file
     // `Name.server.luau` would be of the Script `Name`.
@@ -982,9 +1123,9 @@ pub(crate) fn unique_child_stem(
         .find_map(|kind| base_key.strip_suffix(kind));
     let of_another =
         kind.unwrap_or(&base_key) == "init" || class_name == "ModuleScript" && kind.is_some();
-    if !of_another && used_stem_keys.insert(base_key.clone()) {
-        next_suffix_by_base.entry(base_key).or_insert(2);
-        return base;
+    if !of_another && !used_stem_keys.contains(&base_key) {
+        used_stem_keys.insert(base_key);
+        return base.into_owned();
     }
 
     let next_suffix = next_suffix_by_base.entry(base_key).or_insert(2);

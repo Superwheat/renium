@@ -13,6 +13,8 @@ use crate::studio::native::capture::{AmbiguousCaptureUniqueIds, CaptureUnavailab
 
 /// The command the helper is started with.
 pub(crate) const COMMAND: &str = "native-host";
+/// What stands behind that where it logs every step.
+pub(super) const LOGS: &str = "logs";
 /// The line the helper says on which Studio it serves.
 pub(super) const GREETING: u32 = 0;
 
@@ -228,9 +230,10 @@ macro_rules! calls {
             prune_gamepads(active: &[String]) -> () = prune_gamepads;
             disconnect_gamepads(runtimes: &[String]) -> () = disconnect_gamepads;
             open_native_input(runtime: &str, init: &GamepadInitialState) -> () = super::open_native_input;
-            send_native_input(runtime: &str, input: NativeInput, down: bool) -> bool = super::send_native_input;
+            send_native_input(runtime: &str, input: &NativeInput, down: bool) -> bool = super::send_native_input;
             release_inputs(runtime: &str) -> () = release_inputs;
             platform_trigger_studio_action(title: &str, action: &str) -> StudioActionOutcome = super::platform_trigger_studio_action;
+            platform_studio_plugins(title: &str, request: &str) -> String = super::platform_studio_plugins;
         }
     };
 }

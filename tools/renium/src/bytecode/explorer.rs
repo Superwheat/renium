@@ -884,8 +884,8 @@ pub(crate) fn bytecode_explorer_batch_result(mut args: BytecodeExplorerBatchArgs
             bail!("--project-root requires --service");
         }
         let loaded = load_structural_project(None, project_root)?;
-        let staged = config::stage_project(&loaded)?;
         let service = canonical_explorer_service_name(&args.service);
+        let staged = config::stage_one_service(&loaded, &service)?;
         let staged_settings = service_settings_path(&staged.root().join(&service));
         let (document, rows) = if staged_settings.is_file() {
             read_store(&staged_settings)?

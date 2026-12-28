@@ -684,7 +684,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		os = virtualOs,
 		task = virtualTask,
 		script = { Parent = { BridgePace = { unixMillis = function() return math.round(virtualClock * 1000) end },
-			BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+			BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
 		require = function(module) return module end,
 	},
 })()
@@ -856,15 +856,24 @@ do
 	assert(result.ok and result.matches[1].path == "Hud.Backdrop")
 	assert(result.skipped[1] == "Hud.Optional" and result.hits[1].path == "Hud.Backdrop")
 	assert(#result.hits == 2 and result.hits[2].x == 620 and result.hits[2].path == "Hud.Backdrop")
-	consoleMessage("during start", "MessageError")
-	local startup = api.getConsoleOutput({ markStep = true })
-	assert(startup.entries[#startup.entries].message == "during start")
+	local function told()
+		local news = {}
+		api.news.hand(function(items)
+			news = items
+			return true
+		end)
+		return news
+	end
+	told()
 	consoleMessage("ignored", "MessageWarning")
-	consoleMessage("bad input", "MessageError")
-	local sinceStart = api.getConsoleOutput({ sinceStep = true })
-	assert(#sinceStart.entries == 2 and sinceStart.entries[1].message == "ignored" and sinceStart.earlierErrors >= 1)
-	local errors = api.getConsoleOutput({ stepErrors = true }).errors
-	assert(#errors == 1 and errors[1].message == "bad input")
+	for _ = 1, 3 do
+		consoleMessage("bad input of 123456", "MessageError")
+	end
+	consoleMessage("bad input of 1234567", "MessageError")
+	api.news.hand(function() return false end)
+	local errors = told()
+	assert(#errors == 1 and errors[1].message == "bad input of 123456" and errors[1].count == 4, "alike errors are one, and a failed send loses nothing")
+	assert(#told() == 0, "nothing is told twice")
 	for _, line in {
 		{ "Script timeout: exhausted allowed execution time", "MessageError" },
 		{ "Stack Begin", "MessageInfo" },
@@ -882,8 +891,12 @@ do
 	local logged = api.getConsoleOutput({ limit = 3 }).entries
 	assert(logged[1].where == "Script 'Workspace.Spin', Line 3 - function turn\nScript 'Workspace.Spin', Line 9")
 	assert(logged[2].where == nil and logged[3].message == "Script 'by the game'")
-	api.getConsoleOutput({ markStep = true })
-	assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0)
+	local stacks = {}
+	for _, item in told() do
+		stacks[item.message] = item.where or ""
+	end
+	assert(stacks["Script timeout: exhausted allowed execution time"] == logged[1].where)
+	assert(stacks["Workspace.Spin:4: attempt to index nil with 'X'"] == "")
 end
 
 do
@@ -1158,6 +1171,23 @@ do
 	result, waited = input({ type = "key", key = "E", down = true }, { type = "wait", ms = HELD * 1000 }, { type = "key", key = "E", down = false })
 	assert(result.changed == NOTHING and waited < 0.4 - HELD, `a key counts from when it went down: {waited}`)
 
+	-- What one press opens and the next one closes is no "nothing".
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		shop.Visible = not shop.Visible
+	end)
+	shop:FindFirstChild("Close").MouseButton1Click:Connect(function()
+		shop.Visible = false
+	end)
+	local close = { type = "click", path = "Main.Window.Close", step = 2 }
+	result = input(click, close)
+	assert(lines(result) == "opened Main.Window and closed it again", lines(result))
+	shop.Visible = true
+	result = input(close, click)
+	assert(lines(result) == "closed Main.Window and opened it again", lines(result))
+	result = input(close)
+	assert(lines(result) == "closed Main.Window", lines(result))
+
 	-- What a gamepad selects and points at is told, also where nothing moved.
 	stage()
 	local function select(button)
@@ -1196,7 +1226,7 @@ do
 	result = input(click)
 	assert(
 		lines(result)
-			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, on a Mac only Escape in Studio's window|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
+			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, in a Studio with a window on a Mac only Escape there|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
 		lines(result)
 	)
 	readScreen({ watch = {} })
@@ -1499,6 +1529,7 @@ do
 	assert(string.find(read("Main.HUD.List"), "Nearby: Main.HUD.UIListLayout,", 1, true), read("Main.HUD.List"))
 	layout:Destroy()
 	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop")
+	assert(read("Main.Buy") == read("Main.Window.Buy") and read("Main.Shop.Text") == "Shop", "a path may leave out the frames in between")
 	assert(string.find(read("HUD.Shop"), "Path segment 'HUD' matched nothing under PlayerGui", 1, true), "a path starts at a screen")
 	new("Folder", hud, { Name = "Rewards" })
 	assert(string.find(read("Rewards"), "Path segment 'Rewards' matched nothing under PlayerGui", 1, true), "only what can be seen is meant")
@@ -1987,7 +2018,7 @@ do
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", "Escape closes the menu")
 	engine.menuOpen = true
 	result = daemon({ { type = "click", path = "Hud.Backdrop" } })
-	assert(not result.ok and result.clickable == nil and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it, on a Mac", 1, true), result.error)
+	assert(not result.ok and result.clickable == nil and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it", 1, true), result.error)
 	result = daemon({ { type = "dismiss" }, (press("E")) })
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", result.error or played())
 	assert(result.keysObserved.E and table.concat(result.heldKeys, ",") == "E", "a key after the dismissed menu reaches the game")

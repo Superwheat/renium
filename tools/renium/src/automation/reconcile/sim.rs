@@ -10,6 +10,7 @@
 //! `crate::tests::support::run_seeds` names the variables that run more
 //! seeds or replay one.
 
+use super::instance_pull::TAKEN_WITH;
 use super::structure_pull::{CapturedRows, PushedStore, StructurePull, StructureRoot};
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
@@ -39,6 +40,8 @@ pub(super) struct Node {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Tree {
     pub(super) nodes: BTreeMap<String, Node>,
+    /// What the ids of this Studio session end with.
+    pub(super) session: String,
 }
 
 impl Tree {
@@ -97,6 +100,16 @@ impl Tree {
         self.nodes.get(&root).map(|node| node.name.as_str())
     }
 
+    /// The services that hold something else in `other`.
+    pub(super) fn services_unlike<'a>(&'a self, other: &'a Self) -> BTreeSet<&'a str> {
+        let sides = [(self, other), (other, self)];
+        let unlike = sides.into_iter().flat_map(|(one, other)| {
+            let unlike = (one.nodes.iter()).filter(|(id, node)| other.nodes.get(*id) != Some(node));
+            unlike.filter_map(|(id, _)| one.service_of(id))
+        });
+        unlike.collect()
+    }
+
     /// The names from a node's service down to it.
     fn name_path(&self, id: &str) -> Vec<String> {
         let mut names = self
@@ -119,7 +132,8 @@ impl Tree {
     }
 
     /// An ObjectValue's reference: an id in its own store, or the path and
-    /// id of an instance of another service, and nothing for no target.
+    /// the session's id of an instance of another service, as Studio gives
+    /// one, and nothing for no target.
     fn reference(&self, holder: &str, target: &str) -> Value {
         if target.is_empty() {
             json!({"_type": "Ref"})
@@ -129,7 +143,7 @@ impl Tree {
             let segments = self.name_path(target);
             json!({
                 "_type": "Ref",
-                "settingsId": self.stored(target),
+                "debugId": format!("{}{}", self.stored(target), self.session),
                 "pathOrdinals": vec![1; segments.len()],
                 "pathSegments": segments,
             })
@@ -140,7 +154,7 @@ impl Tree {
 
     /// Every service the tree holds: each root is one, with one store.
     pub(super) fn snapshot(&self, mut noise: Option<&mut Rng>) -> ProjectSnapshot {
-        let mut entries = BTreeMap::new();
+        let mut entries = PathMap::new();
         for (root, root_node) in self.nodes.iter().filter(|(_, node)| node.parent.is_none()) {
             self.service_snapshot(root, &root_node.name, noise.as_deref_mut(), &mut entries);
         }
@@ -152,7 +166,7 @@ impl Tree {
         root: &str,
         service: &str,
         mut noise: Option<&mut Rng>,
-        entries: &mut BTreeMap<PathBuf, SnapshotEntry>,
+        entries: &mut PathMap<SnapshotEntry>,
     ) {
         let mut order = vec![root.to_string()];
         let mut index = 0;
@@ -220,11 +234,11 @@ impl Tree {
                 }
             }
             let source = self.nodes[id].source.clone().unwrap_or_default();
-            entries.insert(path, SnapshotEntry::File(source.into_bytes()));
+            entries.insert(path, SnapshotEntry::file(source.into_bytes()));
         }
         entries.insert(
             service_settings_path(&service_dir),
-            SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
         );
     }
 
@@ -1631,18 +1645,11 @@ fn edit_one(tree: &mut Tree, rng: &mut Rng, counter: &mut u64) -> String {
     format!("{kind} of {id}")
 }
 
-fn settled_of(snapshot: &ProjectSnapshot) -> BTreeMap<PathBuf, PublishEntryState> {
+fn settled_of(snapshot: &ProjectSnapshot) -> PathMap<PublishEntryState> {
     snapshot
         .entries
         .iter()
-        .map(|(path, entry)| {
-            let state = match entry {
-                SnapshotEntry::Directory => PublishEntryState::Directory,
-                SnapshotEntry::File(bytes) => crate::snapshot::export::file_publish_state(bytes),
-                SnapshotEntry::Symlink { target, .. } => PublishEntryState::Symlink(target.clone()),
-            };
-            (path.clone(), state)
-        })
+        .map(|(path, entry)| (path.clone(), entry_publish_state(entry)))
         .collect()
 }
 
@@ -1768,7 +1775,7 @@ fn scoped_outcome(index: usize) {
     SCOPED_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const INSTANCE_OUTCOMES: [&str; 14] = [
+const INSTANCE_OUTCOMES: [&str; 16] = [
     "a pull of instances wrote",
     "a pull of instances found nothing to write",
     "a pull of instances met a difference Studio did not name",
@@ -1783,16 +1790,18 @@ const INSTANCE_OUTCOMES: [&str; 14] = [
     "a pull of instances met a push to an instance Studio did not name",
     "a pull of instances wrote beside a service captured whole",
     "a pull of instances wrote the file of a script",
+    "a pull of instances wrote one read by itself",
+    "a pull of instances wrote beside the text a push gave a script",
 ];
 
-static INSTANCE_COUNTS: [std::sync::atomic::AtomicUsize; 14] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 14];
+static INSTANCE_COUNTS: [std::sync::atomic::AtomicUsize; 16] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 16];
 
 fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const STRUCTURE_OUTCOMES: [&str; 11] = [
+const STRUCTURE_OUTCOMES: [&str; 13] = [
     "a pull of what came, left or moved wrote",
     "a pull of what came, left or moved wrote in several services",
     "a pull wrote instances that came",
@@ -1804,10 +1813,12 @@ const STRUCTURE_OUTCOMES: [&str; 11] = [
     "a pull wrote a store that a push changed the instances of",
     "a pull left a store as a push of its instances wrote it",
     "a pull of what came, left or moved wrote the text of a script",
+    "a pull of what came, left or moved wrote one read by itself",
+    "a pull of what came, left or moved took the script files of a push",
 ];
 
-static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 11] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 11];
+static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 13] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 13];
 
 fn structure_outcome(index: usize) {
     STRUCTURE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1858,6 +1869,20 @@ impl ScopedStudio {
         self.changes.len() as u64
     }
 
+    /// The instance the plugin names for the change `at` that is laid to `id`:
+    /// of a parent that a pull may read without what stands under it, the
+    /// child that changed.
+    fn named_for(&self, proof: usize, at: usize, id: &str) -> String {
+        let trees = [&self.changes[proof].0, &self.changes[at].0, &self.tree];
+        let read_alone = trees.map(|tree| tree.subtree(id).len() > TAKEN_WITH);
+        let before = &self.changes[at].0;
+        let after = self.changes.get(at + 1).map_or(&self.tree, |(was, _)| was);
+        let changed = |id: &String| before.nodes.get(id) != after.nodes.get(id);
+        (after.children(id).into_iter())
+            .find(|child| read_alone.contains(&true) && !changed(&id.to_string()) && changed(child))
+            .unwrap_or_else(|| id.to_string())
+    }
+
     /// The plugin's answer for the proof taken at `proof`, as it sends it:
     /// an instance whose values it named stands where it stands now, and
     /// one that left its service since is left out.
@@ -1866,7 +1891,7 @@ impl ScopedStudio {
         let mut named = BTreeMap::<(String, String), BTreeSet<&str>>::new();
         let mut standing = BTreeMap::<(String, String), Option<usize>>::new();
         let mut arrived = 0;
-        for (_, change) in &self.changes[proof as usize..] {
+        for (at, (_, change)) in self.changes.iter().enumerate().skip(proof as usize) {
             let Some(touched) = change else {
                 return json!({"unknown": "no service answers for a change"});
             };
@@ -1881,7 +1906,7 @@ impl ScopedStudio {
                     }
                     Some((id, field)) => {
                         named
-                            .entry((service.clone(), id.clone()))
+                            .entry((service.clone(), self.named_for(proof as usize, at, id)))
                             .or_default()
                             .insert(*field);
                     }
@@ -2199,7 +2224,7 @@ fn try_scoped_edit(
             tree.nodes.get_mut("terrain")?.value = Some(format!("voxels{fresh}"));
             (
                 "Terrain voxels".to_string(),
-                laid(tree, "terrain", "values"),
+                named(tree, "terrain", "Value", false),
             )
         }
         6 | 7 => {
@@ -2304,7 +2329,8 @@ fn scoped_whole_pull(
     })
 }
 
-/// Pushes a value of the files, which Studio may keep otherwise or not name.
+/// Pushes a value of the files, which Studio may keep otherwise or not name,
+/// or the text of a script, which it keeps.
 fn push_value(
     rng: &mut Rng,
     (studio, files): (&mut ScopedStudio, &mut Tree),
@@ -2316,19 +2342,26 @@ fn push_value(
         })
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
-    let Some(id) = rng.pick(&movable) else {
+    let scripts = (movable.iter())
+        .filter(|id| files.nodes[*id].source.is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let script = rng.pick(&scripts).filter(|_| rng.below(2) == 0);
+    let Some(id) = script.or_else(|| rng.pick(&movable)) else {
         return;
     };
     *counter += 1;
     let was = studio.tree.clone();
     let field = match files.nodes[&id].class.as_str() {
         "StringValue" | "ObjectValue" if rng.below(3) > 0 => "Value",
+        _ if files.nodes[&id].source.is_some() && rng.below(3) > 0 => "Source",
         _ => "@attributes",
     };
     let refers = files.nodes[&id].class == "ObjectValue";
-    let kept = rng.below(3) > 0;
+    let kept = rng.below(3) > 0 || field == "Source";
     let (sent, made) = match (field, refers) {
         ("Value", true) => (rng.pick(&movable), was.nodes[&id].value.clone()),
+        ("Source", _) => (Some(format!("return {counter}\n")), None),
         _ => (Some(format!("p{counter}")), Some(format!("p{counter}~"))),
     };
     let made = if kept { sent.clone() } else { made };
@@ -2336,6 +2369,7 @@ fn push_value(
         let node = tree.nodes.get_mut(&id).unwrap();
         match field {
             "Value" => node.value = value,
+            "Source" => node.source = value,
             _ => drop(
                 node.attributes
                     .insert("A0".into(), value.unwrap_or_default()),
@@ -2395,18 +2429,27 @@ fn scoped_pull_step(
         proof: json!(held.version),
         sourcemap: Box::default(),
         files: HeldEntries::new(),
+        captured: false,
     };
     while rng.below(3) == 0 {
         match rng.below(2) {
             0 => push_value(rng, (studio, files), (counter, log)),
             _ => push_edit(rng, (studio, files), (counter, log)),
         }
+        if rng.below(3) == 0 {
+            studio.edit(rng, counter, log);
+        }
         let now = files.snapshot(None);
         pulled = pulled.follow(&held.project, &now);
         held.project = now;
     }
     let mut then = HeldEntries::new();
-    let sent = Sent::since(&pulled.files, &held.project, &mut then)
+    let service_of = |path: &Path| {
+        (SCOPED_SERVICES.iter())
+            .find(|service| path.starts_with(Path::new("src").join(service)))
+            .map(|service| service.to_string())
+    };
+    let sent = Sent::since(&pulled.files, &held.project, &mut then, service_of)
         .map_err(|error| format!("{error:#}"))?;
     let mut base = held.project.clone();
     base.exchange(&mut then);
@@ -2439,13 +2482,8 @@ fn scoped_pull_step(
             return Ok(scoped_whole_pull(rng, (studio, files), (counter, log)));
         }
     };
-    let service_of = |path: &PathBuf| {
-        (SCOPED_SERVICES.iter())
-            .find(|service| path.starts_with(Path::new("src").join(service)))
-            .map(|service| service.to_string())
-    };
-    (moved.services).extend(pulled.files.keys().filter_map(service_of));
-    for service in sent.files.iter().filter_map(service_of) {
+    (moved.services).extend(pulled.files.keys().filter_map(|path| service_of(path)));
+    for service in sent.files.iter().filter_map(|path| service_of(path)) {
         moved.touched.insert(service, None);
     }
     let moved = (moved.referred_in(&held.project)).map_err(|error| format!("{error:#}"))?;
@@ -2553,7 +2591,7 @@ fn scoped_pull_step(
         rescope(&mut project, written, &paths);
         project
     };
-    let mut told = (0, false);
+    let mut told = (0, false, false);
     let taken = taken_in_parts((&aligned, &sent), &moved, |touched| {
         let taken = instance_pull(
             (&aligned, &sent),
@@ -2593,7 +2631,7 @@ fn scoped_pull_step(
         }
     }
     if by_instances {
-        let (roots, nested) = told;
+        let (roots, nested, alone) = told;
         log.push(format!(
             "  instance pull of {roots} instances, written: {wrote}, over a store a pull aligned: {kept}, beside a capture: {beside}"
         ));
@@ -2606,6 +2644,8 @@ fn scoped_pull_step(
             (10, !sent.values.is_empty()),
             (12, beside),
             (13, wrote_script),
+            (14, alone),
+            (15, !sent.scripts.is_empty()),
         ] {
             if wrote && reached {
                 instance_outcome(index);
@@ -2686,8 +2726,8 @@ fn scoped_pull_step(
     let written = under_scope(&files.snapshot(None));
     match scoped_baseline(
         held.project.clone(),
-        written,
-        (&paths, &settled_of(&captured)),
+        publish_settled(&written, &settled_of(&captured)).then_some(written),
+        &paths,
         premise,
     ) {
         Ok(project) => {
@@ -2713,17 +2753,17 @@ fn scoped_pull_step(
 }
 
 /// The stores a pull of the instances Studio named in `touched` leaves, by the
-/// code a pull runs, or why it falls back; `told` how many it captured, and
-/// whether one touched instance stood under another. Studio is as `whole` holds
+/// code a pull runs, or why it falls back; `told` how many it captured,
+/// whether one touched instance stood under another, and whether one was read
+/// by itself. Studio is as `whole` holds
 /// it at the capture, and `since` says where it moved since the proof.
 fn instance_pull(
     (held, sent): (&ProjectSnapshot, &Sent),
     (touched, stores): (&TouchedServices, &BTreeMap<String, PathBuf>),
     whole: &ProjectSnapshot,
     since: Option<&ProofScope>,
-    told: &mut (usize, bool),
+    told: &mut (usize, bool, bool),
 ) -> Result<TouchedStores, Refused> {
-    let none = UnlikeValues::new();
     let mut plans = BTreeMap::new();
     let mut nested = false;
     for (service, entries) in touched {
@@ -2737,16 +2777,14 @@ fn instance_pull(
         let Some(SnapshotEntry::File(bytes)) = held.entries.get(&stores[service]) else {
             return Err(Refused::of(service, "the baseline holds no store of it"));
         };
-        let plan = StoreInstancePull::plan(service, bytes, entries)
+        let plan = StoreInstancePull::plan(std::slice::from_ref(service), bytes, entries)
             .map_err(|reason| Refused::of(service, reason))?;
         nested |= plan.roots.len() < entries.len();
         plans.insert(service.clone(), plan);
     }
     let mut taken = TouchedStores::none(BTreeSet::new());
     if let Some(since) = since {
-        let pulls = (plans.iter())
-            .map(|(service, plan)| (service.clone(), plan))
-            .collect();
+        let pulls = plans.values().collect::<Vec<_>>();
         if instance_premise(since, &pulls) == ScopedPremise::False {
             return Err("Studio moved outside the captured instances".into());
         }
@@ -2765,17 +2803,23 @@ fn instance_pull(
             .find(|(id, _)| studio.name_path(id) == script.path_segments)
             .and_then(|(_, node)| node.source.clone())
     };
+    let (none, mut read) = (UnlikeValues::new(), BTreeSet::new());
     for (service, plan) in &mut plans {
         let store = stores[service].as_path();
         let captured = captured_from(whole, store, &plan.roots)?;
         let texts = plan.scripts().map(|(_, script)| text(&script)).collect();
-        let sent = sent.values.get(service).unwrap_or(&none);
+        let values = sent.values.get(service).unwrap_or(&none);
         let files = plan
-            .files((held, store), (&captured, texts), sent)
+            .files((held, store), (&captured, texts), (values, &mut read))
             .map_err(|reason| Refused::of(service, reason))?;
         taken.stores.extend(files);
     }
-    *told = (plans.values().map(|plan| plan.roots.len()).sum(), nested);
+    for service in touched.keys() {
+        (sent.scripts_told(service, &read, held)).map_err(|reason| Refused::of(service, reason))?;
+    }
+    let mut roots = plans.values().flat_map(|plan| &plan.roots);
+    let count = roots.clone().count();
+    *told = (count, nested, roots.any(|root| root.alone));
     Ok(taken)
 }
 
@@ -2796,7 +2840,7 @@ fn with_unique_ids(project: &ProjectSnapshot) -> Result<ProjectSnapshot, String>
                 let id = json!({"_type": "UniqueId", "value": id});
                 instance.properties.insert("UniqueId".into(), id);
             }
-            *bytes = encode_settings_bytecode(&document).unwrap();
+            *bytes = encode_settings_bytecode(&document).unwrap().into();
         }
     }
     Ok(project)
@@ -2805,10 +2849,10 @@ fn with_unique_ids(project: &ProjectSnapshot) -> Result<ProjectSnapshot, String>
 /// The stores `pushed` of `files` as pushes leave them, whose new instances
 /// have no UniqueId yet; `base` is what the last pull left.
 fn stores_pushed(
-    pushed: &BTreeMap<String, Vec<u8>>,
+    pushed: &BTreeMap<String, FileBytes>,
     (files, base): (&ProjectSnapshot, &ProjectSnapshot),
     stores: &BTreeMap<String, PathBuf>,
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
+) -> Result<BTreeMap<String, FileBytes>, String> {
     let files = with_unique_ids(files)?;
     (pushed.keys())
         .map(|service| {
@@ -2823,7 +2867,8 @@ fn stores_pushed(
                     instance.properties.remove("UniqueId");
                 }
             }
-            Ok((service.clone(), encode_settings_bytecode(&now).unwrap()))
+            let now = encode_settings_bytecode(&now).unwrap();
+            Ok((service.clone(), now.into()))
         })
         .collect()
 }
@@ -2887,7 +2932,7 @@ fn structure_pull(
         pushes.push(pushed.flatten());
         plans.push(plan);
     }
-    if since.is_some_and(|since| !StructurePull::all_hold(&plans, since)) {
+    if since.is_some_and(|since| !StructurePull::all_hold(&mut plans, since)) {
         return Err("Studio moved outside the captured instances".into());
     }
     let mut taken = TouchedStores::none(BTreeSet::new());
@@ -2898,6 +2943,7 @@ fn structure_pull(
     for (plan, pushed) in plans.iter_mut().zip(&pushes) {
         let service = plan.service.to_string();
         let mut captured = captured_rows(whole, &stores[&service], &plan.roots)?;
+        captured.alone = copies_from(whole, &stores[&service], &plan.alone)?;
         // A capture names what a push made otherwise than the files.
         let made = (sent.stores.get(&service))
             .map(|files| made_in(files, &held.entries[&stores[&service]]))
@@ -2915,7 +2961,7 @@ fn structure_pull(
                 (held, store),
                 captured,
                 &known,
-                (&references, sent.values.get(&service), for_files),
+                (&references, sent, for_files),
                 pushed.as_ref(),
             )
             .map_err(|reason| Refused::of(&service, reason))?;
@@ -2943,11 +2989,17 @@ fn structure_pull(
             };
         }
         reached.insert(0);
+        if !plan.alone.is_empty() {
+            reached.insert(11);
+        }
         if sent.values.contains_key(&service) {
             reached.insert(6);
         }
+        if sent.scripts.contains_key(&service) {
+            reached.insert(12);
+        }
         if let Some(files) = sent.stores.get(&service) {
-            reached.insert(if now == *files { 9 } else { 8 });
+            reached.insert(if *files == now { 9 } else { 8 });
         }
     }
     if plans.len() > 1 && reached.contains(&0) {
@@ -3014,7 +3066,31 @@ fn captured_rows(
         rows,
         outside: others.into_iter().map(number).collect(),
         texts,
+        alone: Vec::new(),
     })
+}
+
+/// What copies hold of the instances `alone` where Studio is as `whole` holds
+/// it.
+fn copies_from(
+    whole: &ProjectSnapshot,
+    store: &Path,
+    alone: &[(&TouchedInstance, usize)],
+) -> Result<Vec<CapturedInstance>, String> {
+    if alone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let roots = (alone.iter())
+        .map(|(entry, _)| InstanceRoot {
+            segments: entry.path_segments.clone(),
+            ordinals: Vec::new(),
+            debug_id: entry.fields.as_ref().unwrap().debug_id.clone(),
+            alone: true,
+            touched: 0,
+        })
+        .collect::<Vec<_>>();
+    let copies = captured_from(whole, store, &roots)?;
+    Ok(copies.into_iter().flatten().collect())
 }
 
 /// The held files as a pull that aligned the stores of `scope` may leave
@@ -3045,7 +3121,7 @@ fn aligned_stores(
             }
         }
         let bytes = encode_settings_bytecode(&document).unwrap();
-        (project.entries).insert(stores[service].clone(), SnapshotEntry::File(bytes));
+        (project.entries).insert(stores[service].clone(), SnapshotEntry::file(bytes));
     }
     (project, kept)
 }
@@ -3124,34 +3200,34 @@ fn captured_from(
             .ok_or("a touched instance is gone or stands elsewhere")?;
         let mut order = vec![(top, None)];
         let mut at = 0;
-        while let Some(&(row, _)) = order.get(at) {
+        while let Some(&(row, _)) = order.get(at).filter(|_| !root.alone) {
             let children = (0..rows.len()).filter(|child| rows[*child].parent_index == Some(row));
             order.extend(children.map(|child| (child, Some(at))));
             at += 1;
         }
-        captured.push(
-            (order.into_iter())
-                .map(|(row, parent)| {
-                    let row = &rows[row];
-                    let mut properties = row.properties.clone();
-                    properties.retain(|_, value| {
-                        !crate::settings::equivalence::reconciliation_value_contains_reference(
-                            value,
-                        )
-                    });
-                    CapturedInstance {
-                        name: row.name.clone(),
-                        class_name: row.class_name.clone(),
-                        parent,
-                        values: CapturedValues {
-                            properties,
-                            attributes: row.attributes.clone(),
-                            overlaid: conversions[&row.class_name].overlaid.clone(),
-                        },
-                    }
-                })
-                .collect(),
-        );
+        let mut instances = (order.into_iter())
+            .map(|(row, parent)| {
+                let row = &rows[row];
+                let mut properties = row.properties.clone();
+                properties.retain(|_, value| {
+                    !crate::settings::equivalence::reconciliation_value_contains_reference(value)
+                });
+                CapturedInstance {
+                    name: row.name.clone(),
+                    class_name: row.class_name.clone(),
+                    parent,
+                    values: CapturedValues {
+                        properties,
+                        attributes: row.attributes.clone(),
+                        overlaid: conversions[&row.class_name].overlaid.clone(),
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        if root.alone {
+            instances[0].is_copy_of(&rows[top].name);
+        }
+        captured.push(instances);
     }
     Ok(captured)
 }
@@ -3238,7 +3314,7 @@ fn seeded_baselines_answer_as_captures_do() {
             "no seed reached: {what}"
         );
     }
-    run_seeds(160, run_scoped_pull_seed);
+    run_seeds_and(160, &[566, 639], run_scoped_pull_seed);
     for (count, what) in (SCOPED_COUNTS.iter().zip(SCOPED_OUTCOMES))
         .chain(INSTANCE_COUNTS.iter().zip(INSTANCE_OUTCOMES))
         .chain(STRUCTURE_COUNTS.iter().zip(STRUCTURE_OUTCOMES))
@@ -3581,7 +3657,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
             [was, &own].concat(),
             [now, &own].concat(),
         ]
-        .map(|values| SnapshotEntry::File(store(class, &values)))
+        .map(|values| SnapshotEntry::file(store(class, &values)))
     };
     let [clear, half] = [0.0, 0.5].map(|value| [("Transparency", json!(value))]);
     let hull = json!({ "_type": "EnumItem", "name": "Hull" });
@@ -3607,7 +3683,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
 
     // Edits stand in it together, and a value they gave back is the files'.
     let [was, now, _, both] = versions("Part", &clear, &half);
-    let mut studio = side(&SnapshotEntry::File(store(
+    let mut studio = side(&SnapshotEntry::file(store(
         "Part",
         &[("Transparency", json!(0.3))],
     )));
@@ -3633,7 +3709,9 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         let root = settings_instance("Workspace", "Workspace", "Workspace", None);
         let rows = std::iter::once(root).chain(rows.iter().map(row)).collect();
         SnapshotEntry::File(
-            encode_settings_bytecode(&crate::tests::support::settings_document(rows)).unwrap(),
+            encode_settings_bytecode(&crate::tests::support::settings_document(rows))
+                .unwrap()
+                .into(),
         )
     };
     let stand = [
@@ -3730,7 +3808,7 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
     // Studio was read anew and gives its instances other ids.
     let path = PathBuf::from("instances/Workspace.renium");
     let side = |bytes: &[u8]| ProjectSnapshot {
-        entries: [(path.clone(), SnapshotEntry::File(bytes.to_vec()))].into(),
+        entries: [(path.clone(), SnapshotEntry::file(bytes.to_vec()))].into(),
     };
     let anew: Edit = |rows| {
         for row in rows {
@@ -3738,10 +3816,10 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
         }
     };
     let was = store(&[]);
-    let moved = [(path.clone(), Some(SnapshotEntry::File(was.clone())))].into();
+    let moved = [(path.clone(), Some(SnapshotEntry::file(was.clone())))].into();
     for (edits, is_changed) in [(&[bright, anew][..], true), (&[anew], false)] {
         let mut studio = side(&store(edits));
-        let left = LeftAlone::default().since(&moved, &mut studio);
+        let left = LeftAlone::default().since(&moved, &mut studio, |_| true);
         let left = left.unwrap().unwrap();
         assert_eq!(left.changed.contains(&path), is_changed);
         assert_eq!(left.new, left.changed);
@@ -3780,7 +3858,7 @@ pub(super) fn pulled_over(
             .with_context(|| format!("{} does not align", path.display()))?
         {
             SettingsAlignment::Equivalent => held.clone(),
-            SettingsAlignment::Changed(aligned) => aligned,
+            SettingsAlignment::Changed(aligned) => aligned.into(),
         };
         let aligned = SnapshotEntry::File(aligned);
         laid.extend(scripts_laid(path, &*entry, &aligned)?);
@@ -3793,19 +3871,14 @@ pub(super) fn pulled_over(
     let in_service = |folder: &&Path| folder.components().count() > 2;
     for (entry, from, to) in moved {
         for folder in from.ancestors().skip(1).take_while(in_service) {
-            let mut below = pulled.entries.range(folder.to_path_buf()..).skip(1);
-            if below
-                .next()
-                .is_some_and(|(path, _)| path.starts_with(folder))
-            {
+            if pulled.entries.below(folder).next().is_some() {
                 break;
             }
             pulled.entries.remove(folder);
         }
         let Some(entry) = entry else { continue };
         for folder in to.ancestors().skip(1).take_while(in_service) {
-            let held = pulled.entries.entry(folder.to_path_buf());
-            held.or_insert(SnapshotEntry::Directory);
+            (pulled.entries).or_insert(folder.to_path_buf(), SnapshotEntry::Directory);
         }
         pulled.entries.insert(to, entry);
     }
@@ -3906,10 +3979,33 @@ fn without_idle_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
                     }
                 });
             }
-            *entry = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+            *entry = SnapshotEntry::file(encode_settings_bytecode(&document)?);
         }
     }
     Ok(snapshot)
+}
+
+/// The first instance two copies of a store at `path` hold differently.
+fn first_difference(path: &Path, sides: [Option<&SnapshotEntry>; 2]) -> Result<String> {
+    if !crate::snapshot::export::is_store_path(path) || sides.contains(&None) {
+        return Ok(String::new());
+    }
+    let [held, taken] = sides.map(settings_document);
+    let (held, taken) = (held?, taken?);
+    let rows = crate::settings::instance::rows_by_id(&held.instances, &taken.instances);
+    let differs = held.instances.iter().zip(rows).find_map(|(held, row)| {
+        let taken = row.map(|row| &taken.instances[row]);
+        let names = held.properties.keys().map(String::as_str);
+        let told = |field: &str| {
+            let now = taken.and_then(|taken| taken.properties.get(field));
+            (held.properties.get(field) != now).then(|| {
+                let was = held.properties.get(field);
+                format!(" ({} {field}: {} to {})", held.name, json!(was), json!(now))
+            })
+        };
+        names.chain(["Value"]).find_map(told)
+    });
+    Ok(differs.unwrap_or_default())
 }
 
 /// Why a pull of Studio as `studio` holds it would write over `files`, or a
@@ -3936,9 +4032,11 @@ pub(super) fn unsettled(
         held != taken && (file(held) || file(taken) && !holds_only_its_service(path, taken))
     });
     if let Some(path) = written {
+        let sides = [files.entries.get(path), pulled.entries.get(path)];
         return Ok(Some(format!(
-            "a pull after the start writes {}",
-            path.display()
+            "a pull after the start writes {}{}",
+            path.display(),
+            first_difference(path, sides)?
         )));
     }
     // A push reads the scripts of Studio where the files' stores put them.
@@ -3946,7 +4044,7 @@ pub(super) fn unsettled(
         .entries
         .retain(|path, _| crate::snapshot::export::is_store_path(path));
     for (path, entry) in pulled.entries {
-        studio.entries.entry(path).or_insert(entry);
+        studio.entries.or_insert(path, entry);
     }
     let studio = &studio;
     let mut sent = super::replacement::snapshot_differences_prepared(files, studio, None, true)?

@@ -130,7 +130,7 @@ pub(super) fn unlike_rows(
     };
     let in_all = taken(base, &rows.sides[0], &in_all)?;
     let copies = (rows.sides.into_par_iter())
-        .zip([base.clone(), studio, files])
+        .zip([base.to_vec(), studio, files])
         .zip(stands.into_par_iter().zip(read).zip(&rows.in_base))
         .map(|((side, store), ((stands, read), in_base))| {
             let own = read.iter().copied().filter(|row| !is_shared(row));
@@ -160,7 +160,7 @@ pub(super) fn unlike_rows(
                 instances,
             };
             let copy = CopyRead {
-                store,
+                store: store.to_vec(),
                 structure,
                 stands,
                 read,
@@ -712,19 +712,17 @@ pub(super) fn with_the_files_ids(
     studio: &ProjectSnapshot,
     (kept, synced): (
         impl Fn(&Path) -> Option<Vec<String>> + Sync,
-        impl Fn(&Path) -> Option<Vec<u8>> + Sync,
+        impl Fn(&Path) -> Option<FileBytes> + Sync,
     ),
 ) -> ProjectSnapshot {
-    let aligned = |(path, held): (&PathBuf, &SnapshotEntry)| {
-        let (SnapshotEntry::File(held), SnapshotEntry::File(files)) =
-            (held, files.entries.get(path)?)
-        else {
-            return None;
-        };
-        if held == files || !reads_in_blocks(held) || !reads_in_blocks(files) {
+    let aligned = |(path, [files, held]): (&PathBuf, [&FileBytes; 2])| {
+        if !reads_in_blocks(held) || !reads_in_blocks(files) {
             return None;
         }
-        let (store, theirs) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
+        let (store, theirs) = (
+            BlockStore::open(&**held).ok()?,
+            BlockStore::open(&**files).ok()?,
+        );
         if store.holds_structure_of(&theirs) {
             return None;
         }
@@ -738,17 +736,17 @@ pub(super) fn with_the_files_ids(
             .or_else(in_another_order)
             .or_else(as_kept)
             .or_else(|| {
-                let synced = synced(path).filter(|synced| synced != files)?;
+                let synced = synced(path).filter(|synced| files != synced)?;
                 under_ids_of(&synced, held).ok()?
             })
+            .map(|store| (path.clone(), SnapshotEntry::file(store)))
     };
-    let entries = (studio.entries.par_iter())
-        .map(|(path, held)| {
-            let entry = aligned((path, held)).map_or_else(|| held.clone(), SnapshotEntry::File);
-            (path.clone(), entry)
-        })
-        .collect();
-    ProjectSnapshot { entries }
+    let stores = (files.unlike_stores(studio).into_par_iter())
+        .filter_map(aligned)
+        .collect::<Vec<_>>();
+    let mut studio = studio.clone();
+    studio.entries.extend(stores);
+    studio
 }
 
 /// The instances of `store`, which holds `instances`, at `rows`.
@@ -850,13 +848,9 @@ pub(super) fn structures_apart(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
 ) -> Vec<Arc<SettingsBytecode>> {
-    let apart = (files.entries.par_iter()).filter(|(path, entry)| {
-        crate::snapshot::export::is_store_path(path)
-            && (studio.entries.get(*path)).is_some_and(|held| held != *entry)
-    });
-    apart
-        .flat_map_iter(|(path, entry)| [entry, &studio.entries[path]])
-        .filter_map(held_structure)
+    (files.unlike_stores(studio).into_par_iter())
+        .flat_map_iter(|(_, sides)| sides)
+        .filter_map(|store| SettingsBytecode::held_structure(store).ok())
         .collect()
 }
 

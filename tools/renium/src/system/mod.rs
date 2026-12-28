@@ -1,10 +1,15 @@
 pub(crate) mod captures;
+pub(crate) mod contents;
 #[cfg(target_os = "linux")]
 pub(crate) mod desktop;
 pub(crate) mod files;
+pub(crate) mod listing;
 pub(crate) mod net;
+pub(crate) mod path_map;
 pub(crate) mod picture;
 pub(crate) mod picture_diff;
+#[cfg(windows)]
+pub(crate) mod processes;
 pub(crate) mod project_access;
 pub(crate) mod text;
 pub(crate) mod tools;
@@ -61,6 +66,34 @@ pub(crate) fn free_memory() -> usize {
 #[test]
 fn the_free_memory_is_known() {
     assert!(free_memory() > 1 << 20);
+}
+
+/// Whether what this process writes to its error stream reaches nobody.
+#[cfg(windows)]
+pub(crate) fn is_stderr_discarded() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE};
+    let mut mode = 0;
+    // SAFETY: the handle belongs to this process, and only `mode` is written.
+    unsafe {
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        stderr.is_null()
+            || stderr == INVALID_HANDLE_VALUE
+            || GetFileType(stderr) == FILE_TYPE_CHAR && GetConsoleMode(stderr, &mut mode) == 0
+    }
+}
+
+/// Whether what this process writes to its error stream reaches nobody.
+#[cfg(unix)]
+pub(crate) fn is_stderr_discarded() -> bool {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+    let stderr = std::io::stderr().as_fd().try_clone_to_owned();
+    let device = |file: std::fs::File| Some(file.metadata().ok()?.rdev());
+    let stderr = stderr.map(|fd: OwnedFd| std::fs::File::from(fd));
+    let null = std::fs::metadata("/dev/null").map(|null| null.rdev());
+    stderr.map_or(true, |stderr| device(stderr) == null.ok())
 }
 
 // A poisoned lock still guards valid data here: every holder either finished

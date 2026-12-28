@@ -366,7 +366,7 @@ pub(crate) struct EditorSourcePathSpec {
 #[derive(Default)]
 pub(crate) struct VirtualStageFiles {
     stage_root_keys: Vec<String>,
-    files: HashMap<String, Vec<u8>>,
+    files: HashMap<String, crate::system::contents::FileBytes>,
     dirs: HashSet<String>,
 }
 
@@ -404,7 +404,7 @@ impl VirtualStageFiles {
         }
     }
 
-    pub(crate) fn insert_file(&mut self, rel: &Path, bytes: Vec<u8>) {
+    pub(crate) fn insert_file(&mut self, rel: &Path, bytes: crate::system::contents::FileBytes) {
         self.files.insert(Self::normalized_rel_key(rel), bytes);
     }
 
@@ -436,12 +436,12 @@ impl VirtualStageFiles {
     }
 
     pub(crate) fn file_bytes_by_key(&self, rel_key: &str) -> Option<&[u8]> {
-        self.files.get(rel_key).map(Vec::as_slice)
+        self.files.get(rel_key).map(|bytes| bytes.as_slice())
     }
 
     pub(crate) fn file_bytes(&self, path: &Path) -> Option<&[u8]> {
         let rel = self.relative_key(path)?;
-        self.files.get(&rel).map(Vec::as_slice)
+        self.files.get(&rel).map(|bytes| bytes.as_slice())
     }
 
     pub(crate) fn read_to_string(&self, path: &Path) -> Option<anyhow::Result<String>> {
@@ -467,7 +467,7 @@ mod virtual_stage_files_tests {
         vf.insert_dir(Path::new("src/ReplicatedStorage/Sub"));
         vf.insert_file(
             Path::new("src/ReplicatedStorage/Sub/init.server.luau"),
-            b"print(1)".to_vec(),
+            b"print(1)".to_vec().into(),
         );
         let joined = dir
             .join("src")
@@ -588,6 +588,9 @@ pub(crate) struct EditorChangeSet {
     pub(crate) property_changes: Vec<EditorPropertyChange>,
     pub(crate) bulk_property_patches: Vec<EditorBulkPropertyPatch>,
     pub(crate) history_entries: Vec<EditorHistoryEntry>,
+    /// What Studio holds of the scripts that the push changes, by service and
+    /// source key; none of one it lacks.
+    pub(crate) live_sources: HashMap<(String, String), Option<String>>,
     /// The project's script files by where the staged copy has them.
     pub(crate) staged_scripts: HashMap<String, PathBuf>,
     pub(crate) settings_writes: Vec<EditorSettingsWrite>,
@@ -1403,6 +1406,16 @@ pub(crate) struct EditorNativeBinding {
 }
 
 impl EditorBinaryImport {
+    /// Whether it only brings new instances beside those that Studio has, which
+    /// the plugin loads.
+    pub(crate) fn only_adds(&self) -> bool {
+        !self.is_native_replacement() && self.groups.iter().all(|group| group.additive)
+    }
+
+    pub(crate) fn has_packages(&self) -> bool {
+        (self.groups.iter()).any(|group| !group.package_roots.is_empty())
+    }
+
     pub(crate) fn is_native_replacement(&self) -> bool {
         self.native_replacement.is_some() || self.pending_encode.is_some()
     }

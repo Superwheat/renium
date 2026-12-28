@@ -263,6 +263,7 @@ impl FileMemory {
                     owner: Self::instance(index),
                 })
                 .collect(),
+            classes: Arc::default(),
             layout: self.layout,
         }
     }

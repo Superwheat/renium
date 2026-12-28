@@ -14,13 +14,12 @@ pub(super) const PATCHED: u32 = 0xd503_201f;
 pub(crate) fn keep_selection_across_undo(pid: u32) -> Result<()> {
     super::super::probes::run(pid, "", super::NativeOperation::UndoSelection)?;
     let build = lookup::Build::of(&process_executable_path(pid)?)?;
-    let socket_path = PathBuf::from(format!("/tmp/renium-studio-{pid}.sock"));
     // The helper answers one request per connection.
     for site in build.undo_selection()? {
         let original = build.image.read(site, 4);
         let original = original.as_deref().and_then(|code| read_u32(code, 0));
         let original = original.context("Studio's undo selection is outside its executable")?;
-        let mut socket = UnixStream::connect(&socket_path).with_context(|| {
+        let mut socket = connect_helper(pid).with_context(|| {
             format!(
                 "Studio process {pid} was not launched with Renium's native helper; restart Roblox Studio"
             )

@@ -6,10 +6,12 @@ use std::fs;
 use std::io::{self};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use globset::escape as escape_glob;
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::automation::reconcile::{UnkeptValues, keep_aside};
@@ -28,7 +30,8 @@ use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
 use crate::system::files::{
-    atomic_write_file, path_extension_is, read_file_if_present, service_settings_path, sha256_hex,
+    atomic_write_file, discard_directory, path_extension_is, read_file_if_present,
+    service_settings_path, sha256_hex,
 };
 use crate::system::watch::FileWatcher;
 
@@ -43,7 +46,7 @@ use super::projection::{
     projection_field_owners, projection_source_owner_paths, refresh_stage_service_settings,
     stage_adapter, stage_mount, stage_project, target_segments,
 };
-use super::projection_references::canonicalize_projection_references;
+use super::projection_references::{canonicalize_projection_references, way_to};
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
     Composed, Lookups, Studio, cannot_say, described_as_held, files_of, lookups,
@@ -57,8 +60,8 @@ use super::{
     cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
     load_nested_project, load_project, parse_jsonc_value, path_slash, project_part,
     project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
-    remove_empty_stage_parents, scripts_of_folder, target_is_within, targets_are_equal,
-    with_project_target, with_target_parts, write_project_parts,
+    scripts_of_folder, target_is_within, targets_are_equal, with_project_target, with_target_parts,
+    write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -117,7 +120,7 @@ fn create_adapter_stage(loaded: &LoadedProject, name: &str) -> Result<Projection
         &loaded.root.join(".renium").join("build-staging"),
         &format!("adapter-{name}-"),
     )?;
-    let copy = StageRoot(root);
+    let copy = StageRoot::of(loaded, root);
     let source_root = loaded.root.join(&loaded.project.source_root);
     crate::project::storage::copy_stores_to_stage(&source_root, &copy.0)?;
     if source_root.is_dir() {
@@ -517,7 +520,7 @@ fn restore_file_snapshot(path: &Path, original: Option<&[u8]>) -> Result<()> {
 
 pub(super) fn projection_copy(loaded: &LoadedProject) -> Result<StageRoot> {
     let parent = loaded.root.join(".renium").join("build-staging");
-    fresh_projection_stage(&parent, "").map(StageRoot)
+    fresh_projection_stage(&parent, "").map(|copy| StageRoot::of(loaded, copy))
 }
 
 /// The staged services under a folder, with the text of their scripts.
@@ -879,6 +882,65 @@ impl Found {
     }
 }
 
+/// The date of a staged file that nobody wrote since: long before any write,
+/// at an even second, which every file system keeps.
+fn staged_date() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+}
+
+fn date_staged(file: &Path) -> std::io::Result<()> {
+    let mut opening = fs::OpenOptions::new();
+    opening.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        opening.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    opening.open(file)?.set_modified(staged_date())
+}
+
+fn is_as_dated(file: &Path) -> bool {
+    let modified = fs::symlink_metadata(file).and_then(|file| file.modified());
+    modified.is_ok_and(|modified| modified == staged_date())
+}
+
+impl ProjectionStage {
+    /// Dates the staged files, which tells the services that nobody writes
+    /// into from here on: `syncback_project_projection` leaves them out.
+    pub(crate) fn dated(mut self) -> Self {
+        if self.is_temporary() {
+            let date = |service: &String| {
+                let files = self.staged_files(service).ok()?;
+                let dated =
+                    (files.par_iter()).all(|file| !file.is_symlink() && date_staged(file).is_ok());
+                dated.then(|| (service.clone(), files.len()))
+            };
+            self.dated = self.services.keys().filter_map(date).collect();
+        }
+        self
+    }
+
+    /// Whether nobody wrote into the files of `service` since they were dated.
+    pub(super) fn stands(&self, service: &str) -> Result<bool> {
+        let Some(count) = self.dated.get(service) else {
+            return Ok(false);
+        };
+        let files = self.staged_files(service)?;
+        Ok(files.len() == *count && files.par_iter().all(|file| is_as_dated(file)))
+    }
+
+    fn staged_files(&self, service: &str) -> Result<Vec<PathBuf>> {
+        let folder = self.root.join(service);
+        let mut files = Found::in_folder(&folder)?.files;
+        let store = service_settings_path(&folder);
+        if !store.starts_with(&folder) {
+            files.push(store);
+        }
+        Ok(files)
+    }
+}
+
 /// The place of a staged service that is the copy of one folder and one
 /// store, or nothing where the project composes the service.
 fn mirrored_place(
@@ -906,9 +968,12 @@ pub(crate) fn mirrored_store(
 }
 
 /// Brings a changed staged copy back into the files of the project. Only the
-/// services the project composes are taken apart. A file that describes
-/// instances and changed since the `last_sync` is as that sync left it where
-/// Studio is. Gives what the files cannot hold, which stays as they have it.
+/// services the project composes are taken apart, and one that nobody wrote
+/// into since it was `dated` is what the files hold, unless its stores lack
+/// instances the staging made or it has values known as not kept. A file that
+/// describes instances and changed since the `last_sync` is as that sync left
+/// it where Studio is. Gives what the files cannot hold, which stays as they
+/// have it.
 pub(crate) fn syncback_project_projection(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
@@ -923,6 +988,7 @@ pub(crate) fn syncback_project_projection(
     let mirrors = loaded.project.filters.is_empty() && !keeps_unknown;
     let mut plan = ReversePlan::default();
     let mut documents = HashMap::new();
+    let mut composed = BTreeSet::new();
     for folder in crate::project::storage::service_directories(stage.root())? {
         let settings = service_settings_path(&folder);
         let Some(service) = folder.file_name().and_then(OsStr::to_str) else {
@@ -931,7 +997,16 @@ pub(crate) fn syncback_project_projection(
         if !settings.is_file() {
             continue;
         }
-        let Some(place) = mirrored_place(loaded, stage, service).filter(|_| mirrors) else {
+        let place = mirrored_place(loaded, stage, service).filter(|_| mirrors);
+        if place.is_none() {
+            composed.insert(service.to_string());
+        }
+        let lacks = (stage.services.get(service)).is_none_or(|made| !made.adopted.is_empty());
+        let known = matches!(&*unkept, UnkeptValues::Known(known) if known.has_any_in(service));
+        if !lacks && !known && stage.stands(service)? {
+            continue;
+        }
+        let Some(place) = place else {
             documents.insert(service.to_string(), SettingsBytecode::read_file(&settings)?);
             continue;
         };
@@ -946,6 +1021,9 @@ pub(crate) fn syncback_project_projection(
     let mut parts = BTreeMap::new();
     if !documents.is_empty() {
         parts = plan_composed_services((loaded, stage), documents, (last_sync, unkept), &mut plan)?;
+    }
+    if let Some(last) = last_sync.filter(|_| !composed.is_empty()) {
+        keep_aside(last, &loaded.root, &composed, &mut plan.unheld)?;
     }
     let unheld = std::mem::take(&mut plan.unheld);
     plan.apply()?;
@@ -1277,9 +1355,6 @@ fn plan_composed_services(
             plan_reverse_owner(loaded, &part.place, &part.document, sources, plan)?;
         }
     }
-    if let Some(last) = last_sync {
-        keep_aside(last, &loaded.root, &services, &plan.unheld)?;
-    }
     Ok(project_parts)
 }
 
@@ -1515,14 +1590,7 @@ fn syncback_nested_owner(
             }
             Ok(())
         })();
-        let cleanup = fs::remove_dir_all(&root);
-        remove_empty_stage_parents(&root);
-        if let Err(error) = cleanup {
-            eprintln!(
-                "[renium] warning: failed to remove nested syncback stage {}: {error}",
-                root.display()
-            );
-        }
+        discard_directory(&root);
         adapter_result?;
     }
     Ok(())
@@ -1919,35 +1987,24 @@ pub(super) fn projection_instance_path_parts(
 fn projection_instance_path_parts_from_instances(
     instances: &[SettingsBytecodeInstance],
 ) -> Vec<(Vec<String>, Vec<usize>)> {
-    let mut occurrence_by_index = vec![1; instances.len()];
-    let mut occurrences = HashMap::<(Option<usize>, String), usize>::new();
-    for (index, instance) in instances.iter().enumerate() {
-        let occurrence = occurrences
-            .entry((instance.parent_index, instance.name.clone()))
-            .or_insert(0);
-        *occurrence += 1;
-        occurrence_by_index[index] = *occurrence;
-    }
-    let mut paths = vec![(Vec::new(), Vec::new()); instances.len()];
-    for (index, (segments, ordinals)) in paths.iter_mut().enumerate() {
-        let mut path = Vec::new();
-        let mut path_ordinals = Vec::new();
-        let mut current = Some(index);
-        let mut seen = HashSet::new();
-        while let Some(value) = current {
-            if value >= instances.len() || !seen.insert(value) {
-                break;
-            }
-            path.push(instances[value].name.clone());
-            path_ordinals.push(occurrence_by_index[value]);
-            current = instances[value].parent_index;
-        }
-        path.reverse();
-        path_ordinals.reverse();
-        *segments = path;
-        *ordinals = path_ordinals;
-    }
-    paths
+    let mut occurrences = AHashMap::<(Option<usize>, &str), usize>::new();
+    let ordinals = (instances.iter())
+        .map(|instance| {
+            let place = (instance.parent_index, instance.name.as_str());
+            let occurrence = occurrences.entry(place).or_insert(0);
+            *occurrence += 1;
+            *occurrence
+        })
+        .collect::<Vec<_>>();
+    let path = |at| {
+        let way = way_to(instances, at);
+        let names = way.iter().map(|at| instances[*at].name.clone());
+        (
+            names.collect(),
+            way.iter().map(|at| ordinals[*at]).collect(),
+        )
+    };
+    (0..instances.len()).map(path).collect()
 }
 
 type BaselineFilterEntry = (SettingsBytecodeInstance, Option<String>, String);
@@ -2710,8 +2767,8 @@ fn reverse_script_plan(
         naming,
         output: &mut output,
     };
-    let mut used_root_names = HashSet::new();
-    let mut next_root_suffix = HashMap::new();
+    let mut used_root_names = AHashSet::new();
+    let mut next_root_suffix = AHashMap::new();
     for index in &roots {
         let directory = if roots.len() == 1 {
             root.to_path_buf()
@@ -2768,8 +2825,8 @@ fn plan_reverse_script_node(
     } else {
         parent.join(stem.unwrap_or(&instance.name))
     };
-    let mut used_names = HashSet::new();
-    let mut next_suffix = HashMap::new();
+    let mut used_names = AHashSet::new();
+    let mut next_suffix = AHashMap::new();
     let child_count = context.children[index].len();
     for child_position in 0..child_count {
         let child = context.children[index][child_position];

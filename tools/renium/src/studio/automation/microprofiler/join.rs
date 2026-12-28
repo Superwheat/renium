@@ -128,7 +128,7 @@ impl Join {
             let length = seconds((frame.end - frame.begin) as i64);
             self.until = begin + length;
             let threads = self.walk.frame(segment, frame);
-            if !self.walk.whole {
+            if self.walk.kept < 1.0 {
                 self.partial.push((begin, length));
             }
             let mut ran: Vec<_> = threads

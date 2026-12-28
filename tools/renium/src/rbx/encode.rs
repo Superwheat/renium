@@ -5133,7 +5133,7 @@ mod tests {
         std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
         std::fs::write(&store_path, &service_store).unwrap();
         let prepared = crate::rbx::model::prepare_rbx_place(
-            &dir,
+            (&dir).into(),
             vec!["ReplicatedStorage".to_string()],
             std::collections::HashMap::new(),
             true,

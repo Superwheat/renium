@@ -122,7 +122,8 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// come out otherwise, or as many as there are threads.
 const RESTRUCTURED_BATCH: usize = 8;
 /// The blocks an edit reads at once to learn whether they stand as they are,
-/// each read to its table and references alone.
+/// each read to its table and references alone, and those a read of one
+/// property opens at once.
 const STANDING_BATCH: usize = 48;
 
 /// Whether the values of a property group may hold a reference by position:
@@ -1690,8 +1691,28 @@ impl<'a> BlockStore<'a> {
 
     /// Whether every frame of the file is as its head says.
     pub(crate) fn intact(&self) -> bool {
+        self.intact_beside(None)
+    }
+
+    /// `intact` but for the frames that `other` holds too.
+    pub(crate) fn intact_beside(&self, other: Option<&BlockStore<'_>>) -> bool {
+        let held = other.into_iter().flat_map(|other| {
+            let frames = other
+                .frames()
+                .map(move |frame| (frame.digest, (other, frame)));
+            frames.collect::<Vec<_>>()
+        });
+        let held = held.collect::<ahash::AHashMap<_, _>>();
         let frames = self.frames().collect::<Vec<_>>();
-        (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
+        (frames.par_iter()).all(|frame| {
+            let is_held = |held: &(&BlockStore<'_>, Frame)| self.holds_frame(*frame, *held);
+            held.get(&frame.digest).is_some_and(is_held) || self.frame_bytes(*frame).is_ok()
+        })
+    }
+
+    /// The digest of `structure_frame`, as the file holds it.
+    pub(super) fn structure_digest(&self) -> [u8; 16] {
+        self.structure.digest
     }
 
     /// The payload the instances are read from.
@@ -2601,38 +2622,6 @@ impl<'a> BlockStore<'a> {
             .any(|set| set.iter().all(|needle| held.contains(needle.as_str()))))
     }
 
-    /// Whether an instance has one of `strings` as its id, or a block or a
-    /// pool entry holds one of them as a whole string. Each frame is read by
-    /// itself, and the pool only for a string as long as its entries.
-    pub(crate) fn holds_any_whole(
-        &self,
-        strings: &std::collections::HashSet<&str>,
-    ) -> Result<bool> {
-        let structure = self.held_structure()?;
-        if structure
-            .instances
-            .iter()
-            .any(|row| strings.contains(row.settings_id.as_str()))
-        {
-            return Ok(true);
-        }
-        let in_blocks = (0..self.blocks.len()).into_par_iter().map(|index| {
-            let open = self.open_block(index)?;
-            Ok((open.strings.iter())
-                .any(|string| matches!(string, BlockString::Own(text) if strings.contains(text.as_str()))))
-        });
-        let long = strings.iter().any(|text| text.len() >= POOL_MIN_BYTES);
-        let in_pool = (0..self.pool.len())
-            .into_par_iter()
-            .filter(|_| long)
-            .map(|index| {
-                let texts = self.pool_texts(index)?;
-                Ok(texts.iter().any(|text| strings.contains(text.as_str())))
-            });
-        let found = in_blocks.chain(in_pool).collect::<Result<Vec<bool>>>()?;
-        Ok(found.contains(&true))
-    }
-
     /// The place of the pool entry of hash `hash`.
     fn entry_of(&self, hash: &[u8; 16]) -> Result<usize> {
         (self.hashes.binary_search(hash).ok()).context("A pool entry the store keeps is missing")
@@ -2649,7 +2638,8 @@ impl<'a> BlockStore<'a> {
 
     /// `blocks_held_by`, or where not `by_name` whether the rows have the same
     /// digests in both: those tell a reference by an id or a path as it is
-    /// written, whatever it names.
+    /// written, whatever it names. Where each instance stands at its row in
+    /// both then, only the values are said to be the same.
     pub(crate) fn blocks_beside(&self, other: &BlockStore<'_>, by_name: bool) -> Result<Vec<bool>> {
         let framed = (self.blocks.iter().enumerate())
             .map(|(index, mine)| {
@@ -2681,11 +2671,11 @@ impl<'a> BlockStore<'a> {
         let root = root.map(|root| root.name.as_str());
         (framed.into_par_iter().enumerate())
             .map(|(index, framed)| {
-                if !framed || !self.blocks[index].rows().all(same) {
-                    return Ok(false);
+                if !framed || in_place {
+                    return Ok(framed);
                 }
-                if in_place {
-                    return Ok(true);
+                if !self.blocks[index].rows().all(same) {
+                    return Ok(false);
                 }
                 let open = self.open_block(index)?;
                 let (named, alike) = self.block_references((&open, index), root)?;
@@ -2695,6 +2685,23 @@ impl<'a> BlockStore<'a> {
     }
 
     /// Whether the two hold the same instances: the same structure frame.
+    /// The digest of its instances without their values.
+    pub(crate) fn tree(&self) -> [u8; 16] {
+        self.structure.digest
+    }
+
+    /// The stored value of the property `name` of each of `rows`, in rising
+    /// order.
+    pub(crate) fn property_of(&self, rows: &[usize], name: &str) -> Result<Vec<Option<Value>>> {
+        let mut given = Vec::with_capacity(rows.len());
+        let named = |held: &str| held == name;
+        self.read(rows, STANDING_BATCH, named, |_, mut values| {
+            given.push(values.properties.remove(name));
+            Ok(true)
+        })?;
+        Ok(given)
+    }
+
     pub(crate) fn holds_structure_of(&self, other: &BlockStore<'_>) -> bool {
         self.holds_frame(self.structure, (other, other.structure))
     }
@@ -4712,6 +4719,77 @@ pub(crate) fn rows_referring(
     Ok(rows)
 }
 
+/// The strings a reference out of a store has where it leads to one of some
+/// instances: an id of that one, or its service and the name of one of
+/// `names` on its path.
+pub(crate) struct SoughtStrings<'s> {
+    kinds: AHashMap<&'s str, u8>,
+    /// The hashes of those as long as a pool entry.
+    pooled: AHashMap<[u8; 16], u8>,
+}
+
+impl<'s> SoughtStrings<'s> {
+    const ID: u8 = 1;
+    const SERVICE: u8 = 2;
+    const NAME: u8 = 4;
+
+    pub(crate) fn of(
+        ids: impl Iterator<Item = &'s str>,
+        services: impl Iterator<Item = &'s str>,
+        names: impl Iterator<Item = &'s str>,
+    ) -> Self {
+        let mut kinds = AHashMap::new();
+        let sought = (ids.map(|text| (text, Self::ID)))
+            .chain(services.map(|text| (text, Self::SERVICE)))
+            .chain(names.map(|text| (text, Self::NAME)));
+        for (text, kind) in sought {
+            *kinds.entry(text).or_default() |= kind;
+        }
+        let pooled = (kinds.iter())
+            .filter(|(text, _)| text.len() >= POOL_MIN_BYTES)
+            .map(|(text, kind)| (digest(&[text.as_bytes()]), *kind))
+            .collect();
+        Self { kinds, pooled }
+    }
+
+    fn may_lead(&self, store: &BlockStore, open: &OpenBlock) -> bool {
+        let mut held = 0;
+        open.strings.iter().any(|string| {
+            let kind = match string {
+                BlockString::Own(text) => self.kinds.get(text.as_str()),
+                BlockString::Pool(entry) => self.pooled.get(&store.hashes[*entry]),
+            };
+            held |= kind.copied().unwrap_or_default();
+            held & Self::ID != 0 || held & Self::SERVICE != 0 && held & Self::NAME != 0
+        })
+    }
+}
+
+/// The rows of a store with a reference by an id or a path that `leads`
+/// accepts. Only the strings are read of a block without those `sought`.
+pub(crate) fn rows_led_out(
+    bytes: &[u8],
+    sought: &SoughtStrings,
+    leads: impl Fn(&Map<String, Value>) -> bool + Sync,
+) -> Result<Vec<usize>> {
+    let store = BlockStore::open(bytes)?;
+    let mut rows = store.references(
+        may_refer_out,
+        || false,
+        |open| sought.may_lead(&store, open),
+        |row, reference, found| {
+            let mut reference = reference.clone();
+            unmark(&mut reference, &|hash, _| store.pool_text(&hash).map(Some))?;
+            if leads(&reference) {
+                found.push(row);
+            }
+            Ok(())
+        },
+    )?;
+    rows.dedup();
+    Ok(rows)
+}
+
 /// Whether a whole decode refuses the file at `path` where a read of some
 /// of its rows may not: a store in blocks with a frame that is not as its
 /// head says, or a file that cannot be read. A command that read its store
@@ -5347,7 +5425,7 @@ impl EditedStore {
             .collect::<Vec<_>>();
         let named = |held: &str| held == name;
         self.store
-            .read(&rows, READ_AHEAD_BLOCKS, named, |row, values| {
+            .read(&rows, STANDING_BATCH, named, |row, values| {
                 let held = &mut document.instances[row].properties;
                 held.extend(values.properties.clone());
                 given.entry(row).or_default().extend(values.properties);
@@ -5796,11 +5874,10 @@ impl RowBlocks {
         name: &str,
     ) -> Result<()> {
         let named = |held: &str| held == name;
-        self.store
-            .read(rows, READ_AHEAD_BLOCKS, named, |row, values| {
-                document.instances[row].properties.extend(values.properties);
-                Ok(true)
-            })
+        self.store.read(rows, STANDING_BATCH, named, |row, values| {
+            document.instances[row].properties.extend(values.properties);
+            Ok(true)
+        })
     }
 
     /// `RetainedRowColumns::project_properties` of this store, read on a
@@ -5965,13 +6042,12 @@ impl RowReader {
         rows: &[usize],
         names: impl Fn(&str) -> bool + Sync,
     ) -> Result<()> {
-        self.store
-            .read(rows, READ_AHEAD_BLOCKS, names, |row, values| {
-                let instance = &mut document.instances[row];
-                instance.properties.extend(values.properties);
-                instance.attributes.extend(values.attributes);
-                Ok(true)
-            })
+        self.store.read(rows, KEPT_BLOCKS, names, |row, values| {
+            let instance = &mut document.instances[row];
+            instance.properties.extend(values.properties);
+            instance.attributes.extend(values.attributes);
+            Ok(true)
+        })
     }
 
     /// Calls `visit` on the rows at `rows` in rising order until it gives

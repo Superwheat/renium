@@ -163,6 +163,19 @@ impl<'a> StudioTrackingGuardRelease<'a> {
         }
     }
 
+    /// What asks Studio to end the lease beside what `request` asks of it.
+    pub(crate) fn request(&self, mut request: Value) -> Value {
+        if request.get("services").is_none() {
+            request["services"] = json!(sync_services());
+        }
+        request["start"] = json!(false);
+        request["includeGenerations"] = json!(true);
+        request["releaseTrackingGuardId"] = json!(self.guard_id);
+        request["continuesPushProof"] = json!(self.continues);
+        request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
+        request
+    }
+
     pub(crate) fn finish(&mut self) -> Result<()> {
         let Some(guard_id) = self.guard_id.as_ref() else {
             return Ok(());
@@ -209,24 +222,17 @@ pub(crate) fn release_tracking_lease(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
     release: &mut StudioTrackingGuardRelease<'_>,
-    mut request: Value,
+    request: Value,
 ) -> Result<()> {
-    if request.get("services").is_none() {
-        request["services"] = json!(sync_services());
-    }
-    request["start"] = json!(false);
-    request["includeGenerations"] = json!(true);
-    request["releaseTrackingGuardId"] = json!(release.guard_id);
+    let mut request = release.request(request);
     request["retainPushProof"] = json!(release.proof);
-    request["continuesPushProof"] = json!(release.continues);
-    request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
     let result = studio_change_state(bridge, &guard.runtime_id, request)?;
     apply_release_tracking_result(guard, release, &result);
     Ok(())
 }
 
 /// What Studio answers to `request` about its changes since a proof or a
-/// lease. Where its Terrain is large, the native observer is attached to the
+/// lease. Where its Terrain has voxels, the native observer is attached to the
 /// relay the answer offers: with it Studio does not hash an unchanged Terrain
 /// again for every proof.
 pub(crate) fn studio_change_state(
@@ -243,17 +249,46 @@ pub(crate) fn studio_change_state(
         Some(Duration::from_secs(10)),
     )?;
     ensure_plugin_api_ok(&state)?;
-    if let Ok(path) = serde_json::from_value::<Vec<String>>(state["terrainRelay"].clone()) {
+    observe_offered_terrain(bridge, runtime_id, &state);
+    Ok(state)
+}
+
+/// The same after `steps`, with what Studio answers to these: in one request
+/// where they fit in one.
+pub(crate) fn studio_change_state_after(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    mut steps: Vec<(&'static str, Value)>,
+    mut request: Value,
+) -> Result<(Vec<Value>, Value)> {
+    request["attachTerrainRelay"] = json!(true);
+    steps.push(("getStudioChangeState", request));
+    let count = steps.len();
+    let mut answers = bridge.finish_in_turn(steps, None, Some(runtime_id))?;
+    anyhow::ensure!(answers.len() == count, "Studio left a request unanswered");
+    let state = answers.pop().unwrap_or_default();
+    ensure_plugin_api_ok(&state)?;
+    observe_offered_terrain(bridge, runtime_id, &state);
+    Ok((answers, state))
+}
+
+/// Attaches the native observer to the relay that Studio's answer `state`
+/// offers, if it does, once the command is answered.
+pub(crate) fn observe_offered_terrain(bridge: &BridgeServer, runtime_id: &str, state: &Value) {
+    let Ok(path) = serde_json::from_value::<Vec<String>>(state["terrainRelay"].clone()) else {
+        return;
+    };
+    let runtime_id = runtime_id.to_string();
+    crate::daemon::after_answer(bridge, move |bridge| {
         let started = Instant::now();
-        if let Err(error) = observe_terrain(bridge, runtime_id, &path, false) {
+        if let Err(error) = observe_terrain(bridge, &runtime_id, &path, false) {
             log_global(
                 5,
                 format_args!("[renium] Terrain observation unavailable: {error:#}"),
             );
         }
         log_reconcile_timing("terrain observation", started);
-    }
-    Ok(state)
+    });
 }
 
 /// Has the native observer tell the relay at `path` of every change of
@@ -289,6 +324,14 @@ pub(crate) fn apply_release_tracking_result(
         .filter(|value| !value.is_null())
         .cloned();
     release.retained_proof_local = result["retainedPushProofLocal"] == true;
+    if release.retained_proof.is_none()
+        && let Some(reason) = result["pushProofMismatch"].as_str()
+    {
+        log_global(
+            5,
+            format_args!("[renium] tracking lease: its proof is not kept: {reason}"),
+        );
+    }
     release.proof_continues = result["pushProofContinues"] == true;
     release.studio_unchanged = generations_held(guard, result);
 }
@@ -562,7 +605,7 @@ fn carry_project_edits_into_stage(
             );
         };
         let single = |entry: &SnapshotEntry| ProjectSnapshot {
-            entries: BTreeMap::from([(path.clone(), entry.clone())]),
+            entries: PathMap::from([(path.clone(), entry.clone())]),
         };
         let studio = capture_snapshot(&stage.project_root, std::slice::from_ref(path))?;
         let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -701,16 +744,9 @@ pub(crate) fn capture_changed_studio_services(
         return Ok(None);
     }
     let current_editor = capture_snapshot(root, stage.publish_paths())?;
-    let uncaptured_stage_diffs = studio
-        .entries
-        .keys()
-        .chain(editor.entries.keys())
-        .chain(current_editor.entries.keys())
+    let uncaptured_stage_diffs = (editor.unlike(&studio))
+        .chain(current_editor.unlike(&studio))
         .filter(|path| !scope_set.contains(path))
-        .filter(|path| {
-            editor.entries.get(*path) != studio.entries.get(*path)
-                || current_editor.entries.get(*path) != studio.entries.get(*path)
-        })
         .cloned()
         .collect::<HashSet<_>>();
     if !uncaptured_stage_diffs.is_empty() {
@@ -718,13 +754,7 @@ pub(crate) fn capture_changed_studio_services(
         apply_snapshot_paths(&stage.project_root, &uncaptured_stage_diffs, &studio)?;
     }
     if editor != current_editor {
-        let changed = current_editor
-            .entries
-            .keys()
-            .chain(editor.entries.keys())
-            .filter(|path| editor.entries.get(*path) != current_editor.entries.get(*path))
-            .cloned()
-            .collect::<Vec<_>>();
+        let changed = editor.unlike(&current_editor).cloned().collect::<Vec<_>>();
         stage.accept_project_changes(root, &changed)?;
     }
     log_global(
@@ -732,6 +762,13 @@ pub(crate) fn capture_changed_studio_services(
         format_args!("[renium] selective Studio capture: {}", services.join(",")),
     );
     Ok(Some((stage, studio, current_editor)))
+}
+
+/// Every path a comparison of the whole project reads.
+pub(crate) fn project_compared_paths(context: &BoundContext) -> Result<Vec<PathBuf>> {
+    let source = bound_context::source_dir(context)?;
+    let root = Path::new(&context.root);
+    crate::snapshot::export::stage_publish_paths(root, &source, &sync_services())
 }
 
 pub(crate) fn project_comparison_stage(

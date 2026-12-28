@@ -19,7 +19,7 @@ use crate::system::files::atomic_write_file;
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
-const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
+pub(crate) const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]
@@ -107,7 +107,7 @@ struct Request {
     action: Action,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct Reply {
     request: String,
     status: Status,
@@ -231,10 +231,7 @@ fn background_command() -> Result<Command> {
 
 fn validate_studio(pid: u32) -> Result<String> {
     #[cfg(windows)]
-    let studio = crate::studio::input::process_executable_path(pid)?
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(crate::studio::is_studio_program);
+    let studio = crate::studio::is_studio(&crate::studio::input::process_executable_path(pid)?);
     #[cfg(not(windows))]
     let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
     anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");
@@ -387,7 +384,8 @@ struct WorkerState {
     passing: bool,
     last_request: String,
     mode: Action,
-    last_bytes: Vec<u8>,
+    /// What the status file says, without its counters.
+    told: Option<Reply>,
 }
 
 impl WorkerState {
@@ -396,7 +394,7 @@ impl WorkerState {
             passing,
             last_request: String::new(),
             mode: Action::Default,
-            last_bytes: Vec::new(),
+            told: None,
         }
     }
 
@@ -445,13 +443,18 @@ impl WorkerState {
         }
         .to_string();
         let idle = self.mode != Action::Unlock && !status.unlocked;
-        let bytes = serde_json::to_vec(&Reply {
+        let mut reply = Reply {
             request: self.last_request.clone(),
             status,
-        })?;
-        if bytes != self.last_bytes {
+        };
+        // Whoever wants the counters asks for them.
+        let bytes = serde_json::to_vec(&reply)?;
+        reply.status.throttle_count = 0;
+        reply.status.render_checks = 0;
+        reply.status.unthrottled_frames = 0;
+        if self.told.as_ref() != Some(&reply) {
             atomic_write_file(&dir.join("status.json"), &bytes)?;
-            self.last_bytes = bytes;
+            self.told = Some(reply);
         }
         if idle {
             let command_lock = open_lock(&dir.join("command.lock"))?;
@@ -561,6 +564,7 @@ mod tests {
             Ok(Status {
                 unlocked: self.unlocked,
                 hook_installed: self.hook_installed,
+                render_checks: self.calls.len() as u64,
                 ..Status::default()
             })
         }
@@ -602,7 +606,6 @@ mod tests {
         let r2 = read_reply(&dir);
         assert_eq!(r2.status.mode, "unlock");
         assert!(r2.status.unlocked);
-        assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
 
         write_req(&dir, "r3", Action::Status);
         assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
@@ -644,6 +647,19 @@ mod tests {
                 .contains("probe refused")
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_counter_that_went_on_is_no_news() {
+        let dir = crate::tests::support::temp_dir("fps-worker-news");
+        let mut backend = FakeBackend::new();
+        let mut worker = WorkerState::new(false);
+        write_req(&dir, "r1", Action::Unlock);
+        assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
+        fs::remove_file(dir.join("status.json")).unwrap();
+        assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
+        assert!(!dir.join("status.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

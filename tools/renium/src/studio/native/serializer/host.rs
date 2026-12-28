@@ -33,6 +33,7 @@ use super::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCaptureRoot,
     NativeInput, PackageAction, PackageActionResult, PackageTarget, StudioActionOutcome,
 };
+use crate::app::profile;
 use crate::daemon::memory;
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
 use crate::project::workflows::windows_launch;
@@ -62,6 +63,9 @@ pub(crate) fn asked() -> Option<Result<()>> {
 /// Serves the Studio whose Wine library lies in `library` until its Studio
 /// ends or nobody asks any more.
 fn serve(library: &str) -> Result<()> {
+    if std::env::args().nth(3).as_deref() == Some(wire::LOGS) {
+        crate::app::output::log_everything();
+    }
     // SAFETY: the two handles are this process's own, and what it prints by
     // itself goes to its log from here on.
     let (input, output) = unsafe {
@@ -111,10 +115,9 @@ fn studio_with(library: &str) -> Result<u32> {
     let range = range.context("The helper was started without its Studio")?;
     let started = Instant::now();
     loop {
-        let studios = crate::studio::performance::process_entries()?;
-        let found = studios
+        let found = crate::system::processes::running()?
             .into_iter()
-            .filter(|entry| entry.studio)
+            .filter(|process| process.is_studio())
             .find(|entry| system_calls(entry.pid).is_some_and(|address| range.contains(&address)));
         if let Some(studio) = found {
             return Ok(studio.pid);
@@ -250,7 +253,6 @@ passed_by_value!(
     Option<u32>,
     Option<i64>,
     Duration,
-    NativeInput,
     NativeOperation,
     PackageAction
 );
@@ -269,6 +271,7 @@ passed_by_reference!(
     str => String,
     Path => PathBuf,
     [String] => Vec<String>,
+    NativeInput => NativeInput,
     [usize] => Vec<usize>,
     [(usize, GamepadAction)] => Vec<(usize, GamepadAction)>,
     GamepadInitialState => GamepadInitialState,
@@ -345,9 +348,16 @@ impl Desk {
     fn answer_all(mut self, requests: mpsc::Receiver<Parts>, line: u32, output: &Mutex<File>) {
         for parts in requests {
             let started = Instant::now();
+            let request = profile::request(started);
             if self.answer_one(parts, line, output).is_err() {
                 return;
             }
+            if let Some(profile) = profile::report("helper", started) {
+                for step in profile.lines() {
+                    eprintln!("[renium] {step}");
+                }
+            }
+            drop(request);
             if started.elapsed() >= memory::HEAVY_REQUEST {
                 memory::after_background_work();
             }

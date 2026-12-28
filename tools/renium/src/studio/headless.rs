@@ -33,8 +33,12 @@ const PROGRAM: &str = if cfg!(windows) {
     "renium-headless"
 };
 
-#[cfg(not(target_os = "macos"))]
-const ENGINE: &str = "renium-engine.exe";
+/// The engine's program, in small letters.
+const ENGINE: &str = if cfg!(target_os = "macos") {
+    "reniumengine"
+} else {
+    "renium-engine.exe"
+};
 
 /// Names the session to every process the program starts: Wine hands it on.
 #[cfg(not(target_os = "macos"))]
@@ -174,6 +178,15 @@ impl View {
         }
     }
 
+    /// Plays what a person does with keys, mouse and gamepad.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn play(&self, events: &[Value]) -> Result<()> {
+        let waits = events.iter().filter_map(|event| event["wait"].as_f64());
+        let limit = CAPTURE_LIMIT + Duration::from_secs_f64(waits.sum());
+        let input = json!({ "on": self.on, "events": events });
+        self.session.call("input", input, limit).map(drop)
+    }
+
     /// Whether a graphics card draws, and not the processor in its stead.
     pub(crate) fn has_graphics_card(&self) -> Result<bool> {
         let adapter = self.session.call("adapter", json!({}), CAPTURE_LIMIT)?;
@@ -290,7 +303,11 @@ impl Film {
                 thread::sleep(Duration::from_millis(2));
             }
         };
-        let (first, begun) = *self.begun.get_or_insert((drawn, Instant::now()));
+        let (first, begun) = *self.begun.get_or_insert_with(|| {
+            let ago = SystemTime::now().duration_since(drawn).unwrap_or_default();
+            let read = Instant::now();
+            (drawn, read.checked_sub(ago).unwrap_or(read))
+        });
         let since = drawn.duration_since(first).unwrap_or_default();
         Ok(Some((picture, begun + since)))
     }
@@ -320,18 +337,17 @@ enum Ready {
     Listens {
         port: u16,
         token: String,
-        #[cfg_attr(not(windows), allow(dead_code))]
+        #[cfg_attr(target_os = "linux", allow(dead_code))]
         pid: u32,
+        /// The only folder that its engines may write into.
+        #[cfg(target_os = "macos")]
+        native_dir: Option<PathBuf>,
     },
 }
 
 /// The program: the one the setting `studioHeadlessProgram` names, else the one
 /// beside this Renium, else that of Renium Studio.
 pub(crate) fn program() -> Result<PathBuf> {
-    ensure!(
-        !cfg!(target_os = "macos"),
-        "Studio without a window runs on Windows and Linux, not on a Mac yet"
-    );
     if let Some(program) = crate::project::config::user_headless_program()? {
         ensure!(
             program.is_file(),
@@ -429,16 +445,30 @@ pub(crate) fn note_use(pid: u32) {
 
 /// Notes that the place in the Studio `pid` was changed. Of one that a tool
 /// wrote the engine misses a change to tags or terrain alone, and it keeps a
-/// copy only of what it knows; a `run` always counts.
+/// copy only of what it knows; a `run` always counts. The engine takes a while
+/// to answer, and nobody waits for it but what saves or closes the place.
 pub(crate) fn note_change(pid: u32) {
-    let engine = of(pid).filter(Session::is_windowless);
-    let engine = engine.filter(|engine| engine.status().is_ok_and(|said| said["unsaved"] == false));
-    if let Some(engine) = engine {
-        let _ = engine.call(
-            "run",
-            json!({ "on": "edit", "code": "return" }),
-            STATUS_LIMIT,
-        );
+    let note = thread::spawn(move || {
+        let engine = of(pid).filter(Session::is_windowless);
+        let is_saved =
+            |engine: &Session| engine.status().is_ok_and(|said| said["unsaved"] == false);
+        if let Some(engine) = engine.filter(is_saved) {
+            let run = json!({ "on": "edit", "code": "return" });
+            let _ = engine.call("run", run, STATUS_LIMIT);
+        }
+    });
+    let mut notes = CHANGES_NOTED.lock_recover();
+    notes.retain(|note| !note.is_finished());
+    notes.push(note);
+}
+
+static CHANGES_NOTED: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Waits until the engines know of every change that was noted.
+fn wait_for_notes() {
+    let notes = std::mem::take(&mut *CHANGES_NOTED.lock_recover());
+    for note in notes {
+        let _ = note.join();
     }
 }
 
@@ -561,7 +591,7 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
     Some(SERVED.get_or_init(|| session).clone())
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 fn find(pid: u32) -> Option<Session> {
     let sessions = sessions_in(&folder().ok()?)
         .chain(super::renium::windows())
@@ -570,19 +600,24 @@ fn find(pid: u32) -> Option<Session> {
     if sessions.is_empty() {
         return None;
     }
-    let parents = crate::studio::performance::process_entries()
+    #[cfg(windows)]
+    let parents = crate::system::processes::running()
         .ok()?
         .into_iter()
         .map(|entry| (entry.pid, entry.parent))
         .collect::<std::collections::HashMap<_, _>>();
-    std::iter::successors(Some(pid), |pid| parents.get(pid).copied())
+    #[cfg(windows)]
+    let parent = |pid: &u32| parents.get(pid).copied();
+    #[cfg(target_os = "macos")]
+    let parent = |pid: &u32| Some(crate::daemon::process_info(*pid)?.pbi_ppid);
+    std::iter::successors(Some(pid), parent)
         .take(8)
         .find_map(|ancestor| sessions.get(&ancestor).cloned())
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn of(_pid: u32) -> Option<Session> {
-    None
+pub(crate) fn of(pid: u32) -> Option<Session> {
+    find(pid)
 }
 
 /// The process whose window shows a Studio: Renium Studio's window belongs to
@@ -606,7 +641,6 @@ pub(crate) fn shown_in(pid: u32) -> Vec<u32> {
 
 /// Whether the program of a process is an engine without a window that someone
 /// else started: no Renium of this home folder serves it.
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
     program.to_ascii_lowercase().contains(ENGINE)
         && of(pid).is_none_or(|session| {
@@ -624,7 +658,7 @@ fn folder() -> Result<PathBuf> {
 }
 
 /// A path as the engine names it, which runs in Wine on Linux.
-pub(super) fn engine_path(path: &Path) -> String {
+pub(crate) fn engine_path(path: &Path) -> String {
     #[cfg(target_os = "linux")]
     let path = crate::project::workflows::vinegar::wine_path(path.as_os_str());
     #[cfg(not(target_os = "linux"))]
@@ -750,6 +784,8 @@ impl Session {
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
         fs::write(session.place_file(), serde_json::to_vec(place)?)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
+        #[cfg(target_os = "macos")]
+        let helper = engine_path(&super::native::serializer::current_helper()?);
         let arguments = [
             "--listen",
             &listen,
@@ -757,6 +793,10 @@ impl Session {
             IDLE_SECONDS,
             "--plugin",
             &plugin,
+            #[cfg(target_os = "macos")]
+            "--native-helper",
+            #[cfg(target_os = "macos")]
+            &helper,
         ];
         let mut ended = start(program, &arguments.map(OsStr::new), Some(&session.0))?;
         let started = Instant::now();
@@ -838,10 +878,18 @@ impl Session {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     fn process(&self) -> Option<u32> {
         match self.ready() {
             Ok(Some(Ready::Listens { pid, .. })) => Some(pid),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_folder(&self) -> Option<PathBuf> {
+        match self.ready() {
+            Ok(Some(Ready::Listens { native_dir, .. })) => native_dir,
             _ => None,
         }
     }
@@ -874,6 +922,11 @@ impl Session {
             bail!("{error}");
         }
         Ok(answer["result"].take())
+    }
+
+    /// Its answer about the plugins in it.
+    pub(crate) fn plugins(&self, method: &str, parameters: Value) -> Result<Value> {
+        self.call(method, parameters, CAPTURE_LIMIT)
     }
 
     /// Whether its engine has no window that shows it.
@@ -991,11 +1044,18 @@ impl Session {
     }
 
     pub(crate) fn save(&self) -> Result<()> {
+        wait_for_notes();
         self.call("save", json!({}), OPEN_LIMIT).map(drop)
+    }
+
+    /// Ends the test as a person's Stop does, and answers once that is over.
+    pub(crate) fn stop_test(&self) -> Result<()> {
+        self.call("stop", json!({}), CLOSE_LIMIT).map(drop)
     }
 
     /// Ends the engine with the test it runs. The place is not saved.
     pub(crate) fn close(&self) -> Result<()> {
+        wait_for_notes();
         self.call("close", json!({}), CLOSE_LIMIT)?;
         // Its process ends a little later, and nobody shall wait for it then.
         let _ = fs::remove_file(self.place_file());
@@ -1259,8 +1319,10 @@ mod tests {
             assert!(shown.unwrap().pid().is_err());
         }
         note_change(pid);
+        wait_for_notes();
         assert!(home.0.join("changed").exists());
         note_change(pid);
+        wait_for_notes();
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());
         assert!(

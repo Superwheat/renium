@@ -215,7 +215,7 @@ impl Sides {
         Ok(())
     }
 
-    fn hashes(&self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
+    fn hashes(&self) -> Result<PathMap<PublishEntryState>> {
         collect_publish_hashes(&self.root, &Self::scopes())
     }
 
@@ -365,7 +365,7 @@ impl Sides {
                 true => synced
                     .kept(path)
                     .context("a store of the last sync is lost")?,
-                false => self.sources[digest].clone().into_bytes(),
+                false => self.sources[digest].clone().into_bytes().into(),
             };
             (last_sync.entries).insert(path.clone(), SnapshotEntry::File(bytes));
         }
@@ -951,7 +951,7 @@ impl Sides {
             bail!("the push sends another tree: {difference}");
         }
         let scopes = Self::scopes();
-        (self.synced()?).remember(&scopes, &[], &self.hashes()?, BTreeMap::new())?;
+        (self.synced()?).remember(&scopes, &[], &self.hashes()?, PathMap::new())?;
         self.studio = expected;
         self.common = self.files.clone();
         self.compare()
@@ -1089,8 +1089,7 @@ fn run_sync_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 }
 
 fn in_project(run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let target = crate::tests::support::source_dir().join("target");
-    let folder = create_unique_directory(&target, "sync-sim-").unwrap();
+    let folder = crate::tests::support::temp_dir("sync-sim");
     let _folder = OnDrop::new({
         let folder = folder.clone();
         move || _ = fs::remove_dir_all(folder)
@@ -1135,7 +1134,7 @@ fn synced_project(
         baseline: Some(capture_snapshot(root, &Sides::scopes())?),
     };
     let scopes = Sides::scopes();
-    (sides.synced()?).remember(&scopes, &[], &sides.hashes()?, BTreeMap::new())?;
+    (sides.synced()?).remember(&scopes, &[], &sides.hashes()?, PathMap::new())?;
     Ok((sides, selection))
 }
 
@@ -1313,13 +1312,16 @@ fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
         files.nodes.insert("link".into(), link);
         sides.write(files.clone())?;
         let hashes = sides.hashes()?;
-        (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+        (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, PathMap::new())?;
         sides.baseline = None;
         sides.note_sources();
         let link = |store: Option<&SnapshotEntry>| {
             let mut rows = settings_document(store)?.instances.into_iter();
-            let link = rows.find(|row| row.settings_id == "link");
-            link.context("no link")
+            let mut link = (rows.find(|row| row.settings_id == "link")).context("no link")?;
+            for id in ["settingsId", "debugId"] {
+                link.properties["Value"].as_object_mut().unwrap().remove(id);
+            }
+            anyhow::Ok(link)
         };
         let beside_later = [root.join(&beside)];
         for (op, sends_link) in [
@@ -1337,7 +1339,7 @@ fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
             args.sent_edit = SentEdit::of(&root.join(store_of(SERVICE)), &later);
             sides.sent(&args)?;
             let held = link(sides.last_sync()?.entries.get(&beside))?;
-            let store = SnapshotEntry::File(fs::read(root.join(&beside))?);
+            let store = SnapshotEntry::file(fs::read(root.join(&beside))?);
             let file = link(Some(&store))?;
             assert_ne!(before, file, "{op:?}");
             assert_eq!(held, if sends_link { before } else { file }, "{op:?}");
@@ -1361,14 +1363,14 @@ fn what_names_a_removed_instance_is_held_until_the_push_that_clears_it() -> Resu
             files.nodes.insert(link.into(), node("ObjectValue", target));
             sides.write(files.clone())?;
             let hashes = sides.hashes()?;
-            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, PathMap::new())?;
             if unsent {
                 Op::Value("work".into(), "unsent".into()).apply(&mut files);
                 sides.write(files.clone())?;
             }
             let held = |sides: &Sides| {
                 let kept = sides.synced()?.kept(&store).context("no store")?;
-                let rows = settings_document(Some(&SnapshotEntry::File(kept)))?.instances;
+                let rows = settings_document(Some(&SnapshotEntry::file(kept)))?.instances;
                 let mut held = rows.into_iter().filter(|row| row.settings_id == link);
                 held.next().context("no link")
             };
@@ -1403,7 +1405,7 @@ fn a_script_holds_nothing_until_the_push_that_sends_what_it_holds() -> Result<()
             (files.nodes).insert("held".into(), node("Folder", "code", 98));
             sides.write(files.clone())?;
             let hashes = sides.hashes()?;
-            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, PathMap::new())?;
             (sides.studio, sides.common) = (files.clone(), files.clone());
             sides.baseline = None;
             let _command = context::run_as("bs");

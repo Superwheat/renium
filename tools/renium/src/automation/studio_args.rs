@@ -147,7 +147,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
         server: boolean(object, "server")?,
         edit: boolean(object, "edit")?,
         own_edit: boolean(object, "changesPlace")?,
-        expected: false,
+        tracking: None,
         timeout: Some(run_limit(number(
             object,
             "timeout",
@@ -175,8 +175,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
 pub(super) fn console(parameters: &Value) -> Result<PluginConsoleOutputArgs> {
     let object = object(parameters)?;
     Ok(PluginConsoleOutputArgs {
-        mark_step: boolean(object, "markStep")?,
-        since_step: boolean(object, "sinceStep")?,
+        untold: boolean(object, "untold")?,
         bridge: bridge(object)?,
         limit: number(object, "limit", 200)?,
         since_seq: number(object, "sinceSeq", 0)?,
@@ -285,6 +284,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         client,
         frames_ms: None,
         run: None,
+        levels: Vec::new(),
         view: object
             .get("view")
             .map(|view| serde_json::from_value(view.clone()))

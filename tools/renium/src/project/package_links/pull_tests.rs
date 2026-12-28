@@ -19,8 +19,7 @@ fn prepare_pull(root: &Path, services: &[&str]) -> ExportProjectStage {
 }
 
 fn finish_pull(root: &Path, stage: ExportProjectStage) -> Result<PublishedProjectChanges> {
-    finish_export_publication(Some(stage), root, false, None, || Ok(()), || Ok(()))
-        .map(|(published, _)| published)
+    finish_export_publication(Some(stage), root, false, None, || Ok(()))
 }
 
 fn local_package_fixture(name: &str) -> PathBuf {
@@ -118,16 +117,9 @@ fn pull_refuses_ordinary_unowned_files_before_publication_or_acknowledgement() {
         "mine",
     )
     .unwrap();
-    let error = finish_export_publication(
-        Some(stage),
-        &root,
-        false,
-        None,
-        || Ok(()),
-        || panic!("failed restore must not acknowledge the pull"),
-    )
-    .err()
-    .unwrap();
+    let error = finish_export_publication(Some(stage), &root, false, None, || Ok(()))
+        .err()
+        .unwrap();
     assert!(format!("{error:#}").contains("unowned file"), "{error:#}");
     assert_eq!(fs::read(store).unwrap(), before);
     assert_eq!(fs::read(link_lock_path(&root)).unwrap(), lock);
@@ -241,10 +233,7 @@ fn pull_restores_shared_stray_only_drift_without_overwriting_previous_replacemen
         .filter_map(|entry| fs::read_to_string(entry.path()).ok())
         .collect::<Vec<_>>();
     assert!(backups.contains(&"return 'studio stray'".to_string()));
-    assert!(
-        result.studio_overrides[&stray]
-            == Some(SnapshotEntry::File(b"return 'studio stray'".to_vec()))
-    );
+    assert!(result.studio_overrides[&stray] == Some(SnapshotEntry::file(b"return 'studio stray'")));
     let _ = fs::remove_dir_all(fixture.root);
 }
 

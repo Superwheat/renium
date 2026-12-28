@@ -10,11 +10,13 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::pushed::awaited_child;
-use super::{console_entry_level, explain_missing, wait_for_player_bridge};
+use super::{console_entry_level, explain_missing, play_news, wait_for_player_bridge};
 use crate::app::output::{ensure_plugin_api_ok, print_json_output};
 use crate::automation::op;
+use crate::automation::tools::ScriptMapping;
 use crate::cli::PluginConsoleOutputArgs;
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
+use crate::project::config;
 use crate::snapshot::export::is_transient_bridge_error;
 use crate::studio::bridge::{
     BridgeServer, BridgeTarget, PlayRuntime, for_request, request_edit_runtime,
@@ -26,49 +28,6 @@ pub(super) const INFINITE_YIELD: &str = "Infinite yield possible on ";
 fn is_infinite_yield(entry: &Value) -> bool {
     let message = entry["message"].as_str();
     message.is_some_and(|message| message.starts_with(INFINITE_YIELD))
-}
-
-pub(crate) fn attach_step_errors(
-    result: &mut Value,
-    bridge: &BridgeServer,
-    player: Option<&str>,
-    project: &Path,
-) {
-    let console = |target, selector| {
-        let runtime = bridge.play_runtime_for_selector(target, selector)?;
-        let limit = Some(Duration::from_millis(500));
-        let asked = json!({"stepErrors":true});
-        bridge
-            .call_for_selector_runtime_with_timeout(
-                "getConsoleOutput",
-                asked,
-                target,
-                selector,
-                Some(&runtime),
-                limit,
-            )
-            .ok()
-    };
-    let (server, client) = std::thread::scope(|scope| {
-        let server = scope.spawn(for_request(|| console(BridgeTarget::Server, None)));
-        let client = console(BridgeTarget::Client, player);
-        (server.join().unwrap_or_default(), client)
-    });
-    for (side, console) in [("server", server), ("client", client)] {
-        let Some(console) = console else { continue };
-        if let Some(errors) = console["errors"].as_array().filter(|v| !v.is_empty()) {
-            let mut lines = lines_with_source(errors, Some(project), REPORTED_NAMES);
-            if lines.cut {
-                lines.text.push(Rest::Listed.note().to_string());
-            }
-            let told = json!(lines.text);
-            let errors = &mut result["stepErrors"];
-            errors[side] = match errors["server"] == told {
-                true => json!("the same as the server's"),
-                false => told,
-            };
-        }
-    }
 }
 
 pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Result<()> {
@@ -214,14 +173,20 @@ fn current_project_root() -> Option<PathBuf> {
         .map(|loaded| loaded.root)
 }
 
-fn lines_with_source(entries: &[Value], project_root: Option<&Path>, names: usize) -> ConsoleLines {
+pub(super) fn lines_with_source(
+    entries: &[Value],
+    project_root: Option<&Path>,
+    names: usize,
+) -> ConsoleLines {
     let mut lines = play_console_lines(entries, names);
     let Some(root) = project_root else {
         return lines;
     };
+    let source = config::source_root(root);
+    let scripts = ScriptMapping::new(root, &source);
     for line in &mut lines.text {
         if (line.starts_with("[error] ") || line.contains(INFINITE_YIELD))
-            && let Some(snippet) = source_snippet(line, root)
+            && let Some(snippet) = source_snippet(line, root, &scripts)
         {
             line.push_str("\n  -> ");
             line.push_str(&snippet);
@@ -257,9 +222,10 @@ fn script_lines(text: &str) -> impl Iterator<Item = (String, usize)> {
 /// The files and lines of the project that an entry names, from where it
 /// happened out to what called it.
 pub(super) fn script_places(entry: &Value, project_root: &Path) -> Vec<(PathBuf, usize)> {
+    let source = config::source_root(project_root);
+    let scripts = ScriptMapping::new(project_root, &source);
     let place = |(path, line): (String, usize)| {
-        let path = normalize_play_script_path(&path);
-        let file = find_script_file_for_instance_path(project_root, &path)?;
+        let file = scripts.first_file(&normalize_play_script_path(&path))?;
         Some((project_root.join(file), line))
     };
     let named = ["message", "where"].map(|part| entry[part].as_str().unwrap_or_default());
@@ -271,7 +237,9 @@ pub(super) fn script_places(entry: &Value, project_root: &Path) -> Vec<(PathBuf,
 pub(super) fn entry_with_source(entry: &Value, project_root: &Path) -> String {
     let message = entry["message"].as_str().unwrap_or_default().trim_end();
     let stack = entry["where"].as_str().unwrap_or_default();
-    match source_snippet(&format!("{message}\n{stack}"), project_root) {
+    let source = config::source_root(project_root);
+    let scripts = ScriptMapping::new(project_root, &source);
+    match source_snippet(&format!("{message}\n{stack}"), project_root, &scripts) {
         Some(snippet) => format!("{message} -> {snippet}"),
         None => message.to_string(),
     }
@@ -290,13 +258,10 @@ fn normalize_play_script_path(path: &str) -> String {
     path.to_string()
 }
 
-fn source_snippet(text: &str, project_root: &Path) -> Option<String> {
+fn source_snippet(text: &str, project_root: &Path, scripts: &ScriptMapping) -> Option<String> {
     let (rel_file, line_no) = script_lines(text).find_map(|(path, line)| {
-        let path = normalize_play_script_path(&path);
-        Some((
-            find_script_file_for_instance_path(project_root, &path)?,
-            line,
-        ))
+        let file = scripts.first_file(&normalize_play_script_path(&path))?;
+        Some((file, line))
     })?;
     let full = project_root.join(&rel_file);
     let content = std::fs::read_to_string(&full).ok()?;
@@ -306,49 +271,6 @@ fn source_snippet(text: &str, project_root: &Path) -> Option<String> {
     }
     let clipped: String = source_line.chars().take(160).collect();
     Some(format!("{rel_file}:{line_no} | {clipped}"))
-}
-
-fn find_script_file_for_instance_path(project_root: &Path, instance_path: &str) -> Option<String> {
-    if let Ok(Some(root)) = crate::project::sourcemap::load_existing_sourcemap_root(project_root) {
-        let mut current = &root;
-        let mut matched = true;
-        for segment in instance_path.split('.') {
-            if let Some(child) = current.children.iter().find(|child| child.name == segment) {
-                current = child;
-            } else {
-                matched = false;
-                break;
-            }
-        }
-        if matched
-            && let Some(file) = current.file_paths.first()
-            && project_root.join(file).is_file()
-        {
-            return Some(file.replace('\\', "/"));
-        }
-    }
-    let segments: Vec<&str> = instance_path.split('.').collect();
-    if segments.is_empty() {
-        return None;
-    }
-    let base = segments.join("/");
-    for ext in [
-        ".luau",
-        ".server.luau",
-        ".client.luau",
-        ".lua",
-        ".server.lua",
-        ".client.lua",
-        "/init.luau",
-        "/init.server.luau",
-        "/init.client.luau",
-    ] {
-        let candidate = format!("src/{base}{ext}");
-        if project_root.join(&candidate).is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// Text mode prints one header line (`nextSeq`, which `--since-seq` continues
@@ -538,7 +460,7 @@ pub(super) struct ConsoleLines {
 }
 
 /// How many similar errors a reply names that was not asked for them.
-const REPORTED_NAMES: usize = 8;
+pub(super) const REPORTED_NAMES: usize = 8;
 
 /// The shortest run of digits that reads as an id rather than a value.
 const ID_DIGITS: usize = 6;
@@ -562,7 +484,7 @@ fn differing_names<'a>(first: &str, message: &'a str) -> Vec<&'a str> {
 /// A message with every run of `ID_DIGITS` or more digits replaced by one
 /// `0`, so two messages that differ only in an id compare equal while a
 /// counter or a coordinate keeps them apart.
-fn digit_pattern(message: &str) -> String {
+pub(super) fn digit_pattern(message: &str) -> String {
     let mut pattern = String::with_capacity(message.len());
     let mut run = String::new();
     let flush = |run: &mut String, pattern: &mut String| {
@@ -689,8 +611,6 @@ fn fetch_single_console(
         "getConsoleOutput",
         json!({
             "limit": if filtering { CONSOLE_FILTER_SCAN_LIMIT } else { args.limit },
-            "markStep": args.mark_step,
-            "sinceStep": args.since_step,
             "sinceSeq": args.since_seq,
             "fromOldest": args.from_oldest,
             "clear": args.clear,
@@ -741,8 +661,8 @@ fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer
         entry["player"] = json!(client.number);
         entry
     };
-    let find_clients =
-        || bridge.play_runtimes(BridgeTarget::Client, request_edit_runtime().as_deref());
+    let owner = request_edit_runtime();
+    let find_clients = || bridge.play_runtimes(BridgeTarget::Client, owner.as_deref());
     let (server, clients) = std::thread::scope(|scope| {
         let ask = |client| scope.spawn(for_request(move || console_of_client(client)));
         let mut asked = find_clients().into_iter().map(ask).collect::<Vec<_>>();
@@ -756,11 +676,20 @@ fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer
             .collect::<Vec<_>>();
         anyhow::Ok((server, clients))
     })?;
-    Ok(json!({
+    let mut consoles = json!({
         "ok": true,
         "server": server,
         "clients": clients,
-    }))
+    });
+    if args.untold
+        && let Some(window) = &owner
+    {
+        let earlier = play_news::split_told(window, &mut consoles, |id| bridge.is_connected(id));
+        if !earlier.is_empty() {
+            consoles["earlier"] = json!(earlier);
+        }
+    }
+    Ok(consoles)
 }
 
 const CONSOLE_FILTER_SCAN_LIMIT: usize = 1000;

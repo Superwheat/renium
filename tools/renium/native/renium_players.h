@@ -24,13 +24,17 @@
 // fully open, and each of them takes about as long to start as the server did.
 // While Renium starts a test they start together with the server, on ports it
 // is given beforehand, and it gets each of them when it comes to launch it.
-// Studio gives up after a few seconds on the answer to a message and on a
-// connection, while the server may take longer to open its place. So a player
-// asks it nothing before it has the arguments of the test, and does not
-// connect before it listens.
-// Their arguments are those of the last player a Studio launched by itself. One
-// that would have got others now, as after a change in the Player Emulator, is
-// not handed over but ended, and Studio launches its own.
+// Studio gives up after a few seconds on the answer to a message, so a player
+// asks the server for the arguments of the test only once that has them itself.
+// It listens before its game has the scripts Roblox gives every player, and one
+// that it lets in until then never gets them. It reads them all in one go, and
+// lets nobody in meanwhile. So a player gets ready to join while the server
+// opens its place, and joins as soon as the server reads the first of them, or
+// at the latest once the server launches the first player.
+// Their arguments are those of the last player a Studio launched by itself,
+// remembered with what the Player Emulator was set to. One that would have got
+// others now is not handed over but ended, and Studio launches its own. So the
+// first early players with new arguments join only at that launch.
 namespace renium_players
 {
 using Arguments = std::vector<std::string>;
@@ -47,8 +51,10 @@ static int self() { return getpid(); }
 #endif
 
 constexpr const char *kInstance = "-instanceId", *kSession = "-parentSessionGuid";
+// The folder of Studio with those scripts.
+constexpr std::string_view kScripts = "/scripts/PlayerScripts/";
 
-enum Stage : char { kStarted, kArguments, kListens, kLaunched };
+enum Stage : char { kStarted, kAnswers, kJoins, kLaunched };
 // Tells the early players of this server how far it is.
 static void reach(Stage stage);
 // Waits in an early player until its server is that far.
@@ -65,27 +71,24 @@ static Port ports[2]{};
 static std::atomic<unsigned> opened = 0;
 static decltype(&::bind) realBind = ::bind;
 
-// How far this server is itself. One that misses a stage, as in a Studio that
-// asks or listens in another way, remembers no arguments, so that no player
-// ever starts early with it.
-static std::atomic<char> arrived = kStarted;
-
-static void arrive(Stage stage)
-{
-    if (arrived == stage - 1)
-        arrived = stage;
-    reach(stage);
-}
+// Whether this server was seen to get its arguments, and then to listen. One
+// that was not, as in a Studio that does either in another way, remembers no
+// arguments, so that no player ever starts early with it.
+static std::atomic<bool> answered = false, listens = false;
 
 // The file with the arguments of that player, a line each, and what it held.
-// They begin with the Studio they are from: its program, and when that was
-// written. An empty line stands before them when the player started with the
-// ones before could not be handed over. After two such in a row only the
-// Studio is left, and it starts none early any more.
+// They begin with the Studio they are from: its program, when that was written,
+// and what its Player Emulator was set to. An empty line stands before them
+// until a player started with them was handed over, and they count as such
+// where it cannot be told what the Player Emulator is set to. If the first one
+// cannot be, only the Studio is left, and it starts none early any more.
 static std::filesystem::path file();
+// The folders where Studio saves the place for the server of a test right
+// before it, numbered where another test has it open.
+static std::vector<std::filesystem::path> places();
 static std::string program, studio;
 static Arguments last;
-static bool changed = false;
+static bool proven = false;
 
 static std::string value(const Arguments& arguments, std::string_view name)
 {
@@ -100,7 +103,64 @@ static void set(Arguments& arguments, std::string_view name, std::string value)
         at[1] = std::move(value);
 }
 
-static void remember(const Arguments& player, bool changes = false)
+// What the players of this test emulate, or nothing if that cannot be told.
+// Studio saves the values of that service one after another, each in a part of
+// its own, and packing leaves the short ones as they are. Its ids are others in
+// every place, or packed with the number the service has there, and nobody tells
+// the players.
+static std::string emulated()
+{
+    constexpr std::string_view service = "PlayerEmulatorService", id = "Id\x1f";
+    constexpr uint32_t head = 32, longest = 4096, name = 8;
+    std::error_code error;
+    std::filesystem::path place;
+    auto newest = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(1);
+    for (const auto& folder : places())
+        for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+        {
+            const auto name = entry.path().filename().u8string();
+            if (!name.starts_with(u8"server") || !name.ends_with(u8".rbxl") || name.find_first_not_of(u8"0123456789", 6) != name.size() - 5)
+                continue;
+            if (const auto written = entry.last_write_time(error); !error && written > newest)
+            {
+                place = entry.path();
+                newest = written;
+            }
+        }
+    if (place.empty())
+        return "";
+    std::ifstream file(place, std::ios::binary);
+    struct
+    {
+        char kind[4];
+        uint32_t packed, size, unused;
+    } part;
+    std::string own, values, between;
+    for (file.seekg(head); file.read(reinterpret_cast<char*>(&part), sizeof(part));)
+    {
+        const uint32_t length = part.packed ? part.packed : part.size;
+        if (length > longest)
+        {
+            file.seekg(length, std::ios::cur);
+            continue;
+        }
+        std::string text(length, '\0');
+        file.read(text.data(), length);
+        text.erase(0, length > part.size ? length - part.size : 0);
+        if (text.find(id) != text.npos)
+            continue;
+        const std::string_view kind(part.kind, sizeof(part.kind));
+        if (kind == "INST" && text.size() > name && std::string_view(text).substr(name).starts_with(service))
+            own = text.substr(0, sizeof(uint32_t));
+        else if (kind == "PROP" && !own.empty() && text.starts_with(own))
+            values += std::exchange(between, "") + text.substr(own.size());
+        else if (!values.empty())
+            between += text;
+    }
+    return std::to_string(std::hash<std::string>{}(values));
+}
+
+static void remember(const Arguments& player, bool proves = false)
 {
     std::error_code error;
     std::filesystem::create_directories(file().parent_path(), error);
@@ -108,7 +168,7 @@ static void remember(const Arguments& player, bool changes = false)
     next += std::to_string(self());
     {
         std::ofstream text(next, std::ios::binary);
-        text << (changes ? "\n" : "") << studio << '\n';
+        text << (proves ? "" : "\n") << studio << '\n';
         for (size_t at = 1; at < player.size(); ++at)
             text << player[at] << '\n';
     }
@@ -120,18 +180,16 @@ static bool recall()
 {
     std::error_code error;
     const auto written = std::filesystem::last_write_time(reinterpret_cast<const char8_t*>(program.c_str()), error).time_since_epoch();
-    studio = program + ' ' + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(written).count());
+    studio = program + ' ' + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(written).count()) + ' ' + emulated();
     std::ifstream text(file(), std::ios::binary);
     for (std::string line; std::getline(text, line);)
         last.push_back(line);
-    changed = !last.empty() && last[0].empty();
-    if (changed)
+    proven = !last.empty() && !last[0].empty();
+    if (!last.empty() && !proven)
         last.erase(last.begin());
     if (last.empty() || last[0] != studio)
-    {
         last.clear();
-        changed = false;
-    }
+    proven = proven && !studio.ends_with(' ');
     return last.size() != 1;
 }
 
@@ -153,7 +211,7 @@ static void onMessage(const void* name)
     const auto* letters = reinterpret_cast<const char16_t*>(reinterpret_cast<const char*>(text) + text->offset);
     if (!std::string(letters, letters + text->size).ends_with("-" + parent))
         return;
-    await(kArguments);
+    await(kAnswers);
     asked = true;
 }
 
@@ -161,14 +219,31 @@ static void onMessage(const void* name)
 // after a question is its answer, which Studio takes in before anything else.
 static void onRead(bool whole)
 {
-    if (whole && std::exchange(asked, false))
-        arrive(kArguments);
+    if (!whole || !std::exchange(asked, false))
+        return;
+    answered = true;
+    reach(kAnswers);
 }
 
+// A player opens such a socket to join once it has its arguments, and others
+// long before.
 static void onSocket(int family, int kind)
 {
-    if (family == AF_INET && kind == SOCK_DGRAM)
-        await(kListens);
+    if (answered && family == AF_INET && kind == SOCK_DGRAM)
+        await(kJoins);
+}
+
+// Before the server opens a file, on any thread.
+template <class Letter>
+static void onFile(const Letter* path)
+{
+    static std::atomic<bool> reads = false;
+    if (!listens || !proven || reads)
+        return;
+    const std::basic_string_view<Letter> text(path);
+    const auto same = [](Letter letter, char wanted) { return letter == Letter(wanted) || (wanted == '/' && letter == '\\'); };
+    if (std::search(text.begin(), text.end(), kScripts.begin(), kScripts.end(), same) != text.end() && !reads.exchange(true))
+        reach(kJoins);
 }
 
 static bool hold(Port& port)
@@ -199,7 +274,7 @@ static int bindTo(Socket socket, const sockaddr* address, Length size)
             chosen.sin_port = htons(ports[at].number);
             const int failed = realBind(socket, reinterpret_cast<sockaddr*>(&chosen), size) && realBind(socket, address, size);
             if (at + 1 == std::size(ports))
-                arrive(kListens);
+                listens = answered.load();
             return failed;
         }
     return realBind(socket, address, size);
@@ -229,28 +304,6 @@ static std::vector<Arguments> early(const Arguments& server)
     return players;
 }
 
-// The early player that Studio launches with `asked`, taken out of `players`.
-template <class Player>
-static bool take(std::vector<Player>& players, const Arguments& asked, Player& found)
-{
-    if (value(asked, "-task") != "StartClient")
-        return false;
-    // A server that launches a player is as far as that needs it, also when it
-    // was not seen to get there.
-    reach(kArguments);
-    reach(kListens);
-    if (last.empty() && arrived == kListens)
-        remember(asked);
-    const auto at = std::find_if(players.begin(), players.end(), [&](const Player& player) {
-        return value(player.arguments, kInstance) == value(asked, kInstance);
-    });
-    if (at == players.end())
-        return false;
-    found = std::move(*at);
-    players.erase(at);
-    return true;
-}
-
 // Whether that player runs just as the one Studio launches would. Studio only
 // reports the session id of its server, which that learns late.
 static bool same(const Arguments& player, Arguments asked)
@@ -258,9 +311,40 @@ static bool same(const Arguments& player, Arguments asked)
     set(asked, kSession, value(player, kSession));
     const bool same = std::equal(asked.begin() + 1, asked.end(), player.begin() + 1, player.end());
     if (!same)
-        remember(changed ? Arguments{program} : asked, !changed);
-    else if (changed)
-        remember(last);
+        remember(proven ? asked : Arguments{program}, !proven);
+    else if (!proven)
+        remember(last, true);
     return same;
+}
+
+// The early player that Studio launches with `asked`, taken out of `players`.
+// Where Studio would launch another one now, all of them end before any joins.
+template <class Player>
+static bool take(std::vector<Player>& players, const Arguments& asked, Player& found)
+{
+    if (value(asked, "-task") != "StartClient")
+        return false;
+    if (last.empty() && listens)
+        remember(asked);
+    const auto at = std::find_if(players.begin(), players.end(), [&](const Player& player) {
+        return value(player.arguments, kInstance) == value(asked, kInstance);
+    });
+    const bool stands = at != players.end() && same(at->arguments, asked);
+    if (stands)
+    {
+        found = std::move(*at);
+        players.erase(at);
+    }
+    else if (at != players.end())
+    {
+        for (const auto& player : players)
+            stop(player);
+        players.clear();
+    }
+    // Players that Studio launches by itself wait too, also for a server that
+    // was not seen to get so far.
+    reach(kAnswers);
+    reach(kJoins);
+    return stands;
 }
 }

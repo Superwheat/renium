@@ -182,6 +182,18 @@ pub(crate) fn rows_by_id(
 ) -> Vec<Option<usize>> {
     /// As many are looked for one by one before all get a table.
     const LOOKED_FOR: usize = 8;
+    let is_other = |(row, held): (&SettingsBytecodeInstance, &SettingsBytecodeInstance)| {
+        row.settings_id != held.settings_id
+    };
+    // Most stand as they did up to the first change, and behind the last one.
+    let (count, held_count) = (instances.len(), held.len());
+    let start = (instances.par_iter().zip(held)).position_first(is_other);
+    let start = start.unwrap_or(count.min(held_count));
+    let (instances, held) = (&instances[start..], &held[start..]);
+    let behind = (instances.par_iter().rev().zip(held.par_iter().rev())).position_first(is_other);
+    let behind = behind.unwrap_or(instances.len().min(held.len()));
+    let instances = &instances[..instances.len() - behind];
+    let held = &held[..held.len() - behind];
     let rows = std::sync::LazyLock::new(|| {
         let rows = held.iter().enumerate();
         let rows = rows.map(|(row, held)| (held.settings_id.as_str(), row));
@@ -200,17 +212,22 @@ pub(crate) fn rows_by_id(
             rows.get(id).copied()
         };
         next = row.map_or(next, |row| row + 1);
-        row
+        row.map(|row| start + row)
     };
-    instances.iter().map(row_of).collect()
+    let between = instances.iter().map(row_of);
+    let mut rows = Vec::with_capacity(count);
+    rows.extend((0..start).map(Some).chain(between));
+    rows.extend((held_count - behind..held_count).map(Some));
+    rows
 }
 
 /// Studio puts an instance that gets a new parent after the children that
 /// parent already has, and a store counts same-named siblings in document
 /// order. This gives `document` the order Studio ends up with: the instances
-/// that have the parent they have in `before` come first and the ones whose
-/// parent changed follow, both in the order `before` holds them, and the
-/// ones `before` does not hold come last. An instance that would then sit
+/// that have the parent they have in `before` come first, in the order `before`
+/// holds them, the ones whose parent changed follow, and the ones `before` does
+/// not hold come last, both as `document` holds them: `before` may hold the
+/// children of two parents in any order. An instance that would then sit
 /// before its parent follows the parent instead, ahead of the parent's later
 /// children. Returns the new index of every old index when the order changed.
 pub(crate) fn order_reparented_instances_last(
@@ -236,8 +253,10 @@ pub(crate) fn order_reparented_instances_last(
             let key = match was {
                 Some(was) => {
                     let parent = instance.parent_index.map(|parent| stood[parent]);
-                    let same = parent == before.instances[*was].parent_index.map(Some);
-                    (usize::from(!same), *was)
+                    match parent == before.instances[*was].parent_index.map(Some) {
+                        true => (0, *was),
+                        false => (1, index),
+                    }
                 }
                 None => (2, index),
             };

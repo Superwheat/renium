@@ -185,12 +185,7 @@ fn corrupt(export: &mut EditorBinaryExport, case: usize) -> Result<()> {
 
 #[test]
 fn saved_snapshot_checks_contract_references_and_order() -> Result<()> {
-    let root = crate::tests::support::source_dir()
-        .join(format!("../../.save-snapshot-test/{}", std::process::id()));
-    fs::create_dir_all(&root)?;
-    let _cleanup = OnDrop::new(|| {
-        let _ = fs::remove_dir_all(&root);
-    });
+    let root = crate::tests::support::temp_dir("save-snapshot");
     let file = root.join("base.rbxl");
     let (base, _) = fixture()?;
     fs::write(&file, &base)?;
@@ -307,14 +302,7 @@ fn a_place_saved_without_the_native_part_keeps_its_unique_ids() -> Result<()> {
 #[test]
 fn validate_native_snapshot_rejects_corrupt_prop_chunk() -> Result<()> {
     use crate::studio::native::snapshot::{NativeSnapshotRoots, validate_native_snapshot};
-    let root = crate::tests::support::source_dir().join(format!(
-        "../../.save-snapshot-prop-test/{}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root)?;
-    let _cleanup = OnDrop::new(|| {
-        let _ = fs::remove_dir_all(&root);
-    });
+    let root = crate::tests::support::temp_dir("save-snapshot-prop");
     let (base, _) = fixture()?;
     let prop_pos = base
         .windows(4)

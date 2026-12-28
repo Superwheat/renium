@@ -9,6 +9,7 @@ use super::op;
 use super::presence::DEFAULT_WAIT_SECONDS;
 use crate::app::timing::current_millis;
 use crate::daemon::daemon_control_endpoints;
+use crate::daemon::renewal::TAKES_TO_END;
 use crate::daemon::transport::{
     BoundedLineRead, DAEMON_CONTROL_CONNECT_TIMEOUT, DAEMON_CONTROL_IDLE_TIMEOUT,
     DAEMON_CONTROL_RESPONSE_TIMEOUT, MAX_DAEMON_LINE_BYTES, read_bounded_line,
@@ -47,7 +48,16 @@ fn connect_daemon() -> Option<TcpStream> {
 }
 
 fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super::Response> {
-    send_on_stream_with_timeout(stream, request, response_limit(request))
+    let limit = response_limit(request);
+    let mut response = send_on_stream_with_timeout(stream, request, limit)?;
+    let started = Instant::now();
+    while response.handed_over() && started.elapsed() < TAKES_TO_END {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(next) = connect_daemon() {
+            response = send_on_stream_with_timeout(&next, request, limit)?;
+        }
+    }
+    Ok(response)
 }
 
 fn response_limit(request: &super::Request) -> Duration {
@@ -56,7 +66,9 @@ fn response_limit(request: &super::Request) -> Duration {
         op::PERFORMANCE_MONITOR => Duration::from_secs(60),
         op::STUDIOS if request.p["killOrphans"] == true => Duration::from_secs(60),
         op::STUDIOS => status_response_limit(request.p["waitSeconds"].as_f64().unwrap_or(1.0)),
-        op::CAP | op::BIND | op::PROPERTY_ACCESS => Duration::from_secs(5),
+        op::CAP | op::PROPERTY_ACCESS => Duration::from_secs(5),
+        // It reads and notes files, which can take seconds on a busy computer.
+        op::BIND => Duration::from_secs(30),
         op::STUDIO_STATUS => status_response_limit(
             request.p["bridgeWaitSeconds"]
                 .as_f64()
@@ -168,6 +180,12 @@ fn send_on_stream_with_timeout(
             serde_json::from_str(line.trim()).context("Invalid Renium daemon response")?;
         // A notice tells the caller what the request waits for (a Studio
         // review); the answer follows on its own line.
+        if response.is_notice() && response.is_last_notice() {
+            if let Some(text) = response.notice_text() {
+                crate::daemon::say_last(text);
+            }
+            continue;
+        }
         if response.is_notice() {
             if let Some(text) = response
                 .notice_text()

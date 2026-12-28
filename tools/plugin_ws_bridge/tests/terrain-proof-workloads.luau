@@ -1,6 +1,7 @@
 -- The hash of Terrain that a proof holds, kept while the native observer tells
--- of no change: after every kind of edit, in random order, it is the hash of
--- what Terrain saves then, and an unchanged Terrain is serialized once.
+-- of no change or while there are no voxels: after every kind of edit, in
+-- random order, it is the hash of what Terrain saves then, and an unchanged
+-- Terrain is serialized once.
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 
@@ -50,7 +51,8 @@ local function node()
 		water = 0, attribute = 0, tags = {} }
 end
 
-for seed = 1, 60 do
+for seed = 1, 120 do
+	local isLarge = seed % 2 == 0
 	local random = Random and Random.new(seed) or nil
 	local state = seed * 7919
 	local function below(count: number): number
@@ -65,6 +67,9 @@ for seed = 1, 60 do
 	local notify, during = false, nil
 	function terrain:GetDescendants()
 		return table.clone(children)
+	end
+	function terrain:CountCells()
+		return voxels
 	end
 	function terrain:GetMaterialColor(material)
 		assert(material == "Grass", "no color of its own")
@@ -88,7 +93,7 @@ for seed = 1, 60 do
 		end },
 		EncodingService = {
 			ComputeBufferHash = function(_, payload)
-				return payload
+				return buffer.fromstring((string.unpack("z", buffer.readstring(payload, 0, buffer.len(payload)))))
 			end,
 			Base64Encode = function(_, payload)
 				return payload
@@ -102,7 +107,7 @@ for seed = 1, 60 do
 				during = nil
 			end
 			flush()
-			return buffer.fromstring(payload .. string.rep(" ", 8 * 1024 * 1024))
+			return buffer.fromstring(payload .. "\0" .. string.rep(" ", if isLarge then 64 * 1024 else 0))
 		end },
 	}
 	local proof = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeTerrainProof.module.luau"), { environment = {
@@ -112,7 +117,8 @@ for seed = 1, 60 do
 		Enum = { Material = { GetEnumItems = function()
 			return { "Air", "Grass" }
 		end }, HashAlgorithm = {} },
-		task = { wait = flush },
+		task = { wait = flush, defer = function() end },
+		coroutine = { running = function() end, yield = flush },
 	} })().create(function() end)
 	local observed = false
 	local function told()
@@ -142,6 +148,10 @@ for seed = 1, 60 do
 		function()
 			voxels += 1
 			proof.forget()
+		end,
+		function()
+			voxels = 0
+			told()
 		end,
 		function()
 			color += 1
@@ -188,11 +198,11 @@ for seed = 1, 60 do
 	}
 	local function check()
 		flush()
-		assert(string.gsub(proof.capture(), " +$", "") == saved(), `seed {seed}: the hash is not that of Terrain`)
+		assert(proof.capture() == saved(), `seed {seed}: the hash is not that of Terrain`)
 	end
 	assert(not proof.wantsObserver(), "an empty Terrain needs no observer")
 	proof.capture()
-	assert(proof.wantsObserver() and not proof.wantsObserver(), "the observer is asked for once at a time")
+	assert(proof.wantsObserver() == isLarge and not proof.wantsObserver(), "the observer is asked for once at a time")
 	for _ = 1, 40 do
 		local edit = edits[1 + below(#edits)]
 		if below(4) == 0 then
@@ -203,7 +213,7 @@ for seed = 1, 60 do
 			edit()
 		end
 		check()
-		if observed then
+		if observed or not isLarge and voxels == 0 then
 			check()
 			local before = serialized
 			check()
@@ -216,4 +226,4 @@ for seed = 1, 60 do
 	flush()
 	assert(terrain.Changed:Count() == 0 and terrain.DescendantAdded:Count() == 0, "listeners stayed")
 end
-print("Terrain proof: 60 random histories of voxels, colors, values, tags, children and lost observers keep the right hash")
+print("Terrain proof: 120 random histories of voxels, colors, values, tags, children and lost observers keep the right hash")

@@ -12,8 +12,9 @@ use rayon::prelude::*;
 
 use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
-use super::super::probes::{NativeOperation, Unjudged};
+use super::super::probes::{DOES_TASKS, FETCHES_CONTENT, NativeOperation, Unjudged};
 use super::image::{Image, Member, View, one, template};
+use super::panels;
 use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
@@ -30,7 +31,9 @@ pub(super) struct Build {
     terrain_listener: Found<Listener>,
     stream_writer: Found<u64>,
     observation: Found<Observation>,
+    panels: Found<Vec<panels::Call>>,
     text: Found<Text>,
+    mesh_wait: Found<MeshWait>,
     members: OnceLock<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
 }
@@ -121,7 +124,9 @@ impl Build {
             terrain_listener: OnceLock::new(),
             stream_writer: OnceLock::new(),
             observation: OnceLock::new(),
+            panels: OnceLock::new(),
             text: OnceLock::new(),
+            mesh_wait: OnceLock::new(),
             members: OnceLock::new(),
             properties: Mutex::default(),
         }
@@ -182,8 +187,14 @@ impl Build {
     pub fn stream_writer(&self) -> Result<u64> {
         kept(&self.stream_writer, || stream_writer(&self.image))
     }
+    pub fn mesh_wait(&self) -> Result<MeshWait> {
+        kept(&self.mesh_wait, || mesh_wait(&self.image))
+    }
     pub fn observation(&self) -> Result<Observation> {
         kept(&self.observation, || observation(self))
+    }
+    pub fn panels(&self) -> Result<Vec<panels::Call>> {
+        kept(&self.panels, || panels::calls(&self.image))
     }
 
     /// What an operation finds in this build, and the functions among it that a
@@ -296,6 +307,13 @@ impl Build {
             }
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())
+            }
+            NativeOperation::TestPanels => {
+                let calls = self.panels()?;
+                let calls = calls.iter().map(|call| {
+                    json!({"name": call.what, "callRva": rva(call.at), "functionRva": rva(call.function)})
+                });
+                (json!({"calls": calls.collect::<Vec<_>>()}), Vec::new())
             }
             NativeOperation::TextureMemory => {
                 let functions = self.texture_functions()?;
@@ -1090,6 +1108,64 @@ fn playback(build: &Build) -> Result<u64> {
     )
 }
 
+/// The call by which Studio waits for a mesh until it is loaded, the function it
+/// calls, and from where to where the function goes that does a data model's
+/// tasks one by one. A mesh that a game made comes with such a task, so a wait
+/// for it inside another one never ends.
+#[derive(Clone, Debug)]
+pub(super) struct MeshWait {
+    pub call: u64,
+    pub fetch: u64,
+    pub tasks: [u64; 2],
+}
+
+fn mesh_wait(image: &Image) -> Result<MeshWait> {
+    let user = |text, what| {
+        let uses = image.references(&image.strings(text)).into_iter();
+        one(uses.filter_map(|(at, _)| image.containing(at)), what)
+    };
+    let fetch = user(FETCHES_CONTENT, "The function that fetches content")?;
+    let tasks = user(DOES_TASKS, "The function that does a data model's tasks")?;
+    let waits = (image.callers(&BTreeSet::from([fetch])).into_iter())
+        .filter(|(function, call, _)| waits(image, *function, *call));
+    let call = one(waits.map(|(_, call, _)| call), "The wait for a mesh")?;
+    let code = Source::function(image, tasks).context("Studio's tasks have no function")?;
+    Ok(MeshWait {
+        call,
+        fetch,
+        tasks: [tasks, tasks + code.len() as u64],
+    })
+}
+
+/// Whether a function goes on with this fetch for as long as nothing is there,
+/// and knows when it failed.
+fn waits(image: &Image, function: u64, call: u64) -> bool {
+    const FAILED: u64 = 2;
+    /// Where the address of a content says whether it is kept in place.
+    const KEPT: i64 = 31;
+    let run = |flow: Flow<'_>| {
+        let mut flow = flow;
+        flow.run(function, &[], &mut |_, _, _| false)
+    };
+    let Some(plain) = run(Flow::new(image)) else {
+        return false;
+    };
+    let fetch = plain.calls.iter().find(|made| made.site == call);
+    let Some([_, Some(content), _, _, Some(status), ..]) = fetch.map(|fetch| fetch.arguments)
+    else {
+        return false;
+    };
+    let ends = |value| {
+        run(Flow::new(image).assume(status, value)).is_some_and(|outcome| outcome.exit.is_some())
+    };
+    status.root == Root::Stack
+        && plain.compared.contains(&(status, 4, FAILED))
+        && plain.tested.contains(&(content.add(KEPT), 1))
+        && ends(1)
+        && ends(FAILED)
+        && !ends(0)
+}
+
 /// How Studio leaves out frames of a window that lost focus: while `count` is
 /// above 0, the method in this slot of its table answers that a frame is
 /// skipped, but for the first of a round, which follows a `counter` of `last`.
@@ -1612,6 +1688,50 @@ mod tests {
             load(9, 9, slot),
             call_register(9),
         ]
+    }
+
+    #[test]
+    fn the_wait_for_a_mesh_goes_on_until_it_is_there_and_knows_a_failure() {
+        const LOOKS_AGAIN: u32 = 0x34ff_ff88; // cbz w8, -4
+        const FAILED: u32 = 0x7100_091f; // cmp w8, #2
+        for (form, again, compares, waits) in [
+            ("a wait", LOOKS_AGAIN, FAILED, true),
+            ("one look", mov(9, 9), FAILED, false),
+            ("no failure", LOOKS_AGAIN, FAILED + (1 << 10), false),
+        ] {
+            let mut sample = Sample::new();
+            let text = sample.text(FETCHES_CONTENT);
+            let uses = |at, text| [&address(0, at, text)[..], &[RET]].concat();
+            let fetch = sample.function(|at| uses(at, text));
+            let text = sample.text(DOES_TASKS);
+            let tasks = sample.function(|at| uses(at, text));
+            sample.function(|at| vec![call(at, fetch), RET]);
+            let wait = sample.function(|at| {
+                vec![
+                    sub(SP, SP, 128),
+                    store(ZERO, SP, 32),
+                    add(1, SP, 64),
+                    add(4, SP, 32),
+                    call(at + 16, fetch),
+                    0xb940_23e8, // ldr w8, [sp, #32]
+                    again,
+                    compares,
+                    0x5400_0041, // b.ne +2
+                    mov(0, ZERO),
+                    load_byte(8, SP, 64 + 31),
+                    skip_zero(8, 1),
+                    mov(1, ZERO),
+                    add(SP, SP, 128),
+                    RET,
+                ]
+            });
+            let found = mesh_wait(&sample.image());
+            assert_eq!(found.is_ok(), waits, "{form}");
+            if let Ok(found) = found {
+                assert_eq!((found.call, found.fetch), (wait + 16, fetch));
+                assert_eq!(found.tasks, [tasks, tasks + 0x100]);
+            }
+        }
     }
 
     #[test]

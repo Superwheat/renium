@@ -14,7 +14,6 @@ use crate::settings::bytecode::{settings_reference_index, visit_reference_object
 use crate::settings::instance::remove_instances_at_indices;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
-use std::ops::Bound;
 
 /// The stores of `services`, there or not.
 fn stores_of(root: &Path, source: &Path, services: &[String]) -> impl Iterator<Item = PathBuf> {
@@ -147,7 +146,7 @@ pub(super) fn with_stores_never_had(
         let folder = source.join(&service);
         crate::editor::paths::remove_scripts_without_files(&mut store, &service, &folder, scripts)?;
         let (files, stores) = given.get_or_insert_with(|| (project.clone(), Vec::new()));
-        let store = SnapshotEntry::File(encode_settings_bytecode(&store)?);
+        let store = SnapshotEntry::file(encode_settings_bytecode(&store)?);
         files.entries.insert(path.clone(), store);
         stores.push(path.clone());
     }
@@ -177,7 +176,7 @@ pub(crate) fn gone_with_their_stores(
 }
 
 /// The folders of the scripts of the `lost` stores.
-fn folders_of(lost: &[PathBuf]) -> ScopeSet {
+pub(super) fn folders_of(lost: &[PathBuf]) -> ScopeSet {
     let project = crate::app::context::project_override().unwrap_or_default();
     let root = project.parent().unwrap_or(&project);
     let folders = script_folders(root, lost).into_iter();
@@ -199,9 +198,7 @@ pub(super) fn scripts_in_other_form(
     let holds_scripts = |path: &Path| {
         let init = script_file_form(path, true);
         let folder = init.as_deref().unwrap_or(path).parent().unwrap_or(path);
-        let from = (Bound::Included(folder), Bound::Unbounded);
-        (scripts.entries.range::<Path, _>(from))
-            .take_while(|(other, _)| other.starts_with(folder))
+        (scripts.entries.at_and_below(folder))
             .any(|(other, _)| other != path && is_source_path(other))
     };
     let goes = |path: &PathBuf| {
@@ -226,7 +223,7 @@ pub(super) fn stands_for_script(
     now: &SettingsBytecodeInstance,
     was: &SettingsBytecodeInstance,
 ) -> bool {
-    now.class_name == "Folder" && is_lua_source_class(&was.class_name) && now.name == was.name
+    now.class_name == "Folder" && is_lua_source_class(&was.class_name)
 }
 
 /// Takes out of the `lost` stores, which `files` hold as the `last` sync left
@@ -316,10 +313,52 @@ pub(super) fn leave_what_moved(
                 }
             }
         }
-        let held = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+        let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
         files.entries.insert(store.clone(), held);
     }
     Ok(went)
+}
+
+/// Takes the scripts that a push moved out of the `lost` stores off both the
+/// files' copy of these and the `last` sync's, which still has them as they
+/// were: their files are gone and not `given` back, and `studio` has none there.
+pub(super) fn leave_what_a_push_moved(
+    [files, last]: [&mut ProjectSnapshot; 2],
+    studio: &ProjectSnapshot,
+    lost: &[PathBuf],
+    given: &dyn Fn(&Path) -> bool,
+) -> Result<()> {
+    for store in lost {
+        let has_file = |path: &Path| files.entries.contains_key(path);
+        let mut moved = script_paths_by_settings_id(&last.entries, store)?;
+        moved.retain(|_, path| {
+            last.entries.contains_key(&*path)
+                && !given(path)
+                && !has_file(path)
+                && !other_file_form(path).is_some_and(|other| has_file(&other))
+        });
+        if moved.is_empty() {
+            continue;
+        }
+        for row in scripts_document(studio.entries.get(store))?.instances {
+            moved.remove(&row.settings_id);
+        }
+        for side in [&mut *files, &mut *last] {
+            let mut document = settings_document(side.entries.get(store))?;
+            let rows = (document.instances.iter().enumerate())
+                .filter(|(_, row)| moved.contains_key(&row.settings_id))
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>();
+            if !rows.is_empty() {
+                remove_instances_at_indices(&mut document, &rows, true)?;
+                let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+                side.entries.insert(store.clone(), held);
+            }
+        }
+        last.entries
+            .retain(|path, _| !moved.values().any(|file| file == path));
+    }
+    Ok(())
 }
 
 /// Those of the `synced` paths that are gone with the `lost` stores: files of

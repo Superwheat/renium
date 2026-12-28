@@ -1,8 +1,9 @@
-use super::probes::{NativeOperation, Unjudged};
-use super::types::{
-    CAPTURE_ROW_SIZE, GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport,
-    NativeCapture, NativeInput, NativeReadReceipt, VIRTUAL_DEVICE_ID,
+use super::gamepad::{
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, HeldControls,
+    NativeInput, VIRTUAL_DEVICE_ID,
 };
+use super::probes::{NativeOperation, Unjudged};
+use super::types::{CAPTURE_ROW_SIZE, NativeCapture, NativeReadReceipt};
 use super::x64;
 use super::x64::engine::{self, ContinuationAbi, SerializerTrace, TASK_MANAGER, TaskQueue};
 use super::x64::image::{PeImage, PeSection, read_i32, read_u32, read_u64, slice};
@@ -156,7 +157,7 @@ const PARAM_CAPTURE_MODE: usize = 5880;
 const PARAM_PARENT_OFFSET: usize = 5884;
 const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
-const MAX_ROOTS: usize = 256;
+const MAX_ROOTS: usize = super::ROOTS_PER_CAPTURE;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
 
@@ -171,9 +172,7 @@ static HELPER_EXPORT_RVAS: OnceLock<Mutex<HashMap<u64, HelperExports>>> = OnceLo
 #[derive(Clone)]
 struct CachedDataModel {
     title: String,
-    outer: usize,
-    owner: usize,
-    layout: InstanceLayout,
+    model: ActiveDataModel,
 }
 
 #[derive(Clone)]
@@ -186,7 +185,7 @@ struct PackageLayout {
     function_ranges: std::sync::Arc<[(usize, usize)]>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct SharedEntry {
     instance: usize,
     owner: usize,
@@ -201,15 +200,23 @@ struct InstanceLayout {
     name: usize,
 }
 
+#[derive(Clone)]
 struct ActiveDataModel {
     outer: usize,
     owner: usize,
     roots: Vec<SharedEntry>,
+    /// The class each root had when the list of them last changed, by address.
+    classes: Arc<HashMap<usize, String>>,
     layout: InstanceLayout,
 }
 
-/// The pages a search has read, by their address; nothing where one cannot be.
-type Pages = HashMap<usize, Option<Vec<u8>>>;
+/// What a search has seen: pages by their address, nothing where one cannot be,
+/// and the window with a title.
+#[derive(Default)]
+struct Seen {
+    pages: HashMap<usize, Option<Vec<u8>>>,
+    window: Option<(String, (usize, String))>,
+}
 const PAGE: usize = 4096;
 
 /// The library a process loaded last: where its loader keeps it, where it is
@@ -222,7 +229,7 @@ struct ProcessMemory {
     start_identity: Option<String>,
     verified: Cell<bool>,
     task_abi: Cell<Option<u32>>,
-    pages: RefCell<Option<Pages>>,
+    seen: RefCell<Option<Seen>>,
     /// Set when this is a build that only exists as files.
     file: Option<file::FileMemory>,
 }
@@ -254,7 +261,7 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
-            pages: RefCell::default(),
+            seen: RefCell::default(),
             file: None,
         })
     }
@@ -266,7 +273,7 @@ impl ProcessMemory {
             start_identity: None,
             verified: Cell::new(false),
             task_abi: Cell::new(None),
-            pages: RefCell::default(),
+            seen: RefCell::default(),
             file: Some(file),
         }
     }
@@ -318,7 +325,7 @@ impl ProcessMemory {
             start_identity: crate::app::update::process_start_identity(pid),
             verified: Cell::new(false),
             task_abi: Cell::new(None),
-            pages: RefCell::default(),
+            seen: RefCell::default(),
             file: None,
         })
     }
@@ -337,7 +344,9 @@ impl ProcessMemory {
         }
         let loaded: Arc<[ModuleEntry]> = list_modules(self.pid)?.into();
         if let Some(newest) = newest {
-            (LOADED.lock_recover()).insert(self.pid, (newest, Arc::clone(&loaded)));
+            let mut all = LOADED.lock_recover();
+            all.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+            all.insert(self.pid, (newest, Arc::clone(&loaded)));
         }
         Ok(loaded)
     }
@@ -372,13 +381,13 @@ impl ProcessMemory {
     /// Their fields and names lie beside each other, and every single read
     /// takes a fifth of a millisecond in Wine.
     fn search(&self) -> impl Drop {
-        let first = self.pages.borrow().is_none();
+        let first = self.seen.borrow().is_none();
         if first {
-            self.pages.replace(Some(Pages::new()));
+            self.seen.replace(Some(Seen::default()));
         }
         crate::system::files::OnDrop::new(move || {
             if first {
-                self.pages.take();
+                self.seen.take();
             }
         })
     }
@@ -386,9 +395,22 @@ impl ProcessMemory {
     /// Has a search read again what it read before, which Studio may have been
     /// changing just then.
     fn look_again(&self) {
-        if let Some(pages) = self.pages.borrow_mut().as_mut() {
-            pages.clear();
+        if let Some(seen) = self.seen.borrow_mut().as_mut() {
+            *seen = Seen::default();
         }
+    }
+
+    /// The document window with this title, and its exact title.
+    fn window(&self, title: &str) -> Result<(usize, String)> {
+        let known = (self.seen.borrow().as_ref()).and_then(|seen| seen.window.clone());
+        if let Some((_, window)) = known.filter(|(of, _)| of == title) {
+            return Ok(window);
+        }
+        let window = capture_window(self.pid, title)?;
+        if let Some(seen) = self.seen.borrow_mut().as_mut() {
+            seen.window = Some((title.to_owned(), window.clone()));
+        }
+        Ok(window)
     }
 
     fn read(&self, address: usize, output: &mut [u8]) -> Result<()> {
@@ -396,10 +418,10 @@ impl ProcessMemory {
             return file.read(address, output);
         }
         let start = address % PAGE;
-        if let Some(pages) = self.pages.borrow_mut().as_mut()
+        if let Some(seen) = self.seen.borrow_mut().as_mut()
             && let Some(end) = Some(start + output.len()).filter(|end| *end <= PAGE)
         {
-            let page = pages.entry(address - start).or_insert_with(|| {
+            let page = seen.pages.entry(address - start).or_insert_with(|| {
                 let mut page = vec![0; PAGE];
                 (self.read_now(address - start, &mut page).ok()).map(|()| page)
             });
@@ -1033,26 +1055,29 @@ fn expected_data_model_names(title: &str) -> Vec<String> {
 /// Whether these are the services of a place. Studio's own DataModel, in which
 /// its dialogs run, has most of them, but no ServerScriptService, and none of
 /// Lighting in a Studio without a window.
-fn has_required_data_model_roots(
+fn root_classes(
     memory: &ProcessMemory,
     roots: &[SharedEntry],
     layout: InstanceLayout,
-) -> bool {
-    let mut found = 0u8;
-    for root in roots {
-        found |= match read_instance_class(memory, root.instance, layout).as_deref() {
-            Some("Workspace") => 1,
-            Some("Players") => 2,
-            Some("MaterialService") => 4,
-            Some("Lighting") => 8,
-            Some("ServerScriptService") => 16,
-            _ => 0,
-        };
-        if found == 31 {
-            return true;
-        }
-    }
-    false
+) -> HashMap<usize, String> {
+    (roots.iter())
+        .filter_map(|root| {
+            let class = read_instance_class(memory, root.instance, layout)?;
+            Some((root.instance, class))
+        })
+        .collect()
+}
+
+fn has_required_data_model_roots(classes: &HashMap<usize, String>) -> bool {
+    [
+        "Workspace",
+        "Players",
+        "MaterialService",
+        "Lighting",
+        "ServerScriptService",
+    ]
+    .iter()
+    .all(|required| classes.values().any(|class| class == required))
 }
 
 fn discover_instance_layout(
@@ -1197,13 +1222,15 @@ fn find_active_data_model(
             continue;
         };
         for (layout, name, roots) in discover_instance_layout(memory, module, outer) {
-            if !has_required_data_model_roots(memory, &roots, layout) {
+            let classes = root_classes(memory, &roots, layout);
+            if !has_required_data_model_roots(&classes) {
                 continue;
             }
             let model = ActiveDataModel {
                 outer,
                 owner,
                 roots,
+                classes: classes.into(),
                 layout,
             };
             if required_path
@@ -1258,26 +1285,28 @@ fn refresh_active_data_model(
     title: &str,
     cached: &CachedDataModel,
 ) -> Option<ActiveDataModel> {
+    let model = &cached.model;
     if studio_title_base(&cached.title) != studio_title_base(title)
-        || read_rtti_type(memory, cached.outer, module.base, module.size).as_deref()
+        || read_rtti_type(memory, model.outer, module.base, module.size).as_deref()
             != Some(".?AVDataModel@RBX@@")
     {
         return None;
     }
-    let instance = cached
-        .outer
-        .checked_add(cached.layout.data_model_instance)?;
+    let instance = model.outer.checked_add(model.layout.data_model_instance)?;
     if memory
-        .read_u64(instance + cached.layout.self_pointer)
+        .read_u64(instance + model.layout.self_pointer)
         .ok()
         .map(|value| value as usize)
         != Some(instance)
-        || read_instance_class(memory, instance, cached.layout).as_deref() != Some("DataModel")
-        || !valid_owner(memory, cached.owner, module.base, module.size)
+        || read_instance_class(memory, instance, model.layout).as_deref() != Some("DataModel")
+        || !valid_owner(memory, model.owner, module.base, module.size)
     {
         return None;
     }
-    let roots = read_children(memory, instance, cached.layout)?;
+    let roots = read_children(memory, instance, model.layout)?;
+    if roots == model.roots {
+        return Some(model.clone());
+    }
     if roots.is_empty()
         || roots.len() > MAX_ROOTS
         || roots
@@ -1286,14 +1315,11 @@ fn refresh_active_data_model(
     {
         return None;
     }
-    if !has_required_data_model_roots(memory, &roots, cached.layout) {
-        return None;
-    }
-    Some(ActiveDataModel {
-        outer: cached.outer,
-        owner: cached.owner,
+    let classes = root_classes(memory, &roots, model.layout);
+    has_required_data_model_roots(&classes).then(|| ActiveDataModel {
         roots,
-        layout: cached.layout,
+        classes: classes.into(),
+        ..model.clone()
     })
 }
 
@@ -1322,6 +1348,7 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     package_layout(path)?;
     undo_selection::layout(path)?;
     let _ = panels::layout(path);
+    let _ = panels::mesh_wait(path);
     observation::prepared(path)?;
     serializer_trace(path)?;
     LOADERS.get(path, loader::loader)?;
@@ -1361,11 +1388,16 @@ fn active_data_model_for_path(
     let _search = memory.search();
     // Bridge selectors use a file name; native property calls may use the full
     // window caption. Cache the uniquely resolved window, not either spelling.
-    let (_, title) = capture_window(pid, title)?;
+    let (_, title) = memory.window(title)?;
     let cache = DATA_MODELS.get_or_init(|| Mutex::new(HashMap::new()));
     let known = || {
-        let cached = cache.lock_recover().get(&pid).cloned();
-        refresh_active_data_model(memory, module, &title, cached.as_ref()?).filter(|model| {
+        let mut cached = cache.lock_recover().get(&pid).cloned()?;
+        let model = refresh_active_data_model(memory, module, &title, &cached)?;
+        if !Arc::ptr_eq(&model.classes, &cached.model.classes) {
+            cached.model = model.clone();
+            cache.lock_recover().insert(pid, cached);
+        }
+        Some(model).filter(|model| {
             required_path
                 .is_none_or(|path| properties::resolve_path(memory, model, path, &[]).is_ok())
         })
@@ -1382,13 +1414,13 @@ fn active_data_model_for_path(
         return Ok(data_model);
     }
     let data_model = find_active_data_model(memory, module, layout, &title, required_path)?;
-    cache.lock_recover().insert(
+    let mut known = cache.lock_recover();
+    known.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+    known.insert(
         pid,
         CachedDataModel {
             title,
-            outer: data_model.outer,
-            owner: data_model.owner,
-            layout: data_model.layout,
+            model: data_model.clone(),
         },
     );
     Ok(data_model)
@@ -1405,19 +1437,48 @@ fn matching_roots(
         .classes
         .get(name)
         .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service));
-    Ok(data_model
-        .roots
-        .iter()
-        .copied()
-        .filter(|root| {
-            let identity = if service {
-                read_instance_class(memory, root.instance, data_model.layout)
-            } else {
-                read_instance_name(memory, root.instance, data_model.layout)
-            };
-            identity.as_deref() == Some(name)
-        })
-        .collect())
+    if service {
+        return Ok(service_roots(memory, data_model, name));
+    }
+    let named = |root: &&SharedEntry| {
+        read_instance_name(memory, root.instance, data_model.layout).as_deref() == Some(name)
+    };
+    Ok((data_model.roots.iter()).filter(named).copied().collect())
+}
+
+/// The roots of this class. Those known to be of it are read again; every root
+/// is, where none of them is.
+fn service_roots(
+    memory: &ProcessMemory,
+    data_model: &ActiveDataModel,
+    class: &str,
+) -> Vec<SharedEntry> {
+    let holds = |root: &&SharedEntry| {
+        read_instance_class(memory, root.instance, data_model.layout).as_deref() == Some(class)
+    };
+    let known = |root: &&SharedEntry| {
+        (data_model.classes.get(&root.instance)).is_some_and(|known| known == class)
+    };
+    let roots = data_model.roots.iter();
+    let found: Vec<_> = roots.clone().filter(known).filter(holds).copied().collect();
+    if found.is_empty() {
+        return roots.filter(holds).copied().collect();
+    }
+    found
+}
+
+fn service_root(
+    memory: &ProcessMemory,
+    data_model: &ActiveDataModel,
+    class: &str,
+) -> Result<SharedEntry> {
+    let roots = service_roots(memory, data_model, class);
+    anyhow::ensure!(
+        roots.len() == 1,
+        "Studio DataModel has {} {class} roots (expected 1)",
+        roots.len()
+    );
+    Ok(roots[0])
 }
 
 fn select_service_root(
@@ -1436,40 +1497,45 @@ fn select_service_root(
     Ok(())
 }
 
-fn helper_path_for(
-    studio_path: Option<&Path>,
-) -> Result<(PathBuf, std::borrow::Cow<'static, [u8]>)> {
-    let bytes = studio_path
-        .and_then(|path| {
-            crate::studio::native::patches::helper_bytes_for_executable(
-                path,
-                crate::studio::native::patches::HelperKind::StudioHelper,
-            )
-        })
-        .map(std::borrow::Cow::Owned)
-        .unwrap_or(std::borrow::Cow::Borrowed(HELPER_BYTES));
-    let hash = fnv1a(&bytes);
-    let directory = crate::app::update::user_data_dir()
-        .map(|dir| dir.join("native"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("renium-native"));
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("Could not create {}", directory.display()))?;
-    let path = directory.join(format!("renium-studio-helper-{hash:016x}.dll"));
-    if fs::read(&path).ok().as_deref() != Some(bytes.as_ref()) {
-        atomic_write_file(&path, &bytes)
-            .with_context(|| format!("Could not install Studio helper {}", path.display()))?;
+/// The helper for this Studio, and the hash of its bytes.
+fn helper_for(studio_path: Option<&Path>) -> (std::borrow::Cow<'static, [u8]>, u64) {
+    static BUILT_IN: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| fnv1a(HELPER_BYTES));
+    let patched = studio_path.and_then(|path| {
+        crate::studio::native::patches::helper_bytes_for_executable(
+            path,
+            crate::studio::native::patches::HelperKind::StudioHelper,
+        )
+    });
+    match patched {
+        Some(bytes) => {
+            let hash = fnv1a(&bytes);
+            (bytes.into(), hash)
+        }
+        None => (HELPER_BYTES.into(), *BUILT_IN),
     }
-    Ok((path, bytes))
 }
 
-/// A helper as a file for Studio to load, named after what it holds.
-fn helper_file(name: &str, bytes: &[u8]) -> Result<PathBuf> {
-    let directory = crate::app::update::user_data_dir()?.join("native");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("{name}-{:016x}.dll", fnv1a(bytes)));
-    if fs::read(&path).ok().as_deref() != Some(bytes) {
-        atomic_write_file(&path, bytes)?;
+/// Where a helper lies for Studio to load, named after what it holds.
+fn helper_path(name: &str, hash: u64) -> PathBuf {
+    crate::app::update::user_data_dir()
+        .map(|dir| dir.join("native"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("renium-native"))
+        .join(format!("{name}-{hash:016x}.dll"))
+}
+
+fn install_helper(path: &Path, bytes: &[u8]) -> Result<()> {
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
     }
+    (path.parent().context("A helper needs a folder"))
+        .and_then(|directory| Ok(fs::create_dir_all(directory)?))
+        .and_then(|()| atomic_write_file(path, bytes))
+        .with_context(|| format!("Could not install Studio helper {}", path.display()))
+}
+
+fn helper_file(name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let path = helper_path(name, fnv1a(bytes));
+    install_helper(&path, bytes)?;
     Ok(path)
 }
 
@@ -1517,6 +1583,26 @@ impl LoadedHelper {
             .checked_add(rva)
             .with_context(|| format!("Studio helper {name} address overflowed"))
     }
+
+    /// Tells the helper once how this Studio passes its tasks on. It keeps that
+    /// as long as Studio runs.
+    fn bind_continuations(&self, memory: &ProcessMemory, abi: u32, timeout: u32) -> Result<()> {
+        type Bound = (Option<String>, usize, u32);
+        static BOUND: Mutex<BTreeMap<u32, Bound>> = Mutex::new(BTreeMap::new());
+        let bound = (memory.start_identity.clone(), self.base, abi);
+        if bound.0.is_some() && BOUND.lock_recover().get(&memory.pid) == Some(&bound) {
+            return Ok(());
+        }
+        let entry = self.export("ReniumTaskContinuations")?;
+        let mut input = memory.allocate(4)?;
+        memory.write(input.address, &abi.to_le_bytes())?;
+        anyhow::ensure!(
+            input.run(entry, timeout)? == 0,
+            "Native task continuation binding changed"
+        );
+        BOUND.lock_recover().insert(memory.pid, bound);
+        Ok(())
+    }
 }
 
 fn ensure_helper_loaded(
@@ -1535,9 +1621,13 @@ fn ensure_helper_loaded_with_timeout(
     let studio_path = studio_module(current_modules)
         .ok()
         .map(|studio| studio.path.as_path());
-    let (path, helper_bytes) = helper_path_for(studio_path)?;
+    let (bytes, hash) = helper_for(studio_path);
+    let path = helper_path("renium-studio-helper", hash);
+    if loaded_library(current_modules, &path).is_none() {
+        install_helper(&path, &bytes)?;
+    }
     let base = ensure_library_loaded(memory, current_modules, timeout, &path)?;
-    let exports = helper_export_rvas_for(&helper_bytes)?;
+    let exports = helper_export_rvas_for(hash, &bytes)?;
     let loaded = LoadedHelper { base, exports };
     let version_addr = loaded.export("ReniumSerializerAbiVersion")?;
     anyhow::ensure!(
@@ -1545,15 +1635,15 @@ fn ensure_helper_loaded_with_timeout(
         "Incompatible native serializer helper protocol; restart Studio with the matching Renium build"
     );
     if let Some(abi) = memory.task_abi.get() {
-        let entry = loaded.export("ReniumTaskContinuations")?;
-        let mut input = memory.allocate(4)?;
-        memory.write(input.address, &abi.to_le_bytes())?;
-        anyhow::ensure!(
-            input.run(entry, timeout)? == 0,
-            "Native task continuation binding changed"
-        );
+        loaded.bind_continuations(memory, abi, timeout)?;
     }
     Ok(loaded)
+}
+
+fn loaded_library(modules: &[ModuleEntry], path: &Path) -> Option<usize> {
+    (modules.iter())
+        .find(|module| module_path_matches(module, path))
+        .map(|module| module.base)
 }
 
 fn ensure_library_loaded(
@@ -1564,11 +1654,8 @@ fn ensure_library_loaded(
 ) -> Result<usize> {
     // A resident DLL is not permission to invoke it on an unverified build.
     memory.ensure_writes_verified()?;
-    if let Some(module) = current_modules
-        .iter()
-        .find(|module| module_path_matches(module, path))
-    {
-        return Ok(module.base);
+    if let Some(base) = loaded_library(current_modules, path) {
+        return Ok(base);
     }
     let kernel32 = current_modules
         .iter()
@@ -1601,9 +1688,7 @@ fn ensure_library_loaded(
         .collect::<Vec<_>>();
     memory.write(remote_path.address, &bytes)?;
     remote_path.run(load_library, timeout)?;
-    (memory.modules()?.iter())
-        .find(|module| module_path_matches(module, path))
-        .map(|module| module.base)
+    loaded_library(&memory.modules()?, path)
         .with_context(|| format!("Studio did not load {}", path.display()))
 }
 
@@ -1615,10 +1700,9 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
         .collect()
 }
 
-fn helper_export_rvas_for(bytes: &[u8]) -> Result<HelperExports> {
-    let key = fnv1a(bytes);
+fn helper_export_rvas_for(hash: u64, bytes: &[u8]) -> Result<HelperExports> {
     let cache = HELPER_EXPORT_RVAS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(exports) = cache.lock_recover().get(&key).cloned() {
+    if let Some(exports) = cache.lock_recover().get(&hash).cloned() {
         return Ok(exports);
     }
     let exports = PeImage::parse(bytes)?
@@ -1629,7 +1713,7 @@ fn helper_export_rvas_for(bytes: &[u8]) -> Result<HelperExports> {
     let exports = std::sync::Arc::new(exports);
     cache
         .lock_recover()
-        .insert(key, std::sync::Arc::clone(&exports));
+        .insert(hash, std::sync::Arc::clone(&exports));
     Ok(exports)
 }
 
@@ -2027,22 +2111,7 @@ fn package_ui_binding(
     data_model: &ActiveDataModel,
     member_name: &str,
 ) -> Result<PackageUiBinding> {
-    let services = data_model
-        .roots
-        .iter()
-        .copied()
-        .filter(|entry| {
-            read_instance_class(memory, entry.instance, data_model.layout).as_deref()
-                == Some("PackageUIService")
-        })
-        .collect::<Vec<_>>();
-    if services.len() != 1 {
-        bail!(
-            "Active Studio DataModel has {} PackageUIService instances",
-            services.len()
-        );
-    }
-    let service = services[0].instance;
+    let service = service_root(memory, data_model, "PackageUIService")?.instance;
     let descriptor = find_class_member_descriptor(memory, service, data_model.layout, member_name)?;
     let descriptor_type = read_rtti_type(memory, descriptor, studio.base, studio.size)
         .with_context(|| format!("PackageUIService.{member_name} descriptor has no Studio RTTI"))?;
@@ -2506,10 +2575,46 @@ pub(super) fn platform_trigger_studio_action(
     })
 }
 
+pub(super) fn platform_studio_plugins(
+    pid: u32,
+    studio_title: &str,
+    request: &str,
+) -> Result<String> {
+    const TEXT_OFFSET: usize = 256;
+    const CAPACITY: usize = 1 << 20;
+    anyhow::ensure!(request.len() <= CAPACITY, "The request is too long");
+    let (window, _) = capture_window(pid, studio_title)?;
+    anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
+    let memory = ProcessMemory::open(pid)?;
+    memory.authorize(NativeOperation::StudioActions, studio_title)?;
+    let helper = ensure_helper_loaded(&memory, &memory.modules()?)?;
+    let run = helper.export("ReniumStudioPlugins")?;
+    let mut parameters = vec![0u8; TEXT_OFFSET];
+    put_u64(&mut parameters, 8, window);
+    put_u32(&mut parameters, 16, request.len() as u32);
+    put_u32(&mut parameters, 20, CAPACITY as u32);
+    parameters.extend_from_slice(request.as_bytes());
+    let mut remote = memory.allocate(TEXT_OFFSET + CAPACITY)?;
+    memory.write(remote.address, &parameters)?;
+    let exit_code = remote.run(run, REMOTE_TIMEOUT)?;
+    parameters.truncate(TEXT_OFFSET);
+    memory.read(remote.address, &mut parameters)?;
+    if exit_code != 0 || read_u32(&parameters, 0)? != 4 {
+        bail!("{}", error_text_at(&parameters, 24));
+    }
+    let length = read_u32(&parameters, 16)? as usize;
+    let answer = memory.read_vec(remote.address + TEXT_OFFSET, length)?;
+    String::from_utf8(answer).context("Studio's plugins were listed in another form")
+}
+
 /// The window of the 3D view, for Wine, whose UI Automation names no widget.
 pub(crate) fn find_view(pid: u32) -> Result<Option<i64>> {
-    let title = crate::studio::input::studio_window_title(pid)?;
-    let (_, found, window) = named_in_window(pid, &title, "QEngineWidget", true)?;
+    view_in(pid, &crate::studio::input::studio_window_title(pid)?)
+}
+
+/// The window of the 3D view that the window with this `title` shows.
+pub(crate) fn view_in(pid: u32, title: &str) -> Result<Option<i64>> {
+    let (_, found, window) = named_in_window(pid, title, "QEngineWidget", true)?;
     anyhow::ensure!(found <= 1, "Studio shows {found} 3D views");
     Ok((found == 1).then_some(window as i64))
 }
@@ -2578,11 +2683,8 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
             &mut search as *mut _ as LPARAM,
         )
     };
-    anyhow::ensure!(
-        ok != 0,
-        "Could not enumerate Studio windows: {}",
-        std::io::Error::last_os_error()
-    );
+    let failed = (ok == 0).then(std::io::Error::last_os_error);
+    // A desktop without any window ends the search as a failure does.
     if search.matches.is_empty()
         && let Some(own) = crate::studio::input::headless_title(pid)
     {
@@ -2592,6 +2694,9 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
         );
         return Ok((NO_WINDOW, own));
     }
+    if let Some(error) = failed {
+        bail!("Could not enumerate Studio windows: {error}");
+    }
     anyhow::ensure!(
         search.matches.len() == 1,
         "Studio process {pid} has {} windows matching title {title:?}",
@@ -2600,9 +2705,33 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
     Ok(search.matches.remove(0))
 }
 
+/// A file for a helper in Studio to leave its answer in, gone once this handle
+/// closes. The helper opens it only where it exists, so a late one cannot bring
+/// it back. Wine reads a whole folder for every new name in it, so nothing else
+/// lies there.
+fn transport_file(kind: &str, pid: u32) -> Result<(PathBuf, fs::File)> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|error| anyhow::anyhow!("Cannot create a nonce for native {kind}: {error}"))?;
+    let directory = std::env::temp_dir().join("renium-native").join("answers");
+    fs::create_dir_all(&directory)?;
+    let nonce = u128::from_le_bytes(nonce);
+    let path = directory.join(format!("{kind}-{pid}-{nonce:032x}.tmp"));
+    // Win32 FILE_SHARE_READ|WRITE|DELETE and FILE_FLAG_DELETE_ON_CLOSE.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0x7)
+        .custom_flags(0x04000000)
+        .open(&path)
+        .with_context(|| format!("Could not create the transport of native {kind}"))?;
+    Ok((path, file))
+}
+
 fn select_capture_roots(
-    roots: &[(SharedEntry, String)],
     services: &[String],
+    of_class: impl Fn(&str) -> Vec<SharedEntry>,
 ) -> Result<Vec<SharedEntry>> {
     anyhow::ensure!(
         !services.is_empty() && services.len() <= MAX_ROOTS,
@@ -2618,16 +2747,13 @@ fn select_capture_roots(
                 "Duplicate or empty capture service"
             );
             // Class identity only. A same-named Folder is never a service fallback.
-            let matches = roots
-                .iter()
-                .filter(|(_, class)| class == service)
-                .collect::<Vec<_>>();
+            let matches = of_class(service);
             anyhow::ensure!(
                 matches.len() == 1,
                 "Studio has {} exact service roots for {service}",
                 matches.len()
             );
-            let entry = matches[0].0;
+            let entry = matches[0];
             anyhow::ensure!(
                 entry.instance != 0 && entry.owner != 0 && instances.insert(entry.instance),
                 "Native capture service ownership is invalid or duplicated"
@@ -2756,7 +2882,7 @@ fn capture_live_services_once(
         is_studio_program(&studio.name),
         "Native capture target is not Roblox Studio"
     );
-    let window = capture_window(pid, studio_title)?;
+    let window = memory.window(studio_title)?;
     let trace = serializer_trace(&studio.path)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
@@ -2783,18 +2909,7 @@ fn capture_live_services_once(
         })
         .transpose()?;
     if selected.is_none() {
-        let roots = model
-            .roots
-            .iter()
-            .map(|entry| {
-                Ok((
-                    *entry,
-                    read_instance_class(memory, entry.instance, model.layout)
-                        .context("Studio service class changed during capture discovery")?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        model.roots = select_capture_roots(&roots, services)?;
+        model.roots = select_capture_roots(services, |class| service_roots(memory, &model, class))?;
     }
     let helper = ensure_helper_loaded_with_timeout(
         memory,
@@ -2805,24 +2920,7 @@ fn capture_live_services_once(
     let prepare = crate::app::profile::span("native capture transport and dispatch preparation");
     let entry = helper.export("ReniumCaptureRun")?;
 
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| anyhow::anyhow!("Cannot create capture nonce: {error}"))?;
-    let nonce = u128::from_le_bytes(nonce);
-    let directory = std::env::temp_dir().join("renium-native");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("capture-{pid}-{nonce:032x}.tmp"));
-    // Win32 FILE_FLAG_DELETE_ON_CLOSE and FILE_SHARE_READ|WRITE|DELETE. The
-    // host retains this handle until both blobs have been read. The helper uses
-    // OPEN_EXISTING: a late task cannot recreate output after host cancellation.
-    let mut transport = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .share_mode(0x7)
-        .custom_flags(0x04000000)
-        .open(&path)
-        .context("Could not create native capture transport")?;
+    let (path, mut transport) = transport_file("capture", pid)?;
     let mut parameters = build_parameters(studio.base, trace, &model, &path, true)?;
     // Match the proven queued capture: preserve Studio's native FP environment.
     // The older file-snapshot path's deliberate 0x9fc0 override is unchanged.
@@ -2858,7 +2956,9 @@ fn capture_live_services_once(
     );
     // Discover last, after bindings, helper loading and transport creation.
     // The helper must still independently reject a changed context under lock.
+    let look = memory.search();
     let task_context = data_model_task_binding(memory, studio, &layout, &model)?;
+    drop(look);
     task_context.encode(&mut parameters)?;
     let remaining = capture_remaining_ms(started, timeout)?;
     put_u32(&mut parameters, PARAM_TIMEOUT, remaining.min(15_000));
@@ -3074,6 +3174,17 @@ pub fn write_live_service(
 #[cfg(test)]
 mod capture_contract_tests {
     use super::*;
+
+    fn select_capture_roots(
+        roots: &[(SharedEntry, String)],
+        services: &[String],
+    ) -> Result<Vec<SharedEntry>> {
+        super::select_capture_roots(services, |service| {
+            (roots.iter().filter(|(_, class)| class == service))
+                .map(|(root, _)| *root)
+                .collect()
+        })
+    }
 
     #[test]
     fn capture_selection_preserves_requested_class_order_and_rejects_ambiguity() {

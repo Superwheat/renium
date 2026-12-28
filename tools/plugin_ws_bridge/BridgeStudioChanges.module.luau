@@ -18,11 +18,11 @@ local TRACKING_GUARD_TTL_SECONDS = 300
 -- As long as Renium waits for Studio to answer.
 local LONG_CHANGE_SECONDS = 90
 -- Past this many touched instances a service's answer is the whole service.
-local PROOF_TOUCHED_LIMIT = 256
+local PROOF_TOUCHED_LIMIT = 2048
 -- Past this many names one instance's entry names none.
 local PROOF_FIELD_LIMIT = 16
 -- The same for the instances that came to a service or left it.
-local PROOF_MEMBER_LIMIT = 4096
+local PROOF_MEMBER_LIMIT = 16384
 -- What a part can change without moving or resizing anything.
 local PART_LOOK_FIELDS = {
 	Transparency = true,
@@ -241,8 +241,6 @@ type State = {
 	suppressUntil: number,
 	suppressDepth: number,
 	propertyNamesByClass: PropertyNameSetByClass?,
-	propertyFilterClassCount: number,
-	propertyFilterPropertyCount: number,
 	connectedInstanceCount: number,
 	conflictResolution: string,
 	syncbackProperties: boolean,
@@ -418,8 +416,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		suppressUntil = 0,
 		suppressDepth = 0,
 		propertyNamesByClass = nil,
-		propertyFilterClassCount = 0,
-		propertyFilterPropertyCount = 0,
 		connectedInstanceCount = 0,
 		conflictResolution = "",
 		syncbackProperties = true,
@@ -454,7 +450,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local nativeAttributeRelay = nil
 	local nativeTerrainRelay = nil
 	local rawTagGeneration = 0
-	local rawDocumentGeneration = 0
 	local recentBulkTagExpectations: {
 		[string]: {
 			instances: { [Instance]: boolean },
@@ -653,7 +648,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if touched == nil then return end
 		if kind == "values" then
 			local touchedField = if field == "@terrain"
-				then nil
+				then "SmoothGrid"
 				elseif type(field) == "string" and string.sub(field, 1, 5) == "@tag:" then "@tags"
 				else field
 			local fields = touched.fields[instance]
@@ -753,11 +748,13 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 	local function proofDocuments(services: { string }): any
 		-- A document may close while Studio is retiring its script editor.
-		local ok, entries = pcall(BridgeScriptDocuments.capture, services)
+		local ok, documents = pcall(BridgeScriptDocuments.unsaved)
 		if not ok then return nil end
-		local documents = {}
-		for _, entry in ipairs(entries) do
-			documents[entry.instance] = entry.source
+		for instance in pairs(documents) do
+			local service = proofServiceOf(instance)
+			if service == nil or table.find(services, service) == nil then
+				documents[instance] = nil
+			end
 		end
 		return documents
 	end
@@ -784,7 +781,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if proof.tags ~= rawTagGeneration then return false, "tags changed" end
-		if proof.documentGeneration ~= rawDocumentGeneration then return false, "script editor documents changed" end
 		for service, generation in pairs(proof.generations) do
 			local current, lastChange = config.exportProofGeneration(service)
 			if current ~= generation then
@@ -810,8 +806,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		return if ok then digest else nil
 	end
 	function api.capturePushProof(deferTerrainProof: boolean?): (number?, string?)
-		if config.exportProofGeneration == nil or config.observeProofDocuments == nil
-			or CollectionService.TagAdded == nil or CollectionService.TagRemoved == nil then return nil, "proof observers unavailable" end
+		if config.exportProofGeneration == nil or CollectionService.TagAdded == nil or CollectionService.TagRemoved == nil then
+			return nil, "proof observers unavailable"
+		end
 		local relay = nativeAttributeRelay
 		local localObservation = nil
 		if api.nativeAttributeProof() == nil then
@@ -852,9 +849,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if relay.proofConnections == nil then
-			relay.proofConnections = config.observeProofDocuments(function()
-				rawDocumentGeneration += 1
-			end)
+			relay.proofConnections = {}
 			-- The active camera is deliberately excluded from ordinary sync
 			-- listeners, but its authored attributes are part of the export.
 			if localObservation ~= nil and Workspace.CurrentCamera ~= nil then
@@ -878,7 +873,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local documents = proofDocuments(services)
 		if documents == nil then return nil, "script editor documents unavailable" end
 		local proof = { attributes = attributes, services = services, generations = generations, documents = documents,
-			tags = rawTagGeneration, documentGeneration = rawDocumentGeneration, terrainRequired = terrainRequired,
+			tags = rawTagGeneration, terrainRequired = terrainRequired,
 			terrain = terrain, terrainPending = if terrainPending then true else nil,
 			terrainColors = config.terrainProof.colors(),
 			localObservation = localObservation, camera = Workspace.CurrentCamera, cameraGeneration = relay.cameraGeneration,
@@ -5937,50 +5932,28 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 	end
 
-	function api.configurePropertyCandidates(rawCandidatesByClass: any): { [string]: any }
+	function api.configurePropertyCandidates(candidatesByClass: { [string]: { string } })
 		local previousCandidates = state.propertyNamesByClass
 		table.clear(propertyEventRelevanceByClass)
 		table.clear(rawPropIgnoredByClass)
 		table.clear(propertyReadNamesByClass)
 		table.clear(propertyCacheKeysByClass)
 		table.clear(propertyPrimingPlansByClass)
-		if type(rawCandidatesByClass) ~= "table" then
-			state.propertyNamesByClass = nil
-			state.propertyFilterClassCount = 0
-			state.propertyFilterPropertyCount = 0
-			refreshValuePropertySignals(previousCandidates)
-			return { ok = true, classes = 0, properties = 0 }
-		end
-
-		local normalized: PropertyNameSetByClass = {}
-		local classCount = 0
-		local propertyCount = 0
-		for className, propertyNames in pairs(rawCandidatesByClass) do
-			if type(className) == "string" and type(propertyNames) == "table" then
-				local set: { [string]: string } = {}
-				local countForClass = 0
-				for _, propertyName in ipairs(propertyNames) do
-					if type(propertyName) == "string" and propertyName ~= "" then
-						local lowered = string.lower(propertyName)
-						if set[lowered] == nil then
-							set[lowered] = propertyName
-							countForClass += 1
-						end
-					end
+		state.propertyNamesByClass = setmetatable({}, {
+			__index = function(self: any, className: string): { [string]: string }?
+				local names = candidatesByClass[className]
+				if names == nil then
+					return nil
 				end
-				if countForClass > 0 then
-					normalized[className] = set
-					classCount += 1
-					propertyCount += countForClass
+				local set = {}
+				for _, name in names do
+					set[string.lower(name)] = name
 				end
-			end
-		end
-
-		state.propertyNamesByClass = normalized
-		state.propertyFilterClassCount = classCount
-		state.propertyFilterPropertyCount = propertyCount
+				self[className] = set
+				return set
+			end,
+		}) :: any
 		refreshValuePropertySignals(previousCandidates)
-		return { ok = true, classes = classCount, properties = propertyCount }
 	end
 
 	function api.setConflictResolution(value: string): string
@@ -6323,8 +6296,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			referencePathsMayChange = referencePathsMayChange,
 			itemChangedAvailable = state.itemChangedAvailable,
 			tagSignalsAvailable = state.tagSignalsAvailable,
-			propertyFilterClasses = state.propertyFilterClassCount,
-			propertyFilterProperties = state.propertyFilterPropertyCount,
 			connectedInstances = if tracking then state.connectedInstanceCount else 0,
 			trackedServices = trackedServiceCount,
 			conflictResolution = state.conflictResolution,
@@ -6361,7 +6332,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					params.skipTerrainIfWorkspaceOverflow == true
 				)
 			end
-			if params.start ~= true and params.retainPushProof == nil then
+			-- Where it does not hold, the answer goes on to tell what changed.
+			if params.start ~= true and params.retainPushProof == nil
+				and (pushProofMatches or params.capturePushProof ~= true) then
 				-- Each answer keeps the listeners of a retained proof as long again.
 				local retainSeconds = tonumber(params.retainSeconds)
 				if pushProofMatches and retainSeconds ~= nil then
@@ -6388,12 +6361,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			localPushProofRequested = params.captureLocalPushProof == true
 		end
 		local retainedProof, retainedProofLocal, proofContinues = nil, false, false
-		local retainMatches = false
-		if params.retainPushProof ~= nil then
-			if params.retainPushProof == params.verifyPushProof then
+		-- `true` keeps the proof of the place as it is now.
+		local retain, retainMatches = params.retainPushProof, false
+		if retain == true then
+			retain, pushProofMismatch = api.capturePushProof()
+			retainMatches = retain ~= nil
+		elseif retain ~= nil then
+			if retain == params.verifyPushProof then
 				retainMatches = pushProofMatches == true
 			else
-				retainMatches = api.verifyPushProof(params.retainPushProof)
+				retainMatches, pushProofMismatch = api.verifyPushProof(retain)
 			end
 		end
 		if retainMatches then
@@ -6411,7 +6388,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.notify:SetAttribute("CachedPushProof", true)
 				-- Keep listeners armed while the proof lives so the next push
 				-- continues this lease instead of reconnecting every instance.
-				local guardId = "push-proof-" .. tostring(params.retainPushProof)
+				local guardId = "push-proof-" .. tostring(retain)
 				local previousGuardId = nativeAttributeRelay.retainedGuardId
 				if previousGuardId ~= nil and previousGuardId ~= guardId then
 					state.trackingGuards[previousGuardId] = nil
@@ -6419,7 +6396,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.retainedGuardId = guardId
 				acquireTrackingGuard(guardId, retainSeconds)
 			end
-			retainedProof = params.retainPushProof
+			retainedProof = retain
 		end
 		if params.retainPushProof ~= nil then
 			continuedPushProof = nil
