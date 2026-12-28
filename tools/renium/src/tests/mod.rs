@@ -2429,15 +2429,15 @@ fn a_model_imported_into_its_own_store_keeps_no_unique_id_of_it() {
             .map(|instance| instance.properties.contains_key("UniqueId"))
             .collect::<Vec<_>>()
     };
+    let dom = crate::rbx::model::read_model_to_import(&model).unwrap();
+    let import = |document: &mut SettingsBytecode| {
+        let place = (Some(settings_path.as_path()), "Workspace");
+        let held = ahash::AHashSet::new();
+        crate::rbx::model::import_rbx_dom_into_document(document, place, &dom, Some(0), held)
+            .unwrap();
+    };
     let mut own = SettingsBytecode::read_file(&settings_path).unwrap();
-    crate::rbx::model::import_rbx_model_into_document(
-        &mut own,
-        Some(&settings_path),
-        "Workspace",
-        &model,
-        Some(0),
-    )
-    .unwrap();
+    import(&mut own);
     assert_eq!(unique_ids(&own), [false, false, true, false, false]);
     let mut other = settings_document(vec![settings_instance(
         "root",
@@ -2445,14 +2445,7 @@ fn a_model_imported_into_its_own_store_keeps_no_unique_id_of_it() {
         "Workspace",
         None,
     )]);
-    crate::rbx::model::import_rbx_model_into_document(
-        &mut other,
-        Some(&settings_path),
-        "Workspace",
-        &model,
-        Some(0),
-    )
-    .unwrap();
+    import(&mut other);
     assert_eq!(unique_ids(&other), [false, false, true]);
     let _ = fs::remove_dir_all(project_root);
 }

@@ -3802,18 +3802,6 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     print_json_output(&result, args.pretty)
 }
 
-pub(crate) fn import_rbx_model_into_document(
-    document: &mut SettingsBytecode,
-    settings_file: Option<&Path>,
-    service: &str,
-    model: &Path,
-    target_parent_index: Option<usize>,
-) -> Result<BytecodeModelImportOutcome> {
-    let dom = read_model_to_import(model)?;
-    let place = (settings_file, service);
-    import_rbx_dom_into_document(document, place, &dom, target_parent_index, AHashSet::new())
-}
-
 /// A model file without the values an import leaves out as defaults.
 pub(crate) fn read_model_to_import(model: &Path) -> Result<RbxWeakDom> {
     RbxPlaceFormat::of_model_file(model)?.read_with_defaults(model, true, None)
