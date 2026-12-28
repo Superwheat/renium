@@ -520,6 +520,10 @@ impl SentEdit {
             };
             let sides = [as_in_studio(&lacked, &before)?, as_in_studio(&own, now)?];
             let mut both = store_after(&last, sides.each_ref(), &unsent, None)?;
+            let remade = remade_since(&last, sides.each_ref())?;
+            if !remade.is_empty() {
+                both = with_rows_of(both, &sides[1], &remade)?;
+            }
             if let Some(synced) = synced {
                 both = with_values(&both, synced)?;
             }
@@ -835,6 +839,39 @@ fn sent_rows<'a>(parts: &'a SentParts, path: &Path, after: &Store) -> Result<Sen
     let rows = parts.instances.iter();
     let rows = rows.filter(|((held, _), _)| *held == service);
     Ok(rows.map(|((_, id), named)| (id, named.as_ref())).collect())
+}
+
+/// The instances that a command changed from the first of `sides` to the second
+/// and that have another class there than in `last`. Studio makes them anew for
+/// the edit: its own of the old class may lack the value.
+fn remade_since(last: &Arc<Store>, sides: [&Arc<Store>; 2]) -> Result<AHashSet<String>> {
+    let [last, now] = [last.rows()?, sides[1].rows()?];
+    let mut remade = edited_between(sides)?;
+    remade.retain(|id| {
+        let classes = [last, now].map(|side| side.get(id).map(|row| &row.class_name));
+        matches!(classes, [Some(was), Some(is)] if was != is)
+    });
+    Ok(remade)
+}
+
+/// The store `held` with the class and all values that `now` has for the
+/// instances `ids`.
+fn with_rows_of(held: Vec<u8>, now: &Arc<Store>, ids: &AHashSet<String>) -> Result<Vec<u8>> {
+    let mut values = now.values_of(ids)?;
+    let held = Store::beside(held, std::slice::from_ref(now));
+    let changed = held.changed(&held.rows()?.at_ids(ids), |rows| {
+        for id in ids {
+            let row = rows.at.get(id).copied();
+            if let Some((row, now)) = row.zip(values.remove(id)) {
+                let instance = &mut rows.document_mut().instances[row];
+                instance.class_name = now.class_name;
+                instance.properties = now.properties;
+                instance.attributes = now.attributes;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(changed.bytes.to_vec())
 }
 
 /// Gives `instance` what a push sent of `now`: the values it `named`, or all.
