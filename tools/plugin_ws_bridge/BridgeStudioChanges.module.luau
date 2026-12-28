@@ -5226,7 +5226,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							updateExpectedPropertyCache(instance, activeProp, activeBulkWrite[3])
 							return
 						end
-						activeSideEffectCandidate = true
+						-- The push names a value it knows to change along.
+						local besides = state.written[instance]
+						activeSideEffectCandidate = besides == nil or not besides[propStr]
 					elseif isRelevantInstanceProperty(instance, propStr) then
 						activeSideEffectCandidate = true
 					end

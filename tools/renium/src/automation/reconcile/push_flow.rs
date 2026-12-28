@@ -1427,10 +1427,14 @@ pub(super) fn verified_push_services(summary: &Map<String, Value>) -> Option<Has
     Some(services_verified_by(summary).collect())
 }
 
-/// The services a push's summary says Studio verified as it wrote them.
+/// The services a push's summary says Studio verified as it wrote them: none
+/// where Studio changed something along that the files hold otherwise.
 fn services_verified_by(summary: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    let along = ["movedAlong", "changedAlong"].map(|key| summary.get(key));
+    let unlike = (along.iter().flatten()).any(|along| along.get("notInFiles").is_some());
     ["nativeVerifiedServices", "fieldVerifiedServices"]
         .into_iter()
+        .filter(move |_| !unlike)
         .filter_map(|name| summary.get(name).and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)

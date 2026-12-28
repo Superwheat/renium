@@ -1054,9 +1054,20 @@ do
 end
 
 do
-	local w = world({ fakes = WS, names = { "Transparency", "Reflectance" }, dataType = "Float32" })
+	local w = world({ fakes = WS, names = { "Transparency", "Reflectance", "MaxHealth", "Health" }, dataType = "Float32" })
 	local ws = w.roots.Workspace
 	local coupled: any
+	local rider: any
+	local riding = tracked("dbg-rider")
+	riding.Changed = nil
+	rider = fake({ Name = "Rider", ClassName = "Humanoid", Parent = ws, MaxHealth = 100, Health = 100, Archivable = true }, riding, function(props, key, value)
+		props[key] = value
+		w.itemChanged.fire(rider, key)
+		if props.Health > props.MaxHealth then
+			props.Health = props.MaxHealth
+			w.itemChanged.fire(rider, "Health")
+		end
+	end)
 	local unsignalled = tracked("dbg-coupled")
 	unsignalled.Changed = nil
 	coupled = fake({
@@ -1083,7 +1094,7 @@ do
 		end
 	end))
 	local solid = fake({ Name = "Solid", ClassName = "UnionOperation", Parent = ws, Archivable = true, CollisionFidelity = roblox.Enum.CollisionFidelity.Box }, tracked("dbg-solid"))
-	ws.children[1], ws.children[2], ws.children[3] = coupled, attributed, solid
+	ws.children[1], ws.children[2], ws.children[3], ws.children[4] = coupled, attributed, solid, rider
 
 	local tracker = track(w, { Workspace = true }, EDITING)
 	relayed(w, tracker, "p3p5-guard", WS, LAZY_RELAY, { "lazyTracking" })
@@ -1101,6 +1112,7 @@ do
 		hasBulkSideEffectObserved = tracker.hasBulkSideEffectObserved,
 		isItemChangedActive = tracker.isItemChangedActive,
 		noteBulkExportChange = tracker.noteBulkExportChange,
+		noteWriting = tracker.noteWriting,
 		captureTerrainProof = function()
 			return "terrain-ok"
 		end,
@@ -1131,6 +1143,24 @@ do
 	ok, err = pcall(call, "commitTransaction")
 	assert(not ok and string.find(tostring(err), "Reflectance", 1, true), `P3b: commitTransaction after commit=true bulk write must reject coupled Reflectance conflict (got ok={ok}, err={tostring(err)})`)
 	call("rollbackTransaction")
+
+	-- A value that the push names as changed beside its own is no side effect.
+	call = transaction(api, "tx-p3-beside")
+	local later, defer = {}, w.env.task.defer
+	w.env.task.defer = function(fn)
+		table.insert(later, fn)
+	end
+	result = bulk(call, tree({ "Rider", "Humanoid" }, { { 0, 1, 0, 1 } }), { column("MaxHealth", "f32_const", { 1 }, 50) })
+	w.env.task.defer = defer
+	for _, fn in later do
+		fn()
+	end
+	assert(rider.Health == 50 and result.verified == 1 and result.followers == 1, `P3c: Health {rider.Health}, {result.verified} proven, {result.followers} beside`)
+	assert(
+		result.sideEffectObserved ~= true and result.exactRetained == true,
+		`P3c: Health named beside MaxHealth is no side effect ({result.sideEffectObserved}, {result.exactRetained})`
+	)
+	call("commitTransaction")
 
 	for _, case in { { "Default", true }, { "Hull", false } } do
 		before = tracker.serviceGeneration("Workspace")

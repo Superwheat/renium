@@ -4014,6 +4014,7 @@ fn zero_capture_verification_paths_checks_all_normal_route_guards() {
     assert!(!paths.contains(&ws_store));
 
     partial_verified.insert("nativeVerifiedServices".into(), json!(["Lighting"]));
+    partial_verified.insert("changedAlong".into(), json!({"count": 1}));
     assert!(
         zero_capture_verification_paths(
             &ctx,
@@ -4053,6 +4054,8 @@ fn zero_capture_verification_paths_checks_all_normal_route_guards() {
         ("supplementalImportPendingWrites", json!(1)),
         ("protectedPending", json!(1)),
         ("unsupportedProperties", json!(["Foo"])),
+        ("changedAlong", json!({"notInFiles": {"count": 1}})),
+        ("movedAlong", json!({"notInFiles": {"count": 1}})),
     ] {
         let mut s = summary.clone();
         s.insert(key.into(), val);
