@@ -699,7 +699,10 @@ impl ExportProjectStage {
                 copy_isolated_path(&source, &self.project_root.join(&path))?;
             }
         }
-        Ok(())
+        // The project files of the libraries it maps are there now.
+        (self.loaded.as_ref()).map_or(Ok(()), |loaded| {
+            crate::project::storage::prepare(loaded, false)
+        })
     }
 
     /// The project's source root a capture into this stage keeps the script
