@@ -154,11 +154,10 @@ local api = RuntimeApi.create({}, { runtimeId = "reasons", bridgeRole = "play-se
 local function explain(name, parent, client, seconds, awaited)
 	return api.explainMissing({
 		awaited = awaited,
-		name = name,
-		parent = parent or "Workspace.Lobby",
+		asked = { { parent or "Workspace.Lobby", name } },
 		client = client,
 		seconds = seconds or 5,
-	})
+	}).answers[1]
 end
 local function says(answer, text, lasting)
 	assert(string.find(answer.reason, text, 1, true), answer.reason)
@@ -207,6 +206,11 @@ end
 says(explain("Hat", "Workspace.Ann"), "Workspace.Ann has HumanoidRootPart, no Hat", false)
 says(explain("Bob", "Players"), "Players has Ann, no Bob", false)
 assert(explain("Towr", "Workspace.Gone").reason == nil and explain("Towr", "Workspace.Gone").lasting)
+
+local both = api.explainMissing({ asked = { { "Workspace.Lobby", "Towr" }, { "ServerStorage", "Vault" }, { "Players", "Bob" } }, seconds = 5 }).answers
+says(both[1], "no Towr", true)
+assert(#both == 3 and next(both[2]) == nil, "one that is there has no reason")
+says(both[3], "no Bob", false)
 
 local source = rounds.Source
 rounds.Source = source .. [[ value.Name = "Visible"]]
