@@ -277,7 +277,7 @@ impl Jumps {
             };
             let (into, out) = (this.change[block], next.change[block]);
             let least = into.min(out).min(last.change[block]);
-            least > 2.0 * LEAST
+            least > LEAST
                 && differs(&next.points, &last.points, block) < 0.3 * least
                 && differs(&this.points, &earlier.points, block) < 0.3 * least
         };
@@ -292,8 +292,10 @@ impl Jumps {
                 || blocks.len() >= STRONG.0 && weight >= STRONG.1 * blocks.len() as f32
         };
 
+        // What goes back and forth between two places turns at both.
         let (blocks, weight) = marked(&turns);
-        if is_enough(&blocks, weight) {
+        let all = (0..BLOCKS).filter(|block| turns(*block)).count();
+        if all >= SMALLEST && blocks.len() >= STRONG.0 || is_enough(&blocks, weight) {
             return self.add(at, &blocks, weight, Kind::Flips(self.seen[at].frame));
         }
         let (blocks, weight) =
@@ -307,25 +309,35 @@ impl Jumps {
             return;
         }
 
-        // Something quick is at another place in the next picture.
-        let goes_on = |other: Option<&&Seen>| {
+        let is_camera = blocks.len() > BLOCKS / 4;
+        let sides = [before.first(), after.first()];
+        // Something quick is at another place in the next picture, where all was
+        // quiet until then.
+        let goes_on = |to: usize| {
             let moved = (0..BLOCKS).filter(|block| {
-                let change = other.map_or(0.0, |other| other.change[*block]);
-                change >= 0.5 * strength && change >= 2.0 * this.change[*block]
+                let [to, from] =
+                    [to, 1 - to].map(|side| sides[side].map_or(0.0, |other| other.change[*block]));
+                to >= 0.5 * strength && to >= 2.0 * from.max(this.change[*block])
             });
             moved.count() * 5 >= blocks.len() * 2
         };
-        // What moves changes what is beside it a picture earlier or later.
-        let beside = beside(&blocks);
-        let passes = |other: Option<&&Seen>| {
-            let change = other.map_or(0.0, |other| mean(&beside, |block| other.change[block]));
-            change >= PASSES * strength
+        // What moves changes what is beside it a picture earlier or later, much or,
+        // unless it is the camera, more than on the other side of this moment.
+        let passes = |blocks: &[usize]| {
+            let beside = beside(blocks);
+            let [one, two] = sides
+                .map(|other| other.map_or(0.0, |other| mean(&beside, |block| other.change[block])));
+            let (less, more) = (one.min(two), one.max(two));
+            more >= PASSES * strength || !is_camera && more > LEAST + STANDS_OUT * less
         };
-        let beside_it = [before.first(), after.first()];
-        if beside_it
-            .iter()
-            .any(|other| goes_on(*other) || passes(*other))
-        {
+        // Also beside all that changes there, though too little to stand out.
+        let whole = || {
+            let mut held = vec![0.0; BLOCKS];
+            blocks.iter().for_each(|block| held[*block] = 1.0);
+            let changed = this.change.iter().map(|change| *change > LEAST);
+            heaviest(&changed.collect::<Vec<_>>(), &held).0
+        };
+        if passes(&blocks) || (0..2).any(goes_on) || passes(&whole()) {
             return;
         }
 
@@ -342,7 +354,7 @@ impl Jumps {
             return self.add(at, &blocks, weight, shown);
         }
         let stays = after.iter().take(3).enumerate().next_back();
-        let stood = before.iter().skip(1).take(3).enumerate().next_back();
+        let stood = before.iter().skip(1).enumerate().next_back();
         let [_, _, width, height] = area(&blocks);
         if blocks.len() >= LARGE
             && (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32
@@ -510,6 +522,15 @@ mod tests {
             vec![([left, 100, 80, 80], 230)]
         });
         assert_eq!(astray, [(20, Kind::Shows(1))]);
+        // Beside sparks that never rest but in that very picture.
+        let sparks = film(40, 0, |picture| {
+            let bright = 100 + (45 * (picture - u32::from(picture == 20)) % 130) as u8;
+            let spark = |at: usize| ([400, 100 + 40 * at, 40, 20], bright);
+            let mut all = (0..6).map(spark).collect::<Vec<_>>();
+            all.extend((picture == 20).then_some(([100, 100, 40, 40], 130)));
+            all
+        });
+        assert_eq!(sparks, [(20, Kind::Shows(1))]);
     }
 
     #[test]
@@ -539,6 +560,16 @@ mod tests {
             vec![([left as usize, 100, 80, 90], 230)]
         });
         assert_eq!(eases, none, "fast first, then slower");
+        // Its first pictures change the bright sky far more than the dark wall.
+        let slides = film(40, 0, |picture| {
+            let gone = picture.saturating_sub(19) as i32;
+            let bottom = (330.0 * (1.0 - 0.75f64.powi(gone))) as usize;
+            let top = bottom.saturating_sub(160);
+            let sky = ([0, 0, SIZE.0, 60], 230);
+            let wall = ([0, 60, SIZE.0, 300], 60);
+            vec![sky, wall, ([200, top, 240, bottom - top], 30)]
+        });
+        assert_eq!(slides, none, "a window that comes in from above");
         let fades = film(40, 0, |picture| {
             let bright = 60 + 12 * picture.saturating_sub(15).min(14) as u8;
             vec![([200, 80, 240, 200], bright)]
@@ -560,6 +591,18 @@ mod tests {
         assert!(
             matches!(fight[0], (20..24, Kind::Flips(36..41))),
             "{fight:?}"
+        );
+        // Something small and pale, which is at two places.
+        let small = film(30, 0, |picture| {
+            let left = match picture {
+                15..23 if picture % 2 == 0 => 460,
+                _ => 300,
+            };
+            vec![([left, 80, 20, 30], 87)]
+        });
+        assert!(
+            matches!(small[..], [(15..18, Kind::Flips(20..24))]),
+            "{small:?}"
         );
         let blinks = film(90, 0, |picture| {
             let on = [20, 40, 60].contains(&picture);

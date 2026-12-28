@@ -18,10 +18,15 @@ use crate::system::LockRecover;
 
 /// Seconds between two looks at the condition.
 const INTERVAL: f64 = 0.05;
-/// How many pictures are kept until the news of the event is here.
-const KEPT: usize = 12;
+/// How many pictures are kept until the news of the event is here, at most half
+/// of what there is room for.
+const KEPT: usize = 24;
 /// The news is never older than this.
 const LATEST_MS: f64 = 5000.0;
+/// How many pictures lie between two looks at most, beside their `INTERVAL`,
+/// and how long that is where Studio draws only now and then.
+const BETWEEN: usize = 2;
+const LONGEST: Duration = Duration::from_millis(250);
 
 pub(super) struct Event {
     condition: String,
@@ -80,7 +85,7 @@ impl Event {
         stop: &AtomicBool,
         mut next: impl FnMut() -> Result<Option<Timed>>,
     ) -> Result<VecDeque<Timed>> {
-        let most = queue_depth(&first.0).min(KEPT);
+        let most = (queue_depth(&first.0) / 2).clamp(1, KEPT);
         let mut kept = VecDeque::from([first]);
         let at = loop {
             if let Some(news) = self.news.lock_recover().take() {
@@ -98,11 +103,13 @@ impl Event {
                 kept.push_back(picture);
             }
         };
-        while kept.get(1).is_some_and(|(_, shown)| *shown <= at) {
-            kept.pop_front();
-        }
+        let later = |(_, shown): &Timed| *shown > at;
+        let on_view = kept.iter().position(later).unwrap_or(kept.len());
+        kept.drain(..on_view.saturating_sub(BETWEEN + 1));
         if let Some((_, shown)) = kept.front_mut() {
-            *shown = at.max(*shown);
+            *shown = at
+                .checked_sub(LONGEST)
+                .map_or(*shown, |least| least.max(*shown));
         }
         Ok(kept)
     }
@@ -123,7 +130,7 @@ mod tests {
     use crate::studio::automation::recording_picture::Picture;
 
     #[test]
-    fn a_film_begins_with_the_picture_on_view_when_it_happened() {
+    fn a_film_begins_right_before_it_happened() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let picture = |shade: u8| Picture::new((2, 2, vec![shade; 16]), false).unwrap();
@@ -139,10 +146,10 @@ mod tests {
             Ok(Some((picture(shown as u8), at(shown * 16))))
         });
         let film = film.unwrap();
-        // The picture of 400 ms stands until that of 416 ms.
-        assert!(film[0] == (picture(25), at(410)));
-        assert!(film[1] == (picture(26), at(416)));
-        assert_eq!(film.len(), 6);
+        // The picture of 400 ms was on view, and two more come before it.
+        assert!(film[0] == (picture(23), at(368)));
+        assert!(film[3] == (picture(26), at(416)));
+        assert_eq!(film.len(), 8);
 
         *event.news.lock_recover() = Some(Err("Timed out after 1s".into()));
         let failed = event.come((picture(0), at(0)), &stop, || Ok(None));

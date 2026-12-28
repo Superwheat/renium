@@ -294,7 +294,11 @@ impl Film {
                 thread::sleep(Duration::from_millis(2));
             }
         };
-        let (first, begun) = *self.begun.get_or_insert((drawn, Instant::now()));
+        let (first, begun) = *self.begun.get_or_insert_with(|| {
+            let ago = SystemTime::now().duration_since(drawn).unwrap_or_default();
+            let read = Instant::now();
+            (drawn, read.checked_sub(ago).unwrap_or(read))
+        });
         let since = drawn.duration_since(first).unwrap_or_default();
         Ok(Some((picture, begun + since)))
     }
