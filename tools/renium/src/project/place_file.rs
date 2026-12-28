@@ -1375,7 +1375,7 @@ fn copy_sides(
             let place = copy.with_extension("rbxl");
             held = super::publish::copy_open_place(&place, project, beside.clone())?;
             *side = if held.is_some() { copy } else { place };
-            copies.push((side.clone(), "Studio".to_string()));
+            copies.push((side.clone(), STUDIO.to_string()));
         } else {
             copies.push((copy.clone(), name.clone()));
             super::version_control::checkout_revision(project, &name, &copy)?;
@@ -1384,6 +1384,9 @@ fn copy_sides(
     }
     Ok(held)
 }
+
+/// The name of the open place as a side of a comparison.
+const STUDIO: &str = "Studio";
 
 /// What a comparison found, and that in words where it was asked for them.
 type Compared = (Value, Option<String>);
@@ -1724,10 +1727,17 @@ fn compare_places(
         )?;
         (result, against.clone())
     } else {
+        // A sync brings what Studio has into a project that lacks it, but
+        // nothing Studio makes itself.
+        let of_studio = |(copy, name): &(PathBuf, String)| *copy == args.input && name == STUDIO;
+        let of_studio = copies.iter().any(of_studio);
         let against_project = |only: Option<BTreeSet<String>>| -> Result<(Value, PathBuf)> {
             let beside_project = args.input.is_dir();
-            let place = |stores: &Stores| -> Result<RbxWeakDom> {
+            let place = |stores: &Stores, services: &BTreeSet<String>| -> Result<RbxWeakDom> {
                 let mut dom = read(&args.input, only.as_ref(), beside_project.then_some(stores))?;
+                if of_studio {
+                    crate::rbx::model::add_what_studio_adds(&mut dom, services);
+                }
                 alike(&mut dom, 0)?;
                 Ok(dom)
             };
@@ -1738,12 +1748,14 @@ fn compare_places(
                 Ok((loaded, projection, services))
             };
             // A place that cannot be read is what the command says first.
-            let (loaded, projection, mut services) =
-                of_project().or_else(|error| place(&Stores::default()).and(Err(error)))?;
+            let (loaded, projection, mut services) = of_project()
+                .or_else(|error| place(&Stores::default(), &BTreeSet::new()).and(Err(error)))?;
             let alone = only.is_some() || !args.input.is_dir();
-            let service_set = only
-                .clone()
-                .unwrap_or_else(|| services.iter().cloned().collect());
+            let service_set = only.clone().unwrap_or_else(|| {
+                let synced = DEFAULT_SYNC_SERVICES.iter().filter(|_| of_studio);
+                let synced = synced.map(|service| service.to_string());
+                services.iter().cloned().chain(synced).collect()
+            });
             services.retain(|service| service_set.contains(service));
             let mut stores = <[Stores; 2]>::default();
             if beside_project {
@@ -1755,7 +1767,7 @@ fn compare_places(
                 stores = stores_apart(held, &service_set, asked).unwrap_or_default();
             }
             let result = super::place_diff::compare(
-                &|| place(&stores[0]),
+                &|| place(&stores[0], &service_set),
                 &|| -> Result<RbxWeakDom> {
                     let services = services.clone();
                     let built = std::time::Instant::now();
@@ -1766,6 +1778,9 @@ fn compare_places(
                         beside_project.then_some(&stores[1]),
                     )?;
                     let saved = std::time::Instant::now();
+                    if of_studio {
+                        crate::rbx::model::add_what_studio_adds(&mut dom, &service_set);
+                    }
                     alike(&mut dom, 1)?;
                     crate::app::output::log_global(
                         4,

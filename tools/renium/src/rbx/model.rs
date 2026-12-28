@@ -3305,19 +3305,57 @@ pub(crate) fn merge_build_into_base_dom(
 /// StarterPlayer saved without StarterPlayerScripts gives no player a camera
 /// or controls.
 pub(crate) fn add_engine_containers(dom: &mut RbxWeakDom, service: RbxRef) {
+    if (dom.get_by_ref(service)).is_some_and(|service| service.class == "StarterPlayer") {
+        add_all_engine_containers(dom, service);
+    }
+}
+
+fn add_all_engine_containers(dom: &mut RbxWeakDom, service: RbxRef) {
     let Some(instance) = dom.get_by_ref(service) else {
         return;
     };
-    if instance.class != "StarterPlayer" {
-        return;
+    let class = instance.class;
+    for container in crate::roblox::services::engine_containers(&class) {
+        if child_of_class(dom, service, container).is_none() {
+            dom.insert(service, RbxInstanceBuilder::new(*container));
+        }
     }
-    let held = (instance.children().iter())
-        .filter_map(|child| dom.get_by_ref(*child))
-        .map(|child| child.class)
-        .collect::<Vec<_>>();
-    for class in crate::roblox::services::engine_containers("StarterPlayer") {
-        if !held.iter().any(|held| held == class) {
-            dom.insert(service, RbxInstanceBuilder::new(*class));
+}
+
+fn child_of_class(dom: &RbxWeakDom, parent: RbxRef, class: &str) -> Option<RbxRef> {
+    let children = dom.get_by_ref(parent)?.children().iter().copied();
+    { children }.find(|child| (dom.get_by_ref(*child)).is_some_and(|child| child.class == class))
+}
+
+/// A service as Studio makes it for a place that lacks it.
+fn new_service(class: &str) -> RbxInstanceBuilder {
+    RbxInstanceBuilder::new(class)
+        .with_properties(crate::roblox::services::values_of_new_service(class))
+}
+
+/// Gives a DOM what Studio adds to a place it opens: those of the `services`
+/// it lacks, the containers of all of them, and the camera.
+pub(crate) fn add_what_studio_adds(dom: &mut RbxWeakDom, services: &BTreeSet<String>) {
+    let root = dom.root_ref();
+    for service in services {
+        if child_of_class(dom, root, service).is_none() {
+            dom.insert(root, new_service(service));
+        }
+    }
+    for service in dom.root().children().to_vec() {
+        add_all_engine_containers(dom, service);
+    }
+    let Some(workspace) = child_of_class(dom, root, "Workspace") else {
+        return;
+    };
+    let camera = child_of_class(dom, workspace, "Camera")
+        .unwrap_or_else(|| dom.insert(workspace, RbxInstanceBuilder::new("Camera")));
+    if let Some(workspace) = dom.get_by_ref_mut(workspace) {
+        let current = (workspace.properties)
+            .entry("CurrentCamera".into())
+            .or_insert(RbxVariant::Ref(camera));
+        if *current == RbxVariant::Ref(RbxRef::none()) {
+            *current = RbxVariant::Ref(camera);
         }
     }
 }
@@ -3427,10 +3465,8 @@ impl ProjectPlace {
         };
         let lighting = (!holds("Lighting")).then(crate::rbx::encode::unconverted_lighting);
         // A place without this service runs the old chat, which Roblox removed.
-        let chat = (base.is_none() && !holds("TextChatService")).then(|| {
-            let version = rbx_dom_weak::types::Enum::from_u32(1);
-            RbxInstanceBuilder::new("TextChatService").with_property("ChatVersion", version)
-        });
+        let chat =
+            (base.is_none() && !holds("TextChatService")).then(|| new_service("TextChatService"));
         let root = dom.root_ref();
         for service in [lighting, chat].into_iter().flatten() {
             roots.push(dom.insert(root, service));

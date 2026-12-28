@@ -1,3 +1,5 @@
+use rbx_dom_weak::types::{Enum, Variant};
+
 pub(crate) const DEFAULT_SYNC_SERVICES: [&str; 18] = [
     "Workspace",
     "Players",
@@ -57,6 +59,20 @@ pub(crate) fn container_class(parent_class: &str, name: &str) -> &'static str {
         .copied()
         .find(|class| *class == name)
         .unwrap_or("Folder")
+}
+
+/// What Studio gives a service that a place file lacks, where reflection has
+/// the default of a place from before the value.
+pub(crate) fn values_of_new_service(class_name: &str) -> Vec<(&'static str, Variant)> {
+    match class_name {
+        "Lighting" => vec![
+            ("Brightness", Variant::Float32(1.0)),
+            ("PrioritizeLightingQuality", Variant::Bool(true)),
+        ],
+        // Enum.ChatVersion.TextChatService
+        "TextChatService" => vec![("ChatVersion", Variant::Enum(Enum::from_u32(1)))],
+        _ => Vec::new(),
+    }
 }
 
 pub(crate) fn is_engine_managed_container(service: &str, class_name: &str) -> bool {
