@@ -51,6 +51,7 @@ pub(crate) enum NativeOperation {
     Pace,
     TestPanels,
     MeshWait,
+    SettingsWait,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -70,8 +71,15 @@ pub(super) const FETCHES_CONTENT: &str = "[FLog::ContentProviderRequests] Cachea
 #[cfg(any(not(target_os = "linux"), test))]
 pub(super) const DOES_TASKS: &str = "[FLog::DataModelJobs] Process tasks start";
 
+/// The step of a test that waits for the settings of the account, and a text of
+/// every function that a task waits with, in both of its builds.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const SETTINGS_STEP: &str = "WaitForUserSettingsReady";
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const TASK_WAITS: &str = "Tasks: Future invalidated multiple times";
+
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 32] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -104,6 +112,7 @@ impl NativeOperation {
         Self::Pace,
         Self::TestPanels,
         Self::MeshWait,
+        Self::SettingsWait,
     ];
 
     fn fallback(self) -> &'static str {
@@ -158,6 +167,9 @@ impl NativeOperation {
             Self::TestPanels => "a test loads all of Studio's own panels before it runs",
             Self::MeshWait => {
                 "Studio can stand still for good when a test ends while its game makes a mesh"
+            }
+            Self::SettingsWait => {
+                "a test that begins before Studio knows the settings of the account can stay without its player"
             }
         }
     }

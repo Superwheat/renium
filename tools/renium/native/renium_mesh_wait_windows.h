@@ -31,12 +31,11 @@ static void install()
     if (installed)
         return;
     const auto* image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    const auto calls = renium_panels::read(image);
-    for (const auto& call : calls)
+    for (const auto& call : renium_panels::read(image))
         if (call.name == "tasks")
             tasks = {reinterpret_cast<const char*>(image + call.at), reinterpret_cast<const char*>(image + call.function)};
     const renium_panels::Part parts[] = {{"fetch", reinterpret_cast<void**>(&fetch), reinterpret_cast<void*>(onFetch)}};
-    installed = tasks.from && renium_panels::redirect(calls, parts);
+    installed = tasks.from && renium_panels::redirect(parts);
 }
 #endif
 }

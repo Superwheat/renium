@@ -84,9 +84,11 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
     let id = image.uuid.map(|byte| format!("{byte:02x}")).concat();
     let path = crate::app::update::user_data_dir()?.join(format!("panels-{id}.txt"));
     let rva = |address| address - image.base;
-    let calls = build.panels()?;
-    let text = calls
+    let found = [build.panels(), build.mesh_wait(), build.settings_wait()];
+    let text = found
         .iter()
+        .flatten()
+        .flatten()
         .map(|call| {
             format!(
                 "{} {:x} {:x}\n",
@@ -99,7 +101,9 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
     if fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
         atomic_write_file(&path, text.as_bytes())?;
     }
-    launch_guard(pid, LaunchGuard::FindPanels).map(drop)
+    let changed = launch_guard(pid, LaunchGuard::FindPanels);
+    found.into_iter().collect::<Result<Vec<_>>>()?;
+    changed.map(drop)
 }
 
 /// While the result lives, Studio leaves those panels out of a test, and loads
@@ -109,7 +113,10 @@ pub(crate) fn hold_panels(pid: u32) -> Result<impl Sized> {
 }
 
 /// The functions that use what is at these addresses.
-fn users<const N: usize>(image: &Image, targets: [BTreeSet<u64>; N]) -> [BTreeSet<u64>; N] {
+pub(super) fn users<const N: usize>(
+    image: &Image,
+    targets: [BTreeSet<u64>; N],
+) -> [BTreeSet<u64>; N] {
     let references = image.references(&targets.iter().flatten().copied().collect());
     targets.map(|targets| {
         let own = references.iter().filter(|(_, to)| targets.contains(to));
@@ -260,6 +267,16 @@ fn takes(image: &Image, function: u64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_task_of_a_test_does_not_wait_for_good_for_a_mesh() {
+        assert!(
+            std::process::Command::new(concat!(env!("OUT_DIR"), "/renium-mesh-wait-test"))
+                .status()
+                .expect("run macOS mesh wait test")
+                .success()
+        );
+    }
+
     use super::super::super::arm64_flow::assembly::{load as load_word, *};
     use super::super::image::sample::{DATA, Sample};
     use super::*;

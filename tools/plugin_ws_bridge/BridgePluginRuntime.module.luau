@@ -278,8 +278,7 @@ function BridgePluginRuntime.start(context)
 	local StatusModule = requireChildModule("BridgeStatus")
 	local UpdateModule = requireChildModule("BridgeUpdate")
 	local ParallelModule = requireChildModule("BridgeParallel")
-	-- Studio offers to end a plugin that works for 10 s without a break, and on
-	-- a very busy computer the start alone takes as long.
+	ParallelModule.allowLongRun()
 	local pause = ParallelModule.newWorkBudget(1)
 	local WatchdogModule = requireChildModule("BridgeWatchdog")
 	Config.watchdog = WatchdogModule.new()
@@ -5217,6 +5216,7 @@ function BridgePluginRuntime.start(context)
 		sessionGeneration: number?,
 		leaseId: string?
 	): any
+		ParallelModule.allowLongRun()
 		local handler = Config.bridgeMethodHandlers[method]
 		if not handler then
 			error("Unknown method: " .. tostring(method))

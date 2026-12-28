@@ -221,6 +221,7 @@ macro_rules! calls {
             platform_package_status(title: &str, target: &PackageTarget) -> PackageActionResult = super::platform_package_status;
             platform_package_action(title: &str, target: &PackageTarget, action: PackageAction, timeout: Duration) -> PackageActionResult = super::platform_package_action;
             evidence() -> Value = evidence;
+            hang_box(stop: bool) -> bool = hang_box;
             live_gamepad(runtime: &str) -> Option<String> = super::live_gamepad;
             connect_gamepad_session(runtime: &str, init: &GamepadInitialState) -> GamepadSessionReady = super::connect_gamepad_session;
             set_gamepad_slot(runtime: &str, slot: &str) -> () = super::set_gamepad_slot;

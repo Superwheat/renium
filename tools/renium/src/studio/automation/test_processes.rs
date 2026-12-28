@@ -12,7 +12,7 @@ use crate::app::output::log_global;
 use crate::daemon::is_process_alive;
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER};
 #[cfg(windows)]
-use crate::studio::performance::process_command_line;
+pub(crate) use crate::studio::performance::process_command_line;
 use crate::system::LockRecover;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,7 +132,7 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_command_line(pid: u32) -> Option<String> {
+pub(crate) fn process_command_line(pid: u32) -> Option<String> {
     let arguments = crate::studio::input::process_arguments(pid as i32).ok()?;
     Some(arguments.join(" ".as_ref()).to_string_lossy().into_owned())
 }

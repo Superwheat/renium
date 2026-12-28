@@ -73,7 +73,7 @@ pub(super) fn sites(image: &PeImage<'_>, function: usize) -> Vec<usize> {
     sites.filter(calls).collect()
 }
 
-fn within(image: &PeImage<'_>, function: usize, callers: &[usize]) -> Vec<usize> {
+pub(super) fn within(image: &PeImage<'_>, function: usize, callers: &[usize]) -> Vec<usize> {
     let mut sites = sites(image, function);
     sites.retain(|site| {
         image

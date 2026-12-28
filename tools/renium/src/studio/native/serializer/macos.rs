@@ -80,10 +80,11 @@ pub(super) fn probe_operation(
         }
         NativeOperation::Recording => film::probe(pid),
         NativeOperation::Pace => pace::probe(pid),
-        NativeOperation::MeshWait => mesh_wait::probe(pid),
         NativeOperation::BackgroundLaunch
         | NativeOperation::SignIn
         | NativeOperation::TestPanels
+        | NativeOperation::MeshWait
+        | NativeOperation::SettingsWait
             if crate::studio::headless::of(pid).is_some() =>
         {
             Err(Unjudged::Unsupported("This is about Studio's own window").into())
@@ -97,7 +98,7 @@ pub(super) fn probe_operation(
             launch_guard(pid, LaunchGuard::SignIn)?;
             Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
         }
-        NativeOperation::TestPanels => {
+        NativeOperation::TestPanels | NativeOperation::MeshWait | NativeOperation::SettingsWait => {
             find_panels(pid)?;
             probe_file(&process_executable_path(pid)?, operation)
         }
@@ -126,7 +127,6 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
         NativeOperation::InstanceLimit => instance_limit(path),
-        NativeOperation::MeshWait => mesh_wait::readings(path),
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
@@ -141,7 +141,9 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::TextureMemory
         | NativeOperation::FpsUnlock
         | NativeOperation::PackageNotices
-        | NativeOperation::TestPanels => {
+        | NativeOperation::TestPanels
+        | NativeOperation::MeshWait
+        | NativeOperation::SettingsWait => {
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
                 build.examine(operation, &mut |class, name| build.member(class, name))?;
@@ -150,6 +152,8 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
                 NativeOperation::UndoSelection
                     | NativeOperation::PackageNotices
                     | NativeOperation::TestPanels
+                    | NativeOperation::MeshWait
+                    | NativeOperation::SettingsWait
             ) {
                 readings["runningOnly"] = "its open place".into();
             }
@@ -252,14 +256,14 @@ mod gamepad;
 mod image;
 #[path = "macos_lookup.rs"]
 mod lookup;
-#[path = "macos_mesh_wait.rs"]
-mod mesh_wait;
 #[path = "macos_pace.rs"]
 mod pace;
 #[path = "macos_panels.rs"]
 mod panels;
 #[path = "macos_properties.rs"]
 mod properties;
+#[path = "macos_settings_wait.rs"]
+mod settings_wait;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
 pub(crate) use film::FilmHook;
@@ -269,7 +273,6 @@ pub(crate) use gamepad::{
     open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
     send_native_input, set_gamepad_connected, set_gamepad_slot,
 };
-pub(crate) use mesh_wait::end_mesh_waits;
 pub(crate) use pace::skip_waits;
 pub(crate) use panels::{find_panels, hold_panels};
 #[cfg(target_arch = "aarch64")]
@@ -532,7 +535,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
                 LaunchGuard::Arm | LaunchGuard::Check => "protect background launching",
                 LaunchGuard::SignIn => "share its sign-in with other Studios at once",
                 LaunchGuard::FindPanels | LaunchGuard::HoldPanels =>
-                    "leave its own panels out of a test",
+                    "leave out of a test what it can do without",
             }
         );
     }
