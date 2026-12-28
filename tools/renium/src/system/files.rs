@@ -1322,6 +1322,10 @@ pub(crate) fn ensure_existing_ancestor_inside(
     }
     let ancestor = canonical_path(ancestor)
         .with_context(|| format!("Failed to resolve {}", ancestor.display()))?;
+    let below = target.strip_prefix(root).unwrap_or(target);
+    let goes_up = below
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
     let crosses_link = || {
         let mut inside = target.ancestors().take_while(|at| *at != root);
         inside.any(|at| {
@@ -1329,9 +1333,9 @@ pub(crate) fn ensure_existing_ancestor_inside(
             entry.and_then(|entry| Kind::at(at, entry.file_type())) == Some(Kind::Link)
         })
     };
-    if !ancestor.starts_with(&real_root) && crosses_link() {
+    if !ancestor.starts_with(&real_root) && (goes_up || crosses_link()) {
         bail!(
-            "{label} resolves outside {} through an existing symlink or junction: {}",
+            "{label} resolves outside {}: {}",
             root.display(),
             ancestor.display()
         );

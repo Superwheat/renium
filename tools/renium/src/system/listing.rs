@@ -645,6 +645,13 @@ mod tests {
         assert!(refusal("other").unwrap().contains("out of the project"));
         assert!(refusal("round").unwrap().contains("stands in"));
         assert_eq!(refusal("gone"), None);
+        let stays_inside = |path: &str| {
+            crate::system::files::ensure_existing_ancestor_inside(&root, &root.join(path), "It")
+        };
+        stays_inside("game/named/new.luau").unwrap();
+        for path in ["game/src/other/new.luau", "game/../../new.luau"] {
+            assert!(stays_inside(path).is_err(), "{path}");
+        }
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(elsewhere);
     }
