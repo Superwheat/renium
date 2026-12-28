@@ -1207,7 +1207,7 @@ function BridgePluginRuntime.start(context)
 		-- ItemChanged covers ignored camera edits, but does not cover every
 		-- attribute event. The tracker covers those without another listener set.
 		return nativeContentGenerationByService[serviceName] + Config.studioChanges.serviceGeneration(serviceName)
-			+ Config.studioChanges.tagGeneration()
+			+ Config.studioChanges.tagGeneration() + Config.studioChanges.attributeGeneration(serviceName)
 	end
 	editorSync = forEditing("BridgeEditorSync", {
 		leases = leases,
