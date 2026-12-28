@@ -63,7 +63,7 @@ for seed = 1, 120 do
 		return state // 65536 % count
 	end
 	local terrain = node()
-	local voxels, color, children, serialized = 0, 0, {}, 0
+	local voxels, color, children, serialized = if seed % 3 == 0 then 32 else 0, 0, {}, 0
 	local notify, during = false, nil
 	function terrain:GetDescendants()
 		return table.clone(children)
@@ -202,7 +202,8 @@ for seed = 1, 120 do
 	end
 	assert(not proof.wantsObserver(), "an empty Terrain needs no observer")
 	proof.capture()
-	assert(proof.wantsObserver() == isLarge and not proof.wantsObserver(), "the observer is asked for once at a time")
+	assert(proof.wantsObserver() == (isLarge or voxels > 0), "the observer is asked for where there are voxels")
+	assert(not proof.wantsObserver(), "the observer is asked for once at a time")
 	for _ = 1, 40 do
 		local edit = edits[1 + below(#edits)]
 		if below(4) == 0 then
