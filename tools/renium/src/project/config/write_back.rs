@@ -137,7 +137,7 @@ pub(crate) fn retain_unmade(root: &Path, places: &mut BTreeMap<Vec<String>, Stri
 
 /// Where the files of a mapped `source` are, which for a project file is
 /// around it.
-pub(super) fn files_of(source: &Path) -> &Path {
+pub(crate) fn files_of(source: &Path) -> &Path {
     match is_nested_project_path(source) {
         true => source.parent().unwrap_or(source),
         false => source,
