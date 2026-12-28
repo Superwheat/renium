@@ -86,6 +86,8 @@ jobs:
           clean: ${{ !(github.event_name != 'pull_request' && matrix.os == 'macos-latest') }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'x86_64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -113,6 +115,11 @@ jobs:
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
+
+      # A release has a program for Intel Macs too, whose native part differs.
+      - name: Check the build for Intel Macs
+        if: matrix.os == 'macos-latest'
+        run: cargo check --locked --profile fast --target x86_64-apple-darwin --manifest-path tools/renium/Cargo.toml
 
       - name: Run plugin SDK tests
         run: cargo test --locked --manifest-path tools/renium-plugin-sdk/Cargo.toml
