@@ -289,6 +289,32 @@ fn touched(
     Ok(taken)
 }
 
+/// Where a sourcemap has the instances below the one that stands at `place`.
+fn places_below(node: &Value, place: &str) -> BTreeSet<String> {
+    let mut places = BTreeSet::new();
+    for child in node["children"].as_array().into_iter().flatten() {
+        let place = format!("{place}/{}", child["name"].as_str().unwrap_or_default());
+        places.append(&mut places_below(child, &place));
+        places.insert(place);
+    }
+    places
+}
+
+/// Whether `left` has every service as `made` does or as Studio, which has its
+/// instances at the places `there`.
+fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>) -> bool {
+    let services = |map: &Value| map["children"].as_array().cloned().unwrap_or_default();
+    let (left, made) = (services(left), services(made));
+    left.len() == made.len()
+        && (left.iter().zip(&made)).all(|(left, made)| {
+            let name = left["name"].as_str().unwrap_or_default();
+            let within = format!("{name}/");
+            let there = there.iter().filter(|place| place.starts_with(&within));
+            left == made
+                || left["name"] == made["name"] && places_below(left, name).iter().eq(there)
+        })
+}
+
 /// The names from the service of `document` down to the instance at `row`.
 fn names_down_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
     let above = |row: &usize| document.instances[*row].parent_index;
@@ -1921,16 +1947,18 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
-                    // A capture of this model brings no sourcemap, and one with
-                    // what Studio moved tells of no edit beside it.
-                    if anew && captures == capture_requests() && !(unsent && wrote) {
+                    // A capture of this model brings no sourcemap.
+                    if anew && captures == capture_requests() {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
                         let made = made.context("the files make no sourcemap")?;
                         let [left, made] = [left, made]
                             .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
+                        // A service as Studio has it tells of no edit beside it.
+                        let there = unsent.then(|| self.places_there());
+                        let either = there.is_some_and(|there| is_of_either(&left, &made, &there));
                         anyhow::ensure!(
-                            left == made,
+                            left == made || either,
                             "pl left another sourcemap: {left}\nand not {made}"
                         );
                     }
@@ -2656,6 +2684,14 @@ impl Day<'_> {
     fn stand(&self) -> Result<[BTreeSet<String>; 2]> {
         let files = self.places()?.into_iter();
         let files = files.filter(|place| place.len() > 1);
+        Ok([
+            files.map(|place| place.join("/")).collect(),
+            self.places_there(),
+        ])
+    }
+
+    /// Where Studio has them.
+    fn places_there(&self) -> BTreeSet<String> {
         let studio = self.studio.borrow();
         let place = |id: &String| {
             let above = |id: &&String| studio.nodes[*id].parent.as_ref();
@@ -2665,10 +2701,7 @@ impl Day<'_> {
             names.join("/")
         };
         let below = (studio.nodes.iter()).filter(|(_, node)| node.parent.is_some());
-        Ok([
-            files.map(|place| place.join("/")).collect(),
-            below.map(|(id, _)| place(id)).collect(),
-        ])
+        below.map(|(id, _)| place(id)).collect()
     }
 }
 
