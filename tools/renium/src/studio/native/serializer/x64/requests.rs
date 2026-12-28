@@ -6,7 +6,9 @@ use super::image::PeImage;
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(crate) struct PostTrace {
     pub(crate) constructor: usize,
     pub(crate) send: usize,

@@ -16,6 +16,7 @@ pub(super) use access::{TEST_ACCESS, TestAccess};
 pub(super) use writer::check_held;
 pub(crate) use writer::held_fields;
 pub(super) use writer::set_native_fields;
+pub(super) use writer::write_saved_fields;
 
 pub(crate) fn available(bridge: &BridgeServer) -> Result<bool> {
     #[cfg(test)]
@@ -640,7 +641,7 @@ fn try_verify_terrain_grids_after_import(
     if terrain_rows.is_empty() {
         return Ok(verified);
     }
-    let (_, pid, title) = access::studio(bridge)?;
+    let (_, pid, title) = access::studio(bridge, None)?;
     for row in terrain_rows {
         let mut ordinals = row.path_ordinals.clone();
         ordinals.resize(row.path_segments.len(), 1);

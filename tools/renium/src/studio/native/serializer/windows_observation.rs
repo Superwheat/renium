@@ -39,7 +39,7 @@ use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, SetEvent};
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(super) struct Prepared {
     trace: signals::ObservationTrace,
     relay: signals::RelayTrace,
