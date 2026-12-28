@@ -1230,8 +1230,8 @@ fn scripts_left(copy: &Path, staged: &Path, changed: &[PathBuf]) -> Result<HashS
     // A folder that stands at no source was made for the files in it.
     for path in &changed {
         let above = path.ancestors().skip(1);
-        let _ = (above.take_while(|folder| folder.starts_with(staged)))
-            .try_for_each(|folder| fs::remove_dir(folder));
+        let _ =
+            (above.take_while(|folder| folder.starts_with(staged))).try_for_each(fs::remove_dir);
     }
     Ok(left)
 }
@@ -3556,10 +3556,14 @@ pub(crate) fn maps_into_service(loaded: &LoadedProject, service: &str) -> bool {
 /// What a project maps, by the `projection_path_key` of each file or folder.
 type SourceOwners = Arc<BTreeMap<String, PathBuf>>;
 
-/// `source_owners` of a project as it was asked last, with the paths these
-/// were of then.
+/// `source_owners` of a project as it was asked last.
 #[derive(Clone, Default)]
-pub(super) struct KnownOwners(Arc<Mutex<Option<(Vec<PathBuf>, SourceOwners)>>>);
+pub(super) struct KnownOwners(Arc<Mutex<Option<OwnersOf>>>);
+
+struct OwnersOf {
+    paths: Vec<PathBuf>,
+    owners: SourceOwners,
+}
 
 pub(crate) fn projection_source_owner_paths(loaded: &LoadedProject) -> Vec<PathBuf> {
     source_owners(loaded).values().cloned().collect()
@@ -3586,10 +3590,8 @@ pub(super) fn source_owners(loaded: &LoadedProject) -> SourceOwners {
         )
     }));
     let mut known = loaded.owners.0.lock_recover();
-    if let Some((of, owners)) = &*known
-        && *of == paths
-    {
-        return Arc::clone(owners);
+    if let Some(known) = known.as_ref().filter(|known| known.paths == paths) {
+        return Arc::clone(&known.owners);
     }
     let mut owners = BTreeMap::new();
     for path in &paths {
@@ -3598,7 +3600,10 @@ pub(super) fn source_owners(loaded: &LoadedProject) -> SourceOwners {
     let owners = Arc::new(owners);
     // One that is not there yet may turn out to be a link.
     let are_there = paths.iter().all(|path| path.exists());
-    *known = are_there.then(|| (paths, Arc::clone(&owners)));
+    *known = are_there.then(|| OwnersOf {
+        paths,
+        owners: Arc::clone(&owners),
+    });
     owners
 }
 
