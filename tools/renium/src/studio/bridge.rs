@@ -5420,7 +5420,10 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
                 "Try again, or `rbx play -r` starts a new Play".to_string(),
             ),
         };
-        let cause = overload().unwrap_or_else(|| cause.to_string());
+        let cause = overload().map_or_else(
+            || cause.to_string(),
+            |load| format!("{cause}, or it only waits for a processor. {load}"),
+        );
         format!("{cause}. What was sent to it may still run. {next}")
     };
     format!(
