@@ -22,7 +22,7 @@
 - A library project becomes `ReplicatedStorage.NAME`, and `rbx build -o lib.rbxm` builds it alone.
 - References by `Rojo_Id` and `Rojo_Target_NAME` attributes work as in Rojo, and `syncbackRules` hold for a pull (`ignoreTrees`, `ignoreProperties`).
 
-- A Renium project is one place. Give each place of a repository its own folder with its own project file. Code they share stays outside: a path such as `../../shared` cannot be mapped, so link it with `rbx lka --source ../../shared --path ReplicatedStorage.Shared` and `rbx lk` ([links](links.md)).
+- A Renium project is one place. Give each place of a repository its own folder with its own project file. In a project that Rojo reads too, the tree can map code they share, as in `"$path": "../../shared"`: builds, pulls and Live Sync of each place read and write it there. A project of Renium's own links it with `rbx lka --source ../../shared --path ReplicatedStorage.Shared` and `rbx lk` ([links](links.md)).
 - A symlink in a mapped folder is not followed: replace it with such a link, or list it in `globIgnorePaths`. pnpm writes real folders with `node-linker=hoisted` in `.npmrc`.
 - `emitLegacyScripts: false` counts as `"exportNaming": { "serverRunContext": "Server" }`: `.server` and `.client` files are then `Script`s with that RunContext.
 - Where the tree maps `src` itself to an instance, scripts of the other services go into `services/SERVICE` (`sourceRoot`).

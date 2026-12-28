@@ -1340,7 +1340,11 @@ fn a_pull_into_a_folder_further_up_writes_nowhere_else() {
     assert_eq!(read("games/places/near/N.luau"), "return 'n2'\n");
     assert_eq!(read("shared/Kit/init.luau"), "return 'kit2'\n");
     assert_eq!(read("shared/Kit/Part.luau"), "return 'part'\n");
-    fx.json(&["undo", "-r", &root]).ok();
+    let listed = fx.json(&["rev", "--project-root", &root, "--list", "--limit", "1"]);
+    let id = listed.ok()["entries"][0]["id"].clone();
+    let id = id.as_str().unwrap();
+    fx.json(&["rev", "--project-root", &root, "--sync", id])
+        .ok();
     assert_eq!(read("games/places/lobby/src/A.luau"), "return 'a'\n");
     assert_eq!(read("games/places/near/N.luau"), "return 'n'\n");
     assert_eq!(read("shared/Kit/init.luau"), "return 'kit'\n");
