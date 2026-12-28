@@ -767,10 +767,17 @@ impl Memory {
     fn children(&self, parents: &[(u64, u64)]) -> Result<Vec<Vec<(u64, u64)>>> {
         const PIECE: usize = 512 * 1024;
         let held = parents.iter().map(|(at, _)| (at + self.place.children, 8));
-        let vectors = self.read_each(&held.collect::<Vec<_>>())?;
-        let vectors = vectors.iter().map(|at| (read_u64(at, 0).unwrap(), 24));
+        let held = self.read_each(&held.collect::<Vec<_>>())?;
+        // An instance that never had a child has no vector.
+        let present = held.iter().map(|at| read_u64(at, 0).filter(|at| *at != 0));
+        let vectors = present.clone().flatten().map(|at| (at, 24));
+        let mut vectors = self.read_each(&vectors.collect::<Vec<_>>())?.into_iter();
         let mut spans = Vec::with_capacity(parents.len());
-        for vector in self.read_each(&vectors.collect::<Vec<_>>())? {
+        for present in present {
+            let Some(vector) = present.and_then(|_| vectors.next()) else {
+                spans.push((0, 0));
+                continue;
+            };
             let [begin, end, capacity] = [0, 8, 16].map(|at| read_u64(&vector, at).unwrap());
             let size = end
                 .checked_sub(begin)
