@@ -45,7 +45,6 @@
 #include <utility>
 #include <vector>
 #include "renium_code_patch_macos.h"
-#include "renium_mesh_wait_macos.h"
 #include "renium_studio_history.h"
 #include "renium_studio_terrain.h"
 #include "renium_task_context_macos.h"
@@ -2394,7 +2393,7 @@ static bool HandleClient(int client)
         else if (request.reserved == 3)
         {
             if (ReniumFindPanels()) response.status = 0;
-            else SetError(response, "Studio's panels are not where its lookup found them");
+            else SetError(response, "Studio's calls are not where its lookup found them");
         }
         else if (request.reserved == 2 ? ReniumSignInKept() : request.reserved == 1 ? ReniumLaunchGuardInstalled() : ReniumArmLaunchGuard())
             response.status = 0;
@@ -2517,31 +2516,6 @@ static bool HandleClient(int client)
             SetError(response, problem);
         else
             response.status = 0;
-        WriteExact(client, &response, sizeof(response));
-        return false;
-    }
-    if (request.command == 11)
-    {
-        // The path holds from where to where the function goes that does a test's tasks.
-        std::intptr_t slide = 0;
-        const auto header = MainStudioImage(slide);
-        std::uintptr_t call = 0;
-        std::string error;
-        std::uint64_t ends[2]{};
-        if (request.titleLength != 0 || request.reserved != 0 || path.size() != sizeof(ends) || !header)
-            SetError(response, "invalid mesh request");
-        else if (!ResolveImageText(header, slide, request, request.executeRva, call, error))
-            SetError(response, error);
-        else
-        {
-            std::memcpy(ends, path.data(), sizeof(ends));
-            const auto image = reinterpret_cast<const char*>(call - request.executeRva);
-            if (renium_mesh_wait::install(header, call, call - request.executeRva + request.factoryRva,
-                    {image + ends[0], image + ends[1]}, error))
-                response.status = 0;
-            else
-                SetError(response, error);
-        }
         WriteExact(client, &response, sizeof(response));
         return false;
     }

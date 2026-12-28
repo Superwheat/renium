@@ -1077,8 +1077,8 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                 command.args(["-O2", "-std=c++20", "-pthread"]);
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                     command.args(macos_arch_flags());
-                    command.args(["-framework", "AppKit", "-framework", "QuartzCore"]);
-                    command.arg("-Wl,-headerpad,0x200");
+                    command.args(["-ObjC++", "-framework", "AppKit"]);
+                    command.args(["-framework", "QuartzCore", "-Wl,-headerpad,0x200"]);
                 }
                 command.arg(source).arg("-o").arg(&output);
             }

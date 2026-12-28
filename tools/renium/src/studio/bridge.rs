@@ -913,15 +913,6 @@ impl NativeConnectionPreparation {
         });
         #[cfg(windows)]
         crate::studio::shader_cache_windows::keep_small(pid);
-        #[cfg(target_os = "macos")]
-        thread::spawn(move || {
-            if let Err(error) = crate::studio::native::serializer::end_mesh_waits(pid) {
-                crate::app::output::log_global(
-                    4,
-                    format_args!("[renium] Studio's wait for a mesh: {error:#}"),
-                );
-            }
-        });
         let runtime = &connection.bridge_info.runtime_id;
         if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
             crate::studio::automation::test_processes::end_with_its_edit(pid);
@@ -943,7 +934,7 @@ impl NativeConnectionPreparation {
                 if let Err(error) = crate::studio::native::serializer::find_panels(pid) {
                     crate::app::output::log_global(
                         4,
-                        format_args!("[renium] Studio's panels: {error:#}"),
+                        format_args!("[renium] Studio's own calls: {error:#}"),
                     );
                 }
             });

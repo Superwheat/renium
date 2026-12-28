@@ -7,9 +7,8 @@
 #define STUDIO __declspec(noinline)
 static bool holdsForeground() { return false; }
 #elif defined(__APPLE__) && defined(__aarch64__)
-#include <mach-o/dyld.h>
-
 #include "../renium_mesh_wait_macos.h"
+extern "C" bool ReniumStudioIsActive() { return false; }
 #define STUDIO __attribute__((optnone, noinline))
 #endif
 
@@ -146,24 +145,31 @@ static void change()
     std::filesystem::remove_all(renium_panels::placesFile(image).parent_path().parent_path());
 }
 #else
-static std::uintptr_t callIn(const void* function, const void* called)
+static void leavePlaces(const renium_panels::Program& studio)
 {
-    auto at = reinterpret_cast<std::uintptr_t>(function);
-    while (*reinterpret_cast<const std::uint32_t*>(at) != callOf(at, reinterpret_cast<std::uintptr_t>(called)))
-        at += 4;
-    return at;
+    std::filesystem::create_directories(renium_panels::placesFile(studio).parent_path());
+    std::ofstream text(renium_panels::placesFile(studio));
+    text << std::hex << "track 1 2\n";
+    const auto fetches = reinterpret_cast<std::uintptr_t>(studioFetches), waits = reinterpret_cast<std::uintptr_t>(studioWaits);
+    for (auto at = studio.code; at < studio.codeEnd; at += 4)
+        if (renium_panels::isAsKnown(studio, {"fetch", at, fetches}))
+            text << "fetch " << at - studio.start << ' ' << fetches - studio.start << '\n';
+    const auto runs = reinterpret_cast<std::uintptr_t>(studioRunsTask);
+    auto end = runs;
+    while (!renium_panels::isAsKnown(studio, {"", end, waits}))
+        end += 4;
+    text << "tasks " << runs - studio.start << ' ' << end + 4 - studio.start << '\n';
 }
 
 static void change()
 {
-    const auto waits = reinterpret_cast<void*>(studioWaits), runs = reinterpret_cast<void*>(studioRunsTask);
-    const auto call = callIn(waits, reinterpret_cast<void*>(studioFetches));
-    const Range doesTasks{static_cast<const char*>(runs), reinterpret_cast<const char*>(callIn(runs, waits) + 4)};
-    const auto fetches = reinterpret_cast<std::uintptr_t>(studioFetches);
-    const auto* image = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
-    std::string error;
-    check(!install(image, call + 4, fetches, doesTasks, error) && !fetch, "another instruction was changed");
-    check(install(image, call, fetches, doesTasks, error) && install(image, call, fetches, doesTasks, error), error.c_str());
+    char home[] = "/tmp/renium-mesh-wait-XXXXXX";
+    check(mkdtemp(home), "no folder for the test");
+    setenv("HOME", home, 1);
+    check(!install() && !fetch, "calls were changed without a file");
+    leavePlaces(renium_panels::program(0));
+    check(install() && fetch, "the calls of the file were not found");
+    std::filesystem::remove_all(home);
 }
 #endif
 

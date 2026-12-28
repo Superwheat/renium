@@ -84,7 +84,7 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
     let id = image.uuid.map(|byte| format!("{byte:02x}")).concat();
     let path = crate::app::update::user_data_dir()?.join(format!("panels-{id}.txt"));
     let rva = |address| address - image.base;
-    let found = [build.panels(), build.settings_wait().map(|call| vec![call])];
+    let found = [build.panels(), build.mesh_wait(), build.settings_wait()];
     let text = found
         .iter()
         .flatten()
@@ -267,6 +267,16 @@ fn takes(image: &Image, function: u64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_task_of_a_test_does_not_wait_for_good_for_a_mesh() {
+        assert!(
+            std::process::Command::new(concat!(env!("OUT_DIR"), "/renium-mesh-wait-test"))
+                .status()
+                .expect("run macOS mesh wait test")
+                .success()
+        );
+    }
+
     use super::super::super::arm64_flow::assembly::{load as load_word, *};
     use super::super::image::sample::{DATA, Sample};
     use super::*;

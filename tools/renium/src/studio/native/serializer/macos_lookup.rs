@@ -33,8 +33,8 @@ pub(super) struct Build {
     observation: Found<Observation>,
     panels: Found<Vec<panels::Call>>,
     text: Found<Text>,
-    mesh_wait: Found<MeshWait>,
-    settings_wait: Found<panels::Call>,
+    mesh_wait: Found<Vec<panels::Call>>,
+    settings_wait: Found<Vec<panels::Call>>,
     members: OnceLock<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
 }
@@ -189,8 +189,10 @@ impl Build {
     pub fn stream_writer(&self) -> Result<u64> {
         kept(&self.stream_writer, || stream_writer(&self.image))
     }
-    pub fn mesh_wait(&self) -> Result<MeshWait> {
-        kept(&self.mesh_wait, || mesh_wait(&self.image))
+    pub fn mesh_wait(&self) -> Result<Vec<panels::Call>> {
+        kept(&self.mesh_wait, || {
+            mesh_wait(&self.image).map(|found| found.into())
+        })
     }
     pub fn observation(&self) -> Result<Observation> {
         kept(&self.observation, || observation(self))
@@ -198,9 +200,9 @@ impl Build {
     pub fn panels(&self) -> Result<Vec<panels::Call>> {
         kept(&self.panels, || panels::calls(&self.image))
     }
-    pub fn settings_wait(&self) -> Result<panels::Call> {
+    pub fn settings_wait(&self) -> Result<Vec<panels::Call>> {
         kept(&self.settings_wait, || {
-            settings_wait::settings_wait(&self.image)
+            settings_wait::settings_wait(&self.image).map(|call| vec![call])
         })
     }
 
@@ -315,10 +317,13 @@ impl Build {
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())
             }
-            NativeOperation::TestPanels | NativeOperation::SettingsWait => {
+            NativeOperation::TestPanels
+            | NativeOperation::MeshWait
+            | NativeOperation::SettingsWait => {
                 let calls = match operation {
                     NativeOperation::TestPanels => self.panels()?,
-                    _ => vec![self.settings_wait()?],
+                    NativeOperation::MeshWait => self.mesh_wait()?,
+                    _ => self.settings_wait()?,
                 };
                 let calls = calls.iter().map(|call| {
                     json!({"name": call.what, "callRva": rva(call.at), "functionRva": rva(call.function)})
@@ -1118,18 +1123,11 @@ fn playback(build: &Build) -> Result<u64> {
     )
 }
 
-/// The call by which Studio waits for a mesh until it is loaded, the function it
-/// calls, and from where to where the function goes that does a data model's
-/// tasks one by one. A mesh that a game made comes with such a task, so a wait
-/// for it inside another one never ends.
-#[derive(Clone, Debug)]
-pub(super) struct MeshWait {
-    pub call: u64,
-    pub fetch: u64,
-    pub tasks: [u64; 2],
-}
-
-fn mesh_wait(image: &Image) -> Result<MeshWait> {
+/// The call by which Studio waits for a mesh until it is loaded, and, as
+/// `tasks`, from where to where the function goes that does a data model's tasks
+/// one by one. A mesh that a game made comes with such a task, so a wait for it
+/// inside another one never ends.
+fn mesh_wait(image: &Image) -> Result<[panels::Call; 2]> {
     let user = |text, what| {
         let uses = image.references(&image.strings(text)).into_iter();
         one(uses.filter_map(|(at, _)| image.containing(at)), what)
@@ -1140,11 +1138,11 @@ fn mesh_wait(image: &Image) -> Result<MeshWait> {
         .filter(|(function, call, _)| waits(image, *function, *call));
     let call = one(waits.map(|(_, call, _)| call), "The wait for a mesh")?;
     let code = Source::function(image, tasks).context("Studio's tasks have no function")?;
-    Ok(MeshWait {
-        call,
-        fetch,
-        tasks: [tasks, tasks + code.len() as u64],
-    })
+    let place = |what, at, function| panels::Call { what, at, function };
+    Ok([
+        place("fetch", call, fetch),
+        place("tasks", tasks, tasks + code.len() as u64),
+    ])
 }
 
 /// Whether a function goes on with this fetch for as long as nothing is there,
@@ -1738,8 +1736,10 @@ mod tests {
             let found = mesh_wait(&sample.image());
             assert_eq!(found.is_ok(), waits, "{form}");
             if let Ok(found) = found {
-                assert_eq!((found.call, found.fetch), (wait + 16, fetch));
-                assert_eq!(found.tasks, [tasks, tasks + 0x100]);
+                assert_eq!(
+                    found.map(|place| (place.at, place.function)),
+                    [(wait + 16, fetch), (tasks, tasks + 0x100)]
+                );
             }
         }
     }
