@@ -6167,7 +6167,7 @@ pub(crate) fn positions_named<'v>(values: impl Iterator<Item = &'v Value>) -> Ve
     named
 }
 
-fn holds_reference(value: &Value) -> bool {
+pub(crate) fn holds_reference(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(holds_reference),
         Value::Object(object) => {

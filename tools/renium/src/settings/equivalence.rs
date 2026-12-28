@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,13 +14,13 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::EXTERNAL_SOURCE_MARKER;
-use super::bytecode::blocks::bulk_diff::unlike_pairs;
+use super::bytecode::blocks::bulk_diff::{Unlike, unlike_pairs};
 use super::bytecode::blocks::{BlockStore, reads_in_blocks};
 use super::bytecode::property_edit::names_an_instance_by_id;
 use super::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
-    encode_settings_bytecode_over, for_each_reference, is_known_default_property_value,
-    is_reference_object,
+    encode_settings_bytecode_over, for_each_reference, holds_reference,
+    is_known_default_property_value, is_reference_object,
 };
 #[cfg(test)]
 use super::bytecode::{encode_settings_bytecode, encode_settings_bytecode_with_dense_references};
@@ -28,8 +29,8 @@ use crate::app::timing::verbose_timing_logs;
 use crate::rbx::decode::{nonfinite_float_from_json, rbx_variant_to_settings_json};
 use crate::rbx::encode::{
     content_uri_conflict, document_instance_path, json_to_rbx_color3, json_to_rbx_property_variant,
-    modern_content_uri_alias, rbx_logical_property_name, rbx_model_property_descriptor,
-    rbx_property_descriptor, strip_enum_prefix,
+    modern_content_uri_alias, other_content_uri_name, rbx_logical_property_name,
+    rbx_model_property_descriptor, rbx_property_descriptor, strip_enum_prefix,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
 use crate::roblox::services::values_of_new_service;
@@ -2718,9 +2719,10 @@ pub(crate) fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Resu
 
 /// Whether namesakes paired `by_order` are one another's counterparts, with
 /// all they hold: each of `observed` has what `reference` says of it. Values
-/// it has beside that are what Studio fills in and tell none apart. One of
-/// the namesakes may have others, as an edited one does. What names one of
-/// them elsewhere names the same in both.
+/// it has beside that are what Studio fills in, those it lacks what Studio
+/// leaves out, and neither tells any apart. One of the namesakes may have
+/// others, as an edited one does. What names one of them elsewhere names the
+/// same in both.
 fn order_holds(
     [reference, observed]: [&BareCopy<'_>; 2],
     places: &[Option<usize>],
@@ -2738,6 +2740,10 @@ fn order_holds(
     };
     let stores = (&reference.store, &observed.store);
     let unlike = unlike_pairs(stores, (instances[0], instances[1]), places, &unsure)?;
+    let namesakes = Namesakes::of(instances[1], by_order);
+    if !namesakes.lack_what_none_has_beside(&unlike) {
+        return Ok(false);
+    }
     if unlike.rows.is_empty() {
         return Ok(true);
     }
@@ -2786,7 +2792,7 @@ fn order_holds(
             return Ok(false);
         };
         apart.extend(read);
-        if !one_at_most_differs(instances[1], by_order, (&apart, &unlike.more)) {
+        if !namesakes.one_at_most_differs(&apart, &unlike) {
             return Ok(false);
         }
     }
@@ -2855,11 +2861,13 @@ fn under_namesakes(
 /// An observed instance beside its counterpart.
 struct Beside {
     row: usize,
-    /// Whether it has all its counterpart holds.
+    /// Whether what both hold is the same, and names the same instances.
     holds: bool,
     /// The names of what it has beside that, or else of what the counterpart
     /// holds.
     names: Vec<String>,
+    /// The names of what both hold another way.
+    changed: Vec<String>,
 }
 
 impl Beside {
@@ -2869,7 +2877,22 @@ impl Beside {
         mut observed: SettingsBytecodeInstance,
         ids: PairedStoreIds<'_>,
     ) -> Self {
-        let mut names = Vec::new();
+        let left_out = |(name, value): (&String, &Value)| {
+            !observed.properties.contains_key(name)
+                && !holds_reference(value)
+                && !names_an_instance_by_id(value)
+                && other_content_uri_name(&reference.class_name, name).is_none()
+        };
+        let mut reference = Cow::Borrowed(reference);
+        if reference.properties.iter().any(left_out) {
+            let held = reference.properties.iter();
+            let held = held.filter(|(name, value)| !left_out((name, value)));
+            let held = held.map(|(name, value)| (name.clone(), value.clone()));
+            let mut kept = reference.bare();
+            (kept.properties, kept.attributes) = (held.collect(), reference.attributes.clone());
+            reference = Cow::Owned(kept);
+        }
+        let (mut names, mut changed) = (Vec::new(), Vec::new());
         for (held, own) in [
             (&reference.properties, &mut observed.properties),
             (&reference.attributes, &mut observed.attributes),
@@ -2883,65 +2906,119 @@ impl Beside {
             });
         }
         let holds = reference.class_name == "PackageLink"
-            || values_equal_with_ids(reference, &observed, ids);
+            || values_equal_with_ids(&reference, &observed, ids);
         if !holds {
             let held = reference.properties.keys();
             names = held.chain(reference.attributes.keys()).cloned().collect();
+            let both = (observed.properties.iter()).filter(|(name, value)| {
+                (reference.properties.get(*name)).is_some_and(|held| held != *value)
+            });
+            changed = both.map(|(name, _)| name.clone()).collect();
         }
-        Self { row, holds, names }
+        Self {
+            row,
+            holds,
+            names,
+            changed,
+        }
     }
 }
 
-/// Whether of the namesakes under one parent that were paired `by_order` one
-/// at most differs from its counterpart (`apart`), and no other of them has
-/// beside its own what that one's counterpart holds: with it, the two could
-/// have changed places. `more` are names of values only the observed hold,
-/// each with the rows that do.
-fn one_at_most_differs(
-    observed: &[SettingsBytecodeInstance],
-    by_order: &[(usize, ByOrder)],
-    (apart, more): (&[Beside], &[(String, Vec<usize>)]),
-) -> bool {
-    if apart.iter().all(|beside| beside.holds) {
-        return true;
+/// The observed instances taken `by_order` among those of one name under one
+/// parent.
+struct Namesakes<'a> {
+    observed: &'a [SettingsBytecodeInstance],
+    taken: Vec<bool>,
+}
+
+impl<'a> Namesakes<'a> {
+    fn of(observed: &'a [SettingsBytecodeInstance], by_order: &[(usize, ByOrder)]) -> Self {
+        let mut taken = vec![false; observed.len()];
+        for (row, _) in by_order {
+            taken[*row] = true;
+        }
+        Self { observed, taken }
     }
-    let mut namesake = vec![false; observed.len()];
-    for (row, _) in by_order {
-        namesake[*row] = true;
+
+    /// Those that the instance at `row` is or stands under.
+    fn above(&self, row: usize) -> impl Iterator<Item = usize> {
+        std::iter::successors(Some(row), |row| self.observed[*row].parent_index)
+            .filter(|row| self.taken[*row])
     }
-    let above = |row: usize| {
-        std::iter::successors(Some(row), |row| observed[*row].parent_index)
-            .filter(|row| namesake[*row])
-    };
-    let key = |row: usize| {
-        let instance = &observed[row];
+
+    fn key(&self, row: usize) -> IdentityGroupKey<'a> {
+        let instance = &self.observed[row];
         (
             instance.parent_index,
             &*instance.name,
             &*instance.class_name,
         )
-    };
-    let mut differing = AHashMap::<IdentityGroupKey<'_>, (usize, AHashSet<&str>)>::new();
-    for beside in apart.iter().filter(|beside| !beside.holds) {
-        for namesake in above(beside.row) {
-            let (one, names) =
-                (differing.entry(key(namesake))).or_insert_with(|| (namesake, AHashSet::new()));
-            if *one != namesake {
-                return false;
-            }
-            names.extend(beside.names.iter().map(String::as_str));
-        }
     }
-    let tells_none = |row: usize, name: &str| {
-        above(row).all(|namesake| {
-            let group = differing.get(&key(namesake));
-            group.is_none_or(|(one, names)| *one == namesake || !names.contains(name))
+
+    /// Whether none has beside its own what another lacks: with it, the two
+    /// could have changed places.
+    fn lack_what_none_has_beside(&self, unlike: &Unlike) -> bool {
+        let lacked = unlike.less.iter().map(|(name, _)| name);
+        let lacked = lacked.collect::<AHashSet<_>>();
+        let mut having = AHashMap::<(IdentityGroupKey<'_>, &str), (usize, bool)>::new();
+        for (row, name) in each_row(&unlike.more).filter(|(_, name)| lacked.contains(name)) {
+            for one in self.above(row) {
+                let (first, several) =
+                    (having.entry((self.key(one), name))).or_insert((one, false));
+                *several |= *first != one;
+            }
+        }
+        each_row(&unlike.less).all(|(row, name)| {
+            self.above(row).all(|one| {
+                let having = having.get(&(self.key(one), name.as_str()));
+                having.is_none_or(|(first, several)| *first == one && !several)
+            })
         })
-    };
-    let held = apart.iter().filter(|beside| beside.holds);
-    held.flat_map(|beside| beside.names.iter().map(|name| (beside.row, name)))
-        .chain((more.iter()).flat_map(|(name, rows)| rows.iter().map(move |row| (*row, name))))
-        .all(|(row, name)| tells_none(row, name))
+    }
+
+    /// Whether of those of one name one at most differs from its counterpart
+    /// (`apart`), and no other has beside its own what that one's counterpart
+    /// holds, or lacks what that one holds another way: with it, the two could
+    /// have changed places.
+    fn one_at_most_differs(&self, apart: &[Beside], unlike: &Unlike) -> bool {
+        if apart.iter().all(|beside| beside.holds) {
+            return true;
+        }
+        let mut differing = AHashMap::<IdentityGroupKey<'_>, (usize, [AHashSet<&str>; 2])>::new();
+        for beside in apart.iter().filter(|beside| !beside.holds) {
+            for namesake in self.above(beside.row) {
+                let (one, names) = (differing.entry(self.key(namesake)))
+                    .or_insert_with(|| (namesake, Default::default()));
+                if *one != namesake {
+                    return false;
+                }
+                for (all, names) in names.iter_mut().zip([&beside.names, &beside.changed]) {
+                    all.extend(names.iter().map(String::as_str));
+                }
+            }
+        }
+        let tells_none = |of: usize| {
+            let differing = &differing;
+            move |(row, name): (usize, &String)| {
+                self.above(row).all(|namesake| {
+                    let group = differing.get(&self.key(namesake));
+                    group.is_none_or(|(one, names)| {
+                        *one == namesake || !names[of].contains(name.as_str())
+                    })
+                })
+            }
+        };
+        let held = apart.iter().filter(|beside| beside.holds);
+        held.flat_map(|beside| beside.names.iter().map(|name| (beside.row, name)))
+            .chain(each_row(&unlike.more))
+            .all(tells_none(0))
+            && each_row(&unlike.less).all(tells_none(1))
+    }
+}
+
+/// Each row of `named` with its name.
+fn each_row(named: &[(String, Vec<usize>)]) -> impl Iterator<Item = (usize, &String)> {
+    (named.iter()).flat_map(|(name, rows)| rows.iter().map(move |row| (*row, name)))
 }
 
 /// What `canonicalize_instances` does to the properties of each class, kept
