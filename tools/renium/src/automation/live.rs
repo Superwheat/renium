@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use walkdir::WalkDir;
 
 use super::context as bound_context;
 use super::reconcile::{
@@ -41,7 +40,7 @@ use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, read_file_if_present, sha256_hex, unless_gone,
 };
-use crate::system::listing::{Kind, ListedOnce, Listing};
+use crate::system::listing::{Kind, ListedOnce, Listing, is_folder};
 use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, Waker, watch_error};
 
@@ -80,7 +79,7 @@ pub(super) fn log_live_timing(label: &str, started: Instant) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     directory: bool,
-    /// A symbolic link, which stands for no more than where it leads to.
+    /// A symbolic link that is not followed.
     link: bool,
     length: u64,
     hash: u64,
@@ -2312,7 +2311,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
     let metadata = unless_gone(fs::symlink_metadata(path))
         .with_context(|| format!("Failed to read {}", path.display()))?;
     // Reading a pipe would wait for its writer.
-    match metadata.and_then(|metadata| Kind::of(metadata.file_type())) {
+    match metadata.and_then(|metadata| Kind::at(path, metadata.file_type())) {
         Some(kind) => stamp_of(path, kind),
         None => Ok(None),
     }
@@ -2418,7 +2417,7 @@ fn capture_pending(
         for (descendant, _) in baseline.at_and_below(path) {
             captured.or_insert(descendant.clone(), None);
         }
-        if !path.is_dir() || path.is_symlink() {
+        if !is_folder(path) {
             continue;
         }
         for (below, kind) in standing_below(path)? {
@@ -2455,20 +2454,15 @@ fn directory_event_paths(
     let mut paths = BTreeSet::new();
     for path in &event.paths {
         let path = absolute(path.clone(), &project.root);
-        let folder = path.is_dir() && !path.is_symlink();
+        let folder = is_folder(&path);
         let directory = folder || baseline.get(&path).is_some_and(|stamp| stamp.directory);
         if structural && directory && relevant(project, &path) {
             paths.extend(baseline.at_and_below(&path).map(|(held, _)| held.clone()));
             if folder {
                 // A failure comes as an event of its own.
                 let _ = project.watcher.cover(&path);
-                for entry in WalkDir::new(&path)
-                    .into_iter()
-                    .filter_entry(|entry| !ignored_under(entry.path(), &path))
-                    .flatten()
-                {
-                    paths.insert(entry.into_path());
-                }
+                let below = standing_below(&path).unwrap_or_default();
+                paths.extend(below.into_iter().map(|(below, _)| below));
             }
         }
         paths.insert(path);

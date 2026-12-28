@@ -2936,7 +2936,20 @@ pub(crate) fn create_symlink(target: &Path, link: &Path, _directory: bool) -> Re
 #[cfg(windows)]
 pub(crate) fn create_symlink(target: &Path, link: &Path, directory: bool) -> Result<()> {
     if directory {
-        std::os::windows::fs::symlink_dir(target, link)
+        // Windows may keep symbolic links to administrators. A junction, which
+        // pnpm makes there too, is for everybody.
+        std::os::windows::fs::symlink_dir(target, link).or_else(|error| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let real = link.parent().unwrap_or(link).join(target);
+            let [link, real] = [link, &real].map(|path| path.to_string_lossy().replace('/', "\\"));
+            let made = std::process::Command::new("cmd")
+                .raw_arg(format!("/D /C mklink /J \"{link}\" \"{real}\""))
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let is_made = made.is_ok_and(|made| made.status.success());
+            is_made.then_some(()).ok_or(error)
+        })
     } else {
         std::os::windows::fs::symlink_file(target, link)
     }

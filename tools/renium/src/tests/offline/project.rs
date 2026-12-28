@@ -1030,6 +1030,104 @@ const SHARED_WITH_ROJO: &str = r##"{
 }
 "##;
 
+/// As pnpm lays packages out: what is behind a link is the project's, and
+/// what removes the package takes the link alone.
+#[test]
+fn a_linked_package_is_read_and_removed_as_a_link() {
+    let fx = empty_folder("linked-package");
+    let project = r#"{"name": "g", "tree": {"$className": "DataModel",
+  "ReplicatedStorage": {"rbxts": {"$path": "node_modules/@rbxts"}}}}"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", project),
+            ("node_modules/.pnpm/kit@1/kit/init.luau", "return 'kit'\n"),
+            ("node_modules/.pnpm/kit@1/kit/README.md", "kit"),
+            ("node_modules/@rbxts/Own.luau", "return 'own'\n"),
+        ],
+    );
+    let link = fx.root.join("node_modules/@rbxts/kit");
+    let real = fx.root.join("node_modules/.pnpm/kit@1/kit");
+    crate::automation::reconcile::create_symlink(&real, &link, true).unwrap();
+    let root = fx.path("");
+    fx.json(&["init", &root]).ok();
+    let kit = || built_instance(&fx, "kit", "Source")["path"].clone();
+    let there = json!(["ReplicatedStorage", "rbxts", "kit"]);
+    assert_eq!(kit(), there);
+    let undo = |id: &str| {
+        let undone = fx
+            .json(&["rev", "--project-root", &root, "--sync", id])
+            .ok();
+        undone["undo"]
+            .as_str()
+            .unwrap()
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    fx.json(&["rm", "ReplicatedStorage.rbxts.kit", "-r", &root])
+        .ok();
+    assert!(!link.is_symlink());
+    let real = real.join("init.luau");
+    assert_eq!(fs::read_to_string(&real).unwrap(), "return 'kit'\n");
+    let redo = undo("latest");
+    assert!(link.is_symlink());
+    assert_eq!(kit(), there);
+    undo(&redo);
+    assert!(!link.is_symlink() && real.is_file());
+}
+
+/// A library whose own project maps a folder with an init script: another edit
+/// leaves the script there, and a file that comes changes nothing else.
+#[test]
+fn an_init_script_of_a_library_stays_in_its_folder() {
+    for started in [false, true] {
+        library_edits(started);
+    }
+}
+
+/// Edits beside a library, in a project that `rbx init` `started` or not.
+fn library_edits(started: bool) {
+    let fx = empty_folder("library-init");
+    let project = r#"{"name": "g", "tree": {"$className": "DataModel",
+  "ReplicatedStorage": {"libs": {"$path": "libs"}}}}"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", project),
+            (
+                "libs/kit/default.project.json",
+                r#"{"name": "kit", "tree": {"$path": "out"}}"#,
+            ),
+            ("libs/kit/out/init.luau", "return 'kit'\n"),
+            (
+                "libs/kit/out/init.meta.json",
+                r#"{"attributes": {"Kept": true}}"#,
+            ),
+        ],
+    );
+    let root = fx.path("");
+    if started {
+        fx.json(&["init", &root]).ok();
+    }
+    let new = ["cr", "ReplicatedStorage.libs", "-n", "New", "-c", "Folder"];
+    let gone = ["rm", "ReplicatedStorage.libs.New"];
+    for edit in [&new[..], &gone, &new] {
+        fx.json(&[edit, &["-r", &root]].concat()).ok();
+        assert!(fx.root.join("libs/kit/out/init.luau").is_file());
+        assert!(fx.root.join("libs/kit/out/init.meta.json").is_file());
+    }
+    if !started {
+        return;
+    }
+    let class = |name: &str| built_instance(&fx, name, "Source")["className"].clone();
+    assert_eq!(class("kit"), "ModuleScript");
+    write_files(&fx, &[("libs/kit/out/More.luau", "return 1\n")]);
+    assert_eq!(class("More"), "ModuleScript");
+    assert_eq!(class("kit"), "ModuleScript");
+}
+
 /// What a mapped folder holds comes back from a place as Rojo built it, and a
 /// library in it with a project of its own gets no file of Renium's.
 #[test]

@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::app::timing::current_millis;
 use crate::daemon::is_process_alive;
 use crate::system::LockRecover;
+use crate::system::listing::Kind;
 
 pub(crate) const SERVICE_SETTINGS_FILE_NAME: &str = "__roblox_sync_settings.renium";
 
@@ -676,11 +677,22 @@ pub(crate) fn publish_temp(temp_path: &Path, path: &Path) -> Result<()> {
 }
 
 fn publish_temp_with_permissions(temp_path: &Path, path: &Path, was_readonly: bool) -> Result<()> {
-    let replaced = replace_file(temp_path, path, was_readonly);
+    let replaced = replace_file(temp_path, &written_place(path), was_readonly);
     if replaced.is_err() {
         let _ = fs::remove_file(temp_path);
     }
     replaced.with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Where a file goes that is to stand at `path`: a link to a file of the
+/// project stays one.
+pub(crate) fn written_place(path: &Path) -> Cow<'_, Path> {
+    let entry = fs::symlink_metadata(path).ok();
+    let is_through = entry.is_some_and(|entry| {
+        entry.is_symlink() && Kind::at(path, entry.file_type()) == Some(Kind::File)
+    });
+    let real = is_through.then(|| canonical_path(path).ok()).flatten();
+    real.map_or(Cow::Borrowed(path), Cow::Owned)
 }
 
 /// Puts the file `from` in the place of `path`, or leaves both as they are.
@@ -1159,16 +1171,6 @@ pub(crate) fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{:016x}", fnv1a(bytes))
 }
 
-/// Why a folder of scripts is not read that holds the symlink `link`.
-pub(crate) fn symlink_refusal(link: &Path) -> anyhow::Error {
-    let real = canonical_path(link).unwrap_or_else(|_| link.to_path_buf());
-    anyhow::anyhow!(
-        "{} is a symlink, which a sync does not follow. Remove it, then `rbx lka --source {} --path SERVICE.NAME` and `rbx lk` keep a copy in the project",
-        link.display(),
-        strip_extended_prefix(real).display(),
-    )
-}
-
 pub(crate) fn absolutize_under(root: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -1310,7 +1312,7 @@ pub(crate) fn ensure_existing_ancestor_inside(
         return Ok(());
     }
 
-    let root =
+    let real_root =
         canonical_path(root).with_context(|| format!("Failed to resolve {}", root.display()))?;
     let mut ancestor = target;
     while fs::symlink_metadata(ancestor).is_err() {
@@ -1320,7 +1322,14 @@ pub(crate) fn ensure_existing_ancestor_inside(
     }
     let ancestor = canonical_path(ancestor)
         .with_context(|| format!("Failed to resolve {}", ancestor.display()))?;
-    if ancestor != root && !ancestor.starts_with(&root) {
+    let crosses_link = || {
+        let mut inside = target.ancestors().take_while(|at| *at != root);
+        inside.any(|at| {
+            let entry = fs::symlink_metadata(at).ok();
+            entry.and_then(|entry| Kind::at(at, entry.file_type())) == Some(Kind::Link)
+        })
+    };
+    if !ancestor.starts_with(&real_root) && crosses_link() {
         bail!(
             "{label} resolves outside {} through an existing symlink or junction: {}",
             root.display(),
