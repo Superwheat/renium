@@ -25,6 +25,10 @@ local function closeScriptDocument(document: any): (boolean, any)
 	return true, nil
 end
 
+function BridgeScriptDocuments.isOpen(instance: Instance): boolean
+	return findScriptDocument(instance) ~= nil
+end
+
 function BridgeScriptDocuments.close(instance: Instance)
 	local document = findScriptDocument(instance)
 	if document then

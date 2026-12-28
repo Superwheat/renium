@@ -1038,7 +1038,8 @@ fn a_place_comes_back_into_folders_that_a_rojo_project_maps() {
     let project = r#"{"name": "coins", "tree": {
   "$className": "DataModel",
   "ReplicatedStorage": {"Shared": {"$path": "src/shared"}},
-  "StarterGui": {"Gui": {"$path": "src/gui"}}
+  "StarterGui": {"Gui": {"$path": "src/gui"}},
+  "Lighting": {"$properties": {"ClockTime": 9}}
 }}"#;
     write_files(
         &fx,
@@ -1084,6 +1085,7 @@ fn a_place_comes_back_into_folders_that_a_rojo_project_maps() {
     let text = fs::read_to_string(&place).unwrap();
     let changed = text
         .replace(">Gold<", ">Coins<")
+        .replace(">09:00:00<", ">07:30:00<")
         .replace("return 1", "return 2")
         .replace("return 'inner'", "return 'other'");
     fs::write(&place, changed).unwrap();
@@ -1093,6 +1095,10 @@ fn a_place_comes_back_into_folders_that_a_rojo_project_maps() {
     assert_eq!(came.get("warnings"), None, "{came}");
     let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
     assert!(read("src/gui/Title.model.json").contains("Coins"));
+    assert!(read("default.project.json").contains(r#""ClockTime": 7.5"#));
+    let lighting = PathBuf::from(fx.path("instances/Lighting.renium"));
+    let lighting = SettingsBytecode::read_file(&lighting).unwrap();
+    assert_eq!(lighting.instances[0].properties.get("TimeOfDay"), None);
     assert_eq!(
         read("src/shared/Config.luau"),
         "return 2

@@ -437,6 +437,8 @@ struct Control {
     terrain_observer: Mutex<terrain::Observer>,
     /// When the extension of an editor last asked how the session stands.
     editor_looked: Mutex<Option<Instant>>,
+    /// While a thread opens scripts that Studio wants opened.
+    opens_scripts: AtomicBool,
     finished: Mutex<bool>,
     finished_event: Condvar,
 }
@@ -534,6 +536,7 @@ impl Control {
             studio_wait_error: Mutex::new(None),
             terrain_observer: Mutex::new(terrain::Observer::default()),
             editor_looked: Mutex::new(None),
+            opens_scripts: AtomicBool::new(false),
             finished: Mutex::new(false),
             finished_event: Condvar::new(),
         }
@@ -2812,11 +2815,7 @@ fn start_studio_event_waiter(
             while !control.stop.load(Ordering::Acquire) && bridge.alive.load(Ordering::Acquire) {
                 let event = match wait_for_studio_event(&context, &bridge, &control) {
                     Ok(state) => {
-                        if let Err(error) =
-                            scripts::open_wanted(&context, &bridge, &control, &state)
-                        {
-                            log_global(2, format_args!("[renium] script not opened: {error:#}"));
-                        }
+                        scripts::open_wanted(&context, &bridge, &control, &state);
                         StudioEvent::State(state)
                     }
                     Err(error) => StudioEvent::Error(error),

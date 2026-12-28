@@ -17,16 +17,46 @@ impl Control {
 
 /// Opens the scripts Studio wants opened in the program the system has for
 /// them, unless an editor with Renium's extension follows the session and
-/// takes them itself.
+/// takes them itself. A thread of its own does it: a program can take its time.
 pub(super) fn open_wanted(
     context: &BoundContext,
-    bridge: &BridgeServer,
-    control: &Control,
+    bridge: &Arc<BridgeServer>,
+    control: &Arc<Control>,
     state: &Value,
-) -> Result<()> {
-    if state["editorActionCount"].as_u64().unwrap_or(0) == 0 || control.has_editor() {
-        return Ok(());
+) {
+    if state["editorActionCount"].as_u64().unwrap_or(0) == 0
+        || control.has_editor()
+        || control.opens_scripts.swap(true, Ordering::AcqRel)
+    {
+        return;
     }
+    let (context, bridge, mine) = (context.clone(), Arc::clone(bridge), Arc::clone(control));
+    let opening = thread::Builder::new()
+        .name("renium-open-scripts".to_string())
+        .spawn(move || {
+            let _selection = bound_context::select_for_thread(&context);
+            loop {
+                let opened = open_each_wanted(&context, &bridge);
+                mine.opens_scripts.store(false, Ordering::Release);
+                match opened {
+                    // One wanted meanwhile saw this thread at work.
+                    Ok(true) if !mine.opens_scripts.swap(true, Ordering::AcqRel) => {}
+                    Ok(_) => return,
+                    Err(error) => {
+                        log_global(2, format_args!("[renium] scripts not opened: {error:#}"));
+                        return;
+                    }
+                }
+            }
+        });
+    if opening.is_err() {
+        control.opens_scripts.store(false, Ordering::Release);
+    }
+}
+
+/// Opens what Studio wants opened now and tells it which script opened, which
+/// it closes then, and why another did not. Whether there was any.
+fn open_each_wanted(context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
     let runtime_id = (context.runtime_id.as_deref()).context("Live Sync has no Studio runtime")?;
     let ask = |request: Value| {
         let limit = Some(Duration::from_secs(5));
@@ -37,32 +67,38 @@ pub(super) fn open_wanted(
         ensure_plugin_api_ok(&answer)?;
         Ok::<_, anyhow::Error>(answer)
     };
-    let mut wanted = ask(json!({ "start": false }))?["editorActions"].take();
+    let answer = ask(json!({ "start": false }))?;
+    let wanted = answer["editorActions"].as_array().into_iter().flatten();
     let wanted = wanted
-        .as_array_mut()
-        .map(std::mem::take)
-        .unwrap_or_default();
-    let (wanted, ids): (Vec<_>, Vec<_>) = (wanted.into_iter())
         .filter(|action| action["type"] == "revealScript")
-        .map(|action| (action.clone(), action["id"].clone()))
-        .unzip();
-    if ids.is_empty() {
-        return Ok(());
+        .collect::<Vec<_>>();
+    if wanted.is_empty() {
+        return Ok(false);
+    }
+    let map = config::load_project(Some(Path::new(&context.project)), None).and_then(|loaded| {
+        let map = build_project_sourcemap_with_loaded(&loaded.root, Some(&loaded))?;
+        Ok((loaded.root, map))
+    });
+    let (mut opened, mut failed) = (Vec::new(), Vec::new());
+    for action in wanted {
+        let result = match &map {
+            Ok((root, map)) => script_file(map, action)
+                .context("No file of the project holds it")
+                .and_then(|file| open_file(&root.join(file))),
+            Err(error) => Err(anyhow::anyhow!("The project cannot be read: {error:#}")),
+        };
+        match result {
+            Ok(()) => opened.push(&action["id"]),
+            Err(error) => {
+                failed.push(json!({ "id": action["id"], "error": format!("{error:#}") }));
+            }
+        }
     }
     ask(json!({
-        "start": false, "compact": true, "runtimeId": runtime_id, "ackEditorActions": ids,
+        "start": false, "compact": true, "runtimeId": runtime_id,
+        "ackEditorActions": opened, "failedEditorActions": failed,
     }))?;
-    let loaded = config::load_project(Some(Path::new(&context.project)), None)?;
-    let map = build_project_sourcemap_with_loaded(&loaded.root, Some(&loaded))?;
-    for action in &wanted {
-        let file = script_file(&map, action).with_context(|| {
-            let path = action["pathSegments"].as_array().into_iter().flatten();
-            let path = path.filter_map(Value::as_str).collect::<Vec<_>>().join(".");
-            format!("No file of the project holds {path}")
-        })?;
-        open_file(&loaded.root.join(file))?;
-    }
-    Ok(())
+    Ok(true)
 }
 
 /// The file of the script an action of the plugin names by its path.
@@ -84,8 +120,13 @@ fn open_file(file: &Path) -> Result<()> {
 
     let name = (file.as_os_str().encode_wide().chain([0])).collect::<Vec<_>>();
     let none = std::ptr::null();
-    // SAFETY: the name ends with a zero, and the rest may be left out.
+    // SAFETY: the name ends with a zero, and the rest may be left out. What
+    // opens files for the shell may need COM, which ends with this thread.
     let opened = unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
         let window = std::ptr::null_mut();
         ShellExecuteW(window, none, name.as_ptr(), none, none, SW_SHOWNORMAL)
     } as usize;
@@ -96,6 +137,11 @@ fn open_file(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How long a program may take to say that it does not open a file. Without a
+/// desktop's own opener, `xdg-open` runs until the editor is closed.
+#[cfg(not(windows))]
+const OPENER_FAILS_WITHIN: Duration = Duration::from_secs(2);
+
 #[cfg(not(windows))]
 fn open_file(file: &Path) -> Result<()> {
     let opener = if cfg!(target_os = "macos") {
@@ -103,14 +149,34 @@ fn open_file(file: &Path) -> Result<()> {
     } else {
         "xdg-open"
     };
-    let opened = (std::process::Command::new(opener).arg(file))
-        .stdin(std::process::Stdio::null())
-        .output()
+    open_with(opener, file)
+}
+
+#[cfg(not(windows))]
+fn open_with(opener: &str, file: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut opening = (std::process::Command::new(opener).arg(file))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
         .with_context(|| format!("{opener} did not start"))?;
-    if !opened.status.success() {
-        let said = String::from_utf8_lossy(&opened.stderr);
-        bail!("{opener} did not open {}: {}", file.display(), said.trim());
+    let started = Instant::now();
+    while started.elapsed() < OPENER_FAILS_WITHIN {
+        if let Some(ended) = opening.try_wait()? {
+            anyhow::ensure!(
+                ended.success(),
+                "{opener} found no program for {}",
+                file.display()
+            );
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
     }
+    thread::spawn(move || opening.wait());
     Ok(())
 }
 
@@ -141,5 +207,33 @@ mod tests {
         assert_eq!(at(2), Some("lib/src/init.luau"));
         assert_eq!(at(1), None);
         assert_eq!(at(3), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_editor_that_stays_open_holds_nobody_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = crate::tests::support::temp_dir("opener");
+        let file = folder.join("Main.luau");
+        let opener = |text: &str| {
+            let path = folder.join("opener.sh");
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh
+{text}
+"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let started = Instant::now();
+            let opened = open_with(path.to_str().unwrap(), &file);
+            (opened.is_ok(), started.elapsed() < Duration::from_secs(10))
+        };
+        assert_eq!(opener("sleep 20"), (true, true));
+        assert_eq!(opener("exit 0"), (true, true));
+        assert_eq!(opener("exit 3"), (false, true));
     }
 }
