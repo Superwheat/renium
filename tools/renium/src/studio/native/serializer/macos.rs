@@ -102,6 +102,9 @@ pub(super) fn probe_operation(
             probe_file(&process_executable_path(pid)?, operation)
         }
         NativeOperation::InstanceLimit => instance_limit(&process_executable_path(pid)?),
+        NativeOperation::Gamepad if crate::studio::headless::of(pid).is_some() => {
+            Ok(json!({"contract": "requests to headless Studio"}))
+        }
         _ => Err(unsupported(operation).into()),
     }
 }
@@ -243,6 +246,8 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
 mod film;
 #[path = "macos_fps.rs"]
 mod fps;
+#[path = "macos_gamepad.rs"]
+mod gamepad;
 #[path = "macos_image.rs"]
 mod image;
 #[path = "macos_lookup.rs"]
@@ -259,6 +264,11 @@ mod properties;
 mod undo_selection;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::FpsControl;
+pub(crate) use gamepad::{
+    connect_gamepad_session, disconnect_gamepad_runtimes, execute_gamepad_actions, live_gamepad,
+    open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
+    send_native_input, set_gamepad_connected, set_gamepad_slot,
+};
 pub(crate) use mesh_wait::end_mesh_waits;
 pub(crate) use pace::skip_waits;
 pub(crate) use panels::{find_panels, hold_panels};

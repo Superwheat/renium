@@ -1226,7 +1226,7 @@ do
 	result = input(click)
 	assert(
 		lines(result)
-			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, on a Mac only Escape in Studio's window|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
+			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, in a Studio with a window on a Mac only Escape there|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
 		lines(result)
 	)
 	readScreen({ watch = {} })
@@ -2018,7 +2018,7 @@ do
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", "Escape closes the menu")
 	engine.menuOpen = true
 	result = daemon({ { type = "click", path = "Hud.Backdrop" } })
-	assert(not result.ok and result.clickable == nil and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it, on a Mac", 1, true), result.error)
+	assert(not result.ok and result.clickable == nil and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it", 1, true), result.error)
 	result = daemon({ { type = "dismiss" }, (press("E")) })
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", result.error or played())
 	assert(result.keysObserved.E and table.concat(result.heldKeys, ",") == "E", "a key after the dismissed menu reaches the game")

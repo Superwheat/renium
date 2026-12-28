@@ -178,6 +178,15 @@ impl View {
         }
     }
 
+    /// Plays what a person does with keys, mouse and gamepad.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn play(&self, events: &[Value]) -> Result<()> {
+        let waits = events.iter().filter_map(|event| event["wait"].as_f64());
+        let limit = CAPTURE_LIMIT + Duration::from_secs_f64(waits.sum());
+        let input = json!({ "on": self.on, "events": events });
+        self.session.call("input", input, limit).map(drop)
+    }
+
     /// Whether a graphics card draws, and not the processor in its stead.
     pub(crate) fn has_graphics_card(&self) -> Result<bool> {
         let adapter = self.session.call("adapter", json!({}), CAPTURE_LIMIT)?;
