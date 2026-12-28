@@ -2543,6 +2543,11 @@ fn queue_path(
     pending.insert(path.to_path_buf()) || edited_after_failure
 }
 
+/// What Live Sync says in a project shared with Rojo that has no store left.
+const BEFORE_RENIUM: &str = "The project has no stores of Renium now, as a commit from before \
+    Renium. Scripts and what else Rojo reads are in sync. What only Studio has stays there and \
+    goes into no file until the stores are back or `rbx pl` writes them.";
+
 fn missing_stores(blocked: &PathMap<Option<FileStamp>>) -> impl Iterator<Item = &PathBuf> {
     (blocked.iter())
         .filter(|(path, attempted)| attempted.is_none() && is_store_path(path))
@@ -3785,8 +3790,18 @@ impl LiveLoop {
         let shown = (missing.iter())
             .map(|path| path.strip_prefix(&project.root).unwrap_or(path))
             .collect::<Vec<_>>();
-        self.control.status.lock_recover().missing_stores = (!shown.is_empty())
-            .then(|| format!("{}.", super::reconcile::missing_store_message(&shown)));
+        let none_left = (baseline.keys())
+            .filter(|path| is_store_path(path))
+            .all(|path| missing.contains(path));
+        let note = if shown.is_empty() {
+            None
+        } else if none_left && super::runtime::shares_with_rojo(&self.context) {
+            Some(BEFORE_RENIUM.to_string())
+        } else {
+            let message = super::reconcile::missing_store_message(&shown);
+            Some(format!("{message}."))
+        };
+        self.control.status.lock_recover().missing_stores = note;
         self.control.update_pending(&self.pending);
         self.missing = missing;
     }
