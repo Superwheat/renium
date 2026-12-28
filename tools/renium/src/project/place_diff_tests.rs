@@ -2,7 +2,7 @@ use super::*;
 use clap::Parser;
 use rbx_dom_weak::{
     InstanceBuilder,
-    types::{Attributes, CFrame, Matrix3, Vector3},
+    types::{Attributes, BinaryString, CFrame, Matrix3, Vector3},
 };
 
 #[test]
@@ -677,6 +677,62 @@ fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
 
 /// The answer in words names every difference on a line and prints the
 /// changed lines of scripts, so that nothing has to be asked again.
+
+/// Beside a project of scripts alone, the open place differs in what somebody
+/// changed there and not in what Studio makes itself.
+#[test]
+fn studio_beside_scripts_differs_in_what_was_changed_there() {
+    let services = crate::roblox::services::DEFAULT_SYNC_SERVICES
+        .map(str::to_string)
+        .into();
+    let mut args = args(&["--against", "Mine.rbxl"]);
+    args.words = true;
+    let sides = crate::project::place_diff_words::Sides {
+        before: "Studio",
+        after: "files",
+    };
+    let sheet = |rule: InstanceBuilder| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let service = InstanceBuilder::new("StarterGui").with_child(rule);
+        dom.insert(dom.root_ref(), service);
+        dom
+    };
+    let [rule, written] = [(); 2].map(|()| InstanceBuilder::new("StyleRule"));
+    let written = written.with_property("Properties", BinaryString::from(vec![0; 4]));
+    let result = compare(sheet(rule), sheet(written), &services, &args).unwrap();
+    assert_eq!(result["matches"], true, "{result}");
+    let words = |gravity: f32, brightness: f32| {
+        let view = CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity());
+        let camera = InstanceBuilder::new("Camera").with_property("CFrame", view);
+        let workspace = InstanceBuilder::new("Workspace")
+            .with_property("CurrentCamera", Variant::Ref(camera.referent()))
+            .with_property("Gravity", Variant::Float32(gravity))
+            .with_child(camera)
+            .with_child(InstanceBuilder::new("Terrain"));
+        let lighting = InstanceBuilder::new("Lighting")
+            .with_property("PrioritizeLightingQuality", Variant::Bool(true))
+            .with_property("Brightness", Variant::Float32(brightness));
+        let studio =
+            WeakDom::new(InstanceBuilder::new("DataModel").with_children([workspace, lighting]));
+        let scripts = InstanceBuilder::new("ServerScriptService");
+        let files = WeakDom::new(InstanceBuilder::new("DataModel").with_child(scripts));
+        let [studio, files] = [studio, files].map(|mut dom| {
+            crate::rbx::model::add_what_studio_adds(&mut dom, &services);
+            dom
+        });
+        let result = compare(studio, files, &services, &args).unwrap();
+        crate::project::place_diff_words::text(&result, &sides, None)
+    };
+    assert_eq!(words(196.2, 1.0), "Studio and files hold the same");
+    assert_eq!(
+        words(100.0, 3.0),
+        "- Studio  + files
+Lighting: Brightness 3 -> 1
+Workspace: Gravity 100 -> 196.2 (default)
+Everything else is the same"
+    );
+}
+
 #[test]
 fn differences_in_words_hold_the_changed_lines_and_values() {
     let script = |name: &str, source: &str| {

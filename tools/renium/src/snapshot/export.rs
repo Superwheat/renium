@@ -824,7 +824,10 @@ impl ExportProjectStage {
         };
         (found.into_iter())
             .filter(|(file, _)| sent.contains(file))
-            .map(|(_, unkept)| unkept)
+            .map(|(_, mut unkept)| {
+                unkept.described = true;
+                unkept
+            })
             .collect()
     }
 
@@ -857,6 +860,16 @@ impl ExportProjectStage {
         let unheld = self.unheld.lock_recover();
         let unsent = (unheld.iter()).filter(|it| it.kind == config::UnheldKind::Unsent);
         unsent.map(|unheld| unheld.path.clone()).collect()
+    }
+
+    /// The files mapped to where Studio has nothing, as `held` has them.
+    pub(crate) fn lacked_by(&self, held: &ProjectSnapshot) -> Vec<PathBuf> {
+        use config::UnheldKind::{Gone, Unsent};
+        let unheld = self.unheld.lock_recover();
+        let lacked = (unheld.iter())
+            .filter(|it| matches!(it.kind, Gone | Unsent))
+            .filter(|it| held.entries.at_and_below(&it.path).next().is_none());
+        lacked.map(|unheld| unheld.path.clone()).collect()
     }
 
     /// Gives a capture of this stage those of `files` for the files that
@@ -7213,7 +7226,8 @@ mod publication_tests {
         capture(files)?;
         let hashes = collect_publish_hashes(root, scopes)?;
         let files = (files.clone()).remember(scopes, &[], &hashes, SettledFiles::new())?;
-        fs::remove_dir_all(captured)?;
+        let without = root.join("without");
+        fs::rename(captured, &without)?;
         fs::rename(before, captured)?;
         let back = capture(&files)?.publish(root, false)?;
         assert_eq!(back.preserved, edited.map(|(path, _)| PathBuf::from(path)));
@@ -7222,6 +7236,22 @@ mod publication_tests {
         let hashes = &back.settled;
         files.remember(&back.publish_paths, &back.preserved, hashes, back.both)?;
         assert!(crate::automation::reconcile::Aside::read(&state)?.is_empty());
+        // Files that go over a Studio without the kit bring its store too.
+        fs::remove_dir_all(captured)?;
+        fs::rename(without, captured)?;
+        let stage = capture(&SyncedFiles::read(state)?.unwrap())?;
+        let store = Path::new("instances/ServerScriptService/Kit.renium");
+        assert!(root.join(store).is_file());
+        let paths = stage.publish_paths();
+        let mut held = crate::automation::reconcile::capture_snapshot(&stage.project_root, paths)?;
+        stage.settle_unheld(&mut held, None)?;
+        let kit = |path: &&PathBuf| path.starts_with("src/kit") || *path == store;
+        assert_eq!(held.entries.keys().find(kit), None);
+        let lacked = stage.lacked_by(&held);
+        assert_eq!(lacked, [Path::new("src/kit"), store]);
+        let given = config::composed_services(root, services, &lacked)?;
+        let mut given = given[&services[0]].instances.iter();
+        assert!(given.all(|instance| instance.name != "Kit"));
         Ok(())
     }
 
@@ -7415,9 +7445,16 @@ mod publication_tests {
                     ("src/kit/Data.json", None),
                     ("src/kit/Added.txt", Some("mine")),
                     ("src/kit/Plain.meta.json", Some(META)),
+                    ("src/kit/Main.luau", None),
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/init.story.luau", None),
                 ],
                 &[
                     ("renium.project.jsonc", Some("\"Reach\": 5 }, // meters")),
+                    ("src/kit/Main.luau", None),
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/init.story.luau", None),
+                    ("src/kit/init.story.meta.json", Some(META)),
                     ("src/kit/init.meta.json", Some("{}")),
                     ("src/kit/Note.txt", None),
                     ("src/kit/Data.json", None),
@@ -7653,6 +7690,23 @@ mod publication_tests {
             if *case == "edited files, Studio unchanged" {
                 let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
                 assert_eq!(side, b"{}", "{case}");
+                // What a metadata file gave a script that is gone is no change
+                // of Studio.
+                let store = "instances/ServerScriptService/Kit.renium";
+                let store = SettingsBytecode::read_file(&stage.project_root.join(store))?;
+                for script in ["Main", "init.story"] {
+                    let held = store.instances.iter().find(|row| row.name == script);
+                    assert!(held.unwrap().attributes.is_empty(), "{script}");
+                }
+            }
+            if *case == "copied in Studio" {
+                // Files that go over Studio take the copies from it.
+                let stage = capture(Mutex::new(UnkeptValues::Replaced), Some(&files))?;
+                let store = stage
+                    .project_root
+                    .join("instances/ServerScriptService.renium");
+                let mut held = SettingsBytecode::read_file(&store)?.instances.into_iter();
+                assert!(held.any(|row| row.name == "Kit"));
             }
             let mut published = stage.publish(root, false)?;
             let contested = match *case {

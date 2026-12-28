@@ -853,7 +853,24 @@ pub(super) fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
 /// Whether the entry at `at` is a step that `latest` may take back.
 fn in_force(entries: &[SyncHistory], at: usize) -> bool {
     let record = &entries[at].record;
-    !record.undone && record.undid.is_empty() && !record.carries && !carries_an_undo(entries, at)
+    !record.undone
+        && record.undid.is_empty()
+        && !record.carries
+        && !carries_a_command(entries, at)
+        && !carries_an_undo(entries, at)
+}
+
+/// Whether the entry at `at` is a push that brought Studio nothing but scripts
+/// as the command before it left them: that one's entry takes back all of it.
+fn carries_a_command(entries: &[SyncHistory], at: usize) -> bool {
+    let command = (entries[at + 1..].iter()).find(|entry| !entry.is_push());
+    entries[at].is_push()
+        && command.is_some_and(|command| {
+            entries[at].changed().all(|(path, [_, after])| {
+                let left = command.changed().find(|(left, _)| *left == path);
+                !is_store_path(path) && left.is_some_and(|(_, [_, left])| left == after)
+            })
+        })
 }
 
 /// Whether the entry at `at` is a push that brought Studio what an undo left
@@ -2479,6 +2496,13 @@ mod tests {
             }
             keep("ps", &[], &[&script, &store], before)?;
             assert_eq!(in_force(&committed_entries(&root)?, 0), since);
+        }
+        // Nor is the push of the scripts that a command wrote, alone.
+        for (paths, is_step) in [(&[&*script][..], false), (&[&script, &store], true)] {
+            keep("rn", &[], &[&script, &store], before)?;
+            keep("ps", &[], paths, Some(b"unsent"))?;
+            let entries = committed_entries(&root)?;
+            assert_eq!([0, 1].map(|at| in_force(&entries, at)), [is_step, true]);
         }
         // Nor is the push that brings Studio a command's edit beside other work.
         keep("bs", &[], &[&store], before)?;

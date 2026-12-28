@@ -55,7 +55,7 @@ pub(crate) use parts::{
     project_part, remembered_files, services_given_values, syncs_parts, write_project_parts,
 };
 pub(crate) use write_back::{
-    Unheld, UnheldKind, absent_folders, composed_services, retain_unmade, unheld_note,
+    Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,
 };
 
 pub(crate) use projection::{
@@ -3158,6 +3158,32 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
     };
     super::storage::prepare(&loaded)?;
     Ok(Some(loaded))
+}
+
+/// Whether `outer` syncs the folder of the project file at `path`.
+pub(crate) fn maps_project(outer: &LoadedProject, path: &Path) -> bool {
+    let source = absolute_path(&outer.root.join(&outer.project.source_root));
+    let of_service = (path.strip_prefix(source).ok())
+        .and_then(|inside| inside.iter().next()?.to_str())
+        .is_some_and(crate::rbx::model::is_service_class);
+    let mut sources = projection_source_owner_paths(outer).into_iter();
+    outer.path != path && (of_service || sources.any(|source| path.starts_with(source)))
+}
+
+/// Whether a project in a folder around `loaded` maps it.
+pub(crate) fn is_mapped_from_around(loaded: &LoadedProject) -> bool {
+    loaded.root.ancestors().skip(1).any(|folder| {
+        let outer = own_project_file(folder).ok().flatten().and_then(|path| {
+            let project = load_project_schema(&path, convert_rojo_project).ok()?;
+            let root = folder.to_path_buf();
+            Some(LoadedProject {
+                path,
+                root,
+                project,
+            })
+        });
+        outer.is_some_and(|outer| maps_project(&outer, &loaded.path))
+    })
 }
 
 pub(crate) fn load_nested_project(path: &Path) -> Result<LoadedProject> {
