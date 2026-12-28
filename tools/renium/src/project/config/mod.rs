@@ -5828,6 +5828,25 @@ mod tests {
     }
 
     #[test]
+    fn the_last_member_of_an_object_can_give_way_to_another() {
+        for (text, wanted) in [
+            (r#"{"a": 1, "b": 2}"#, r#"{"a": 1, "c": 3}"#),
+            (
+                "{\n  \"a\": 1, // one\n  \"b\": 2\n}\n",
+                "{\n  \"a\": 1, // one\n  \"c\": 3\n}\n",
+            ),
+        ] {
+            for (text, wanted) in [
+                (text.to_string(), wanted.to_string()),
+                (text.replace('\n', "\r\n"), wanted.replace('\n', "\r\n")),
+            ] {
+                let written = jsonc_holding(&text, &json!({"a": 1, "c": 3})).unwrap();
+                assert_eq!(written, wanted);
+            }
+        }
+    }
+
+    #[test]
     fn jsonc_removes_comments_and_trailing_commas() {
         let value = parse_jsonc_value(
             r#"{
