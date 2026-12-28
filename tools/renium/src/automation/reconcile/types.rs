@@ -811,9 +811,6 @@ impl VerifiedFullPush {
             };
             pulled.sourcemap = made;
         }
-        if let Some(last) = &args.last_sync {
-            self.forget_unsent(last);
-        }
         self.exchange_left();
         if let Some(pulled) = self.pulled.as_mut().filter(|pulled| pulled.captured) {
             pulled.leave_alike(&self.project);
@@ -844,32 +841,6 @@ impl VerifiedFullPush {
         });
         self.exchange_left();
         unsent
-    }
-
-    /// Takes the edits that the last push left unsent for ones made after it,
-    /// where Studio holds what both sides did at the `last` sync and at the
-    /// last pull.
-    pub(super) fn forget_unsent(&mut self, last: &SyncedFiles) {
-        let Some(pulled) = &mut self.pulled else {
-            return;
-        };
-        for (path, files) in &mut self.left.files {
-            let studio = self.project.entries.get(path);
-            let digest = match studio {
-                None | Some(SnapshotEntry::Directory) => None,
-                Some(SnapshotEntry::File(held)) => Some(held.sha256()),
-                Some(SnapshotEntry::Symlink { .. }) => continue,
-            };
-            let was = pulled.files.get(path);
-            if was.is_some_and(|was| was.as_ref() == studio)
-                && last.digest(path) == digest
-                && config::project_part(path).is_none()
-            {
-                pulled.files.remove(path);
-                *files = studio.cloned();
-            }
-        }
-        self.left.keep_apart(&self.project);
     }
 
     /// Whether what stands at `path` of the project is an edit that Studio did

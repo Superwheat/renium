@@ -1,6 +1,6 @@
 //! What a capture says about its frames: where the time of each went, what the
 //! slow ones did more, and the scopes, scripts, draw calls and traffic behind it.
-use super::compare::Difference;
+use super::compare::{Difference, OF_MANY};
 use super::gprx::{Capture, Counter, Segment, Span, ThreadFrame, Timer, Walk};
 use super::{Question, Whose};
 use ahash::HashMap;
@@ -580,8 +580,10 @@ impl Study {
 
     /// Adds what a stay in a scope drew to its frame: the whole picture with its
     /// shadows, which no scope of theirs counts, but without Roblox's own panels.
+    /// A server draws only in Studio.
     fn draw(&self, place: u32, drawn: [f64; 2], row: &mut Row) {
         let way = match self.title(place) {
+            _ if self.whose == Whose::Server => return,
             "Render/Scene" => 1.0,
             "Render/Scene2D" => -1.0,
             _ => return,
@@ -1042,7 +1044,9 @@ impl Study {
                         node = inside;
                     }
                 }
-                places.push((more(node), node, path));
+                if self.nodes[node as usize].part != Part::Waiting {
+                    places.push((more(node), node, path));
+                }
             }
         }
         places.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
@@ -1144,11 +1148,10 @@ impl Study {
                 changed
                     .into_iter()
                     .filter(|scope| scope.more.abs() >= CHANGED_MS)
-                    .filter(|scope| study.nodes[scope.nodes[0] as usize].part != Part::Waiting)
                     .filter_map(|Changed { nodes, path, .. }| {
                         let turns = of(0, &nodes).into_iter().zip(of(variant, &nodes));
                         let turns = Vec::from_iter(turns.filter_map(|(a, b)| a.zip(b)));
-                        let told = Difference::of(&turns)?.changed()?;
+                        let told = Difference::of(&turns, &OF_MANY)?.changed()?;
                         Some(format!("{told} {path}"))
                     })
                     .take(3)
