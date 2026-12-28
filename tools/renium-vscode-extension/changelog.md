@@ -31,7 +31,7 @@
 - **Pulls and pushes after a test or an opened script.** In the 209,000-instance place, the first `rbx pl` or `rbx ps` after a playtest or after opening a script tab in Studio read the whole place, 5–6 s. Now only a tab with text that is not in its script yet counts as a change. The same goes for a pull after a push where Studio merely lists its instances in another order.
 - **Pushes by name beside other work.** After `rbx ps` of a folder, a store file, or a service, the next `rbx ps` or `rbx pl` no longer reads the whole place because other files wait unsent or because a named script was renamed.
 - **The first command after a new background process.** With Studio open it answers after about 2.5 s (was 6–9 s).
-- **Starting Live Sync.** With one file changed, `rbx lon` takes 0.3 s in a small place (was 0.9 s).
+- **Starting Live Sync.** `rbx lon` takes about 0.45 s on a Windows computer without a graphics card (was 0.75 s). On Linux, with one file changed in a small place, it takes 0.3 s (was 0.9 s).
 - **Scripts by name and what requires them.** In a place with 100,000 parts and 3,000 scripts, `rbx sr` with an instance path takes 0.03 s (was 0.2 s), `rbx sg --requires` 0.25 s (was 0.6 s), renaming a module together with every `require` of it 0.5 s (was 0.8 s), and `rbx ck src` 0.5 s (was 1.2 s).
 - **Linked packages.** In the same place, `rbx lk` takes 1.2 s (was 4.1 s), `rbx lks` 1 s (was 2.7 s), and `rbx lk --check` 1.1 s (was 3 s). `rbx lks` answers with a line per link that says whether and where it differs.
 - **Builds of parts of a project.** `rbx build` of one target takes 0.3 s there (was 0.7 s), and `rbx bb`, `rbx bem`, `rbx bim`, and `rbx bss` 0.15 s (was 0.25–0.4 s).

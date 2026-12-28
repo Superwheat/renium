@@ -1177,8 +1177,9 @@ fn finish_same_reconcile(
     }
     continue_clean_verify(setup, record);
     record.note_setup(setup);
-    record.studio_checkpoint =
-        reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard);
+    // What Studio changes after the comparison's lease is tracked as such.
+    record.studio_checkpoint = StudioCheckpoint::from_state(context, studio_state)
+        .or_else(|| reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard));
     write_full_record(context, &setup.key, record, publish_paths)?;
     setup.resolution_required = false;
     Ok(())
@@ -1660,14 +1661,14 @@ impl Coordinator {
                 let previous = baseline.load(Path::new(&context.root), &setup.key)?;
                 super::replacement::snapshot_differences_prepared(&previous, editor, None, true)?
             };
-            let confirmed = read_studio_change_state(context, bridge)?;
-            if checkpoint.matches_state(context, &confirmed) && differences.is_empty() {
+            if differences.is_empty() {
                 continue_clean_verify(setup, record);
                 record.note_setup(setup);
                 write_record(context, &setup.key, record)?;
                 setup.resolution_required = false;
                 return Ok(Some(false));
             }
+            let confirmed = read_studio_change_state(context, bridge)?;
             if checkpoint.matches_state(context, &confirmed) && setup.mode.writes() {
                 let mut paths = differences.into_iter().collect::<Vec<_>>();
                 paths.sort();

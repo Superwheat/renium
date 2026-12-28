@@ -2989,35 +2989,13 @@ pub(crate) fn studio_change_state_operation_command(
     }
     let has_preference = args.start.prefer.is_some();
     let details = args.start.details;
-    let settle_after_start = args
-        .start
-        .settle_wait_seconds
-        .filter(|seconds| operation == op::LIVE_START && *seconds > 0.0);
-    let parameters = live_operation_parameters(&args);
-    let mut result = daemon_result(
+    let result = daemon_result(
         operation,
         project,
-        parameters,
+        live_operation_parameters(&args),
         false,
         Some(&args.start.bridge),
     )?;
-    if let Some(seconds) = settle_after_start
-        && result.get("ok").and_then(Value::as_bool) != Some(false)
-    {
-        let status = LiveStartArgs {
-            settle_wait_seconds: Some(seconds),
-            ..LiveStartArgs::plain(args.start.bridge.clone(), details)
-        }
-        .into();
-        let settled = daemon_result(
-            op::LIVE_STATUS,
-            project,
-            live_operation_parameters(&status),
-            false,
-            Some(&args.start.bridge),
-        )?;
-        merge_settled_status(&mut result, settled);
-    }
     finish_studio_change_state_command(operation, has_preference, result, details)
 }
 
@@ -3063,23 +3041,6 @@ fn live_operation_parameters(args: &StudioChangeStateArgs) -> Value {
         "bridgeWaitSeconds": args.start.bridge.wait_seconds,
         "bridgePorts": args.start.bridge.ports,
     })
-}
-
-/// A `lon --wait` result carries the daemon status observed after the settle
-/// wait, and fails the way `lst --wait` does when the sync did not settle.
-fn merge_settled_status(result: &mut Value, settled: Value) {
-    let Some(target) = result.as_object_mut() else {
-        return;
-    };
-    if let Some(daemon) = settled.get("daemon") {
-        target.insert("daemon".to_string(), daemon.clone());
-    }
-    if settled.get("ok") == Some(&Value::Bool(false)) {
-        target.insert("ok".to_string(), Value::Bool(false));
-        if let Some(error) = settled.get("error") {
-            target.insert("error".to_string(), error.clone());
-        }
-    }
 }
 
 /// What a caller does with open conflicts.
@@ -3216,6 +3177,7 @@ pub(crate) fn studio_change_state_result(
     if !action_results.is_object() {
         bail!("--ack-action-results must be a JSON object");
     }
+    let claims = matches!(args.live_sync_lock, Some("acquire" | "takeOver"));
     let ask = |request: &Value| {
         let state = bridge.call_for_runtime_with_timeout(
             "getStudioChangeState",
@@ -3251,24 +3213,33 @@ pub(crate) fn studio_change_state_result(
         "waitSeconds": args.event_wait_seconds,
         "contextBound": args.context_bound,
         "compact": !details,
-        "liveSyncLock": args.no_start.then_some("inspect"),
+        "liveSyncLock": args.live_sync_lock,
+        "nativeTerrainRelay": claims,
     });
     let mut result = ask(&request)?;
     if result["nativeTrackingDeferred"] == true {
         crate::automation::reconcile::begin_live_relay(bridge, runtime_id, &services, &result);
+        let lock = result["liveSyncLock"].take();
         request["deferNativeTracking"] = json!(false);
+        request["liveSyncLock"] = Value::Null;
         result = ask(&request)?;
+        result["liveSyncLock"] = lock;
     }
+    let begun = claims.then(|| result.clone());
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);
         drop(relay);
     }
-    Ok(if details {
+    let mut status = if details {
         result
     } else {
         compact_live_status(result)
-    })
+    };
+    if let Some(begun) = begun {
+        status["begun"] = begun;
+    }
+    Ok(status)
 }
 
 pub(crate) fn normalize_live_status(mut value: Value) -> Value {
