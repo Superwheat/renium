@@ -20,7 +20,7 @@ To change finished ground give `from`, `to` and `height(x, z, y, material)`: whe
 - Several shapes instead of one block, a material on wide faces, a darker trim of 0.3 to 1 stud at their ends: from 12 studs behind the character the floor and the nearest wall fill the view.
 - One calm base color, a darker shade of it, one accent. Strong colors and Neon only on small things, and on what kills or can be picked up.
 - Trim, boards and bands stand out 0.05 from what they lie on: two faces in one plane flicker.
-- A building in an empty place gets ground around it and a way to its door. In a new place the side that faces -X is lit, the one that faces -Z is in the shade; the light of the place stays as it is.
+- A building in an empty place gets ground around it and a way to its door. In a new place the side that faces -X is lit, the one that faces -Z is in the shade; the light of the place stays as it is. Inside, light comes from lamps one sees, with `Shadows` on.
 - A ProximityPrompt on a wall or behind a counter: `RequiresLineOfSight` off. Of two in reach with one key only one shows, so keep them apart.
 - Doors 5 wide and 8 high, rooms 12 high or more, corridors 8 wide, tables 3 high, seats 2.
 

@@ -8,6 +8,7 @@ Good: it looks like the game's other screens and works on the smallest phone.
 2. Build for the phone first: centered, `Size` `[1,-16,1,-16]` with a `UISizeConstraint` at the PC size, long content in a ScrollingFrame, `DisplayOrder` above the HUD.
    - What a finger taps is at least 44x44 px, `TextSize` at least 14. The smallest phone leaves a window 264 px of height: in a card the texts have fixed lines and the picture gets what is left (`UIFlexItem`).
    - A phone hides the scroll bar: let the edge of a list cut a row in two, so one sees that it goes on.
+   - Title, close button and rows end on the same left and right edge. A switch answers on its whole row.
    - One action stands out. Price, owned, equipped and cannot afford look different at a glance.
 3. Prove it in one message on the smallest phone: `play -s --device "Samsung Galaxy A06"`, `inp -p 1 click HUD.Shop --shot`, `move` to the last item of the list (it scrolls there, buys nothing), `click Shop.Close click HUD.Shop`, and last `dev set "iPad 10th Generation" "HD 1080" --shot`, the screen most PC players have: on it a window looks smaller than in Studio.
    - Judge the pictures before you stop that Play. A fix of the layout shows in it at once, in cloned cards and rows too: `ba - --push` or `bs` with all fixes, then `dev set "Samsung Galaxy A06" off --shot`. No new start.
