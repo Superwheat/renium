@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -214,7 +215,13 @@ fn studio_log_startup(pid: u32, started_unix: Option<u64>) -> Option<String> {
 const LOG_END_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn studio_log_end(pid: u32) -> Option<String> {
-    let log = studio_log_for_process(pid, studio_process_started_unix(pid))?;
+    log_end(&studio_log_for_process(
+        pid,
+        studio_process_started_unix(pid),
+    )?)
+}
+
+fn log_end(log: &Path) -> Option<String> {
     let mut file = std::fs::File::open(log).ok()?;
     let length = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(LOG_END_BYTES)))
@@ -263,10 +270,21 @@ fn a_kick_ended_it_in_log(text: &str, began: &str) -> bool {
     ended
 }
 
-pub(crate) fn closing(pids: impl IntoIterator<Item = u32>, began: SystemTime) -> Closing {
+/// How a test closed whose processes were `pids`, or one of a `session`.
+pub(crate) fn closing(
+    session: Option<&headless::Session>,
+    pids: &HashSet<u32>,
+    began: SystemTime,
+) -> Closing {
+    let logs = match session.and_then(|session| session.logs(began)) {
+        Some(logs) => logs.iter().filter_map(|log| log_end(log)).collect(),
+        None => (pids.iter())
+            .filter_map(|pid| studio_log_end(*pid))
+            .collect::<Vec<_>>(),
+    };
     let began = log_stamp(began);
     let mut closing = Closing::default();
-    for log in pids.into_iter().filter_map(studio_log_end) {
+    for log in logs {
         closing.waits.extend(close_waits_in_log(&log, &began));
         closing.errors.extend(close_errors_in_log(&log, &began));
     }

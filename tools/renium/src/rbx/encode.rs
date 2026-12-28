@@ -1987,6 +1987,17 @@ pub(crate) fn collision_fidelity_from_hull(value: &Value) -> Option<Value> {
     }))
 }
 
+/// Whether Studio knows the volume of a part by its hull alone: that of a box
+/// is its size, and up to version 6 a hull carries it.
+pub(crate) fn hull_tells_volume(value: &Value) -> bool {
+    let value = crate::settings::held::resolve(value);
+    let Some(text) = value.get("base64").and_then(Value::as_str) else {
+        return false;
+    };
+    let head = base64::decode(text.get(..16).unwrap_or(text)).unwrap_or_default();
+    head.get(6).is_none_or(|version| *version < 7)
+}
+
 /// The CollisionFidelity a record states: its own value, or the one its
 /// hull was cooked at.
 pub(crate) fn stated_collision_fidelity(properties: &Map<String, Value>) -> Option<String> {
