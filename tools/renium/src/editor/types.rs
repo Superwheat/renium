@@ -872,8 +872,9 @@ impl EditorChangeSet {
         }
     }
 
-    /// Changes values of a few instances of the store at `path` in what this
-    /// push writes there: `edit` reads each instance it changes whole first,
+    /// Gives a few instances of the store at `path`, in what this push writes
+    /// there, values read from Studio: `edit` reads each instance it changes
+    /// whole first,
     /// and says whether it changed any. The store is never whole in memory.
     pub(crate) fn edit_store_values(
         &mut self,
@@ -886,6 +887,7 @@ impl EditorChangeSet {
         let at = (self.settings_writes.iter()).position(|write| write.path == path);
         let held = at.map(|at| self.settings_writes.swap_remove(at));
         let written = held.is_some();
+        let read_before = held.as_ref().is_some_and(|write| write.reads_studio);
         let (expected_hash, mut document, mut rows) = match held {
             Some(write) if !write.is_partial => (write.expected_hash, write.document, None),
             Some(write) => {
@@ -907,6 +909,7 @@ impl EditorChangeSet {
             let encoded = rows.map(|rows| rows.encode(edited)).transpose()?;
             self.settings_writes.push(EditorSettingsWrite {
                 is_partial: encoded.is_some(),
+                reads_studio: read_before || changed,
                 bytes: encoded.map_or_else(OnceLock::new, OnceLock::from),
                 ..EditorSettingsWrite::whole(path, expected_hash, document)
             });
@@ -1560,6 +1563,8 @@ pub(crate) struct EditorSettingsWrite {
     /// `document` then holds those instances whole and every other one bare,
     /// and `bytes` came with it.
     is_partial: bool,
+    /// Whether it holds values that this push read from Studio.
+    pub(crate) reads_studio: bool,
     /// The store as it is written, once something asked for it.
     bytes: OnceLock<Vec<u8>>,
 }
@@ -1577,6 +1582,7 @@ impl EditorSettingsWrite {
             expected_hash,
             document,
             is_partial: false,
+            reads_studio: false,
             bytes: OnceLock::new(),
         }
     }

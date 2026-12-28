@@ -221,7 +221,7 @@ impl Pulled {
                 let (
                     Some(SnapshotEntry::File(was)),
                     Some(SnapshotEntry::File(now)),
-                    Some([service]),
+                    Some([service, ..]),
                     true,
                 ) = (
                     was,
@@ -237,7 +237,10 @@ impl Pulled {
                     Ok(Some(what)) => {
                         log_global(
                             5,
-                            format_args!("[renium] baseline: Studio had {what} in {service}"),
+                            format_args!(
+                                "[renium] baseline: Studio had {what} in {}",
+                                path.display()
+                            ),
                         );
                         false
                     }
@@ -271,7 +274,7 @@ impl Pulled {
     }
 }
 
-/// What a pull of all that Studio holds in the store of `service` changes in the
+/// What a pull of all that Studio holds in a store of `service` changes in the
 /// one of the `files`, or `None` where it leaves that as it is.
 fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
     let counts = instance_count(files).zip(instance_count(studio));
@@ -634,6 +637,19 @@ impl VerifiedFullPush {
             left: LeftAlone::default(),
             relay: None,
         }
+    }
+
+    /// What `ask` says of it while its pull goes by `proof`, where there is one.
+    pub(super) fn going_by<T>(&mut self, proof: Option<Value>, ask: impl Fn(&Self) -> T) -> T {
+        let Some((proof, pulled)) = proof.zip(self.pulled.as_mut()) else {
+            return ask(self);
+        };
+        let own = std::mem::replace(&mut pulled.proof, proof);
+        let answer = ask(self);
+        if let Some(pulled) = &mut self.pulled {
+            pulled.proof = own;
+        }
+        answer
     }
 
     /// A baseline used again lasts as long as a new one.

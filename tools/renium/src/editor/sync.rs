@@ -4754,6 +4754,7 @@ fn collect_project_editor_changes_with_documents(
     projected_args.changed_paths = projected_paths;
     projected_args.changed_paths_files.clear();
     projected_args.link_cache_dir = None;
+    let (documents, created) = documents_of_copies(&loaded, &projection, prepared_documents);
     let (project_root, src_root) = editor_project_roots(&projected_args)?;
     let mut changes = collect_editor_changes_with_link_enforcement_and_documents(
         &projected_args,
@@ -4770,6 +4771,8 @@ fn collect_project_editor_changes_with_documents(
                 .map(|path| path_key(&canonical_editor_changed_path(&project_root, path)))
                 .collect(),
             adopted: projection.adopted(),
+            documents,
+            created,
             ..PreparedEditorDocuments::default()
         },
     )?;
@@ -4813,6 +4816,36 @@ fn collect_project_editor_changes_with_documents(
     }
     config::rewrite_staged_stores(&projection, rewritten)?;
     Ok((changes, Some(projection)))
+}
+
+/// Of the stores read for a push, with their new instances, those that the
+/// staged project has as they are. An import reads its services itself.
+#[allow(clippy::type_complexity)]
+fn documents_of_copies(
+    loaded: &config::LoadedProject,
+    projection: &config::ProjectionStage,
+    prepared: PreparedEditorDocuments,
+) -> (
+    HashMap<String, Arc<SettingsBytecode>>,
+    Arc<HashMap<String, HashSet<String>>>,
+) {
+    let is_copy = |service: &String| {
+        let store = config::mirrored_store(loaded, projection, service)?;
+        let staged = service_settings_path(&projection.root().join(service));
+        Some(fs::read(store).ok()? == fs::read(staged).ok()?)
+    };
+    let mut documents = prepared.documents;
+    documents.retain(|service, _| {
+        !prepared.native_services.contains(service) && is_copy(service) == Some(true)
+    });
+    let mut created = prepared.created;
+    if created
+        .keys()
+        .any(|service| !documents.contains_key(service))
+    {
+        Arc::make_mut(&mut created).retain(|service, _| documents.contains_key(service));
+    }
+    (documents, created)
 }
 
 /// The folders a push names, and the mapped sources inside them, sorted by
@@ -11539,6 +11572,22 @@ pub(crate) mod sync_tests {
         Ok(())
     }
 
+    /// Whether the staged project is given what was read of the one store.
+    fn documents_passed_on(
+        args: &PushEditorChangesArgs,
+        prepared: &PreparedEditorDocuments,
+    ) -> Result<bool> {
+        let loaded = config::try_load_project(None, Some(&args.project.project_root))?.unwrap();
+        let stage = config::stage_project_cached(&loaded, &args.changed_paths)?;
+        assert!(stage.is_temporary());
+        let prepared = PreparedEditorDocuments {
+            documents: prepared.documents.clone(),
+            created: Arc::clone(&prepared.created),
+            ..PreparedEditorDocuments::default()
+        };
+        Ok(!documents_of_copies(&loaded, &stage, prepared).0.is_empty())
+    }
+
     /// A push of chosen instances reads its store for those instances and
     /// what tells them from their siblings. Whatever the store holds and
     /// whichever instances are chosen, it sends what the push that reads the
@@ -11634,8 +11683,23 @@ pub(crate) mod sync_tests {
             let root = crate::tests::support::temp_dir(&format!("chosen-instances-{seed}"));
             let store = root.join(format!("instances/{service}.renium"));
             fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
-            fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#)
+            // A project may map a folder, into another service or this one.
+            let mapped = match seed % 3 {
+                0 => None,
+                1 => Some("StarterPack"),
+                _ => Some(service),
+            };
+            let mounts = mapped.map_or_else(String::new, |into| {
+                format!(r#","mounts":[{{"source":"lib","target":"{into}.Lib"}}]"#)
+            });
+            fs::create_dir_all(root.join("lib")).map_err(|error| error.to_string())?;
+            fs::write(root.join("lib/Mapped.luau"), "return 1")
                 .map_err(|error| error.to_string())?;
+            fs::write(
+                root.join("renium.project.jsonc"),
+                format!(r#"{{"schemaVersion":1{mounts}}}"#),
+            )
+            .map_err(|error| error.to_string())?;
             document
                 .write_file(&store)
                 .map_err(|error| format!("{error:#}"))?;
@@ -11679,6 +11743,15 @@ pub(crate) mod sync_tests {
             };
             let prepared = documents_of_targets(&args).map_err(|error| format!("{error:#}"))?;
             let partly = !prepared.documents.is_empty();
+            if partly && let Some(into) = mapped {
+                let passed =
+                    documents_passed_on(&args, &prepared).map_err(|error| format!("{error:#}"))?;
+                if passed != (into != service) {
+                    return Err(format!(
+                        "read for {service} beside a folder in {into}: {passed}"
+                    ));
+                }
+            }
             let in_part = collect_project_editor_changes_with_documents(&args, prepared)
                 .map(|(changes, _)| sent(&changes))
                 .map_err(|error| format!("{error:#}"));

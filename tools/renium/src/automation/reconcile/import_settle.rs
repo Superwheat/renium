@@ -183,8 +183,6 @@ pub(super) struct ImportStart<'a> {
     pub verification_paths: &'a HashSet<PathBuf>,
     pub before: &'a ProjectSnapshot,
     pub expected: &'a ProjectSnapshot,
-    /// What the push wrote into the files itself, over `expected`.
-    pub generated: &'a ProjectSnapshot,
     pub input: Option<&'a Value>,
     pub history_id: String,
     pub optional: bool,
@@ -210,12 +208,7 @@ pub(super) fn begin(context: &BoundContext, start: ImportStart<'_>) -> Result<()
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce)
         .map_err(|error| anyhow::anyhow!("Cannot identify import journal: {error}"))?;
-    let expected = start
-        .expected
-        .entries
-        .iter()
-        .filter(|(path, _)| !start.generated.entries.contains_key(*path))
-        .chain(start.generated.entries.iter());
+    let expected = start.expected.entries.iter();
     // Nothing loads the snapshots of an optional record until it publishes:
     // it holds only what says whether newer edits came.
     let (version, before, expected) = if start.optional {
@@ -1224,7 +1217,6 @@ pub(crate) fn fixture_running_import(context: &BoundContext) -> Result<()> {
             verification_paths: &HashSet::new(),
             before: &snapshot,
             expected: &snapshot,
-            generated: &ProjectSnapshot::default(),
             input: None,
             history_id: "fixture".into(),
             optional: false,
@@ -1276,7 +1268,6 @@ mod tests {
                 verification_paths: &HashSet::from(["src/A.luau".into()]),
                 before: &ProjectSnapshot::default(),
                 expected: &expected,
-                generated: &ProjectSnapshot::default(),
                 input: None,
                 history_id: "test-history".into(),
                 optional,
@@ -1711,7 +1702,6 @@ mod tests {
                         verification_paths: &verification_paths,
                         before: &before,
                         expected: &held,
-                        generated: &ProjectSnapshot::default(),
                         input: None,
                         history_id: history_id.clone(),
                         optional,
@@ -2264,7 +2254,6 @@ mod tests {
                 verification_paths: &HashSet::new(),
                 before: &ProjectSnapshot::default(),
                 expected: &ProjectSnapshot::default(),
-                generated: &ProjectSnapshot::default(),
                 input: None,
                 history_id: "dot-history".into(),
                 optional: false,

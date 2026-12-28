@@ -2,7 +2,11 @@ use super::*;
 use std::borrow::Cow;
 
 pub(crate) struct StagedPushResult {
+    /// The stores the push wrote itself.
     pub(crate) generated: ProjectSnapshot,
+    /// Those of them with values it read from Studio. The others hold what the
+    /// files say alone, such as a new script.
+    pub(crate) read: HashSet<PathBuf>,
     pub(crate) summary: Map<String, Value>,
 }
 
@@ -100,6 +104,7 @@ pub(crate) fn push_staged_project(
     if plan.is_empty() {
         return Ok(StagedPushResult {
             generated: ProjectSnapshot::default(),
+            read: HashSet::new(),
             summary: Map::from_iter([
                 ("ok".to_string(), Value::Bool(true)),
                 ("unchanged".to_string(), Value::Bool(true)),
@@ -148,7 +153,7 @@ pub(crate) fn push_staged_project(
     // The push sends the project as it was captured. Files edited since stay
     // as they are and go out with the next one.
     let written = Arc::clone(push_args.written_stores.get_or_insert_default());
-    let mut generated = ProjectSnapshot::default();
+    let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
     let summary = push_reconciled_editor_changes_with_warm_bridge(
         push_args,
         bridge,
@@ -167,7 +172,7 @@ pub(crate) fn push_staged_project(
         },
         |changes| {
             let _span = crate::app::profile::span("staged settings writes redirected");
-            generated = redirect_staged_settings_writes(
+            (generated, read) = redirect_staged_settings_writes(
                 changes,
                 &stage.project_root,
                 Path::new(&context.root),
@@ -194,7 +199,11 @@ pub(crate) fn push_staged_project(
             }
         }
     });
-    Ok(StagedPushResult { generated, summary })
+    Ok(StagedPushResult {
+        generated,
+        read,
+        summary,
+    })
 }
 
 /// Adds to `plan` what its files that describe instances change of those
@@ -437,14 +446,16 @@ pub(crate) fn stage_native_bootstrap_services(
     Ok(())
 }
 
+/// Has the push write its stores into the project, and answers them with those
+/// that hold values read from Studio.
 pub(crate) fn redirect_staged_settings_writes(
     changes: &mut EditorChangeSet,
     staged_root: &Path,
     project_root: &Path,
     expected_project: Option<&ProjectSnapshot>,
     kept_stores: &HashSet<PathBuf>,
-) -> Result<ProjectSnapshot> {
-    let mut generated = ProjectSnapshot::default();
+) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
+    let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
     for mut write in std::mem::take(&mut changes.settings_writes) {
         let relative = write
             .path
@@ -474,12 +485,15 @@ pub(crate) fn redirect_staged_settings_writes(
         if expected_project.is_some_and(|project| project.entries.get(&relative) == Some(&store)) {
             continue;
         }
+        if write.reads_studio {
+            read.insert(relative.clone());
+        }
         if !kept_stores.contains(&relative) {
             changes.settings_writes.push(write);
         }
         generated.entries.insert(relative, store);
     }
-    Ok(generated)
+    Ok((generated, read))
 }
 
 pub(crate) fn amend_reconciled_changes(
