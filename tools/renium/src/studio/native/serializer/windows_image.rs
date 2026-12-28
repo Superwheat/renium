@@ -1,7 +1,12 @@
 //! Scoped, immutable file views for executable-image discovery.
+use super::super::kept::Kept;
 use super::*;
+use crate::app::output::log_global;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::panic::Location;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
 };
@@ -130,9 +135,12 @@ type Known<T> = (Stamp, std::result::Result<T, String>);
 /// What a search found in each executable, by what it looked at there, or why
 /// it found nothing. A build is searched once; only another file at its path
 /// is searched again.
-pub(super) struct PerBuild<T, K = ()>(Mutex<BTreeMap<(PathBuf, K), Known<T>>>);
+pub(super) struct PerBuild<T, K = ()> {
+    search: &'static Location<'static>,
+    known: Mutex<BTreeMap<(PathBuf, K), Known<T>>>,
+}
 
-impl<T: Clone> PerBuild<T> {
+impl<T: Clone + Serialize + DeserializeOwned> PerBuild<T> {
     pub(super) fn get(
         &self,
         path: &Path,
@@ -142,9 +150,14 @@ impl<T: Clone> PerBuild<T> {
     }
 }
 
-impl<T: Clone, K: Clone + Ord> PerBuild<T, K> {
+impl<T: Clone + Serialize + DeserializeOwned, K: Clone + Ord + Serialize> PerBuild<T, K> {
+    /// The place in the source that calls it stands for the search.
+    #[track_caller]
     pub(super) const fn new() -> Self {
-        Self(Mutex::new(BTreeMap::new()))
+        Self {
+            search: Location::caller(),
+            known: Mutex::new(BTreeMap::new()),
+        }
     }
 
     pub(super) fn keyed(
@@ -156,7 +169,7 @@ impl<T: Clone, K: Clone + Ord> PerBuild<T, K> {
         let stamp = stamp(path)?;
         let key = (path.to_owned(), key);
         let known = self
-            .0
+            .known
             .lock_recover()
             .get(&key)
             .filter(|known| known.0 == stamp)
@@ -164,19 +177,48 @@ impl<T: Clone, K: Clone + Ord> PerBuild<T, K> {
         let found = match known {
             Some(found) => found,
             None => {
-                let found = read_image(path, |image| {
-                    Ok(find(image).map_err(|error| format!("{error:#}")))
-                })?;
-                self.0.lock_recover().insert(key, (stamp, found.clone()));
+                let found = self.find(path, &key.1, find)?;
+                self.known
+                    .lock_recover()
+                    .insert(key, (stamp, found.clone()));
                 found
             }
         };
         found.map_err(anyhow::Error::msg)
     }
+
+    fn find(
+        &self,
+        path: &Path,
+        key: &K,
+        find: impl FnOnce(&PeImage<'_>) -> Result<T>,
+    ) -> Result<std::result::Result<T, String>> {
+        let kept = Kept::new(path, &(self.search.file(), self.search.line(), key));
+        if let Some(found) = kept.as_ref().and_then(Kept::read) {
+            return Ok(Ok(found));
+        }
+        let started = Instant::now();
+        let found = read_image(path, |image| {
+            Ok(find(image).map_err(|error| format!("{error:#}")))
+        })?;
+        if let (Some(kept), Ok(found)) = (kept, &found) {
+            let _ = kept.write(found);
+        }
+        log_global(
+            5,
+            format_args!(
+                "[renium] {} searched {} for {} ms",
+                self.search,
+                path.display(),
+                started.elapsed().as_millis()
+            ),
+        );
+        Ok(found)
+    }
 }
 
 /// Functions as an executable holds them.
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Functions(pub(super) Arc<[(usize, Vec<u8>)]>);
 
 impl Functions {

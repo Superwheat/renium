@@ -42,7 +42,7 @@ pub(crate) fn settings_wait(image: &PeImage<'_>) -> Result<Call> {
     });
     let (function, at) = only(WHAT, asks)?;
     Ok(Call {
-        what: "settings",
+        what: "settings".into(),
         at,
         function,
     })

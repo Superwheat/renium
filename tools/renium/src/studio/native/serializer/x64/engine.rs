@@ -7,7 +7,9 @@ use std::collections::{BTreeSet, HashMap};
 use super::flow::{Kind, Trace, Value, instructions, not_followed, trace};
 use super::image::PeImage;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(crate) struct SerializerTrace {
     pub(crate) serializer: usize,
     pub(crate) context_builder: usize,
@@ -216,7 +218,7 @@ fn snapshots(
 }
 
 /// How a DataModel takes a task.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct TaskQueue {
     pub(crate) submit: usize,
     /// The field of a task context that holds the DataModel's manager.
@@ -230,7 +232,7 @@ pub(crate) struct TaskQueue {
 pub(crate) const TASK_MANAGER: &str = ".?AVDataModelManager@RBX@@";
 
 /// What a queue hands its callback over as.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[repr(u32)]
 pub(crate) enum ContinuationAbi {
     Msvc = 1,
