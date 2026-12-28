@@ -606,10 +606,6 @@ mod tests {
         let r2 = read_reply(&dir);
         assert_eq!(r2.status.mode, "unlock");
         assert!(r2.status.unlocked);
-        // A counter that went on is no news.
-        fs::remove_file(dir.join("status.json")).unwrap();
-        assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
-        assert!(!dir.join("status.json").exists());
 
         write_req(&dir, "r3", Action::Status);
         assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
@@ -651,6 +647,19 @@ mod tests {
                 .contains("probe refused")
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_counter_that_went_on_is_no_news() {
+        let dir = crate::tests::support::temp_dir("fps-worker-news");
+        let mut backend = FakeBackend::new();
+        let mut worker = WorkerState::new(false);
+        write_req(&dir, "r1", Action::Unlock);
+        assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
+        fs::remove_file(dir.join("status.json")).unwrap();
+        assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
+        assert!(!dir.join("status.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
