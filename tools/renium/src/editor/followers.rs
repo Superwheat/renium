@@ -1,9 +1,9 @@
-//! What Studio moved or resized along with the values a push wrote: the
-//! parts joined to a moved part and what a scaled model holds. The files take
-//! the values Studio gave them.
+//! What Studio changed along with the values a push wrote: the parts joined to
+//! a moved part, what a scaled model holds, and other values of the same
+//! instance, as the MeshType beside a MeshId. The files take the values Studio
+//! gave them.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::types::{EditorChangeSet, EditorInstancePath, ReadRows};
 use crate::bytecode::answer::counted_paths;
+use crate::cli::PushEditorChangesArgs;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::equivalence::reconciliation_property_values_equal as equal;
 use crate::settings::tree::editor_service_root_index;
@@ -27,15 +28,39 @@ struct Follower {
     path: EditorInstancePath,
     before: Map<String, Value>,
     after: Map<String, Value>,
+    /// Those that changed with another value of the instance itself.
+    #[serde(default)]
+    beside: Vec<String>,
 }
 
+impl Follower {
+    /// Takes the values out that `beside` names.
+    fn split_beside(&mut self) -> Option<Self> {
+        let mut beside = Self {
+            before: Map::new(),
+            after: Map::new(),
+            ..self.clone()
+        };
+        for name in self.beside.drain(..) {
+            beside.before.extend(self.before.remove_entry(&name));
+            beside.after.extend(self.after.remove_entry(&name));
+        }
+        (!beside.after.is_empty()).then_some(beside)
+    }
+}
+
+/// Marks the summary of a staged push whose own store writes hold only values
+/// Studio reported while it was open.
+pub(crate) const REPORTED: &str = "_reportedStores";
+
 /// Writes what followed the values of an open push to the stores, and names
-/// it in the summary as `movedAlong`. A store that held another value than
-/// Studio before the push keeps it, and the summary names that `notInFiles`.
+/// it in the summary as `movedAlong`, and as `changedAlong` where it is of the
+/// instance the push wrote to. A store that held another value than Studio
+/// before the push keeps it, and the summary names that `notInFiles`.
 pub(crate) fn adopt(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
-    src_root: &Path,
+    args: &PushEditorChangesArgs,
     transaction_id: Option<&str>,
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
@@ -43,7 +68,9 @@ pub(crate) fn adopt(
         return Ok(());
     }
     let transaction_id = transaction_id.context("Studio kept no transaction for this push")?;
-    let mut services = BTreeMap::<String, Vec<Follower>>::new();
+    let project = &args.project;
+    let mut reported = args.link_project_root.is_some() && changes.settings_writes.is_empty();
+    let mut services = BTreeMap::<(bool, String), Vec<Follower>>::new();
     let mut next = Some(1);
     while let Some(first) = next {
         let mut state = bridge.call_for_target(
@@ -54,33 +81,56 @@ pub(crate) fn adopt(
         next = state["nextFollower"].as_u64();
         let page: Vec<Follower> = serde_json::from_value(state["followers"].take())
             .context("Invalid moved instances from Studio")?;
-        for follower in page {
-            let service = follower.path.path_segments[0].clone();
-            services.entry(service).or_default().push(follower);
+        for mut follower in page {
+            let beside = follower.split_beside().map(|row| (true, row));
+            let moved = (!follower.after.is_empty()).then_some((false, follower));
+            for (is_beside, row) in moved.into_iter().chain(beside) {
+                let service = row.path.path_segments[0].clone();
+                services.entry((is_beside, service)).or_default().push(row);
+            }
         }
     }
-    let (mut moved, mut kept) = (Vec::new(), Vec::new());
-    for (service, followers) in &services {
-        let path = service_settings_path(&src_root.join(service));
-        if path.is_file() {
-            changes.edit_store_values(path, |document, read| {
-                take_values(document, service, read, followers, &mut moved, &mut kept)
-            })?;
+    for (is_beside, key) in [(false, "movedAlong"), (true, "changedAlong")] {
+        let (mut changed, mut kept) = (Vec::new(), Vec::new());
+        for ((_, service), followers) in services.iter().filter(|((of, _), _)| *of == is_beside) {
+            let path = service_settings_path(&project.src_root.join(service));
+            // A push of values alone puts no store in its stage.
+            let within = path.strip_prefix(&project.project_root).ok();
+            let in_project = args.link_project_root.as_ref().zip(within);
+            let in_project = in_project.map(|(root, within)| root.join(within));
+            let mut held = [Some(path.clone()), in_project].into_iter().flatten();
+            if let Some(held) = held.find(|path| path.is_file()) {
+                changes.edit_store_values(path, &held, |document, read| {
+                    take_values(document, service, read, followers, &mut changed, &mut kept)
+                })?;
+            }
         }
-    }
-    if !moved.is_empty() || !kept.is_empty() {
-        let mut along = counted_paths(&moved);
+        if changed.is_empty() && kept.is_empty() {
+            continue;
+        }
+        let paths = |rows: &[&Follower]| {
+            counted_paths(&rows.iter().map(|row| &row.path).collect::<Vec<_>>())
+        };
+        let mut along = paths(&changed);
+        if is_beside {
+            let names = changed.iter().chain(&kept).flat_map(|row| row.after.keys());
+            along["properties"] = json!(names.collect::<BTreeSet<_>>());
+        }
         if !kept.is_empty() {
-            along["notInFiles"] = counted_paths(&kept);
+            along["notInFiles"] = paths(&kept);
+            reported = false;
         }
-        summary.insert("movedAlong".to_string(), along);
+        summary.insert(key.to_string(), along);
+    }
+    if reported && !changes.settings_writes.is_empty() {
+        summary.insert(REPORTED.to_string(), json!(true));
     }
     Ok(())
 }
 
 /// Gives the instances of `document` the values of `followers`, and returns
-/// whether it changed any: `moved` takes those that moved or changed their
-/// size, `kept` those that hold values of their own. The store may
+/// whether it changed any: `moved` takes those that did, without the joints
+/// fitted to them, `kept` those that hold values of their own. The store may
 /// hold children of one name in another order than Studio, so an instance
 /// whose values are not the ones Studio had is looked for among the others.
 fn take_values<'f>(
@@ -88,8 +138,8 @@ fn take_values<'f>(
     service: &str,
     read: &mut ReadRows<'_>,
     followers: &'f [Follower],
-    moved: &mut Vec<&'f EditorInstancePath>,
-    kept: &mut Vec<&'f EditorInstancePath>,
+    moved: &mut Vec<&'f Follower>,
+    kept: &mut Vec<&'f Follower>,
 ) -> Result<bool> {
     let root = editor_service_root_index(document, service).context("Store has no root")?;
     let mut names = HashMap::<&str, usize>::new();
@@ -161,7 +211,7 @@ fn take_values<'f>(
     let mut changed_any = false;
     for (found, row) in found.into_iter().zip(followers) {
         let Some(index) = found else {
-            kept.push(&row.path);
+            kept.push(row);
             continue;
         };
         let stored = &mut document.instances[index].properties;
@@ -175,7 +225,7 @@ fn take_values<'f>(
         changed_any |= changed;
         // A joint stays where it is; Studio only fitted it to its parts.
         if changed && !row.after.contains_key("C0") && !row.after.contains_key("C1") {
-            moved.push(&row.path);
+            moved.push(row);
         }
     }
     Ok(changed_any)
@@ -191,6 +241,62 @@ mod tests {
             version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
             instances,
         }
+    }
+
+    #[test]
+    fn a_push_that_staged_no_store_takes_the_projects() -> Result<()> {
+        use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let follower = json!({"className": "VehicleSeat", "pathSegments": ["Workspace", "Seat"],
+            "pathOrdinals": [1, 1], "before": {"Steer": 0}, "after": {"Steer": 1}, "beside": ["Steer"]});
+        let root = temp_dir("followers");
+        for (stores, takes) in [
+            (&["project"][..], true),
+            (&["project", "stage"], true),
+            (&[], false),
+        ] {
+            for side in ["project", "stage"] {
+                _ = std::fs::remove_dir_all(root.join(side));
+                std::fs::create_dir_all(root.join(side).join("instances"))?;
+            }
+            for side in stores {
+                let path = service_settings_path(&root.join(side).join("src/Workspace"));
+                let service = settings_instance("root", "Workspace", "Workspace", None);
+                let seat = settings_instance("seat", "Seat", "VehicleSeat", Some(0));
+                settings_document(vec![service, seat]).write_file(&path)?;
+            }
+            let answer = json!({"ok": true, "result": {"followers": [follower]}});
+            let (bridge, peer) = crate::editor::sync::transaction_recovery_tests::scripted_plugin(
+                true,
+                vec![("getEditorTransactionState", answer)],
+            );
+            let stage = root.join("stage");
+            let source = ProjectSourceArgs {
+                project_root: stage.clone(),
+                src_root: stage.join("src"),
+            };
+            let mut args = PushEditorChangesArgs::new(source, BridgeConnectionArgs::local(0.1));
+            args.link_project_root = Some(root.join("project"));
+            let mut changes = EditorChangeSet::default();
+            let mut summary = Map::from_iter([("followers".to_string(), json!(1))]);
+            adopt(&bridge, &mut changes, &args, Some("id"), &mut summary)?;
+            peer.join().unwrap();
+            let writes = changes.settings_writes.iter().map(|write| {
+                let store =
+                    crate::settings::bytecode::decode_settings_bytecode(write.store_bytes()?)?;
+                Ok((
+                    write.path.starts_with(&stage),
+                    store.instances[1].properties["Steer"] == 1,
+                ))
+            });
+            let writes = writes.collect::<Result<Vec<_>>>()?;
+            assert_eq!(writes, vec![(true, true); usize::from(takes)], "{stores:?}");
+            for key in ["changedAlong", REPORTED] {
+                assert_eq!(summary.contains_key(key), takes, "{key} {stores:?}");
+            }
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -217,6 +323,7 @@ mod tests {
             },
             before: Map::from_iter([("CFrame".into(), at(before))]),
             after: Map::from_iter([("CFrame".into(), at(after))]),
+            beside: Vec::new(),
         };
         // Each row: the wheels the store holds, what Studio moved (which
         // wheel, from, to), what the store holds then, how many moved along
@@ -297,5 +404,17 @@ mod tests {
             );
             assert_eq!((moved.len(), kept.len()), (moves, own), "{held:?}");
         }
+        // A value of the instance itself is told apart from its place.
+        let mut row = follower(1, 1.0, 11.0);
+        assert!(row.split_beside().is_none());
+        row.before.insert("MeshType".into(), json!("Head"));
+        row.after.insert("MeshType".into(), json!("FileMesh"));
+        row.beside = vec!["MeshType".into()];
+        let beside = row.split_beside().unwrap();
+        assert!(row.after.keys().eq(["CFrame"]) && row.before.keys().eq(["CFrame"]));
+        assert!(beside.after["MeshType"] == "FileMesh" && beside.before.len() == 1);
+        // The plugin names the type of an enum without a prefix.
+        let head = json!({"_type": "EnumItem", "enumType": "MeshType", "name": "Head"});
+        assert!(equal("SpecialMesh", "MeshType", None, Some(&head)));
     }
 }

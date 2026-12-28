@@ -214,6 +214,10 @@ impl Tree {
                     instance.attributes.insert(key.clone(), json!(value));
                 }
                 instance.properties.insert("UniqueId".into(), unique_id(id));
+                if node.source.is_some() {
+                    let marker = json!(crate::settings::EXTERNAL_SOURCE_MARKER);
+                    instance.properties.insert("Source".into(), marker);
+                }
                 instance
             })
             .collect();

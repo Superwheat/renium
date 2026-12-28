@@ -1459,10 +1459,14 @@ pub(super) fn verified_push_services(summary: &Map<String, Value>) -> Option<Has
     Some(services_verified_by(summary).collect())
 }
 
-/// The services a push's summary says Studio verified as it wrote them.
+/// The services a push's summary says Studio verified as it wrote them: none
+/// where Studio changed something along that the files hold otherwise.
 fn services_verified_by(summary: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    let along = ["movedAlong", "changedAlong"].map(|key| summary.get(key));
+    let unlike = (along.iter().flatten()).any(|along| along.get("notInFiles").is_some());
     ["nativeVerifiedServices", "fieldVerifiedServices"]
         .into_iter()
+        .filter(move |_| !unlike)
         .filter_map(|name| summary.get(name).and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)
@@ -1593,6 +1597,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             args,
             expected_project: Some(held_project),
             kept_stores: HashSet::new(),
+            merged: None,
         },
     )?;
     if pushed.summary.get("fallbackFullCapture") == Some(&Value::Bool(true)) {
@@ -1634,7 +1639,7 @@ pub(super) fn try_zero_capture_bulk_restore(
     let pending_fields = super::coordinator::deferred_fields(&pushed.summary)?;
     let has_pending_or_unsupported =
         !pending_fields.is_empty() || summary_has_pending_or_unsupported(&pushed.summary);
-    let generated_paths: HashSet<PathBuf> = pushed.generated.entries.keys().cloned().collect();
+    let no_generated = pushed.generated.entries.is_empty();
     let has_extra_mutations = !extracted.extra_mutation_paths.is_empty();
     let (disk_check, before_and_history) = std::thread::scope(|scope| {
         let disk_check = scope
@@ -1695,7 +1700,7 @@ pub(super) fn try_zero_capture_bulk_restore(
     let initial_verification_paths = zero_capture_verification_paths(
         active_context,
         &pushed.summary,
-        &generated_paths,
+        &pushed.read,
         &all_mutation_paths,
         None,
         None,
@@ -1703,7 +1708,7 @@ pub(super) fn try_zero_capture_bulk_restore(
         replacement.is_some(),
     );
     if !initial_verification_paths.is_empty()
-        || !generated_paths.is_empty()
+        || !no_generated
         || (!disk_matches && (has_extra_mutations || has_pending_or_unsupported))
     {
         let current = capture_snapshot(zctx.root, zctx.stage.publish_paths())?;
@@ -1714,10 +1719,10 @@ pub(super) fn try_zero_capture_bulk_restore(
         let verification_paths = zero_capture_verification_paths(
             active_context,
             &pushed.summary,
-            &generated_paths,
+            &pushed.read,
             &all_mutation_paths,
             Some(&current),
-            Some(held_project),
+            Some(&expected_after_push),
             has_adapters,
             replacement.is_some(),
         );
@@ -1772,7 +1777,8 @@ pub(super) fn try_zero_capture_bulk_restore(
             zctx.source_paths,
             &expected_after_push,
         )?;
-        let pulled = pulled.take().filter(|_| generated_paths.is_empty());
+        let pulled =
+            (pulled.take()).map(|pulled| pulled.follow_written(held_project, &pushed.generated));
         retain_full_push(
             zctx.bridge,
             zctx.cache_input,
@@ -1795,7 +1801,7 @@ pub(super) fn try_zero_capture_bulk_restore(
     let can_keep_pull_scope = zero_capture_can_keep_pull_scope(
         disk_matches,
         has_extra_mutations,
-        generated_paths.is_empty(),
+        no_generated,
         replacement.is_none(),
         has_pending_or_unsupported,
         &pushed.summary,
@@ -2465,6 +2471,7 @@ fn retry_full_push_without_bulk(
             args: retry_args,
             expected_project: Some(input.project),
             kept_stores: HashSet::new(),
+            merged: None,
         },
     )?;
     if let Some(release_result) = pushed.summary.remove("_inlineReleaseResult") {
@@ -3161,6 +3168,7 @@ fn push_compared_project(
             args: push_args,
             expected_project: Some(&project),
             kept_stores: HashSet::new(),
+            merged: None,
         },
     )?;
     if let Some(release_result) = pushed.summary.remove("_inlineReleaseResult") {
@@ -3558,29 +3566,27 @@ fn push_compared_project(
     let (mut readback_stage, mut readback, settle_verified_capture) = read_back()?;
     let publishes_import = settle_native_import && readback_stage.is_some();
     let VerifiedFullPush {
-        project: expected_after_push,
-        pulled,
-        ..
+        project, pulled, ..
     } = left;
     if let Some(enforcement) = &link_enforcement {
         super::staging::pack_read_only_link_scripts_with(
             enforcement,
             Path::new(&context.root),
-            &expected_after_push,
+            &project,
             &mut readback,
         )?;
     }
-    studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
+    studio_order::refer_as_sent(&order, &project, &mut readback)?;
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
     let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());
     let policy = verify::Verification::of(settle_verified_capture, &pending_fields, &values);
-    let sides = (&studio, &expected_after_push);
+    let sides = (&studio, &project);
     let known = (pending_fields.as_slice(), &values);
     let mut unkept = unkept::verified(sides, &mut readback, known, |readback| {
         verify::verify_committed_push_readback(
             &studio,
-            &expected_after_push,
+            &project,
             readback,
             &verification_paths,
             &mut prepared_verification,
@@ -3605,7 +3611,7 @@ fn push_compared_project(
         stage_verified_import_readback(stage, &readback, current.entries.keys())?;
         log_reconcile_timing("full push stage verified readback", phase);
     }
-    let files_held = expected_after_push == current;
+    let files_held = project == current;
     let published = (readback_stage.filter(|_| files_held && publishes_import))
         .map(|stage| {
             settle_native_import_files(
@@ -3632,9 +3638,7 @@ fn push_compared_project(
         context,
         bridge,
         &source_paths,
-        published
-            .as_ref()
-            .map_or(&expected_after_push, |_| &current),
+        published.as_ref().map_or(&project, |_| &current),
     )?;
     let kept_sourcemap = published.as_ref().and_then(import_settle::pulled_sourcemap);
     let pulled = pulled.filter(|_| published.is_none());
