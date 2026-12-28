@@ -52,10 +52,14 @@ function BridgeMicroProfiler.create(getService, clock, wait)
 		assert(size == HEADER + 1 and buffer.readu8(response, HEADER) == 1, `Studio's MicroProfiler refused command {command}`)
 	end
 
-	-- How many frames the recording that runs has, or nil.
+	-- How many frames the recording that runs has, and the number of the frame
+	-- that runs, or nil.
 	local function recording()
 		local status = send(10004, 1, 0)
-		return if buffer.readu32(status, HEADER) == 0 then nil else buffer.readu32(status, HEADER + 4)
+		if buffer.readu32(status, HEADER) == 0 then
+			return nil, nil
+		end
+		return buffer.readu32(status, HEADER + 4), buffer.readu32(status, HEADER + 8)
 	end
 
 	local function collect(on)
@@ -71,7 +75,12 @@ function BridgeMicroProfiler.create(getService, clock, wait)
 		return if ok then bytes else 0
 	end
 
-	local api = { recorded = recording }
+	local api = {}
+
+	function api.frame()
+		local _, frame = recording()
+		return frame
+	end
 
 	function api.release()
 		if slot then

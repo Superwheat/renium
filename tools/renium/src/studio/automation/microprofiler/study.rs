@@ -322,10 +322,9 @@ impl Study {
         let mut study = Self::new();
         study.whose = question.whose;
         let capture = Capture::open(bytes)?;
-        let mut earlier = question.earlier;
         for index in 0..capture.segments.len() {
             let mut segment = capture.segment(index)?;
-            segment.leave_out(&mut earlier);
+            segment.leave_out(question.first);
             study.segment(segment, question);
         }
         Ok(study)
@@ -1441,10 +1440,10 @@ impl Study {
 }
 
 /// The frames of a whole capture.
-pub(super) fn frames(bytes: &[u8], earlier: u64, whose: Whose) -> Result<Study> {
+pub(super) fn frames(bytes: &[u8], first: u32, whose: Whose) -> Result<Study> {
     let question = Question {
         top: 1,
-        earlier,
+        first,
         whose,
         ..Question::default()
     };
@@ -1469,8 +1468,8 @@ fn scene_turns(study: &Study) -> Vec<Turn> {
 }
 
 /// The turns of a recorded scene, and the frames that none of them has.
-pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<(Vec<Turn>, Option<Value>)> {
-    let study = frames(bytes, earlier, Whose::Process)?;
+pub(super) fn views(bytes: &[u8], first: u32) -> Result<(Vec<Turn>, Option<Value>)> {
+    let study = frames(bytes, first, Whose::Process)?;
     Ok((scene_turns(&study), study.left_out()))
 }
 
@@ -1524,7 +1523,7 @@ mod tests {
         Question {
             top: 10,
             scope,
-            earlier: 1,
+            first: 2,
             every: true,
             budget: 16.7,
             ..Question::default()
@@ -1536,11 +1535,11 @@ mod tests {
     fn studied(scope: Option<&str>, profile: Option<Vec<Value>>) -> Result<Value> {
         let question = question(scope);
         let mut study = Study::new();
-        study.segment(recorded(&mut question.earlier.clone()), &question);
+        study.segment(recorded(question.first), &question);
         study.summed().answer(&question, profile.as_ref())
     }
 
-    fn recorded(earlier: &mut u64) -> Segment {
+    fn recorded(first: u32) -> Segment {
         const TIMERS: [(&str, &str); 5] = [
             ("Render", "Prepare"),
             ("Script", "Script_Pets"),
@@ -1568,7 +1567,7 @@ mod tests {
         // which scopes were open.
         let frames: Vec<_> = [0, 0, 0, 0, 0, 1000].map(frame).into_iter().collect();
         let mut segment = sample(&TIMERS, &["RBX Main", "RBX Worker 1"], &frames);
-        segment.leave_out(earlier);
+        segment.leave_out(first);
         segment
     }
 
@@ -1582,7 +1581,7 @@ mod tests {
             };
             let mut study = Study::new();
             study.whose = whose;
-            study.segment(recorded(&mut 1), &question);
+            study.segment(recorded(2), &question);
             study.summed().answer(&question, None).unwrap()
         };
         let own = answer(Whose::Server);
@@ -1708,12 +1707,12 @@ mod tests {
     fn frames_from_before_and_frames_not_recorded_whole_are_told_apart() {
         let question = question(None);
         let mut study = Study::new();
-        let mut segment = recorded(&mut 0);
+        let mut segment = recorded(0);
         // The profiler was off before the third frame, and lost one after it.
         for frame in &mut segment.frames[2..] {
             frame.absolute += 500;
         }
-        segment.leave_out(&mut 0);
+        segment.leave_out(0);
         assert_eq!(segment.frames.len(), 4);
         segment.frames[1].whole = false;
         study.segment(segment, &question);
@@ -1931,7 +1930,7 @@ mod tests {
         let first = [(1, 900.0 * MB), (2, 100.0 * MB), (3, 500.0 * MB)];
         let gpu = [(2, 5e3), (3, 5e3)];
         let mut one = segment(0, &[(total, &first), (GPU_TIME, &gpu)]);
-        one.leave_out(&mut 1);
+        one.leave_out(2);
         study.segment(one, &question(None));
         // Studio repeats what the segment before it held.
         let then = [

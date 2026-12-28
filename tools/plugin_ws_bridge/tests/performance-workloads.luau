@@ -6,8 +6,8 @@ local Performance = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgePerforma
 local MicroProfiler = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeMicroProfiler.module.luau"))()
 
 -- Studio's side of the MicroProfiler: slot 4 holds someone's capture, the first
--- start is refused, and a recording of 20 earlier frames is in its slot two
--- frames after it was ended.
+-- start is refused, and a recording that has 20 frames in frame 500 is in its
+-- slot two frames after it was ended.
 local function studioProfiler(sent)
 	local slots, target, ending, refused = { 0, 0, 0, 9 }, nil, nil, false
 	return {
@@ -33,6 +33,7 @@ local function studioProfiler(sent)
 			if command == 10004 then
 				buffer.writeu32(response, 32, if target then 1 else 0)
 				buffer.writeu32(response, 36, self.frames)
+				buffer.writeu32(response, 40, 500)
 				return 60
 			elseif command == 10006 and not refused then
 				refused = true
@@ -160,7 +161,7 @@ for side, answers in { server = true, client = false } do
 	end
 	assert(not listening(), "the count ends with the capture")
 	assert(measured.heartbeat.fps == 62 and measured.heartbeat.p50Ms == 10 and measured.heartbeat.maxMs == 200)
-	assert(measured.luauMb == 17 and measured.totalMb == 3000 and measured.pingMs.Ann == 120 and measured.traceMissing == nil and measured.earlierFrames == 20, measured.traceMissing)
+	assert(measured.luauMb == 17 and measured.totalMb == 3000 and measured.pingMs.Ann == 120 and measured.traceMissing == nil and measured.firstFrame == 500, measured.traceMissing)
 	assert(measured.startedAt < 2000, "it says when the recording began")
 	assert(result.bytes == 4 * 1024 * 1024 and buffer.len(result.data) == 3 * 1024 * 1024 and result.nextPage == 2)
 	local last = api.page({ captureId = "one", page = 2 })
