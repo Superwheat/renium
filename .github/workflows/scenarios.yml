@@ -1,9 +1,10 @@
 name: Scenario matrix
 
-# The live scenario matrix: every row drives the Renium installed on the
-# maintainer's runner against scratch copies of the fixture places in real
-# Studios, several Studios at once. The Release workflow calls it before it
-# publishes, and it can be started by hand for any commit or selection.
+# The live scenario matrix: every row drives this release's own Renium against
+# scratch copies of the fixture places in real Studios, several Studios at
+# once. Only the Release workflow calls it, before it publishes: the machine
+# with the signed-in Studio takes a job from a release tag and from nothing
+# else.
 on:
   workflow_call:
     inputs:
@@ -16,20 +17,6 @@ on:
       shards:
         type: string
         default: "4"
-  workflow_dispatch:
-    inputs:
-      only:
-        description: Comma-separated scenario ids; empty runs every row
-        type: string
-        default: ""
-      area:
-        description: Comma-separated areas (sync, sync_live, play, lifecycle, links, plugins, ...); empty runs all
-        type: string
-        default: ""
-      shards:
-        description: Studios to run at once
-        type: string
-        default: "4"
 
 permissions:
   contents: read
@@ -37,9 +24,9 @@ permissions:
 jobs:
   windows:
     name: Live scenarios (Windows)
-    # The fixtures, the signed-in Studio and the installed Renium live on the
-    # maintainer's Windows machine.
-    runs-on: ["self-hosted", "Windows", "X64"]
+    # The machine with the fixtures and the signed-in Studio. Its runner is
+    # registered for this one job when a release waits for it.
+    runs-on: ["release-scenarios"]
     timeout-minutes: 150
     # The Studios of two matrix runs would take each other's slots.
     concurrency:
@@ -53,28 +40,39 @@ jobs:
         with:
           clean: false
 
-      # The rows drive the Renium installed on this machine, so a green run
-      # only speaks for this commit when the installed build is this commit:
-      # the CLI by the commit it was built from, the Studio plugin by its
-      # bytes (a plugin build is reproducible).
-      - name: Check that the installed Renium is this commit
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-Windows-X64
+          path: ${{ runner.temp }}/release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: integration
+          path: ${{ runner.temp }}/release
+
+      # A green run speaks for the files that get published: the rows drive the
+      # CLI and the Studio plugin this release built.
+      - name: Install this release's Renium
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $rbx = Join-Path $env:LOCALAPPDATA "Renium\bin\rbx.exe"
-          if (-not (Test-Path -LiteralPath $rbx -PathType Leaf)) { throw "Renium is not installed on this runner" }
+          $bin = Join-Path $env:LOCALAPPDATA "Renium\bin"
+          $release = Join-Path $env:RUNNER_TEMP "release"
+          Expand-Archive -LiteralPath (Get-Item (Join-Path $release "renium-*-windows-x64.zip")).FullName -DestinationPath $bin -Force
+          $rbx = Join-Path $bin "rbx.exe"
+          Copy-Item -LiteralPath (Join-Path $bin "renium.exe") -Destination $rbx -Force
+          $plugin = Join-Path $release "Renium.rbxm"
+          & $rbx setup --repair --file $plugin
           $head = git rev-parse --short=12 HEAD
           $doctor = & $rbx dr --json --root $env:RUNNER_TEMP | ConvertFrom-Json
-          if ($doctor.gitHash -ne $head) {
-            throw "The installed Renium was built from $($doctor.gitHash), not from $head. Build and install this commit on the runner, then run this job again."
-          }
-          $built = Join-Path $env:RUNNER_TEMP "Renium-scenarios.rbxm"
-          rojo build tools/plugin_ws_bridge/Renium.project.json --output $built
-          $expected = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($doctor.gitHash -ne $head) { throw "The release's CLI was built from $($doctor.gitHash), not from $head" }
+          $expected = (Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash.ToLowerInvariant()
           $status = & $rbx --output-mode json setup --status | ConvertFrom-Json
-          if ($status.installedSha256 -ne $expected) {
-            throw "The Studio plugin installed on this runner is not the plugin of $head. Install this commit's plugin (rbx setup --repair --file Renium.rbxm), then run this job again."
-          }
-          "Installed Renium $($doctor.version) is commit $head, CLI and Studio plugin"
+          if ($status.installedSha256 -ne $expected) { throw "Studio does not have the plugin of this release" }
+          "Installed Renium $($doctor.version), commit $head, CLI and Studio plugin"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: tools/renium-vscode-extension/.node-version
 
       # The collaboration relay row runs the relay Worker under wrangler from
       # the repository's own packages.
