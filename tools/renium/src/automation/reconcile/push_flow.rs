@@ -280,43 +280,50 @@ fn reuse_verified_full_push(
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
 }
 
+type ReadForPush = (ExportProjectStage, Option<ProjectSnapshot>);
+
 /// The stage of a push. In a project that maps files the push goes by one
 /// read of the project, which it gives: what others write in the meantime goes
 /// out with the next push. Where `held` says what Studio has, that is all it
 /// needs so far; a capture of Studio goes over a copy of the files, which are
 /// then what was read.
-fn stage_for_push(
-    (context, bridge): (&BoundContext, &BridgeServer),
+fn read_for_push(
     root: &Path,
     src_dir: &Path,
     services: &[String],
     held: bool,
-) -> Result<(ExportProjectStage, Option<ProjectSnapshot>)> {
-    if !requires_temporary_stage(root)? {
-        let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
-        return Ok((stage, None));
-    }
-    let read = || -> Result<_> {
-        if held {
-            let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
-            let project = capture_snapshot(root, stage.publish_paths())?;
-            return Ok((stage, project));
-        }
+) -> Result<ReadForPush> {
+    let _listed = crate::system::listing::ListedOnce::begin();
+    let maps = requires_temporary_stage(root)?;
+    if maps && !held {
         let stage = ExportProjectStage::create(root, src_dir, services)?;
         let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
-        Ok((stage, project))
-    };
-    let (mut stage, mut project) = read()?;
-    if FILES_GO_FOR_A_MOMENT {
+        return Ok((stage, Some(project)));
+    }
+    let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
+    let project = maps.then(|| capture_snapshot(root, stage.publish_paths()));
+    Ok((stage, project.transpose()?))
+}
+
+/// What `read` gives, or `begun` did, once more where a file was gone for a
+/// moment.
+fn stage_for_push(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    root: &Path,
+    read: impl Fn() -> Result<ReadForPush>,
+    begun: Option<Result<ReadForPush>>,
+) -> Result<ReadForPush> {
+    let (stage, project) = begun.unwrap_or_else(&read)?;
+    if FILES_GO_FOR_A_MOMENT && let Some(project) = &project {
         let scopes = ScopeSet::new(stage.publish_paths());
         let synced = synced_files(context, bridge)?;
         let before = synced.hashes.keys().filter(|path| scopes.contains(path));
-        if misses_a_file(root, before, &project) {
+        if misses_a_file(root, before, project) {
             list_again();
-            (stage, project) = read()?;
+            return read();
         }
     }
-    Ok((stage, Some(project)))
+    Ok((stage, project))
 }
 
 /// The services in which only a capture says what Studio has, where `held`
@@ -2624,9 +2631,13 @@ fn push_compared_project(
     } = verified_candidate.map_or_else(TakenBaseline::default, |candidate| (*candidate).into());
     let candidate_proof = candidate_parts.as_ref().map(|(proof, _)| proof.clone());
     let continue_native_relay = previous_attributes.is_some();
-    let (mut guard, initial_state) = if let Some(guard) = guard {
-        (guard.clone(), Value::Null)
-    } else {
+    let src_dir = push_args.project.src_root.clone();
+    let root = push_args.project.project_root.clone();
+    let read = |held| read_for_push(&root, &src_dir, services, held);
+    let mut take_guard = || {
+        if let Some(guard) = guard {
+            return Ok((guard.clone(), Value::Null));
+        }
         current_studio_change_guard_verifying_continuing(
             context,
             bridge,
@@ -2647,8 +2658,16 @@ fn push_compared_project(
                 )?;
                 Ok(())
             },
-        )?
+        )
     };
+    // Where nothing is held, the files are read while Studio takes the guard.
+    let (taken, begun) = std::thread::scope(|scope| {
+        let begun = (candidate_parts.is_none()).then(|| scope.spawn(|| read(false)));
+        let taken = take_guard();
+        let begun = begun.map(|begun| begun.join().expect("The read of the files panicked"));
+        (taken, begun)
+    });
+    let (mut guard, initial_state) = taken?;
     log_reconcile_timing("full push guard", phase);
     let previous = previous_attributes.take();
     native_relay =
@@ -2670,11 +2689,9 @@ fn push_compared_project(
     // surviving listeners before disconnecting its shared signal.
     let mut tracking_release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    let src_dir = push_args.project.src_root.clone();
-    let root = push_args.project.project_root.clone();
     let mut holds_files = verified_baseline.is_none() && scoped_baseline.is_none();
-    let staged = |held| stage_for_push((context, bridge), &root, &src_dir, services, held);
-    let (mut stage, project) = staged(!holds_files)?;
+    let staged = |held, begun| stage_for_push((context, bridge), &root, || read(held), begun);
+    let (mut stage, project) = staged(!holds_files, begun)?;
     if !keeps_studio_changes {
         stage.unkept = Mutex::new(UnkeptValues::Changed);
     }
@@ -2745,7 +2762,7 @@ fn push_compared_project(
     let scoped = scoped_capture_services.is_some() && scoped_baseline.is_some();
     if requires_stage && !holds_files && !takes_held && !scoped {
         let unkept = std::mem::take(&mut stage.unkept);
-        (stage, project) = staged(false)?;
+        (stage, project) = staged(false, None)?;
         (stage.unkept, holds_files) = (unkept, true);
     }
     let capture_project = || project.map_or_else(|| capture_snapshot(&root, &source_paths), Ok);
