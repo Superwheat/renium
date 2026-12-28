@@ -1053,10 +1053,19 @@ fn unix_zombie(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn linux_state(pid: u32, wanted: char) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(')')
-            .is_some_and(|(_, state)| state.trim_start().starts_with(wanted))
-    })
+    linux_stat(pid).is_some_and(|stat| stat[0].starts_with(wanted))
+}
+
+/// What Linux tells of a process after its name: its state first, the number
+/// of its threads at 17, and when it started at 19. The first thread is asked,
+/// because the line of the process itself adds up all its threads, of which a
+/// Studio has hundreds.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_stat(pid: u32) -> Option<Vec<String>> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat")).ok()?;
+    let (_, told) = stat.rsplit_once(')')?;
+    let told = told.split_whitespace().map(str::to_string);
+    Some(told.collect()).filter(|told: &Vec<String>| told.len() > 19)
 }
 
 /// Whether a signal, such as that of Ctrl+Z, stopped a process until it is

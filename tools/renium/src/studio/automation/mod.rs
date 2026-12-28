@@ -3629,7 +3629,7 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_play_clients(bridge: &BridgeServer, server_runtime_id: &str) -> Vec<Value> {
     let owner = bridge
-        .list_bridge_clients()
+        .clients_of(server_runtime_id)
         .into_iter()
         .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(server_runtime_id))
         .and_then(|entry| {
@@ -3878,7 +3878,7 @@ fn client_player_name(bridge: &BridgeServer, runtime_id: &str) -> Option<String>
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let name = bridge
-            .list_bridge_clients()
+            .clients_of(runtime_id)
             .into_iter()
             .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(runtime_id))
             .and_then(|entry| {
@@ -3961,7 +3961,7 @@ fn wait_for_server_to_drop(
 
 fn wait_for_channel_to_close(bridge: &BridgeServer, runtime_id: &str) -> bool {
     let deadline = Instant::now() + LEAVE_TIMEOUT;
-    while runtime_ids(&bridge.list_bridge_clients()).contains(runtime_id) {
+    while runtime_ids(&bridge.clients_of(runtime_id)).contains(runtime_id) {
         if Instant::now() >= deadline {
             return false;
         }
@@ -7766,7 +7766,7 @@ impl View {
 
 fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value> {
     bridge
-        .list_bridge_clients()
+        .clients_of(&launch.edit_runtime_id)
         .into_iter()
         .filter(|entry| {
             entry.get("launchNonce").and_then(Value::as_str) == Some(launch.nonce.as_str())
@@ -8353,40 +8353,16 @@ fn single_play_launch_nonce(clients: &[Value]) -> Option<String> {
 }
 
 fn studio_play_clients(bridge: &BridgeServer, edit_runtime_id: &str) -> Vec<Value> {
-    let clients = bridge.list_bridge_clients();
-    let same_process_runtime_ids = bridge
-        .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
-        .map(|edit_pid| {
-            clients
-                .iter()
-                .filter_map(|entry| {
-                    let role = entry.get("role").and_then(Value::as_str)?;
-                    let target = match role {
-                        BRIDGE_ROLE_PLAY_SERVER => BridgeTarget::Main,
-                        BRIDGE_ROLE_PLAY_CLIENT => BridgeTarget::Client,
-                        _ => return None,
-                    };
-                    let runtime_id = entry.get("runtimeId").and_then(Value::as_str)?;
-                    (bridge.studio_pid_for_runtime(target, runtime_id).ok() == Some(edit_pid))
-                        .then(|| runtime_id.to_string())
-                })
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-
+    let mut clients = bridge.clients_of(edit_runtime_id);
+    let edit_pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    clients.retain(|entry| {
+        matches!(
+            entry["role"].as_str(),
+            Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
+        ) && (entry["launchEditRuntimeId"] == edit_runtime_id
+            || edit_pid.as_ref().is_ok_and(|pid| entry["pid"] == *pid))
+    });
     clients
-        .into_iter()
-        .filter(|entry| {
-            matches!(
-                entry.get("role").and_then(Value::as_str),
-                Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
-            ) && (entry.get("launchEditRuntimeId").and_then(Value::as_str) == Some(edit_runtime_id)
-                || entry
-                    .get("runtimeId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|runtime_id| same_process_runtime_ids.contains(runtime_id)))
-        })
-        .collect()
 }
 
 fn play_status_is_running(status: &Value) -> bool {
@@ -8614,7 +8590,7 @@ fn request_play_runtimes_to_stop(
     if !players.is_empty() {
         crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
     }
-    let inventory = bridge.list_bridge_clients();
+    let inventory = bridge.clients_of(edit_runtime_id);
     // The runtimes are told at the same time, with a short wait: a runtime
     // that is already tearing down never answers, and the Edit window's own
     // stop call is what ends the session.

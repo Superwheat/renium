@@ -6675,7 +6675,8 @@ fn push_with_reader_platform(
         None
     } else {
         changes.take_saved_fields(review_project_root(&args), || {
-            Ok((bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?).runtime_id)
+            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+            Ok(info.runtime_id.clone())
         })?
     };
     log_timing("native editor package ownership", phase_started);
@@ -7850,7 +7851,8 @@ fn apply_direct_saved_field(
     }
     let runtime = bridge
         .cached_bridge_info_for_target(BridgeTarget::Edit)?
-        .runtime_id;
+        .runtime_id
+        .clone();
     if !args.yes && !global_yes() {
         match request_editor_push_review(
             bridge,

@@ -503,9 +503,7 @@ pub(crate) fn process_start_identity(pid: u32) -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let tail = stat.rsplit_once(')')?.1.trim();
-        tail.split_whitespace().nth(19).map(str::to_string)
+        crate::daemon::linux_stat(pid).map(|mut stat| stat.swap_remove(19))
     }
     #[cfg(target_os = "macos")]
     {

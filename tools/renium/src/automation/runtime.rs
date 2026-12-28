@@ -1744,7 +1744,7 @@ fn close_studio(
     );
     let studio = ConnectedStudio {
         pid,
-        runtime_id: info.runtime_id,
+        runtime_id: info.runtime_id.clone(),
         local: file.is_some() || unpublished,
         target: automation::StudioReopenTarget {
             file,
@@ -4825,7 +4825,7 @@ fn restore_studio_for_request(
     if !state.first_request_to(runtime_id) {
         return Ok(());
     }
-    let clients = bridge.list_bridge_clients();
+    let clients = bridge.clients_of(runtime_id);
     let studio = clients.iter().find(|c| c["runtimeId"] == runtime_id);
     if let Some(outdated) = studio.and_then(crate::studio::diagnosis::outdated_studio) {
         crate::daemon::emit_request_notice(&outdated);
