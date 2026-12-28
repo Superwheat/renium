@@ -2,12 +2,8 @@ use super::file_edits::held_at_last_sync;
 use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
-use crate::settings::bytecode::blocks::{
-    decode_rows, instance_count, same_structure_frame, values_unlike,
-};
-use crate::settings::equivalence::{
-    SettingsAlignment, align_pulled_settings_bytes_to_reference, pulled_instance_values_unchanged,
-};
+use crate::settings::bytecode::blocks::same_structure_frame;
+use crate::settings::equivalence::a_pull_changes;
 use crate::snapshot::export::{SettledFiles, is_store_path};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,46 +278,6 @@ impl Pulled {
         studio.exchange(moved);
         followed
     }
-}
-
-/// What a pull of all that Studio holds in a store of `service` changes in the
-/// one of the `files`, or `None` where it leaves that as it is.
-fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
-    let counts = instance_count(files).zip(instance_count(studio));
-    if counts.is_some_and(|(files, studio)| files != studio) {
-        return Ok(Some("another number of instances".into()));
-    }
-    let paired = match same_structure_frame(files, studio) {
-        true => None,
-        false => under_ids_of(files, studio)?,
-    };
-    let given = studio;
-    let studio = paired.as_deref().unwrap_or(studio);
-    let Some(unlike) = values_unlike(files, studio)? else {
-        // Studio may list the same instances in another order.
-        return Ok(
-            match align_pulled_settings_bytes_to_reference(files, given)? {
-                SettingsAlignment::Equivalent => None,
-                SettingsAlignment::Changed(_) => Some("other instances".into()),
-            },
-        );
-    };
-    let rows = unlike.keys().copied().collect::<Vec<_>>();
-    let (files, studio) = rayon::join(|| decode_rows(files, &rows), || decode_rows(studio, &rows));
-    let (mut as_held, mut as_named) = (true, true);
-    let sides = files?.0.into_iter().zip(studio?.0);
-    for ((held, now), names) in sides.zip(unlike.values()) {
-        let same = pulled_instance_values_unchanged(&held, &now, Some(service))?;
-        let (same_held, same_named) = same.unwrap_or_default();
-        let same_id = held.properties.get("UniqueId") == now.properties.get("UniqueId");
-        as_held &= same_held && same_id;
-        as_named &= same_named && same_id;
-        if !as_held && !as_named {
-            let names = Vec::from_iter(names.iter().map(String::as_str)).join(", ");
-            return Ok(Some(format!("another {names} of {}", held.name)));
-        }
-    }
-    Ok(None)
 }
 
 pub(crate) struct VerifiedFullPush {
@@ -647,19 +603,6 @@ impl VerifiedFullPush {
             left: LeftAlone::default(),
             relay: None,
         }
-    }
-
-    /// What `ask` says of it while its pull goes by `proof`, where there is one.
-    pub(super) fn going_by<T>(&mut self, proof: Option<Value>, ask: impl Fn(&Self) -> T) -> T {
-        let Some((proof, pulled)) = proof.zip(self.pulled.as_mut()) else {
-            return ask(self);
-        };
-        let own = std::mem::replace(&mut pulled.proof, proof);
-        let answer = ask(self);
-        if let Some(pulled) = &mut self.pulled {
-            pulled.proof = own;
-        }
-        answer
     }
 
     /// A baseline used again lasts as long as a new one.
@@ -1523,6 +1466,33 @@ pub(crate) fn capture_push_proof_for_settlement(
         .get("verifiedPushProof")
         .filter(|value| !value.is_null())
         .cloned())
+}
+
+/// Has the plugin keep Studio's proof of now for what was just `pulled`, where
+/// that has none yet. An import that settles by it asks `for_settlement`.
+pub(super) fn prove_pulled(
+    bridge: &BridgeServer,
+    guard: &StudioChangeGuard,
+    pulled: Option<&mut Pulled>,
+    for_settlement: bool,
+) -> Result<()> {
+    let Some(pulled) = pulled.filter(|pulled| pulled.proof.is_null()) else {
+        return Ok(());
+    };
+    let mut state = studio_change_state(
+        bridge,
+        &guard.runtime_id,
+        json!({
+            "start": false,
+            "capturePushProof": true,
+            "keepForPull": true,
+            "keepForSettlement": for_settlement,
+        }),
+    )?;
+    if state["keptForPull"] == true {
+        pulled.proof = state["verifiedPushProof"].take();
+    }
+    Ok(())
 }
 
 /// Holds `entry` as the runtime's baseline, dropping expired ones and the

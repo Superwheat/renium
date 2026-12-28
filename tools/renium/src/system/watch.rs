@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use anyhow::{Context, Result, anyhow};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -9,9 +9,25 @@ use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveM
 
 use crate::system::LockRecover;
 
+type Sender = mpsc::SyncSender<notify::Result<Event>>;
+
+/// Ends a wait for the next event, with one that names no path.
+#[derive(Clone, Debug)]
+pub(crate) struct Waker(Weak<Sender>);
+
+impl Waker {
+    pub(crate) fn wake(&self) {
+        if let Some(sender) = self.0.upgrade() {
+            // Where the queue is full, nobody waits.
+            let _ = sender.try_send(Ok(Event::new(EventKind::Other)));
+        }
+    }
+}
+
 pub(crate) struct FileWatcher {
     watcher: RecommendedWatcher,
     receiver: mpsc::Receiver<notify::Result<Event>>,
+    waker: Waker,
     lost: Arc<Lost>,
     roots: BTreeMap<PathBuf, bool>,
 }
@@ -41,11 +57,7 @@ impl Lost {
 
 /// Linux tells of every file opened for reading too: passed on, each look at a
 /// changed file would be the next event.
-fn pass_on(
-    event: notify::Result<Event>,
-    sender: &mpsc::SyncSender<notify::Result<Event>>,
-    lost: &Lost,
-) {
+fn pass_on(event: notify::Result<Event>, sender: &Sender, lost: &Lost) {
     let folders = match &event {
         Ok(event) if matches!(event.kind, EventKind::Access(access) if access != AccessKind::Close(AccessMode::Write)) =>
         {
@@ -99,6 +111,8 @@ pub(crate) fn watch_error(error: notify::Error) -> anyhow::Error {
 impl FileWatcher {
     pub(crate) fn new(capacity: usize) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(capacity);
+        let sender = Arc::new(sender);
+        let waker = Waker(Arc::downgrade(&sender));
         let lost = Arc::new(Lost::default());
         let callback_lost = Arc::clone(&lost);
         let watcher = RecommendedWatcher::new(
@@ -109,6 +123,7 @@ impl FileWatcher {
         Ok(Self {
             watcher,
             receiver,
+            waker,
             lost,
             roots: BTreeMap::new(),
         })
@@ -206,8 +221,26 @@ impl FileWatcher {
         &self.receiver
     }
 
+    pub(crate) fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
     pub(crate) fn take_overflowed(&self) -> bool {
         self.lost.events.swap(false, Ordering::AcqRel)
+    }
+
+    /// Drops what was told so far, for a caller that reads all files next. Of
+    /// a folder that came, Linux may not know yet, so the next `set_inputs`
+    /// goes through all of them.
+    pub(crate) fn skip_told(&self) {
+        let is_folder = |path: &PathBuf| path.is_dir() && !path.is_symlink();
+        let folders = (self.receiver.try_iter())
+            .filter(|event| (event.as_ref()).is_ok_and(|event| event.paths.iter().any(is_folder)))
+            .count();
+        let overflowed = self.take_overflowed();
+        if cfg!(target_os = "linux") && (overflowed || folders > 0) {
+            self.lost.folders.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -259,6 +292,47 @@ mod tests {
         std::fs::write(folder.join("a.luau"), "return 1").unwrap();
         let told = watcher.receiver().recv_timeout(Duration::from_secs(10));
         told.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_came_before_all_files_were_read_is_watched() {
+        let root = crate::tests::support::temp_dir("watch-skipped");
+        let mut watcher = FileWatcher::new(64).unwrap();
+        let inputs = (BTreeSet::new(), BTreeSet::from([root.clone()]));
+        watcher.set_inputs(&inputs.0, &inputs.1).unwrap();
+        let folder = root.join("new");
+        std::fs::create_dir(&folder).unwrap();
+        let told = watcher.receiver().recv_timeout(Duration::from_secs(10));
+        let (sender, receiver) = mpsc::sync_channel(4);
+        sender.send(told.unwrap()).unwrap();
+        let receiver = std::mem::replace(&mut watcher.receiver, receiver);
+        watcher.skip_told();
+        assert!(watcher.receiver().try_recv().is_err());
+        assert_eq!(
+            watcher.lost.folders.load(Ordering::Acquire),
+            cfg!(target_os = "linux")
+        );
+        watcher.receiver = receiver;
+        watcher.set_inputs(&inputs.0, &inputs.1).unwrap();
+        assert!(!watcher.lost.folders.load(Ordering::Acquire));
+        watcher.skip_told();
+        std::fs::write(folder.join("a.luau"), "return 1").unwrap();
+        let told = watcher.receiver().recv_timeout(Duration::from_secs(10));
+        told.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_wait_for_events_can_be_ended() {
+        let watcher = FileWatcher::new(1).unwrap();
+        let waker = watcher.waker();
+        waker.wake();
+        waker.wake();
+        let woken = watcher.receiver().recv_timeout(Duration::from_secs(10));
+        assert!(woken.unwrap().unwrap().paths.is_empty());
+        assert!(watcher.receiver().try_recv().is_err());
+        assert!(!watcher.take_overflowed());
+        drop(watcher);
+        waker.wake();
     }
 
     #[test]

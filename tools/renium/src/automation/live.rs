@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,7 +43,7 @@ use crate::system::files::{
 };
 use crate::system::listing::{Kind, ListedOnce, Listing};
 use crate::system::path_map::PathMap;
-use crate::system::watch::{FileWatcher, watch_error};
+use crate::system::watch::{FileWatcher, Waker, watch_error};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
 const SETTLE_QUIET_PERIOD: Duration = Duration::from_millis(100);
@@ -394,6 +394,8 @@ struct Control {
     stop: AtomicBool,
     observer_lease: Mutex<Option<Arc<BridgeRequestLease>>>,
     observer_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    /// Ends the wait of the session's worker for the next event.
+    waker: OnceLock<Waker>,
     retry: AtomicBool,
     retry_pull: AtomicBool,
     review_settled: AtomicBool,
@@ -484,6 +486,7 @@ impl Control {
             stop: AtomicBool::new(false),
             observer_lease: Mutex::new(None),
             observer_thread: Mutex::new(None),
+            waker: OnceLock::new(),
             retry: AtomicBool::new(false),
             retry_pull: AtomicBool::new(false),
             review_settled: AtomicBool::new(false),
@@ -532,6 +535,13 @@ impl Control {
         }
         drop(changes);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = self.waker.get() {
+            waker.wake();
+        }
     }
 
     fn queue(&self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -561,6 +571,7 @@ impl Control {
         status.pending_paths = pending.into_iter().collect();
         drop(status);
         self.notify_sync_state();
+        self.wake();
     }
 
     fn notify_files(&self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -570,6 +581,7 @@ impl Control {
             .extend(paths.into_iter().map(|path| absolute(path, &self.root)));
         drop(changes);
         self.notify_sync_state();
+        self.wake();
     }
 
     fn rebase_then_resume(&self, rebase: Rebase) -> Result<()> {
@@ -595,6 +607,7 @@ impl Control {
         };
         self.reset.store(true, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.wake();
         let mut state = self.reset_state.lock_recover();
         while state.completed < sequence {
             // A session that ended reads the files anew when it starts again.
@@ -631,6 +644,7 @@ impl Control {
         self.retry.store(true, Ordering::Release);
         self.status.lock_recover().error = None;
         self.notify_sync_state();
+        self.wake();
     }
 
     /// What came of recording a push or pull as the last sync: where that
@@ -661,6 +675,7 @@ impl Control {
         }
         if changed {
             self.notify_sync_state();
+            self.wake();
         }
     }
 
@@ -729,6 +744,7 @@ impl Control {
             .map_or(0, |count| count.saturating_sub(release));
         self.status.lock_recover().paused = remaining > 0;
         self.notify_sync_state();
+        self.wake();
     }
 
     fn resume(&self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -745,6 +761,7 @@ impl Control {
             .unwrap_or(0);
         self.status.lock_recover().paused = previous > 1;
         self.notify_sync_state();
+        self.wake();
     }
 
     fn begin_sync(&self, generation: u64) -> Option<SyncActivity<'_>> {
@@ -1024,6 +1041,7 @@ impl Control {
 
     fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.wake();
         if let Some(lease) = self.observer_lease.lock_recover().as_ref() {
             lease.cancel();
         }
@@ -1442,7 +1460,7 @@ impl Manager {
         let moot_decisions = std::mem::take(&mut setup.moot_decisions);
         log_live_timing("startup reconcile", phase);
         let phase = Instant::now();
-        let project = open_watch_project(&context)?;
+        let project = WatchedProject::open(&context)?;
         log_live_timing("startup watcher open", phase);
         let phase = Instant::now();
         let current = scan(&project)?;
@@ -1697,7 +1715,7 @@ impl Manager {
         if self.control(context.id).is_none() {
             return Ok(None);
         }
-        let project = open_watch_project(context)?;
+        let project = read_watch_project(context)?;
         let (full, scopes, entries) = if let Some(paths) = paths {
             let scopes = paths
                 .iter()
@@ -2093,7 +2111,6 @@ fn saved_studio_target(bytes: &[u8]) -> Option<StudioReopenTarget> {
 }
 
 struct WatchProject {
-    watcher: FileWatcher,
     root: PathBuf,
     source: PathBuf,
     git: Option<PathBuf>,
@@ -2102,7 +2119,40 @@ struct WatchProject {
     full_push: BTreeSet<PathBuf>,
 }
 
-fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
+/// A project and what tells of changes to its files.
+struct WatchedProject {
+    inputs: WatchProject,
+    watcher: FileWatcher,
+}
+
+impl std::ops::Deref for WatchedProject {
+    type Target = WatchProject;
+
+    fn deref(&self) -> &WatchProject {
+        &self.inputs
+    }
+}
+
+impl WatchedProject {
+    fn open(context: &BoundContext) -> Result<Self> {
+        let inputs = read_watch_project(context)?;
+        let mut watcher = FileWatcher::new(4096)?;
+        watcher.set_inputs(&inputs.files, &inputs.roots)?;
+        Ok(Self { inputs, watcher })
+    }
+
+    /// Reads anew what belongs to the project. The watcher goes on, as Linux is
+    /// given each folder by itself.
+    fn reread(&mut self, context: &BoundContext) -> Result<()> {
+        let _span = profile::span("project watched");
+        let inputs = read_watch_project(context)?;
+        (self.watcher).set_inputs(&inputs.files, &inputs.roots)?;
+        self.inputs = inputs;
+        Ok(())
+    }
+}
+
+fn read_watch_project(context: &BoundContext) -> Result<WatchProject> {
     let loaded = config::load_project(Some(Path::new(&context.project)), None)?;
     crate::project::version_control::ensure_renium_local_state_ignored(&loaded.root)?;
     let inputs = config::project_watch_inputs(&loaded)?;
@@ -2121,10 +2171,7 @@ fn open_watch_project(context: &BoundContext) -> Result<WatchProject> {
         .into_iter()
         .map(|path| absolute(path, Path::new(&context.root)))
         .collect::<BTreeSet<_>>();
-    let mut watcher = FileWatcher::new(4096)?;
-    watcher.set_inputs(&files, &roots)?;
     Ok(WatchProject {
-        watcher,
         root: PathBuf::from(&context.root),
         source: PathBuf::from(&context.source),
         git: crate::project::version_control::git_folder(Path::new(&context.root)),
@@ -2361,7 +2408,7 @@ fn capture_pending(
 /// of scripts both arrive that way, so the directory's current files and the
 /// baseline entries beneath it are queued from a walk.
 fn directory_event_paths(
-    project: &mut WatchProject,
+    project: &mut WatchedProject,
     baseline: &PathMap<FileStamp>,
     event: &notify::Event,
 ) -> Vec<PathBuf> {
@@ -2747,6 +2794,7 @@ fn start_studio_event_waiter(
                 if event_sender.send(event).is_err() {
                     break;
                 }
+                control.wake();
                 loop {
                     if control.stop.load(Ordering::Acquire) || !bridge.alive.load(Ordering::Acquire)
                     {
@@ -3001,7 +3049,7 @@ fn reconcile_published_changes(
 struct Worker {
     context: BoundContext,
     bridge: Arc<BridgeServer>,
-    project: WatchProject,
+    project: WatchedProject,
     baseline: PathMap<FileStamp>,
     current: PathMap<FileStamp>,
     control: Arc<Control>,
@@ -3058,7 +3106,7 @@ struct ProjectEventOutcome {
 }
 
 fn receive_project_event(
-    project: &mut WatchProject,
+    project: &mut WatchedProject,
     baseline: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut PathMap<Option<FileStamp>>,
@@ -3067,6 +3115,7 @@ fn receive_project_event(
 ) -> Result<ProjectEventOutcome> {
     let mut outcome = ProjectEventOutcome::default();
     match project.watcher.receiver().recv_timeout(timeout) {
+        Ok(Ok(event)) if event.paths.is_empty() => {}
         Ok(Ok(_)) if control.file_pause_count.load(Ordering::Acquire) > 0 => {
             outcome.rescan = true;
         }
@@ -3105,7 +3154,7 @@ fn receive_project_event(
 }
 
 fn rescan_project_if_due(
-    project: &mut WatchProject,
+    project: &mut WatchedProject,
     baseline: &PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut PathMap<Option<FileStamp>>,
@@ -3120,7 +3169,8 @@ fn rescan_project_if_due(
         return false;
     }
     *last_rescan = Instant::now();
-    let watched = (project.watcher).set_inputs(&project.files, &project.roots);
+    let WatchedProject { inputs, watcher } = &mut *project;
+    let watched = watcher.set_inputs(&inputs.files, &inputs.roots);
     match watched.and_then(|()| scan(project)) {
         Ok(current) => {
             control.clear_watcher_error();
@@ -3202,7 +3252,7 @@ fn apply_captured_rebase(
 
 fn apply_rebase_request(
     context: &BoundContext,
-    project: &mut WatchProject,
+    project: &mut WatchedProject,
     baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut PathMap<Option<FileStamp>>,
@@ -3215,11 +3265,10 @@ fn apply_rebase_request(
         .take_rebase()
         .context("Live sync rebase request was missing")?;
     let RebaseRequest { value, resume } = rebase;
-    let refreshed = open_watch_project(context)
-        .and_then(|current| scan(&current).map(|snapshot| (current, snapshot)));
+    project.watcher.skip_told();
+    let refreshed = project.reread(context).and_then(|()| scan(project));
     match refreshed {
-        Ok((current, snapshot)) => {
-            *project = current;
+        Ok(snapshot) => {
             match value {
                 Rebase::Captured(captured) => {
                     apply_captured_rebase(project, baseline, &snapshot, pending, blocked, captured);
@@ -3230,6 +3279,7 @@ fn apply_rebase_request(
                 }
             }
             control.update_pending(pending);
+            control.clear_watcher_error();
             control.clear_files_error();
             if resume {
                 control.release_pause();
@@ -3350,7 +3400,7 @@ struct PreparedPush {
 struct LiveLoop {
     context: BoundContext,
     bridge: Arc<BridgeServer>,
-    project: WatchProject,
+    project: WatchedProject,
     baseline: PathMap<FileStamp>,
     control: Arc<Control>,
     coordinator: Arc<Coordinator>,
@@ -3391,6 +3441,7 @@ impl LiveLoop {
             coordinator,
             pair_key,
         } = worker;
+        let _ = control.waker.set(project.watcher.waker());
         let mut pending = BTreeSet::new();
         let mut blocked = PathMap::new();
         let push_ready =
@@ -3494,12 +3545,6 @@ impl LiveLoop {
     }
 
     fn process_events(&mut self) -> Result<bool> {
-        poll_studio_event(
-            &self.control,
-            &self.studio_events,
-            &self.studio_resume,
-            &mut self.studio,
-        )?;
         let receive_timeout = self.receive_timeout();
         let project_event = receive_project_event(
             &mut self.project,
@@ -3508,6 +3553,12 @@ impl LiveLoop {
             &mut self.blocked,
             &self.control,
             receive_timeout,
+        )?;
+        poll_studio_event(
+            &self.control,
+            &self.studio_events,
+            &self.studio_resume,
+            &mut self.studio,
         )?;
         if project_event.changed {
             self.last_event = Instant::now();
@@ -3538,6 +3589,7 @@ impl LiveLoop {
         )? {
             self.push_ready = ready;
             self.push_retry_delay = Duration::ZERO;
+            self.rescan_pending = false;
             // A pull that preserved a blocked file left Studio's own changes
             // to that service unwritten. A rebase that drops the file edits
             // (a discard, a CLI push) must bring those changes in now, or
@@ -3760,7 +3812,7 @@ impl LiveLoop {
                 // yet. Dropping them from the stamp baseline keeps later watcher
                 // events for them from counting as already synchronized.
                 let left = (&setup.key[..], &setup.unsynced_paths[..]);
-                let now = (&self.project, &self.baseline);
+                let now = (&*self.project, &self.baseline);
                 for path in unsynced_files(&self.coordinator, &self.context, left, now)? {
                     self.baseline.remove(&path);
                     self.pending.insert(path);
@@ -3846,13 +3898,11 @@ impl LiveLoop {
             .iter()
             .any(|path| self.project.full_push.contains(path));
         let captured = if refresh_project {
-            let project = open_watch_project(&self.context)?;
-            let captured = scan(&project)?
+            self.project.reread(&self.context)?;
+            scan(&self.project)?
                 .into_iter()
                 .map(|(path, stamp)| (path, Some(stamp)))
-                .collect();
-            self.project = project;
-            captured
+                .collect()
         } else {
             capture_pending(&self.project, &self.baseline, &paths)?
         };
@@ -4152,14 +4202,9 @@ impl LiveLoop {
             };
             status.differs && (project_moved || paths.iter().any(gone))
         };
-        if compares {
-            match open_watch_project(&self.context) {
-                Ok(project) => self.project = project,
-                Err(error) => {
-                    self.block_unreadable_push(paths, &error);
-                    return Ok(true);
-                }
-            }
+        if compares && let Err(error) = self.project.reread(&self.context) {
+            self.block_unreadable_push(paths, &error);
+            return Ok(true);
         }
         let conflicts = &self.studio_conflicts;
         let guard = if compares || paths.iter().any(|path| conflicts.contains(path)) {
@@ -4732,7 +4777,6 @@ mod tests {
 
     fn project_at(root: &Path) -> WatchProject {
         WatchProject {
-            watcher: FileWatcher::new(8).unwrap(),
             root: root.to_path_buf(),
             source: root.join("src"),
             git: None,
@@ -4786,8 +4830,10 @@ mod tests {
         let root = crate::tests::support::project_dir("live-new-folders");
         let source = root.join("src");
         fs::create_dir_all(&source).unwrap();
-        let mut project = project_at(&root);
-        project.watcher = FileWatcher::new(100_000).unwrap();
+        let mut project = WatchedProject {
+            inputs: project_at(&root),
+            watcher: FileWatcher::new(100_000).unwrap(),
+        };
         project
             .watcher
             .set_inputs(&BTreeSet::new(), &BTreeSet::from([source.clone()]))
@@ -4849,13 +4895,15 @@ mod tests {
         let root = crate::tests::support::project_dir("live-folder-back");
         let source = root.join("src/server");
         fs::create_dir_all(source.join("Old")).unwrap();
-        let mut project = project_at(&root);
-        project.files = BTreeSet::from([root.join("renium.project.json")]);
-        project.roots = BTreeSet::from([source.clone()]);
-        (project.watcher.set_inputs(&project.files, &project.roots)).unwrap();
+        let mut inputs = project_at(&root);
+        inputs.files = BTreeSet::from([root.join("renium.project.json")]);
+        inputs.roots = BTreeSet::from([source.clone()]);
+        let mut watcher = FileWatcher::new(8).unwrap();
+        (watcher.set_inputs(&inputs.files, &inputs.roots)).unwrap();
+        let mut project = WatchedProject { inputs, watcher };
         let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
         let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
-        let mut settle = |project: &mut WatchProject| {
+        let mut settle = |project: &mut WatchedProject| {
             let mut quiet = Instant::now();
             while quiet.elapsed() < Duration::from_secs(1) {
                 let event = receive_project_event(
@@ -5107,7 +5155,10 @@ mod tests {
             std::os::unix::net::UnixListener::bind(&socket).unwrap();
             fs::rename(socket, shared.join("Socket.luau")).unwrap();
         }
-        let mut project = project_at(&root);
+        let mut project = WatchedProject {
+            inputs: project_at(&root),
+            watcher: FileWatcher::new(8).unwrap(),
+        };
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();
         assert!(!root.join("instances").exists());
