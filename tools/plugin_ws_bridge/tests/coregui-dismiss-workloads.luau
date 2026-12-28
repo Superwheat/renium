@@ -1568,7 +1568,7 @@ do
 	local lacking = readScreen({ wait = "me@Coins>=1", seconds = 0 })
 	assert(string.find(lacking.state, "has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins", 1, true), lacking.state)
 	assert(string.find(read("me.Coins"), "Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems", 1, true), read("me.Coins"))
-	local asked = api.explainMissing({ parent = "Players.Player1", name = "@gem", seconds = 5 })
+	local asked = api.explainMissing({ asked = { { "Players.Player1", "@gem" } }, seconds = 5 }).answers[1]
 	assert(string.find(asked.reason, "LocalPlayer has no attribute gem. Nearby: LocalPlayer@Gems", 1, true) and not asked.lasting)
 	coins.Name = "Coins"
 

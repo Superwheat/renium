@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::pushed::awaited_child;
-use super::{console_entry_level, explain_missing, play_news, wait_for_player_bridge};
+use super::{console_entry_level, explain_all_missing, play_news, wait_for_player_bridge};
 use crate::app::output::{ensure_plugin_api_ok, print_json_output};
 use crate::automation::op;
 use crate::automation::tools::ScriptMapping;
@@ -624,11 +624,11 @@ fn fetch_single_console(
     if let Some(entries) = result["entries"].as_array_mut()
         && (asks(STALLS) || asks(STUCK))
     {
-        entries.retain_mut(|entry| {
-            still_waits(entry, asks(STUCK), |parent, name| {
-                explain_missing(bridge, target, player, parent, name, STALL_SECONDS, true)
-            })
-        });
+        let awaited = |entry: &Value| awaited_child(entry["message"].as_str()?);
+        let awaited = entries.iter().filter_map(awaited).collect::<Vec<_>>();
+        let reasons = explain_all_missing(bridge, target, player, &awaited, STALL_SECONDS, true);
+        let mut reasons = reasons.into_iter();
+        entries.retain_mut(|entry| still_waits(entry, asks(STUCK), |_, _| reasons.next()?));
         result["count"] = json!(entries.len());
     }
     Ok(result)
