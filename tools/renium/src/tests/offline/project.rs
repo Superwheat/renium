@@ -1019,6 +1019,7 @@ const SHARED_WITH_ROJO: &str = r##"{
         "$properties": {
           "Anchored": true,
           "Color": { "Color3": [0.25, 0.5, 0.75] },
+          "Position": [0, -10, 0],
           "Size": [512, 20, 512]
         }
       },
@@ -1207,6 +1208,16 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
         link,
         serde_json::from_str::<Value>(&read("renium.project.jsonc")).unwrap()
     );
+
+    let renamed = text.replace(">Baseplate<", ">Ground<");
+    assert_ne!(renamed, text);
+    fs::write(&place, renamed).unwrap();
+    fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+        .ok();
+    let tree = crate::project::config::parse_jsonc_value(&read("default.project.json")).unwrap();
+    let ground = &tree["tree"]["Workspace"]["Ground"]["$properties"];
+    assert_eq!(ground["Position"], json!([0, -10, 0]), "{ground}");
+    assert_eq!(ground["Size"], json!([512, 20, 512]), "{ground}");
 
     // Beside the folder of the project that maps it.
     write_files(&fx, &[("node_modules/Kit.luau", "return 'kit'\n")]);

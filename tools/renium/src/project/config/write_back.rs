@@ -1272,6 +1272,20 @@ pub(super) fn spelled(
 ) -> Option<Value> {
     let (saved, held) = now.iter().next()?;
     let saved = saved.as_str();
+    // A `Position` is saved in the `CFrame`.
+    let set = |class: &str, before: &Map<String, Value>, given: Map<String, Value>| {
+        let mut instance =
+            SettingsBytecodeInstance::new(String::new(), String::new(), class.to_string(), None);
+        instance.properties.clone_from(before);
+        let mut document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![instance],
+        };
+        set_stage_properties(&mut document, 0, given).ok()?;
+        document.instances.pop().map(|instance| instance.properties)
+    };
+    let is = class.and_then(|class| set(class, &Map::new(), now.clone()));
+    let is = is.as_ref().unwrap_or(now);
     let says = |value: &Value| {
         let given = Map::from_iter([(name.to_string(), value.clone())]);
         let Ok(normal) = normalize_property_map(class, &given) else {
@@ -1280,16 +1294,9 @@ pub(super) fn spelled(
         let Some(class) = class else {
             return reconciliation_values_map_equal(&normal, now);
         };
-        let mut instance =
-            SettingsBytecodeInstance::new(String::new(), String::new(), class.to_string(), None);
-        instance.properties.clone_from(now);
-        let mut document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: vec![instance],
-        };
-        set_stage_properties(&mut document, 0, normal).is_ok()
-            && document.instances[0].properties.len() == now.len()
-            && reconciliation_maps_equal(class, &document.instances[0].properties, now)
+        set(class, is, normal).is_some_and(|given| {
+            given.len() == is.len() && reconciliation_maps_equal(class, &given, is)
+        })
     };
     let mut forms = Vec::new();
     let read = match saved {
