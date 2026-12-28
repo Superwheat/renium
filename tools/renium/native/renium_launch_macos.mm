@@ -10,7 +10,9 @@
 #include <spawn.h>
 #include <unistd.h>
 
+#if defined(__arm64__)
 #include "renium_panels_macos.h"
+#endif
 #include "renium_players_macos.h"
 
 // Studio's calls of Qt, which this library is not linked with.

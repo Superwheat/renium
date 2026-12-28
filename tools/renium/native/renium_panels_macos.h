@@ -26,7 +26,6 @@ extern "C" bool ReniumStudioIsActive();
 
 namespace renium_panels
 {
-#if defined(__arm64__)
 // What Studio's making of a task answers.
 struct Made
 {
@@ -380,5 +379,4 @@ static void releaseAfter(int connection)
         release();
     }).detach();
 }
-#endif
 }
