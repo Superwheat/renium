@@ -3439,7 +3439,7 @@ fn push_compared_project(
         requires_stage.then_some(&stage),
         &mut prepared_verification,
     )?;
-    let verification_services = if settle_native_import {
+    let mut verification_services = if settle_native_import {
         log_native_settlement_fallbacks(services, &verified_services);
         services.to_vec()
     } else {
@@ -3449,18 +3449,22 @@ fn push_compared_project(
     // Reuse its verification capture to publish that accepted representation,
     // with the files read above as its baseline so newer editor work is safe.
     let import_readback = settle_native_import
-        .then(|| -> Result<_> {
+        .then(|| {
             let covered = ScopeSet::new(&source_paths);
-            let mut stage = ExportProjectStage::create_with_baseline_background(
-                &root,
-                &src_dir,
-                services,
+            let sides = (&studio, &expected_after_push);
+            stage_of_unanswered_import(
+                (context, bridge),
+                (&src_dir, services),
+                narrowable,
+                sides,
                 &|paths| publish_baseline(&root, &current, &covered, paths),
-            )?;
-            stage.prepare_read_only_links(&root, &src_dir, services)?;
-            Ok(stage)
+            )
         })
-        .transpose()?;
+        .transpose()?
+        .map(|(stage, settled)| {
+            verification_services = settled;
+            stage
+        });
     let phase = Instant::now();
     let left = VerifiedFullPush::unproven(expected_after_push, pulled);
     let names_changes = !settle_native_import
@@ -4961,6 +4965,37 @@ fn log_native_settlement_fallbacks(services: &[String], verified: &HashSet<&str>
     }
 }
 
+/// The stage for the readback of an import that settles before its push
+/// answers, and the services it reads. It skips the ones that no change
+/// reached since the `held` proof: Studio keeps the proof of the commit
+/// after it only where nothing moved since.
+fn stage_of_unanswered_import(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    (src_dir, services): (&Path, &[String]),
+    held: Option<&(HeldPullProof, Vec<String>)>,
+    (studio, expected): (&ProjectSnapshot, &ProjectSnapshot),
+    baseline: crate::snapshot::export::PublishBaseline<'_>,
+) -> Result<(ExportProjectStage, Vec<String>)> {
+    let generated = ProjectSnapshot::default();
+    let settled = held.map(|((sourcemap, proof), written)| {
+        let written = (services, written.clone());
+        let files = (studio, expected, &generated);
+        let settled = settled_services(context, bridge, written, proof, files);
+        (settled, &**sourcemap)
+    });
+    let narrowed = (settled.as_ref())
+        .filter(|(settled, _)| settled.len() < services.len())
+        .map(|(services, sourcemap)| import_settle::Narrowed {
+            services,
+            sourcemap: Some(*sourcemap),
+        });
+    let paths = (Path::new(&context.root), src_dir);
+    let (stage, settled) =
+        import_settle::stage_of_settlement(paths, (services, narrowed.as_ref()), baseline)?
+            .context("A settlement without a journal left the files as pushed")?;
+    Ok((stage, settled.to_vec()))
+}
+
 /// What Studio has of `services` after a push: what changed there where the
 /// pull that the files `left` go back to tells that, and else the `whole` of
 /// them, with the stage of that capture and whether it settles an import.
@@ -5201,8 +5236,9 @@ fn settle_native_import_files(
 }
 
 /// Publishes the stage over the files `held` has under `paths`. Fails where
-/// a file it left alone is no longer as `held` has it: saved meanwhile, it
-/// belongs to no baseline of what Studio holds.
+/// one of them was saved since, before it writes any, and where a file it
+/// left alone was saved while it wrote: that belongs to no baseline of what
+/// Studio holds.
 fn publish_native_import_readback(
     stage: ExportProjectStage,
     root: &Path,
@@ -5211,11 +5247,16 @@ fn publish_native_import_readback(
     ProjectSnapshot,
     crate::snapshot::export::PublishedProjectChanges,
 )> {
+    let unsaved = || {
+        let unlike = super::push_plan::unlike_on_disk(root, paths, held, |_| true)?;
+        match unlike.keys().find(|path| !derived_project_path(path)) {
+            Some(path) => bail!("{} was saved while Studio was read back", path.display()),
+            None => Ok(()),
+        }
+    };
     let published =
-        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, || {
-            Ok(())
-        })
-        .context("the import's state was not written")?;
+        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, unsaved)
+            .context("the import's state was not written")?;
     let current = capture_snapshot(root, paths)?;
     history::ensure_published_state(&published, &current)?;
     let written = ScopeSet::new(&published.changed_roots);
@@ -5282,8 +5323,8 @@ fn native_import_readback_publishes_once_and_protects_newer_files() -> Result<()
     fs::write(root.join(&path), &original)?;
     assert!(publish_native_import_readback(stage, &root, (&paths, &after)).is_err());
     assert_eq!(fs::read(root.join(&path))?, original);
-    // A file the publication leaves alone, saved once the push had read the
-    // files and before the stage did, is in no baseline the stage checks.
+    // A file the publication would leave alone, saved once the push had read
+    // the files and before the stage did, is in no baseline the stage checks.
     let held = capture_snapshot(&root, &paths)?;
     let outside = PathBuf::from("src/Workspace/Saved.luau");
     fs::write(root.join(&outside), "saved meanwhile")?;
@@ -5296,7 +5337,7 @@ fn native_import_readback_publishes_once_and_protects_newer_files() -> Result<()
         format!("{error:#}").contains("Saved.luau was saved while"),
         "{error:#}"
     );
-    assert_eq!(fs::read(root.join(path))?, accepted);
+    assert_eq!(fs::read(root.join(path))?, original);
     assert_eq!(fs::read_to_string(root.join(outside))?, "saved meanwhile");
     Ok(())
 }

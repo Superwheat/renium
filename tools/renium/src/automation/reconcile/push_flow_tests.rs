@@ -3590,7 +3590,7 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
             settle_import((import, elsewhere), &documents, full, synchronous)
                 .map_err(|error| format!("{error:#}"))
         };
-        let (narrow, full) = (run(false)?, run(true)?);
+        let (narrow, mut full) = (run(false)?, run(true)?);
         // The files are compared only where Studio says which services it
         // differs in and the push and those leave a service out.
         let compares = narrow.asks.1 == 1 && !matches!(elsewhere, Edited | EditedUnseen | Unscoped);
@@ -3631,12 +3631,24 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
         if full.baseline.is_some() == newer {
             return Err(format!("kept a baseline: {}", full.baseline.is_some()));
         }
+        if elsewhere == EditedLate {
+            // Studio's edit during the readback is for the next pull.
+            let pulled = narrow.pushed.entries.get(&full.file_edit.0).cloned();
+            full.files
+                .entries
+                .extend(pulled.map(|pulled| (full.file_edit.0.clone(), pulled)));
+        }
         narrowed_like_full(&narrow, &full)?;
         let narrows = matches!(
             elsewhere,
-            Untouched | EditedFile | EditedAfterSwaps | SavedDuringSwap
-        );
-        let expected = if !synchronous && narrows {
+            Untouched
+                | EditedLate
+                | EditedFile
+                | EditedAfterSwaps
+                | ChangedAfterSwaps
+                | SavedDuringSwap
+        ) || synchronous && elsewhere == RemappedLate;
+        let expected = if narrows {
             &SETTLE_SERVICES[..1]
         } else {
             &SETTLE_SERVICES[..]
