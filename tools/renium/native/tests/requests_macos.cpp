@@ -84,6 +84,27 @@ static void publishAs(void* service, std::int64_t universe, std::int64_t place, 
         called += " " + std::to_string(given);
 }
 
+struct Packages
+{
+    virtual ~Packages() = default;
+    virtual void publish(std::shared_ptr<int> root, bool asks, const void* onSuccess, const void* onError)
+    {
+        keep("publish", std::move(root), asks, onError), done.emplace(onSuccess);
+    }
+    virtual void set(std::shared_ptr<int> root, std::int64_t version, const void* onSuccess, const void* onError)
+    {
+        keep("set", std::move(root), version, onError), replaced.emplace(onSuccess);
+    }
+    void keep(const char* what, std::shared_ptr<int> root, std::int64_t with, const void* onError)
+    {
+        called = std::string(what) + " " + std::to_string(*root) + " " + std::to_string(with);
+        package = std::move(root), error.emplace(onError);
+    }
+    std::shared_ptr<int> package;
+    std::optional<Kept<>> done;
+    std::optional<Kept<const std::shared_ptr<int>&>> replaced;
+};
+
 struct Http
 {
     std::string url;
@@ -116,7 +137,7 @@ static bool readMemory(std::uint64_t from, void* to, std::size_t size)
 }
 
 static std::shared_ptr<Completion> request(Input input, const std::string& first, const std::string& second, const std::string& body = {},
-    const std::shared_ptr<void>& hold = {}, const Post* post = nullptr)
+    const std::shared_ptr<void>& hold = {}, const Post* post = nullptr, int* target = nullptr)
 {
     static int service = 7;
     input.firstSize = static_cast<std::uint32_t>(first.size()), input.secondSize = static_cast<std::uint32_t>(second.size());
@@ -124,7 +145,7 @@ static std::shared_ptr<Completion> request(Input input, const std::string& first
     bytes += first + second;
     if (post)
         bytes.append(reinterpret_cast<const char*>(post), sizeof(*post));
-    return Request(&service, hold, bytes, body, readMemory);
+    return Request(target ? target : &service, hold, bytes, body, readMemory);
 }
 
 static std::string answer(const std::shared_ptr<Completion>& result)
@@ -168,6 +189,38 @@ int main()
     const auto published = request({at(descriptor), 123, 8, 11, descriptor[1], {1, 0, 0}, 0, 0, 0},
         std::string(reinterpret_cast<const char*>(&publish), sizeof(publish)), "");
     check(called == "7 1099511627776 2199023255552 0 1 456 0 0 0" && answer(published).empty(), "A place is published otherwise than asked");
+
+    for (const std::uint32_t mode : {14u, 15u})
+        for (const bool succeeds : {true, false})
+        {
+            Packages packages;
+            auto root = std::make_shared<int>(5);
+            std::uint64_t words[2], methods;
+            std::memcpy(words, &root, sizeof(words)), std::memcpy(&methods, static_cast<void*>(&packages), 8);
+            const std::uint64_t slot = mode == 14 ? 16 : 24;
+            std::uint64_t function, method[] = {123, slot, 1};
+            readMemory(methods + slot, &function, 8);
+            const Input input{at(method), 123, 8, mode, function, {}, 0, 0, 0};
+            const auto* const service = &packages;
+            const std::string address(reinterpret_cast<const char*>(&service), sizeof(service));
+            // The helper holds an instance by its owner alone.
+            const std::shared_ptr<void> hold(reinterpret_cast<void*>(words[1]), [](void*) {});
+            const auto result = request(input, address, "", {}, hold, nullptr, root.get());
+            check(called == (mode == 14 ? "publish 5 0" : "set 5 0"), "A package is handled otherwise than asked");
+            check(root.use_count() == 2 && packages.package == root, "Studio gets another reference to a package");
+            if (!succeeds)
+                error->answer("no");
+            else if (mode == 14)
+                packages.done->answer();
+            else
+                packages.replaced->answer(root);
+            check(answer(result) == (succeeds ? "" : "error no"), "A package's answer comes back changed");
+            method[2] = 0;
+            bool refused = false;
+            try { request(input, address, "", {}, hold, nullptr, root.get()); } catch (const std::exception&) { refused = true; }
+            check(refused, "A method that was replaced is called");
+            error.reset();
+        }
 
     const Post post{at(construct), at(send), at(destroy), at(view), sizeof(std::runtime_error)};
     Input input{};

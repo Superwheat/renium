@@ -23,6 +23,8 @@ mod macos_identity_rows;
 mod macos_patch;
 #[cfg(any(target_os = "macos", test))]
 mod macos_write;
+#[cfg(not(target_os = "linux"))]
+mod packages;
 pub(crate) mod probes;
 #[cfg(any(windows, target_os = "macos", test))]
 mod save_requests;

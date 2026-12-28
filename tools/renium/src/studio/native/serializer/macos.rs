@@ -40,6 +40,7 @@ pub(super) fn probe_operation(
         | NativeOperation::DescriptorBinding
         | NativeOperation::FunctionCalls
         | NativeOperation::PublishAs
+        | NativeOperation::PackageActions
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
@@ -135,6 +136,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::DescriptorBinding
         | NativeOperation::FunctionCalls
         | NativeOperation::PublishAs
+        | NativeOperation::PackageActions
         | NativeOperation::History
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
@@ -238,9 +240,6 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
         }
-        NativeOperation::PackageActions => {
-            "Native macOS package actions have no verified structural bindings; use the plugin package path"
-        }
         NativeOperation::LayoutSaving => {
             "Saving the window layout as it changes is only supported on Windows"
         }
@@ -288,6 +287,7 @@ pub(crate) use properties::{
     capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_publish_as,
     prepare_terrain, register_history, set_permission, studio_post,
 };
+pub(super) use properties::{platform_package_action, platform_package_status};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;
 
@@ -648,24 +648,6 @@ pub(super) fn file_build_number(executable: &Path) -> Result<u32> {
 
 pub(crate) fn history_diagnostic(_pid: u32, _title: &str) -> Result<serde_json::Value> {
     anyhow::bail!("history diagnostics are not available on macOS")
-}
-
-pub(super) fn platform_package_status(
-    _pid: u32,
-    _studio_title: &str,
-    _target: &super::PackageTarget,
-) -> Result<super::PackageActionResult> {
-    anyhow::bail!("package status reads are not available on macOS")
-}
-
-pub(super) fn platform_package_action(
-    _pid: u32,
-    _studio_title: &str,
-    _target: &super::PackageTarget,
-    _action: super::PackageAction,
-    _timeout: Duration,
-) -> Result<super::PackageActionResult> {
-    Err(unsupported(NativeOperation::PackageActions).into())
 }
 
 fn write_live_snapshot(

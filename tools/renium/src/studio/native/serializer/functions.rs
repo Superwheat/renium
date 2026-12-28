@@ -212,6 +212,17 @@ pub(super) fn post_input(url: &str, content_type: &str) -> Result<FunctionInput>
     Ok(FunctionInput { mode, bytes })
 }
 
+/// A function PackageUIService has for the target, called on that service.
+#[cfg(target_os = "macos")]
+pub(super) fn package_input(name: &str, service: u64) -> FunctionInput {
+    let mode = if name == "PublishPackage" { 14 } else { 15u32 };
+    let mut bytes = vec![0; 56];
+    bytes[20..24].copy_from_slice(&mode.to_le_bytes());
+    bytes[44..48].copy_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&service.to_le_bytes());
+    FunctionInput { mode, bytes }
+}
+
 #[cfg(windows)]
 fn played_input(mode: u32, values: [i32; 3]) -> FunctionInput {
     let mut bytes = vec![0; 56];

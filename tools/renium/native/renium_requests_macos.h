@@ -6,8 +6,8 @@
 #include <string>
 #include <string_view>
 #include <typeinfo>
+#include "renium_package_call.h"
 #include "renium_studio_functions.h"
-#include "renium_tagged_callback.h"
 
 // Requests to Roblox under Studio's login. Studio and this helper share the
 // system's C++ library, so texts and errors go over as they are; an answer
@@ -47,6 +47,18 @@ inline void Send(const Post& post, const std::string& url, const std::string& ty
         request, body, type, false, &answer, false, true);
 }
 
+inline void ActOnPackage(const Input& input, void* service, void* instance, void* owner,
+    const std::shared_ptr<Completion>& result) {
+    using Shared = std::shared_ptr<void>;
+    const void* const words[]{instance, owner};
+    alignas(Shared) unsigned char held[sizeof(Shared)];
+    static_assert(sizeof(words) == sizeof(held));
+    std::memcpy(held, words, sizeof(held));
+    const Shared root = *reinterpret_cast<const Shared*>(held);
+    renium_package::Act(input.function, service, root, input.mode == 14,
+        [result](const std::string& text, bool done) { result->Finish(text, done); });
+}
+
 template<class Read>
 std::shared_ptr<Completion> Request(void* service, const std::shared_ptr<void>& hold, std::string_view request,
     const std::string& body, Read read) {
@@ -67,10 +79,24 @@ std::shared_ptr<Completion> Request(void* service, const std::shared_ptr<void>& 
         Send(post, first, second, body, result);
         return result;
     }
-    std::uint64_t table = 0, member[2]{};
+    const bool package = input.mode >= 14;
+    void* receiver = service;
+    if (package) {
+        if (first.size() != sizeof(receiver)) throw std::runtime_error("Invalid function request");
+        std::memcpy(&receiver, first.data(), sizeof(receiver));
+    }
+    // A method is named by its place in the table of its receiver, and a 1.
+    std::uint64_t table = 0, member[2]{}, methods = 0;
     if (!read(input.descriptor, &table, sizeof(table)) || table != input.table
-        || !read(input.descriptor + input.field, member, sizeof(member)) || member[0] != input.function || member[1])
+        || !read(input.descriptor + input.field, member, sizeof(member)) || member[1] != package
+        || (package && (!read(reinterpret_cast<std::uint64_t>(receiver), &methods, sizeof(methods))
+            || !read(methods + member[0], &member[0], sizeof(member[0]))))
+        || member[0] != input.function)
         throw std::runtime_error("Function binding was replaced before execution");
+    if (package) {
+        ActOnPackage(input, receiver, service, hold.get(), result);
+        return result;
+    }
     // The last answer may come after the place was closed, on a thread where
     // Studio must not take a service apart.
     const std::shared_ptr<void> held(service, [hold](void*) mutable {

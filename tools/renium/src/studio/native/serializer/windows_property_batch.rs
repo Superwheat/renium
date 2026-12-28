@@ -195,7 +195,7 @@ impl NativePropertyBatch {
             return Ok(true);
         }
         let history = service_root(&self.memory, &self.model, "ChangeHistoryService")?;
-        let index = self.targets.add_root(history);
+        let index = self.targets.add(None, history);
         let mut prepared = self.prepare(index, "Name", field_batch::NATIVE_LIMIT)?;
         let result = register_history_prepared(&mut prepared, pid, title, token);
         crate::studio::native::serializer::finish_register_history(pid, token, terrain, result)
@@ -365,14 +365,17 @@ fn prepare_model_function(
     let title = crate::studio::input::studio_window_title(pid)?;
     let mut batch = NativePropertyBatch::new(pid, &title, &[], Duration::from_secs(30))?;
     batch.package_flag = true;
-    let target = batch.targets.add_root(SharedEntry {
-        instance: batch
-            .model
-            .outer
-            .checked_add(batch.model.layout.data_model_instance)
-            .context("DataModel address overflowed")?,
-        owner: batch.model.owner,
-    });
+    let target = batch.targets.add(
+        None,
+        SharedEntry {
+            instance: batch
+                .model
+                .outer
+                .checked_add(batch.model.layout.data_model_instance)
+                .context("DataModel address overflowed")?,
+            owner: batch.model.owner,
+        },
+    );
     let mut prepared = batch.prepare(target, "Name", Duration::from_secs(30))?;
     anyhow::ensure!(
         prepared.class_name == "DataModel",

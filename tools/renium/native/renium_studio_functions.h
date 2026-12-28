@@ -34,7 +34,10 @@ inline std::string TooLargeText(std::size_t size) {
 // 12 is SendKeyEvent(bool down, KeyCode, bool repeated, shared_ptr<Instance>)
 // with [down, KeyCode] in enums and 13 SendMouseButtonEvent(int x, int y, int
 // button, bool down, shared_ptr<Instance>, int repeatCount) with [x, y,
-// button * 2 + down]; both name no window.
+// button * 2 + down]; both name no window. On a Mac 14 is
+// PackageUIService::PublishPackage(shared_ptr<Instance>, bool) and 15
+// SetPackageVersion(shared_ptr<Instance>, int64), of the target and with the
+// address of the service in the payload.
 // Mode 5 names the address and the content type as its two strings and takes
 // the body beside the request; `enums` then holds the live DataModel reference
 // (8 bytes) and the receiver offset, and the request type is the engine's

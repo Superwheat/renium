@@ -22,6 +22,10 @@ mod history;
 mod batch;
 pub(crate) use batch::NativePropertyBatch;
 
+#[path = "macos_packages.rs"]
+mod packages;
+pub(in super::super) use packages::{platform_package_action, platform_package_status};
+
 #[path = "macos_texture_memory.rs"]
 mod texture_memory;
 pub(crate) use texture_memory::set_permission;
@@ -57,6 +61,7 @@ pub(super) fn probe_operation(
         | NativeOperation::DescriptorBinding => &["Workspace"],
         NativeOperation::FunctionCalls => &["HttpRbxApiService"],
         NativeOperation::PublishAs => &["StudioPublishService"],
+        NativeOperation::PackageActions => &["PackageUIService"],
         NativeOperation::History | NativeOperation::AttributeObservation => {
             &["ChangeHistoryService"]
         }
@@ -914,7 +919,7 @@ impl NativeProperty {
     }
 
     pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<serde_json::Value> {
-        self.memory.deadline = Instant::now() + timeout.min(Duration::from_secs(30));
+        self.memory.deadline = Instant::now() + timeout;
         let answer = self.invoke(9)?;
         let (refused, text) = answer[16..]
             .split_first()

@@ -42,7 +42,7 @@ pub(super) struct Build {
 }
 
 /// The reflected members Renium uses whatever place is open.
-const MEMBERS: [(&str, &str); 19] = [
+const MEMBERS: [(&str, &str); 21] = [
     ("RBX::Instance", "Name"),
     ("RBX::Instance", "UniqueId"),
     ("RBX::Instance", "GetDebugId"),
@@ -60,12 +60,14 @@ const MEMBERS: [(&str, &str); 19] = [
     ("RBX::HttpRbxApiService", "PostAsyncFullUrl"),
     ("RBX::DataModel", "HttpPostAsync"),
     ("RBX::StudioPublishService", "PublishAs"),
+    ("RBX::PackageUIService", "PublishPackage"),
+    ("RBX::PackageUIService", "SetPackageVersion"),
     ("RBX::Stats::StatsService", "GetPaginatedMemoryByTexture"),
     ("RBX::Stats::StatsService", "GetTotalMemoryUsageMb"),
 ];
 
 /// The C++ types of the reflected functions Renium calls itself.
-const FUNCTIONS: [(&str, &str); 8] = [
+const FUNCTIONS: [(&str, &str); 10] = [
     (
         "Clear",
         "RBX::Reflection::BoundFuncDesc<RBX::MegaClusterInstance, void (), false, 0>",
@@ -93,6 +95,14 @@ const FUNCTIONS: [(&str, &str); 8] = [
     (
         "PublishAs",
         "RBX::Reflection::BoundFuncDesc<RBX::StudioPublishService, void (long long, long long, long long, bool, RBX::Reflection::Variant, bool, bool), false, 7>",
+    ),
+    (
+        "PublishPackage",
+        "RBX::Reflection::BoundYieldFuncDesc<RBX::PackageUIService, void (std::shared_ptr<RBX::Instance>, bool), false, std::string, 2>",
+    ),
+    (
+        "SetPackageVersion",
+        "RBX::Reflection::BoundYieldFuncDesc<RBX::PackageUIService, std::shared_ptr<RBX::Instance> (std::shared_ptr<RBX::Instance>, long long), false, std::string, 2>",
     ),
     (
         "SetEnabled",
@@ -170,7 +180,7 @@ impl Build {
 
     /// The member function a reflected function calls.
     fn function(&self, class: &str, name: &str) -> Result<u64> {
-        Ok(bound(&self.image, &*self.member(class, name)?)?.function)
+        Ok(bound(&self.image, &*self.member(class, name)?, None)?.function)
     }
 
     pub fn serializer(&self) -> Result<Serializer> {
@@ -358,6 +368,19 @@ impl Build {
                     json!({"functionRva": rva(call.function), "descriptorField": call.field}),
                     vec![call.function],
                 )
+            }
+            NativeOperation::PackageActions => {
+                let mut found = serde_json::Map::new();
+                let mut functions = Vec::new();
+                for name in ["PublishPackage", "SetPackageVersion"] {
+                    let member = member("RBX::PackageUIService", name)?;
+                    let call = self.package_call(name, &member, None)?;
+                    functions.push(call.function);
+                    let call =
+                        json!({"functionRva": rva(call.function), "descriptorField": call.field});
+                    found.insert(name.into(), call);
+                }
+                (found.into(), functions)
             }
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())
@@ -705,21 +728,28 @@ fn passes_callback(image: &Image, function: u64, target: u64) -> Option<bool> {
     passes
 }
 
-/// A member function pointer a descriptor holds and calls on its instance.
+/// A pointer to a member function a descriptor holds and calls on its instance,
+/// and the function that is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Bound {
     pub field: u64,
     pub function: u64,
 }
 
-fn bound(image: &Image, member: &Member) -> Result<Bound> {
+/// The member a reflected function calls. One of the methods of its instance is
+/// found through the instance's method table.
+fn bound(image: &Image, member: &Member, methods: Option<u64>) -> Result<Bound> {
     let table = member
         .word(image, member.descriptor)
         .context("A reflected function has no type")?;
     let view = View { image, member };
+    let word = |field: u64| member.word(image, member.descriptor + field);
     let mut found = BTreeSet::new();
     for method in image.methods(table) {
         let mut flow = Flow::new(&view);
+        if let Some(methods) = methods {
+            flow = flow.assume(FIRST, methods);
+        }
         let outcome = flow.run(
             method,
             &[(0, Value::constant(member.descriptor))],
@@ -737,16 +767,21 @@ fn bound(image: &Image, member: &Member) -> Result<Bound> {
             },
         );
         for call in outcome.unwrap_or_default().calls {
-            if call.arguments[0] == Some(FIRST)
-                && let Some(target) = call.target
-                && let Some(from) = flow.origin(target)
-                && from.root == Root::Constant
-                && let Some(field) = (from.offset as u64).checked_sub(member.descriptor)
-                && field < 0x400
-                && let Some(function) = flow.known(target)
-            {
-                found.insert((field, function));
-            }
+            let Some(target) = call.target.filter(|_| call.arguments[0] == Some(FIRST)) else {
+                continue;
+            };
+            // A pointer to a method holds its place in the table, and a 1.
+            let field = match flow.slot(target) {
+                Some((object, slot)) if object == FIRST => (0..0x400)
+                    .step_by(8)
+                    .find(|at| [word(*at), word(at + 8)] == [Some(slot as u64), Some(1)]),
+                _ => (flow
+                    .origin(target)
+                    .filter(|from| from.root == Root::Constant))
+                .and_then(|from| (from.offset as u64).checked_sub(member.descriptor))
+                .filter(|field| *field < 0x400),
+            };
+            found.extend(field.zip(flow.known(target)));
         }
     }
     ensure!(
@@ -756,7 +791,7 @@ fn bound(image: &Image, member: &Member) -> Result<Bound> {
     );
     let (field, function) = *found.first().unwrap();
     ensure!(
-        member.word(image, member.descriptor + field + 8) == Some(0),
+        word(field + 8) == Some(u64::from(methods.is_some())),
         "A reflected function adjusts its instance before the call"
     );
     Ok(Bound { field, function })
@@ -1069,7 +1104,24 @@ impl Build {
     /// The member function one of the reflected `FUNCTIONS` calls.
     pub fn call(&self, name: &str, member: &Member) -> Result<Bound> {
         self.expected(name, member)?;
-        bound(&self.image, member)
+        bound(&self.image, member, None)
+    }
+
+    /// A function of PackageUIService. All are methods, of a running service by
+    /// its method table and else of the class.
+    pub fn package_call(&self, name: &str, member: &Member, methods: Option<u64>) -> Result<Bound> {
+        const CLASS: &str = "RBX::PackageUIService";
+        self.expected(name, member)?;
+        let methods = methods.map_or_else(
+            || {
+                let types = self.image.types("PackageUIService", |name| name == CLASS);
+                let tables = self.image.tables(&types.into_keys().collect()).into_iter();
+                let tables = tables.filter_map(|(table, top, _)| (top == 0).then_some(table));
+                one(tables, CLASS)
+            },
+            Ok,
+        )?;
+        bound(&self.image, member, Some(methods))
     }
 
     /// `PublishAs` and the empty value it has for the fifth of its arguments,
@@ -1968,7 +2020,7 @@ mod tests {
                 0x8b89_0514, // add x20, x8, x9, asr #1
                 0x3600_0069, // tbz w9, #0, +3
                 load(8, 20, 0),
-                0xb875_4915, // ldr w21, [x8, w21, uxtw]
+                0xf875_4915, // ldr x21, [x8, w21, uxtw]
                 mov(0, receiver),
                 call_register(21),
                 RET,
@@ -2015,8 +2067,28 @@ mod tests {
                 ]
                 .into(),
             };
-            let found = bound(&sample.image(), &member).ok();
+            let image = sample.image();
+            let found = bound(&image, &member, None).ok();
             assert_eq!(found, works.then_some(Bound { field, function }), "{form}");
+        }
+        for (receiver, second, works) in [(20, 1, true), (20, 0, false), (0, 1, false)] {
+            let mut sample = Sample::new();
+            let method = sample.function(wrapper);
+            sample.function(|_| member_call(receiver));
+            let function = sample.function(|_| vec![RET]);
+            let table = sample.table(0, 0, &[method]);
+            let methods = sample.table(0, 0, &[method, method, function]);
+            let words = [(DATA, table), (DATA + 0x78, 16), (DATA + 0x80, second)];
+            let member = Member {
+                descriptor: DATA,
+                words: words.into(),
+            };
+            let found = bound(&sample.image(), &member, Some(methods)).ok();
+            let expected = Bound {
+                field: 0x78,
+                function,
+            };
+            assert_eq!(found, works.then_some(expected), "{receiver} {second}");
         }
     }
 
