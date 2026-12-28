@@ -2,3 +2,7 @@
 # it. RUSTFLAGS replaces this, so the workflows name it too.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Luau's compiler checks itself where this is missing, for a sixth of its time.
+[env]
+CXXFLAGS = "-DNDEBUG"

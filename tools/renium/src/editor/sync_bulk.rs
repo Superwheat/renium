@@ -3,11 +3,13 @@
 //! entries, and one removal for a run of deleted scripts.
 
 use super::*;
+use crate::automation::reconcile::is_source_path;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::diff::{EditorSiblingGroupCounts, editor_instance_descriptor_from_path};
 use crate::editor::document::EditorDocumentIndex;
-use crate::editor::paths::editor_source_index;
+use crate::editor::paths::{editor_source_index, run_context_name};
 use crate::editor::types::EditorSourcePathSpec;
+use crate::settings::bytecode::blocks::{decode_rows_with_structure, is_block_store};
 use crate::settings::bytecode::encode_settings_bytecode;
 use crate::settings::tree::{editor_child_stems, editor_service_root_index};
 use crate::system::files::sanitize_name;
@@ -185,22 +187,118 @@ pub(super) fn forget_index(
     }
 }
 
-/// `read_whole_for_edit` of a service's document the first time the
-/// collection edits it; the document stays whole after.
-pub(super) fn read_whole_once(
-    read: &mut HashSet<String>,
-    documents: &mut HashMap<String, Option<Arc<SettingsBytecode>>>,
-    src_root: &Path,
-    service: &str,
-) -> Result<()> {
-    if !read.insert(service.to_string()) {
-        return Ok(());
+/// How far a collection has read its documents. The text of a script takes no
+/// value of its store, so that of scripts alone is read by its instances until
+/// something asks for more.
+#[derive(Default)]
+pub(super) struct DocumentsRead {
+    for_edit: HashSet<String>,
+    /// The stores read by their instances.
+    bare: HashMap<String, Vec<u8>>,
+}
+
+impl DocumentsRead {
+    /// Reads the store of `service`, of which the collection has the path
+    /// `first` and those of `left`.
+    pub(super) fn load(
+        &mut self,
+        (service, src_root): (&str, &Path),
+        first: (&Path, Option<super::ChangedPathKind>),
+        left: &[InspectedPath],
+    ) -> Result<Option<Arc<SettingsBytecode>>> {
+        let is_script = |(path, kind): (&Path, Option<super::ChangedPathKind>)| {
+            kind == Some(super::ChangedPathKind::File) && is_source_path(path)
+        };
+        let mut left = (left.iter())
+            .map(|(path, kind, _)| (path.as_path(), *kind))
+            .filter(|(path, _)| {
+                service_from_changed_path(src_root, path).as_deref() == Some(service)
+            });
+        let store = service_settings_path(&src_root.join(service));
+        if per_file() || !is_script(first) || !left.all(is_script) || !store.exists() {
+            return read_editor_service_settings_cached(src_root, service);
+        }
+        validate_filesystem_instance_name(service, "service")?;
+        let (document, bytes) = SettingsBytecode::read_held_structure_file(&store)?;
+        if !is_block_store(&bytes) {
+            return SettingsBytecode::decode_cached(&bytes).map(Some);
+        }
+        self.bare.insert(service.to_string(), bytes);
+        Ok(Some(document))
     }
-    read_whole_for_edit(
-        documents.get_mut(service).and_then(Option::as_mut),
-        src_root,
-        service,
-    )
+
+    /// Gives the index of `service` the RunContext of the script at the first
+    /// of `paths`, which tells its file from those of others, where the document
+    /// lacks it, and of those at the others with it.
+    pub(super) fn give_contexts<'p>(
+        &self,
+        documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
+        indexes: &mut HashMap<String, EditorDocumentIndex>,
+        (service, src_root): (&str, &Path),
+        mut paths: impl Iterator<Item = &'p Path>,
+    ) -> Result<()> {
+        let document = documents.get(service).and_then(Option::as_ref);
+        let read = (self.bare.get(service).zip(document)).zip(indexes.get_mut(service));
+        let Some(((bytes, document), index)) = read else {
+            return Ok(());
+        };
+        let script = |path: &Path| {
+            let spec = infer_editor_source_path_spec(src_root, service, path)?;
+            spec.run_context.as_ref()?;
+            let row = index.source_target(document, &spec)?;
+            (!index.contexts.contains_key(&row)).then_some(row)
+        };
+        let Some(first) = paths.next().and_then(script) else {
+            return Ok(());
+        };
+        let others = paths
+            .filter(|path| service_from_changed_path(src_root, path).as_deref() == Some(service));
+        let rows = std::iter::once(first).chain(others.filter_map(script));
+        let rows = rows
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let scripts = decode_rows_with_structure(bytes, &document.instances, &rows)?;
+        let contexts = scripts.iter().map(|script| {
+            let context = script.properties.get("RunContext");
+            context.and_then(run_context_name).map(str::to_string)
+        });
+        index.contexts.extend(rows.into_iter().zip(contexts));
+        Ok(())
+    }
+
+    /// Reads the document of `service` whole where its store was read by its
+    /// instances.
+    pub(super) fn whole(
+        &mut self,
+        documents: &mut HashMap<String, Option<Arc<SettingsBytecode>>>,
+        service: &str,
+    ) -> Result<()> {
+        if let Some(bytes) = self.bare.remove(service) {
+            let document = SettingsBytecode::decode_cached(&bytes)?;
+            documents.insert(service.to_string(), Some(document));
+        }
+        Ok(())
+    }
+
+    /// Reads a service's document whole the first time the collection edits
+    /// it; the document stays whole after.
+    pub(super) fn for_edit(
+        &mut self,
+        documents: &mut HashMap<String, Option<Arc<SettingsBytecode>>>,
+        src_root: &Path,
+        service: &str,
+    ) -> Result<()> {
+        if !self.for_edit.insert(service.to_string()) {
+            return Ok(());
+        }
+        self.whole(documents, service)?;
+        read_whole_for_edit(
+            documents.get_mut(service).and_then(Option::as_mut),
+            src_root,
+            service,
+        )
+    }
 }
 
 pub(super) type InspectedPath = (
@@ -671,7 +769,7 @@ pub(super) struct DeletedScriptRun<'a> {
     pub(super) link_enforcement: &'a LinkEnforcement,
     pub(super) instance_paths: &'a HashSet<String>,
     pub(super) documents: &'a mut HashMap<String, Option<Arc<SettingsBytecode>>>,
-    pub(super) read_whole: &'a mut HashSet<String>,
+    pub(super) read: &'a mut DocumentsRead,
     pub(super) references: &'a mut HashMap<String, StoreReferences>,
     pub(super) referrers: &'a mut HashMap<String, StoreReferrers>,
     pub(super) indexes: &'a mut HashMap<String, EditorDocumentIndex>,
@@ -696,7 +794,7 @@ impl DeletedScriptRun<'_> {
         if per_file() {
             return Ok(None);
         }
-        read_whole_once(self.read_whole, self.documents, self.src_root, self.service)?;
+        (self.read).for_edit(self.documents, self.src_root, self.service)?;
         let mut check = RunCheck::default();
         let Some(first) = (self.located(path)).filter(|first| self.removable(first, &mut check))
         else {
@@ -913,7 +1011,7 @@ mod tests {
     use super::*;
     use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
     use crate::editor::history::restore_history_item;
-    use crate::editor::paths::build_editor_source_paths_by_index;
+    use crate::editor::paths::{build_editor_source_paths_by_index, editor_run_context_value};
     use crate::settings::EXTERNAL_SOURCE_MARKER;
     use crate::settings::bytecode::{SettingsBytecodeInstance, decode_settings_bytecode};
     use crate::settings::tree::WHOLE_STORE_PASSES;
@@ -971,7 +1069,13 @@ mod tests {
                     }
                     scripts.push(instances.len());
                     let name = rng.pick(&NAMES).unwrap();
-                    script(id, name, rng.pick(&CLASSES).unwrap(), parent)
+                    let mut script = script(id, name, rng.pick(&CLASSES).unwrap(), parent);
+                    if script.class_name == "Script" && rng.below(2) == 0 {
+                        let context = rng.pick(&["Client", "Plugin", "Server"]).unwrap();
+                        (script.properties)
+                            .insert("RunContext".into(), editor_run_context_value(context));
+                    }
+                    script
                 }
             };
             instances.push(instance);
@@ -1204,7 +1308,14 @@ mod tests {
             write_project(&root, &mut rng);
             let changed = change_files(&root, &mut rng);
             log.push(format!("{changed:#?}"));
-            let outcome = compare(&root, &changed);
+            let there = (changed.iter().filter(|path| path.is_file()).cloned()).collect::<Vec<_>>();
+            let outcome = compare(&root, &changed)
+                .and_then(|()| compare(&root, &there))
+                .and_then(|()| {
+                    there
+                        .iter()
+                        .try_for_each(|path| compare(&root, std::slice::from_ref(path)))
+                });
             let _ = fs::remove_dir_all(&root);
             outcome
         });

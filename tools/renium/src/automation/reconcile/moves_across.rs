@@ -42,7 +42,7 @@ pub(super) struct MovedAcross {
     scripts: Vec<PathBuf>,
 }
 
-pub(super) type Documents = BTreeMap<String, SettingsBytecode>;
+pub(super) type Documents = BTreeMap<String, Arc<SettingsBytecode>>;
 
 fn store_paths(project: &ProjectSnapshot) -> impl Iterator<Item = (String, &PathBuf)> {
     let paths = project.entries.keys().filter(|path| is_store_path(path));
@@ -213,7 +213,8 @@ fn came_across<'a>(
         if came.is_empty() {
             continue;
         }
-        let known = (last.get(service).into_iter().flat_map(ids)).collect::<HashSet<_>>();
+        let known =
+            (last.get(service).into_iter().flat_map(|store| ids(store))).collect::<HashSet<_>>();
         came.retain(|row, _| !known.contains(store.instances[*row].settings_id.as_str()));
         took.push((service, came));
     }
@@ -356,7 +357,7 @@ impl MovedAcross {
                     _ => None,
                 })
                 .map(|(service, bytes)| {
-                    Ok((service.clone(), SettingsBytecode::decode_structure(bytes)?))
+                    Ok((service.clone(), SettingsBytecode::held_structure(bytes)?))
                 })
                 .collect()
         };
@@ -390,7 +391,7 @@ impl MovedAcross {
             )?;
             for service in away {
                 let store = bench.read(&service)?;
-                now.insert(service, store);
+                now.insert(service, Arc::new(store));
             }
         }
         let Some(bench) = bench else {

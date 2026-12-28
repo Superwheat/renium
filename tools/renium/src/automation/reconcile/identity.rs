@@ -455,7 +455,9 @@ pub(crate) fn write_record(context: &BoundContext, key: &str, record: &PairRecor
     let path = record_path(context, key);
     let encoded = rmp_serde::to_vec(record).context("Failed to encode reconciliation state")?;
     let encoded = FileBytes::from(encoded);
-    atomic_write_file(&path, &encoded)?;
+    if !contents::holds(&path, &encoded).unwrap_or(false) {
+        atomic_write_file(&path, &encoded)?;
+    }
     // Conflicts are not written with all they say.
     if record.conflicts.is_empty() {
         *LAST_RECORD.lock_recover() = Some((encoded, record.clone()));

@@ -453,6 +453,287 @@ fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
     }
 }
 
+/// What a pull changes in a captured store is what the alignment of the two
+/// says, whatever the order and the ids Studio gives its instances.
+#[test]
+fn a_captured_store_is_left_alone_where_its_alignment_changes_nothing() {
+    use crate::settings::equivalence::{
+        SettingsAlignment, a_pull_changes, align_pulled_settings_bytes_to_reference,
+    };
+    type Edit = fn(&mut SettingsBytecode);
+    let files = edited(|place| {
+        for (at, row) in place.instances.iter_mut().enumerate() {
+            if row.settings_id.len() > 3 {
+                let id = unique_id(&format!("{:032x}", at + 1));
+                row.properties.insert("UniqueId".into(), id);
+            }
+        }
+        set(place, "p1", "Transparency", json!(0.123));
+        let attributes = &mut instance(place, "p2").attributes;
+        attributes.insert("Speed".into(), json!(3.5));
+        for name in ["Twin", "Twin", "Last"] {
+            let id = format!("{name}{}", place.instances.len());
+            let row = row(&id, name, "Part", Some(2), json!({"Transparency": 0.25}));
+            place.instances.push(row);
+        }
+    });
+    let edits: [(&str, Edit); 15] = [
+        ("nothing", |_| ()),
+        ("a rounded number", |place| {
+            set(place, "p1", "Transparency", json!(0.123_f32));
+        }),
+        ("a number", |place| {
+            set(place, "p1", "Transparency", json!(0.5))
+        }),
+        ("the camera", |place| {
+            set(place, "cam", "FieldOfView", json!(40.0))
+        }),
+        ("the camera's attribute", |place| {
+            let camera = instance(place, "cam");
+            camera.attributes.insert("Of".into(), json!("mine"));
+        }),
+        ("a default", |place| {
+            set(place, "p2", "CastShadow", json!(true));
+        }),
+        ("another than the default", |place| {
+            set(place, "p2", "CastShadow", json!(false));
+        }),
+        ("a value less", |place| {
+            instance(place, "p1").properties.remove("Transparency");
+        }),
+        ("a reference", |place| {
+            let target = json!({"_type": "Ref", "settingsId": "p1"});
+            set(place, "link", "Value", target);
+        }),
+        ("an attribute", |place| {
+            let attributes = &mut instance(place, "p2").attributes;
+            attributes.insert("Speed".into(), json!(4.5));
+        }),
+        ("another attribute", |place| {
+            let attributes = &mut instance(place, "p2").attributes;
+            attributes.insert("Slow".into(), json!(true));
+        }),
+        ("a UniqueId", |place| {
+            set(place, "model", "UniqueId", unique_id(&"b".repeat(32)));
+        }),
+        ("a name", |place| instance(place, "p2").name = "P3".into()),
+        ("a twin", |place| {
+            let twin = (place.instances.iter()).position(|row| row.name == "Twin");
+            let values = &mut place.instances[twin.unwrap()].properties;
+            values.insert("Transparency".into(), json!(0.75));
+        }),
+        ("a parent", |place| {
+            instance(place, "tag").parent_index = Some(0);
+        }),
+    ];
+    let mut left = Vec::new();
+    for (what, edit) in edits {
+        let mut edited = files.clone();
+        edit(&mut edited);
+        let last = edited.instances.len() - 1;
+        for (order, moved) in [
+            ("same", None),
+            ("other", Some(3)),
+            ("twins", Some(last - 1)),
+        ] {
+            let mut studio = edited.clone();
+            if let Some(at) = moved {
+                let row = studio.instances.pop().unwrap();
+                studio.instances.insert(at, row);
+                for row in &mut studio.instances {
+                    row.parent_index = row.parent_index.map(|to| to + usize::from(to >= at));
+                }
+            }
+            for ids in ["same", "other"] {
+                if ids == "other" {
+                    let given = |id: &str| format!("new-{id}");
+                    for row in &mut studio.instances {
+                        row.settings_id = given(&row.settings_id);
+                        for value in row.properties.values_mut() {
+                            if let Some(id) = value.get("settingsId").and_then(Value::as_str) {
+                                *value = json!({"_type": "Ref", "settingsId": given(id)});
+                            }
+                        }
+                    }
+                }
+                let [files, studio] = [&files, &studio].map(encoded);
+                let changes = a_pull_changes("Workspace", &files, &studio).unwrap();
+                let aligned = align_pulled_settings_bytes_to_reference(&files, &studio).unwrap();
+                assert_eq!(
+                    changes.is_none(),
+                    matches!(aligned, SettingsAlignment::Equivalent),
+                    "{what}, {order} order, {ids} ids: {changes:?}"
+                );
+                if changes.is_none() && !left.contains(&what) {
+                    left.push(what);
+                }
+            }
+        }
+    }
+    let alike = [
+        "nothing",
+        "a rounded number",
+        "the camera",
+        "the camera's attribute",
+        "a default",
+    ];
+    assert_eq!(left, alike);
+}
+
+/// A Workspace with `count` parts of one name.
+fn namesakes(count: usize, values: impl Fn(usize) -> Value) -> SettingsBytecode {
+    let mut rows = vec![row("ws", "Workspace", "Workspace", None, json!({}))];
+    rows.extend((0..count).map(|at| row(&format!("p{at}"), "P", "Part", Some(0), values(at))));
+    settings_document(rows)
+}
+
+/// As a place opened anew has it: its instances under other ids.
+fn opened(place: &SettingsBytecode) -> SettingsBytecode {
+    let mut opened = place.clone();
+    for row in &mut opened.instances {
+        row.settings_id = format!("new-{}", row.settings_id);
+    }
+    opened
+}
+
+/// Studio fills values in while it opens a place, so its store has other
+/// blocks than the files' with the same instances at the same places.
+#[test]
+fn a_store_with_values_studio_filled_in_takes_the_files_ids() {
+    let files = namesakes(
+        3_000,
+        |at| json!({"UniqueId": unique_id(&format!("{at:032x}"))}),
+    );
+    let mut studio = opened(&files);
+    for (at, row) in studio.instances.iter_mut().enumerate().skip(1) {
+        let filled = json!(format!("{at:0>64}").repeat(4));
+        row.properties.insert("CollisionGroup".into(), filled);
+    }
+    let store = PathBuf::from("instances/Workspace.renium");
+    let holds = |place: &SettingsBytecode| ProjectSnapshot {
+        entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
+    };
+    let none = (|_: &Path| None, |_: &Path| None);
+    let aligned = unlike_rows::with_the_files_ids(&holds(&files), &holds(&studio), none);
+    let aligned = merge::settings_document(aligned.entries.get(&store)).unwrap();
+    let ids = |place: &SettingsBytecode| unlike_rows::ids_of(place);
+    assert!(ids(&aligned) == ids(&files));
+}
+
+/// Same-named siblings without a UniqueId are told by what they hold.
+#[test]
+fn siblings_told_by_their_values_alone_have_an_order() {
+    let files = namesakes(3, |at| json!({"Transparency": at as f64 / 4.0}));
+    let same = opened(&files);
+    let mut turned = same.clone();
+    turned.instances.swap(1, 2);
+    let order = |studio: &SettingsBytecode| {
+        studio_order::order_of_copies(&encoded(&files), &encoded(studio)).unwrap()
+    };
+    assert!(order(&same).is_none());
+    assert!(order(&turned).is_some());
+}
+
+/// Studio may fill a value in that the files hold for a namesake, may leave
+/// one out, and may have the namesakes in another order: one is never taken
+/// for another whose value it lacks and a third shows, nor two for edited ones.
+#[test]
+fn namesakes_with_filled_in_values_are_told_apart() {
+    use crate::settings::equivalence::ids_told_in_order;
+
+    let value = |held: Option<usize>| match held {
+        Some(held) => json!({"Transparency": held as f64 / 4.0}),
+        None => json!({}),
+    };
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for case in 0..6 * 6 * 6 {
+        let sides = [1, 6, 36].map(|step| {
+            let held = (case / step % 3 > 0).then_some(case / step % 3);
+            match (case / step % 6 > 2, held) {
+                (true, None) => (None, Some(1)),
+                (true, _) => (held, None),
+                (false, _) => (held, held),
+            }
+        });
+        let (held, filled) = (sides.map(|(held, _)| held), sides.map(|(_, filled)| filled));
+        let fills = sides.contains(&(None, Some(1)));
+        let leaves_out = held
+            .iter()
+            .zip(filled)
+            .any(|(held, now)| held.is_some() && now.is_none());
+        let files = namesakes(3, |at| value(held[at]));
+        for order in orders {
+            let studio = opened(&namesakes(3, |at| value(filled[order[at]])));
+            let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+            let told = ids.is_some() || order != orders[0] || fills && leaves_out;
+            assert!(told, "{held:?} {filled:?}");
+            let pairs = ids.iter().flatten().skip(1).enumerate();
+            let pairs = pairs.map(|(at, id)| {
+                let of_files = held[id[1..].parse::<usize>().unwrap()];
+                (of_files, filled[order[at]])
+            });
+            let pairs = pairs.collect::<Vec<_>>();
+            let unlike = pairs.iter().filter(|(of_files, now)| of_files != now);
+            let unlike = unlike.collect::<Vec<_>>();
+            let edited =
+                |pair: &&(Option<usize>, Option<usize>)| pair.0.is_some() && pair.1.is_some();
+            let swapped = |pair: &&(Option<usize>, Option<usize>)| {
+                pair.0.is_some() && pairs.contains(&(None, pair.0))
+            };
+            assert!(
+                unlike.len() < 2 || !unlike.iter().any(|pair| edited(pair) || swapped(pair)),
+                "{held:?} {filled:?} {order:?} {ids:?}"
+            );
+        }
+    }
+}
+
+/// A place just opened lacks a value that the files state for several of one
+/// name, as they do of a default: their order still pairs them.
+#[test]
+fn a_value_studio_leaves_out_of_all_namesakes_tells_none_apart() {
+    use crate::settings::equivalence::ids_told_in_order;
+
+    let files = namesakes(
+        4,
+        |at| json!({"Anchored": false, "Transparency": at as f64 / 8.0}),
+    );
+    let mut studio = opened(&files);
+    for row in &mut studio.instances[1..] {
+        row.properties.remove("Anchored");
+        row.properties.insert("CastShadow".into(), json!(true));
+    }
+    let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids.unwrap(), ["ws", "p0", "p1", "p2", "p3"]);
+    studio.instances[2].properties["Transparency"] = json!(0.9);
+    let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids.unwrap(), ["ws", "p0", "p1", "p2", "p3"]);
+    studio.instances[3].properties["Transparency"] = json!(0.8);
+    let ids = ids_told_in_order(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids, None);
+}
+
+/// What names one of two namesakes that hold the same tells which it is.
+#[test]
+fn a_reference_tells_namesakes_of_an_opened_place() {
+    let named = |id: &str| json!({"Value": {"_type": "Ref", "settingsId": id}});
+    let mut files = namesakes(2, |_| json!({}));
+    files
+        .instances
+        .push(row("v", "V", "ObjectValue", Some(0), named("p1")));
+    let mut studio = opened(&files);
+    studio.instances[3].properties = named("new-p0").as_object().unwrap().clone();
+    let ids = unlike_rows::ids_under(&encoded(&files), &encoded(&studio)).unwrap();
+    assert_eq!(ids.unwrap(), ["ws", "p1", "p0", "v"]);
+}
+
 /// A capture has a folder for every service, and Git keeps no empty one. It
 /// also gives the scripts of a project on Windows other line ends.
 #[test]

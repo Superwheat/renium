@@ -2943,7 +2943,7 @@ fn push_compared_project(
         (captured, &held_names),
         &beside,
     )?;
-    let pulled = pulled.or_else(|| {
+    let mut pulled = pulled.or_else(|| {
         let whole = whole_project_push && captured_anew;
         whole.then(|| Pulled::captured(&aligned, &project))
     });
@@ -3103,12 +3103,9 @@ fn push_compared_project(
     let mut history =
         history::SyncHistory::begin_push(&root, &src_dir, &before, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
-    // What an import settles by, right after all of Studio was read.
-    let read_before = (pulled.as_ref())
-        .filter(|pulled| settle_native_import && pulled.proof.is_null())
-        .map(|_| capture_push_proof_for_settlement(bridge, &guard))
-        .transpose()?
-        .flatten();
+    // All of Studio was read right before: what the push changes is told to the
+    // import that settles by it and to the next pull.
+    prove_pulled(bridge, &guard, pulled.as_mut(), settle_native_import)?;
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
     let virtual_files = if requires_stage && !holds_files {
@@ -3287,7 +3284,7 @@ fn push_compared_project(
     let generated = generated.collect::<HashSet<_>>();
     let pulled = pulled.map(|pulled| pulled.follow_written(&project, &pushed.generated));
     let project = expect_generated(project, pushed.generated, &mut prepared_verification);
-    let mut left = VerifiedFullPush::unproven(project, pulled);
+    let left = VerifiedFullPush::unproven(project, pulled);
     let names_changes = replacement.is_none() && !has_adapters && link_enforcement.is_none();
     let changed = |left: &VerifiedFullPush, services: &[String]| match names_changes {
         true => read_back_changed((context, bridge), services, left),
@@ -3295,7 +3292,7 @@ fn push_compared_project(
     };
     // An import settles by the instances it changed where Studio names them.
     let import_changed = settle_native_import
-        .then(|| left.going_by(read_before, |left| changed(left, services)))
+        .then(|| changed(&left, services))
         .transpose()?
         .flatten();
     if let Some((proof, settled)) = (can_settle_in_background
@@ -3960,8 +3957,13 @@ fn push_named(
             && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
         let own = own.unwrap_or_default();
         let state = synced.path.clone();
+        let scripts = sent.iter().filter(|(path, now)| {
+            is_source_path(path)
+                && publish_digest(Some(now)) != synced.hashes.get(*path).map(String::as_str)
+        });
         taken = Some(TakenFiles {
             before: synced.clone(),
+            scripts: scripts.map(|(path, _)| path.clone()).collect(),
             took: took.clone(),
             replaced: match replaces {
                 true => paths.clone(),
@@ -4426,6 +4428,8 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
 pub(crate) struct TakenFiles {
     /// The last sync before.
     before: SyncedFiles,
+    /// Scripts that were sent, which somebody may edit before `after` is known.
+    scripts: Vec<PathBuf>,
     /// How Studio took them.
     took: Took,
     /// Where they replaced whatever Studio had.
@@ -4463,6 +4467,7 @@ impl TakenFiles {
         (edit, took): (SentEdit, Took),
     ) -> Self {
         Self {
+            scripts: Vec::new(),
             took: took.clone(),
             replaced: Vec::new(),
             after: settle_edit_beside(context, before.clone(), (edit, took)),
@@ -4867,11 +4872,16 @@ impl<'a> LeasedBaseline<'a> {
         let before = followed.files.take();
         let (context, summary) = (context.clone(), summary.clone());
         followed.files = Some(std::thread::spawn(move || {
+            let root = Path::new(&context.root);
+            // Read before the next request, or somebody else, changes them.
+            let texts = taken.scripts.into_par_iter().filter_map(|path| {
+                let text = std::fs::read(root.join(&path)).ok()?;
+                Some((path, text))
+            });
+            let texts = texts.collect::<HashMap<_, _>>();
             let after = taken.after.recv().ok()?;
             let syncs = [&taken.before, &after];
-            let files = (Path::new(&context.root), &known.paths[..]);
-            // Read before the next request changes them.
-            let changed = files_after(files, syncs);
+            let changed = files_after((root, &known.paths), syncs, texts);
             let mut held = match before {
                 Some(before) => before.join().ok()??,
                 None => known,

@@ -3,15 +3,19 @@
 //! and what a function does with what it receives. Every lookup finds exactly
 //! one candidate or says what it found instead.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
+use super::super::kept::Kept;
 use super::super::probes::{DOES_TASKS, FETCHES_CONTENT, NativeOperation};
 use super::image::{Image, Member, View, one, template};
 use super::{panels, requests, saves, settings_wait};
@@ -37,7 +41,7 @@ pub(super) struct Build {
     settings_wait: Found<Vec<panels::Call>>,
     post: Found<requests::Post>,
     saves: Found<saves::Saves>,
-    members: OnceLock<Vec<Result<Arc<Member>, String>>>,
+    members: Found<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
 }
 
@@ -110,14 +114,37 @@ const FUNCTIONS: [(&str, &str); 10] = [
     ),
 ];
 
-fn kept<T: Clone>(found: &Found<T>, find: impl FnOnce() -> Result<T>) -> Result<T> {
-    found
-        .get_or_init(|| find().map_err(|error| format!("{error:#}")))
-        .clone()
-        .map_err(anyhow::Error::msg)
-}
-
 impl Build {
+    /// The place in the source that calls it stands for the search.
+    #[track_caller]
+    fn kept<T: Clone + Serialize + DeserializeOwned>(
+        &self,
+        found: &Found<T>,
+        find: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let search = Location::caller();
+        found
+            .get_or_init(|| self.search(&(search.file(), search.line()), find))
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+
+    fn search<T: Serialize + DeserializeOwned>(
+        &self,
+        search: &impl Serialize,
+        find: impl FnOnce() -> Result<T>,
+    ) -> Result<T, String> {
+        let kept = Kept::new(&self.image.path, search);
+        if let Some(found) = kept.as_ref().and_then(Kept::read) {
+            return Ok(found);
+        }
+        let found = find().map_err(|error| format!("{error:#}"))?;
+        if let Some(kept) = kept {
+            let _ = kept.write(&found);
+        }
+        Ok(found)
+    }
+
     /// The executable at this path, opened once until it changes.
     pub fn of(path: &Path) -> Result<Arc<Self>> {
         type Opened = (u64, Option<SystemTime>, Arc<Build>);
@@ -168,13 +195,12 @@ impl Build {
             .iter()
             .position(|member| *member == (class, name))
             .with_context(|| format!("{class}.{name} is not looked up"))?;
-        let members = self.members.get_or_init(|| {
-            self.image
-                .members(&MEMBERS)
-                .into_iter()
-                .map(|member| member.map(Arc::new).map_err(|error| format!("{error:#}")))
-                .collect()
-        });
+        let members = self.kept(&self.members, || {
+            let members = self.image.members(&MEMBERS).into_iter();
+            let members =
+                members.map(|member| member.map(Arc::new).map_err(|error| format!("{error:#}")));
+            Ok(members.collect())
+        })?;
         members[index].clone().map_err(anyhow::Error::msg)
     }
 
@@ -184,16 +210,16 @@ impl Build {
     }
 
     pub fn serializer(&self) -> Result<Serializer> {
-        kept(&self.serializer, || serializer(&self.image))
+        self.kept(&self.serializer, || serializer(&self.image))
     }
     pub fn queue(&self) -> Result<Queue> {
-        kept(&self.queue, || queue(&self.image))
+        self.kept(&self.queue, || queue(&self.image))
     }
     pub fn package_flag(&self) -> Result<u64> {
-        kept(&self.package_flag, || package_flag(&self.image))
+        self.kept(&self.package_flag, || package_flag(&self.image))
     }
     pub fn undo_selection(&self) -> Result<Vec<u64>> {
-        kept(&self.undo_selection, || undo_selection(self))
+        self.kept(&self.undo_selection, || undo_selection(self))
     }
     /// The reflected functions that show what Studio's texture count needs.
     pub fn texture_functions(&self) -> Result<Vec<u64>> {
@@ -207,37 +233,37 @@ impl Build {
             .collect()
     }
     pub fn playback(&self) -> Result<u64> {
-        kept(&self.playback, || playback(self))
+        self.kept(&self.playback, || playback(self))
     }
     pub fn history_rule(&self) -> Result<HistoryRule> {
-        kept(&self.history_rule, || history_rule(self))
+        self.kept(&self.history_rule, || history_rule(self))
     }
     pub fn terrain_listener(&self) -> Result<Listener> {
-        kept(&self.terrain_listener, || terrain_listener(&self.image))
+        self.kept(&self.terrain_listener, || terrain_listener(&self.image))
     }
     pub fn stream_writer(&self) -> Result<u64> {
-        kept(&self.stream_writer, || stream_writer(&self.image))
+        self.kept(&self.stream_writer, || stream_writer(&self.image))
     }
     pub fn mesh_wait(&self) -> Result<Vec<panels::Call>> {
-        kept(&self.mesh_wait, || {
+        self.kept(&self.mesh_wait, || {
             mesh_wait(&self.image).map(|found| found.into())
         })
     }
     pub fn observation(&self) -> Result<Observation> {
-        kept(&self.observation, || observation(self))
+        self.kept(&self.observation, || observation(self))
     }
     pub fn panels(&self) -> Result<Vec<panels::Call>> {
-        kept(&self.panels, || panels::calls(&self.image))
+        self.kept(&self.panels, || panels::calls(&self.image))
     }
     pub fn settings_wait(&self) -> Result<Vec<panels::Call>> {
-        kept(&self.settings_wait, || {
+        self.kept(&self.settings_wait, || {
             settings_wait::settings_wait(&self.image).map(|call| vec![call])
         })
     }
     /// How `DataModel.HttpPostAsync` posts, whose descriptor names no other
     /// function than the one behind it.
     pub fn post(&self) -> Result<requests::Post> {
-        kept(&self.post, || {
+        self.kept(&self.post, || {
             let name = "HttpPostAsync";
             let member = self.member("RBX::DataModel", name)?;
             self.expected(name, &member)?;
@@ -248,7 +274,7 @@ impl Build {
         })
     }
     pub fn saves(&self) -> Result<saves::Saves> {
-        kept(&self.saves, || saves::saves(&self.image))
+        self.kept(&self.saves, || saves::saves(&self.image))
     }
 
     /// What an operation finds in this build, and the functions among it that a
@@ -432,7 +458,7 @@ impl Build {
         self.properties
             .lock_recover()
             .entry(table)
-            .or_insert_with(|| property(&self.image, table).map_err(|error| format!("{error:#}")))
+            .or_insert_with(|| self.search(&("property", table), || property(&self.image, table)))
             .clone()
             .map_err(anyhow::Error::msg)
     }
@@ -463,7 +489,7 @@ fn containing(image: &Image, addresses: &BTreeSet<u64>) -> BTreeSet<u64> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Serializer {
     pub factory: u64,
     pub execute: u64,
@@ -563,7 +589,7 @@ fn calls(image: &Image, function: u64) -> Vec<Call> {
 }
 
 /// How work reaches a place's own task queue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Queue {
     /// `bool submit(EngineContext*, callback*, mode)`.
     pub submit: u64,
@@ -815,7 +841,7 @@ fn same_function(kind: &str, expected: &str) -> bool {
 
 /// How a property descriptor reads and writes its value: through the object
 /// at `field`, whose methods get the instance.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Accessor {
     field: u64,
     get: u64,
@@ -824,7 +850,7 @@ struct Accessor {
 }
 
 /// Where the reading method leaves the value.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 enum Returned {
     /// An object where x8 pointed.
     Object,
@@ -890,7 +916,7 @@ fn through(flow: &Flow<'_>, call: &Call) -> Option<(u64, u64)> {
 }
 
 /// What a descriptor's methods do for its property, by their slots.
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Property {
     accessor: Accessor,
     /// Methods that only say yes, as the one does for a value with text.
@@ -963,7 +989,7 @@ fn property(image: &Image, table: u64) -> Result<Property> {
 /// The slots every descriptor has for a value as text: one that says it can,
 /// one that returns it and one that parses it. All descriptors share them, so
 /// the name of an instance, which is text, shows them.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Text {
     able: u64,
     get: u64,
@@ -1014,7 +1040,7 @@ impl Build {
         // An enum's descriptor derives from the plain one.
         let (property, _, _) = self.reflected(member, |kind| kind.contains("PropDescriptor<"))?;
         let table = member.word(&self.image, member.descriptor).unwrap_or(0);
-        let text = kept(&self.text, || text(self))?;
+        let text = self.kept(&self.text, || text(self))?;
         ensure!(
             property.yes.contains(&text.able) && property.gets.contains(&text.get),
             "Studio does not give this property as text"
@@ -1266,7 +1292,11 @@ fn mesh_wait(image: &Image) -> Result<[panels::Call; 2]> {
         .filter(|(function, call, _)| waits(image, *function, *call));
     let call = one(waits.map(|(_, call, _)| call), "The wait for a mesh")?;
     let code = Source::function(image, tasks).context("Studio's tasks have no function")?;
-    let place = |what, at, function| panels::Call { what, at, function };
+    let place = |what: &'static str, at, function| panels::Call {
+        what: what.into(),
+        at,
+        function,
+    };
     Ok([
         place("fetch", call, fetch),
         place("tasks", tasks, tasks + code.len() as u64),
@@ -1485,7 +1515,7 @@ fn history_rule(build: &Build) -> Result<HistoryRule> {
 }
 
 /// The interface through which a Terrain hears that voxels changed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Listener {
     pub table: u64,
     pub offset: u64,
@@ -1592,7 +1622,7 @@ fn hands_kept_arguments(image: &Image, function: u64, writer: u64) -> bool {
 }
 
 /// How Studio's own history listens to every change in its place.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Observation {
     /// Where ChangeHistoryService holds its place, and that one the signal.
     pub place: u64,

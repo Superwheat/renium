@@ -41,23 +41,25 @@ pub(crate) struct NativeFieldValue {
 pub(super) type Binding = [u64; 7];
 
 /// The fields one engine task is asked for, with their bindings, and why the
-/// others cannot be read.
+/// others cannot be read or set.
 pub(super) struct BoundFields<'a> {
     pub(super) fields: Vec<NativeField<'a>>,
     pub(super) bindings: Vec<Binding>,
-    unread: Vec<(usize, anyhow::Error)>,
+    unbound: Vec<(usize, anyhow::Error)>,
 }
 
 impl<'a> BoundFields<'a> {
-    /// A field that is to be set and has no binding fails them all.
+    /// A field that is to be set in a recording and has no binding fails them
+    /// all.
     pub(super) fn bind(
         fields: &[NativeField<'a>],
+        recording: Option<&str>,
         mut bind: impl FnMut(&NativeField<'a>) -> Result<Binding>,
     ) -> Result<Self> {
         let mut bound = Self {
             fields: Vec::with_capacity(fields.len()),
             bindings: Vec::with_capacity(fields.len()),
-            unread: Vec::new(),
+            unbound: Vec::new(),
         };
         for (index, field) in fields.iter().enumerate() {
             match bind(field) {
@@ -65,8 +67,8 @@ impl<'a> BoundFields<'a> {
                     bound.fields.push(*field);
                     bound.bindings.push(binding);
                 }
-                Err(error) if field.text.is_none() => bound.unread.push((index, error)),
-                Err(error) => return Err(error),
+                Err(error) if field.text.is_some() && recording.is_some() => return Err(error),
+                Err(error) => bound.unbound.push((index, error)),
             }
         }
         Ok(bound)
@@ -82,7 +84,7 @@ impl<'a> BoundFields<'a> {
             true => Vec::new(),
             false => run(&self.fields, &self.bindings)?,
         };
-        for (index, error) in self.unread {
+        for (index, error) in self.unbound {
             if index <= answers.len() {
                 answers.insert(index, Err(error));
             }
@@ -343,21 +345,23 @@ mod tests {
                 Ok(answers.collect::<Vec<_>>())
             }
         };
-        let read = ["No0", "A", "No2", "B", "C", "No5"].map(|name| field(name, None));
-        for (fits, expected) in [
-            (9, &["-", "A", "-", "B", "C", "-"][..]),
-            (1, &["-", "A", "-"]),
+        for (fits, text, expected) in [
+            (9, None, &["-", "A", "-", "B", "C", "-"][..]),
+            (1, None, &["-", "A", "-"]),
+            (9, Some("1"), &["-", "A", "-", "B", "C", "-"]),
         ] {
-            let answers = BoundFields::bind(&read, bind)?.answered(run(fits))?;
+            let fields = ["No0", "A", "No2", "B", "C", "No5"].map(|name| field(name, text));
+            let answers = BoundFields::bind(&fields, None, bind)?.answered(run(fits))?;
             let texts = answers.iter().map(|answer| match answer {
                 Ok(value) => value.text.as_str(),
                 Err(_) => "-",
             });
             assert_eq!(texts.collect::<Vec<_>>(), expected);
         }
-        let none = BoundFields::bind(&read[..1], bind)?;
+        let none = BoundFields::bind(&[field("No", None)], Some("recording"), bind)?;
         assert_eq!(none.answered(|_, _| panic!("nothing is asked"))?.len(), 1);
-        assert!(BoundFields::bind(&[field("No", Some("1"))], bind).is_err());
+        let set = [field("No", Some("1"))];
+        assert!(BoundFields::bind(&set, Some("recording"), bind).is_err());
         Ok(())
     }
 

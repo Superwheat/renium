@@ -318,6 +318,26 @@ fn ordinary_native_paths_keep_names_and_positive_ordinals() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn the_edited_place_is_told_from_a_running_test() -> Result<()> {
+    let memory = ProcessMemory::open_read_only(std::process::id())?;
+    let mut fixture = PathFixture::default();
+    let mut signs = |net: Option<&str>, in_player: Option<&str>| {
+        let below = Vec::from_iter(in_player.map(|class| fixture.instance(class, class, &[])));
+        let player = fixture.instance("Player1", "Player", &below);
+        let mut roots = vec![fixture.instance("Players", "Players", &[player])];
+        roots.extend(net.map(|class| fixture.instance(class, class, &[])));
+        let mut model = PathFixture::model(&roots);
+        model.classes = root_classes(&memory, &roots, model.layout).into();
+        signs_of_a_test(&memory, &model)
+    };
+    let client = signs(Some("NetworkClient"), Some("PlayerScripts"));
+    let shared = signs(Some("NetworkClient"), Some("PlayerGui"));
+    let alone = signs(None, None);
+    assert!(alone < shared && shared < client);
+    Ok(())
+}
+
 // Real ReadProcessMemory calls against owned instance-layout fixtures. No
 // Studio process or native write authorization is needed for path resolution.
 #[derive(Default)]

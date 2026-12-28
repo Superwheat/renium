@@ -6,12 +6,6 @@ pub(super) struct FunctionInput {
     pub bytes: Vec<u8>,
 }
 #[cfg(windows)]
-#[derive(Debug)]
-pub(super) struct YieldContract {
-    pub layout: u32,
-    pub sites: Vec<[u64; 2]>,
-}
-#[cfg(windows)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PostPlan {
     pub layout: u32,
@@ -29,32 +23,19 @@ impl FunctionInput {
     // Public RTTI and callable storage alone cannot authorize hidden callbacks:
     // the structural detector runs for each image.
     #[cfg(windows)]
-    pub(super) fn qualify_yield(
-        &mut self,
-        qualify: impl FnOnce() -> Result<YieldContract>,
-    ) -> Result<()> {
+    pub(super) fn qualify_yield(&mut self, qualify: impl FnOnce() -> Result<u32>) -> Result<()> {
         self.bytes[52..56].fill(0);
-        let contract = qualify()?;
-        ensure!(
-            !contract.sites.is_empty() && contract.sites.len() < 64,
-            "yield-callback-site: invalid qualified caller count"
-        );
-        let encoded = contract.layout | ((contract.sites.len() as u32) << 26);
-        for site in contract.sites {
-            for address in site {
-                self.bytes.extend_from_slice(&address.to_le_bytes());
-            }
-        }
-        self.bytes[52..56].copy_from_slice(&encoded.to_le_bytes());
+        let layout = qualify()?;
+        self.bytes[52..56].copy_from_slice(&layout.to_le_bytes());
         Ok(())
     }
 
     #[cfg(windows)]
-    pub(super) fn downgrade_post_to_yield(&mut self, contract: YieldContract) -> Result<()> {
+    pub(super) fn downgrade_post_to_yield(&mut self, layout: u32) -> Result<()> {
         ensure!(self.mode == 10, "post-call-contract: unexpected mode");
         self.mode = 5;
         self.bytes[20..24].copy_from_slice(&5u32.to_le_bytes());
-        self.qualify_yield(|| Ok(contract))
+        self.qualify_yield(|| Ok(layout))
     }
 
     #[cfg(windows)]
@@ -367,7 +348,7 @@ mod tests {
     }
 
     // The request the daemon encodes is the request the helper reads: the
-    // proved layout, the proved call sites and both arguments.
+    // proved layout and both arguments.
     #[cfg(windows)]
     #[test]
     fn helper_reads_the_yield_request_the_daemon_encodes() {
@@ -401,27 +382,13 @@ mod tests {
         assert_ne!(layout, 0);
         assert_eq!(helper(&["--decode", &hex(&request())]), "refused");
         let mut proved = request();
-        proved
-            .qualify_yield(|| {
-                Ok(YieldContract {
-                    layout,
-                    sites: vec![[0x1111, 0x2222], [0x3333, 0x4444]],
-                })
-            })
-            .unwrap();
+        proved.qualify_yield(|| Ok(layout)).unwrap();
         assert_eq!(
             helper(&["--decode", &hex(&proved)]),
-            "mode=2 first=https://apis.roblox.com/x second={} sites=1111:2222,3333:4444,"
+            "mode=2 first=https://apis.roblox.com/x second={}"
         );
         let mut other = request();
-        other
-            .qualify_yield(|| {
-                Ok(YieldContract {
-                    layout: layout ^ 4,
-                    sites: vec![[0x1111, 0x2222]],
-                })
-            })
-            .unwrap();
+        other.qualify_yield(|| Ok(layout ^ 4)).unwrap();
         assert_eq!(helper(&["--decode", &hex(&other)]), "refused");
     }
 

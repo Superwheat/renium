@@ -415,6 +415,11 @@ impl SettingsBytecode {
         read_settings_file(path, cached_settings_document)
     }
 
+    /// `read_file_cached` of the bytes of a store file.
+    pub(crate) fn decode_cached(bytes: &[u8]) -> Result<Arc<Self>> {
+        cached_settings_document(bytes)
+    }
+
     pub(crate) fn read_structure_file(path: &Path) -> Result<Self> {
         read_settings_file(path, decode_settings_bytecode_structure)
     }
@@ -459,11 +464,30 @@ impl SettingsBytecode {
 
     /// `decode_structure`, shared with whoever holds that of the same instances.
     pub(crate) fn held_structure(bytes: &[u8]) -> Result<Arc<Self>> {
+        if !blocks::is_block_store(bytes) {
+            return Self::decode_structure(bytes).map(Arc::new);
+        }
         blocks::BlockStore::open(bytes)?.held_structure()
     }
 
+    /// `held_structure` of a store file, with its bytes.
+    pub(crate) fn read_held_structure_file(path: &Path) -> Result<(Arc<Self>, Vec<u8>)> {
+        read_settings_file(path, |bytes| {
+            Ok((Self::held_structure(bytes)?, bytes.to_vec()))
+        })
+    }
+
     pub(crate) fn held_rows(bytes: &[u8]) -> Result<HeldRows> {
+        if !blocks::is_block_store(bytes) {
+            let document = Self::decode_structure(bytes)?;
+            let rows = document.rows_of_ids();
+            return Ok((Arc::new(document), Arc::new(rows)));
+        }
         blocks::BlockStore::open(bytes)?.held_rows()
+    }
+
+    pub(crate) fn read_held_rows_file(path: &Path) -> Result<HeldRows> {
+        read_settings_file(path, Self::held_rows)
     }
 
     pub(crate) fn rows_of_ids(&self) -> AHashMap<String, usize> {
@@ -6143,7 +6167,7 @@ pub(crate) fn positions_named<'v>(values: impl Iterator<Item = &'v Value>) -> Ve
     named
 }
 
-fn holds_reference(value: &Value) -> bool {
+pub(crate) fn holds_reference(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(holds_reference),
         Value::Object(object) => {

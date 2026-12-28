@@ -11,6 +11,7 @@ local BridgeWatchdog = if type(script.Parent) == "table"
 		then require(script.Parent.BridgeWatchdog)
 		else nil)
 
+local STUDIO_HISTORY_LINES = 512
 local CONSOLE_BUFFER_LIMIT = 1000
 local CONSOLE_MESSAGE_BYTE_LIMIT = 256 * 1024
 local STACK_FRAMES = 4
@@ -595,6 +596,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				appendConsoleEntry(entry.message or entry.Message or "", entry.messageType or entry.MessageType)
 			end
 		end
+	end
+	if inPlay and type(history) == "table" and #history >= STUDIO_HISTORY_LINES then
+		-- Studio keeps no more lines, and the game's scripts run before this.
+		news.add("missed", { message = tostring(DateTime.now().UnixTimestampMillis) })
 	end
 	local overlap = 0
 	if type(history) == "table" then

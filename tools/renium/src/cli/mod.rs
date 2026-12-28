@@ -980,7 +980,7 @@ pub(super) enum Commands {
     PerformanceProfile(performance::PerformanceArgs),
     #[command(
         name = "audio",
-        about = "Mute Studio audio, or mute automatically while unfocused"
+        about = "Mute Studio audio, or mute automatically while unfocused; recordings have the sound meanwhile"
     )]
     StudioAudio(crate::studio::audio::AudioArgs),
     #[command(hide = true)]

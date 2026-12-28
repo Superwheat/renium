@@ -811,12 +811,13 @@ fn find_play_client_data_model(
     let nonce_path = nonce_path.as_ref().map(|path| path.as_slice());
     let _search = memory.search();
     let expected_vtable = layout.data_model_vtable.map(|rva| module.base + rva);
-    let pointers = data_pointers(memory, module, layout.data)?;
+    let pointers = DataPointers::read(memory, module, layout.data)?;
     let mut known_layout = None;
     let mut seen = HashSet::new();
-    let mut next = (0..pointers.len()).rev().collect::<Vec<_>>();
+    let all = 0..pointers.to.len();
+    let mut next = (all.clone().rev().chain(pointers.known())).collect::<Vec<_>>();
     while let Some(at) = next.pop() {
-        let Some(&(outer, _)) = pointers.get(at) else {
+        let Some(&outer) = pointers.to.get(at) else {
             continue;
         };
         if !seen.insert(outer) || !is_data_model_pointer(memory, module, expected_vtable, outer) {
@@ -830,11 +831,12 @@ fn find_play_client_data_model(
             &player_path,
             nonce_path,
         ) {
+            pointers.found(outer);
             return Ok(model);
         }
         // Studio keeps its open games in a row, so the one looked for is
         // likely beside another mention of this one.
-        let mentions = (0..pointers.len()).filter(|at| pointers[*at].0 == outer);
+        let mentions = all.clone().filter(|at| pointers.to[*at] == outer);
         next.extend(mentions.flat_map(|at| [at + 1, at.wrapping_sub(1)]));
     }
     bail!("Studio's program points to no Play client of '{player}'")
@@ -886,11 +888,9 @@ fn inspect_data_model(
         if !has_required_data_model_roots(&classes) {
             continue;
         }
-        let instance = outer.checked_add(layout.data_model_instance)?;
-        let owner = memory.read_u64(instance + layout.self_pointer + 8).ok()? as usize;
-        if !valid_owner(memory, owner, module.base, module.size) {
+        let Some(owner) = data_model_owner(memory, module, outer, layout) else {
             continue;
-        }
+        };
         let model = ActiveDataModel {
             outer,
             owner,

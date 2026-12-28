@@ -2,11 +2,13 @@
 //! function behind `DataModel.HttpPostAsync`.
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use super::super::arm64_flow::{Flow, Root, Source, Value, branch_target};
 use super::image::{Image, one};
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Post {
     /// What makes a request, sends it with a body and takes it apart, and what
     /// views the bytes of a response.

@@ -71,7 +71,7 @@ use crate::roblox::schema::{PropertySchemaMap, load_rbx_dom_property_schema};
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_reference_index};
-use crate::settings::equivalence::drop_settings_document;
+use crate::settings::equivalence::{SavedFieldDifference, drop_settings_document};
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::{
@@ -6081,16 +6081,7 @@ fn apply_saved_field_differences(
         bridge,
         summary,
         offline_receipt,
-        |runtime, field| {
-            crate::studio::automation::property_access::write_saved_field(
-                bridge,
-                runtime,
-                &field.path_segments,
-                &field.path_ordinals,
-                &field.property,
-                &field.value,
-            )
-        },
+        |runtime, fields| super::native_roots::write_saved_fields(bridge, runtime, fields),
     )
 }
 
@@ -6100,7 +6091,7 @@ fn apply_saved_field_writes(
     bridge: &BridgeServer,
     summary: &mut Map<String, Value>,
     offline_receipt: Option<&Value>,
-    mut write: impl FnMut(&str, &crate::settings::equivalence::SavedFieldDifference) -> Result<bool>,
+    write: impl FnOnce(&str, &[&SavedFieldDifference]) -> Result<Vec<Result<bool>>>,
 ) -> Result<()> {
     let (runtime, _replacement_gate) = match offline_receipt {
         Some(receipt) => {
@@ -6125,27 +6116,36 @@ fn apply_saved_field_writes(
             (saved.runtime.as_str(), None)
         }
     };
-    let mut applied = 0u64;
-    let (mut unsupported, mut waiting, mut why) = (Vec::new(), Vec::new(), String::new());
-    for difference in &saved.fields {
-        if difference.ambiguous {
-            unsupported.push(difference.not_taken("duplicate sibling names along its path"));
-            continue;
+    let (ambiguous, fields): (Vec<_>, Vec<_>) =
+        saved.fields.iter().partition(|field| field.ambiguous);
+    let ambiguous = ambiguous.into_iter();
+    let mut unsupported = ambiguous
+        .map(|field| field.not_taken("duplicate sibling names along its path"))
+        .collect::<Vec<_>>();
+    let (mut waiting, mut why) = (Vec::new(), String::new());
+    let mut refuse = |fields: &[&SavedFieldDifference], error: anyhow::Error| {
+        let reason = format!("{error:#}");
+        let writes = fields.iter().map(|field| field.not_taken(&reason));
+        if crate::studio::native::serializer::optional_native::<()>(Err(error)).is_ok() {
+            let fields = writes
+                .flat_map(|write| crate::editor::types::PendingImportFields::of_write(&write));
+            waiting.extend(fields);
+            why = reason;
+        } else {
+            unsupported.extend(writes);
         }
-        match write(runtime, difference) {
-            Ok(true) => applied += 1,
-            Ok(false) => {}
-            Err(error) => {
-                let reason = format!("{error:#}");
-                let write = difference.not_taken(&reason);
-                if crate::studio::native::serializer::optional_native::<()>(Err(error)).is_ok() {
-                    waiting.extend(crate::editor::types::PendingImportFields::of_write(&write));
-                    why = reason;
-                } else {
-                    unsupported.push(write);
+    };
+    let mut applied = 0;
+    match write(runtime, &fields) {
+        Ok(results) => {
+            for (field, result) in fields.iter().zip(results) {
+                match result {
+                    Ok(changed) => applied += u64::from(changed),
+                    Err(error) => refuse(&[*field], error),
                 }
             }
         }
+        Err(error) => refuse(&fields, error),
     }
     if applied > 0 {
         summary.insert("savedFieldsApplied".to_string(), json!(applied));
@@ -7954,14 +7954,16 @@ fn apply_direct_saved_field(
             EditorReviewOutcome::Skipped => return Ok(Some(skipped_editor_summary(changes))),
         }
     }
-    let written = crate::studio::automation::property_access::write_saved_field(
-        bridge,
-        &runtime,
-        &change.path_segments,
-        &change.path_ordinals,
-        name,
-        value,
-    )
+    let field = SavedFieldDifference {
+        path_segments: change.path_segments.clone(),
+        path_ordinals: change.path_ordinals.clone(),
+        class_name: change.class_name.clone(),
+        property: name.clone(),
+        value: value.clone(),
+        ambiguous: false,
+    };
+    let written = super::native_roots::write_saved_fields(bridge, &runtime, &[&field])
+        .and_then(|mut results| results.remove(0))
     .with_context(|| {
         format!(
             "{label} has no plugin API and the native property writer could not set it; set it in Studio's Properties window, or edit instances/{}.renium and push it with rbx ps instances/{}.renium -u --yes",
@@ -9116,6 +9118,19 @@ type PushScope = (Vec<String>, Vec<usize>);
 type PushScopes = HashMap<String, Vec<PushScope>>;
 
 impl EditorChangedServices {
+    /// The services of which more goes than the text of scripts, or whose
+    /// packages are checked.
+    fn beyond_scripts(&self) -> impl Iterator<Item = &String> {
+        let services = [
+            &self.settings,
+            &self.reconcile,
+            &self.target_upsert,
+            &self.dirty,
+            &self.read_only,
+        ];
+        services.into_iter().flatten()
+    }
+
     /// Records a pushed subtree; a full push records nothing.
     fn record_scope(
         &mut self,
@@ -10087,10 +10102,11 @@ fn collect_editor_changes_with_link_enforcement(
 }
 
 fn load_editor_service_document(
-    service: &str,
-    src_root: &Path,
+    (service, src_root): (&str, &Path),
     documents: &mut HashMap<String, Option<Arc<SettingsBytecode>>>,
     prepared_documents: &mut HashMap<String, Arc<SettingsBytecode>>,
+    read: &mut bulk::DocumentsRead,
+    (first, left): ((&Path, Option<ChangedPathKind>), &[bulk::InspectedPath]),
 ) -> Result<()> {
     if documents.contains_key(service) {
         return Ok(());
@@ -10098,7 +10114,7 @@ fn load_editor_service_document(
     let phase_started = Instant::now();
     let document = match prepared_documents.remove(service) {
         Some(document) => Some(document),
-        None => read_editor_service_settings_cached(src_root, service)?,
+        None => read.load((service, src_root), first, left)?,
     };
     documents.insert(service.to_string(), document);
     log_editor_collection_timing("settings decode", phase_started);
@@ -10421,7 +10437,7 @@ fn ensure_scripts_above(
     document: &mut SettingsBytecode,
     (src_root, path): (&Path, &Path),
     spec: &crate::editor::types::EditorSourcePathSpec,
-    reserved: &HashSet<String>,
+    reserved: &dyn Fn(&str) -> bool,
     index: &mut EditorDocumentIndex,
 ) -> Result<()> {
     if index.holds_parents(document, spec) {
@@ -10685,7 +10701,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     let mut retired_ids: HashMap<String, HashSet<String>> = HashMap::new();
     // A staged push is undone by the entry of its sync.
     let mut snapshots = bulk::HistorySnapshots::kept(args.link_project_root.is_none());
-    let mut read_whole = HashSet::new();
+    let mut read = bulk::DocumentsRead::default();
     let mut store_references = HashMap::new();
     let mut store_referrers = HashMap::new();
 
@@ -10714,10 +10730,11 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         };
 
         load_editor_service_document(
-            &service,
-            src_root,
+            (&service, src_root),
             &mut documents,
             &mut prepared_documents.documents,
+            &mut read,
+            ((&absolute_path, kind), &inspected_paths[next..]),
         )?;
         if collect_settings_file_change(
             args,
@@ -10745,6 +10762,13 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             continue;
         }
 
+        let left = inspected_paths[next..].iter().map(|(path, ..)| &**path);
+        read.give_contexts(
+            &documents,
+            &mut source_children,
+            (&service, src_root),
+            std::iter::once(&*absolute_path).chain(left),
+        )?;
         let mut mapped_target = documents
             .get(&service)
             .and_then(Option::as_ref)
@@ -10806,7 +10830,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             {
                 return Err(ScriptLeft.into());
             }
-            bulk::read_whole_once(&mut read_whole, &mut documents, src_root, &service)?;
+            read.for_edit(&mut documents, src_root, &service)?;
             let index = source_children
                 .get_mut(&service)
                 .expect("the service's index is built above");
@@ -10825,7 +10849,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     instances: Vec::new(),
                 })
             }));
-            let reserved = retired_ids.entry(service.clone()).or_default();
+            let retired = &*retired_ids.entry(service.clone()).or_default();
+            let reserved = &|id: &str| retired.contains(id);
             let added_from = document.instances.len();
             ensure_scripts_above(document, (src_root, &absolute_path), spec, reserved, index)?;
             let ensured = ensure_editor_source_target_with_index(document, spec, reserved, index)?;
@@ -10868,7 +10893,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     link_enforcement,
                     instance_paths: &prepared_documents.instance_paths,
                     documents: &mut documents,
-                    read_whole: &mut read_whole,
+                    read: &mut read,
                     references: &mut store_references,
                     referrers: &mut store_referrers,
                     indexes: &mut source_children,
@@ -10896,7 +10921,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     )
                     .is_none()
             {
-                bulk::read_whole_once(&mut read_whole, &mut documents, src_root, &service)?;
+                read.for_edit(&mut documents, src_root, &service)?;
                 let document = Arc::make_mut(
                     (documents.get_mut(&service).and_then(Option::as_mut))
                         .expect("the service's document is loaded above"),
@@ -11082,6 +11107,9 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     }
     for (service, id) in changed_services.made.drain(..) {
         property_filter.add_service_ids(&service, [id]);
+    }
+    for service in changed_services.beyond_scripts() {
+        read.whole(&mut documents, service)?;
     }
     log_editor_collection_timing("target subtrees", phase_started);
     let mut changes = finish_editor_change_collection(
@@ -13968,7 +13996,7 @@ mod saved_field_review_tests {
         let saved = crate::editor::types::PushSavedFields {
             project: root.clone(),
             runtime: "previous".into(),
-            fields: vec![crate::settings::equivalence::SavedFieldDifference {
+            fields: vec![SavedFieldDifference {
                 path_segments: vec!["A".into()],
                 path_ordinals: Vec::new(),
                 property: "P".into(),
@@ -14001,9 +14029,9 @@ mod saved_field_review_tests {
             &bridge,
             &mut summary,
             Some(&receipt),
-            |runtime, field| {
-                seen.push((runtime.to_owned(), field.property.clone()));
-                Ok(true)
+            |runtime, fields| {
+                seen.push((runtime.to_owned(), fields[0].property.clone()));
+                Ok(vec![Ok(true)])
             },
         )
         .unwrap();

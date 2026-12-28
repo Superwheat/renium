@@ -2454,7 +2454,7 @@ fn log_status_overrun(
 fn reconnect_wait(bridge: &BridgeServer) -> Duration {
     let started = crate::daemon::memory::uptime() < Duration::from_secs(3)
         && bridge.list_bridge_clients().is_empty()
-        && !crate::studio::diagnosis::studio_process_ids().is_empty();
+        && workflows::a_studio_may_connect();
     Duration::from_secs(if started { 2 } else { 0 })
 }
 
@@ -4720,7 +4720,11 @@ fn automation_live_operation_result(
     let _transition = transition
         .as_ref()
         .map(|transition| transition.lock_recover());
-    let restore_failed = |failure: automation::Failure| {
+    let restore_failed = |mut failure: automation::Failure| {
+        failure.0.m = format!(
+            "Live Sync is off, `rbx lon` starts it again: {}",
+            failure.0.m
+        );
         state
             .live_sync()
             .note_restore_failure(context, failure.0.m.clone());
@@ -4804,9 +4808,7 @@ fn automation_live_operation_result(
     if operation == op::LIVE_STATUS
         && let Some(message) = state.live_sync().restore_failure(context)
     {
-        daemon["error"] = json!(format!(
-            "Live Sync is off, `rbx lon` starts it again: {message}"
-        ));
+        daemon["error"] = json!(message);
     }
     Ok(merge_live_status(plugin, daemon, options.compact))
 }

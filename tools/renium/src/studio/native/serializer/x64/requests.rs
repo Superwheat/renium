@@ -1,12 +1,14 @@
 //! How DataModel.HttpPostAsync sends its request and reads the answer, found
 //! by where its three texts go and what becomes of the response.
 use super::engine::only;
-use super::flow::{Call, Kind, Trace, Value, not_followed, trace};
+use super::flow::{Call, Code, Kind, Trace, Value, not_followed, trace};
 use super::image::PeImage;
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(crate) struct PostTrace {
     pub(crate) constructor: usize,
     pub(crate) send: usize,
@@ -64,6 +66,46 @@ fn takers(image: &PeImage<'_>, member: usize) -> Vec<(usize, [Value; 3])> {
         }));
     }
     takers
+}
+
+/// How the byte string lies in memory that this function hands to the callable
+/// it is given and then empties: where its size, its room and its text are, and
+/// how much room it has in itself, as Renium's part in Studio writes that down.
+pub(crate) fn answer(code: &dyn Code, function: u64) -> Option<u32> {
+    const CALLABLE: Value = Value::Argument(0);
+    const TEXT: Value = Value::Argument(1);
+    const OPERATIONS: i64 = 24;
+    const TAGS: u64 = 7;
+    let empties = |_, arguments: &[Value], _| arguments.first() == Some(&TEXT);
+    let trace = trace(code, function, &empties)?;
+    let operations = CALLABLE.plus(OPERATIONS).load(8).masked(!TAGS);
+    let runs = trace.calls().find(|call| {
+        call.target.source() == Some(&operations) && call.arguments.get(1) == Some(&TEXT)
+    })?;
+    let left = trace.events[runs.index..].iter().filter_map(|event| {
+        let Kind::Write {
+            address,
+            size,
+            value: Value::Const(value),
+            ..
+        } = &event.kind
+        else {
+            return None;
+        };
+        let (object, at) = address.split();
+        (object == TEXT).then_some((*size, *value, at))
+    });
+    let left = left
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let [(1, 0, text), (8, 0, size), (8, room, capacity)] = left[..] else {
+        return None;
+    };
+    let places = [size, capacity, text, i64::try_from(room).ok()?];
+    let fits = places.iter().all(|place| (0..64).contains(place));
+    let [size, capacity, text, room] = places.map(|place| place as u32);
+    fits.then_some(2 | size << 2 | capacity << 8 | text << 14 | room << 20)
 }
 
 /// The functions that make a request with the address, send it with the body
@@ -125,9 +167,12 @@ fn answers(image: &PeImage<'_>, trace: &Trace) -> Vec<(usize, usize, usize)> {
 }
 
 /// The slots a callback (response, error, ..) reads the texts through that it
-/// answers with: the response's size and bytes, and what the error is.
+/// answers with: the response's size and bytes, and what the error is. It may
+/// hand the response on to who makes the text of it.
 fn reads_answer(image: &PeImage<'_>, callback: u64) -> Option<(usize, usize, usize)> {
-    let trace = trace(image, callback, &not_followed)?;
+    let handed =
+        |_, arguments: &[Value], depth| depth == 0 && arguments.contains(&Value::Argument(0));
+    let trace = trace(image, callback, &handed)?;
     let answered = |value: &Value, object: &Value| {
         value.choices().find_map(|value| {
             let call = trace
@@ -179,6 +224,58 @@ mod tests {
 
     type Send = fn(&mut CodeAssembler, [u64; 4]) -> Built;
     type Read = fn(&mut CodeAssembler, u64) -> Built;
+
+    #[test]
+    fn an_answer_is_what_the_callable_is_handed_and_what_is_emptied_then() {
+        // (callable, text): where the callable's own part starts, whether the
+        // text is emptied right there, and what it is left with.
+        let layout = |operations: i32, inline: bool, room: i32, size: bool| {
+            let mut sample = Sample::new();
+            let empty = move |asm: &mut CodeAssembler| {
+                if size {
+                    asm.mov(qword_ptr(rbx + 0x10), 0)?;
+                }
+                asm.mov(qword_ptr(rbx + 0x18), room)?;
+                asm.mov(byte_ptr(rbx), 0)
+            };
+            let empties = sample.function(|asm| {
+                asm.push(rbx)?;
+                asm.mov(rbx, rcx)?;
+                empty(asm)?;
+                asm.pop(rbx)?;
+                asm.ret()
+            });
+            let runs = sample.function(|asm| {
+                let mut none = asm.create_label();
+                asm.push(rbx)?;
+                asm.sub(rsp, 0x20)?;
+                asm.mov(rbx, rdx)?;
+                asm.mov(rax, qword_ptr(rcx + 0x18))?;
+                asm.test(rax, -8)?;
+                asm.je(none)?;
+                asm.and(rax, -8)?;
+                asm.call(qword_ptr(rax + operations))?;
+                if inline {
+                    empty(asm)?;
+                } else {
+                    asm.mov(rcx, rbx)?;
+                    asm.call(empties)?;
+                }
+                asm.set_label(&mut none)?;
+                asm.add(rsp, 0x20)?;
+                asm.pop(rbx)?;
+                asm.ret()
+            });
+            answer(&sample.image(), runs)
+        };
+        // The size at 16, the room at 24, the text at 0 and room for 15.
+        let expected = Some(2 | 16 << 2 | 24 << 8 | 15 << 20);
+        assert_eq!(layout(0, false, 15, true), expected);
+        assert_eq!(layout(0, true, 15, true), expected);
+        assert_ne!(layout(0, true, 31, true), expected);
+        assert_eq!(layout(0, true, 15, false), None);
+        assert_eq!(layout(8, true, 15, true), None);
+    }
 
     #[test]
     fn a_request_is_followed_from_its_texts_to_its_answer() {
@@ -286,6 +383,51 @@ mod tests {
             asm.pop(rbx)?;
             asm.ret()
         };
+        // (text, response)
+        let makes_text: Read = |asm, text| {
+            asm.push(rbx)?;
+            asm.push(rsi)?;
+            asm.push(rdi)?;
+            asm.sub(rsp, 0x20)?;
+            asm.mov(rsi, rcx)?;
+            asm.mov(rbx, rdx)?;
+            asm.mov(rcx, qword_ptr(rdx))?;
+            asm.mov(rax, qword_ptr(rcx))?;
+            asm.call(qword_ptr(rax + 8))?;
+            asm.mov(rdi, rax)?;
+            asm.mov(rcx, qword_ptr(rbx))?;
+            asm.mov(rax, qword_ptr(rcx))?;
+            asm.call(qword_ptr(rax + 0x10))?;
+            asm.mov(r8, rdi)?;
+            asm.mov(rdx, rax)?;
+            asm.mov(rcx, rsi)?;
+            asm.call(text)?;
+            asm.add(rsp, 0x20)?;
+            asm.pop(rdi)?;
+            asm.pop(rsi)?;
+            asm.pop(rbx)?;
+            asm.ret()
+        };
+        let has_it_read = |asm: &mut CodeAssembler, text: u64, makes_text: u64| {
+            let [mut failed, mut done] = [(); 2].map(|()| asm.create_label());
+            asm.sub(rsp, 0x48)?;
+            asm.test(rcx, rcx)?;
+            asm.je(failed)?;
+            asm.mov(rdx, rcx)?;
+            asm.lea(rcx, ptr(rsp + 0x20))?;
+            asm.call(makes_text)?;
+            asm.jmp(done)?;
+            asm.set_label(&mut failed)?;
+            asm.mov(rax, qword_ptr(rdx))?;
+            asm.mov(rcx, rdx)?;
+            asm.call(qword_ptr(rax + 8))?;
+            asm.mov(rdx, rax)?;
+            asm.lea(rcx, ptr(rsp + 0x20))?;
+            asm.call(text)?;
+            asm.set_label(&mut done)?;
+            asm.add(rsp, 0x48)?;
+            asm.ret()
+        };
         let handed_on: Read = |asm, sending| {
             asm.sub(rsp, 0x28)?;
             asm.call(sending)?;
@@ -309,15 +451,20 @@ mod tests {
             asm.xchg(r8, r9)?;
             asm.jmp(sending)
         };
-        for (sends, handed, found) in [
-            (from_stack, None, true),
-            (from_stack, Some(moved), true),
-            (from_frame, Some(handed_on), true),
-            (from_stack, Some(swapped), false),
+        for (sends, apart, handed, found) in [
+            (from_stack, false, None, true),
+            (from_stack, true, None, true),
+            (from_stack, false, Some(moved), true),
+            (from_frame, false, Some(handed_on), true),
+            (from_stack, false, Some(swapped), false),
         ] {
             let mut sample = Sample::new();
             let [make, send, destroy, text] = sample.others();
-            let read = sample.function(|asm| reads(asm, text));
+            let makes_text = sample.function(|asm| makes_text(asm, text));
+            let read = sample.function(|asm| match apart {
+                true => has_it_read(asm, text, makes_text),
+                false => reads(asm, text),
+            });
             let mut member = sample.function(|asm| sends(asm, [make, send, destroy, read]));
             if let Some(handed) = handed {
                 let sending = member;

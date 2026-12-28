@@ -5,6 +5,7 @@ use crate::app::output::log_global;
 use crate::app::timing::log_timing;
 use crate::automation::property_access::property_text_matches;
 use crate::editor::types::EditorPropertyChange;
+use crate::settings::equivalence::SavedFieldDifference;
 use crate::snapshot::export::fetch_text_chunks;
 use crate::studio::automation::property_access::saved_field_text;
 use crate::studio::bridge::{BridgeTarget, DEFAULT_EXPORT_CHUNK_SIZE};
@@ -71,7 +72,7 @@ pub(super) fn apply(
     texts: &[String],
     known_before_terrain: Option<&[u8]>,
 ) -> Result<Option<Value>> {
-    let (runtime_id, pid, title) = access::studio(bridge)?;
+    let (runtime_id, pid, title) = access::studio(bridge, None)?;
     let mut meshes = HashMap::<_, GivenMesh<'_>>::new();
     for (write, text) in writes.iter().zip(texts) {
         match write.name.as_str() {
@@ -242,7 +243,8 @@ impl Writer<'_> {
             });
             let fields = fields.collect::<Vec<_>>();
             let (fenced, uncooked) = self.fenced(&indices, |_, token, deadline| {
-                let (done, changed) = set_fields(batch, &fields, Some(token), deadline)?;
+                let (done, changed) =
+                    set_fields(batch, &fields, Some(token), deadline, &mut refuse(&fields))?;
                 Ok(Fenced {
                     done,
                     changed: changed.into_iter().map(|at| indices[at]).collect(),
@@ -352,18 +354,32 @@ impl Writer<'_> {
     }
 }
 
+/// Fails the writes of `fields` with the first one that fails.
+fn refuse<'a>(
+    fields: &'a [NativeField<'_>],
+) -> impl FnMut(usize, anyhow::Error) -> Result<()> + 'a {
+    |at, error| {
+        let named = format!(
+            "Could not write {}.{}",
+            fields[at].class, fields[at].property
+        );
+        Err(error.context(named))
+    }
+}
+
 /// Sets as many of the first `fields` as the first half of the fence has time
 /// for, and reads back until each holds its text. Gives how many these are,
-/// and the places of those that held something else. Once `recording` is
-/// cancelled, Studio sets them back.
+/// and the places of those that held something else; `failed` is given that of
+/// each one that is not set. Once `recording` is cancelled, Studio sets them
+/// back.
 fn set_fields(
     batch: &mut access::Batch,
     fields: &[NativeField<'_>],
     recording: Option<&str>,
     deadline: Instant,
+    failed: &mut dyn FnMut(usize, anyhow::Error) -> Result<()>,
 ) -> Result<(usize, Vec<usize>)> {
     let remaining = || deadline.saturating_duration_since(Instant::now());
-    let named = |at: usize| format!("{}.{}", fields[at].class, fields[at].property);
     let holds = |at: usize, value: &NativeFieldValue| {
         let (class, name) = (fields[at].class, fields[at].property);
         property_text_matches(
@@ -380,12 +396,15 @@ fn set_fields(
     let (mut done, mut open, mut changed) = (0, Vec::new(), Vec::new());
     while done < fields.len() && (done == 0 || remaining() > NATIVE_WRITE_FENCE / 2) {
         for value in batch.run(&fields[done..], recording, remaining())? {
-            let value = value.with_context(|| format!("Could not write {}", named(done)))?;
-            if value.set {
-                open.push(done);
-                if !holds(done, &value) {
-                    changed.push(done);
+            match value {
+                Ok(value) if value.set => {
+                    open.push(done);
+                    if !holds(done, &value) {
+                        changed.push(done);
+                    }
                 }
+                Ok(_) => {}
+                Err(error) => failed(done, error)?,
             }
             done += 1;
         }
@@ -395,11 +414,17 @@ fn set_fields(
         // Some engine setters (mesh collision cooking, for example) finish on
         // another task. Never repeat the mutation or block Studio's queue while
         // waiting for it. A setter acknowledgement alone is not success.
-        ensure!(
-            remaining() > pause,
-            "Studio accepted the write of {} but did not show its value before the deadline; it may still finish. Read the property before retrying",
-            named(open[0])
-        );
+        if remaining() <= pause {
+            for at in open {
+                failed(
+                    at,
+                    anyhow::anyhow!(
+                        "Studio accepted the write but did not show its value before the deadline; it may still finish. Read the property before retrying"
+                    ),
+                )?;
+            }
+            break;
+        }
         std::thread::sleep(pause);
         let reads = open.iter().map(|at| NativeField {
             text: None,
@@ -409,11 +434,10 @@ fn set_fields(
         let read = values.len();
         let mut left = Vec::new();
         for (at, value) in open.iter().zip(values) {
-            if !holds(
-                *at,
-                &value.with_context(|| format!("Could not read {}", named(*at)))?,
-            ) {
-                left.push(*at);
+            match value {
+                Ok(value) if !holds(*at, &value) => left.push(*at),
+                Ok(_) => {}
+                Err(error) => failed(*at, error)?,
             }
         }
         pause = match left.len() < read {
@@ -427,21 +451,80 @@ fn set_fields(
     Ok((done, changed))
 }
 
+/// `set_fields` for all of `fields`, in as many fences as they take.
+fn set_all(
+    batch: &mut access::Batch,
+    fields: &[NativeField<'_>],
+    recording: Option<&str>,
+    mut failed: impl FnMut(usize, anyhow::Error) -> Result<()>,
+) -> Result<Vec<usize>> {
+    let (mut first, mut all_changed) = (0, Vec::new());
+    while first < fields.len() {
+        let deadline = Instant::now() + NATIVE_WRITE_FENCE;
+        let mut failed = |at: usize, error| failed(first + at, error);
+        let (done, changed) =
+            set_fields(batch, &fields[first..], recording, deadline, &mut failed)?;
+        all_changed.extend(changed.into_iter().map(|at| first + at));
+        first += done;
+    }
+    Ok(all_changed)
+}
+
 /// Sets `fields` of the instances at `paths` in Studio, without the plugin.
 /// Once `recording` is cancelled, Studio sets back what they held.
 pub(in crate::editor) fn set_native_fields(
     bridge: &BridgeServer,
     paths: &[NativePropertyPath<'_>],
-    mut fields: &[NativeField<'_>],
+    fields: &[NativeField<'_>],
     recording: Option<&str>,
 ) -> Result<()> {
-    let (_, pid, title) = access::studio(bridge)?;
+    let (_, pid, title) = access::studio(bridge, None)?;
     let mut batch = access::Batch::new(pid, &title, paths)?;
-    while !fields.is_empty() {
-        let deadline = Instant::now() + NATIVE_WRITE_FENCE;
-        fields = &fields[set_fields(&mut batch, fields, recording, deadline)?.0..];
+    set_all(&mut batch, fields, recording, refuse(fields)).map(|_| ())
+}
+
+/// Sets each of `fields`, which the plugin cannot, in the Studio at `runtime`,
+/// and gives of each whether it held something else.
+pub(in crate::editor) fn write_saved_fields(
+    bridge: &BridgeServer,
+    runtime: &str,
+    fields: &[&SavedFieldDifference],
+) -> Result<Vec<Result<bool>>> {
+    let (mut results, mut texts) = (Vec::with_capacity(fields.len()), Vec::new());
+    for (target, field) in fields.iter().enumerate() {
+        let text = saved_field_text(&field.value, &field.class_name, &field.property);
+        results.push(text.map(|text| texts.push((target, text))).map(|()| false));
     }
-    Ok(())
+    if texts.is_empty() {
+        return Ok(results);
+    }
+    let started = Instant::now();
+    let (_, pid, title) = access::studio(bridge, Some(runtime))?;
+    let paths = fields.iter().map(|field| NativePropertyPath {
+        segments: &field.path_segments,
+        ordinals: &field.path_ordinals,
+    });
+    let mut batch = access::Batch::new(pid, &title, &paths.collect::<Vec<_>>())?;
+    let writes = texts.iter().map(|(target, text)| NativeField {
+        target: *target,
+        class: &fields[*target].class_name,
+        property: &fields[*target].property,
+        text: Some(text),
+    });
+    let writes = writes.collect::<Vec<_>>();
+    let mut failed = Vec::new();
+    let changed = set_all(&mut batch, &writes, None, |at, error| {
+        failed.push((at, error));
+        Ok(())
+    })?;
+    for at in changed {
+        results[writes[at].target] = Ok(true);
+    }
+    for (at, error) in failed {
+        results[writes[at].target] = Err(error);
+    }
+    log_timing("native writes of saved fields", started);
+    Ok(results)
 }
 
 /// Checks that `text`, which Studio holds under `property`, says what is saved
@@ -486,7 +569,7 @@ pub(crate) fn held_fields<N: AsRef<str>>(
     });
     let reads = reads.collect::<Vec<_>>();
     let read = || {
-        let (_, pid, title) = access::studio(bridge)?;
+        let (_, pid, title) = access::studio(bridge, None)?;
         let paths = fields.iter().map(|(row, _)| NativePropertyPath {
             segments: &rows[*row].path_segments,
             ordinals: &rows[*row].path_ordinals,

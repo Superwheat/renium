@@ -11,6 +11,7 @@ use super::*;
 use crate::app::update::process_start_identity;
 use crate::automation::authorization::random_id;
 use crate::cli::Seed;
+use crate::daemon::transport::connect_here;
 use crate::studio::native::serializer::{restore_saves, separate_saves, separate_saves_port};
 use crate::system::LockRecover;
 use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
@@ -362,7 +363,7 @@ pub(crate) fn adopt(pid: u32) -> Result<()> {
         return Ok(());
     };
     let daemon = SocketAddr::from(([127, 0, 0, 1], port));
-    if TcpStream::connect_timeout(&daemon, Duration::from_millis(250)).is_ok() {
+    if connect_here(&daemon, Duration::from_millis(250)).is_ok() {
         return Ok(());
     }
     let session = session(pid, Default::default(), port, true)?;

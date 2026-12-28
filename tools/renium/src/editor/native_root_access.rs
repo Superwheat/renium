@@ -8,10 +8,17 @@ use crate::studio::native::serializer;
 use anyhow::Result;
 use std::time::Duration;
 
-/// The runtime, process and window of the Studio that `bridge` edits.
-pub(super) fn studio(bridge: &BridgeServer) -> Result<(String, u32, String)> {
+/// The runtime, process and window of the Studio that `bridge` edits, or of
+/// that at `runtime`.
+pub(super) fn studio(
+    bridge: &BridgeServer,
+    runtime: Option<&str>,
+) -> Result<(String, u32, String)> {
     use crate::studio::bridge::BridgeTarget;
-    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit);
+    let info = match runtime {
+        Some(runtime) => bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime),
+        None => bridge.cached_bridge_info_for_target(BridgeTarget::Edit),
+    };
     #[cfg(test)]
     if TEST_ACCESS.with_borrow(Option::is_some) {
         let runtime_id = info.map(|info| info.runtime_id.clone()).unwrap_or_default();

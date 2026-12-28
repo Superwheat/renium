@@ -14,7 +14,7 @@ use super::projection::{
 };
 use super::syncback::is_nested_project_path;
 use super::{
-    LoadedProject, ProjectNode, absolute_path, convert_rojo_project, jsonc_holding,
+    LoadedProject, ProjectNode, absolute_path, convert_rojo_game, jsonc_holding,
     load_project_schema, mapped_sources, parse_jsonc_value, try_load_project,
 };
 use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
@@ -82,7 +82,7 @@ impl ProjectParts {
         let file = root.join(file);
         if self.file != file {
             self.tree = match file.is_file() {
-                true => load_project_schema(&file, convert_rojo_project)?.tree,
+                true => load_project_schema(&file, convert_rojo_game)?.tree,
                 false => BTreeMap::new(),
             };
             self.file = file;

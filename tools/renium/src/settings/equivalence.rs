@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +14,13 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::EXTERNAL_SOURCE_MARKER;
+use super::bytecode::blocks::bulk_diff::{Unlike, unlike_pairs};
+use super::bytecode::blocks::{BlockStore, reads_in_blocks};
+use super::bytecode::property_edit::names_an_instance_by_id;
 use super::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
-    encode_settings_bytecode_over, is_known_default_property_value, is_reference_object,
+    encode_settings_bytecode_over, for_each_reference, holds_reference,
+    is_known_default_property_value, is_reference_object,
 };
 #[cfg(test)]
 use super::bytecode::{encode_settings_bytecode, encode_settings_bytecode_with_dense_references};
@@ -24,8 +29,8 @@ use crate::app::timing::verbose_timing_logs;
 use crate::rbx::decode::{nonfinite_float_from_json, rbx_variant_to_settings_json};
 use crate::rbx::encode::{
     content_uri_conflict, document_instance_path, json_to_rbx_color3, json_to_rbx_property_variant,
-    modern_content_uri_alias, rbx_logical_property_name, rbx_model_property_descriptor,
-    rbx_property_descriptor, strip_enum_prefix,
+    modern_content_uri_alias, other_content_uri_name, rbx_logical_property_name,
+    rbx_model_property_descriptor, rbx_property_descriptor, strip_enum_prefix,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
 use crate::roblox::services::values_of_new_service;
@@ -178,9 +183,7 @@ fn align_settings_bytes(
 /// under the same ids and most of them in the same blocks, from those with
 /// other values alone; `None` where the whole documents have to say.
 fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<SettingsAlignment>> {
-    use crate::settings::bytecode::blocks::{
-        BlockStore, RowBatches, reads_in_blocks, values_unlike,
-    };
+    use crate::settings::bytecode::blocks::{RowBatches, values_unlike};
     if !reads_in_blocks(reference) || !reads_in_blocks(observed) {
         return Ok(None);
     }
@@ -203,12 +206,7 @@ fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<Settings
     let store = RowBatches::open_holding(reference)?;
     let ids = store.ids();
     let mut seen = AHashSet::with_capacity(ids.len());
-    // Another session gives its own ids to other instances again.
-    let told_by_ids = |row: &usize| {
-        std::iter::successors(Some(*row), |row| store.structure()[*row].parent_index)
-            .all(|row| !ids[row].starts_with("debug:"))
-    };
-    if !ids.iter().all(|id| seen.insert(id.as_str())) || !rows.iter().all(told_by_ids) {
+    if !ids.iter().all(|id| seen.insert(id.as_str())) {
         return Ok(None);
     }
     let roots = SettingsBytecode {
@@ -218,6 +216,37 @@ fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<Settings
             .cloned()
             .collect(),
     };
+    // Another session gives its own ids to other instances again. There an
+    // instance is told by a name and class no sibling has, or its UniqueId:
+    // here no row holds another one in the other store.
+    let instances = store.structure();
+    let mut of_session = (rows.iter())
+        .flat_map(|row| std::iter::successors(Some(*row), |row| instances[*row].parent_index))
+        .filter(|row| ids[*row].starts_with("debug:"))
+        .collect::<BTreeSet<_>>();
+    let named = |row: usize| {
+        let instance = &instances[row];
+        let class = instance.class_name.as_str();
+        (instance.parent_index, instance.name.as_str(), class)
+    };
+    let mut namesakes = (of_session.iter())
+        .map(|row| (named(*row), 0_usize))
+        .collect::<AHashMap<_, _>>();
+    for row in 0..instances.len() {
+        if let Some(count) = namesakes.get_mut(&named(row)) {
+            *count += 1;
+        }
+    }
+    of_session.retain(|row| namesakes[&named(*row)] > 1);
+    if !of_session.is_empty() {
+        let unique_ids = store.unique_ids()?;
+        let index = persistent_identity_index_from_slice(&unique_ids);
+        let told =
+            |row: &usize| (unique_ids[*row].as_deref()).is_some_and(|id| index[id] == Some(*row));
+        if !of_session.iter().all(told) {
+            return Ok(None);
+        }
+    }
     let mut held = store.read(&rows)?;
     let mut now = RowBatches::open_holding(observed)?.read(&rows)?;
     for instance in held.iter_mut().chain(&mut now) {
@@ -2483,8 +2512,8 @@ pub(crate) fn plan_captured_store_streaming(
 /// on-demand row hydration without decoding whole documents into memory.
 #[allow(clippy::type_complexity)]
 pub(crate) fn match_opened_block_stores_compact(
-    ref_store: &crate::settings::bytecode::blocks::BlockStore<'_>,
-    obs_store: &crate::settings::bytecode::blocks::BlockStore<'_>,
+    ref_store: &BlockStore<'_>,
+    obs_store: &BlockStore<'_>,
 ) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
     let (ref_res, obs_res) = rayon::join(|| ref_store.compact(), || obs_store.compact());
     let ((ref_compact, ref_ids), (obs_compact, obs_ids)) = (ref_res?, obs_res?);
@@ -2519,8 +2548,6 @@ pub(crate) fn match_block_stores_compact(
     desired_bytes: &[u8],
     observed_bytes: &[u8],
 ) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
-    use crate::settings::bytecode::blocks::{BlockStore, reads_in_blocks};
-
     if !reads_in_blocks(desired_bytes) || !reads_in_blocks(observed_bytes) {
         return Ok(None);
     }
@@ -2529,6 +2556,469 @@ pub(crate) fn match_block_stores_compact(
         BlockStore::open(observed_bytes)?.holding(),
     );
     match_opened_block_stores_compact(&ref_store, &obs_store)
+}
+
+/// A copy of a store, its instances read without their values.
+struct BareCopy<'s> {
+    store: BlockStore<'s>,
+    document: SettingsBytecode,
+    unique_ids: Vec<Option<Box<str>>>,
+}
+
+impl<'s> BareCopy<'s> {
+    fn read(bytes: &'s [u8]) -> Result<Self> {
+        Self::of(BlockStore::open(bytes)?.holding())
+    }
+
+    fn of(store: BlockStore<'s>) -> Result<Self> {
+        let mut document = store.structure()?;
+        let unique_ids = store.extract_unique_ids_and_root_camera(&mut document.instances)?;
+        Ok(Self {
+            store,
+            document,
+            unique_ids,
+        })
+    }
+
+    fn ids(&self) -> Vec<String> {
+        settings_ids(&self.document).map(str::to_owned).collect()
+    }
+
+    /// Its instances at `rows` with their values, all its ids being `ids`.
+    fn rows(
+        &self,
+        ids: &[String],
+        rows: &[usize],
+    ) -> Result<Vec<(usize, SettingsBytecodeInstance)>> {
+        (self.store).hydrate_rows(&self.document.instances, ids, rows)
+    }
+}
+
+/// The ids `observed` takes of `reference` where an id, a UniqueId, a name
+/// or, among namesakes, their order tells each of its instances, and that
+/// order holds (`order_holds`).
+pub(crate) fn ids_told_in_order(reference: &[u8], observed: &[u8]) -> Result<Option<Vec<String>>> {
+    let _span = crate::app::profile::span("store ids told in order");
+    let (reference, observed) =
+        rayon::join(|| BareCopy::read(reference), || BareCopy::read(observed));
+    let told = told_in_order(&reference?, &observed?)?;
+    Ok(told.map(|(ids, _)| ids))
+}
+
+/// Those ids, and where each instance stands in `reference`.
+#[allow(clippy::type_complexity)]
+fn told_in_order(
+    reference: &BareCopy<'_>,
+    observed: &BareCopy<'_>,
+) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
+    let told = match_settings_ids_inner(
+        &reference.document,
+        &observed.document,
+        true,
+        true,
+        None,
+        Some((&reference.unique_ids, &observed.unique_ids)),
+    )?;
+    let Some((ids, places, by_order)) = told else {
+        return Ok(None);
+    };
+    let holds = by_order.is_empty() || order_holds([reference, observed], &places, &by_order)?;
+    Ok(holds.then_some((ids, places)))
+}
+
+/// The ids `observed` takes of `reference` and where its instances stand
+/// there, where both hold the same ones, each under the same parent.
+#[allow(clippy::type_complexity)]
+fn same_instances_placed(
+    reference: &BareCopy<'_>,
+    observed: &BareCopy<'_>,
+) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
+    let told = match told_in_order(reference, observed)? {
+        None => match_opened_block_stores_compact(&reference.store, &observed.store)?,
+        told => told,
+    };
+    let [theirs, own] = [reference, observed].map(|copy| &copy.document.instances);
+    Ok(told.filter(|(_, places)| {
+        places.par_iter().zip(own).all(|(place, own)| {
+            place.is_some_and(|place| {
+                let theirs = &theirs[place];
+                let parent = own.parent_index.map(|parent| places[parent]);
+                theirs.name == own.name
+                    && theirs.class_name == own.class_name
+                    && theirs.parent_index.map(Some) == parent
+            })
+        })
+    }))
+}
+
+/// What a pull of all that Studio holds in a store of `service` changes in the
+/// one of the `files`, or `None` where it leaves that as it is, as it does
+/// where Studio lists the instances in another order or its camera moved.
+pub(crate) fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
+    use crate::settings::bytecode::blocks::{bulk_diff::rows_unlike, instance_count};
+
+    let counts = instance_count(files).zip(instance_count(studio));
+    if counts.is_some_and(|(files, studio)| files != studio) {
+        return Ok(Some("another number of instances".into()));
+    }
+    let _span = crate::app::profile::span("what a pull of a captured store changes");
+    let [files, studio] = [BlockStore::open(files)?, BlockStore::open(studio)?];
+    let [files, studio] = [files, studio].map(BlockStore::holding);
+    let one_tree = files.holds_structure_of(&studio);
+    let in_place = one_tree.then(|| rows_unlike((&files, &studio), &[]));
+    let in_place = in_place.transpose()?;
+    if in_place.as_ref().is_some_and(BTreeMap::is_empty) {
+        return Ok(None);
+    }
+    let (files, studio) = rayon::join(|| BareCopy::of(files), || BareCopy::of(studio));
+    let (files, studio) = (files?, studio?);
+    let held_ids = files.ids();
+    let (ids, unlike) = match in_place {
+        Some(unlike) => (held_ids.clone(), unlike),
+        None => {
+            let Some((ids, places)) = same_instances_placed(&files, &studio)? else {
+                return Ok(Some("other instances".into()));
+            };
+            (ids, rows_unlike((&files.store, &studio.store), &places)?)
+        }
+    };
+    let camera = workspace_current_camera_index(&files.document)
+        .zip(workspace_current_camera_index(&studio.document));
+    let unlike = (unlike.into_iter())
+        .filter(|(rows, _)| Some(*rows) != camera)
+        .collect::<Vec<_>>();
+    let (mut as_held, mut as_named) = (true, true);
+    for unlike in unlike.chunks(COMPACT_HYDRATE_BATCH) {
+        let (held_rows, rows): (Vec<_>, Vec<_>) = unlike.iter().map(|(rows, _)| *rows).unzip();
+        let (held, now) = rayon::join(
+            || files.rows(&held_ids, &held_rows),
+            || studio.rows(&ids, &rows),
+        );
+        let held = held?.into_iter().collect::<HydratedRows>();
+        let now = now?.into_iter().collect::<HydratedRows>();
+        let same = (unlike.par_iter())
+            .map(|((held_row, row), _)| {
+                let (held, now) = (&held[held_row], &now[row]);
+                let same = pulled_instance_values_unchanged(held, now, Some(service))?;
+                let same_id = held.properties.get("UniqueId") == now.properties.get("UniqueId");
+                Ok(same.filter(|_| same_id).unwrap_or_default())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (((held_row, _), names), (same_held, same_named)) in unlike.iter().zip(same) {
+            as_held &= same_held;
+            as_named &= same_named;
+            if !as_held && !as_named {
+                let names = Vec::from_iter(names.iter().map(String::as_str)).join(", ");
+                let name = &held[held_row].name;
+                return Ok(Some(format!("another {names} of {name}")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether namesakes paired `by_order` are one another's counterparts, with
+/// all they hold: each of `observed` has what `reference` says of it. Values
+/// it has beside that are what Studio fills in, those it lacks what Studio
+/// leaves out, and neither tells any apart. One of the namesakes may have
+/// others, as an edited one does. What names one of them elsewhere names the
+/// same in both.
+fn order_holds(
+    [reference, observed]: [&BareCopy<'_>; 2],
+    places: &[Option<usize>],
+    by_order: &[(usize, ByOrder)],
+) -> Result<bool> {
+    let instances = [reference, observed].map(|copy| &*copy.document.instances);
+    let mut stands = vec![None; instances[0].len()];
+    for (row, place) in places.iter().enumerate() {
+        if let Some(place) = place {
+            stands[*place] = Some(row);
+        }
+    }
+    let Some(unsure) = under_namesakes(instances, (places, &stands), by_order) else {
+        return Ok(false);
+    };
+    let stores = (&reference.store, &observed.store);
+    let unlike = unlike_pairs(stores, (instances[0], instances[1]), places, &unsure)?;
+    let namesakes = Namesakes::of(instances[1], by_order);
+    if !namesakes.lack_what_none_has_beside(&unlike) {
+        return Ok(false);
+    }
+    if unlike.rows.is_empty() {
+        return Ok(true);
+    }
+    let [their_ids, own_ids] = [reference, observed].map(BareCopy::ids);
+    let left = (their_ids.iter().zip(&stands))
+        .filter_map(|(id, row)| Some((id.as_str(), (*row)?)))
+        .collect::<AHashMap<_, _>>();
+    let right = (own_ids.iter().enumerate())
+        .map(|(row, id)| (id.as_str(), row))
+        .collect::<AHashMap<_, _>>();
+    let ids = PairedStoreIds {
+        service: store_service(&reference.document),
+        left: &left,
+        right: &right,
+    };
+    let names_unsure = |instance: &SettingsBytecodeInstance, rows: &AHashMap<&str, usize>| {
+        let mut found = false;
+        let values = instance.properties.values();
+        for value in values.chain(instance.attributes.values()) {
+            for_each_reference(value, &mut |reference| {
+                let id = reference.get("settingsId").and_then(Value::as_str);
+                found |= (id.and_then(|id| rows.get(id))).is_some_and(|row| unsure[*row]);
+            });
+        }
+        found
+    };
+    let mut apart = Vec::new();
+    for rows in unlike.rows.chunks(COMPACT_HYDRATE_BATCH) {
+        let counterparts = rows.iter().filter_map(|row| places[*row]);
+        let counterparts = counterparts.collect::<Vec<_>>();
+        let (theirs, own) = rayon::join(
+            || reference.rows(&their_ids, &counterparts),
+            || observed.rows(&own_ids, rows),
+        );
+        let theirs = theirs?.into_iter().collect::<HydratedRows>();
+        let read = (own?.into_par_iter()).filter_map(|(row, own)| {
+            let theirs = &theirs[&places[row]?];
+            if unsure[row] {
+                return Some(Some(Beside::of(row, theirs, own, ids)));
+            }
+            let tells = !names_values_alike(theirs, &own, ids)
+                && (names_unsure(theirs, &left) || names_unsure(&own, &right));
+            tells.then_some(None)
+        });
+        let Some(read) = read.collect::<Option<Vec<_>>>() else {
+            return Ok(false);
+        };
+        apart.extend(read);
+        if !namesakes.one_at_most_differs(&apart, &unlike) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the values of two instances that name others name the same ones.
+fn names_values_alike(
+    left: &SettingsBytecodeInstance,
+    right: &SettingsBytecodeInstance,
+    ids: PairedStoreIds<'_>,
+) -> bool {
+    let [left, right] = [left, right].map(|instance| {
+        let mut naming = instance.bare();
+        let of = |values: &Map<String, Value>| {
+            let naming = (values.iter()).filter(|(_, value)| names_an_instance_by_id(value));
+            naming
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        };
+        naming.properties = of(&instance.properties);
+        naming.attributes = of(&instance.attributes);
+        naming
+    });
+    values_equal_with_ids(&left, &right, ids)
+}
+
+/// Which observed instances are namesakes taken `by_order` or stand under one,
+/// or `None` where one copy holds more of them there, or holds one elsewhere.
+/// `places` are the counterparts of the observed, `stands` of the reference's.
+fn under_namesakes(
+    [reference, observed]: [&[SettingsBytecodeInstance]; 2],
+    (places, stands): (&[Option<usize>], &[Option<usize>]),
+    by_order: &[(usize, ByOrder)],
+) -> Option<Vec<bool>> {
+    let mut unsure = vec![false; observed.len()];
+    for (row, how) in by_order {
+        if *how != ByOrder::Paired {
+            return None;
+        }
+        unsure[*row] = true;
+    }
+    for (row, instance) in observed.iter().enumerate() {
+        let Some(parent) = instance.parent_index else {
+            continue;
+        };
+        if parent >= row {
+            return None;
+        }
+        if unsure[parent] {
+            unsure[row] = true;
+            if places[row].map(|place| reference[place].parent_index) != Some(places[parent]) {
+                return None;
+            }
+        }
+    }
+    let stays = |(instance, row): (&SettingsBytecodeInstance, &Option<usize>)| {
+        let parent = instance.parent_index.and_then(|parent| stands[parent]);
+        parent.is_none_or(|parent| {
+            !unsure[parent] || row.and_then(|row| observed[row].parent_index) == Some(parent)
+        })
+    };
+    reference.iter().zip(stands).all(stays).then_some(unsure)
+}
+
+/// An observed instance beside its counterpart.
+struct Beside {
+    row: usize,
+    /// Whether what both hold is the same, and names the same instances.
+    holds: bool,
+    /// The names of what it has beside that, or else of what the counterpart
+    /// holds.
+    names: Vec<String>,
+    /// The names of what both hold another way.
+    changed: Vec<String>,
+}
+
+impl Beside {
+    fn of(
+        row: usize,
+        reference: &SettingsBytecodeInstance,
+        mut observed: SettingsBytecodeInstance,
+        ids: PairedStoreIds<'_>,
+    ) -> Self {
+        let left_out = |(name, value): (&String, &Value)| {
+            !observed.properties.contains_key(name)
+                && !holds_reference(value)
+                && !names_an_instance_by_id(value)
+                && other_content_uri_name(&reference.class_name, name).is_none()
+        };
+        let mut reference = Cow::Borrowed(reference);
+        if reference.properties.iter().any(left_out) {
+            let held = reference.properties.iter();
+            let held = held.filter(|(name, value)| !left_out((name, value)));
+            let held = held.map(|(name, value)| (name.clone(), value.clone()));
+            let mut kept = reference.bare();
+            (kept.properties, kept.attributes) = (held.collect(), reference.attributes.clone());
+            reference = Cow::Owned(kept);
+        }
+        let (mut names, mut changed) = (Vec::new(), Vec::new());
+        for (held, own) in [
+            (&reference.properties, &mut observed.properties),
+            (&reference.attributes, &mut observed.attributes),
+        ] {
+            own.retain(|name, _| {
+                let is_held = held.contains_key(name);
+                if !is_held {
+                    names.push(name.clone());
+                }
+                is_held
+            });
+        }
+        let holds = reference.class_name == "PackageLink"
+            || values_equal_with_ids(&reference, &observed, ids);
+        if !holds {
+            let held = reference.properties.keys();
+            names = held.chain(reference.attributes.keys()).cloned().collect();
+            let both = (observed.properties.iter()).filter(|(name, value)| {
+                (reference.properties.get(*name)).is_some_and(|held| held != *value)
+            });
+            changed = both.map(|(name, _)| name.clone()).collect();
+        }
+        Self {
+            row,
+            holds,
+            names,
+            changed,
+        }
+    }
+}
+
+/// The observed instances taken `by_order` among those of one name under one
+/// parent.
+struct Namesakes<'a> {
+    observed: &'a [SettingsBytecodeInstance],
+    taken: Vec<bool>,
+}
+
+impl<'a> Namesakes<'a> {
+    fn of(observed: &'a [SettingsBytecodeInstance], by_order: &[(usize, ByOrder)]) -> Self {
+        let mut taken = vec![false; observed.len()];
+        for (row, _) in by_order {
+            taken[*row] = true;
+        }
+        Self { observed, taken }
+    }
+
+    /// Those that the instance at `row` is or stands under.
+    fn above(&self, row: usize) -> impl Iterator<Item = usize> {
+        std::iter::successors(Some(row), |row| self.observed[*row].parent_index)
+            .filter(|row| self.taken[*row])
+    }
+
+    fn key(&self, row: usize) -> IdentityGroupKey<'a> {
+        let instance = &self.observed[row];
+        (
+            instance.parent_index,
+            &*instance.name,
+            &*instance.class_name,
+        )
+    }
+
+    /// Whether none has beside its own what another lacks: with it, the two
+    /// could have changed places.
+    fn lack_what_none_has_beside(&self, unlike: &Unlike) -> bool {
+        let lacked = unlike.less.iter().map(|(name, _)| name);
+        let lacked = lacked.collect::<AHashSet<_>>();
+        let mut having = AHashMap::<(IdentityGroupKey<'_>, &str), (usize, bool)>::new();
+        for (row, name) in each_row(&unlike.more).filter(|(_, name)| lacked.contains(name)) {
+            for one in self.above(row) {
+                let (first, several) =
+                    (having.entry((self.key(one), name))).or_insert((one, false));
+                *several |= *first != one;
+            }
+        }
+        each_row(&unlike.less).all(|(row, name)| {
+            self.above(row).all(|one| {
+                let having = having.get(&(self.key(one), name.as_str()));
+                having.is_none_or(|(first, several)| *first == one && !several)
+            })
+        })
+    }
+
+    /// Whether of those of one name one at most differs from its counterpart
+    /// (`apart`), and no other has beside its own what that one's counterpart
+    /// holds, or lacks what that one holds another way: with it, the two could
+    /// have changed places.
+    fn one_at_most_differs(&self, apart: &[Beside], unlike: &Unlike) -> bool {
+        if apart.iter().all(|beside| beside.holds) {
+            return true;
+        }
+        let mut differing = AHashMap::<IdentityGroupKey<'_>, (usize, [AHashSet<&str>; 2])>::new();
+        for beside in apart.iter().filter(|beside| !beside.holds) {
+            for namesake in self.above(beside.row) {
+                let (one, names) = (differing.entry(self.key(namesake)))
+                    .or_insert_with(|| (namesake, Default::default()));
+                if *one != namesake {
+                    return false;
+                }
+                for (all, names) in names.iter_mut().zip([&beside.names, &beside.changed]) {
+                    all.extend(names.iter().map(String::as_str));
+                }
+            }
+        }
+        let tells_none = |of: usize| {
+            let differing = &differing;
+            move |(row, name): (usize, &String)| {
+                self.above(row).all(|namesake| {
+                    let group = differing.get(&self.key(namesake));
+                    group.is_none_or(|(one, names)| {
+                        *one == namesake || !names[of].contains(name.as_str())
+                    })
+                })
+            }
+        };
+        let held = apart.iter().filter(|beside| beside.holds);
+        held.flat_map(|beside| beside.names.iter().map(|name| (beside.row, name)))
+            .chain(each_row(&unlike.more))
+            .all(tells_none(0))
+            && each_row(&unlike.less).all(tells_none(1))
+    }
+}
+
+/// Each row of `named` with its name.
+fn each_row(named: &[(String, Vec<usize>)]) -> impl Iterator<Item = (usize, &String)> {
+    (named.iter()).flat_map(|(name, rows)| rows.iter().map(move |row| (*row, name)))
 }
 
 /// What `canonicalize_instances` does to the properties of each class, kept
@@ -11392,6 +11882,19 @@ mod tests {
                     json!({"VersionNumber": 1}),
                 ),
                 instance("debug:0_7", "Decal", Some(2), json!({"Transparency": 0})),
+                instance("debug:0_8", "Fire", Some(2), json!({"Heat": 1})),
+                instance("debug:0_9", "Fire", Some(2), json!({"Heat": 2})),
+                instance(
+                    "debug:0_10",
+                    "Fire",
+                    Some(2),
+                    json!({
+                        "Heat": 3,
+                        "UniqueId": {"_type": "UniqueId", "value": "00000000000000000000000000000b01"},
+                    }),
+                ),
+                instance("debug:0_11", "Smoke", Some(7), json!({"Opacity": 1})),
+                instance("debug:0_12", "Smoke", Some(8), json!({"Opacity": 1})),
             ];
             instances.extend((0..9_000).map(|index| {
                 let id = format!("store:{index}");
@@ -11426,7 +11929,11 @@ mod tests {
                 false,
             ),
             (vec![(4, "VersionNumber", json!(2))], true, true),
-            (vec![(5, "Transparency", json!(0.5))], false, false),
+            (vec![(5, "Transparency", json!(0.5))], true, false),
+            (vec![(6, "Heat", json!(5))], false, false),
+            (vec![(8, "Heat", json!(5))], true, false),
+            (vec![(9, "Opacity", json!(0.5))], false, false),
+            (vec![(10, "Opacity", json!(0.5))], true, false),
             (
                 vec![
                     (4, "VersionNumber", json!(2)),
