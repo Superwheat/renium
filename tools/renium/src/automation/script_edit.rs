@@ -2719,6 +2719,5 @@ mod tests {
         let mut changes = vec![change(&first, "A.luau"), change(&saved, "C.luau")];
         assert_eq!(outdated(&mut changes), ["C.luau"]);
         assert_eq!(write_changes(&changes).unwrap(), [first]);
-        fs::remove_dir_all(root).unwrap();
     }
 }

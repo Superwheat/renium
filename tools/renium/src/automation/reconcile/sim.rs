@@ -45,7 +45,7 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    fn children(&self, id: &str) -> Vec<String> {
+    pub(super) fn children(&self, id: &str) -> Vec<String> {
         self.nodes
             .iter()
             .filter(|(_, node)| node.parent.as_deref() == Some(id))

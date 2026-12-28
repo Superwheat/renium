@@ -1427,7 +1427,6 @@ mod tests {
                 service_dir.join("Packages/_Index/a_lib@1.0.0/lib/init.lua"),
             ]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1474,6 +1473,5 @@ mod tests {
                 "ReplicatedStorage.DevPackages false",
             ]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

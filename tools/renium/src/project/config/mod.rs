@@ -5098,7 +5098,6 @@ mod tests {
                 .to_string()
                 .ends_with("lobby (456), race (789), or use `--scope experience` for all of them")
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

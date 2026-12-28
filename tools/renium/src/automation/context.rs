@@ -616,16 +616,13 @@ fn bootstrap(state: &State, root: &Path) -> std::result::Result<Value, Failure> 
 /// the place last opened or closed; then Live Sync's place; with neither,
 /// its established pairing.
 fn stored_target(
-    state: &State,
-    project_path: &Path,
+    opened: Option<StudioReopenTarget>,
     project_root: &Path,
     experience: &Path,
     manifest_place_id: Option<i64>,
 ) -> Result<Option<StudioReopenTarget>> {
-    if manifest_place_id.is_none()
-        && let Some(opened) = state.studio_target_for_project(project_path, project_root)
-    {
-        return Ok(Some(opened));
+    if opened.is_some() {
+        return Ok(opened);
     }
     let enabled_target = super::live::saved_studio_target_for_root(project_root)?;
     if enabled_target.is_some() || manifest_place_id.is_some() {
@@ -637,6 +634,7 @@ fn stored_target(
 }
 
 /// The project's own place: its manifest's place, else the place it stores.
+/// One on Roblox that was only opened here gives way to the next one.
 pub(super) fn own_place(
     state: &State,
     context: &BoundContext,
@@ -650,9 +648,9 @@ pub(super) fn own_place(
             place_id: place.place_id,
         }));
     }
+    let opened = state.studio_target(context);
     stored_target(
-        state,
-        Path::new(&context.project),
+        opened.filter(|opened| opened.file.is_some()),
         root,
         Path::new(&context.experience),
         None,
@@ -824,21 +822,19 @@ fn bind_with(
     }
     let manifest_game_id = identity.as_ref().and_then(|place| place.game_id);
     let manifest_place_id = identity.as_ref().and_then(|place| place.place_id);
-    let saved_target = stored_target(
-        state,
-        &project_path,
-        &project_root,
-        &experience,
-        manifest_place_id,
-    )
-    .map_err(|error| {
-        Failure::new(
-            "no_project",
-            format!("{error:#}"),
-            false,
-            "project-validate",
-        )
-    })?;
+    let opened = match manifest_place_id {
+        Some(_) => None,
+        None => state.studio_target_for_project(&project_path, &project_root),
+    };
+    let saved_target = stored_target(opened, &project_root, &experience, manifest_place_id)
+        .map_err(|error| {
+            Failure::new(
+                "no_project",
+                format!("{error:#}"),
+                false,
+                "project-validate",
+            )
+        })?;
     let selector = runtime_selector(
         requested_place.as_deref(),
         identity.as_ref(),
@@ -1323,7 +1319,6 @@ mod tests {
         assert_eq!(runtime_selector(Some("Place1"), None, None), "Place1");
         let unpublished = resolve_experience_place(&root, Some("arena"));
         assert_eq!(unpublished.unwrap().unwrap().place_id, None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1402,7 +1397,6 @@ mod tests {
             runtime_selector(None, None, Some(&target)),
             target.file.unwrap().display().to_string()
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -269,7 +269,7 @@ do
 	} }
 	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
 	local ends = assert(runtimeSource:match("\tlocal LEFT_TO_RENIUM = .-\n\tfunction Config%.endPush.-\n\tend\n"))
-	luau.load(`local Config, leases, editorSync, commitPush = ... {ends} {source}`)(methods, {
+	luau.load(`local Config, ParallelModule, leases, editorSync, commitPush = ... {ends} {source}`)(methods, { allowLongRun = function() end }, {
 		with = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
 	})
 	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end

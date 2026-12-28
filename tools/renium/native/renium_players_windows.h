@@ -3,6 +3,10 @@
 #include "renium_layout_windows.h"
 #include "renium_players.h"
 
+#include <winternl.h>
+#pragma comment(lib, "ntdll.lib")
+extern "C" NTSYSAPI NTSTATUS NTAPI NtQueryInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+
 namespace renium_players
 {
 struct Player
@@ -23,6 +27,8 @@ static decltype(&::socket) realSocket = nullptr;
 static void (*realConnect)(void*, const void*, int) = nullptr;
 static bool (*realRead)(void*) = nullptr;
 static decltype(&CreateFileW) realFile = nullptr;
+static int (*realState)(const void*) = nullptr;
+static intptr_t (*pipeOf)(const void*) = nullptr;
 static HANDLE stages[kLaunched]{};
 
 static std::string narrow(std::wstring_view text)
@@ -114,6 +120,31 @@ static void stop(const Player& player)
     CloseHandle(player.job);
     CloseHandle(player.process.hThread);
     CloseHandle(player.process.hProcess);
+}
+
+// Whether the process at the other end of a pipe closed it or ended.
+static bool ended(HANDLE pipe)
+{
+    struct
+    {
+        ULONG kind, configuration, most, now, inbound, readable, outbound, writable, state, end;
+    } local{};
+    constexpr auto kLocal = static_cast<FILE_INFORMATION_CLASS>(24);
+    constexpr ULONG kConnected = 3;
+    constexpr auto kDisconnected = static_cast<NTSTATUS>(0xC00000B0);
+    IO_STATUS_BLOCK block;
+    const NTSTATUS status = NtQueryInformationFile(pipe, &block, &local, sizeof(local), kLocal);
+    return status == kDisconnected || (!status && local.state != kConnected);
+}
+
+// Before Studio sends a message over the connection it has to that process. It
+// keeps one for the number of every process, only writes to it, and so never
+// learns that the process ended. A Studio that got the number since, soon under
+// Wine, would wait for its message in vain. Without a connection Studio opens one.
+static int onState(const void* socket)
+{
+    constexpr int kUnconnected = 0;
+    return ended(reinterpret_cast<HANDLE>(pipeOf(socket))) ? kUnconnected : realState(socket);
 }
 
 static HANDLE WINAPI onFileOpen(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security, DWORD creation, DWORD flags, HANDLE like)
@@ -226,6 +257,9 @@ static void serve(const Arguments& server)
 
 static void start()
 {
+    pipeOf = reinterpret_cast<decltype(pipeOf)>(GetProcAddress(GetModuleHandleW(L"Qt5Network.dll"), "?socketDescriptor@QLocalSocket@@QEBA_JXZ"));
+    if (pipeOf)
+        hook("?state@QLocalSocket@@QEBA?AW4LocalSocketState@1@XZ", realState, onState);
     const Arguments own = parse(GetCommandLineW());
     const std::string task = value(own, "-task");
     if (!parent.empty() || (task != "StartClient" && task != "StartServer"))

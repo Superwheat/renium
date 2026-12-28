@@ -112,6 +112,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -161,11 +163,11 @@ jobs:
     env:
       RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
     steps:
-      # The Mac keeps its target directory between runs; the checkout must not
-      # clean it away.
+      # The maintainer's machines keep their target directories between runs; the
+      # checkout must not clean them away.
       - uses: actions/checkout@v6
         with:
-          clean: ${{ runner.os != 'macOS' }}
+          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -347,6 +349,8 @@ jobs:
       RENIUM_UPDATE_PUBLIC_KEY: ${{ vars.RENIUM_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:

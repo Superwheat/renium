@@ -59,6 +59,29 @@ static bool serverRuns(int server) { return WaitForSingleObject(OpenProcess(SYNC
 // The home of Studio's user can have it where the variable does not lead.
 static std::filesystem::path saves(const Arguments& server) { return value(server, "-number").empty() ? "home/AppData/Local/Roblox" : "Roblox"; }
 
+// How many ways for a Studio to end leave its connection standing, or end one
+// that stands. They are for writing only, like those of Studio.
+static int wrongConnections()
+{
+    constexpr int kConnected = 3;
+    const auto name = L"\\\\.\\pipe\\renium-players-test-" + std::to_wstring(self());
+    pipeOf = [](const void* pipe) { return reinterpret_cast<intptr_t>(pipe); };
+    realState = [](const void*) { return kConnected; };
+    int wrong = 0;
+    for (const auto end : {CloseHandle, DisconnectNamedPipe})
+    {
+        const HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 0, 0, 0, nullptr);
+        const HANDLE client = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        wrong += client == INVALID_HANDLE_VALUE || onState(client) != kConnected;
+        end(server);
+        wrong += onState(client) == kConnected;
+        CloseHandle(client);
+        if (end != CloseHandle)
+            CloseHandle(server);
+    }
+    return wrong;
+}
+
 static void begins(const Arguments& own)
 {
     WSADATA sockets{};
@@ -325,6 +348,10 @@ int main(int count, char** texts)
         return plays(own);
     const auto folder = std::filesystem::temp_directory_path() / ("renium-players-test-" + std::to_string(self()));
     int failures = 0;
+#ifdef _WIN32
+    if (const int wrong = wrongConnections(); (failures += wrong))
+        std::fprintf(stderr, "players, connections: %d wrong\n", wrong);
+#endif
     for (const Case& test : cases)
     {
 #ifdef _WIN32

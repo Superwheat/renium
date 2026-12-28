@@ -550,6 +550,16 @@ fn a_look_at_the_studios_sends_them_nothing_and_finds_a_closed_one() {
     assert_eq!(bridge.list_bridge_clients()[0]["runtimeId"], "one");
 }
 
+/// The connected Studios take values as patches, as those with our plugin do.
+pub(crate) fn take_patches(bridge: &BridgeServer) {
+    let mut sockets = bridge.channels[0].sockets.lock().unwrap();
+    for connection in sockets.values_mut() {
+        Arc::make_mut(&mut connection.bridge_info).bulk_property_patch = true;
+        (connection.io.lock().unwrap().bridge_info).bulk_property_patch = true;
+    }
+    BridgeServer::refresh_channel_snapshots(&bridge.channels[0], &sockets);
+}
+
 /// What the connected Studios have open is `place` from now on.
 pub(crate) fn name_places(bridge: &BridgeServer, place: i64) {
     let mut sockets = bridge.channels[0].sockets.lock().unwrap();

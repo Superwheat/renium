@@ -574,15 +574,14 @@ impl Segment {
         })
     }
 
-    /// Leaves out the frames the profiler still had when the recording began: as
-    /// many as were counted, and all up to the pause in which it was off, whose
-    /// time counts to the frame before it.
-    pub fn leave_out(&mut self, earlier: &mut u64) {
+    /// Leaves out the frames the profiler still had when the recording began:
+    /// those before the `first`, and all up to the pause in which it was off,
+    /// whose time counts to the frame before it.
+    pub fn leave_out(&mut self, first: u32) {
         let pause = (self.frames.windows(2))
             .rposition(|pair| pair[1].absolute != pair[0].absolute.wrapping_add(1));
-        let old = pause.map_or(0, |at| at as u64 + 1).max(*earlier);
-        self.frames.drain(..self.frames.len().min(old as usize));
-        *earlier = earlier.saturating_sub(old);
+        let older = (self.frames).partition_point(|frame| frame.absolute < first);
+        self.frames.drain(..pause.map_or(0, |at| at + 1).max(older));
     }
 
     pub fn label(&self, offset: u64) -> Option<&str> {

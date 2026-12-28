@@ -1001,6 +1001,26 @@ impl Session {
         Some(self.status().ok()?["play"].as_str()? != "Stopped")
     }
 
+    /// The logs of its Studio that were written to since a moment, where it
+    /// names the folder it keeps them in.
+    pub(crate) fn logs(&self, since: SystemTime) -> Option<Vec<PathBuf>> {
+        if !self.is_windowless() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let folder = crate::project::workflows::vinegar::log_file(self.engine()?)?
+            .parent()?
+            .to_owned();
+        #[cfg(not(target_os = "linux"))]
+        let folder = PathBuf::from(self.status().ok()?["logs"].as_str()?);
+        let files = fs::read_dir(folder).ok()?.flatten().map(|file| file.path());
+        let is_written = |file: &PathBuf| {
+            let at = fs::metadata(file).and_then(|file| file.modified());
+            file.extension() == Some(OsStr::new("log")) && at.is_ok_and(|at| at >= since)
+        };
+        Some(files.filter(is_written).collect())
+    }
+
     /// Why it ended its last test, where it did so for the memory that took.
     pub(crate) fn why_test_ended(&self) -> Option<String> {
         Some(self.status().ok()?["ended"].as_str()?.to_owned())
@@ -1064,6 +1084,24 @@ impl Session {
         self.call("save", json!({}), OPEN_LIMIT).map(drop)
     }
 
+    /// Sends the open place to Roblox, to the universe and the place of `to`
+    /// or where it was opened from. Players get it with `live`.
+    pub(crate) fn publish(
+        &self,
+        to: Option<(i64, i64)>,
+        live: bool,
+        limit: Duration,
+    ) -> Result<()> {
+        wait_for_notes();
+        let mut request = json!({ "live": live, "timeout": limit.as_secs() });
+        if let Some((universe, place)) = to {
+            request["universeId"] = json!(universe);
+            request["placeId"] = json!(place);
+        }
+        self.call("publish", request, limit + STATUS_LIMIT)
+            .map(drop)
+    }
+
     /// Ends the test as a person's Stop does, and answers once that is over.
     pub(crate) fn stop_test(&self) -> Result<()> {
         self.call("stop", json!({}), CLOSE_LIMIT).map(drop)
@@ -1081,6 +1119,7 @@ impl Session {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::collections::HashSet;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -1171,6 +1210,12 @@ mod tests {
                     json!({ "result": { "values": [] } })
                 }
                 "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
+                "publish" => {
+                    let asked =
+                        json!({ "live": false, "timeout": 60, "universeId": 5, "placeId": 6 });
+                    assert_eq!(request["params"], asked);
+                    json!({ "result": {} })
+                }
                 "close" => json!({ "result": {} }),
                 method => json!({ "error": { "message": format!("no {method} here") } }),
             };
@@ -1237,6 +1282,25 @@ mod tests {
         assert!((sample - 0.5).abs() < 0.001, "{sample}");
     }
 
+    fn a_server_that_has_ended_tells_how_it_closed(session: &Session, logs: &Path) {
+        let log = |name: &str, second: u32, script: &str| {
+            let raised = format!(
+                "2026-12-28T03:21:{second:02}.977Z,28.977013,7158,6,Warning [FLog::CloseDataModel] onBoundCloseFunctionError - {script}:1: at the end\n"
+            );
+            fs::write(logs.join(name), raised).unwrap();
+        };
+        log("0_Studio_B_last.log", 40, "Old");
+        let old = logs.join("0_Studio_B_last.log");
+        let old = fs::File::options().append(true).open(old).unwrap();
+        old.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        log("2_Studio_C_last.log", 47, "Bye");
+        let began = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_428_100);
+        let closing = crate::studio::diagnosis::closing(Some(session), &HashSet::new(), began);
+        let error =
+            json!({ "level": "error", "message": "Bye:1: at the end", "where": "in BindToClose" });
+        assert_eq!(closing.errors, [error]);
+    }
+
     #[test]
     fn a_session_too_busy_to_connect_is_not_taken_for_dead() {
         let folder = crate::tests::support::temp_dir("headless-busy");
@@ -1284,7 +1348,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let ready = json!({ "port": port, "token": "secret", "pid": 1 });
         let tell = r#"f=$(printf %s "${2#Z:}" | tr '\\' /); printf %s"#;
-        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' & echo $! > "${0%/*}/engine"; wait"#;
+        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" & echo $! > "${0%/*}/engine"; wait"#;
         let home = StandIn::new(
             "headless",
             PROGRAM,
@@ -1306,6 +1370,7 @@ mod tests {
             open_with(&program, &plugin, &sessions, &target(home, file), started)
         };
         fs::create_dir(home.0.join("sessions")).unwrap();
+        fs::create_dir(home.0.join("Logs")).unwrap();
         let of_a_film = fs::File::create(home.0.join("sessions/1-1.2-3-00001.png"));
         (of_a_film.unwrap().set_modified(SystemTime::UNIX_EPOCH)).unwrap();
         let mut told = None;
@@ -1314,11 +1379,13 @@ mod tests {
         assert_eq!(told, Some((pid, Some(place))));
         let session = of(pid).unwrap();
         assert_eq!(session.save().unwrap_err().to_string(), "no save here");
+        (session.publish(Some((5, 6)), false, CAPTURE_LIMIT)).unwrap();
         assert!(
             is_foreign("renium-engine.exe", pid),
             "of another home folder"
         );
         assert_eq!(session.tests(), [7]);
+        a_server_that_has_ended_tells_how_it_closed(&session, &home.0.join("Logs"));
         assert_eq!(session.in_test(), Some(true));
         let hangs = home.0.join("hangs");
         fs::write(&hangs, "").unwrap();

@@ -675,9 +675,18 @@ fn send_luau(
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
     }
+    let given = request["timeoutSeconds"].as_f64().unwrap_or_default();
     let limit = Some(Duration::from_secs_f64(limit));
-    let mut result =
-        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
+    let result =
+        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit);
+    if matches!(&result, Err(error) if is_response_timeout(error))
+        && target != BridgeTarget::Client
+        && !runs_on_server(bridge, target)
+        && let Ok(pid) = bridge.studio_pid_for_selector(target, player)
+    {
+        crate::studio::hang_box::end_chunk(pid, Duration::from_secs_f64(given));
+    }
+    let mut result = result?;
     frames::say_held(&mut result, player);
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);
@@ -3992,7 +4001,7 @@ fn unusable_player(
                 Ok(state) => (
                     state["waiting"].as_str()?.to_string(),
                     match &state {
-                        state if state["hasLeft"] == true => Duration::ZERO,
+                        state if state["isFinal"] == true => Duration::ZERO,
                         state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
                         _ => PLAYERS_USABLE_TIMEOUT,
                     },
@@ -8665,6 +8674,8 @@ pub(crate) fn stop_play_session(
     let deadline = Instant::now() + STOP_TIMEOUT;
     let mut state = PlayState::read(bridge, edit_runtime_id, None)?;
     let session_device = state.status["sessionDevice"].clone();
+    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    let session = engine.ok().and_then(crate::studio::headless::of);
     let own_processes = state.status["mode"] == "multi";
     let mut ask_runtimes = state.is_running();
     let mut ask_edit = ask_runtimes
@@ -8742,7 +8753,7 @@ pub(crate) fn stop_play_session(
                     Some(error) => format!("{error:#}"),
                     None => {
                         let closing =
-                            crate::studio::diagnosis::closing(connected.iter().copied(), began);
+                            crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
                         stop_waited_for(&closing.waits, !connected.is_empty(), began)
                     }
                 };
@@ -8754,7 +8765,7 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
-    let mut closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let mut closing = crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
     let launch = launch_nonce.unwrap_or_default();
     play_news::drop_told(edit_runtime_id, &launch, &mut closing.errors);
     if let Some(silent) = frozen {
@@ -8782,8 +8793,7 @@ pub(crate) fn stop_play_session(
     }
     let closed =
         close_leftover_test_processes(bridge, edit_runtime_id, Duration::from_secs(5), wait);
-    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
-    if let Some(session) = engine.ok().and_then(crate::studio::headless::of) {
+    if let Some(session) = session {
         while session.in_test() == Some(true) && Instant::now() < deadline {
             wait(PLAY_POLL);
         }
@@ -11264,7 +11274,6 @@ mod wait_condition_tests {
                 .contains("--plain")
         );
         crate::daemon::TEST_DAEMON.set(None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

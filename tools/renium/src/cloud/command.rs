@@ -905,6 +905,5 @@ mod tests {
         }));
         assert_eq!(open_universe(Some(&project)), Some(77));
         crate::daemon::TEST_DAEMON.set(None);
-        fs::remove_dir_all(root).unwrap();
     }
 }

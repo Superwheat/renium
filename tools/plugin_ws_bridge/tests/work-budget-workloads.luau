@@ -1,10 +1,20 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local now, waits, frame = 0, 0, 0.1
+local limits, deferred = {}, {}
+local scriptContext = { SetTimeout = function(_, seconds) table.insert(limits, seconds) end }
+local function flushDeferred()
+	for _, callback in deferred do callback() end
+	table.clear(deferred)
+end
 local parallel = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeParallel.module.luau"), {
 	environment = {
 		os = { clock = function() return now end },
-		task = { wait = function() waits += 1; now += frame end, defer = function() end },
+		task = { wait = function() waits += 1; now += frame end, defer = function(callback)
+			if type(callback) == "function" then table.insert(deferred, callback) end
+		end },
+		game = { GetService = function(_, name) return assert(name == "ScriptContext" and scriptContext) end },
+		settings = function() return { Studio = { ScriptTimeoutLength = 7 } } end,
 		coroutine = { running = function() end, yield = function() end },
 		math = math,
 	},
@@ -58,3 +68,22 @@ for _, case in ipairs({ { 0.016, 0.25 }, { 0.4, 0.4 }, { 3, 0.5 } }) do
 	assert(budget(), `After a {case[1]} s wait the work held Studio past {case[2]} s`)
 end
 print("work budgets retain bounded scheduler cooperation")
+flushDeferred()
+table.clear(limits)
+parallel.allowLongRun()
+parallel.allowLongRun()
+assert(#limits == 1 and limits[1] == 90, "a script of Renium's kept Studio's short limit")
+flushDeferred()
+assert(#limits == 2 and limits[2] == 7, "the user's script limit did not come back")
+local pausing = parallel.newWorkBudget()
+now += 1
+assert(pausing() and limits[3] == 90, "after a pause the work went on under Studio's short limit")
+flushDeferred()
+table.clear(limits)
+local endChunk = parallel.beginLongRun(300)
+parallel.allowLongRun()
+flushDeferred()
+assert(limits[#limits] == 300, "a request during a long chunk took the chunk's limit away")
+endChunk()
+assert(limits[#limits] == 7, "the user's script limit did not come back after a chunk")
+print("Script limit: raised while Renium's scripts run and set back to the user's")

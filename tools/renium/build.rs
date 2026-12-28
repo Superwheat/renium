@@ -650,6 +650,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_panels_windows.h".to_string(),
         "native/renium_players.h".to_string(),
         "native/renium_players_windows.h".to_string(),
+        "native/renium_settings_wait.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
@@ -781,6 +782,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_panels_macos.h");
     println!("cargo:rerun-if-changed=native/renium_mesh_wait.h");
     println!("cargo:rerun-if-changed=native/renium_mesh_wait_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_settings_wait.h");
     println!("cargo:rerun-if-changed=native/renium_pace_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
@@ -1075,8 +1077,8 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                 command.args(["-O2", "-std=c++20", "-pthread"]);
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                     command.args(macos_arch_flags());
-                    command.args(["-framework", "AppKit", "-framework", "QuartzCore"]);
-                    command.arg("-Wl,-headerpad,0x200");
+                    command.args(["-ObjC++", "-framework", "AppKit"]);
+                    command.args(["-framework", "QuartzCore", "-Wl,-headerpad,0x200"]);
                 }
                 command.arg(source).arg("-o").arg(&output);
             }

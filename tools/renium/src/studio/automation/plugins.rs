@@ -479,6 +479,22 @@ impl Host {
     }
 }
 
+/// Closes the box with which Studio's window has just told something, by the
+/// one answer it takes.
+pub(crate) fn close_notice(pid: u32) -> Result<()> {
+    let host = Host::Window(pid, serializer::target_name(pid, "")?);
+    let until = Instant::now() + SETTLE_LIMIT;
+    loop {
+        if let Some(question) = host.shown()?.question
+            && let ([answer], false) = (question.answers.as_slice(), question.file)
+        {
+            return host.window(&format!("press\n{}", answer.id)).map(drop);
+        }
+        ensure!(Instant::now() < until, "it was not found");
+        thread::sleep(POLL);
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Asked {

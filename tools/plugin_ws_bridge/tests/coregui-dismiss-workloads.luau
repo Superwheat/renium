@@ -1230,9 +1230,13 @@ do
 		lines(result)
 	)
 	readScreen({ watch = {} })
-	engine.menuOpen = false
+	local closes = virtualClock + 0.6
+	onFrame = function(now)
+		engine.menuOpen = now < closes
+	end
 	result = readScreen({ settle = true, changed = true })
 	assert(lines(result) == "the Roblox menu closed", lines(result))
+	onFrame = nil
 
 	stage()
 	local pressed = buy.MouseButton1Click:Connect(function()

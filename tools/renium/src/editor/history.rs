@@ -1326,7 +1326,6 @@ mod tests {
         history.commit();
         let kept = root.join(".renium/editor-history/entry/entry.json");
         assert!(published.is_ok() && kept.is_file(), "{published:?}");
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -9,10 +9,12 @@ mod compare;
 mod gprx;
 mod join;
 mod study;
-pub(super) use study::{SWITCH, VARIANTS};
+pub(super) use study::is_b;
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
 pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
+/// Studio ends a recording by itself at 128 MiB.
+const FULL_CAPTURE_BYTES: usize = 120 * 1024 * 1024;
 
 /// Whose work a whole answer is about.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -50,8 +52,8 @@ pub(super) struct Question<'a> {
     pub counter: Option<&'a str>,
     /// How long a frame may take, in milliseconds.
     pub budget: f64,
-    /// Frames at the start that are older than the measurement.
-    pub earlier: u64,
+    /// The number of the frame in which the measurement began.
+    pub first: u32,
     /// Whether the answer goes to a file, which has room for every frame.
     pub every: bool,
 }
@@ -166,8 +168,8 @@ fn read_capture(path: &Path) -> Result<(Vec<u8>, Value)> {
     Ok((bytes, measured))
 }
 
-fn earlier(measured: &Value) -> u64 {
-    measured["earlierFrames"].as_u64().unwrap_or(0)
+fn first(measured: &Value) -> u32 {
+    measured["firstFrame"].as_u64().unwrap_or(0) as u32
 }
 
 /// Adds what a capture says itself of the device and the picture: Studio's
@@ -203,6 +205,11 @@ fn withhold_answer(result: &mut Value, captures: &[(String, Value)]) {
         .map(|(name, _)| name.as_str())
         .collect();
     let mut reasons = Vec::new();
+    for (name, measured) in captures {
+        if let Some(limit) = measured["unseen"].as_str() {
+            reasons.push(format!("{name} shows no frame. {limit}"));
+        }
+    }
     if let Some((_, measured)) = captures.iter().find(held) {
         result["held"] = measured["held"].clone();
         reasons.push(format!(
@@ -253,9 +260,13 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
     let mut conditions = Vec::new();
     for path in paths {
         let (bytes, mut measured) = read_capture(path)?;
-        let frames = study::frames(&bytes, earlier(&measured), Whose::of(&measured))
+        let frames = study::frames(&bytes, first(&measured), Whose::of(&measured))
             .with_context(|| path.display().to_string())?;
         add_platform(&mut measured, &frames.platform);
+        if frames.rows.is_empty() {
+            let seen = json!({"leftOut": frames.left_out()});
+            measured["unseen"] = json!(limit_by_scripts(&seen, &measured));
+        }
         captures.push(frames);
         conditions.push((path.display().to_string(), measured));
     }
@@ -274,12 +285,18 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
 pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     let (bytes, mut measured) = read_capture(path)?;
     let whose = Whose::of(&measured);
-    let frames = study::frames(&bytes, earlier(&measured), whose)?;
+    let frames = study::frames(&bytes, first(&measured), whose)?;
     if whose == Whose::Process {
         add_platform(&mut measured, &frames.platform);
     }
     let turns = frames.turns();
     if turns.len() < 2 {
+        if let Some(left_out) = frames.left_out() {
+            bail!(
+                "{} of the frames did more than Studio's recorder keeps, and the others show too few turns of A and B. Turn on one after the other and measure each with `rbx perf --seconds 5`: its limit and scripts do not need the recorder",
+                left_out["frames"]
+            );
+        }
         bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
     }
     let mut result = compare::answer(turns, budget);
@@ -300,7 +317,11 @@ pub(super) fn add_costs(path: Option<&Path>, drawing: &mut Value) -> Result<()> 
     let ((turns, left_out), measured) = match path {
         Some(path) => {
             let (bytes, measured) = read_capture(path)?;
-            (study::views(&bytes, earlier(&measured))?, measured)
+            let views = study::views(&bytes, first(&measured));
+            if let Err(error) = &views {
+                drawing["times"] = json!(format!("left out: {error:#}"));
+            }
+            (views.unwrap_or_default(), measured)
         }
         None => Default::default(),
     };
@@ -357,7 +378,7 @@ pub(super) fn join(
     find: impl FnOnce(&[String]) -> Result<Value>,
 ) -> Result<Value> {
     let (bytes, measured) = read_capture(path)?;
-    let join = join::Join::of(&bytes, earlier(&measured))?;
+    let join = join::Join::of(&bytes, first(&measured))?;
     let paths = find(&join.scripts())?;
     let started = measured["startedAt"].as_f64();
     let ready = ready
@@ -432,7 +453,7 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
         validate_output(path, output)?;
     }
     let (bytes, mut measured) = read_capture(path)?;
-    question.earlier = earlier(&measured);
+    question.first = first(&measured);
     question.every = output.is_some();
     let whose = Whose::of(&measured);
     if question.asks_all() || whose != Whose::SharedServer {
@@ -456,13 +477,18 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
             && covered > 0.0
             && covered < seconds * 0.8
         {
+            let why = if bytes.len() < FULL_CAPTURE_BYTES {
+                "Studio had not saved the rest yet when it ended"
+            } else {
+                "it was full"
+            };
             result["note"] = json!(format!(
-                "The recording holds the first {covered:.1} of {seconds} s: it was full. heartbeat covers them all"
+                "The recording holds {covered:.1} of {seconds} s: {why}. heartbeat covers them all"
             ));
         }
         for (key, value) in measured {
             match key.as_str() {
-                "scripts" | "seconds" | "earlierFrames" | "startedAt" | "joined" | "shared"
+                "scripts" | "seconds" | "firstFrame" | "startedAt" | "joined" | "shared"
                 | "undrawn" => {}
                 "totalMb" => {
                     if let Some(memory) = result.get_mut("memoryMb") {
@@ -529,7 +555,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let path = dir.join("capture.gprx");
         let measured = json!({
-            "side": "server", "seconds": 5.04, "luauMb": 42.64, "earlierFrames": 0,
+            "side": "server", "seconds": 5.04, "luauMb": 42.64, "firstFrame": 7,
             "heartbeat": {"fps": 10.7, "p50Ms": 95.1},
             "scripts": [{"script": "ServerScriptService.Coins", "ms": 67.315, "functions": ["spawn:25 67.173"]}],
         });

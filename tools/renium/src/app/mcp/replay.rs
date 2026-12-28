@@ -1555,7 +1555,6 @@ mod tests {
         let asked = typed("signs: the sign", &step, "", &mut left).unwrap();
         assert_eq!(asked.steps.len(), 1);
         assert_eq!(left_out(&left), "\nLeft out: steps 1, 3");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1640,6 +1639,5 @@ mod tests {
             assert_eq!(answered.count(), answers, "{name}");
             assert_eq!(kept.steps[0].args[0] == "play", name != "offline");
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
