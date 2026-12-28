@@ -10,7 +10,7 @@ local Workspace = game:GetService("Workspace")
 
 local BridgeTerrainProof = {}
 
--- A Terrain that saves more has voxels.
+-- A Terrain that saves more has voxels, without a count of them.
 local EMPTY_BYTES = 64 * 1024
 local RETRY_SECONDS = 60
 local WATCHED_MOST = 1024
@@ -138,7 +138,7 @@ function BridgeTerrainProof.create(profileStep: (string, number, { [string]: any
 			EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
 		)
 		profileStep("Terrain proof hash", started, { bytes = bytes })
-		hasVoxels = bytes > EMPTY_BYTES
+		hasVoxels = bytes > EMPTY_BYTES or terrain:CountCells() > 0
 		if connections ~= nil then
 			if generation == before and keepsVoxels(terrain, isEmpty) and silent == silentValues(terrain) then
 				held = { digest = digest, silent = silent, isEmpty = isEmpty, connections = connections }
