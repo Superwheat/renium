@@ -138,6 +138,8 @@
 - **Text properties newer than Renium.** After a pull, `rbx ps -i ID` said that Studio does not take `Text` of a `PlayerRole` or `CollisionGroup` of a `ProximityPrompt`, though it held them, and the undo named a conflict. They are compared as the text they are now.
 - **Unsent moves under an instance that both sides got new.** When a pull ended with a conflict in the same service, the next pull could move back in the files what had been moved there. It stays now and goes with the next `rbx ps`.
 - **One value of MaterialService twice in a place file.** A place built with `rbx bep`, or saved, after `rbx pi` could hold `Use2022Materials` twice, the old value beside an edited one, and the next `rbx pl` or `rbx pi` then failed with "Settings bytecode gives one instance two values of a property". New files hold it once, and files that already have it twice are read with the value Studio uses.
+- **Updating Roblox packages on Windows.** `rbx pu` failed with an error inside Studio since Studio changed in October. It puts the newest version of the package in place again, and `rbx pp`, which called Studio the same way, is repaired along with it.
+- **Several commands right after an update on Windows.** When several commands needed Studio at the same moment for the first time, some failed with "Access is denied".
 
 ## 0.7.8 - 2026-12-28
 
