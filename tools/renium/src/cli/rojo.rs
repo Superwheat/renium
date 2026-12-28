@@ -764,6 +764,31 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_script_reads_as_it_was_copied() -> Result<()> {
+        let root = temp_dir("rojo-copied");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let project =
+            r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
+        let scripts = ["Kept", "Edited", "Deleted"];
+        put(&root, &[("default.project.json", project)]);
+        for name in scripts {
+            put(&root, &[(&format!("src/{name}.luau"), "return 1\r\n")]);
+        }
+        let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+        let stage = config::stage_to_read(&loaded, None)?;
+        put(&root, &[("src/Edited.luau", "return 2\r\n")]);
+        fs::remove_file(root.join("src/Deleted.luau"))?;
+        let folders = stage.service_folders()?;
+        for name in scripts {
+            let staged = folders[0].join(format!("{name}.luau"));
+            assert_eq!(config::read_script(&staged)?, "return 1\r\n", "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sourcemap_means_sm_unless_it_is_written_as_rojos() {
         for line in [
             "sourcemap",

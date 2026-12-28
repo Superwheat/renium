@@ -2980,8 +2980,10 @@ fn contains_metadata_sidecars(root: &Path) -> Result<bool> {
 /// left out.
 fn copy_source_file(source: &Path, target: &Path) -> Result<()> {
     unless_gone(fs::copy(source, target))
-        .map(drop)
-        .with_context(|| format!("Failed to read {}", source.display()))
+        .with_context(|| format!("Failed to read {}", source.display()))?;
+    #[cfg(windows)]
+    (super::COPIED_FROM.lock_recover()).insert(target.to_path_buf(), source.to_path_buf());
+    Ok(())
 }
 
 /// The outcome of staging a file that makes or describes an instance; one
