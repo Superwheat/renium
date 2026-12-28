@@ -1,5 +1,5 @@
 use super::*;
-use crate::studio::native::serializer::functions::{PostPlan, YieldContract};
+use crate::studio::native::serializer::functions::PostPlan;
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
     OpKind, Register,
@@ -82,14 +82,15 @@ pub(super) fn qualify_yield(
     table: usize,
     binding: (usize, usize),
     member: Member,
-) -> Result<YieldContract> {
+) -> Result<u32> {
     anyhow::ensure!(
         layout.tasks.abi == ContinuationAbi::Tagged,
         "yield-callback-construction: this Studio build hands callbacks over as std::function"
     );
     let methods = properties::vtable_methods(memory, studio, layout, table)?;
-    let copies = byte_copy_imports(memory, studio)?;
-    let mut cache = HashMap::new();
+    let file = ImageView::open(&studio.path)?;
+    let image = PeImage::parse(file.bytes())?;
+    let (mut cache, mut answers) = (HashMap::new(), HashMap::new());
     yield_abi::qualify(
         member,
         binding.0,
@@ -103,117 +104,10 @@ pub(super) fn qualify_yield(
         },
         &mut |at| memory.read_u64(at as usize).ok(),
         &mut |at| {
-            let Ok(bytes) = verified_code(memory, studio, layout, at as usize, 6) else {
-                return false;
-            };
-            let i = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).decode();
-            i.flow_control() == FlowControl::IndirectBranch
-                && i.is_ip_rel_memory_operand()
-                && copies
-                    .get(&(i.ip_rel_memory_address() as usize))
-                    .is_some_and(|target| {
-                        memory.read_u64(i.ip_rel_memory_address() as usize).ok()
-                            == Some(*target as u64)
-                    })
+            let function = at.checked_sub(studio.base as u64)?;
+            *(answers.entry(at)).or_insert_with(|| requests::answer(&image, function))
         },
     )
-}
-
-fn byte_copy_imports(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
-) -> Result<HashMap<usize, usize>> {
-    let mapped = ImageView::open(&studio.path)?;
-    let image = PeImage::parse(mapped.bytes())?;
-    let loaded = match &memory.file {
-        Some(_) => Arc::default(),
-        None => memory.modules()?,
-    };
-    let mut copies = HashMap::new();
-    for import in image.imports()? {
-        let library = import.library.to_ascii_lowercase();
-        if !(library.starts_with("vcruntime") || library == "ucrtbase.dll")
-            || !matches!(import.name, "memcpy" | "memmove")
-        {
-            continue;
-        }
-        let slot = studio.base + import.slot;
-        let target = memory.read_u64(slot)? as usize;
-        if memory.file.is_some() {
-            copies.insert(slot, target);
-            continue;
-        }
-        // Wine's vcruntime hands its copies on to ucrtbase.
-        let module = loaded
-            .iter()
-            .find(|m| (m.base..m.base + m.size).contains(&target))
-            .context("yield-payload-string: byte-copy module missing")?;
-        let mapped = loaded_file(memory, &loaded, module)?;
-        let imported = PeImage::parse(mapped.bytes())?;
-        // The export and each routine it jumps to are the file's code.
-        let (mut at, mut proved) = (imported.export(import.name)?, false);
-        anyhow::ensure!(
-            module.base + at == target,
-            "yield-payload-string: byte-copy import changed"
-        );
-        for _ in 0..3 {
-            let live = memory.read_vec(module.base + at, 32)?;
-            let file = (imported.require_executable_rva(at).is_ok()
-                && imported.require_executable_rva(at + 31).is_ok())
-            .then(|| imported.rva_to_offset(at).ok())
-            .flatten()
-            .and_then(|offset| slice(imported.bytes, offset, 32).ok());
-            match file.and_then(|file| copy_entry(&live, file, at)) {
-                Some(next) if next == at => {
-                    proved = true;
-                    break;
-                }
-                Some(next) => at = next,
-                None => break,
-            }
-        }
-        anyhow::ensure!(proved, "yield-payload-string: byte-copy export changed");
-        copies.insert(slot, target);
-    }
-    Ok(copies)
-}
-
-/// The file `module` was loaded from. Wine can load its own from the system
-/// folder and still name the one beside Studio.
-fn loaded_file(
-    memory: &ProcessMemory,
-    loaded: &[ModuleEntry],
-    module: &ModuleEntry,
-) -> Result<ImageView> {
-    let own = ImageView::open(&module.path)?;
-    if verify_loaded_image(memory, module, PeImage::parse(own.bytes())?.image_stamp).is_ok() {
-        return Ok(own);
-    }
-    let system = (loaded.iter())
-        .find(|m| m.name.eq_ignore_ascii_case("ntdll.dll"))
-        .context("Studio has no ntdll.dll")?;
-    let file = ImageView::open(&system.path.with_file_name(&module.name))?;
-    verify_loaded_image(memory, module, PeImage::parse(file.bytes())?.image_stamp)?;
-    Ok(file)
-}
-
-// Where the loaded bytes at `rva` of a copy export lead: `rva` itself where
-// they are the file's code, the RVA they jump to where the file holds a jump.
-// The C runtime points its memcpy export at the routine it picks for the CPU
-// when it loads: the export stays a five-byte jump with another displacement.
-// Nothing after a jump runs, so a neighbor the runtime moved as well does not
-// count against it.
-fn copy_entry(live: &[u8], file: &[u8], rva: usize) -> Option<usize> {
-    let jump = |code: &[u8]| {
-        (code.first() == Some(&0xe9))
-            .then(|| code.get(1..5)?.try_into().ok().map(i32::from_le_bytes))
-            .flatten()
-    };
-    if jump(file).is_none() {
-        return (live == file).then_some(rva);
-    }
-    let next = usize::try_from(rva as i64 + 5 + jump(live)? as i64).ok()?;
-    (next != rva).then_some(next)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

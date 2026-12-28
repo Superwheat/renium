@@ -17,7 +17,7 @@ struct Queued {
         void(*destroy)(void*);
     };
     const Operations* operations;
-    explicit Queued(renium_tagged::Callback* callback) {
+    explicit Queued(renium_tagged::Callback<>* callback) {
         auto raw = reinterpret_cast<unsigned char*>(callback);
         std::uintptr_t tag;
         std::memcpy(&tag, raw + 24, 8);
@@ -43,7 +43,7 @@ int main() {
         CheckDeadline(task->deadline, "expired before execution");
         ++task->executions;
     };
-    const auto submit = [&](renium_tagged::Callback* callback) {
+    const auto submit = [&](renium_tagged::Callback<>* callback) {
         queue.push_back(std::make_unique<Queued>(callback));
         return true;
     };
@@ -84,7 +84,7 @@ int main() {
 
     auto rejected = std::make_shared<Task>(Task{false});
     refused = false;
-    try { Dispatch(rejected, execute, [](renium_tagged::Callback*) { return false; }); }
+    try { Dispatch(rejected, execute, [](renium_tagged::Callback<>*) { return false; }); }
     catch (const std::runtime_error&) { refused = true; }
     assert(refused && !rejected->executions);
 }

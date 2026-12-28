@@ -2,7 +2,7 @@
 //! the choice between the panels, and the end of what keeps them.
 use super::engine::only;
 use super::flags;
-use super::flow::{Call as Traced, Value, not_followed, trace};
+use super::flow::{Call as Traced, Kind, Value, not_followed, trace};
 use super::image::PeImage;
 use anyhow::{Context, Result};
 use std::borrow::Cow;
@@ -121,6 +121,46 @@ fn end(image: &PeImage<'_>) -> Result<usize> {
     )
 }
 
+/// How many bytes a function copies from the start of what its fourth argument
+/// leads to, itself or by what it hands that to.
+fn takes(image: &PeImage<'_>, function: u64) -> Option<i64> {
+    let (mut copied, mut seen) = (BTreeSet::new(), BTreeSet::new());
+    let mut pending = vec![(function, 3, 0)];
+    while let Some(part @ (function, argument, from)) = pending.pop() {
+        if !seen.insert(part) {
+            continue;
+        }
+        let place = |value: &Value| {
+            let (object, at) = value.split();
+            (object == Value::Argument(argument)).then_some(from + at)
+        };
+        let trace = trace(image, function, &not_followed);
+        for event in trace.iter().flat_map(|trace| &trace.events) {
+            match &event.kind {
+                Kind::Write { size, value, .. } => {
+                    let read = value.source().and_then(place);
+                    copied.extend(read.map(|at| (at, *size as i64)));
+                }
+                Kind::Call {
+                    target: Value::Const(target),
+                    arguments,
+                    ..
+                } => {
+                    let handed = arguments.iter().take(4).enumerate();
+                    let handed =
+                        handed.filter_map(|(to, value)| Some((*target, to, place(value)?)));
+                    pending.extend(handed);
+                }
+                _ => {}
+            }
+        }
+    }
+    let copied = copied
+        .into_iter()
+        .try_fold(0, |end, (at, size)| (at <= end).then(|| end.max(at + size)));
+    copied.filter(|end| *end > 0)
+}
+
 /// How the loader of a game's panels makes the task that loads them, and has
 /// it end with itself.
 fn task(image: &PeImage<'_>) -> Result<[Call; 2]> {
@@ -139,13 +179,11 @@ fn task(image: &PeImage<'_>) -> Result<[Call; 2]> {
             Value::Frame(_),
             values @ Value::Frame(_),
             ..,
-        ] => {
-            let kept = |number: i64| trace.stored(call.index, &values.plus(number * 8));
-            (queue.split().0 == LOADER
-                && kept(0) == Some(&LOADER)
-                && (1..KEPT).all(|number| kept(number).is_some())
-                && kept(KEPT).is_none())
-            .then_some(*task)
+        ] if queue.split().0 == LOADER
+            && trace.stored(call.index, values) == Some(&LOADER)
+            && takes(image, call.target.constant()?) == Some(KEPT * 8) =>
+        {
+            Some(*task)
         }
         _ => None,
     };
@@ -180,12 +218,28 @@ mod tests {
     use super::*;
     use iced_x86::code_asm::*;
 
-    /// A Studio whose task keeps so many values and is tracked by its loader or
-    /// not, and the functions that its calls lead to, with those they are in.
+    /// A Studio whose task takes so many of the values that lie in a row, and is
+    /// tracked by its loader or not, and the functions that its calls lead to,
+    /// with those they are in.
     fn studio(kept: i32, tracks: bool, ends: usize) -> (Sample, [(&'static str, u64, u64); 8]) {
         let mut sample = Sample::new();
         let [task, loading, allowed] = [TASK, LOADING, ALLOWED].map(|text| sample.text(text));
-        let [make, track, take, delete] = sample.others();
+        let [track, take, delete] = sample.others();
+        let keep = sample.function(|asm| {
+            for value in 0..kept {
+                asm.mov(rax, qword_ptr(rdx + value * 8))?;
+                asm.mov(qword_ptr(rcx + value * 8), rax)?;
+            }
+            asm.ret()
+        });
+        let make = sample.function(|asm| {
+            asm.sub(rsp, 0x28)?;
+            asm.mov(rcx, rdx)?;
+            asm.mov(rdx, r9)?;
+            asm.call(keep)?;
+            asm.add(rsp, 0x28)?;
+            asm.ret()
+        });
         let calling = |sample: &mut Sample, functions: &[u64]| {
             sample.function(|asm| {
                 asm.sub(rsp, 0x28)?;
@@ -239,7 +293,7 @@ mod tests {
             asm.lea(rcx, qword_ptr(rsp + 0x60))?;
             asm.call(take)?;
             asm.mov(qword_ptr(rsp + 0x30), rbx)?;
-            for value in 1..kept {
+            for value in 1..5 {
                 asm.mov(qword_ptr(rsp + 0x30 + value * 8), rax)?;
             }
             asm.lea(r9, qword_ptr(rsp + 0x30))?;

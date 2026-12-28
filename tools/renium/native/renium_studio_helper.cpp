@@ -150,6 +150,7 @@ static void ReleaseOwnerReference(void* owner)
 }
 
 #include "renium_continuation_windows.h"
+#include "renium_package_call.h"
 
 static std::uint64_t ElapsedMicros(
     const LARGE_INTEGER& start,
@@ -794,18 +795,6 @@ static_assert(sizeof(PackageActionParams) == 688);
 
 using SubmitDataModelTask = renium_continuation::SubmitDataModelTask;
 using SetPackageModifiedState = void(__fastcall*)(void*, std::uint32_t);
-using PublishPackage = void(__fastcall*)(
-    void*,
-    const SharedInstance*,
-    bool,
-    const std::function<void()>*,
-    const std::function<void(std::string)>*);
-using SetPackageVersion = void(__fastcall*)(
-    void*,
-    const std::shared_ptr<void>*,
-    std::int64_t,
-    const std::function<void(std::shared_ptr<void>)>*,
-    const std::function<void(std::string)>*);
 
 static void SetPackageActionError(PackageActionParams* params, const char* message)
 {
@@ -1129,10 +1118,9 @@ struct PackageOperationTask
 {
     volatile LONG references = 2;
     HANDLE dispatched = nullptr;
-    SharedInstance root{};
+    std::shared_ptr<void> root;
     void* service = nullptr;
     std::uintptr_t operation = 0;
-    std::int64_t version = 0;
     std::uint32_t mode = 0;
     std::uint64_t deadlineTick = 0;
     std::uint32_t status = 2;
@@ -1159,47 +1147,15 @@ static void CallPackageOperation(PackageOperationTask* task)
         strncpy_s(task->error, "package operation task timed out", _TRUNCATE);
         return;
     }
-    const auto completion = task->completion;
-    std::function<void(std::string)> failed{[completion](std::string message) {
-        {
-            std::lock_guard lock(completion->mutex);
-            completion->error = std::move(message);
-        }
-        SetEvent(completion->completed);
-    }};
-    if (task->mode == 7)
-    {
-        std::function<void()> succeeded{[completion]() {
+    renium_package::Act(task->operation, task->service, task->root, task->mode == 7,
+        [completion = task->completion](const std::string& text, bool done) {
             {
                 std::lock_guard lock(completion->mutex);
-                completion->succeeded = true;
+                completion->succeeded = done;
+                completion->error = text;
             }
             SetEvent(completion->completed);
-        }};
-        reinterpret_cast<PublishPackage>(task->operation)(
-            task->service,
-            &task->root,
-            false,
-            &succeeded,
-            &failed);
-    }
-    else
-    {
-        std::function<void(std::shared_ptr<void>)> succeeded{
-            [completion](std::shared_ptr<void>) {
-                {
-                    std::lock_guard lock(completion->mutex);
-                    completion->succeeded = true;
-                }
-                SetEvent(completion->completed);
-            }};
-        reinterpret_cast<SetPackageVersion>(task->operation)(
-            task->service,
-            reinterpret_cast<const std::shared_ptr<void>*>(&task->root),
-            task->version,
-            &succeeded,
-            &failed);
-    }
+        });
     task->status = 4;
 }
 
@@ -1282,12 +1238,12 @@ static void RunPackageOperationTask(PackageActionParams* params)
         return;
     }
     task->dispatched = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    task->root = {
+    SharedInstance counted{
         reinterpret_cast<void*>(params->target),
         reinterpret_cast<void*>(params->owner)};
+    task->root = std::move(reinterpret_cast<std::shared_ptr<void>&>(counted));
     task->service = reinterpret_cast<void*>(params->value);
     task->operation = params->moduleBase + params->operationRva;
-    task->version = static_cast<std::int64_t>(params->reservedRva);
     task->mode = params->mode;
     task->deadlineTick = params->deadlineTick;
     task->completion = completion;
@@ -1296,7 +1252,6 @@ static void RunPackageOperationTask(PackageActionParams* params)
         params->exceptionCode = GetLastError();
         params->status = 0xE30D;
         SetPackageActionError(params, "could not create package operation task event");
-        ReleaseOwnerReference(task->root.owner);
         task->references = 1;
         ReleasePackageOperationTask(task);
         return;
@@ -1306,7 +1261,7 @@ static void RunPackageOperationTask(PackageActionParams* params)
     try {
         std::function<void()> operationTask{[task]() {
             CallPackageOperationCaught(task);
-            ReleaseOwnerReference(task->root.owner);
+            task->root.reset();
             SetEvent(task->dispatched);
             ReleasePackageOperationTask(task);
         }};
@@ -1314,7 +1269,6 @@ static void RunPackageOperationTask(PackageActionParams* params)
             params->moduleBase + params->submitTaskRva);
         submitted = submit(reinterpret_cast<void*>(params->taskContext), &operationTask, 1);
     } catch (...) {
-        ReleaseOwnerReference(task->root.owner);
         ReleasePackageOperationTask(task);
         ReleasePackageOperationTask(task);
         throw;
@@ -1323,7 +1277,6 @@ static void RunPackageOperationTask(PackageActionParams* params)
     {
         params->status = 0xE30E;
         SetPackageActionError(params, "Studio rejected the package operation task");
-        ReleaseOwnerReference(task->root.owner);
         ReleasePackageOperationTask(task);
         ReleasePackageOperationTask(task);
         return;
@@ -1383,8 +1336,7 @@ static DWORD RunPackageAction(
         !params->taskContext || !params->target || !params->owner ||
         !params->moduleBase || !params->timeoutMs || !params->operationRva ||
         !params->submitTaskRva ||
-        ((params->mode == 7 || params->mode == 8) && !params->value) ||
-        (params->mode == 8 && !params->reservedRva))
+        ((params->mode == 7 || params->mode == 8) && !params->value))
     {
         params->status = 0xE301;
         SetPackageActionError(params, "invalid package action parameters");
