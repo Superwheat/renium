@@ -532,6 +532,44 @@ pub(super) enum Settlement {
     Stopped,
 }
 
+/// The stage that a settlement of the services it reads back publishes, and
+/// these: `full` where the sourcemap is not the one a narrowed settlement
+/// needs. `None` where the files then stay as the push wrote them.
+pub(super) fn stage_of_settlement<'s>(
+    (root, source): (&Path, &Path),
+    (full, narrowed): (&'s [String], Option<&Narrowed<'s>>),
+    baseline: crate::snapshot::export::PublishBaseline<'_>,
+) -> Result<Option<(ExportProjectStage, &'s [String])>> {
+    let stage_of = |services: &'s [String]| -> Result<_> {
+        let mut stage =
+            ExportProjectStage::create_with_baseline_background(root, source, services, baseline)?;
+        stage.prepare_read_only_links(root, source, services)?;
+        Ok((stage, services))
+    };
+    let staged = stage_of(narrowed.map_or(full, |narrowed| narrowed.services))?;
+    // The services it skips keep their entries of the sourcemap it stages.
+    if (narrowed.and_then(|narrowed| narrowed.sourcemap))
+        .is_none_or(|sourcemap| holds_sourcemap(&staged.0.project_root, sourcemap))
+    {
+        return Ok(Some(staged));
+    }
+    let journal = |slot: &RefCell<Option<Journal>>| {
+        (slot.borrow().as_ref()).is_some_and(|journal| journal.record.optional)
+    };
+    let optional = CURRENT.with(journal);
+    let what = match optional {
+        true => "leaves the files as pushed",
+        false => "reads back all services",
+    };
+    log_global(
+        4,
+        format_args!(
+            "[renium] import settlement {what}: sourcemap.json is not as the last pull left it"
+        ),
+    );
+    (!optional).then(|| stage_of(full)).transpose()
+}
+
 /// The same capture, verification and publication serve a live continuation
 /// and recovery after a daemon restart. Recovery never invokes the importer.
 pub(super) fn settle(
@@ -554,43 +592,10 @@ pub(super) fn settle(
     let covered = ScopeSet::new(&work.paths);
     let baseline =
         |paths: &[PathBuf]| super::push_flow::publish_baseline(root, &files, &covered, paths);
-    let stage_of = |services| -> Result<ExportProjectStage> {
-        let mut stage = ExportProjectStage::create_with_baseline_background(
-            root, &source, services, &baseline,
-        )?;
-        stage.prepare_read_only_links(root, &source, services)?;
-        Ok(stage)
+    let staged = stage_of_settlement((root, &source), (full, narrowed.as_ref()), &baseline)?;
+    let Some((mut stage, services)) = staged else {
+        return Ok(Settlement::Unwritten);
     };
-    let mut services = narrowed.as_ref().map_or(full, |narrowed| narrowed.services);
-    let mut stage = stage_of(services)?;
-    // The services it skips keep their entries of the sourcemap it stages.
-    if narrowed
-        .as_ref()
-        .and_then(|narrowed| narrowed.sourcemap)
-        .is_some_and(|sourcemap| !holds_sourcemap(&stage.project_root, sourcemap))
-    {
-        if CURRENT.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|journal| journal.record.optional)
-        }) {
-            log_global(
-                4,
-                format_args!(
-                    "[renium] import settlement leaves the files as pushed: sourcemap.json is not as the last pull left it"
-                ),
-            );
-            return Ok(Settlement::Unwritten);
-        }
-        log_global(
-            4,
-            format_args!(
-                "[renium] import settlement reads back all services: sourcemap.json is not as the last pull left it"
-            ),
-        );
-        services = full;
-        stage = stage_of(services)?;
-    }
     let scopes = ScopeSet::new(stage.publish_paths());
     let staged = files
         .entries

@@ -1,11 +1,13 @@
 //! What a push says of the changes Studio has of its own: each once, and all
 //! of them where the push itself has nothing to send.
 
-use super::unlike_rows::instances_apart;
+use super::unlike_rows::{Placed, held_structure, instances_apart};
 use super::*;
 use crate::rbx::encode::COLLISION_HULL_PROPERTY;
+use crate::settings::bytecode::blocks::{decode_rows_with_structure, reads_in_blocks};
 use crate::settings::equivalence::{
-    is_as_new, reconciliation_property_is_metadata, reconciliation_property_is_unknown_when_absent,
+    is_as_new, is_value_of_new_service, reconciliation_property_is_metadata,
+    reconciliation_property_is_unknown_when_absent,
 };
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
@@ -121,8 +123,7 @@ fn tell_instead(
 }
 
 /// What tells the changes at a path that `merged` holds and the `files` lack.
-/// `None` for a store the files lack that holds only what a new place does
-/// and the scripts that have files.
+/// What Studio adds to every place is none, nor is a script that has a file.
 fn told_by(
     path: &Path,
     [files, merged]: [Option<&SnapshotEntry>; 2],
@@ -137,17 +138,36 @@ fn told_by(
         };
         return Ok(Some(text.sha256().to_owned()));
     }
-    if files.is_none() && is_told_by_files(&settings_document(merged)?, path, has_file)? {
-        return Ok(None);
-    }
     let [before, after] = instances_apart(files, entry)?;
     let mut before = (before.into_iter())
         .map(|(instance, parent)| (instance.settings_id.clone(), (instance, parent)))
         .collect::<HashMap<_, _>>();
+    let is_new = |(instance, _): &Placed| !before.contains_key(&instance.settings_id);
+    let structure = |store| {
+        held_structure(store).map_or_else(|| settings_document(Some(store)).map(Arc::new), Ok)
+    };
+    let (document, of_files) = (structure(entry)?, files.map(structure).transpose()?);
+    let told = match after.iter().any(is_new) {
+        true => told_by_files(&document, path, has_file)?,
+        false => HashSet::new(),
+    };
+    let camera = match after
+        .iter()
+        .any(|new| new.0.class_name == "Camera" && is_new(new))
+    {
+        true => camera_of_view(entry, &document)?,
+        false => None,
+    };
     let database = rbx_reflection_database::get().ok();
     let mut changes = Vec::new();
     for (instance, parent) in after {
         let (old, place) = before.remove(&instance.settings_id).unzip();
+        let id = &instance.settings_id;
+        if old.is_none()
+            && (camera == Some(id.as_str()) || told.contains(id) && is_as_new(&instance))
+        {
+            continue;
+        }
         let moved_to = (place.flatten().zip(parent))
             .filter(|([was, _], [now, _])| was != now)
             .map(|(_, [_, name])| name);
@@ -158,27 +178,32 @@ fn told_by(
         if stands && (old.as_ref()).is_some_and(|old| instance_values_equal(None, old, &instance)) {
             continue;
         }
-        let fields = |instance: &SettingsBytecodeInstance| {
+        let fields = |instance: &SettingsBytecodeInstance, store: &SettingsBytecode| {
             let values = [&instance.properties, &instance.attributes];
-            // The engine makes a hull anew at the fidelity, which Studio gives.
+            // The engine makes a hull anew at the fidelity, which Studio gives,
+            // and every place has a camera that is the view of Studio.
             let own = |(name, value): &(&String, &Value)| {
                 !reconciliation_property_is_metadata(name, value)
                     && !reconciliation_property_is_derived(name)
-                    && *name != COLLISION_HULL_PROPERTY
+                    && !matches!(name.as_str(), COLLISION_HULL_PROPERTY | "CurrentCamera")
             };
             values.map(|values| {
                 let values = values.iter().filter(own);
-                (values.map(|(name, value)| (name.clone(), without_ids(value.clone()))))
+                (values.map(|(name, value)| (name.clone(), with_target(value.clone(), store))))
                     .collect::<BTreeMap<_, _>>()
             })
         };
-        let now = fields(&instance);
-        let then = old.as_ref().map(fields).unwrap_or_default();
+        let now = fields(&instance, &document);
+        let then = (old.as_ref().zip(of_files.as_ref()))
+            .map_or_else(Default::default, |(old, store)| fields(old, store));
         let (name, class) = (&instance.name, &instance.class_name);
         let differs = |side: usize| {
             // Of some values a copy without them says nothing.
             let says = |name: &str| {
                 side == 1 || !reconciliation_property_is_unknown_when_absent(database, class, name)
+            };
+            let given = |name: &str, value: &Value| {
+                side == 0 && is_value_of_new_service(class, name, value)
             };
             let gone =
                 (then[side].keys()).filter(|name| !now[side].contains_key(*name) && says(name));
@@ -187,9 +212,9 @@ fn told_by(
                 .iter()
                 .filter(|(name, value)| match then[side].get(*name) {
                     Some(was) => was != *value,
-                    None => says(name),
+                    None => says(name) && !given(name, value),
                 });
-            let set = set.map(|(name, value)| (name.clone(), value.clone()));
+            let set = set.map(|(name, value)| (name.clone(), without_ids(value.clone())));
             set.chain(gone).collect::<BTreeMap<_, _>>()
         };
         let [properties, attributes] = [0, 1].map(differs);
@@ -203,23 +228,66 @@ fn told_by(
     Ok((!changes.is_empty()).then(|| sha256_hex(changes.join("\n").as_bytes())))
 }
 
-/// The ids of instances that Studio made are other ones in each session.
-fn without_ids(mut value: Value) -> Value {
-    if let Some(reference) = value
-        .as_object_mut()
-        .filter(|value| value.get("_type").is_some_and(|kind| kind == "Ref"))
-    {
-        reference.retain(|key, _| key == "pathSegments");
+/// The id of the camera of Studio's view in `store`, whose instances
+/// `document` has.
+fn camera_of_view<'a>(
+    store: &SnapshotEntry,
+    document: &'a SettingsBytecode,
+) -> Result<Option<&'a str>> {
+    let service = match store {
+        SnapshotEntry::File(store) if reads_in_blocks(store) => {
+            decode_rows_with_structure(store, &document.instances, &[0])?.pop()
+        }
+        _ => document.instances.first().cloned(),
+    };
+    Ok(service
+        .and_then(|service| target(service.properties.get("CurrentCamera")?, document))
+        .map(|camera| camera.settings_id.as_str()))
+}
+
+/// The instance of `store` that a reference in it leads to.
+fn target<'a>(
+    reference: &Value,
+    store: &'a SettingsBytecode,
+) -> Option<&'a SettingsBytecodeInstance> {
+    let row = reference["instanceIndex"].as_u64()?.checked_sub(1)?;
+    store.instances.get(row as usize)
+}
+
+/// A value of `store`, where it is a reference with the id and the name of the
+/// instance that it leads to, or else its path.
+fn with_target(mut value: Value, store: &SettingsBytecode) -> Value {
+    if value["_type"] == "Ref" {
+        let target = target(&value, store);
+        let reference = value.as_object_mut().expect("A reference is an object");
+        reference.retain(|key, _| key == "pathSegments" && target.is_none());
+        if let Some(target) = target {
+            reference.insert(TARGET_ID.into(), json!(target.settings_id));
+            reference.insert("name".into(), json!(target.name));
+        }
     }
     value
 }
 
-fn is_told_by_files(
+const TARGET_ID: &str = "targetId";
+
+/// The ids of instances that Studio made are other ones in each session.
+fn without_ids(mut value: Value) -> Value {
+    if let Some(value) = value.as_object_mut() {
+        value.remove(TARGET_ID);
+    }
+    value
+}
+
+/// The ids of the instances of a store that stand there without one of the
+/// files' store: the scripts that have files, the folders they stand in and
+/// what Studio makes itself.
+fn told_by_files(
     document: &SettingsBytecode,
-    store: &Path,
+    path: &Path,
     has_file: impl Fn(&PathBuf) -> bool,
-) -> Result<bool> {
-    let files = source_paths_by_settings_index(document, store)?;
+) -> Result<HashSet<String>> {
+    let files = source_paths_by_settings_index(document, path)?;
     let scripts = (files.iter().enumerate())
         .filter(|(_, file)| file.as_ref().is_some_and(&has_file))
         .map(|(row, _)| row);
@@ -231,11 +299,10 @@ fn is_told_by_files(
             row = above.filter(|above| document.instances[*above].class_name == "Folder");
         }
     }
-    Ok(
-        (document.instances.iter().enumerate()).all(|(row, instance)| {
-            (told.contains(&row) || is_native_container(document, row)) && is_as_new(instance)
-        }),
-    )
+    Ok((document.instances.iter().enumerate())
+        .filter(|(row, _)| told.contains(row) || is_native_container(document, *row))
+        .map(|(_, instance)| instance.settings_id.clone())
+        .collect())
 }
 
 /// Whether the open place is a file Renium made that nobody saved since, and
@@ -271,6 +338,7 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
     };
     let size = json!({ "_type": "Vector3", "x": 1.0, "y": 2.0, "z": 3.0 });
     let link = |id: &str| json!({ "_type": "Ref", "settingsId": id, "pathSegments": ["Workspace", "Gone"] });
+    let to = |id: &str| json!({ "_type": "Ref", "settingsId": id });
     for (class, files, studio, differs) in [
         (
             "Folder",
@@ -301,6 +369,18 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             "ObjectValue",
             json!({}),
             json!({ "Value": link("a") }),
+            true,
+        ),
+        (
+            "ObjectValue",
+            json!({ "Value": to("held") }),
+            json!({ "Value": to("held") }),
+            false,
+        ),
+        (
+            "ObjectValue",
+            json!({ "Value": to("held") }),
+            json!({ "Value": to("root") }),
             true,
         ),
     ] {
@@ -339,8 +419,93 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
         });
         assert_eq!(told.unwrap().is_none(), has_file);
     }
-    let [one, other] = ["a", "b"].map(|id| without_ids(link(id)));
-    assert_eq!(one, other);
+    // A place that was just opened, beside files that lack its stores or have
+    // them without what Studio makes itself.
+    let place = |service: &str, properties: Value, below: &[(&str, Value)]| {
+        let mut root =
+            SettingsBytecodeInstance::new("1".into(), service.into(), service.into(), None);
+        root.properties = properties.as_object().unwrap().clone();
+        let below = below.iter().map(|(class, properties)| {
+            let name = class.to_string();
+            let mut row = SettingsBytecodeInstance::new(name.clone(), name.clone(), name, Some(0));
+            row.properties = properties.as_object().unwrap().clone();
+            row
+        });
+        let instances = std::iter::once(root).chain(below).collect();
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances,
+        };
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
+    };
+    let item = |name: &str| json!({ "_type": "EnumItem", "name": name });
+    let current = json!({ "_type": "Ref", "instanceIndex": 2 });
+    let camera = json!({ "OrthographicSize": 35.0, "FieldOfView": 40.0 });
+    let speed = json!({ "_type": "Vector3", "x": 0.0, "y": 0.0, "z": 0.0 });
+    let terrain = json!({ "AssemblyLinearVelocity": speed });
+    for (service, values, below, other) in [
+        (
+            "Lighting",
+            json!({ "Brightness": 1, "PrioritizeLightingQuality": true, "ClockTime": 14 }),
+            vec![],
+            json!({ "Brightness": 3 }),
+        ),
+        (
+            "VRService",
+            json!({ "GuiInputUserCFrame": item("Head"), "LaserPointer": item("Pointer") }),
+            vec![],
+            json!({ "AvatarGestures": true }),
+        ),
+        (
+            "TextChatService",
+            json!({ "ChatVersion": item("TextChatService") }),
+            vec![("ChatWindowConfiguration", json!({}))],
+            json!({ "CreateDefaultCommands": false }),
+        ),
+        (
+            "StarterPlayer",
+            json!({ "CharacterWalkSpeed": 16 }),
+            vec![
+                ("StarterPlayerScripts", json!({})),
+                ("ModuleScript", json!({ "ScriptGuid": "{5be4}" })),
+            ],
+            json!({ "CharacterWalkSpeed": 20 }),
+        ),
+        (
+            "Workspace",
+            json!({ "Gravity": 196.2, "CurrentCamera": current }),
+            vec![("Camera", camera), ("Terrain", terrain)],
+            json!({ "Gravity": 100 }),
+        ),
+    ] {
+        let path = PathBuf::from(format!("src/{service}/__roblox_sync_settings.renium"));
+        let told = |files, studio: &SnapshotEntry| {
+            let file = Path::new("src/StarterPlayer/ModuleScript.luau");
+            told_by(&path, [files, Some(studio)], |path| path == file).unwrap()
+        };
+        let alone = place(service, json!({}), &[]);
+        let opened = place(service, values, &below);
+        let changed = place(service, other, &below);
+        let more = place(service, json!({}), &[("Folder", json!({}))]);
+        for files in [None, Some(&alone)] {
+            assert_eq!(told(files, &opened), None, "{service}");
+            assert!(told(files, &changed).is_some(), "{service}");
+            assert!(told(files, &more).is_some(), "{service}");
+        }
+    }
+    let [one, other] = ["a", "b"].map(|id| {
+        let target = SettingsBytecodeInstance::new(id.into(), "Lamp".into(), "Part".into(), None);
+        let store = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![target],
+        };
+        let path = with_target(link(id), &store);
+        let inside = json!({ "_type": "Ref", "instanceIndex": 1 });
+        [path, with_target(inside, &store)]
+    });
+    assert_eq!(one[0], other[0]);
+    assert_ne!(one[1], other[1]);
+    assert_eq!(one.map(without_ids), other.map(without_ids));
     // A push or a pull of one service leaves what was told of the others.
     let folder = crate::tests::support::temp_dir("told-changes");
     let state = folder.join("pair.pull.rmp");

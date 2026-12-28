@@ -1639,7 +1639,6 @@ mod tests {
         let files = published_files(&root);
         assert_eq!(files["Game.rbxl"], (10, 22));
         assert_eq!(files["Test.rbxl"], (11, 21));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1692,6 +1691,5 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("publish-")
         }));
-        fs::remove_dir_all(root).unwrap();
     }
 }

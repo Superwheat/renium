@@ -10,11 +10,13 @@
 //! `crate::tests::support::run_seeds` names the variables that run more
 //! seeds or replay one.
 
-use super::instance_pull::TAKEN_WITH;
-use super::structure_pull::{CapturedRows, PushedStore, StructurePull, StructureRoot};
+use super::instance_pull::{TAKEN_WITH, in_a_store};
+use super::structure_pull::{
+    CapturedRows, PushedStore, StructurePull, StructureRoot, plans_of, settled, stores_touched,
+};
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
-use crate::settings::bytecode::visit_reference_objects_mut;
+use crate::settings::bytecode::{for_each_reference, visit_reference_objects_mut};
 use crate::tests::support::{SimRng as Rng, run_seeds, run_seeds_and, settings_instance};
 
 mod syncs;
@@ -45,7 +47,7 @@ pub(super) struct Tree {
 }
 
 impl Tree {
-    fn children(&self, id: &str) -> Vec<String> {
+    pub(super) fn children(&self, id: &str) -> Vec<String> {
         self.nodes
             .iter()
             .filter(|(_, node)| node.parent.as_deref() == Some(id))
@@ -1797,7 +1799,7 @@ fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const STRUCTURE_OUTCOMES: [&str; 13] = [
+const STRUCTURE_OUTCOMES: [&str; 17] = [
     "a pull of what came, left or moved wrote",
     "a pull of what came, left or moved wrote in several services",
     "a pull wrote instances that came",
@@ -1811,10 +1813,14 @@ const STRUCTURE_OUTCOMES: [&str; 13] = [
     "a pull of what came, left or moved wrote the text of a script",
     "a pull of what came, left or moved wrote one read by itself",
     "a pull of what came, left or moved took the script files of a push",
+    "a pull of what came, left or moved wrote the store of a mapped folder",
+    "a pull of what came, left or moved wrote two stores of a service",
+    "a pull wrote the store of a mapped folder that a push changed the instances of",
+    "a pull wrote a store of a mapped service over a pushed value",
 ];
 
-static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 13] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 13];
+static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 17] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 17];
 
 fn structure_outcome(index: usize) {
     STRUCTURE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2449,6 +2455,8 @@ fn scoped_pull_step(
         .map_err(|error| format!("{error:#}"))?;
     let mut base = held.project.clone();
     base.exchange(&mut then);
+    let mut before = held.project.clone();
+    before.exchange(&mut pulled.files.clone());
     let current = held.project.clone();
     if held.version == studio.version() {
         log.push("pull answered unchanged".into());
@@ -2565,7 +2573,7 @@ fn scoped_pull_step(
     log.push(format!("  premise: {premise:?}"));
     let since = (studio.version() != proof).then(|| ProofScope::parse(&studio.answer_since(proof)));
     let as_pulled = (scope.iter())
-        .filter(|service| !sent.stores.contains_key(*service))
+        .filter(|service| !sent.stores.contains_key(&stores[*service]))
         .cloned()
         .collect();
     let (aligned, kept) = aligned_stores(&base, (&as_pulled, &stores), rng);
@@ -2650,7 +2658,7 @@ fn scoped_pull_step(
     }
     let identified = (with_unique_ids(&aligned)?, with_unique_ids(&whole)?);
     let sent = Sent {
-        stores: stores_pushed(&sent.stores, (&held.project, &base), &stores)?,
+        stores: stores_pushed(&sent.stores, (&held.project, &base))?,
         ..sent
     };
     for for_files in [true, false] {
@@ -2700,6 +2708,21 @@ fn scoped_pull_step(
             if beside {
                 structure_outcome(7);
             }
+        }
+        let projects = [&before, &held.project, &identified.1];
+        let told = |service: &&String| matches!(moved.touched.get(*service), Some(Some(_)));
+        for target in mappable(&projects, stores.keys().filter(told)) {
+            let reached = mapped_pull(
+                projects,
+                (&moved, &stores),
+                studio,
+                (since.as_ref(), for_files, premise),
+                &target,
+            )?;
+            log.push(format!(
+                "  the same with {target:?} mapped, for the files: {for_files}, reached {reached:?}"
+            ));
+            reached.into_iter().for_each(structure_outcome);
         }
     }
     if premise == ScopedPremise::False {
@@ -2765,7 +2788,7 @@ fn instance_pull(
     for (service, entries) in touched {
         let entries = entries.as_deref().unwrap_or_default();
         if (entries.iter()).any(|entry| entry.kind != "values" || entry.fields.is_none())
-            || sent.stores.contains_key(service)
+            || sent.stores.contains_key(&stores[service])
         {
             let reason = "not every touched instance is values Studio named";
             return Err(Refused::of(service, reason));
@@ -2804,7 +2827,7 @@ fn instance_pull(
         let store = stores[service].as_path();
         let captured = captured_from(whole, store, &plan.roots)?;
         let texts = plan.scripts().map(|(_, script)| text(&script)).collect();
-        let values = sent.values.get(service).unwrap_or(&none);
+        let values = sent.values.get(store).unwrap_or(&none);
         let files = plan
             .files((held, store), (&captured, texts), (values, &mut read))
             .map_err(|reason| Refused::of(service, reason))?;
@@ -2845,14 +2868,12 @@ fn with_unique_ids(project: &ProjectSnapshot) -> Result<ProjectSnapshot, String>
 /// The stores `pushed` of `files` as pushes leave them, whose new instances
 /// have no UniqueId yet; `base` is what the last pull left.
 fn stores_pushed(
-    pushed: &BTreeMap<String, FileBytes>,
+    pushed: &BTreeMap<PathBuf, FileBytes>,
     (files, base): (&ProjectSnapshot, &ProjectSnapshot),
-    stores: &BTreeMap<String, PathBuf>,
-) -> Result<BTreeMap<String, FileBytes>, String> {
+) -> Result<BTreeMap<PathBuf, FileBytes>, String> {
     let files = with_unique_ids(files)?;
     (pushed.keys())
-        .map(|service| {
-            let path = &stores[service];
+        .map(|path| {
             let Some(SnapshotEntry::File(bytes)) = files.entries.get(path) else {
                 return Err("a pushed store is gone".into());
             };
@@ -2864,7 +2885,7 @@ fn stores_pushed(
                 }
             }
             let now = encode_settings_bytecode(&now).unwrap();
-            Ok((service.clone(), now.into()))
+            Ok((path.clone(), now.into()))
         })
         .collect()
 }
@@ -2901,7 +2922,7 @@ fn structure_pull(
     since: Option<&ProofScope>,
     for_files: bool,
 ) -> Result<(TouchedStores, Vec<usize>), Refused> {
-    let known = |numbers: &[u64]| {
+    let known = |_: &str, numbers: &[u64]| {
         let of = |number: &u64| {
             (changes.iter().map(|(tree, _)| tree).chain([tree]))
                 .flat_map(|tree| tree.nodes.keys())
@@ -2911,72 +2932,59 @@ fn structure_pull(
         };
         numbers.iter().map(of).collect::<Vec<_>>()
     };
-    let (mut plans, mut pushes) = (Vec::new(), Vec::new());
-    for (service, entries) in touched {
-        let entries = entries.as_deref().unwrap_or_default();
-        let Some(SnapshotEntry::File(bytes)) = held.entries.get(&stores[service]) else {
-            return Err(Refused::of(service, "the baseline holds no store of it"));
-        };
-        let plan = StructurePull::plan(service, bytes, entries, &known)
-            .map_err(|reason| Refused::of(service, reason))?;
-        let pushed = (sent.stores.get(service))
-            .map(|files| PushedStore::of(bytes, files).map_err(|error| format!("{error:#}")))
-            .transpose()?;
-        if let Some(None) = pushed {
-            return Err(Refused::of(service, "a push changed what no id tells"));
-        }
-        pushes.push(pushed.flatten());
-        plans.push(plan);
-    }
-    if since.is_some_and(|since| !StructurePull::all_hold(&mut plans, since)) {
+    let of_stores = stores_touched((held, sent), touched, &known)?;
+    let mut plans = plans_of(&of_stores, &known)?;
+    let moved = plans.iter_mut().map(|(_, plan)| plan);
+    if since.is_some_and(|since| !StructurePull::all_hold(moved, since)) {
         return Err("Studio moved outside the captured instances".into());
     }
     let mut taken = TouchedStores::none(BTreeSet::new());
     if since.is_some() {
         taken.premise = ScopedPremise::Inside;
     }
-    let mut reached = BTreeSet::new();
-    for (plan, pushed) in plans.iter_mut().zip(&pushes) {
-        let service = plan.service.to_string();
-        let mut captured = captured_rows(whole, &stores[&service], &plan.roots)?;
-        captured.alone = copies_from(whole, &stores[&service], &plan.alone)?;
+    let unread = |error: anyhow::Error| format!("{error:#}");
+    let (mut read, mut captured, mut copies) = (Vec::new(), HashMap::new(), Vec::new());
+    for ((_, store, bytes, _), (_, plan)) in of_stores.iter().zip(&plans) {
+        let pushed = sent.stores.get(*store);
+        let pushed = pushed
+            .map(|files| PushedStore::of(bytes, files))
+            .transpose();
+        read.push((plan.references().map_err(unread)?, pushed.map_err(unread)?));
+        copies.extend(copies_from(whole, &stores[plan.service], &plan.alone)?);
+    }
+    for service in touched.keys() {
+        let of_service = plans.iter().filter(|(_, plan)| plan.service == service);
+        let roots = of_service.clone().flat_map(|(_, plan)| &plan.roots);
+        let mut rows = captured_rows(whole, &stores[service], &roots.collect::<Vec<_>>())?;
         // A capture names what a push made otherwise than the files.
-        let made = (sent.stores.get(&service))
-            .map(|files| made_in(files, &held.entries[&stores[&service]]))
-            .transpose()?
-            .unwrap_or_default();
-        for (.., row) in &mut captured.rows {
+        let mut made = BTreeSet::new();
+        for (store, _) in of_service {
+            if let Some(files) = sent.stores.get(*store) {
+                made.append(&mut made_in(files, &held.entries[*store])?);
+            }
+        }
+        for (.., row) in &mut rows.rows {
             if made.contains(&row.settings_id) {
                 row.settings_id.insert_str(0, "captured:");
             }
         }
-        let references = plan.references().map_err(|error| format!("{error:#}"))?;
-        let store = stores[&service].as_path();
-        let (files, changes) = plan
-            .files(
-                (held, store),
-                captured,
-                &known,
-                (&references, sent, for_files),
-                pushed.as_ref(),
-            )
-            .map_err(|reason| Refused::of(&service, reason))?;
-        let changes = StructuralChanges::from([(service.clone(), changes)]);
-        let mut referring =
-            referring_services_for_changes(held, &changes).map_err(|error| format!("{error:#}"))?;
-        taken.whole.append(&mut referring);
-        if files.iter().any(|file| is_source_path(&file.path)) {
-            reached.insert(10);
-        }
-        let now = files
-            .iter()
-            .find(|file| file.path == store)
-            .map(|file| file.now.clone());
-        taken.stores.extend(files);
-        let Some(now) = now else {
+        captured.insert(service.clone(), rows);
+    }
+    let of_files = (held, sent, for_files);
+    let (files, referring) =
+        settled((&mut plans, (captured, copies), read), of_files, &known).map_err(unread)??;
+    taken.whole = referring;
+    let mut reached = BTreeSet::new();
+    if files.iter().any(|file| is_source_path(&file.path)) {
+        reached.insert(10);
+    }
+    let mut written = BTreeMap::<_, usize>::new();
+    for (store, plan) in &plans {
+        let Some(file) = files.iter().find(|file| file.path == *store) else {
             continue;
         };
-        let entries = touched[&service].iter().flatten();
+        *written.entry(plan.service).or_default() += 1;
+        let entries = touched[plan.service].iter().flatten();
         for entry in entries.filter(|entry| !entry.debug_ids.is_empty() || entry.kind == "left") {
             match entry.kind.as_str() {
                 "came" => reached.insert(2),
@@ -2988,27 +2996,187 @@ fn structure_pull(
         if !plan.alone.is_empty() {
             reached.insert(11);
         }
-        if sent.values.contains_key(&service) {
-            reached.insert(6);
+        let is_mapped = stores[plan.service] != *store;
+        if is_mapped {
+            reached.insert(13);
         }
-        if sent.scripts.contains_key(&service) {
+        if sent.values.contains_key(*store) {
+            reached.insert(if stores_of(held, plan.service) > 1 {
+                16
+            } else {
+                6
+            });
+        }
+        if sent.scripts.contains_key(plan.service) {
             reached.insert(12);
         }
-        if let Some(files) = sent.stores.get(&service) {
-            reached.insert(if *files == now { 9 } else { 8 });
+        if let Some(files) = sent.stores.get(*store) {
+            reached.insert(if *files == file.now { 9 } else { 8 });
+            if is_mapped {
+                reached.insert(15);
+            }
         }
     }
-    if plans.len() > 1 && reached.contains(&0) {
+    if plans.len() > 1 && written.len() > 1 {
         reached.insert(1);
     }
+    if written.values().any(|stores| *stores > 1) {
+        reached.insert(14);
+    }
+    taken.stores = files;
     Ok((taken, reached.into_iter().collect()))
+}
+
+fn stores_of(project: &ProjectSnapshot, service: &str) -> usize {
+    let stores = project
+        .entries
+        .keys()
+        .filter_map(|path| service_of_store(path));
+    stores.filter(|of| of == service).count()
+}
+
+/// `project` with the folder at `target` in a store of its own at `mapped`,
+/// beside the one of its service at `store`.
+fn with_mapped(
+    project: &ProjectSnapshot,
+    (target, mapped): (&[String], &Path),
+    store: &Path,
+) -> Result<ProjectSnapshot, String> {
+    let unread = |error: anyhow::Error| format!("{error:#}");
+    let document = settings_document(project.entries.get(store)).map_err(unread)?;
+    let parts = crate::project::config::parts_of_mapped(document, target).map_err(unread)?;
+    let mut project = project.clone();
+    for (path, part) in [store, mapped].into_iter().zip(&parts) {
+        let bytes = encode_settings_bytecode(part).unwrap();
+        (project.entries).insert(path.to_path_buf(), SnapshotEntry::file(bytes));
+    }
+    Ok(project)
+}
+
+/// The folders right below one of `services` that a project may map: each
+/// stands alone by its name in all of `projects` and holds no script, whose
+/// file would stand elsewhere.
+fn mappable<'s>(
+    projects: &[&ProjectSnapshot],
+    services: impl Iterator<Item = &'s String>,
+) -> Vec<Vec<String>> {
+    let trees = (projects.iter()).map(|project| Tree::read(project).ok());
+    let Some(trees) = trees.collect::<Option<Vec<_>>>() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for service in services {
+        let roots = |tree: &Tree| {
+            let root =
+                |(_, node): &(&String, &Node)| node.parent.is_none() && node.name == *service;
+            tree.nodes.iter().find(root).map(|(id, _)| id.clone())
+        };
+        let Some(root) = roots(&trees[0]) else {
+            continue;
+        };
+        for id in trees[0].children(&root) {
+            let stands = |tree: &Tree| {
+                let node = tree.nodes.get(&id)?;
+                let beside = tree.children(&root);
+                let named = beside
+                    .iter()
+                    .filter(|beside| tree.nodes[*beside].name == node.name);
+                (node.class == "Folder"
+                    && node.parent.as_ref() == Some(&root)
+                    && named.count() == 1
+                    && (tree.subtree(&id).iter()).all(|id| tree.nodes[id].source.is_none()))
+                .then(|| node.name.clone())
+            };
+            let names = trees.iter().map(stands).collect::<Option<BTreeSet<_>>>();
+            if let Some([name]) = names.map(Vec::from_iter).as_deref() {
+                found.push(vec![service.clone(), name.clone()]);
+            }
+        }
+    }
+    found
+}
+
+/// `structure_pull` where the project maps the folder at `target`, from the
+/// files `before` the pushes since the last pull and the `files` now to what a
+/// `whole` pull writes: what it reached.
+fn mapped_pull(
+    [before, files, whole]: [&ProjectSnapshot; 3],
+    (moved, stores): (&StudioMoved, &BTreeMap<String, PathBuf>),
+    studio: (&[(Tree, Laid)], &Tree),
+    (since, for_files, premise): (Option<&ProofScope>, bool, ScopedPremise),
+    target: &[String],
+) -> Result<Vec<usize>, String> {
+    let unread = |error: anyhow::Error| format!("{error:#}");
+    let store = &stores[&target[0]];
+    let mapped = PathBuf::from(format!("instances/{}.renium", target.join("/")));
+    let split = |project| with_mapped(project, (target, &mapped), store);
+    let (before, mut held, captured) = (split(before)?, split(files)?, split(whole)?);
+    let then = (before.unlike(&held))
+        .map(|path| (path.clone(), before.entries.get(path).cloned()))
+        .collect::<HeldEntries>();
+    let service_of = |path: &Path| {
+        (SCOPED_SERVICES.iter())
+            .find(|service| path.starts_with(Path::new("src").join(service)))
+            .map(|service| service.to_string())
+    };
+    let mut as_left = HeldEntries::new();
+    let sent = Sent::since(&then, &held, &mut as_left, service_of).map_err(unread)?;
+    let files = held.clone();
+    held.exchange(&mut as_left);
+    let sent = Sent {
+        stores: stores_pushed(&sent.stores, (&files, &held))?,
+        ..sent
+    };
+    let held = with_unique_ids(&held)?;
+    let nodes = [&target[..1], target].map(|target| (target.to_vec(), Default::default()));
+    let mut moved = moved.clone();
+    let of_service = moved.touched.get_mut(&target[0]).unwrap();
+    *of_service =
+        (of_service.take()).filter(|entries| entries.iter().all(|entry| in_a_store(entry, &nodes)));
+    for service in sent.files.iter().filter_map(|path| service_of(path)) {
+        moved.touched.insert(service, None);
+    }
+    let moved = moved.referred_in(&held).map_err(unread)?;
+    let mut reached = Vec::new();
+    let taken = taken_in_parts((&held, &sent), &moved, |touched| {
+        let whole = (studio, whole);
+        let taken = structure_pull((&held, &sent), (touched, stores), whole, since, for_files);
+        Ok(taken.map(|(taken, now)| {
+            reached = now;
+            taken
+        }))
+    });
+    let taken = taken.map_err(unread)?;
+    if !taken.whole.is_empty() && premise == ScopedPremise::False {
+        return Ok(Vec::new());
+    }
+    let wrote = !taken.stores.is_empty();
+    let mut project = held;
+    for store in taken.stores {
+        (project.entries).insert(store.path, SnapshotEntry::File(store.now));
+    }
+    let is_whole = |path: &Path| {
+        let service = service_of_store(path).or_else(|| service_of(path));
+        service.is_some_and(|service| taken.whole.contains(&service))
+    };
+    (project.entries).retain(|path, _| !is_whole(path));
+    let in_whole = captured.entries.iter().filter(|(path, _)| is_whole(path));
+    let in_whole = in_whole.map(|(path, entry)| (path.clone(), entry.clone()));
+    project.entries.extend(in_whole.collect::<Vec<_>>());
+    let difference = Tree::read(&project)?.difference(&Tree::read(&captured)?);
+    if difference.is_some() {
+        return Err(format!(
+            "a pull with {target:?} mapped, for the files: {for_files}, wrote other files than a whole pull: {difference:?}"
+        ));
+    }
+    Ok(if wrote { reached } else { Vec::new() })
 }
 
 /// What the plugin exports of `roots` where Studio is as `whole` holds it.
 fn captured_rows(
     whole: &ProjectSnapshot,
     store: &Path,
-    roots: &[StructureRoot<'_>],
+    roots: &[&StructureRoot<'_>],
 ) -> Result<CapturedRows, String> {
     let Some(SnapshotEntry::File(bytes)) = whole.entries.get(store) else {
         return Err("a touched instance is gone".into());
@@ -3036,9 +3204,16 @@ fn captured_rows(
     for (at, (row, _)) in taken.iter().enumerate() {
         places[*row] = Some(at + 1);
     }
-    let others = (0..held.len())
-        .filter(|row| places[*row].is_none())
-        .collect::<Vec<_>>();
+    let mut others = BTreeSet::new();
+    for (row, _) in &taken {
+        for value in held[*row].properties.values() {
+            for_each_reference(value, &mut |reference| {
+                let at = reference.get("instanceIndex").and_then(Value::as_u64);
+                others.extend(at.map(|at| at as usize - 1));
+            });
+        }
+    }
+    others.retain(|row| places[*row].is_none());
     for (at, row) in others.iter().enumerate() {
         places[*row] = Some(taken.len() + 1 + at);
     }
@@ -3310,7 +3485,7 @@ fn seeded_baselines_answer_as_captures_do() {
             "no seed reached: {what}"
         );
     }
-    run_seeds_and(160, &[566, 639], run_scoped_pull_seed);
+    run_seeds_and(160, &[374, 566, 639], run_scoped_pull_seed);
     for (count, what) in (SCOPED_COUNTS.iter().zip(SCOPED_OUTCOMES))
         .chain(INSTANCE_COUNTS.iter().zip(INSTANCE_OUTCOMES))
         .chain(STRUCTURE_COUNTS.iter().zip(STRUCTURE_OUTCOMES))

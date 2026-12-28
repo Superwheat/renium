@@ -887,14 +887,9 @@ impl EditorChangeSet {
         let held = at.map(|at| self.settings_writes.swap_remove(at));
         let written = held.is_some();
         let (expected_hash, mut document, mut rows) = match held {
-            Some(EditorSettingsWrite {
-                expected_hash,
-                document,
-                encoded: None,
-                ..
-            }) => (expected_hash, document, None),
+            Some(write) if !write.is_partial => (write.expected_hash, write.document, None),
             Some(write) => {
-                let (document, rows) = decode_for_property_edit(&write.store_bytes()?)?;
+                let (document, rows) = decode_for_property_edit(write.store_bytes()?)?;
                 (write.expected_hash, document.into(), Some(rows))
             }
             None => {
@@ -911,10 +906,9 @@ impl EditorChangeSet {
         if written || changed {
             let encoded = rows.map(|rows| rows.encode(edited)).transpose()?;
             self.settings_writes.push(EditorSettingsWrite {
-                path,
-                expected_hash,
-                document,
-                encoded,
+                is_partial: encoded.is_some(),
+                bytes: encoded.map_or_else(OnceLock::new, OnceLock::from),
+                ..EditorSettingsWrite::whole(path, expected_hash, document)
             });
         }
         Ok(())
@@ -1562,21 +1556,38 @@ pub(crate) struct EditorSettingsWrite {
     pub(crate) expected_hash: Option<[u8; 32]>,
     /// Shared with the collection that wrote it until one of them changes it.
     pub(crate) document: Arc<SettingsBytecode>,
-    /// The store as it is written, where the write changed values of a few
-    /// instances of the file: `document` then holds those instances whole
-    /// and every other one bare.
-    pub(crate) encoded: Option<Vec<u8>>,
+    /// Whether the write changed values of a few instances of the file:
+    /// `document` then holds those instances whole and every other one bare,
+    /// and `bytes` came with it.
+    is_partial: bool,
+    /// The store as it is written, once something asked for it.
+    bytes: OnceLock<Vec<u8>>,
 }
 
 impl EditorSettingsWrite {
+    /// Writes the whole `document` to `path`, which has the digest
+    /// `expected_hash` until then.
+    pub(crate) fn whole(
+        path: PathBuf,
+        expected_hash: Option<[u8; 32]>,
+        document: Arc<SettingsBytecode>,
+    ) -> Self {
+        Self {
+            path,
+            expected_hash,
+            document,
+            is_partial: false,
+            bytes: OnceLock::new(),
+        }
+    }
+
     /// The bytes of the store this write publishes.
-    pub(crate) fn store_bytes(&self) -> anyhow::Result<std::borrow::Cow<'_, [u8]>> {
-        Ok(match &self.encoded {
-            Some(bytes) => std::borrow::Cow::Borrowed(bytes),
-            None => std::borrow::Cow::Owned(crate::settings::bytecode::encode_settings_bytecode(
-                &self.document,
-            )?),
-        })
+    pub(crate) fn store_bytes(&self) -> anyhow::Result<&[u8]> {
+        if let Some(bytes) = self.bytes.get() {
+            return Ok(bytes);
+        }
+        let bytes = crate::settings::bytecode::encode_settings_bytecode(&self.document)?;
+        Ok(self.bytes.get_or_init(|| bytes))
     }
 }
 

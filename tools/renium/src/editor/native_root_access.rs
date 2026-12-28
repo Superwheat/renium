@@ -14,13 +14,13 @@ pub(super) fn studio(bridge: &BridgeServer) -> Result<(String, u32, String)> {
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit);
     #[cfg(test)]
     if TEST_ACCESS.with_borrow(Option::is_some) {
-        let runtime_id = info.map(|info| info.runtime_id).unwrap_or_default();
+        let runtime_id = info.map(|info| info.runtime_id.clone()).unwrap_or_default();
         return Ok((runtime_id, 0, "test".into()));
     }
     let info = info?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
     let title = serializer::target_name(pid, &info.place_name)?;
-    Ok((info.runtime_id, pid, title))
+    Ok((info.runtime_id.clone(), pid, title))
 }
 
 pub(super) enum Batch {

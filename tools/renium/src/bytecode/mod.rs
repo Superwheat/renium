@@ -6499,7 +6499,6 @@ mod case_move_tests {
         fs::write(&from, "edited").unwrap();
         assert!(put_back(&from, &gone, true, b"original").is_err());
         assert_eq!(fs::read(&from).unwrap(), b"original");
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// A removal the disk takes for a written file, under a name no fold of
@@ -6525,7 +6524,6 @@ mod case_move_tests {
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "{}", to.display());
             fs::remove_file(&to).unwrap();
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 

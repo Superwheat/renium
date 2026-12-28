@@ -1800,11 +1800,12 @@ pub(crate) fn studio_title_for_bridge(_bridge: &BridgeServer, pid: u32) -> Resul
 pub(crate) fn studio_title_for_bridge(bridge: &BridgeServer, _pid: u32) -> Result<String> {
     Ok(bridge
         .cached_bridge_info_for_target(BridgeTarget::Edit)?
-        .place_name)
+        .place_name
+        .clone())
 }
 
 #[cfg(windows)]
-fn local_place_path_from_studio_title(title: &str) -> Option<PathBuf> {
+pub(crate) fn local_place_path_from_studio_title(title: &str) -> Option<PathBuf> {
     // An open script tab appends " - <Script>" to the document in the title;
     // the longest prefix that is an absolute place path is the document.
     crate::automation::context::studio_title_documents(title)
@@ -2012,7 +2013,8 @@ pub(crate) fn apply_protected_writes_offline(
 ) -> Result<Value> {
     let previous_runtime_id = bridge
         .cached_bridge_info_for_target(BridgeTarget::Edit)?
-        .runtime_id;
+        .runtime_id
+        .clone();
     let pid = studio_pid_for_bridge(bridge)?;
     let opener = renium::opener(Kind::of(pid))?;
     let original_path = protected_write_place_path(pid, rows)?;

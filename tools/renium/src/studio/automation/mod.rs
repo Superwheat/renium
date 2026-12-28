@@ -675,9 +675,18 @@ fn send_luau(
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
     }
+    let given = request["timeoutSeconds"].as_f64().unwrap_or_default();
     let limit = Some(Duration::from_secs_f64(limit));
-    let mut result =
-        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
+    let result =
+        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit);
+    if matches!(&result, Err(error) if is_response_timeout(error))
+        && target != BridgeTarget::Client
+        && !runs_on_server(bridge, target)
+        && let Ok(pid) = bridge.studio_pid_for_selector(target, player)
+    {
+        crate::studio::hang_box::end_chunk(pid, Duration::from_secs_f64(given));
+    }
+    let mut result = result?;
     frames::say_held(&mut result, player);
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);
@@ -2989,35 +2998,13 @@ pub(crate) fn studio_change_state_operation_command(
     }
     let has_preference = args.start.prefer.is_some();
     let details = args.start.details;
-    let settle_after_start = args
-        .start
-        .settle_wait_seconds
-        .filter(|seconds| operation == op::LIVE_START && *seconds > 0.0);
-    let parameters = live_operation_parameters(&args);
-    let mut result = daemon_result(
+    let result = daemon_result(
         operation,
         project,
-        parameters,
+        live_operation_parameters(&args),
         false,
         Some(&args.start.bridge),
     )?;
-    if let Some(seconds) = settle_after_start
-        && result.get("ok").and_then(Value::as_bool) != Some(false)
-    {
-        let status = LiveStartArgs {
-            settle_wait_seconds: Some(seconds),
-            ..LiveStartArgs::plain(args.start.bridge.clone(), details)
-        }
-        .into();
-        let settled = daemon_result(
-            op::LIVE_STATUS,
-            project,
-            live_operation_parameters(&status),
-            false,
-            Some(&args.start.bridge),
-        )?;
-        merge_settled_status(&mut result, settled);
-    }
     finish_studio_change_state_command(operation, has_preference, result, details)
 }
 
@@ -3063,23 +3050,6 @@ fn live_operation_parameters(args: &StudioChangeStateArgs) -> Value {
         "bridgeWaitSeconds": args.start.bridge.wait_seconds,
         "bridgePorts": args.start.bridge.ports,
     })
-}
-
-/// A `lon --wait` result carries the daemon status observed after the settle
-/// wait, and fails the way `lst --wait` does when the sync did not settle.
-fn merge_settled_status(result: &mut Value, settled: Value) {
-    let Some(target) = result.as_object_mut() else {
-        return;
-    };
-    if let Some(daemon) = settled.get("daemon") {
-        target.insert("daemon".to_string(), daemon.clone());
-    }
-    if settled.get("ok") == Some(&Value::Bool(false)) {
-        target.insert("ok".to_string(), Value::Bool(false));
-        if let Some(error) = settled.get("error") {
-            target.insert("error".to_string(), error.clone());
-        }
-    }
 }
 
 /// What a caller does with open conflicts.
@@ -3216,6 +3186,7 @@ pub(crate) fn studio_change_state_result(
     if !action_results.is_object() {
         bail!("--ack-action-results must be a JSON object");
     }
+    let claims = matches!(args.live_sync_lock, Some("acquire" | "takeOver"));
     let ask = |request: &Value| {
         let state = bridge.call_for_runtime_with_timeout(
             "getStudioChangeState",
@@ -3251,24 +3222,33 @@ pub(crate) fn studio_change_state_result(
         "waitSeconds": args.event_wait_seconds,
         "contextBound": args.context_bound,
         "compact": !details,
-        "liveSyncLock": args.no_start.then_some("inspect"),
+        "liveSyncLock": args.live_sync_lock,
+        "nativeTerrainRelay": claims,
     });
     let mut result = ask(&request)?;
     if result["nativeTrackingDeferred"] == true {
         crate::automation::reconcile::begin_live_relay(bridge, runtime_id, &services, &result);
+        let lock = result["liveSyncLock"].take();
         request["deferNativeTracking"] = json!(false);
+        request["liveSyncLock"] = Value::Null;
         result = ask(&request)?;
+        result["liveSyncLock"] = lock;
     }
+    let begun = claims.then(|| result.clone());
     if args.stop {
         let relay = crate::system::LockRecover::lock_recover(&bridge.live_attribute_relays)
             .remove(runtime_id);
         drop(relay);
     }
-    Ok(if details {
+    let mut status = if details {
         result
     } else {
         compact_live_status(result)
-    })
+    };
+    if let Some(begun) = begun {
+        status["begun"] = begun;
+    }
+    Ok(status)
 }
 
 pub(crate) fn normalize_live_status(mut value: Value) -> Value {
@@ -3620,7 +3600,7 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_play_clients(bridge: &BridgeServer, server_runtime_id: &str) -> Vec<Value> {
     let owner = bridge
-        .list_bridge_clients()
+        .clients_of(server_runtime_id)
         .into_iter()
         .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(server_runtime_id))
         .and_then(|entry| {
@@ -3869,7 +3849,7 @@ fn client_player_name(bridge: &BridgeServer, runtime_id: &str) -> Option<String>
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let name = bridge
-            .list_bridge_clients()
+            .clients_of(runtime_id)
             .into_iter()
             .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(runtime_id))
             .and_then(|entry| {
@@ -3952,7 +3932,7 @@ fn wait_for_server_to_drop(
 
 fn wait_for_channel_to_close(bridge: &BridgeServer, runtime_id: &str) -> bool {
     let deadline = Instant::now() + LEAVE_TIMEOUT;
-    while runtime_ids(&bridge.list_bridge_clients()).contains(runtime_id) {
+    while runtime_ids(&bridge.clients_of(runtime_id)).contains(runtime_id) {
         if Instant::now() >= deadline {
             return false;
         }
@@ -7757,7 +7737,7 @@ impl View {
 
 fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value> {
     bridge
-        .list_bridge_clients()
+        .clients_of(&launch.edit_runtime_id)
         .into_iter()
         .filter(|entry| {
             entry.get("launchNonce").and_then(Value::as_str) == Some(launch.nonce.as_str())
@@ -8344,40 +8324,16 @@ fn single_play_launch_nonce(clients: &[Value]) -> Option<String> {
 }
 
 fn studio_play_clients(bridge: &BridgeServer, edit_runtime_id: &str) -> Vec<Value> {
-    let clients = bridge.list_bridge_clients();
-    let same_process_runtime_ids = bridge
-        .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
-        .map(|edit_pid| {
-            clients
-                .iter()
-                .filter_map(|entry| {
-                    let role = entry.get("role").and_then(Value::as_str)?;
-                    let target = match role {
-                        BRIDGE_ROLE_PLAY_SERVER => BridgeTarget::Main,
-                        BRIDGE_ROLE_PLAY_CLIENT => BridgeTarget::Client,
-                        _ => return None,
-                    };
-                    let runtime_id = entry.get("runtimeId").and_then(Value::as_str)?;
-                    (bridge.studio_pid_for_runtime(target, runtime_id).ok() == Some(edit_pid))
-                        .then(|| runtime_id.to_string())
-                })
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-
+    let mut clients = bridge.clients_of(edit_runtime_id);
+    let edit_pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    clients.retain(|entry| {
+        matches!(
+            entry["role"].as_str(),
+            Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
+        ) && (entry["launchEditRuntimeId"] == edit_runtime_id
+            || edit_pid.as_ref().is_ok_and(|pid| entry["pid"] == *pid))
+    });
     clients
-        .into_iter()
-        .filter(|entry| {
-            matches!(
-                entry.get("role").and_then(Value::as_str),
-                Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
-            ) && (entry.get("launchEditRuntimeId").and_then(Value::as_str) == Some(edit_runtime_id)
-                || entry
-                    .get("runtimeId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|runtime_id| same_process_runtime_ids.contains(runtime_id)))
-        })
-        .collect()
 }
 
 fn play_status_is_running(status: &Value) -> bool {
@@ -8605,7 +8561,7 @@ fn request_play_runtimes_to_stop(
     if !players.is_empty() {
         crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
     }
-    let inventory = bridge.list_bridge_clients();
+    let inventory = bridge.clients_of(edit_runtime_id);
     // The runtimes are told at the same time, with a short wait: a runtime
     // that is already tearing down never answers, and the Edit window's own
     // stop call is what ends the session.
@@ -11289,7 +11245,6 @@ mod wait_condition_tests {
                 .contains("--plain")
         );
         crate::daemon::TEST_DAEMON.set(None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

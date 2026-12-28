@@ -694,7 +694,6 @@ mod tests {
 
         StoredSnapshot::clear(&root, key).unwrap();
         assert!(!pack_directory(&root, key).exists());
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn snapshot(entries: &[(&str, SnapshotEntry)]) -> ProjectSnapshot {
@@ -733,7 +732,6 @@ mod tests {
         fs::create_dir_all(blocked.parent().unwrap()).unwrap();
         fs::write(&blocked, b"").unwrap();
         assert!(stored.prune(&root, "blocked").is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -861,7 +859,6 @@ mod tests {
         fs::write(&pack, b"return").unwrap();
         let stored = StoredSnapshot::write(&root, "pair", &held).unwrap();
         assert!(stored.load(&root, "pair").unwrap() == held);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -909,7 +906,6 @@ mod tests {
         ] {
             assert!(!stored.matches(&other), "{what}");
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

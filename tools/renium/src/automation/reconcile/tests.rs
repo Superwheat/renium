@@ -850,12 +850,11 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                 }
                 let hash = existed.then(|| Sha256::digest(&bytes).into());
                 let writes = |document: &SettingsBytecode| EditorChangeSet {
-                    settings_writes: vec![EditorSettingsWrite {
-                        path: stage.join(relative),
-                        expected_hash: hash,
-                        document: document.clone().into(),
-                        encoded: None,
-                    }],
+                    settings_writes: vec![EditorSettingsWrite::whole(
+                        stage.join(relative),
+                        hash,
+                        document.clone().into(),
+                    )],
                     ..Default::default()
                 };
                 let mut changes = writes(&written);
@@ -884,7 +883,6 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
             }
         }
     }
-    fs::remove_dir_all(root).unwrap();
 }
 
 fn file_snapshot(entries: &[(&str, &[u8])]) -> ProjectSnapshot {
@@ -1344,7 +1342,6 @@ fn a_configuration_change_keeps_the_baseline_and_forces_a_full_capture() {
     assert!(record.studio_checkpoint.is_none());
     assert!(record.conflicts.is_empty());
     assert!(!record.resolution_required);
-    fs::remove_dir_all(root).unwrap();
 }
 
 fn workspace_store_snapshot(document: SettingsBytecode) -> ProjectSnapshot {

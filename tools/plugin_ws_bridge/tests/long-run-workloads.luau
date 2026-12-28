@@ -236,6 +236,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		BridgeMachines = moduleNamed("BridgeMachines"),
 		BridgeUnits = moduleNamed("BridgeUnits"),
 		BridgeRun = moduleNamed("BridgeRun"),
+		BridgeParallel = moduleNamed("BridgeParallel"),
 		BridgeNews = moduleNamed("BridgeNews"),
 	}
 	local values = {
@@ -243,6 +244,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		[parent.BridgeWatchdog] = watchdog,
 		[parent.BridgePlayNames] = modules.BridgePlayNames(),
 		[parent.BridgeRun] = bridgeRun(codec, { game = runGame }),
+		[parent.BridgeParallel] = { beginLongRun = function() return function() end end },
 		[parent.BridgeNews] = require("./bridge-news")(),
 	}
 	local environment = {

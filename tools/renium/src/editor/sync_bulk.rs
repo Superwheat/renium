@@ -40,6 +40,33 @@ pub(super) fn per_file() -> bool {
 pub(super) struct HistorySnapshot {
     copy: Option<Arc<Vec<u8>>>,
     touched: HashSet<String>,
+    /// Nothing reads its copies, which hold nothing then.
+    is_unread: bool,
+}
+
+/// The snapshots of a push's services.
+pub(super) struct HistorySnapshots {
+    services: HashMap<String, HistorySnapshot>,
+    is_unread: bool,
+}
+
+impl HistorySnapshots {
+    /// Those of a push whose history entries are `kept`.
+    pub(super) fn kept(kept: bool) -> Self {
+        Self {
+            services: HashMap::new(),
+            is_unread: !kept,
+        }
+    }
+
+    pub(super) fn of(&mut self, service: &str) -> &mut HistorySnapshot {
+        let is_unread = self.is_unread;
+        let snapshot = || HistorySnapshot {
+            is_unread,
+            ..Default::default()
+        };
+        (self.services.entry(service.to_string())).or_insert_with(snapshot)
+    }
 }
 
 impl HistorySnapshot {
@@ -50,6 +77,9 @@ impl HistorySnapshot {
         document: &SettingsBytecode,
         reached: impl IntoIterator<Item = &'a str>,
     ) -> Result<Arc<Vec<u8>>> {
+        if self.is_unread {
+            return Ok(Arc::clone(self.copy.get_or_insert_default()));
+        }
         if per_file() || reached.into_iter().any(|id| self.touched.contains(id)) {
             self.copy = None;
         }
@@ -649,7 +679,7 @@ pub(super) struct DeletedScriptRun<'a> {
     pub(super) seen_paths: &'a mut HashSet<String>,
     pub(super) changed_services: &'a mut EditorChangedServices,
     pub(super) retired_ids: &'a mut HashMap<String, HashSet<String>>,
-    pub(super) snapshots: &'a mut HashMap<String, HistorySnapshot>,
+    pub(super) snapshots: &'a mut HistorySnapshots,
     pub(super) changes: &'a mut EditorChangeSet,
 }
 
@@ -788,7 +818,7 @@ impl DeletedScriptRun<'_> {
         let service = self.service.to_string();
         let slot = self.documents.get_mut(&service).and_then(Option::as_mut);
         let document = Arc::make_mut(slot.context("The deleted scripts' store is not loaded")?);
-        let snapshot = self.snapshots.entry(service.clone()).or_default();
+        let snapshot = self.snapshots.of(&service);
         let reached =
             (run.iter()).filter_map(|script| script.target.as_ref()?.settings_id.as_deref());
         let before = snapshot.before_changing(document, reached)?;
@@ -1211,7 +1241,6 @@ mod tests {
             let sent = sent.map(|change| change.settings_id.as_deref());
             assert_eq!(sent.collect::<Vec<_>>(), [Some("editor:t4")]);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn with_reference(

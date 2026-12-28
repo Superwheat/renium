@@ -1,6 +1,6 @@
 // This program plays Studio: its own calls are led to the rules for panels, and
 // what goes through them stays as it was.
-#include "../renium_panels_macos.h"
+#include "../renium_settings_wait.h"
 
 #include <sys/socket.h>
 
@@ -86,6 +86,15 @@ STUDIO void studioWorks(Game* game)
 
 STUDIO bool studioEnds(Game* game) { return studioEnd(game) == game; }
 
+STUDIO void studioWaits(int* waits) { ++*waits; }
+
+STUDIO int studioLetsPlayerIn()
+{
+    int waits = 0;
+    studioWaits(&waits);
+    return waits;
+}
+
 static void write(const Program& studio)
 {
     const std::pair<const char*, std::uintptr_t> functions[] = {
@@ -95,6 +104,7 @@ static void write(const Program& studio)
         {"batch", reinterpret_cast<std::uintptr_t>(studioBatch)},
         {"allows", reinterpret_cast<std::uintptr_t>(studioAllows)},
         {"end", reinterpret_cast<std::uintptr_t>(studioEnd)},
+        {"settings", reinterpret_cast<std::uintptr_t>(studioWaits)},
     };
     std::filesystem::create_directories(placesFile(studio).parent_path());
     std::ofstream file(placesFile(studio));
@@ -114,13 +124,15 @@ int main()
     char home[] = "/tmp/renium-panels-XXXXXX";
     check(mkdtemp(home), "no folder for the test");
     setenv("HOME", home, 1);
-    const auto studio = program();
+    const auto studio = program(sizeof(Jump));
     check(studio.id.size() == 32 && !studio.rooms.empty(), "a program is not read as it is");
-    check(!install(), "a Studio is changed before anybody knows where");
+    check(!install() && !renium_settings_wait::install() && studioLetsPlayerIn() == 1,
+        "a Studio is changed before anybody knows where");
     write(studio);
     setenv(kHeld, "1", 1);
     start("EditFile");
     check(install() && !isHeld() && !getenv(kHeld), "only the windows of a test lack panels");
+    check(renium_settings_wait::install() && studioLetsPlayerIn() == 0, "a test waits for the settings of the account");
 
     const std::vector<Panel> files = {panel(0, "DeviceEmulator.rbxm"), panel(1, "AssetQualityValidation_25302.rbxm"),
         panel(1, "Ribbon.rbxm"), panel(3, "Ribbon.rbxm"), panel(0, "Off.rbxm")};

@@ -267,48 +267,43 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
     })
 }
 
-fn live_sync_lock(
-    bridge: &BridgeServer,
-    runtime_id: &str,
-    action: &str,
-    limit: Option<Duration>,
-) -> Result<Value> {
+/// Claims Live Sync of the Edit window's place for this session where Studio
+/// is tracked already: what Studio answers a start that claims it.
+pub(crate) fn claim_live_sync(bridge: &BridgeServer, runtime_id: &str) -> Result<Value> {
     let result = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
-        json!({ "compact": true, "start": false, "liveSyncLock": action }),
+        json!({
+            "compact": true,
+            "start": false,
+            "liveSyncLock": "acquire",
+            "nativeTerrainRelay": true,
+        }),
         BridgeTarget::Edit,
         runtime_id,
-        limit,
+        None,
     )?;
     ensure_plugin_api_ok(&result)?;
-    Ok(result["liveSyncLock"].clone())
+    Ok(result)
 }
 
-/// Claims Live Sync of the Edit window's place for this session before it
-/// starts. In a Team Create place a collaborator's Renium that runs Live
-/// Sync keeps it unless `take_over` ends theirs. Answers with the
-/// collaborators connected through a Renium older than 0.7.1, which cannot
-/// say whether its Live Sync runs.
-pub(crate) fn claim_live_sync(
-    bridge: &BridgeServer,
-    runtime_id: &str,
-    take_over: bool,
-) -> Result<Vec<String>> {
-    let action = if take_over { "takeOver" } else { "acquire" };
-    let lock = live_sync_lock(bridge, runtime_id, action, None)?;
-    if let Some(refusal) = live_sync_refusal(&lock) {
-        bail!(refusal);
-    }
-    Ok(lock["olderSessions"]
-        .as_array()
+/// The collaborators connected through a Renium older than 0.7.1, which cannot
+/// say whether its Live Sync runs, from the plugin's word on the lock.
+pub(crate) fn older_sessions(lock: &Value) -> Vec<String> {
+    (lock["olderSessions"].as_array())
         .map(|sessions| sessions.iter().map(collaborator_text).collect())
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// Gives up this session's claim after a Live Sync start that failed.
 pub(crate) fn release_live_sync(bridge: &BridgeServer, runtime_id: &str) {
-    if let Err(error) = live_sync_lock(bridge, runtime_id, "release", Some(Duration::from_secs(5)))
-    {
+    let released = bridge.call_for_runtime_with_timeout(
+        "getStudioChangeState",
+        json!({ "compact": true, "start": false, "liveSyncLock": "release" }),
+        BridgeTarget::Edit,
+        runtime_id,
+        Some(Duration::from_secs(5)),
+    );
+    if let Err(error) = released.and_then(|state| ensure_plugin_api_ok(&state)) {
         log_global(
             5,
             format_args!("[renium] live sync claim release failed: {error:#}"),
@@ -408,7 +403,8 @@ struct Control {
     file_pause_count: AtomicU64,
     replace_hold: AtomicBool,
     generation: AtomicU64,
-    settle_activity: AtomicU64,
+    /// When the session last did something that a wait for it to settle waits out.
+    last_activity: Mutex<Instant>,
     file_changes: Mutex<FileChanges>,
     /// Since when saved files wait for their push.
     saved_at: Mutex<Option<Instant>>,
@@ -497,7 +493,7 @@ impl Control {
             file_pause_count: AtomicU64::new(u64::from(files_paused)),
             replace_hold: AtomicBool::new(files_paused),
             generation: AtomicU64::new(0),
-            settle_activity: AtomicU64::new(0),
+            last_activity: Mutex::new(Instant::now()),
             file_changes: Mutex::new(FileChanges::default()),
             saved_at: Mutex::default(),
             saved_settled: Condvar::new(),
@@ -766,10 +762,10 @@ impl Control {
         Some(SyncActivity { control: self })
     }
 
-    fn wait_settled(&self, timeout: Duration) -> bool {
+    /// Waits until nothing is left to sync and nothing went on for the quiet
+    /// period, which begins when it was `asked` at the earliest.
+    fn wait_settled(&self, asked: Instant, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut activity = self.settle_activity.load(Ordering::Acquire);
-        let mut quiet_since = Instant::now();
         let mut active = self.sync_active.lock_recover();
         loop {
             let status = self.status.lock_recover();
@@ -790,14 +786,10 @@ impl Control {
             if cannot_progress {
                 return false;
             }
-            if settled {
-                let current_activity = self.settle_activity.load(Ordering::Acquire);
-                if current_activity != activity {
-                    activity = current_activity;
-                    quiet_since = Instant::now();
-                } else if quiet_since.elapsed() >= SETTLE_QUIET_PERIOD {
-                    return true;
-                }
+            let quiet_since = (*self.last_activity.lock_recover()).max(asked);
+            let quiet_left = SETTLE_QUIET_PERIOD.saturating_sub(quiet_since.elapsed());
+            if settled && quiet_left.is_zero() {
+                return true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -812,21 +804,15 @@ impl Control {
                 );
                 return false;
             }
-            let wait_for = if settled {
-                remaining.min(SETTLE_QUIET_PERIOD.saturating_sub(quiet_since.elapsed()))
+            let wait_for = remaining.min(if settled {
+                quiet_left
             } else {
-                remaining.min(SETTLE_QUIET_PERIOD)
-            };
-            let (next, _) = self
+                SETTLE_QUIET_PERIOD
+            });
+            (active, _) = self
                 .sync_idle
                 .wait_timeout(active, wait_for)
                 .unwrap_or_else(PoisonError::into_inner);
-            active = next;
-            let current_activity = self.settle_activity.load(Ordering::Acquire);
-            if current_activity != activity {
-                activity = current_activity;
-                quiet_since = Instant::now();
-            }
         }
     }
 
@@ -848,7 +834,7 @@ impl Control {
     }
 
     fn notify_sync_state(&self) {
-        self.settle_activity.fetch_add(1, Ordering::Release);
+        *self.last_activity.lock_recover() = Instant::now();
         self.sync_idle.notify_all();
         self.saved_settled.notify_all();
     }
@@ -883,7 +869,8 @@ impl Control {
             );
             return;
         }
-        let changed = studio_sync_activity(&state) != studio_sync_activity(&current);
+        let changed = !current["runtimeId"].is_null()
+            && studio_sync_activity(&state) != studio_sync_activity(&current);
         log_global(
             5,
             format_args!(
@@ -1337,9 +1324,9 @@ impl Manager {
         context: BoundContext,
         bridge: Arc<BridgeServer>,
         pull_changes: Option<bool>,
-        files_paused: bool,
-        reset_files_paused: bool,
+        (files_paused, reset_files_paused): (bool, bool),
         configuration: PairConfiguration,
+        begun: Value,
     ) -> Result<StartResult> {
         let phase = Instant::now();
         if !configuration.decisions.is_empty() && self.attach(&context)? {
@@ -1355,9 +1342,9 @@ impl Manager {
                 context,
                 bridge,
                 pull_changes,
-                files_paused,
-                reset_files_paused,
+                (files_paused, reset_files_paused),
                 setup,
+                Some(begun),
             )
         });
         if let Ok(started) = &mut result
@@ -1376,9 +1363,9 @@ impl Manager {
         context: BoundContext,
         bridge: Arc<BridgeServer>,
         pull_changes: Option<bool>,
-        files_paused: bool,
-        reset_files_paused: bool,
+        (files_paused, reset_files_paused): (bool, bool),
         mut setup: PairSetup,
+        begun: Option<Value>,
     ) -> Result<StartResult> {
         let total_started = Instant::now();
         log_global(
@@ -1450,7 +1437,7 @@ impl Manager {
             );
         }
         let phase = Instant::now();
-        let terrain_observer = terrain::Observer::start(&context, &bridge);
+        let (terrain_observer, _step) = terrain::Observer::start(&context, &bridge, begun);
         retry_where_studio_changed(|| self.coordinator.reconcile(&context, &bridge, &mut setup))?;
         let moot_decisions = std::mem::take(&mut setup.moot_decisions);
         log_live_timing("startup reconcile", phase);
@@ -1601,9 +1588,9 @@ impl Manager {
             context,
             bridge,
             Some(pull_changes),
-            files_paused,
-            true,
+            (files_paused, true),
             setup,
+            None,
         )
         .map(|started| Some(started.status))
     }
@@ -1645,10 +1632,15 @@ impl Manager {
         ))
     }
 
-    pub(crate) fn wait_settled(&self, context_id: u64, timeout: Duration) -> bool {
+    pub(crate) fn wait_settled(&self, context_id: u64, asked: Instant, timeout: Duration) -> bool {
         self.control(context_id)
             .as_deref()
-            .is_some_and(|control| control.wait_settled(timeout))
+            .is_some_and(|control| control.wait_settled(asked, timeout))
+    }
+
+    /// Whether the session knows that Studio moved since it answered `state`.
+    pub(crate) fn studio_moved_since(&self, context_id: u64, state: &Value) -> bool {
+        studio_sync_activity(&self.plugin_status(context_id)) != studio_sync_activity(state)
     }
 
     /// Before a command runs something in the Edit window of its project.
@@ -4627,6 +4619,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_counts_the_quiet_from_when_it_was_asked() {
+        let control = Control::new("root".into(), true, false, PairMode::Reconcile, false);
+        let asked = Instant::now() - SETTLE_QUIET_PERIOD;
+        let settled = || control.wait_settled(asked, Duration::ZERO);
+        *control.last_activity.lock_recover() = asked;
+        assert!(settled());
+        let told = |seq: u64| control.set_plugin_state(json!({"runtimeId": "a", "seq": seq}));
+        told(1);
+        assert!(settled(), "Studio's first word is no change");
+        told(2);
+        assert!(!settled());
+        assert!(control.wait_settled(asked, Duration::from_secs(5)));
+        control.set_plugin_state(json!({"runtimeId": "a", "seq": 2, "pendingChanges": 1}));
+        *control.last_activity.lock_recover() = asked;
+        assert!(!settled());
+    }
+
+    #[test]
     fn studio_pull_settles_only_on_the_same_runtime_revision() {
         let initial = json!({ "runtimeId": "runtime-a", "seq": 10 });
         let same = json!({ "runtimeId": "runtime-a", "seq": 10 });
@@ -5187,7 +5197,6 @@ mod tests {
         assert!(synced("New.luau", None));
         assert!(!synced("Queued.luau", Some("1")));
         assert!(guard.synced(Path::new("sourcemap.json"), None));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5218,7 +5227,6 @@ mod tests {
         let (mut queued, mut blocked) = (BTreeSet::new(), PathMap::new());
         queue_scan_changes(&project, &baseline, &current, &mut queued, &mut blocked);
         assert_eq!(queued, pending);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5407,7 +5415,6 @@ mod tests {
         bridge.retire_runtime("closed");
         live.stop_ended(&root, &bridge);
         assert!(live.control(7).is_none());
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// What a push took out of Studio while its file was away is sent again,

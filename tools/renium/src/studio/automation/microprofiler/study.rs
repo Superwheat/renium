@@ -5,6 +5,7 @@ use super::{Question, Whose};
 use ahash::HashMap;
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 const SLOW_FRAMES: usize = 3;
 /// A frame that lacks no more of what its threads logged is as good as whole:
@@ -14,14 +15,11 @@ const KEPT: f64 = 0.9;
 const SCRIPT: &str = "Script_";
 /// The node that holds every script once, beside the threads they ran on.
 const SCRIPTS: u32 = 1;
-/// The scopes that mark where one of two variants has taken effect, and where
-/// the switch to the other begins.
-pub(in crate::studio::automation) const VARIANTS: [&str; 2] = ["renium a", "renium b"];
-/// Begins the label of a frame that shows a scene without one thing.
-const VIEW: &str = "'renium:";
+/// Begins the scope that numbers a frame: by the thing that its view of a scene
+/// is without, or by the turn of two variants.
+const MARK: &str = "renium:";
 /// What a live server has for one of its heartbeats, 60 a second.
 pub(super) const LIVE_HEARTBEAT_MS: f64 = 1000.0 / 60.0;
-pub(in crate::studio::automation) const SWITCH: &str = "renium switch";
 const GPU_TIME: &str = "frame_stats/basic/gpu_device_time_microsec";
 const MAX_LABELS: usize = 64;
 
@@ -218,10 +216,8 @@ pub(super) struct Study {
     lost: (u32, f64, f64),
     /// How many of those counted lack a little, and the most that one lacks.
     partial: (u32, f64),
-    /// The frames that switched, and whether to B or away from a variant.
-    turns: Vec<(Option<bool>, usize)>,
-    /// The view of a scene that a frame shows.
-    views: Vec<(usize, usize)>,
+    /// The numbers that Renium gave frames.
+    marks: Vec<(usize, usize)>,
     slow: Vec<(usize, f64, HashMap<u32, f64>)>,
     traffic: HashMap<(bool, u8), (u64, u64)>,
     counters: HashMap<String, Vec<(u32, f64)>>,
@@ -276,6 +272,14 @@ struct Scope {
     parallel: bool,
 }
 
+/// The number that a scope gives its frame. Studio names what a plugin times,
+/// as in the Edit window, another way than what the game does.
+fn marked(name: &str) -> Option<usize> {
+    let scope = (name.strip_prefix('\'')).or_else(|| name.strip_prefix("Script/::"))?;
+    let number = scope.strip_prefix(MARK)?;
+    number.trim_end_matches('\'').parse().ok()
+}
+
 impl Study {
     fn name(&mut self, name: &str) -> u32 {
         if let Some(id) = self.name_ids.get(name) {
@@ -318,10 +322,9 @@ impl Study {
         let mut study = Self::new();
         study.whose = question.whose;
         let capture = Capture::open(bytes)?;
-        let mut earlier = question.earlier;
         for index in 0..capture.segments.len() {
             let mut segment = capture.segment(index)?;
-            segment.leave_out(&mut earlier);
+            segment.leave_out(question.first);
             study.segment(segment, question);
         }
         Ok(study)
@@ -580,15 +583,8 @@ impl Study {
     fn end_frame(&mut self, row: Row, touched: Vec<u32>) {
         for node in &touched {
             let node = &mut self.nodes[*node as usize];
-            if self.names[node.name as usize].starts_with("'renium ") {
-                let mark = self.names[node.name as usize].trim_matches('\'');
-                let turn = (mark != SWITCH).then_some(mark == VARIANTS[1]);
-                self.turns.push((turn, self.rows.len()));
-            }
-            if let Some(view) = self.names[node.name as usize].strip_prefix(VIEW)
-                && let Ok(view) = view.trim_end_matches('\'').parse()
-            {
-                self.views.push((view, self.rows.len()));
+            if let Some(mark) = marked(&self.names[node.name as usize]) {
+                self.marks.push((mark, self.rows.len()));
             }
             node.ms += node.now;
             if node.now > node.worst {
@@ -717,6 +713,12 @@ fn longest(split: &[f64; PARTS.len()]) -> (&'static str, f64) {
             |most, part| if part.1 > most.1 { part } else { most },
         )
 }
+/// Whether B has this turn. A B, B A, A B: a trend over the whole recording evens
+/// out.
+pub(in crate::studio::automation) fn is_b(turn: usize) -> bool {
+    (turn + turn / 2) % 2 == 1
+}
+
 /// The frames in which A was on and those in which B was.
 pub(super) type Pair = (Vec<Row>, Vec<Row>);
 
@@ -916,29 +918,16 @@ impl Study {
         found.into_iter().take(3).map(|(_, text)| text).collect()
     }
 
-    /// The turns two variants took, two by two. A frame that switched belongs to
-    /// neither, nor do those between two marks.
+    /// The turns two variants took, two by two.
     pub fn turns(&self) -> Vec<Pair> {
-        let turns: Vec<_> = self
-            .turns
-            .windows(2)
-            .filter_map(|marks| {
-                let rows = self.rows.get(marks[0].1 + 1..marks[1].1)?;
-                Some((marks[0].0?, rows))
-            })
-            .collect();
-        turns
-            .chunks_exact(2)
-            .filter(|pair| pair[0].0 != pair[1].0 && pair.iter().all(|(_, rows)| !rows.is_empty()))
-            .map(|pair| {
-                let [first, second] = [pair[0].1.to_vec(), pair[1].1.to_vec()];
-                if pair[0].0 {
-                    (second, first)
-                } else {
-                    (first, second)
-                }
-            })
-            .collect()
+        let mut pairs: BTreeMap<usize, Pair> = BTreeMap::new();
+        for (turn, row) in &self.marks {
+            let (a, b) = pairs.entry(turn / 2).or_default();
+            let rows = if is_b(*turn) { b } else { a };
+            rows.push(self.rows[*row].clone());
+        }
+        pairs.retain(|_, (a, b)| !a.is_empty() && !b.is_empty());
+        pairs.into_values().collect()
     }
 
     /// Where a counter of memory settled, by the middle of its last quarter, and
@@ -1310,7 +1299,7 @@ impl Study {
         self
     }
 
-    fn left_out(&self) -> Option<Value> {
+    pub fn left_out(&self) -> Option<Value> {
         let (frames, all, longest) = self.lost;
         (frames > 0).then(|| {
             json!({
@@ -1451,10 +1440,10 @@ impl Study {
 }
 
 /// The frames of a whole capture.
-pub(super) fn frames(bytes: &[u8], earlier: u64, whose: Whose) -> Result<Study> {
+pub(super) fn frames(bytes: &[u8], first: u32, whose: Whose) -> Result<Study> {
     let question = Question {
         top: 1,
-        earlier,
+        first,
         whose,
         ..Question::default()
     };
@@ -1466,7 +1455,7 @@ pub(super) type Turn = HashMap<usize, Vec<Row>>;
 
 fn scene_turns(study: &Study) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
-    for (view, row) in &study.views {
+    for (view, row) in &study.marks {
         if *view == 0 && turns.last().is_none_or(|turn| turn.len() > 1) {
             turns.push(Turn::default());
         }
@@ -1479,8 +1468,8 @@ fn scene_turns(study: &Study) -> Vec<Turn> {
 }
 
 /// The turns of a recorded scene, and the frames that none of them has.
-pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<(Vec<Turn>, Option<Value>)> {
-    let study = frames(bytes, earlier, Whose::Process)?;
+pub(super) fn views(bytes: &[u8], first: u32) -> Result<(Vec<Turn>, Option<Value>)> {
+    let study = frames(bytes, first, Whose::Process)?;
     Ok((scene_turns(&study), study.left_out()))
 }
 
@@ -1534,7 +1523,7 @@ mod tests {
         Question {
             top: 10,
             scope,
-            earlier: 1,
+            first: 2,
             every: true,
             budget: 16.7,
             ..Question::default()
@@ -1546,11 +1535,11 @@ mod tests {
     fn studied(scope: Option<&str>, profile: Option<Vec<Value>>) -> Result<Value> {
         let question = question(scope);
         let mut study = Study::new();
-        study.segment(recorded(&mut question.earlier.clone()), &question);
+        study.segment(recorded(question.first), &question);
         study.summed().answer(&question, profile.as_ref())
     }
 
-    fn recorded(earlier: &mut u64) -> Segment {
+    fn recorded(first: u32) -> Segment {
         const TIMERS: [(&str, &str); 5] = [
             ("Render", "Prepare"),
             ("Script", "Script_Pets"),
@@ -1578,7 +1567,7 @@ mod tests {
         // which scopes were open.
         let frames: Vec<_> = [0, 0, 0, 0, 0, 1000].map(frame).into_iter().collect();
         let mut segment = sample(&TIMERS, &["RBX Main", "RBX Worker 1"], &frames);
-        segment.leave_out(earlier);
+        segment.leave_out(first);
         segment
     }
 
@@ -1592,7 +1581,7 @@ mod tests {
             };
             let mut study = Study::new();
             study.whose = whose;
-            study.segment(recorded(&mut 1), &question);
+            study.segment(recorded(2), &question);
             study.summed().answer(&question, None).unwrap()
         };
         let own = answer(Whose::Server);
@@ -1718,12 +1707,12 @@ mod tests {
     fn frames_from_before_and_frames_not_recorded_whole_are_told_apart() {
         let question = question(None);
         let mut study = Study::new();
-        let mut segment = recorded(&mut 0);
+        let mut segment = recorded(0);
         // The profiler was off before the third frame, and lost one after it.
         for frame in &mut segment.frames[2..] {
             frame.absolute += 500;
         }
-        segment.leave_out(&mut 0);
+        segment.leave_out(0);
         assert_eq!(segment.frames.len(), 4);
         segment.frames[1].whole = false;
         study.segment(segment, &question);
@@ -1941,7 +1930,7 @@ mod tests {
         let first = [(1, 900.0 * MB), (2, 100.0 * MB), (3, 500.0 * MB)];
         let gpu = [(2, 5e3), (3, 5e3)];
         let mut one = segment(0, &[(total, &first), (GPU_TIME, &gpu)]);
-        one.leave_out(&mut 1);
+        one.leave_out(2);
         study.segment(one, &question(None));
         // Studio repeats what the segment before it held.
         let then = [
@@ -1972,38 +1961,39 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_begins_when_its_switch_has_taken_effect() {
-        let timers = [SWITCH, VARIANTS[0], VARIANTS[1]].map(|name| ("User", name));
-        let frame = |length: u64, mark: Option<usize>| {
-            let mark = mark.map(|timer| vec![Did::Enter(0, timer), Did::Leave(1, timer)]);
-            (length, vec![mark.unwrap_or_default()])
-        };
-        let turn = |variant: usize, length: u64| {
+    fn variants_are_told_apart_though_most_of_their_frames_are_lost() {
+        let game = ["renium:0", "renium:1", "renium:2", "renium:3"];
+        let plugin = ["::renium:0", "::renium:1", "::renium:2", "::renium:3"];
+        // B takes 5 ms and A 10. Before each turn a frame of 30 ms settles, and of
+        // each turn only one frame is not written over later.
+        let turn = |turn: usize| {
+            let length = if is_b(turn) { 500 } else { 1000 };
             [
-                (700, Some(0)),
-                (3000, None),
-                (length, Some(variant)),
-                (length, None),
-                (length, None),
+                (3000, false),
+                (length, true),
+                (length, true),
+                (length, true),
             ]
-            .map(|(length, mark)| frame(length, mark))
+            .into_iter()
+            .enumerate()
+            .map(move |(index, (length, marked))| {
+                let at = if index == 2 { 0 } else { 9000 };
+                let mark = [Did::Enter(at, turn), Did::Leave(at + 1, turn)];
+                let did = if marked { Vec::from(mark) } else { Vec::new() };
+                (length, vec![did])
+            })
         };
-        let frames = [frame(700, None)].into_iter();
-        let frames = frames
-            .chain(turn(1, 1000))
-            .chain(turn(2, 500))
-            .chain([frame(700, Some(0))]);
-        let mut study = Study::new();
-        study.segment(
-            sample(&timers, &["RBX Main"], &Vec::from_iter(frames)),
-            &question(None),
-        );
+        let frames = Vec::from_iter((0..4).flat_map(turn));
         let lengths = |rows: &[Row]| Vec::from_iter(rows.iter().map(|row| row.ms));
-        let turns = study.turns();
-        let [(a, b)] = &turns[..] else {
-            panic!("one turn each")
-        };
-        assert_eq!((lengths(a), lengths(b)), (vec![10.0; 2], vec![5.0; 2]));
+        for (group, names) in [("User", game), ("Script", plugin)] {
+            let timers = names.map(|name| (group, name));
+            let mut study = Study::new();
+            study.segment(sample(&timers, &["RBX Worker 1"], &frames), &question(None));
+            assert_eq!(study.lost.0, 8);
+            let turns = study.turns();
+            let turns = turns.iter().map(|(a, b)| (lengths(a), lengths(b)));
+            assert_eq!(Vec::from_iter(turns), vec![(vec![10.0], vec![5.0]); 2]);
+        }
     }
 
     #[test]

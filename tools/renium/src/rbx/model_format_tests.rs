@@ -140,7 +140,6 @@ fn a_place_is_read_by_its_content_not_its_name() {
         Some(RbxPlaceFormat::Xml)
     );
     assert_eq!(RbxPlaceFormat::sniff(b"not a place"), None);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Places of every class's numbers at both widths, numbers of no declared

@@ -1983,7 +1983,7 @@ fn what_a_push_brings_back_stands_last_in_studio() {
 /// siblings, for the order kept beside the last sync as for a held copy.
 #[test]
 fn what_jumped_tells_studios_order() {
-    use crate::tests::support::{SimRng, run_seeds, temp_dir};
+    use crate::tests::support::{SimRng, run_seeds_and, temp_dir};
     use std::sync::atomic::{AtomicUsize, Ordering};
     type Lists = Vec<Vec<(String, &'static str)>>;
 
@@ -2067,7 +2067,8 @@ fn what_jumped_tells_studios_order() {
         entries: [(path.clone(), SnapshotEntry::file(store))].into(),
     };
     let jumped = AtomicUsize::new(0);
-    run_seeds(200, |seed, log| {
+    // In 287 a push moves some from two parents under a third.
+    run_seeds_and(200, &[287], |seed, log| {
         let mut rng = SimRng(seed);
         let folder = temp_dir("jumped");
         let state = folder.join("pair.pull.rmp");

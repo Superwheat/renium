@@ -77,7 +77,7 @@ pub(crate) fn follow_names(state: &State, bridge: &BridgeServer, project: &Path,
     let _followed = followed.lock_recover();
     let mut places = open_places(root);
     let mut renamed = false;
-    for client in bridge.list_bridge_clients() {
+    for client in bridge.clients_where(|info, _| places.contains_key(&info.runtime_id)) {
         let runtime = client["runtimeId"].as_str().unwrap_or_default();
         let Some((_, was)) = places.get_mut(runtime) else {
             continue;

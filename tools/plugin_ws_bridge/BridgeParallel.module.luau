@@ -8,6 +8,40 @@ local MIN_SLICE_SECONDS = 0.008
 local MAX_SLICE_SECONDS = 0.1
 local REQUEST_SLICE_SECONDS = 0.25
 local MAX_REQUEST_SLICE_SECONDS = 0.5
+-- As long as Renium waits for Studio to answer.
+local LONG_RUN_SECONDS = 90
+
+-- Studio offers to end a plugin whose script runs for 10 s, counting all that
+-- its changes set off in other scripts and the time in which the computer
+-- stands still. That limit is higher until the returned function is called.
+local longRuns, limit = 0, 0
+function BridgeParallel.beginLongRun(seconds: number?): () -> ()
+	local ScriptContext = game:GetService("ScriptContext")
+	longRuns += 1
+	limit = math.max(limit, seconds or 0, LONG_RUN_SECONDS)
+	ScriptContext:SetTimeout(limit)
+	return function()
+		longRuns -= 1
+		if longRuns == 0 then
+			limit = 0
+			ScriptContext:SetTimeout(settings().Studio.ScriptTimeoutLength)
+		end
+	end
+end
+
+-- The same until the script that runs lets others run.
+local allowed = false
+function BridgeParallel.allowLongRun()
+	if allowed then
+		return
+	end
+	allowed = true
+	local endLongRun = BridgeParallel.beginLongRun()
+	task.defer(function()
+		allowed = false
+		endLongRun()
+	end)
+end
 
 -- What others changed during the wait is told by deferred signals: they come
 -- before the work goes on.
@@ -15,6 +49,7 @@ local function waitForFrame()
 	task.wait()
 	task.defer(coroutine.running())
 	coroutine.yield()
+	BridgeParallel.allowLongRun()
 end
 
 -- task.spawn runs on the same Luau scheduler: workers must still share frames
