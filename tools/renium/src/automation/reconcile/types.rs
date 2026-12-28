@@ -2,7 +2,9 @@ use super::file_edits::held_at_last_sync;
 use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
-use crate::settings::bytecode::blocks::{decode_rows, same_structure_frame, values_unlike};
+use crate::settings::bytecode::blocks::{
+    decode_rows, instance_count, same_structure_frame, values_unlike,
+};
 use crate::settings::equivalence::{
     SettingsAlignment, align_pulled_settings_bytes_to_reference, pulled_instance_values_unchanged,
 };
@@ -272,6 +274,10 @@ impl Pulled {
 /// What a pull of all that Studio holds in the store of `service` changes in the
 /// one of the `files`, or `None` where it leaves that as it is.
 fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
+    let counts = instance_count(files).zip(instance_count(studio));
+    if counts.is_some_and(|(files, studio)| files != studio) {
+        return Ok(Some("another number of instances".into()));
+    }
     let paired = match same_structure_frame(files, studio) {
         true => None,
         false => under_ids_of(files, studio)?,
