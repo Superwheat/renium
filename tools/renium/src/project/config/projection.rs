@@ -1818,16 +1818,9 @@ fn update_stage_instance(
         }
         let index = if let Some(index) = matched {
             if final_node && document.instances[index].class_name != expected_class {
-                if document.instances[index].class_name == "Folder"
-                    && matches!(
-                        expected_class,
-                        "Script"
-                            | "LocalScript"
-                            | "ModuleScript"
-                            | "StringValue"
-                            | "LocalizationTable"
-                    )
-                {
+                // A plain folder is what its files make of it until something
+                // tells its class.
+                if document.instances[index].class_name == "Folder" {
                     document.instances[index].class_name = expected_class.to_string();
                     adopt_directory_properties(
                         &mut document.instances[index],

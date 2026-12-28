@@ -17,6 +17,7 @@ local RUNTIME_DEFAULTS = {
 	logLevel = "warn",
 	overridePackages = false,
 	notifications = true,
+	openScriptsExternally = false,
 }
 
 local RUNTIME_BOOLEAN_KEYS = {
@@ -29,6 +30,7 @@ local RUNTIME_BOOLEAN_KEYS = {
 	onlyCodeMode = true,
 	overridePackages = true,
 	notifications = true,
+	openScriptsExternally = true,
 }
 
 local RUNTIME_ENUMS = {

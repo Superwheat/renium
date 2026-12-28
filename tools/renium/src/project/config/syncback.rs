@@ -2622,6 +2622,12 @@ fn restore_project_owned_fields(
                 .clone_from(&canonical_instance.class_name);
         }
         for property in &owner.properties {
+            // A file that gives the hour gives all of it, while one that gives
+            // a part of a CFrame leaves the rest to the store.
+            let class_name = output.instances[output_index].class_name.as_str();
+            let whole = crate::bytecode::property_derived_from(class_name, property)
+                .filter(|saved| *saved != "CFrame");
+            let property = &whole.map_or_else(|| property.clone(), str::to_string);
             if let Some(value) =
                 canonical_instance.and_then(|instance| instance.properties.get(property))
             {

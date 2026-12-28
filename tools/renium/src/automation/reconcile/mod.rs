@@ -124,9 +124,9 @@ pub(crate) use lost_stores::*;
 pub(crate) use mapped::{refuse_unmapped, remember_mapped};
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
-    Chosen, Followed, InLine, Reach, files_that_cannot_go, follow_before_pull, follow_before_push,
-    follow_moved_files, list_where_moved, locked_in_line, other_file_form, place_script_files,
-    script_file_form, with_moved,
+    Chosen, Followed, InLine, Reach, files_beside_unreadable, files_that_cannot_go,
+    follow_before_pull, follow_before_push, follow_moved_files, list_where_moved, locked_in_line,
+    other_file_form, place_script_files, script_file_form, with_moved,
 };
 pub(crate) use open_place::{
     add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
