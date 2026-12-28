@@ -1889,7 +1889,10 @@ impl<'a> Day<'a> {
                     crate::project::sourcemap::generate_project_sourcemap(&self.root)?;
                     let mut made: Value = serde_json::from_slice(&fs::read(&sourcemap)?)?;
                     if kind.is_multiple_of(2) {
-                        made["children"] = json!([]);
+                        // Not one that was there at an earlier pull: a capture of
+                        // this model brings no sourcemap and leaves that one.
+                        let other = format!("Other{}", log.len());
+                        made["children"] = json!([{"name": other, "className": "Folder"}]);
                     }
                     fs::write(&sourcemap, serde_json::to_string_pretty(&made)?)?;
                 }
