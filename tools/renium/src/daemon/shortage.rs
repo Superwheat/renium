@@ -227,11 +227,15 @@ pub(crate) fn summary(pid: u32) -> Option<String> {
     known(&own(pid))
 }
 
-/// The same for these windows, by the last list of the programs.
+/// The same for these windows, by a list of the programs that is seconds old.
 pub(crate) fn known(own: &[u32]) -> Option<String> {
     let memory = memory();
+    let last = with(|watch| watch.lists.back().map(|list| list.at.elapsed()))?;
+    if last.is_none_or(|passed| passed >= LIST_SOON) {
+        list(Instant::now(), memory);
+    }
     let held = with(|watch| watch.held(own, is_short(&memory)))?;
-    let told = format!("{} free. {held}", free(&memory));
+    let told = format!("{}. {held}", free(&memory).replace("of memory", "free"));
     (memory.total > 0 && !own.is_empty()).then(|| told.trim_end().to_owned())
 }
 
