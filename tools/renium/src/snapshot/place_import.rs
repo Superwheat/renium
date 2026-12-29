@@ -216,16 +216,20 @@ fn import_services(
 }
 
 /// What the files of the project at `(root, source folder)` would hold of
-/// `services` with `place` imported into them, and the UniqueIds it holds.
+/// `services` with `place` imported into them, and the UniqueIds it holds. One
+/// that describes instances and changed or went since the sync that `held` it
+/// is told as it was then.
 pub(crate) fn place_files(
     project: (&Path, &Path),
     place: &Path,
     services: &[String],
+    held: Option<crate::snapshot::export::SyncedFiles>,
 ) -> Result<ProjectSnapshot> {
     let mut flat = read_place(place, services)?;
     give_unsaved_values(&mut flat, project.0)?;
     let (_, _, mut stage) = stage_services(project, flat, services, (None, true), Instant::now())?;
     stage.mark_settings_aligned();
+    stage.last_sync = held;
     stage.finish_projection(false)?;
     capture_snapshot(&stage.project_root, stage.publish_paths())
 }
@@ -1100,7 +1104,12 @@ mod tests {
             rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
             let place = root.join("place.rbxl");
             std::fs::write(&place, bytes).unwrap();
-            let files = place_files((&root, Path::new("src")), &place, &["Lighting".to_string()]);
+            let files = place_files(
+                (&root, Path::new("src")),
+                &place,
+                &["Lighting".to_string()],
+                None,
+            );
             let files = files.unwrap().entries;
             let part = files.get(Path::new("default.project.json/Lighting"));
             let Some(crate::automation::reconcile::SnapshotEntry::File(part)) = part else {

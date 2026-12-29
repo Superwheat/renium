@@ -3276,19 +3276,27 @@ impl SyncedFiles {
             })
     }
 
-    /// The same files as the state at `path`, with the stores they name kept.
+    /// The same files as the state at `path`, with the stores they name and
+    /// those that describe instances kept.
     pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
-        use crate::automation::reconcile::{SnapshotEntry, recorded_files};
+        use crate::automation::reconcile::{SnapshotEntry, is_source_path, recorded_files};
         let copy = Self {
             path: path.to_path_buf(),
             hashes: Arc::clone(&self.hashes),
         };
         copy.write()?;
-        let kept = synced_stores(&self.path);
-        let unkept = (self.hashes.iter())
-            .filter(|(path, digest)| is_store_path(path) && !kept.join(digest).exists())
+        let nothing = sha256_hex(b"{}");
+        let mut unkept = (self.hashes.iter())
+            .filter(|(path, digest)| !is_source_path(path) && **digest != nothing)
+            .filter(|(path, digest)| !self.copies(path).join(digest).exists())
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>();
+        if let Some(root) = path.ancestors().nth(3)
+            && !unkept.iter().all(|path| is_store_path(path))
+        {
+            let described = config::DescribedFiles::of(root)?;
+            unkept.retain(|path| is_store_path(path) || described.holds(path));
+        }
         let recorded = (!unkept.is_empty())
             .then(|| recorded_files(&self.path, &unkept))
             .flatten();

@@ -4458,57 +4458,119 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     Ok(())
 }
 
+/// What a file made of a place that was saved with it is known when the file
+/// is long gone from the last sync.
+#[test]
+fn a_saved_place_keeps_the_files_that_describe_its_instances() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let root = Path::new(&context.root);
+    let data = PathBuf::from("src/ReplicatedStorage/Data.json");
+    fs::write(root.join(&data), "[1]")?;
+    let rojo = r#"{"name":"g","tree":{"ReplicatedStorage":{"$path":"src/ReplicatedStorage"}}}"#;
+    fs::write(root.join("default.project.json"), rojo)?;
+    let shared = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
+    fs::write(&context.project, shared)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, fixture.bridge.as_ref().unwrap(), writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    let mut sync = |files: &ProjectSnapshot| -> Result<SyncedFiles> {
+        record.baseline = Some(StoredSnapshot::write(root, &setup.key, files)?);
+        write_record(context, &setup.key, &record)?;
+        super::open_place::recorded_sync(root, &setup.key, &record).context("No last sync")
+    };
+    let mut files = capture_snapshot(root, &["src".into(), "instances".into()])?;
+    let state = pull_state_path(root, "place");
+    let place = sync(&files)?.copy_to(&state)?;
+    fs::remove_file(root.join(&data))?;
+    files.entries.remove(&data);
+    assert_eq!(sync(&files)?.kept(&data), None);
+    let kept = place.kept(&data).context("The file is not kept")?;
+    assert_eq!(&*kept, b"[1]");
+    Ok(())
+}
+
 /// At a commit from before Renium a start sends the scripts Git changed and
-/// writes no store, also not the ids that a push gives one.
+/// writes no store: not the ids that a push gives one, and not with its folder.
 #[test]
 fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
     use crate::tests::support::settings_instance;
 
-    let mut fixture = Fixture::new()?;
-    fixture.context.experience.clone_from(&fixture.context.root);
-    let context = &fixture.context;
-    let bridge = fixture.bridge.as_ref().unwrap();
-    let root = Path::new(&context.root);
-    let store = PathBuf::from("instances/ReplicatedStorage.renium");
-    let script = PathBuf::from("src/ReplicatedStorage/Main.luau");
-    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
-    let main = settings_instance("Main", "Main", "ModuleScript", Some(0));
-    document.instances.push(main);
-    document.write_file(&root.join(&store))?;
-    fs::write(root.join(&script), "return 1")?;
-    let tree = r#""tree":{"ReplicatedStorage":{"$path":"src/ReplicatedStorage"}}"#;
-    let rojo = format!(r#"{{"name":"g",{tree}}}"#);
-    fs::write(root.join("default.project.json"), rojo)?;
-    let shared = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
-    fs::write(&context.project, shared)?;
-    let synced = capture_snapshot(root, &[script.clone(), store.clone()])?;
-    replace_capture(synced.clone());
-    let coordinator = Coordinator::default();
-    let mut setup = coordinator.prepare(context, bridge, writing_pair())?;
-    let mut record = load_record(context, &setup.key)?.unwrap();
-    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
-    write_record(context, &setup.key, &record)?;
-    fs::remove_file(root.join(&store))?;
-    fs::write(root.join(&script), "return 2")?;
-    let written = store.clone();
-    MUTATION.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(move |_, input| {
-            assert!(input.kept_stores.contains(&written));
-            assert_eq!(input.plan.changed_paths, [script]);
-            Ok(StagedPushResult {
-                read: HashSet::new(),
-                generated: ProjectSnapshot::default(),
-                summary: summary(true),
-            })
-        }));
-    });
-    coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
-    assert!(MUTATION.with(|slot| slot.borrow().is_none()));
-    assert!(setup.conflicts.is_empty() && setup.error.is_none());
-    assert!(!root.join(&store).exists());
-    let baseline = load_record(context, &setup.key)?.unwrap().baseline.unwrap();
-    let baseline = baseline.load(root, &setup.key)?;
-    assert!(baseline.entries.contains_key(&store));
+    for mapped in [false, true] {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let context = &fixture.context;
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let service = PathBuf::from("instances/ReplicatedStorage.renium");
+        let (store, script, tree) = match mapped {
+            false => (
+                service.clone(),
+                "src/ReplicatedStorage/Main.luau",
+                r#"{"$path":"src/ReplicatedStorage"}"#,
+            ),
+            true => (
+                PathBuf::from("instances/ReplicatedStorage/Shared.renium"),
+                "src/shared/Main.luau",
+                r#"{"Shared":{"$path":"src/shared"}}"#,
+            ),
+        };
+        let script = PathBuf::from(script);
+        let mut document = SettingsBytecode::read_file(&root.join(&service))?;
+        if mapped {
+            (document.instances).push(settings_instance("Shared", "Shared", "Folder", Some(0)));
+            document.write_file(&root.join(&service))?;
+            document.instances = vec![settings_instance("Shared", "Shared", "Folder", None)];
+        }
+        let main = settings_instance("Main", "Main", "ModuleScript", Some(0));
+        document.instances.push(main);
+        for path in [&store, &script] {
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+        }
+        document.write_file(&root.join(&store))?;
+        fs::write(root.join(&script), "return 1")?;
+        let rojo = format!(r#"{{"name":"g","tree":{{"ReplicatedStorage":{tree}}}}}"#);
+        fs::write(root.join("default.project.json"), rojo)?;
+        let shared = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
+        fs::write(&context.project, shared)?;
+        let _selection = bound_context::select_for_thread(context);
+        let mut synced = capture_snapshot(root, &["src".into(), "instances".into()])?;
+        // A comparison reads what holds services, not the folders around.
+        for around in ["src", "instances"] {
+            synced.entries.remove(Path::new(around));
+        }
+        replace_capture(synced.clone());
+        let mut after = synced.clone();
+        (after.entries).insert(script.clone(), SnapshotEntry::file(b"return 2".to_vec()));
+        CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(after))));
+        let coordinator = Coordinator::default();
+        let mut setup = coordinator.prepare(context, bridge, writing_pair())?;
+        let mut record = load_record(context, &setup.key)?.unwrap();
+        record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+        write_record(context, &setup.key, &record)?;
+        fs::remove_dir_all(root.join("instances"))?;
+        fs::write(root.join(&script), "return 2")?;
+        let (written, sent) = (store.clone(), script.clone());
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                assert!(input.kept_stores.contains(&written));
+                assert_eq!(input.plan.changed_paths, [sent]);
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(true),
+                })
+            }));
+        });
+        coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
+        assert!(MUTATION.with(|slot| slot.borrow().is_none()));
+        assert!(setup.conflicts.is_empty() && setup.error.is_none());
+        assert!(!root.join("instances").exists());
+        let baseline = load_record(context, &setup.key)?.unwrap().baseline.unwrap();
+        let baseline = baseline.load(root, &setup.key)?;
+        assert!(baseline.entries.contains_key(&store));
+    }
     Ok(())
 }
 
