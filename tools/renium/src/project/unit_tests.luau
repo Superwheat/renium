@@ -681,9 +681,15 @@ CFrame = library("CFrame", {
 	end,
 	lookAt = function(at, target, up)
 		local back = vector.normalize(at - target)
-		local right = vector.cross(up or Vector3.yAxis, back)
-		right = if vector.magnitude(right) < 1e-6 then Vector3.xAxis else vector.normalize(right)
-		return framed(at, right, vector.cross(back, right), back)
+		-- Along the direction that is up, Studio takes X for it, then Y.
+		for _, above in { up or Vector3.yAxis, Vector3.xAxis, Vector3.yAxis } do
+			local right = vector.cross(above, back)
+			if vector.magnitude(right) >= 1e-6 then
+				right = vector.normalize(right)
+				return framed(at, right, vector.cross(back, right), back)
+			end
+		end
+		return framed(at, back, back, back)
 	end,
 	fromMatrix = function(at, right, up, back)
 		return framed(at, right, up, back or vector.normalize(vector.cross(right, up)))

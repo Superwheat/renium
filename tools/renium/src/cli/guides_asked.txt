@@ -162,7 +162,9 @@ find instances by class | data#Find
 run code | runtime#Run Luau
 run luau | runtime#Run Luau
 run code on the server | runtime#Run Luau
-test the game | playtest#One check;playtest#Start
+test the game | playtest#Test a change;playtest#Start
+test a change | playtest#Test a change
+run a test | playtest#Test a change;playtest#Kept
 stop the game | playtest#Restart after
 save the place | publishing#Is the work
 perf | performance#

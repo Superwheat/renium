@@ -419,6 +419,7 @@ for _, order in Enum.RotationOrder:GetEnumItems() do
     assert(CFrame.fromEulerAngles(a, b, c, order):FuzzyEq(other, 0.001), order.Name)
 end
 local from, to = Vector3.new(1, 2, 3).Unit, Vector3.new(-2, 0, 1).Unit
+assert(CFrame.lookAt(Vector3.zero, Vector3.yAxis).RightVector == -Vector3.zAxis)
 assert((CFrame.fromRotationBetweenVectors(from, to) * from):FuzzyEq(to, 0.001))
 assert(math.abs(Random.new(5):NextUnitVector().Magnitude - 1) < 0.001)
 assert(frame.lookVector == frame.LookVector and Vector2.new(5, 7) // 2 == Vector2.new(2, 3))

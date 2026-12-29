@@ -4,7 +4,7 @@
 
 Put the game in the state the check needs instead of waiting for it: set the value, call the function, open the menu, hold the round. Wait only for what cannot be set, such as loading and replication.
 
-## One check
+## Test a change in one call: `rbx test`
 
 ```powershell
 rbx test --push Shop --saves copy --until 'DataService.get(me)' --server 'Shop.Buy(me, "Sword") return DataService.get(me).Coins' --shot

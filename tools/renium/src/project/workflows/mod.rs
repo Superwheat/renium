@@ -4922,7 +4922,7 @@ mod tests {
             ("stop the running test", "rbx play -x: ", "rbx docs "),
             (
                 "run a test with a phone",
-                "rbx play --device: ",
+                "rbx test --device: ",
                 "rbx docs ",
             ),
             ("open a published place", "rbx so: ", "rbx docs "),
