@@ -6348,7 +6348,9 @@ mod publication_tests {
         }
         drop(first);
         fs::remove_dir_all(root.join("shared/Gone")).unwrap();
-        fs::rename(root.join("shared/kit.luau"), root.join("shared/Kit.luau")).unwrap();
+        // Wine leaves a file as it is where only the case of its name changes.
+        fs::rename(root.join("shared/kit.luau"), root.join("shared/kit")).unwrap();
+        fs::rename(root.join("shared/kit"), root.join("shared/Kit.luau")).unwrap();
         fs::remove_dir_all(root.join("shared/Turns")).unwrap();
         write("shared/Turns", "a file now");
         write("shared/Deep/Er/D.luau", "return 5");
