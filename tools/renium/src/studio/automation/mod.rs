@@ -16,6 +16,7 @@ use crate::app::output::{
 };
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
+use crate::automation::turn::for_this_command;
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
@@ -1603,6 +1604,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         .then(|| play_errors_to_report(&args, &mut before_stop))
         .flatten();
     let push_summary;
+    let _turn;
     if args.stop {
         finish_fixture(fixture.as_ref(), &args, &mut before_stop);
     }
@@ -1654,23 +1656,10 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
             }
         }
         result
-    } else if starts && args.bridge.waits_for_turn() {
-        let seconds = args.bridge.wait_seconds;
-        let asked = Instant::now();
-        presence::wait_for_play_to_end(None, seconds)?;
-        push_summary = push_before_play(&args)?;
-        loop {
-            let result = launch(parameters.clone())?;
-            if result["alreadyRunning"] != true {
-                break result;
-            }
-            anyhow::ensure!(
-                asked.elapsed().as_secs_f64() < seconds,
-                "Another Play took every turn in the {seconds:.0} s wait, so this did not start"
-            );
-            presence::wait_for_play_to_end(None, seconds)?;
-        }
     } else {
+        _turn = (starts && args.bridge.waits_for_turn())
+            .then(|| for_this_command(None, args.bridge.wait_seconds))
+            .transpose()?;
         push_summary = push_before_play(&args)?;
         launch(parameters)?
     };
@@ -11341,6 +11330,7 @@ mod wait_condition_tests {
             let name = match operation {
                 op::STUDIO_STATUS => "status",
                 op::PLAY_START => "start",
+                op::TURN => "turn",
                 _ => return json!({ "ok": true, "entries": [] }),
             };
             let first = ASKED.with_borrow_mut(|asked| {
@@ -11348,7 +11338,7 @@ mod wait_condition_tests {
                 asked.iter().filter(|other| **other == name).count() == 1
             });
             json!({
-                "ok": true, "action": "start", "alreadyRunning": first,
+                "ok": true, "action": "start", "alreadyRunning": first, "yours": !first,
                 "playState": if first { "running" } else { "stopped" },
             })
         }));
@@ -11360,7 +11350,7 @@ mod wait_condition_tests {
             outcome.unwrap();
             ASKED.take().join(" ")
         };
-        assert_eq!(start("play -s -w 60"), "status status start status start");
+        assert_eq!(start("play -s -w 60"), "turn turn status status start turn");
         assert_eq!(start("play -s"), "start", "it joins the running one");
 
         thread_local!(static RUNNING: Cell<bool> = const { Cell::new(true) });

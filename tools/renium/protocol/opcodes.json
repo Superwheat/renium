@@ -84,6 +84,7 @@
     { "id": 111, "name": "studio-fps", "runtime": true },
     { "id": 112, "name": "ground-moves", "runtime": true },
     { "id": 113, "name": "studio-save", "runtime": true },
-    { "id": 114, "name": "studio-plugins", "runtime": true }
+    { "id": 114, "name": "studio-plugins", "runtime": true },
+    { "id": 115, "name": "turn", "queued": false }
   ]
 }
