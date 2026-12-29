@@ -16,6 +16,7 @@ own state (%LOCALAPPDATA%/Renium on Windows), or in RENIUM_SCENARIO_REPORTS.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import importlib
 import json
 import os
@@ -28,6 +29,14 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+if os.name == "nt" and not ctypes.windll.kernel32.GetConsoleCP():
+    # A run without a console: each program it starts would open a window for its own.
+    class WindowlessPopen(subprocess.Popen):
+        def __init__(self, *args, creationflags: int = 0, **rest):
+            super().__init__(*args, creationflags=creationflags | subprocess.CREATE_NO_WINDOW, **rest)
+
+    subprocess.Popen = WindowlessPopen
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = {
