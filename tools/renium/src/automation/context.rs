@@ -375,9 +375,15 @@ fn stay_in_opened_studio(
     };
     if candidates.iter().any(is_another)
         && (candidates.iter().any(|entry| entry["pid"] == pid)
-            || workflows::place_windows(Some(&place), root, "", &bridge.list_bridge_clients())
-                .0
-                .contains(&pid))
+            || workflows::place_windows(
+                Some(&place),
+                root,
+                "",
+                &bridge.list_bridge_clients(),
+                &workflows::studio_windows(),
+            )
+            .0
+            .contains(&pid))
     {
         candidates.retain(|entry| !is_another(entry));
     }

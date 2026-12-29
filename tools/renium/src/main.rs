@@ -1208,9 +1208,11 @@ fn run_cli_from_args(
         );
     }
     let project = cli.project.clone();
+    take_back_unfinished(project.as_deref(), only_reads)?;
     let dispatched = app::profile::span("command");
     let running = context::run_as(running);
-    let result = cli::dispatch::dispatch(cli.command, project.as_deref());
+    let result = cli::dispatch::dispatch(cli.command, project.as_deref())
+        .map_err(|error| with_damaged_stores(error, project.as_deref()));
     daemon::tell_last();
     drop(running);
     drop(dispatched);
@@ -1224,6 +1226,62 @@ fn run_cli_from_args(
         _ => {}
     }
     result
+}
+
+/// The project that a command works in, where it has a local state.
+fn root_of(project: Option<&Path>) -> Option<std::path::PathBuf> {
+    let start = project.map(Path::to_path_buf).or_else(context::named_root);
+    let start = start.unwrap_or_else(|| ".".into());
+    let start = if start.is_file() {
+        start.parent()
+    } else {
+        Some(start.as_path())
+    };
+    let (state, _) = system::files::local_state_of(start?)?;
+    state.parent().map(Path::to_path_buf)
+}
+
+/// Names the stores that a power cut or another program left damaged, where a
+/// command failed for them, with what brings them back.
+fn with_damaged_stores(error: anyhow::Error, project: Option<&Path>) -> anyhow::Error {
+    let text = format!("{error:#}");
+    let stores = root_of(project).map(|root| {
+        let stores = settings::bytecode::damaged_stores(&root, &text);
+        let shown = |store: &std::path::PathBuf| {
+            let store = store.strip_prefix(&root).unwrap_or(store);
+            store.to_string_lossy().replace('\\', "/")
+        };
+        stores.iter().map(shown).collect::<Vec<_>>()
+    });
+    match stores {
+        Some(stores) if !stores.is_empty() => {
+            let stores = stores.join(" ");
+            error.context(format!(
+                "Damaged on the disk: {stores}. `git checkout -- {stores}` brings back what was committed; otherwise delete it, and `rbx pl` takes it from Studio"
+            ))
+        }
+        _ => error,
+    }
+}
+
+/// Before a command looks at its project: a command that was stopped between
+/// two of its files left it with half an edit.
+fn take_back_unfinished(project: Option<&Path>, only_reads: bool) -> Result<()> {
+    let Some(root) = root_of(project) else {
+        return Ok(());
+    };
+    match automation::reconcile::history::take_back_unfinished(&root) {
+        Ok(commands) => {
+            for command in commands {
+                eprintln!(
+                    "[renium] `rbx {command}` was stopped before it had written all its files. What it wrote is taken back; run it again if it is still wanted"
+                );
+            }
+        }
+        Err(error) if only_reads => eprintln!("[renium] {error:#}"),
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 type AgentFiles = std::thread::JoinHandle<Result<()>>;
