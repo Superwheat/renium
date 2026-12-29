@@ -8,7 +8,6 @@
 - **More of Roblox's values in tests without Studio.** Added are the missing functions of `CFrame` (`fromOrientation`, `fromEulerAnglesYXZ`, `fromAxisAngle`, `lookAlong`, `Lerp`, `ToOrientation`, `ToAxisAngle` and others), `Vector2`, and `Vector3`, `Random:NextUnitVector`, `Rect`, and `Ray`. A function that does not exist there is named in the error instead of "attempt to call a nil value".
 - **`rbx f` and `rbx q` with a service as the class.** `-c ServerStorage` that finds nothing says how to search below that service.
 - **A first push with `-u` after an import doubled instances.** In a project just imported with `rbx pi` from a place that Studio still had open since it saved it, `rbx ps FILE -u` could put the instances into Studio a second time, beside the old ones. Each is sent once now, and a value that differs is named as a conflict. A place that was doubled this way before keeps the extra copies; delete them in Studio.
-- **`rbx ps FILE -u` no longer doubles instances after `rbx pi`.** With a place that the open Studio had just saved and a project imported from it that was never synced, the first `-u` push could create all instances of the service a second time where siblings share a name. It now sends only what is new, once, and names a value that differs as a conflict.
 
 ## 0.8.0 - 2026-12-29
 
