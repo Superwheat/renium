@@ -35,6 +35,7 @@ rbx perf stop -p 1                     # the same answer
 - `memoryMb` and `gpuMs` belong to the whole Studio process, `luauMb` to the side you chose.
 - `errors` are those of the game since this Play began. A game that an error stopped at its start measures as a fast one.
 - `others` names the programs that took much of the processors or the graphics card meanwhile. A slow frame can be theirs: measure again without them, or compare variants, which they slow down alike.
+- `memory` says how much memory of the computer is free and what Studio holds of it, as `rbx status` does. When it runs out, Studio or a test can end at any moment. Renium says so beside the answer of any command, while a long one still runs, and before a Play or a Studio starts: `[memory] Only 1.4 of 32 GB of memory are free`, with the programs that hold most and the one that grew most. End what is yours, or tell the user which program it is. Studio keeps part of what each Play took: `rbx ro` opens it anew. When a Studio is gone that Renium did not close, the next command says how much was free just before.
 - `capture` is the recording for [`perf analyze`](performance-profiler.md): the worst frames with their contents, a scope in every frame, the moment an effect played, what a name means. `--out FILE` keeps it.
 
 Compare two runs only at the same picture size and render quality (`viewport`), and change the quality only when the task names one. On a Mac compare `gpuMs` only at the same frame rate, since its GPU slows down when it has little to do.

@@ -98,12 +98,12 @@ pub(super) fn most(took: impl Iterator<Item = (String, f64)>) -> Vec<(String, f6
 
 #[cfg(windows)]
 fn programs() -> HashMap<u32, Program> {
-    let running = super::processes::with_times().unwrap_or_default();
+    let running = super::processes::with_use().unwrap_or_default();
     // Process 0 is what the processors do while nothing runs.
     let running = running.into_iter().filter(|(process, _)| process.pid != 0);
     running
-        .map(|(process, seconds)| {
-            let name = process.name;
+        .map(|(process, used)| {
+            let (name, seconds) = (process.name, used.seconds);
             (process.pid, Program { name, seconds })
         })
         .collect()

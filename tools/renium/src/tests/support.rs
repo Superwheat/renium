@@ -334,6 +334,19 @@ pub(crate) fn write_packed_link_project(root: &Path) -> PathBuf {
     service_dir
 }
 
+/// Whether Windows is Wine, which tells no process its private memory.
+pub(crate) fn hides_private_memory() -> bool {
+    #[cfg(windows)]
+    // SAFETY: both names end in a zero, and the library is always loaded.
+    return unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let system = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
+        GetProcAddress(system, c"wine_get_version".as_ptr().cast()).is_some()
+    };
+    #[cfg(not(windows))]
+    false
+}
+
 /// Whether this is the process that runs only `test`, the full name of the
 /// calling test. If not, starts it, and the test passed there.
 pub(crate) fn runs_in_its_own_process(test: &str) -> bool {
