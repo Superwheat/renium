@@ -13,7 +13,9 @@ const RUNNER: &str = "perf-scene";
 /// How long a look at the largest things takes without `--all`, how much of it
 /// finds those of a list, and how often each is measured at least.
 const LOOK_SECONDS: f64 = 15.0;
-const FINDING: f64 = 0.2;
+const FINDING: f64 = 0.3;
+/// Into so many parts a list is taken apart to find what takes most.
+const PARTS: usize = 8;
 const LOOK_TURNS: usize = 2;
 /// A recording ends by itself after 120 s, so another begins before a request
 /// that could last longer than this.
@@ -242,7 +244,7 @@ impl Survey {
         }
         let count = match self.things.first().map(|thing| thing.list) {
             Some(List::Changing) => 1,
-            _ => CONTROLS.min(1 + among / 4),
+            _ => CONTROLS.min(1 + among / 8),
         };
         let turns = stage.without(&vec![Vec::new(); count], false)?;
         self.nothing.extend(turns);
@@ -317,14 +319,18 @@ impl Survey {
             }
         }
     }
-    /// Finds what takes most of a list: halves of it are hidden first, which
+    /// Finds what takes most of a list: parts of it are hidden first, which
     /// lead to the things that matter. The others are measured together.
     fn largest(&mut self, stage: &mut impl Stage, all: Range<usize>, until: f64) -> Result<()> {
         let list = match self.things.get(all.start) {
             Some(first) => first.list,
             None => return Ok(()),
         };
-        let mut sets = VecDeque::from([Vec::from_iter(all)]);
+        let split = |set: Vec<usize>| {
+            let parts = set.chunks(set.len().div_ceil(PARTS).max(1));
+            Vec::from_iter(parts.map(<[usize]>::to_vec))
+        };
+        let mut sets = VecDeque::from(split(Vec::from_iter(all)));
         let mut small = Vec::new();
         while !sets.is_empty() && stage.seconds() < until {
             let now = Vec::from_iter(sets.drain(..sets.len().min(stage.at_once())));
@@ -336,15 +342,14 @@ impl Survey {
             let costs = stage.without(&hidden, true)?;
             self.whole = stage.whole();
             let spread = self.spread();
-            // A quarter as many frames stray twice as much.
-            let noise = 2.0 * CERTAIN * spread[CPU].max(spread[GPU]);
-            for (mut set, cost) in now.into_iter().zip(costs) {
+            // An eighth as many frames stray three times as much.
+            let noise = 3.0 * CERTAIN * spread[CPU].max(spread[GPU]);
+            for (set, cost) in now.into_iter().zip(costs) {
                 let share = self.share(&cost, noise);
                 if share < SMALL {
                     small.extend(set);
                 } else if set.len() > 1 {
-                    let half = set.split_off(set.len() / 2);
-                    sets.extend([set, half]);
+                    sets.extend(split(set));
                 } else {
                     let at = set[0];
                     let inner = match share > LARGE {
@@ -358,7 +363,7 @@ impl Survey {
                                 self.things[at].turns.push(cost);
                             }
                         }
-                        false => sets.push_back(inner.collect()),
+                        false => sets.extend(split(inner.collect())),
                     }
                 }
             }
@@ -390,7 +395,7 @@ impl Survey {
     /// Measures what was found to take most, again and again until the time is
     /// up.
     fn look(&mut self, stage: &mut impl Stage, seconds: f64, top: usize) -> Result<()> {
-        self.control(stage, usize::MAX - 1)?;
+        self.control(stage, 16)?;
         for list in [List::Things, List::Looks] {
             let from = self.things.iter().position(|thing| thing.list == list);
             let count = self.things.iter().filter(|thing| thing.list == list);

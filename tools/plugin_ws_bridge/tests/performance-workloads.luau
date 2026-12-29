@@ -353,7 +353,7 @@ for _, breaks in { false, true } do
 		UnbindFromRenderStep = function() first = nil end,
 		PreRender = { Wait = function()
 			frame += 1
-			assert(not breaks or frame < 90, "the round is over")
+			assert(not breaks or frame < 60, "the round is over")
 			if turns then
 				if told.changed then
 					told.changed(fan.children[1], "CFrame")
