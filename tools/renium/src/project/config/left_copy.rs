@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::projection::stamps_below;
 use super::{
     CachedProjection, LoadedProject, ProjectScriptNaming, ProjectionInputStamp, ProjectionInputs,
-    StageRecord, StageRoot, script_namings_below, take_script_namings,
+    StageRecord, StageRoot, lent, script_namings_below, take_script_namings,
 };
 use crate::system::files::{
     KEPT_STAGE_PREFIX, LEFT_STAGE_PREFIX, canonical_path, resolved_current_executable, sha256_hex,
@@ -55,6 +55,8 @@ struct Left {
     /// The files of the copy: a system cleans old ones out of the temporary
     /// folder one by one.
     files: Vec<(PathBuf, ProjectionInputStamp)>,
+    /// The sources that stand for scripts of the copy, each with its place there.
+    lent: Vec<(PathBuf, PathBuf)>,
 }
 
 impl LeftOf {
@@ -134,6 +136,7 @@ pub(super) fn leave(project: &Path, kept: CachedProjection) -> Result<()> {
         started: started(),
         namings: script_namings_below(folder),
         files: (kept.left_files).unwrap_or_else(|| files_of(folder)),
+        lent: lent::below(folder),
         inputs: kept.inputs,
         root: kept.root,
         services: kept.services,
@@ -171,6 +174,8 @@ pub(super) fn take(
         return None;
     }
     take_script_namings(&copy.0, left.namings);
+    let lent = left.lent.into_iter();
+    lent::lend(lent.map(|(source, script)| (source, copy.0.join(script))));
     let mut inputs = Arc::into_inner(left.inputs)?;
     let taken = inputs.taken;
     for stamp in inputs.stamps.values_mut() {
@@ -188,5 +193,6 @@ pub(super) fn take(
         services: left.services,
         standing: BTreeMap::new(),
         left_files: Some(left.files),
+        lends: false,
     })
 }

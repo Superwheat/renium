@@ -528,6 +528,11 @@ fn entries_of(folder: &Path) -> std::io::Result<Entries> {
             found.push((name, behind.flatten().unwrap_or(kind), is_link));
         }
     }
+    let lent = config::lent::names_in(folder);
+    if !lent.is_empty() {
+        found.retain(|(name, ..)| !lent.contains(name));
+        found.extend(lent.into_iter().map(|name| (name, Kind::File, false)));
+    }
     found.sort_unstable_by(|(name, ..), (other, ..)| name.cmp(other));
     Ok(found)
 }

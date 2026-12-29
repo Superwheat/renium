@@ -26,14 +26,16 @@ use super::sync::{EditorSettingsTransaction, collect_project_editor_changes};
 use super::types::EditorChangeSet;
 use crate::automation::tools::script_files;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
+use crate::project::config::lent::read_script;
 use crate::project::config::{
     LoadedProject, forget_projection, leave_projection, load_project, stage_one_service,
-    stage_project, stage_project_cached, stage_pushed, stage_to_read,
+    stage_project, stage_project_cached, stage_pushed, stage_to_build, stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
 };
-use crate::system::files::service_settings_path;
+use crate::system::files::{exact_path_key, path_extension_is, service_settings_path};
+use crate::system::listing::Listing;
 use crate::tests::support::{SimRng, run_seeds};
 
 const DEFAULT_SEEDS: u64 = 8;
@@ -423,8 +425,8 @@ fn first_difference(
 }
 
 /// Reads some services, each composed alone, and then all in the copy that
-/// leaves services in their own files, and fails where one differs from the
-/// same one in the `whole` project.
+/// leaves services in their own files, with a build now and then, and fails
+/// where one differs from the same one in the `whole` project.
 fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> Result<(), String> {
     let mut services = Vec::new();
     for service in fs::read_dir(whole).map_err(text_of)? {
@@ -432,6 +434,16 @@ fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> R
         services.push(service.to_string_lossy().into_owned());
     }
     services.sort();
+    let builds = [rng.below(2) == 0, rng.below(2) == 0];
+    let build = || {
+        let built = stage_to_build(loaded).map_err(text)?;
+        for service in &services {
+            let folder = built.stores().folder(service);
+            same_service(service, "to build", (&folder, whole))?;
+        }
+        Ok::<_, String>(())
+    };
+    builds[0].then(build).transpose()?;
     for service in services.iter().filter(|_| rng.below(2) == 0) {
         let alone = stage_one_service(loaded, service).map_err(text)?;
         same_service(service, "alone", (&alone.root().join(service), whole))?;
@@ -441,16 +453,19 @@ fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> R
         let folder = to_read.stores().folder(service);
         same_service(service, "to read", (&folder, whole))?;
     }
+    builds[1].then(build).transpose()?;
     Ok(())
 }
 
 fn same_service(service: &str, how: &str, (folder, whole): (&Path, &Path)) -> Result<(), String> {
     let read = |folder: &Path| {
-        let mut files = match folder.is_dir() {
-            true => staged_files(folder)?,
-            false => BTreeMap::new(),
-        };
-        files.retain(|path, _| path.ends_with(".luau"));
+        let mut files = BTreeMap::new();
+        for file in Listing::anew(folder).under(folder) {
+            if path_extension_is(file, &["luau"]) {
+                let name = exact_path_key(file.strip_prefix(folder).unwrap());
+                files.insert(name, read_script(file).map_err(text_of)?.into_bytes());
+            }
+        }
         let store = service_settings_path(folder);
         if store.is_file() {
             files.insert("store.renium".into(), fs::read(store).map_err(text_of)?);
