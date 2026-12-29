@@ -12,6 +12,7 @@ use crate::app::setup::{PLUGIN_ASSET_NAME, roblox_plugins_dir, studio_user_dir};
 use crate::automation::StudioReopenTarget;
 #[cfg(target_os = "linux")]
 use crate::project::workflows::vinegar;
+use crate::project::workflows::{StudioWindow, place_windows, studio_windows};
 use crate::studio::headless;
 use crate::studio::renium::Kind;
 
@@ -1189,13 +1190,21 @@ pub(crate) fn diagnose(
     root: &Path,
     selector: &str,
 ) -> Value {
-    let windows = crate::project::workflows::place_windows(target, root, selector, clients);
-    diagnose_windows(clients, None, target, selector, windows)
+    let processes = studio_processes();
+    // A look through all that runs takes 45 ms where that is thousands.
+    let windows = match processes.is_empty() {
+        true => Vec::new(),
+        false => studio_windows(),
+    };
+    let places = place_windows(target, root, selector, clients, &windows);
+    let running = (processes, &*windows);
+    diagnose_windows(clients, running, None, target, selector, places)
 }
 
 /// What the Studio with this pid is up to, whatever its place.
 pub(crate) fn diagnose_pid(clients: &[Value], pid: u32) -> Value {
-    diagnose_windows(clients, Some(pid), None, "", Default::default())
+    let running = (studio_processes(), &[][..]);
+    diagnose_windows(clients, running, Some(pid), None, "", Default::default())
 }
 
 /// The place as a sentence names it: its file's name, or its id.
@@ -1315,12 +1324,12 @@ fn team_create_loss_supersedes_startup_and_is_cleared_on_reconnect() {
 
 fn diagnose_windows(
     clients: &[Value],
+    (mut processes, windows): (Vec<StudioProcess>, &[StudioWindow]),
     pid: Option<u32>,
     target: Option<&StudioReopenTarget>,
     selector: &str,
     (on_place, elsewhere): (Vec<u32>, Vec<u32>),
 ) -> Value {
-    let mut processes = studio_processes();
     processes.retain(|p| pid.is_none_or(|pid| pid == p.pid));
     // One that was just killed stays connected for a moment.
     let clients = clients
@@ -1370,7 +1379,7 @@ fn diagnose_windows(
             .then(|| "The place of this project".to_string()),
     };
     let tests_left = (closed.as_ref().and(target))
-        .map(crate::project::workflows::tests_of)
+        .map(|target| crate::project::workflows::tests_of(target, windows))
         .unwrap_or_default();
     let missing_file = Some(selector.trim())
         .filter(|file| crate::studio::target::names_place_file(file) && !Path::new(file).is_file());
