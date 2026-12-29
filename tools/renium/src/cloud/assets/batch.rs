@@ -196,7 +196,9 @@ pub(crate) fn prepare_batch(
             file.source
         );
         if !options.verify || file.sha256.is_empty() && file.asset_id.is_none() {
-            let bytes = fs::read(root.join(&file.source))?;
+            let path = root.join(&file.source);
+            let bytes =
+                fs::read(&path).with_context(|| format!("{} cannot be read", path.display()))?;
             let digest = sha256_hex(&bytes);
             ensure!(
                 file.sha256.is_empty() || file.sha256 == digest,

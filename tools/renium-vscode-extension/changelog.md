@@ -21,9 +21,10 @@
 - **Projects from other people.** When a project that is new on your computer maps, links, or caches a hidden or system folder, or all of `Documents`, Renium asks you to allow it once: `rbx cfg set trustedProjects PATH`. Folders beside the project, such as `"$path": "../shared"`, workflows, and projects you already had work as before.
 - **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 - **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
-
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
 - **Open Cloud calls wait out Roblox's rate limits.** A call that comes too early waits as long as Roblox says and then goes on, where it used to give up after 15 seconds. Refusals give Roblox's own sentence.
+- **`rbx docs` knows more jobs.** `rbx docs ban a player`, `restart servers` or `make a game pass` now names the `rbx oc` command that does it. Before, it only showed Roblox's instructions for its website. It also knows more everyday questions, such as `undo my last push` or `simulate slow internet`.
+- **Data files as instances, explained.** The configuration guide shows how prices in a JSON file or texts in a CSV file become instances of the game (`adapters`), and `rbx ad --help` says what each of its commands does.
 
 ### Bug fixes
 
@@ -35,6 +36,7 @@
 - **Public Roblox addresses need no key.** `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`, which our own guide shows, was refused without a key and because of the `?`.
 - **Downloads of a place that break off.** `rbx oc fetch` tries again when Roblox's file server is busy, leaves no half file behind, and no longer prints the signed address or blames the key.
 - **Saved data in a test with `--saves copy` on a busy computer.** The first save could hang or fail when Studio did not say in time what the save replaced. Renium now waits 5 seconds for that and keeps the save.
+- **Refused publishes.** When Roblox is still busy with an earlier upload, `rbx publish --open-cloud` no longer asks you to close a Team Create session in which nobody is, and a refusal such as a missing permission no longer comes with `Publish was not confirmed`.
 - **The hour of a place that Rojo built.** Projects imported from one before 0.7.9 hold only `ClockTime`. Every push said that Studio had changes of its own in `Lighting`, `rbx cmp` showed a difference, and `--replace-studio` left Studio's hour as it was.
 - **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.

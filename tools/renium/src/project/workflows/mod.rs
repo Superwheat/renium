@@ -4629,6 +4629,7 @@ mod tests {
         assert!(docs("readme").starts_with("# Renium CLI"));
         assert!(docs("RENIUM.md").contains("# Renium for agents"));
         assert!(docs("sync").starts_with("# Sync"));
+        let mut wrong = Vec::new();
         for (topic, command, section) in [
             ("live sync", "rbx lon: ", "## Live Sync"),
             ("undo", "rbx rev: ", "## File-backed undo"),
@@ -4703,12 +4704,87 @@ mod tests {
                 "rbx bs --where: ",
                 "Roblox: ",
             ),
+            ("undo my last push", "rbx rev: ", "Roblox: "),
+            ("push one script", "rbx ps: ", "rbx docs "),
+            ("pull changes from studio", "rbx pl: ", "rbx docs "),
+            ("compare two versions of a place", "rbx cmp: ", "Roblox: "),
+            ("set up a new project", "rbx init: ", ""),
+            ("simulate slow internet", "rbx net: ", "rbx docs "),
+            ("stop the running test", "rbx play -x: ", "rbx docs "),
+            (
+                "run a test with a phone",
+                "rbx play --device: ",
+                "rbx docs ",
+            ),
+            ("open a published place", "rbx so: ", "rbx docs "),
+            ("insert a free model", "rbx ai: ", "rbx docs "),
+            ("work with a friend on one project", "rbx collab: ", ""),
+            ("move the character", "rbx go: ", "Roblox: "),
+            ("find where a function is used", "rbx sg: ", ""),
+            // What `rbx oc` does with the published game.
+            ("download a game", "rbx oc fetch: ", "rbx docs "),
+            ("ban a player", "rbx oc restriction ban: ", "## Bans"),
+            (
+                "restart servers",
+                "rbx oc universe migrate: ",
+                "## Restart servers",
+            ),
+            (
+                "restart servers after an update",
+                "rbx oc universe migrate: ",
+                "Roblox: ",
+            ),
+            (
+                "message all servers",
+                "rbx oc universe message: ",
+                "Roblox: ",
+            ),
+            (
+                "live server logs",
+                "rbx oc server logs: ",
+                "## Live servers",
+            ),
+            (
+                "what does the game earn",
+                "rbx oc analytics metrics: ",
+                "## Analytics",
+            ),
+            ("make a game pass", "rbx oc pass create: ", "Roblox: "),
+            (
+                "sell a pass in the shop",
+                "rbx docs best-practices/ui: ",
+                "Roblox: ",
+            ),
+            (
+                "restore an old version of a player's save",
+                "rbx oc data revisions: ",
+                "Roblox: ",
+            ),
+            (
+                "change a value in a data store",
+                "rbx oc data upsert: ",
+                "Roblox: ",
+            ),
+            (
+                "which permissions does the key need",
+                "rbx oc key: ",
+                "Roblox: ",
+            ),
         ] {
             let text = docs(topic);
-            assert!(
-                text.starts_with(command) && text.contains(section),
-                "{topic}: {text}"
-            );
+            if !(text.starts_with(command) && text.contains(section)) {
+                wrong.push(format!(
+                    "{topic}: {}",
+                    text.lines().take(5).collect::<Vec<_>>().join(" | ")
+                ));
+            }
+        }
+        for (line, ..) in crate::cli::jobs::ONLINE {
+            let lines = [line.to_string()];
+            let shown = crate::cloud::docs::section_on("", &lines, EMBEDDED_AGENT_GUIDES);
+            if shown.is_none() {
+                wrong.push(format!("no guide shows rbx {line}"));
+            }
         }
         assert_eq!(docs("roblox undo"), "Roblox: undo");
         for topic in [
@@ -4720,9 +4796,15 @@ mod tests {
             "touch a part to give coins",
             "walk speed",
             "point light",
+            "award a badge",
+            "kick a player",
         ] {
-            assert_eq!(docs(topic), format!("Roblox: {topic}"));
+            let text = docs(topic);
+            if text != format!("Roblox: {topic}") {
+                wrong.push(format!("{topic}: {text}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
