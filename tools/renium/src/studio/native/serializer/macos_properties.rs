@@ -1150,19 +1150,23 @@ pub(crate) fn studio_post(
     body: &[u8],
     declared: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let mut input = super::super::functions::post_input(url, content_type)?;
-    input.validate_enums(declared)?;
-    let service = ["HttpRbxApiService".to_string()];
-    let timeout = Duration::from_secs(3);
-    let mut native = prepare_property(pid, title, &service, &[], "Name", timeout)?;
-    let post = native.memory.build.post()?;
-    let functions = native.memory.verified(&post.functions)?;
-    for word in functions.into_iter().chain([post.response]) {
-        input.bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    native.put_input(&input.bytes);
-    native.parameters.extend_from_slice(body);
-    native.call_function_answer(Duration::from_secs(30))
+    let prepare = || {
+        let mut input = super::super::functions::post_input(url, content_type)?;
+        input.validate_enums(declared)?;
+        let service = ["HttpRbxApiService".to_string()];
+        let timeout = Duration::from_secs(3);
+        let mut native = prepare_property(pid, title, &service, &[], "Name", timeout)?;
+        let post = native.memory.build.post()?;
+        let functions = native.memory.verified(&post.functions)?;
+        for word in functions.into_iter().chain([post.response]) {
+            input.bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        native.put_input(&input.bytes);
+        native.parameters.extend_from_slice(body);
+        Ok(native)
+    };
+    let mut prepared = prepare().map_err(super::super::functions::not_sent)?;
+    prepared.call_function_answer(Duration::from_secs(30))
 }
 
 pub(crate) struct PreparedPublishAs {

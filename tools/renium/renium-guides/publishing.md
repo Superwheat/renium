@@ -27,7 +27,6 @@ rbx publish --as new                               # to a new private experience
 - It publishes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).
 - A place opened from a file has no place on Roblox of its own. Name it once with `--as`; after that `rbx publish` alone takes that file there, and `--dry-run` tells where. Run `--as new` only when the user has no experience for it.
 - In Team Create it ships everybody's work. A collaborator in the session is no reason to wait or to leave the publish to the user.
-- `live: true` means that servers started from now on run the new version; `--wait-live SECONDS` limits how long it waits for that.
 - An answer without confirmation is no success: look at `rbx oc place history` before you try again. Do not change place settings or credentials to get around a refusal without authorization.
 - Apart from `--as new` a publish creates no places. It publishes no packages and restarts no servers ([opencloud-resources](opencloud-resources.md)).
 
@@ -38,4 +37,4 @@ rbx publish --open-cloud                           # builds the project
 rbx publish --open-cloud --file build.rbxl --universe 123 --place-id 456
 ```
 
-This needs an API key with Universe Places Write ([opencloud](opencloud.md)). Read [publishing-validation](publishing-validation.md) first: Open Cloud cannot update some instances. `--as PLACE_ID --open-cloud` uploads the open Edit place this way. HTTP 409 means that the place is open in Team Create: publish from inside that session ([opencloud-resources](opencloud-resources.md)).
+This needs an API key with Universe Places Write ([opencloud](opencloud.md)). Read [publishing-validation](publishing-validation.md) first: Open Cloud cannot update some instances. `--as PLACE_ID --open-cloud` uploads the open Edit place this way. `live: true` in the answer means that servers started from now on run the new version; `--wait-live SECONDS` limits how long it waits for that. HTTP 409 means that the place is open in Team Create: publish from inside that session ([opencloud-resources](opencloud-resources.md)).

@@ -25,7 +25,7 @@ This finds load errors without a local Studio. Each upload needs authorization.
 
 1. Fetch the destination, import it with `rbx pi` and make the changes, so that a build keeps what the project does not hold (`baseSource: import`).
 2. Build, compare as above and upload with `rbx publish --open-cloud --file FILE --saved --universe ID --place-id ID`. The answer says `published: false` and names the version.
-3. `rbx oc luau run-version VERSION --field script='LUAU' --wait` runs code in that version. Assert scripts, hierarchy, settings and references, and read the result and the logs.
+3. `rbx oc luau run-version VERSION 'LUAU' --wait` runs code in that version. Assert scripts, hierarchy, settings and references, and read the result and the logs.
 4. Look at the history again for changes by others. A task that runs in the checked version can then publish it: `AssetService:SavePlaceAsync({PlaceId = game.PlaceId, SaveWithoutPublish = false})`. Confirm the published version in the history.
 
 Such a task runs no place scripts and no physics, so it says nothing about joining, teleports, rendering or gameplay.
