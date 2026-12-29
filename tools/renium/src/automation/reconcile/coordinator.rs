@@ -2979,7 +2979,7 @@ impl Coordinator {
         let phase = Instant::now();
         let requires_stage = super::push_flow::requires_temporary_stage(root)?;
         let stage = if requires_stage {
-            ExportProjectStage::create(root, &source, &services)?
+            ExportProjectStage::create_to_send(root, &source, &services)?
         } else {
             ExportProjectStage::create_for_comparison(root, &source, &[])?
         };

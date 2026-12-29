@@ -219,6 +219,17 @@ pub(crate) fn without_stage(message: &str) -> String {
     named
 }
 
+/// What a copy of the project is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageUse {
+    /// Takes what Studio holds, in place of the project's files.
+    Capture,
+    /// Is sent to Studio.
+    Push,
+    /// Takes what Studio holds, without the project's files.
+    Comparison,
+}
+
 pub(crate) struct ExportProjectStage {
     pub(crate) project_root: PathBuf,
     container: PathBuf,
@@ -327,7 +338,33 @@ impl ExportProjectStage {
     }
 
     pub(crate) fn create(project_root: &Path, src_dir: &Path, services: &[String]) -> Result<Self> {
-        Self::create_inner(project_root, src_dir, services, true, false, None, None)
+        Self::create_inner(
+            project_root,
+            src_dir,
+            services,
+            StageUse::Capture,
+            false,
+            None,
+            None,
+        )
+    }
+
+    /// Like `create`, for a push that writes what it sends into the copy
+    /// before anything reads that: its services are composed only then.
+    pub(crate) fn create_to_send(
+        project_root: &Path,
+        src_dir: &Path,
+        services: &[String],
+    ) -> Result<Self> {
+        Self::create_inner(
+            project_root,
+            src_dir,
+            services,
+            StageUse::Push,
+            false,
+            None,
+            None,
+        )
     }
 
     /// Like `create`, with the publication baseline of the stage's publish
@@ -344,7 +381,7 @@ impl ExportProjectStage {
             project_root,
             src_dir,
             services,
-            true,
+            StageUse::Capture,
             false,
             Some(baseline),
             None,
@@ -361,7 +398,7 @@ impl ExportProjectStage {
             project_root,
             src_dir,
             services,
-            true,
+            StageUse::Capture,
             true,
             Some(baseline),
             None,
@@ -379,7 +416,7 @@ impl ExportProjectStage {
             project_root,
             src_dir,
             services,
-            true,
+            StageUse::Capture,
             true,
             baseline,
             Some(captured_services),
@@ -393,7 +430,15 @@ impl ExportProjectStage {
         src_dir: &Path,
         services: &[String],
     ) -> Result<Self> {
-        Self::create_inner(project_root, src_dir, services, true, true, None, None)
+        Self::create_inner(
+            project_root,
+            src_dir,
+            services,
+            StageUse::Capture,
+            true,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn copy_gate(&self) -> Option<crate::snapshot::import::ImportReadyGate> {
@@ -423,19 +468,28 @@ impl ExportProjectStage {
         services: &[String],
     ) -> Result<Self> {
         let _span = crate::app::profile::span("export project stage for comparison");
-        Self::create_inner(project_root, src_dir, services, false, false, None, None)
+        Self::create_inner(
+            project_root,
+            src_dir,
+            services,
+            StageUse::Comparison,
+            false,
+            None,
+            None,
+        )
     }
 
     fn create_inner(
         project_root: &Path,
         src_dir: &Path,
         services: &[String],
-        clone_project_data: bool,
+        stage_use: StageUse,
         background_copy: bool,
         baseline: Option<PublishBaseline<'_>>,
         captured_services: Option<&[String]>,
     ) -> Result<Self> {
         let started = Instant::now();
+        let clone_project_data = stage_use != StageUse::Comparison;
         let project_name = project_root
             .file_name()
             .context("Project root has no directory name")?;
@@ -596,7 +650,7 @@ impl ExportProjectStage {
             .transpose()?;
         // One without the project's files has none to compose.
         let composes = match &loaded {
-            Some(loaded) if !clone_project_data => {
+            Some(loaded) if stage_use != StageUse::Capture => {
                 !config::project_requires_temporary_stage(loaded)?
             }
             _ => true,

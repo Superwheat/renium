@@ -4271,7 +4271,7 @@ fn dropped_since_last_sync(
     }
     let source = project_relative_source_root(root, &args.project.src_root)?;
     let services = services_for_snapshot_paths(context, &described);
-    let stage = ExportProjectStage::create(root, &source, &services)?;
+    let stage = ExportProjectStage::create_to_send(root, &source, &services)?;
     let changes =
         super::push_plan::described_changes(context, (&stage, &source), &held, &described)?;
     Ok(Some(ReconcilePushPlan {
