@@ -24,7 +24,7 @@ const JOBS: &[(&str, &str)] = &[
     ("status", "connect connection disconnect"),
     (
         "turn",
-        "turns queue line reserve lock claim share sharing agents busy",
+        "turns queue line reserve lock claim share sharing agents busy wait free using",
     ),
     ("so", "open launch published"),
     ("ro", "restart"),
@@ -84,6 +84,11 @@ const JOBS: &[(&str, &str)] = &[
         "same identical unchanged before compare pictures screenshots",
     ),
     ("sc --levels", "levels graphics quality several"),
+    (
+        "sc --around",
+        "side sides every all angles around behind below underneath shape model mesh holes gaps flicker flickers \
+         faces z fighting loose",
+    ),
     ("l", "run ex exec eval e code luau chunk"),
     ("l -a", "argument arguments pass"),
     ("l -o", "result answer output write long cut truncated"),
@@ -126,8 +131,9 @@ const JOBS: &[(&str, &str)] = &[
         "plugin plugins toolbar button panel widget menu dialog",
     ),
     ("go", "walk jump point move character"),
-    ("do", "check kept again"),
+    ("do", "check kept again still valid broken"),
     ("do --keep", "keep"),
+    ("do --accept", "accept update range varies differs expected"),
     (
         "test --offline",
         "offline unit spec specs pure module without luau files",
@@ -165,6 +171,16 @@ const JOBS: &[(&str, &str)] = &[
         "microprofiler scope profiler single recording capture",
     ),
     ("perf compare", "compare builds recordings captures"),
+    ("perf analyze --worst", "worst slowest bad frames"),
+    (
+        "perf analyze --each",
+        "every each single frame frames time numbers scope step label over",
+    ),
+    (
+        "perf analyze --during",
+        "moment between marks labels recording during span",
+    ),
+    ("perf means", "mean means name names scope scopes explain"),
     (
         "perf --since",
         "explosion explodes effect event after drops",
@@ -328,7 +344,7 @@ pub(crate) fn kind_of_work(text: &str) -> Option<&'static str> {
 
 /// Words that say nothing about the job.
 const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
-    is as it by that this what which where who why when one take make get show see go use";
+    is as it by that this what which where who why when until now were was did one take make get show see go use";
 
 /// Words for what nearly every job is done to.
 const THINGS: &str = "studio place game file files code script scripts source instance instances part parts \
@@ -344,6 +360,7 @@ const SHARED: &str = "automatic updates start end run history property attribute
     pass product move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon every each thing model effect light lights shadow \
     asset texture mesh sounds animations loaded most remote remotes event after fires begin begins \
+    around behind below shape flicker faces z fighting wait during names \
     happens count list class many several long keep connection connections loop minutes module without \
     another turn turns before same result answer write pass off switch luau scope single drawing";
 
@@ -498,15 +515,18 @@ fn near(parent: &Command, top: bool, name: &str) -> Vec<String> {
 }
 
 /// What the examples of a command say beside `rbx perf scene`, an action
-/// that is no command of its own.
+/// that is no command of its own, or beside its option.
 fn example_of(parent: &Command, line: &str) -> Option<String> {
     let command = parent.find_subcommand(line.split(' ').next()?)?;
     let examples = command.get_after_help()?.to_string();
-    let shown = format!("rbx {line}");
+    let (action, option) = line.split_once(" -").unwrap_or((line, ""));
+    let shown = format!("rbx {action} ");
+    let option = format!(" -{option}");
     let mut lines = examples.lines().map(str::trim);
     let line = lines.find(|example| {
         let rest = example.strip_prefix(&shown);
-        rest.is_some_and(|rest| rest.starts_with(' ') && rest.trim().contains("  "))
+        let told = rest.is_some_and(|rest| rest.trim().contains("  "));
+        told && (action == line || example.contains(&option))
     })?;
     line.rsplit_once("  ")
         .map(|(_, text)| text.trim().to_owned())

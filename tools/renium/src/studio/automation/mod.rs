@@ -86,6 +86,7 @@ pub(crate) use console::{
     console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
+pub(crate) use microprofiler::named_scope;
 pub(crate) use movers::attach_script_notes;
 use network::Preset;
 pub(crate) use pushed::PushedScripts;
@@ -1678,6 +1679,9 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     if result["alreadyRunning"] == true {
         // The scripts it runs are older than this push.
         args.push = None;
+        if !args.stop_after {
+            result["note"] = json!(RAN_BEFORE);
+        }
     } else if let Some(place) = place.as_deref()
         && !args.stop_after
     {
@@ -5232,6 +5236,8 @@ fn started_result(
     }
     result
 }
+
+const RAN_BEFORE: &str = "this Play ran before, with all that earlier calls changed in it. Yours: `rbx play -r` starts afresh. Another agent's: `-w 300` waits for its end, `rbx turn NAME MINUTES WHY` gets in line for Studio";
 
 fn multi_client_note(players: u32) -> String {
     format!(

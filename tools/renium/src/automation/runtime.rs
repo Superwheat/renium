@@ -585,7 +585,7 @@ fn refuse_direct_edit_during_play(
 ) -> Result<()> {
     if edit_runtime_in_play(bridge, context.runtime_id.as_deref()) {
         bail!(
-            "Studio is in Play, so `rbx {command}` cannot change the Edit place now; stop the session (`rbx play -x`) and run it again, or edit the saved data (`rbx bs`, `rbx rm`) and push it afterwards"
+            "Studio is in Play, so `rbx {command}` cannot change the Edit place now. Edit the saved data (`rbx bs`, `rbx br`) and push it afterwards, or stop the session if it is yours (`rbx play -x`). When another agent plays, `-w 300` waits for its end"
         );
     }
     Ok(())

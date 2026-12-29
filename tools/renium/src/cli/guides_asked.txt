@@ -23,9 +23,9 @@ compare two films | capture-device#Record motion
 compare two recordings | performance#Is it faster;capture-device#Record motion
 compare two pictures | capture-device#Does it still
 compare sounds | capture-device#Sound
-take turns studio | links#Several agents;playtest#Shared sessions;playtest#Start a session
-wait until another agent is done with studio | playtest#Shared sessions;links#Several agents;advanced#Studio is busy
-several agents one studio | links#Several agents;playtest#Shared sessions
+take turns studio | links#Taking turns
+wait until another agent is done with studio | links#Taking turns;playtest#Shared sessions;links#Several agents;advanced#Studio is busy
+several agents one studio | links#Taking turns;links#Several agents;playtest#Shared sessions
 run a script without Studio | playtest#Tests without Studio
 run a module of the game without Studio | playtest#Tests without Studio
 run luau against the files | playtest#Tests without Studio
@@ -44,8 +44,28 @@ same random seed every play | playtest#
 try a changed module without changing the project | runtime#;playtest#
 compare old and new version of a script | data-inspect#Compare
 see a model from all sides | capture-device#Capture a picture
+look at a prop from below | capture-device#Capture a picture
+holes in a mesh | capture-device#What;capture-device#Capture a picture
+faces that flicker | capture-device#What
+reserve studio for myself | links#Taking turns
+who is using studio | links#Taking turns;playtest#Shared
+wait for studio to be free | links#Taking turns;advanced#Studio is busy
+get in line for studio | links#Taking turns
+wait until studio is free | links#Taking turns
+loose parts in a model | capture-device#What;capture-device#Capture a picture
+z fighting | capture-device#What;capture-device#Capture a picture
+another agent stopped my play | playtest#Shared sessions;links#Taking turns
+which frames were the worst | performance-profiler#Look
+time of a scope in every frame | performance-profiler#Look
+one moment of a recording | performance-profiler#Look
+meaning of a scope name | performance-profiler#Look
+numbers of every frame as json | performance-profiler#Look
+how much of the frame is studio itself | performance-profiler#Look;performance#What is slow
+a kept check fails because a number varies | playtest#Kept checks
+accept the new values of a check | playtest#Kept checks
+kept check uses a function that is gone | playtest#Kept checks;data#Check scripts
 pictures at several graphics levels | capture-device#Capture a picture;capture-device#Render quality
-frame time of every frame | performance-profiler#Look into;performance#What is slow
+frame time of every frame | performance-profiler#Look into
 what takes time in a frame | performance#What is slow
 which script is slow | performance#What is slow;performance-profiler#Look
 shadows cost | performance#What costs

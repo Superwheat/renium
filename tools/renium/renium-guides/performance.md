@@ -5,13 +5,15 @@ These commands answer by name and path, let variants take turns so that noise fa
 | Question | Command |
 |---|---|
 | What limits the frame rate, which script is slow, what makes the spikes | `rbx perf -p 1 --seconds 5`, the server with `--server` |
+| What did the worst frames do, without Studio's own work | `rbx perf analyze FILE --worst game` |
+| What did a scope, script or label take in every frame, or in one moment | `rbx perf analyze FILE --scope NAME --each frame`, `--during 2..4.5` ([profiler](performance-profiler.md)) |
+| What does the name of a scope mean | `rbx perf means updatePerform` |
 | What does every model, look, light, shadow and effect in view cost | `rbx perf scene -p 1` |
 | Which of these things costs most, is it faster without them | `rbx perf -p 1 --variant all '' --variant 'no rain' LUAU` |
 | What does an explosion or an opened menu cost | `rbx perf -p 1 --seconds 20 --since LUAU --every 5` |
 | Which textures, meshes and sounds fill the memory | `rbx perf assets -p 1` |
 | What leaks | `rbx perf -p 1 --repeat 300 LUAU`, `rbx perf heap --server`, `rbx sg --unkept` |
 | What fills the connection | `rbx perf network -p 1` |
-| What is in one frame or one scope of a recording | `rbx perf analyze FILE` ([profiler](performance-profiler.md)) |
 | Which of two builds is faster | `rbx perf compare A B A B` |
 
 ## What is slow and limits the frame rate: `rbx perf --seconds`
