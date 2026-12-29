@@ -632,8 +632,9 @@ if [ "${1:-}" = "--uninstall" ]; then
     if command -v "$editor" >/dev/null 2>&1 &&
       has_renium_extension "$(editor_extension_root "$editor")"
     then
+      # An editor that fails here does not matter: its folder goes further below.
       "$editor" --extensions-dir "$(editor_extension_root "$editor")" \
-        --uninstall-extension local.renium || extension_failure=1
+        --uninstall-extension local.renium || true
     fi
   done
   if [ -n "${RENIUM_EXTENSION_ROOT:-}" ]; then
@@ -647,7 +648,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     done
     if [ "$custom_is_standard" -eq 0 ]; then
       "$RENIUM_EDITOR_CLI" --extensions-dir "$RENIUM_EXTENSION_ROOT" \
-        --uninstall-extension local.renium || extension_failure=1
+        --uninstall-extension local.renium || true
     fi
   fi
   for editor in $editors ${RENIUM_EXTENSION_ROOT:+custom}; do

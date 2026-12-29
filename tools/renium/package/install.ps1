@@ -775,15 +775,12 @@ try {
     $coreFailure = $null
     $pathFailure = $null
     foreach ($editor in $editorInstalls) {
-        if ($null -ne $editor.Cli) {
+        # An editor that fails here does not matter: its folder goes further below.
+        if ($null -ne $editor.Cli -and @(Get-ReniumExtensionDirectories $editor.Root).Count -gt 0) {
             try {
                 & $editor.Cli --extensions-dir $editor.Root --uninstall-extension local.renium
-                if ($LASTEXITCODE -ne 0) {
-                    $extensionFailures += $editor.Name
-                }
             }
             catch {
-                $extensionFailures += $editor.Name
             }
         }
     }
@@ -884,8 +881,7 @@ try {
         $partialFailures += "the user PATH ($pathFailure)"
     }
     if ($partialFailures.Count -gt 0) {
-        $coreState = if ($coreFailure) { "the core may still be installed" } else { "the core was removed" }
-        throw "Renium uninstall is incomplete; $coreState. Remaining work: $($partialFailures -join '; ')"
+        throw "This could not be removed: $($partialFailures -join '; ')."
     }
     Complete-ReniumInstallTransaction
     Clear-ReniumUpdaterState
@@ -898,9 +894,9 @@ try {
             Restore-ReniumInstallTransaction
         }
         catch {
-            throw "$($originalError.Exception.Message) Rollback was incomplete: $($_.Exception.Message)"
+            throw "Renium uninstall failed and rollback was incomplete: $($_.Exception.Message) $($originalError.Exception.Message)"
         }
-        throw $originalError
+        throw "Renium uninstall failed; the previous installation was restored. $($originalError.Exception.Message)"
     }
     }
 
