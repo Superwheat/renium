@@ -148,7 +148,8 @@ function BridgeShape.create(context)
 			local one = entry(part, box, near)
 			if one.kind == "Mesh" then
 				local content = part.MeshContent
-				local key = content.Uri or content.Object
+				-- A test's client does not get a mesh that a script made in Edit.
+				local key = content.Uri or content.Object or ""
 				if read.meshes[key] == nil then
 					read.meshes[key] = { waits = true }
 					task.spawn(function()

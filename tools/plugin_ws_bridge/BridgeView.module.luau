@@ -127,7 +127,8 @@ end
 -- with what their effects reach and then the middle and size of the parts alone,
 -- `isPlace(folder)` whether it is one place, `things(folder)` what it holds one
 -- by one, `ground(x, z)` a place on the ground, `element(x, y)` what the
--- interface draws at a point of the screen,
+-- interface draws at a point of the screen, `visit`, `sight` and
+-- `inside` are of BridgeVisit,
 -- `load(target, seconds)` waits for its meshes and says how many are missing,
 -- `inTheWay(camera, place, fov)` says what fills most of the picture from too near,
 -- `set` writes a property and `move` a parent without a Live Sync change,
@@ -141,32 +142,38 @@ function BridgeView.create(context)
 	local views = {}
 	local ended = {}
 
-	local function blockerFor(target, box: CFrame)
-		local params = RaycastParams.new()
-		params.IgnoreWater = true
-		if target then
-			params:AddToFilter(target)
-		end
+	local function blockerFor(box: CFrame, ...)
+		local sight = context.sight({ ... })
 		return function(from: Vector3, to: Vector3)
 			local start = box * from
-			local way = box * to - start
-			for _ = 1, 20 do
-				local hit = workspace:Raycast(start, way, params)
-				if hit == nil then
-					return nil
-				elseif hit.Instance.Transparency < 0.8 then
-					return hit.Instance
-				end
-				params:AddToFilter(hit.Instance)
-			end
-			return nil
+			local hit = sight(start, box * to - start)
+			return hit and hit.Instance
 		end
+	end
+
+	-- From where to look at a thing in this box, and at what point of it, in the
+	-- space of the box: from outside, or from inside a room that is `visited` or
+	-- that nobody sees from outside. `player` is a character to look past.
+	local function sideOf(params, camera, thing, player, box: CFrame, size: Vector3, inner: Vector3?, solid: Vector3?)
+		local aspect, kept = shapeOf(camera, params.aspect)
+		local chosen = BridgeView.choose(size, params.fov, aspect, blockerFor(box, thing, player), inner, solid, kept)
+		local covered = 2 * chosen.seen < #SAMPLES
+		if thing == nil or not (params.visit or covered) then
+			return chosen
+		end
+		local inside = context.inside(box, size, { player }, params.fov, aspect)
+		if inside == nil or not (covered or inside.isRoom) then
+			return chosen
+		end
+		inside.within = true
+		inside.hidden = if params.visit then nil else chosen.hidden
+		return inside
 	end
 
 	-- What stands before all of a box, seen from `from` in its own space. What is
 	-- near a point is what the point is on.
 	local function hiddenFrom(target, box: CFrame, size: Vector3, from: Vector3)
-		local blocker, first = blockerFor(target, box), nil
+		local blocker, first = blockerFor(box, target), nil
 		for _, corner in { Vector3.zero, Vector3.new(0.4, 0.4, 0.4), Vector3.new(-0.4, 0.4, -0.4), Vector3.new(0.4, 0, -0.4), Vector3.new(-0.4, 0, 0.4) } do
 			local to = corner * size
 			local short = if target then 0 else math.min(POINT_STUDS / math.max((to - from).Magnitude, 0.01), 1)
@@ -592,10 +599,17 @@ function BridgeView.create(context)
 			return { ok = true, note = if near then `the camera: {near}` else nil }
 		end
 		local target, shown, box, size, inner, solid
-		local origin, notes = Vector3.zero, {}
+		local origin, notes, player = Vector3.zero, {}, nil
 		if params.path then
 			local problem
-			target, problem = context.find(params.path)
+			if params.visit then
+				target, notes, player = context.visit.bring(params, view.undo, function(thing, character)
+					local at, reach, middle, core = context.box(thing)
+					return at and at * sideOf(params, camera, thing, character, at, reach, middle, core).position
+				end)
+			else
+				target, problem = context.find(params.path)
+			end
 			target = target or params.play and context.motion.character(params.path)
 			if target == nil then
 				error(problem, 0)
@@ -634,7 +648,7 @@ function BridgeView.create(context)
 			from, box = stand.Position, box or stand * CFrame.new(0, 0, -20)
 			table.insert(notes, note)
 		end
-		local offset
+		local offset, toward = nil, Vector3.zero
 		if from then
 			view.fov = params.fov or camera.FieldOfView
 			offset = box:PointToObjectSpace(from)
@@ -643,10 +657,11 @@ function BridgeView.create(context)
 				table.insert(notes, `{context.pathOf(hidden)} hides {if shown then "it" else "that point"} from there`)
 			end
 		else
-			local aspect, kept = shapeOf(camera, params.aspect)
-			local chosen = BridgeView.choose(size, params.fov, aspect, blockerFor(shown, box), inner, solid, kept)
-			view.fov, offset = chosen.fov, chosen.position
-			if chosen.hidden then
+			local chosen = sideOf(params, camera, shown, player, box, size, inner, solid)
+			view.fov, offset, toward = chosen.fov, chosen.position, chosen.at or toward
+			if chosen.within then
+				table.insert(notes, if chosen.hidden then `from inside it, as {context.pathOf(chosen.hidden)} hides it from outside` else "from inside it")
+			elseif chosen.hidden then
 				table.insert(notes, `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`)
 			end
 		end
@@ -665,11 +680,11 @@ function BridgeView.create(context)
 			context.enlarge(view.undo)
 			view.frames = LEVEL_FRAMES
 		end
-		local start = CFrame.lookAt(box * offset, box.Position)
+		local start = CFrame.lookAt(box * offset, box * toward)
 		local pivot = if shown and shown:IsA("PVInstance") and from == nil then shown:GetPivot().Position else nil
 		local function goal()
 			local moved = if pivot then shown:GetPivot().Position - pivot else Vector3.zero
-			view.look = box.Position + moved
+			view.look = box * toward + moved
 			return start + moved
 		end
 		local actual = show(view, camera, goal)
@@ -703,7 +718,7 @@ function BridgeView.create(context)
 		local camera = workspace.CurrentCamera
 		local tall = math.tan(math.rad(view.fov or camera.FieldOfView) / 2)
 		local wide = tall * camera.ViewportSize.X / camera.ViewportSize.Y
-		local blocker = blockerFor(nil, view.actual or camera.CFrame)
+		local blocker = blockerFor(view.actual or camera.CFrame)
 		local names = {}
 		for index, point in points do
 			local across, down = point[1], point[2]

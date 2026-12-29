@@ -78,6 +78,7 @@ mod shape;
 mod start_memory;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
+mod visits;
 mod wait_parts;
 mod watched_value;
 
@@ -7377,9 +7378,17 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer, walks: bool) -
     let limit = Some(Duration::from_secs_f64(timeout + 30.0));
     let mut result =
         bridge.call_for_selector_with_timeout(method, walk.clone(), client, player, limit)?;
-    if let Some(places) = streamed_out(&result, bridge) {
-        walk["whereabouts"] = places;
-        result = bridge.call_for_selector_with_timeout(method, walk, client, player, limit)?;
+    if let Some(mut known) = streamed_out(&result, bridge) {
+        // The server has all of the world, so it also knows what is not there.
+        let lacks = known["lacks"]
+            .as_object()
+            .and_then(|lacks| lacks.values().next());
+        if let Some(lacks) = lacks {
+            result["error"] = lacks.clone();
+        } else {
+            walk["whereabouts"] = known["places"].take();
+            result = bridge.call_for_selector_with_timeout(method, walk, client, player, limit)?;
+        }
     }
     ensure_plugin_api_ok(&result)?;
     Ok(result)
@@ -7393,10 +7402,9 @@ fn walk_target(target: &str) -> Value {
 /// Where the server has the targets that a walk did not find on its client.
 fn streamed_out(refusal: &Value, bridge: &BridgeServer) -> Option<Value> {
     let paths = refusal.get("absent").filter(|paths| paths.is_array())?;
-    let found = bridge
+    bridge
         .call_for_target("whereIs", json!({ "paths": paths }), BridgeTarget::Server)
-        .ok()?;
-    Some(found["places"].clone()).filter(Value::is_object)
+        .ok()
 }
 
 pub(crate) fn goto_command(args: GotoArgs) -> Result<()> {
@@ -7521,7 +7529,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         ),
     };
-    let screen = (shows_client && !args.no_settle && args.preview.is_none())
+    let settles = !args.no_settle && args.preview.is_none() && args.view.visit.is_none();
+    let screen = (shows_client && settles)
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
         .flatten();
     let output = match &args.output {
@@ -7689,6 +7698,9 @@ fn same_as(
     Ok(result)
 }
 
+/// How long it may take to bring the player to a place that is not loaded.
+const VISIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// What the plugin watches while a view is recorded: for how many seconds at
 /// most, whether also the sounds a player hears, and the size it is drawn in
 /// where that is not the window's.
@@ -7764,6 +7776,20 @@ impl View {
             point.is_none() || point != from,
             "--from is the point --look-at names; use another one"
         );
+        let visited = args.look_at.as_ref().filter(|_| args.visit.is_some());
+        anyhow::ensure!(
+            visited.is_none() || point.is_none(),
+            "--visit takes a path or what a place is; `rbx go X,Z --tp` and then `rbx sc --look-at X,Z` show a point"
+        );
+        // The server has all of the world, a client only what is near.
+        let known = (visited.filter(|_| target == BridgeTarget::Client))
+            .and_then(|path| {
+                let asked = json!({ "paths": [path] });
+                let known = bridge.call_for_target("whereIs", asked, BridgeTarget::Server);
+                Some((known.ok()?, path))
+            })
+            .map(|(mut known, path)| (known["places"][path].take(), known["lacks"][path].take()));
+        let (spots, lacks) = known.unwrap_or_default();
         let runtime = bridge.runtime_pin_for_selector(target, player)?.runtime_id;
         let mut said = bridge.call_for_selector_runtime_with_timeout(
             "cameraCapture",
@@ -7784,12 +7810,15 @@ impl View {
                 "clear": args.clear,
                 "aspect": args.aspect,
                 "around": args.around,
+                "visit": args.visit,
+                "spots": spots,
+                "lacks": lacks,
                 "seconds": watched.map(|watched| watched.seconds),
             }),
             target,
             player,
             Some(&runtime),
-            None,
+            args.visit.map(|_| VISIT_TIMEOUT),
         )?;
         if let Err(error) = ensure_plugin_api_ok(&said) {
             let reason = missing_step(&error.to_string())
@@ -7814,6 +7843,7 @@ impl View {
             from: point(&said["from"], &args.from),
             fov: said["fov"].as_f64().or(args.fov),
             clear: said["clear"] == true,
+            visit: None,
             ..args.clone()
         };
         if said["held"] == false {
@@ -8266,35 +8296,41 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
         input_command_result(op::SHOT, asked, &args.bridge, true)
     };
     let levels = std::mem::take(&mut args.levels);
-    if levels.is_empty() {
+    let places = std::mem::take(&mut args.visit);
+    if levels.is_empty() && places.is_empty() {
         return print_json_result(&ask(&args, output.as_deref())?, false);
-    }
-    let mut result = Value::Null;
-    let mut sheet = None;
-    for (index, level) in levels.iter().enumerate() {
-        args.view.level = Some(*level);
-        let shot = ask(&args, None)?;
-        let path = shot["path"].as_str().context("There is no picture")?;
-        let (pixels, size) = crate::system::picture::rgba(&fs::read(path)?)?;
-        let _ = fs::remove_file(path);
-        let rgb = pixels.chunks_exact(4).flat_map(|pixel| &pixel[..3]);
-        let rgb = rgb.copied().collect::<Vec<_>>();
-        sheet
-            .get_or_insert_with(|| recording_review::Sheet::filled(size, levels.len(), None, 1.0))
-            .add_sized(index, &rgb, size, &level.to_string());
-        if index == 0 {
-            result = shot;
-        }
     }
     let output = match output {
         Some(output) => output,
         None => captures::new_file("shot", "png")?,
     };
-    if let Some(sheet) = sheet {
-        sheet.save(&output)?;
-    }
+    let shoot = |place: Option<(&String, u32)>| {
+        let mut args = args.clone();
+        if let Some((place, number)) = place {
+            args.view.look_at = Some(place.clone());
+            args.view.visit = Some(number);
+        }
+        move |level: Option<u8>| {
+            let mut args = args.clone();
+            args.view.level = level.or(args.view.level);
+            ask(&args, None)
+        }
+    };
+    let mut result = if places.is_empty() {
+        visits::at_levels(&levels, &output, shoot(None))?
+    } else {
+        let mut visits = visits::Visits::default();
+        for (index, place) in places.iter().enumerate() {
+            let before = places[..index].iter().filter(|other| *other == place);
+            let number = before.count() as u32 + 1;
+            visits.add(place, &levels, shoot(Some((place, number))));
+        }
+        visits.told(&levels, &output)?
+    };
     result["path"] = json!(output.display().to_string());
-    result["levels"] = json!(levels);
+    if !levels.is_empty() {
+        result["levels"] = json!(levels);
+    }
     for key in ["width", "height", "clickAs"] {
         result[key].take();
     }

@@ -3102,17 +3102,15 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return player and player.Character
 	end
 
-	-- What `pathText` names in the world, from Workspace unless it starts at
-	-- `game`. Of several the one nearest to `from`, or to the player's character
-	-- and else the camera, that is not in `passed`; and then how many there are.
-	function api.resolveWorldInstance(pathText: string, from: Vector3?, passed: { [any]: boolean }?): (any, string?, number?)
+	-- All that `pathText` names in the world, from Workspace unless it starts at
+	-- `game`, or that has the traits it tells.
+	function api.worldInstances(pathText: string): ({ any }?, string?)
 		if pathText == "" then
 			return nil, "Missing world instance path"
 		end
 		local segments = splitAutomationPath(pathText)
 		local first = parseGuiSegment(segments[1])
 		local found = { if first == "game" then game else workspace }
-		local players = game:GetService("Players")
 		for index = if first == "game" or first == "Workspace" or first == "workspace" then 2 else 1, #segments do
 			local name, ordinal = parseGuiSegment(segments[index])
 			local matches = {}
@@ -3127,26 +3125,37 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				matches = { characterOf(name) }
 			end
 			if #matches == 0 then
-				return nil, ("Path segment '%s' not found under %s"):format(segments[index], found[1]:GetFullName())
+				local things, problem = require(script.Parent.BridgeWhich).things(pathText, api.worldInstances)
+				if things == nil or #things == 0 then
+					return nil, problem or ("Path segment '%s' not found under %s"):format(segments[index], found[1]:GetFullName())
+				end
+				return things
 			end
 			found = matches
 		end
-		if #found == 1 then
-			return found[1]
+		return found
+	end
+
+	-- What `pathText` names. Of several the one nearest to `from`, or to the
+	-- player's character and else the camera, that is not in `passed`; and then how
+	-- many there are.
+	function api.resolveWorldInstance(pathText: string, from: Vector3?, passed: { [any]: boolean }?): (any, string?, number?)
+		local found, problem = api.worldInstances(pathText)
+		if found == nil or #found == 1 then
+			return found and found[1], problem
 		end
-		local player = players.LocalPlayer
+		local player = game:GetService("Players").LocalPlayer
 		local character = player and player.Character
 		local at = from or if character then character:GetPivot().Position else workspace.CurrentCamera.CFrame.Position
 		local nearest, distance = nil, math.huge
 		for _, instance in found do
-			local away = if instance:IsA("PVInstance") and not (passed and passed[instance])
-				then (instance:GetPivot().Position - at).Magnitude
-				else math.huge
+			local place = not (passed and passed[instance]) and require(script.Parent.BridgeWhich).placeOf(instance)
+			local away = if place then (place - at).Magnitude else math.huge
 			if away < distance then
 				nearest, distance = instance, away
 			end
 		end
-		return nearest, `{#found} instances are called {pathText}; add [n]`, #found
+		return nearest, `{#found} things are {pathText}; name one: {pathOf(found[1])}`, #found
 	end
 
 	local function underPointer(position: Vector2, scope)

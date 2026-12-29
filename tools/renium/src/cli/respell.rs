@@ -330,6 +330,20 @@ impl<'a> Line<'a> {
             again[self.command_at] = "l".into();
             return Some(again);
         }
+        // A number that may be left out was, before the next word (`--around a.png`).
+        let value = named(error, ContextKind::InvalidValue);
+        let at = again.iter().position(|argument| *argument == *value);
+        if let Some(at) = at.filter(|_| number_meant(error).is_some())
+            && let Some(option) = again[at - 1].to_str()
+            && self.command.get_arguments().any(|arg| {
+                let values = arg.get_num_args();
+                is_typed(arg, option) && values.is_some_and(|values| values.min_values() == 0)
+            })
+        {
+            let option = again.remove(at - 1);
+            again.push(option);
+            return Some(again);
+        }
         // `-l` is the limit here and lists the files alone in grep.
         let counts = |arg: &Arg| arg.get_long() == Some("count") && !takes_value(arg);
         if let Some(at) = again.iter().position(|word| word == "-l")
@@ -763,6 +777,10 @@ mod tests {
                 &["co", "--limit=30", "-p", "1"],
             ),
             (&["sc", "--shot", "a.png"], &["sc", "--output", "a.png"]),
+            (
+                &["sc", "--look-at", "Shop", "--around", "a.png"],
+                &["sc", "--look-at", "Shop", "a.png", "--around"],
+            ),
             (
                 &["lc", "--server", "return 1", "-p", "1"],
                 &["l", "--server", "return 1", "-p", "1"],

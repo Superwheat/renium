@@ -3638,7 +3638,7 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts, models or positions (X,Y,Z, or X,Z for the ground there) to reach in this order",
+        help = "Parts, models or positions (X,Y,Z, or X,Z for the ground there) to reach in this order; also what a thing is, such as '@Kind=lab', tag:Shop or \"name:Door* @Floor=2\"",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
@@ -3686,7 +3686,7 @@ pub(super) struct GotoArgs {
     pub(super) speed_multiplier: f64,
 }
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 pub(super) struct ShotArgs {
     #[arg(
         long,
@@ -3805,6 +3805,14 @@ pub(super) struct ShotArgs {
         conflicts_with_all = ["from", "fov", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
     )]
     pub(super) around: Option<u32>,
+    #[arg(
+        help = "Show these places side by side, in a test with the player brought to each and back: a path, or what the place is, such as '@Kind=lab', tag:Shop or \"name:Room* @Floor=2\". Waits until it is loaded, shows a room from inside, and says which of them this game does not have. The same one twice is the next nearest",
+        long,
+        value_name = "PLACE",
+        num_args = 1..,
+        conflicts_with_all = ["look_at", "from", "around", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
+    )]
+    pub(super) visit: Vec<String>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
@@ -3870,6 +3878,11 @@ pub(super) struct CameraArgs {
     #[arg(skip)]
     #[serde(skip)]
     pub(super) around: Option<u32>,
+    /// The player is brought to what it looks at: of several to the one that
+    /// has this number by its distance.
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) visit: Option<u32>,
 }
 
 #[derive(Parser)]

@@ -361,7 +361,7 @@ local function load(name)
 	return luau.load(fs.readFile(`tools/plugin_ws_bridge/{name}.module.luau`), { environment = environment })()
 end
 environment = {
-	script = { Parent = { BridgeCrowd = "BridgeCrowd", BridgeGaze = "BridgeGaze" } },
+	script = { Parent = { BridgeCrowd = "BridgeCrowd", BridgeGaze = "BridgeGaze", BridgeVisit = "BridgeVisit", BridgeWhich = "BridgeWhich" } },
 	require = load,
 	game = {
 		GetService = function(_, name)
@@ -500,7 +500,10 @@ local walker = load("BridgeWalk").create({
 		end
 		local instance = Workspace
 		for name in string.gmatch(path, "[^%.]+") do
-			instance = assert(instance:FindFirstChild(name), path)
+			instance = instance:FindFirstChild(name)
+			if instance == nil then
+				return nil, `no {path}`
+			end
 		end
 		return instance
 	end,
@@ -891,6 +894,22 @@ part(Workspace, "Shelf", Vector3.new(30, 19.5, 0), Vector3.new(20, 1, 20))
 local moved = go({ "Shelf", { 5, 40, 5 } }, { tp = true })
 assert(table.concat(moved.reached, ", ") == "teleported to Workspace.Shelf, teleported to 5.0,40.0,5.0", table.concat(moved.reached, ", "))
 assert((character.root.Position - Vector3.new(5, 40, 5)).Magnitude < STAND + 0.2, tostring(character.root.Position))
+
+-- What the game shows only to who is near, by the place the server has it at.
+scene()
+part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(40, 1, 40))
+world.onFrame = function()
+	if Workspace:FindFirstChild("Hut") == nil and character.root.Position.X > 480 then
+		part(Workspace, "Hut", Vector3.new(500, -0.5, 0), Vector3.new(20, 1, 20))
+		survey()
+	end
+end
+local absent = go({ "Hut" }, { tp = true })
+assert(absent.absent[1] == "Hut", absent.error)
+local shown = go({ "Hut" }, { tp = true, whereabouts = { Hut = { { 900, -0.5, 0, 1 }, { 500, -0.5, 0, 1 } } } })
+arrives(shown, 1, "what shows only near it")
+assert(math.abs(character.root.Position.X - 500) < 1 and clock < 5, `at {character.root.Position} after {clock} s`)
+world.onFrame = nil
 
 -- One course walked to its end over what it cannot pass, and looked at in Edit.
 scene(120)

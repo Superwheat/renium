@@ -255,11 +255,11 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "go",
-        "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1\n  rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1\n  rbx go Workspace.Vault -p 1 --through Workspace.Guard\n  rbx go Obby.Stage1 Obby.Finish   # without Play: the way planned in Edit",
+        "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1\n  rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1\n  rbx go Workspace.Vault -p 1 --through Workspace.Guard\n  rbx go '@Kind=lab' tag:Shop -p 1\n  rbx go Obby.Stage1 Obby.Finish   # without Play: the way planned in Edit",
     ),
     (
         "sc",
-        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc --look-at ReplicatedStorage.Props --around\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc --from spawn\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --like design/Shop.html",
+        "Examples:\n  rbx sc --studio\n  rbx sc -p 1 docs/menu.png\n  rbx sc --look-at Workspace.Dummy\n  rbx sc --look-at ReplicatedStorage.Props --around\n  rbx sc -p 1 --look-at Workspace.Shop --from 20,12,20 --no-ui\n  rbx sc -p 1 --visit '@Kind=lab' tag:Shop Workspace.Tower\n  rbx sc --from spawn\n  rbx sc --look-at Workspace.Cave --lit\n  rbx sc --look-at R15 --play ServerStorage.Anims.Walk\n  rbx sc --look-at ReplicatedStorage.Effects.Hit --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --run 'VFX.hit(root().Position, 1)' --frames-ms 0,60,120,250,500\n  rbx sc -p 1 --like design/Shop.html",
     ),
     (
         "inp",
