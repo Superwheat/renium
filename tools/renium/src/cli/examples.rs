@@ -254,6 +254,10 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "Examples:\n  rbx wait -p 1 \"Shop.Window and me@Coins>=50\" --read Shop.Title.Text\n  rbx wait \"workspace:GetAttribute('Ready') ~= nil\" -c -t 20\n  rbx wait \"DataService.get(me)\" --result \"DataService.get(me).Coins\"",
     ),
     (
+        "turn",
+        "Examples:\n  rbx turn lamps 10 \"measure the lamps\" -- bash measure.sh   # waits in line, runs it, gives Studio back\n  rbx turn lamps 5 \"look at the shop\"   # returns when it is your turn\n  rbx play -s --turn lamps               # a command of the turn; RENIUM_TURN=lamps does it for a script\n  rbx turn lamps -x                      # gives Studio back\n  rbx turn                               # who has Studio, for how long, who is next\n\nIn an MCP call `turn lamps 5 \"look at the shop\"` stands first, and the lines below it are the turn.",
+    ),
+    (
         "go",
         "Examples:\n  rbx go \"Workspace.Shop.Door\" -p 1\n  rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1\n  rbx go Workspace.Vault -p 1 --through Workspace.Guard\n  rbx go Obby.Stage1 Obby.Finish   # without Play: the way planned in Edit",
     ),

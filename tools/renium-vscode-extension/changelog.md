@@ -7,6 +7,7 @@
 - **What every single thing costs.** `rbx perf scene -p 1 --all` measures every model, look, light, effect, interface, and script of a client's view, with a margin of error for each number. Pass paths, or `-` with a list from stdin, to measure only those. The list is saved as it grows, and `--resume FILE` continues after an interruption. It no longer needs a recording, whose own work used to count toward the result.
 - **What moving and changing things make others cost.** `rbx perf changing -p 1` lists what changes by itself, how often, and what each adds to a frame, including the shadows that lamps draw again because of it.
 - **One limit for long lists.** `rbx perf` accepts `--top` up to 100000 for every list; `assets --top 3000` was refused twice with two different limits.
+- **Renium speaks up before the memory runs out.** When little memory is free, a Studio or a running test can end at any moment. Renium now says so beside the answer of the next command, also while a long one still runs, and before a Play or a Studio starts. It names what Studio holds, the programs that hold most, and the one that grew most, for example `[memory] Only 1.4 of 32 GB of memory are free`. `rbx status` and `rbx perf` have the numbers at any time. When a Studio is gone that Renium did not close, the next command says how much memory was free just before.
 - **Broken kept checks are reported right away.** `rbx ps`, `rbx se`, and `rbx ck` list kept checks that use a function or module no script has any more (`brokenChecks`), including the script files outside `src` that checks run. `rbx ck --types` also finds calls whose arguments no longer fit, and `rbx sg` searches these files as well.
 - **`rbx docs` answers questions from Renium's own guides.** A question in your own words now finds the section that answers it: `rbx docs which model costs the most gpu time` names `rbx perf scene` and shows its part of the guide. Before, most such questions got an unrelated page of Roblox's documentation. `rbx docs GUIDE WORDS`, such as `rbx docs capture-device sound`, prints one section.
 - **Agents hear of a ready tool when they start to build their own.** When a Luau chunk measures what things cost by switching them off, counts memory by hand, or leaves listeners running, its answer names the command for it, once per agent. The performance guide begins with a table of questions and commands.
@@ -37,6 +38,14 @@
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.
+
+### New
+
+- **Several agents take turns in one Studio.** `rbx turn doors 10 "fit the new doors"` gets in line and returns when it is your turn. Until `rbx turn doors -x` gives Studio back, only commands with `--turn doors` (or `RENIUM_TURN=doors` in a script) work there; those of other agents wait or say at once whose turn it is and for how long. `rbx turn doors 5 "test the locks" -- bash locks.sh` waits, runs the script, and gives Studio back by itself.
+  - The order is that in which they asked, and `rbx turn` shows who has Studio, for how long, and who is next. `-w` on `play -s`, `test`, and edits takes a place in the same line; before, whoever asked at the right moment came first.
+  - Nobody is cut off in the middle: a turn goes on past its time while its agent works or nobody else waits. An agent that is gone does not block the line, and closing Studio does not end it.
+  - Editing, searching, checking, and building files goes on in everybody's turn, and what you do in Studio yourself never waits.
+  - Agents of one chat share an MCP server. With `turn doors` as the first line of a call, their calls run side by side and no longer end each other.
 
 ### Improvements
 

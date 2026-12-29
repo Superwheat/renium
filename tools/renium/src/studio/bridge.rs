@@ -3349,11 +3349,7 @@ impl BridgeServer {
             .insert(runtime_id.to_string());
         for channel in &self.channels {
             let mut retired = {
-                let mut sockets = match channel.sockets.try_lock() {
-                    Ok(sockets) => sockets,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => continue,
-                };
+                let mut sockets = channel.sockets.lock_recover();
                 let keys = sockets
                     .iter()
                     .filter(|(_, socket)| socket.bridge_info.runtime_id == runtime_id)
@@ -3375,6 +3371,26 @@ impl BridgeServer {
         });
     }
 
+    /// Every Studio that has connected, and whether it still runs.
+    pub(crate) fn studio_pids(&self) -> Vec<(u32, bool)> {
+        let routing = self.routing.lock_recover();
+        let mut pids = Vec::from_iter(routing.studios.values().copied());
+        drop(routing);
+        pids.sort_unstable();
+        pids.dedup();
+        let runs = |pid| (pid, crate::daemon::is_process_alive(pid));
+        pids.into_iter().map(runs).collect()
+    }
+
+    /// What a command says whose runtime has ended, with what the memory had to
+    /// do with it.
+    pub(crate) fn ended_text(&self, runtime: &str, target: BridgeTarget) -> String {
+        let pid = self.routing.lock_recover().studios.get(runtime).copied();
+        let memory = pid.and_then(crate::daemon::shortage::before_end);
+        let memory = memory.map_or(String::new(), |memory| format!(". {memory}"));
+        ended_text(target) + memory.trim_end_matches('.')
+    }
+
     pub(crate) fn studio_ended(&self, runtime: &str) -> bool {
         let routing = self.routing.lock_recover();
         let studio = routing.studios.get(runtime);
@@ -3392,8 +3408,9 @@ impl BridgeServer {
             window.is_some_and(|window| how_it_ended(self, &window).is_some())
         };
         if self.studio_ended(runtime) || play_ended() {
+            let ended = self.ended_text(runtime, target);
             self.retire_runtime(runtime);
-            bail!(ended_text(target));
+            bail!(ended);
         }
         Ok(())
     }
@@ -3401,8 +3418,8 @@ impl BridgeServer {
     /// Refuses the rest of a request whose Studio ended after it was selected.
     fn selected_studio_runs(&self) -> Result<()> {
         let selected = crate::app::context::automation_runtime();
-        if selected.is_some_and(|runtime| self.studio_ended(&runtime)) {
-            bail!(ended_text(BridgeTarget::Edit));
+        if let Some(runtime) = selected.filter(|runtime| self.studio_ended(runtime)) {
+            bail!(self.ended_text(&runtime, BridgeTarget::Edit));
         }
         Ok(())
     }
@@ -3418,64 +3435,48 @@ impl BridgeServer {
     }
 
     pub(crate) fn choose_runtime_pin(&self, target: BridgeTarget) -> Result<RuntimePin> {
-        let lock_deadline = Instant::now() + BRIDGE_CHANNEL_LOCK_TIMEOUT;
-        let matching_socket_count = loop {
-            let mut candidates: HashMap<String, RuntimePinCandidate> = HashMap::new();
-            let mut matching_socket_count = 0usize;
-            let mut busy = false;
+        let mut candidates: HashMap<String, RuntimePinCandidate> = HashMap::new();
+        let mut matching_socket_count = 0usize;
 
-            for channel in &self.channels {
-                let mut guard = match channel.sockets.try_lock() {
-                    Ok(guard) => guard,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => {
-                        busy = true;
-                        continue;
-                    }
-                };
-                self.ensure_place_unambiguous(channel, &mut guard, target)?;
-                for (role_key, socket) in guard.iter() {
-                    if !self.socket_matches_selector(role_key, socket, target) {
-                        continue;
-                    }
-                    matching_socket_count += 1;
-                    let runtime_id = socket.bridge_info.runtime_id.trim();
-                    if runtime_id.is_empty() {
-                        continue;
-                    }
-                    let role_rank = Self::role_preference_rank(role_key, target);
-                    let candidate = candidates.entry(runtime_id.to_string()).or_insert_with(|| {
-                        RuntimePinCandidate {
-                            ports: HashSet::new(),
-                            role_rank,
-                            last_focused_at: socket.last_focused_at,
-                        }
-                    });
-                    candidate.ports.insert(channel.port);
-                    candidate.role_rank = candidate.role_rank.min(role_rank);
-                    candidate.last_focused_at =
-                        candidate.last_focused_at.max(socket.last_focused_at);
+        for channel in &self.channels {
+            let mut guard = channel.sockets.lock_recover();
+            self.ensure_place_unambiguous(channel, &mut guard, target)?;
+            for (role_key, socket) in guard.iter() {
+                if !self.socket_matches_selector(role_key, socket, target) {
+                    continue;
                 }
-            }
-
-            let candidate = candidates.into_iter().max_by(|(_, left), (_, right)| {
-                right
-                    .role_rank
-                    .cmp(&left.role_rank)
-                    .then_with(|| left.ports.len().cmp(&right.ports.len()))
-                    .then_with(|| left.last_focused_at.cmp(&right.last_focused_at))
-            });
-            if let Some((runtime_id, _)) = candidate {
-                return Ok(RuntimePin {
-                    runtime_id,
-                    exact: false,
+                matching_socket_count += 1;
+                let runtime_id = socket.bridge_info.runtime_id.trim();
+                if runtime_id.is_empty() {
+                    continue;
+                }
+                let role_rank = Self::role_preference_rank(role_key, target);
+                let candidate = candidates.entry(runtime_id.to_string()).or_insert_with(|| {
+                    RuntimePinCandidate {
+                        ports: HashSet::new(),
+                        role_rank,
+                        last_focused_at: socket.last_focused_at,
+                    }
                 });
+                candidate.ports.insert(channel.port);
+                candidate.role_rank = candidate.role_rank.min(role_rank);
+                candidate.last_focused_at = candidate.last_focused_at.max(socket.last_focused_at);
             }
-            if !busy || Instant::now() >= lock_deadline {
-                break matching_socket_count;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
+        }
+
+        let candidate = candidates.into_iter().max_by(|(_, left), (_, right)| {
+            right
+                .role_rank
+                .cmp(&left.role_rank)
+                .then_with(|| left.ports.len().cmp(&right.ports.len()))
+                .then_with(|| left.last_focused_at.cmp(&right.last_focused_at))
+        });
+        if let Some((runtime_id, _)) = candidate {
+            return Ok(RuntimePin {
+                runtime_id,
+                exact: false,
+            });
+        }
 
         if matching_socket_count == 0 {
             self.selected_studio_runs()?;
@@ -3903,7 +3904,7 @@ impl BridgeServer {
             .retired
             .contains(&context.runtime_pin.runtime_id)
         {
-            bail!(ended_text(context.target));
+            bail!(self.ended_text(&context.runtime_pin.runtime_id, context.target));
         }
         if !bridge_request_allowed_after_cancel(context.method, context.params)
             && let Some(lease) = self.active_request_lease()
@@ -3976,7 +3977,7 @@ impl BridgeServer {
             let routable = self.runtime_is_routable(&socket.bridge_info);
             drop(socket);
             if !routable {
-                bail!(ended_text(context.target));
+                bail!(self.ended_text(&context.runtime_pin.runtime_id, context.target));
             }
             match result {
                 Ok(result) => return Ok((Some(result), true)),

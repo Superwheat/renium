@@ -16,6 +16,7 @@ use crate::app::output::{
 };
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
+use crate::automation::turn::for_this_command;
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
@@ -24,7 +25,7 @@ use crate::cli::{
     SavesMode, ScreenReadArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs,
     UiArgs, WaitUntilArgs,
 };
-use crate::daemon::{can_ask_daemon, daemon_control_request, try_daemon_control_request};
+use crate::daemon::{can_ask_daemon, daemon_control_request, shortage, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
@@ -1603,6 +1604,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         .then(|| play_errors_to_report(&args, &mut before_stop))
         .flatten();
     let push_summary;
+    let _turn;
     if args.stop {
         finish_fixture(fixture.as_ref(), &args, &mut before_stop);
     }
@@ -1654,23 +1656,10 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
             }
         }
         result
-    } else if starts && args.bridge.waits_for_turn() {
-        let seconds = args.bridge.wait_seconds;
-        let asked = Instant::now();
-        presence::wait_for_play_to_end(None, seconds)?;
-        push_summary = push_before_play(&args)?;
-        loop {
-            let result = launch(parameters.clone())?;
-            if result["alreadyRunning"] != true {
-                break result;
-            }
-            anyhow::ensure!(
-                asked.elapsed().as_secs_f64() < seconds,
-                "Another Play took every turn in the {seconds:.0} s wait, so this did not start"
-            );
-            presence::wait_for_play_to_end(None, seconds)?;
-        }
     } else {
+        _turn = (starts && args.bridge.waits_for_turn())
+            .then(|| for_this_command(None, args.bridge.wait_seconds))
+            .transpose()?;
         push_summary = push_before_play(&args)?;
         launch(parameters)?
     };
@@ -4296,6 +4285,7 @@ fn close_test_processes(mut pids: Vec<u32>) -> Vec<u32> {
 /// Ends a Studio with the server and the players of a test it runs, which
 /// would go on without it.
 pub(crate) fn end_studio(pid: u32) -> Result<()> {
+    shortage::closes(pid);
     if crate::studio::headless::of(pid).is_some_and(|session| session.close().is_ok()) {
         return Ok(());
     }
@@ -4582,11 +4572,13 @@ fn start_play_with_retries(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    if plan.players().is_none() {
-        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
-        if let Some(engine) = edit.ok().and_then(crate::studio::headless::of) {
-            engine.expect_test(plan == PlayLaunchPlan::Run);
-        }
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
+    let windows = plan.players().map(|players| u64::from(players) + 1);
+    shortage::before_play(edit.as_ref().ok().copied(), windows);
+    if plan.players().is_none()
+        && let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
+    {
+        engine.expect_test(plan == PlayLaunchPlan::Run);
     }
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
     let _lent = args.net.map(network::lend);
@@ -4992,7 +4984,8 @@ impl LaunchWatch {
             .filter(|pid| !crate::daemon::is_process_alive(*pid))
         {
             Some(pid) => bail!(
-                "Studio (pid {pid}) ended while the test started; `rbx ro` opens its place again"
+                "Studio (pid {pid}) ended while the test started; `rbx ro` opens its place again.{}",
+                shortage::at_start()
             ),
             None => Ok(()),
         }
@@ -5168,8 +5161,9 @@ fn lost_window(
         "The window of a player"
     };
     bail!(
-        "{what} (pid {pid}) ended while it started. Run the command again{}.",
-        crate::studio::diagnosis::IF_IT_ENDS_AGAIN
+        "{what} (pid {pid}) ended while it started. Run the command again{}.{}",
+        crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
+        shortage::at_start()
     )
 }
 
@@ -5212,9 +5206,10 @@ fn launch_status_outcome(
             value.unwrap_or_default()
         ),
         None if begun => bail!(
-            "The {} session ended while it was starting. Run the command again{}.",
+            "The {} session ended while it was starting. Run the command again{}.{}",
             plan.session_kind(),
-            (plan.players()).map_or("", |_| crate::studio::diagnosis::IF_IT_ENDS_AGAIN)
+            (plan.players()).map_or("", |_| crate::studio::diagnosis::IF_IT_ENDS_AGAIN),
+            shortage::at_start()
         ),
         None => Ok(Some(LaunchOutcome::Ignored(
             "Studio returned from the start without opening the test".to_string(),
@@ -11341,6 +11336,7 @@ mod wait_condition_tests {
             let name = match operation {
                 op::STUDIO_STATUS => "status",
                 op::PLAY_START => "start",
+                op::TURN => "turn",
                 _ => return json!({ "ok": true, "entries": [] }),
             };
             let first = ASKED.with_borrow_mut(|asked| {
@@ -11348,7 +11344,7 @@ mod wait_condition_tests {
                 asked.iter().filter(|other| **other == name).count() == 1
             });
             json!({
-                "ok": true, "action": "start", "alreadyRunning": first,
+                "ok": true, "action": "start", "alreadyRunning": first, "yours": !first,
                 "playState": if first { "running" } else { "stopped" },
             })
         }));
@@ -11360,7 +11356,7 @@ mod wait_condition_tests {
             outcome.unwrap();
             ASKED.take().join(" ")
         };
-        assert_eq!(start("play -s -w 60"), "status status start status start");
+        assert_eq!(start("play -s -w 60"), "turn turn status status start turn");
         assert_eq!(start("play -s"), "start", "it joins the running one");
 
         thread_local!(static RUNNING: Cell<bool> = const { Cell::new(true) });

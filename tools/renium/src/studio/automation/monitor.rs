@@ -3,6 +3,7 @@ mod scene;
 
 use super::microprofiler::{LISTED, TOP_TAKES};
 use super::*;
+use crate::daemon::shortage;
 use crate::studio::native::serializer::with_texture_memory;
 use crate::system::LockRecover;
 use crate::system::load::Load;
@@ -851,12 +852,15 @@ pub(crate) fn result(
         "assets" if !parameters.server => with_texture_memory(pid, ask),
         _ => ask(),
     };
-    let mut others = None;
+    let mut beside = None;
     if parameters.action == "stop" {
         fps::put_back(&recording);
         let ended = RECORDING.lock_recover().remove(&runtime_id);
         let load = ended.and_then(|ended| ended.load);
-        others = load.map(|load| thread::spawn(move || load.join().ok()?.others(&of_game(pid))));
+        beside = Some(thread::spawn(move || Beside {
+            others: load.and_then(|load| load.join().ok()?.others(&of_game(pid))),
+            memory: shortage::summary(pid),
+        }));
     }
     let mut result = result?;
     if starts {
@@ -884,7 +888,7 @@ pub(crate) fn result(
         if undrawn.is_some() {
             measured["undrawn"] = json!(true);
         }
-        add_beside(measured, bridge, target, others);
+        add_beside(measured, bridge, target, beside);
         if parameters.join {
             let state = bridge.call_for_selector_runtime_with_timeout(
                 "playerState",
@@ -912,16 +916,26 @@ pub(crate) fn result(
     }
 }
 
+/// What the computer had to do beside the game.
+struct Beside {
+    others: Option<String>,
+    memory: Option<String>,
+}
+
 /// Adds what else can explain the numbers: what other programs took of the
-/// computer, and the errors of the game.
+/// computer, how much of its memory is free, and the errors of the game.
 fn add_beside(
     measured: &mut Value,
     bridge: &BridgeServer,
     target: BridgeTarget,
-    others: Option<thread::JoinHandle<Option<String>>>,
+    beside: Option<thread::JoinHandle<Beside>>,
 ) {
-    if let Some(others) = others.and_then(|others| others.join().ok().flatten()) {
-        measured["others"] = json!(others);
+    if let Some(beside) = beside.and_then(|beside| beside.join().ok()) {
+        for (key, told) in [("others", beside.others), ("memory", beside.memory)] {
+            if let Some(told) = told {
+                measured[key] = json!(told);
+            }
+        }
     }
     if target != BridgeTarget::Edit
         && let Ok(edit) = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)
@@ -934,14 +948,8 @@ fn add_beside(
 
 /// The processes of the Play that `pid` is part of: a window of a test, or the
 /// Edit window, with all windows of tests that it started.
-fn of_game(pid: u32) -> Vec<u32> {
-    let table = super::test_processes::studio_process_table();
-    let own = table.iter().find(|process| process.pid == pid);
-    let edit = own.and_then(|own| super::test_processes::launching_edit(&table, own));
-    let edit = edit.unwrap_or(pid);
-    let mut pids = Vec::from_iter(super::studio_child_pids(&table, edit));
-    pids.extend([pid, edit]);
-    pids
+pub(crate) fn of_game(pid: u32) -> Vec<u32> {
+    super::test_processes::with_its_windows(&super::test_processes::studio_process_table(), pid)
 }
 
 /// The capture or report an answer brought the first page of.

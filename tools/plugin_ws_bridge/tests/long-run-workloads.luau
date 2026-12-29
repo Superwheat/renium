@@ -193,6 +193,7 @@ end
 local playerScripts = newInstance("PlayerScripts")
 local services = {
 	ServerScriptService = newInstance("ServerScriptService"),
+	TestService = newInstance("TestService"),
 	Players = {
 		LocalPlayer = { FindFirstChildOfClass = function() return playerScripts end },
 		PlayerRemoving = { Connect = function() end },
