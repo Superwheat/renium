@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::app::{output, update};
 use crate::automation::{commands::daemon_result, op};
+use crate::studio::renium::Kind;
 use crate::system::files::atomic_write_file;
 
 pub(crate) mod global;
@@ -201,6 +202,10 @@ fn validate_studio(pid: u32) -> Result<String> {
 }
 
 pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
+    if Kind::of(pid) == Kind::Headless {
+        let note = "Studio without a window is never heard here; films of it have the sound";
+        return Ok(json!({ "muted": true, "note": note, "pid": pid }));
+    }
     let identity = validate_studio(pid)?;
     let dir = state_dir(pid, &identity)?;
     fs::create_dir_all(&dir)?;

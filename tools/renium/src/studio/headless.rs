@@ -1018,21 +1018,21 @@ impl Session {
             let limit = limit.as_secs();
             format!("Headless Studio did not answer `{method}` within {limit} s")
         };
+        let ended = || format!("Headless Studio ended during `{method}`");
         let mut stream = connect(port, limit).map_err(|error| match error.kind() {
             ErrorKind::TimedOut => anyhow!(late()),
             _ => anyhow!("This headless Studio has ended"),
         })?;
         stream.set_read_timeout(Some(limit))?;
         let request = json!({ "id": 1, "method": method, "params": parameters });
-        stream.write_all(format!("{token}\n{request}\n").as_bytes())?;
+        (stream.write_all(format!("{token}\n{request}\n").as_bytes()))
+            .map_err(|_| anyhow!(ended()))?;
         let mut answer = String::new();
-        BufReader::new(stream)
-            .read_line(&mut answer)
-            .with_context(late)?;
-        ensure!(
-            !answer.is_empty(),
-            "Headless Studio ended during `{method}`"
-        );
+        (BufReader::new(stream).read_line(&mut answer)).map_err(|error| match error.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => anyhow!(late()),
+            _ => anyhow!(ended()),
+        })?;
+        ensure!(!answer.is_empty(), ended());
         let mut answer = serde_json::from_str::<Value>(&answer)?;
         if let Some(error) = answer["error"]["message"].as_str() {
             bail!("{error}");
@@ -1420,6 +1420,10 @@ mod tests {
         fs::write(&session.0, ready.to_string()).unwrap();
         fs::write(session.place_file(), "{}").unwrap();
         let short = Duration::from_millis(100);
+        let ends = thread::spawn(|| listener.accept().map(|_| listener).unwrap());
+        let ended = session.call("status", json!({}), START_LIMIT).unwrap_err();
+        assert!(ended.to_string().contains("ended during"), "{ended}");
+        let listener = ends.join().unwrap();
         let knocks = std::iter::from_fn(|| connect(port, short).ok());
         let knocks = knocks.take(9000).collect::<Vec<_>>();
         session.forget_dead();
@@ -1437,7 +1441,15 @@ mod tests {
         workflows::TEST_STUDIO_WINDOWS.set(Some(|| {
             vec![(ENGINE.load(Relaxed), PROGRAM.to_owned(), None)]
         }));
-        let windows = || workflows::place_windows(Some(place), Path::new(""), "", &[]);
+        let windows = || {
+            workflows::place_windows(
+                Some(place),
+                Path::new(""),
+                "",
+                &[],
+                &workflows::studio_windows(),
+            )
+        };
         assert_eq!(windows(), (vec![pid], vec![]));
         assert!(!session.is_signed_out());
         assert_eq!(session.why_test_ended().as_deref(), Some("it took 9 GB"));

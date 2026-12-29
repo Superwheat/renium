@@ -507,7 +507,11 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
         None => detect_init_source_root(&root)?,
     };
     let baseplate = args.with.contains(&InitFeature::Baseplate);
-    if baseplate && root.join("instances").exists() {
+    if baseplate {
+        crate::automation::reconcile::history::take_back_unfinished(&root)?;
+    }
+    let holds_instances = fs::read_dir(root.join("instances"));
+    if baseplate && holds_instances.is_ok_and(|mut held| held.next().is_some()) {
         bail!(
             "{} has instances of its own already, so it does not start as a new place",
             root.display()
@@ -694,27 +698,29 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
             }
             Ok((store, service))
         };
-        // The stores stand first: what is missing in them would be pulled from
-        // the Studio that happens to be open, which shows another place.
-        for service in [
-            "Workspace",
-            "Lighting",
-            "SoundService",
-            "StarterPlayer",
-            "TextChatService",
-        ] {
-            crate::bytecode::make_store(&resolve(service)?.0, service)?;
-        }
-        let ops = parse_batch_ops(include_str!("new_place.json"))?;
-        let mapped = crate::bytecode::target::MappedStores::default();
-        apply_store_batch(
-            ops,
-            &resolve,
-            crate::bytecode::ScriptFiles::TakenIn,
-            &mapped,
-            false,
-            false,
-        )?;
+        crate::automation::reconcile::history::as_one_edit(&root, || {
+            // The stores stand first: what is missing in them would be pulled from
+            // the Studio that happens to be open, which shows another place.
+            for service in [
+                "Workspace",
+                "Lighting",
+                "SoundService",
+                "StarterPlayer",
+                "TextChatService",
+            ] {
+                crate::bytecode::make_store(&resolve(service)?.0, service)?;
+            }
+            let ops = parse_batch_ops(include_str!("new_place.json"))?;
+            let mapped = crate::bytecode::target::MappedStores::default();
+            apply_store_batch(
+                ops,
+                &resolve,
+                crate::bytecode::ScriptFiles::TakenIn,
+                &mapped,
+                false,
+                false,
+            )
+        })?;
     }
     if !holds_places {
         let maps =
@@ -1713,7 +1719,7 @@ mod studio_place_tests {
             place_id: None,
         };
         assert_eq!(
-            place_windows(Some(&on_file), &outside, "", &[]),
+            place_windows(Some(&on_file), &outside, "", &[], &studio_windows()),
             (vec![78], vec![3, 77])
         );
         TEST_STUDIO_WINDOWS.set(None);
@@ -1892,6 +1898,8 @@ pub fn launch_studio(
     refuse_test_launch()?;
     let file = resolve_studio_file(file, project, true)?
         .context("No Studio file exists and one could not be built")?;
+    let place = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+    let _turn = place_turn(&file_target(&place))?;
     if let Some(pid) = studio_pid_with_file_open(&file) {
         return Ok(json!({
             "ok": true,
@@ -2026,18 +2034,29 @@ fn take_turn(dir: &Path, name: &str) -> Result<Option<fs::File>> {
 /// file. A test that starts before that server has opened it would give it the
 /// other place, so the tests of several Studios start one after the other.
 pub(crate) fn test_server_turn(wait: PollWait<'_>) -> Result<fs::File> {
-    test_server_turn_in(&launch_dir()?, wait)
+    let why = "Waiting for the test of another Studio to start: Studio opens the server of every test from the same file";
+    wait_for_turn(&launch_dir()?, "test-server.lock", why, wait)
 }
 
-fn test_server_turn_in(dir: &Path, wait: PollWait<'_>) -> Result<fs::File> {
+/// The turn to open a place, for as long as that takes: whoever wants to open
+/// the same one meanwhile then finds it open.
+pub(crate) fn place_turn(target: &StudioReopenTarget) -> Result<fs::File> {
+    let place = serde_json::to_vec(target)?;
+    let name = format!(
+        "place-{}.lock",
+        &crate::system::files::sha256_hex(&place)[..8]
+    );
+    let why = "Waiting for another command that is opening this place";
+    wait_for_turn(&launch_dir()?, &name, why, &thread::sleep)
+}
+
+fn wait_for_turn(dir: &Path, name: &str, why: &str, wait: PollWait<'_>) -> Result<fs::File> {
     let mut note = WaitNote::new();
     loop {
-        if let Some(turn) = take_turn(dir, "test-server.lock")? {
+        if let Some(turn) = take_turn(dir, name)? {
             return Ok(turn);
         }
-        note.tell(|| {
-            "Waiting for the test of another Studio to start: Studio opens the server of every test from the same file".to_owned()
-        });
+        note.tell(|| why.to_owned());
         wait(Duration::from_millis(50));
     }
 }
@@ -2070,7 +2089,7 @@ pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
 }
 
 fn window_on(target: &StudioReopenTarget, clients: &[Value]) -> Option<u32> {
-    let (on, _) = place_windows(Some(target), Path::new("."), "", clients);
+    let (on, _) = place_windows(Some(target), Path::new("."), "", clients, &studio_windows());
     on.first().copied()
 }
 
@@ -2176,6 +2195,7 @@ pub(crate) fn place_windows(
     root: &Path,
     selector: &str,
     clients: &[Value],
+    windows: &[StudioWindow],
 ) -> (Vec<u32>, Vec<u32>) {
     let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let wanted = target.and_then(|target| target.file.as_deref().map(canonical));
@@ -2196,12 +2216,12 @@ pub(crate) fn place_windows(
     let is_served_by_another =
         |pid: u32| !clients.iter().any(|client| client["pid"] == pid) && is_served_on(pid, &ports);
     let (mut on, mut elsewhere) = (Vec::new(), Vec::new());
-    for window in studio_windows() {
+    for window in windows {
         let pid = window.0;
         let is_test =
             crate::studio::automation::test_processes::test_role_from_command_line(&window.1)
                 .is_some();
-        let place = window_place(&window).filter(|_| !is_test);
+        let place = window_place(window).filter(|_| !is_test);
         let is_foreign = || {
             let file = place.as_ref().and_then(|place| place.file.as_deref());
             let client = clients.iter().find(|client| client["pid"] == pid);
@@ -2315,14 +2335,13 @@ pub(crate) fn studio_windows() -> Vec<StudioWindow> {
         .collect()
 }
 
-/// The windows of tests of this place. Each names both the file and the ids.
-pub(crate) fn tests_of(target: &StudioReopenTarget) -> Vec<u32> {
+/// The `windows` of tests of this place. Each names both the file and the ids.
+pub(crate) fn tests_of(target: &StudioReopenTarget, windows: &[StudioWindow]) -> Vec<u32> {
     let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let is_test = |line: &str| {
         crate::studio::automation::test_processes::test_role_from_command_line(line).is_some()
     };
-    let mut windows = studio_windows();
-    windows.retain(|(_, line, _)| {
+    let windows = windows.iter().filter(|(_, line, _)| {
         let (file, ids) = named_places(line);
         is_test(line)
             && match target.file.as_deref() {
@@ -2330,7 +2349,7 @@ pub(crate) fn tests_of(target: &StudioReopenTarget) -> Vec<u32> {
                 None => ids.is_some() && ids == target.game_id.zip(target.place_id),
             }
     });
-    windows.into_iter().map(|(pid, ..)| pid).collect()
+    windows.map(|(pid, ..)| *pid).collect()
 }
 
 /// The place a Studio command line opens: a place file, or the published
@@ -4187,9 +4206,12 @@ mod daemon_record_tests {
     #[test]
     fn a_test_starts_once_the_server_of_the_one_before_has_its_place() {
         let dir = crate::tests::support::temp_dir("test-server-turn");
-        let starting = test_server_turn_in(&dir, &|_| panic!("no other test starts")).unwrap();
+        let turn = |name, wait: PollWait<'_>| wait_for_turn(&dir, name, "Waiting", wait);
+        let starting = turn("test-server.lock", &|_| panic!("no other test starts")).unwrap();
+        let other = turn("place-1.lock", &|_| panic!("a turn of its own"));
+        assert!(other.is_ok());
         let (starting, waits) = (Cell::new(Some(starting)), Cell::new(0));
-        let next = test_server_turn_in(&dir, &|_| {
+        let next = turn("test-server.lock", &|_| {
             waits.set(waits.get() + 1);
             if waits.get() == 3 {
                 starting.take();

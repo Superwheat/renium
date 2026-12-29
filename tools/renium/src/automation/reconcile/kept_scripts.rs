@@ -28,10 +28,15 @@ fn kept_scripts(
         .flatten()
         .collect::<HashSet<_>>();
     let files = source_paths_by_settings_index(&change.previous, store)?;
+    // Without what stood below it a script goes by the other form of its file.
+    let is_taken = |file: &PathBuf| {
+        let other = other_file_form(file).filter(|other| !has_file(other));
+        taken.contains(file) || other.is_some_and(|other| taken.contains(&other))
+    };
     Ok((change.previous.instances.iter().zip(files).enumerate())
         .filter(|(_, (instance, file))| {
-            let file = file.as_ref().filter(|file| !taken.contains(*file));
-            removed(instance) && file.is_some_and(|file| has_file(file))
+            let is_kept = |file: &PathBuf| has_file(file) && !is_taken(file);
+            removed(instance) && file.as_ref().is_some_and(is_kept)
         })
         .map(|(row, _)| row)
         .collect())
@@ -125,6 +130,38 @@ pub(super) fn with_synced_scripts(sides: &SnapshotSides<'_>) -> Result<Option<Pr
         prepared.insert(store.clone(), change);
     }
     with_kept_scripts(last, &prepared, &is_gone)
+}
+
+/// The files with the scripts in their stores that the last sync had, whose
+/// files are there still and that a merge has `dropped`: Studio has them
+/// elsewhere, or no more. `None` where the stores have them all.
+pub(super) fn with_moved_scripts(
+    sides: &SnapshotSides<'_>,
+    dropped: &HashSet<&PathBuf>,
+) -> Result<Option<ProjectSnapshot>> {
+    let Some(last) = sides.baseline else {
+        return Ok(None);
+    };
+    let files = sides.editor;
+    let is_dropped = |path: &Path| dropped.contains(&path.to_path_buf());
+    let mut prepared = HashMap::new();
+    for (store, held) in last.entries.iter().filter(|(path, _)| is_store_path(path)) {
+        let of_it = std::slice::from_ref(store);
+        let mut dropped = gone_with_stores(of_it, dropped.iter().copied(), &|_| false).peekable();
+        let now = files.entries.get(store);
+        if dropped.peek().is_none() || now.is_none_or(|now| now == held) {
+            continue;
+        }
+        let named = script_paths_by_settings_id(&files.entries, store)?;
+        let named = named.values().collect::<HashSet<_>>();
+        if dropped.all(|path| named.contains(path)) {
+            continue;
+        }
+        let (previous, current) = (settings_document(Some(held))?, settings_document(now)?);
+        let change = PreparedEditorSettingsChange { previous, current };
+        prepared.insert(store.clone(), change);
+    }
+    with_kept_scripts(files, &prepared, &is_dropped)
 }
 
 /// Adds the instance `from` has at `row`, below what holds it there.

@@ -152,7 +152,14 @@ pub(crate) fn run(args: PublishArgs, project: Option<&Path>) -> Result<()> {
         (Some(PublishAs::Place(target)), true) => publish_as_open_cloud(&args, project, target)?,
         (Some(target), _) => publish_as_from_studio(&args, project, target)?,
         (None, true) => open_cloud(&args, project)?,
-        (None, false) => publish_from_studio(&args, project)?,
+        (None, false) => publish_from_studio(&args, project).map_err(|error| {
+            if !error.to_string().starts_with("Studio is not running") {
+                return error;
+            }
+            anyhow::anyhow!(
+                "{error:#} `rbx publish --open-cloud` publishes the project's files without Studio."
+            )
+        })?,
     };
     let mut result = result;
     if app::output::compact_text_output() {

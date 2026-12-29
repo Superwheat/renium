@@ -2206,14 +2206,15 @@ static ROUTES: &[Route] = &[
         "luau",
         "run",
         "POST",
-        "/cloud/v2/universes/{universe}/places/{place}/luau-execution-session-tasks"
+        "/cloud/v2/universes/{universe}/places/{place}/luau-execution-session-tasks",
+        [body("[LUAU]", "script")]
     ),
     route!(
         "luau",
         "run-version",
         "POST",
         "/cloud/v2/universes/{universe}/places/{place}/versions/{version_id}/luau-execution-session-tasks",
-        [path("VERSION", "version_id")]
+        [path("VERSION", "version_id"), body("[LUAU]", "script")]
     ),
     route!(
         "luau",
@@ -3072,7 +3073,21 @@ fn build_request(category: &str, identity: CloudIdentity, args: RouteArgs) -> Re
     }
     let needed = route.operands.iter().filter(|operand| !operand.optional());
     if !(needed.count()..=route.operands.len()).contains(&args.values.len()) {
-        bail!("Expected: rbx oc {category} {}", route.usage());
+        let (given, takes_fields) = (
+            args.values.len(),
+            !matches!(route.body_mode, BodyMode::None | BodyMode::Raw(_)),
+        );
+        let more = given > route.operands.len() && takes_fields;
+        bail!(
+            "Expected: rbx oc {category} {}, not {given} value{}{}",
+            route.usage(),
+            if given == 1 { "" } else { "s" },
+            if more {
+                "; everything else it takes goes as --field NAME=VALUE"
+            } else {
+                ""
+            }
+        );
     }
 
     let mut parts = RequestParts {

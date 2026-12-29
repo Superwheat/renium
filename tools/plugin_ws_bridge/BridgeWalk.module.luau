@@ -1147,9 +1147,12 @@ function BridgeWalk.create(context)
 		local function feetNow()
 			return root.Position - up(body.stand)
 		end
-		local function walkOver(point, atPace: number?)
+		-- Past the point, or with `stops` just so far that the character comes to
+		-- a stand over it, however late the next picture is.
+		local function walkOver(point, atPace: number?, stops: boolean?)
 			local ahead = flat(point - root.Position)
-			walkTowards(if ahead.Magnitude > 0.01 then point + ahead.Unit * 2 * MOVE_TO_STOP else point, atPace)
+			local past = if stops then MOVE_TO_STOP else 2 * MOVE_TO_STOP
+			walkTowards(if ahead.Magnitude > 0.01 then point + ahead.Unit * past else point, atPace)
 		end
 		local function airborne()
 			local state = humanoid:GetState()
@@ -1515,6 +1518,7 @@ function BridgeWalk.create(context)
 					if node == nil and not (found and goal.near(feet, 2)) then
 						return false
 					end
+					local isEnd = not found and steps[index + 1] == nil
 					local points = wayAhead(steps, index)
 					lookAlong(points)
 					local person, space = crowd.ahead(points, body.top)
@@ -1544,7 +1548,7 @@ function BridgeWalk.create(context)
 						stand()
 					elseif node then
 						toward = flat(spotOf(node) - root.Position)
-						walkOver(spotOf(node), free)
+						walkOver(spotOf(node), free, isEnd)
 					else
 						toward = flat(goal.offset(feet))
 						if toward.Magnitude < 0.01 and goal.onto then
@@ -1602,7 +1606,7 @@ function BridgeWalk.create(context)
 							return false, falls[#falls], node
 						end
 					end
-					while node and not node.leap and (spotOf(node) - feet):Dot(node.heading) < 0.3 do
+					while node and not node.leap and (spotOf(node) - feet):Dot(node.heading) < (if isEnd then 0.6 else 0.3) do
 						index += 1
 						node = steps[index]
 					end

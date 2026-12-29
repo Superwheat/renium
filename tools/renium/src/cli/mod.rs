@@ -1018,7 +1018,11 @@ pub(super) enum Commands {
     GenerateModel(GenerateModelArgs),
     #[command(name = "js", alias = "job-status", about = "Read a creator job")]
     JobStatus(JobStatusArgs),
-    #[command(name = "iu", alias = "image-upload", about = "Upload images to Roblox")]
+    #[command(
+        name = "iu",
+        alias = "image-upload",
+        about = "Upload pictures, sounds and models to Roblox"
+    )]
     ImageUpload(ImageUploadArgs),
     #[command(
         name = "ss",
@@ -2087,10 +2091,10 @@ pub(super) struct LuauRunnerArgs {
         help = "Seconds a detached runner stays alive, up to 3600"
     )]
     pub(super) lifetime: f64,
-    /// Set for a run the user issued: during Play its connections and
-    /// scheduled threads stay alive for a while after the chunk returns.
+    /// Set for a run the user issued: how many seconds its connections and
+    /// scheduled threads stay alive during Play after the chunk returns.
     #[arg(skip)]
-    pub(super) keep_alive: bool,
+    pub(super) keep_alive: Option<f64>,
 }
 
 #[derive(Parser)]

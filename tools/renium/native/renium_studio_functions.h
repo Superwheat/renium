@@ -38,9 +38,9 @@ inline std::string TooLargeText(std::size_t size) {
 // SetPackageVersion(shared_ptr<Instance>, int64), of the target and with the
 // address of the service in the payload.
 // Mode 5 names the address and the content type as its two strings and takes
-// the body beside the request; `enums` then holds the live DataModel reference
-// (8 bytes) and the receiver offset, and the request type is the engine's
-// default.
+// the body beside the request; `enums` then holds the address at which the
+// DataModel names itself and its owner (8 bytes) and the receiver offset, and
+// the request type is the engine's default.
 struct Input {
     std::uint64_t descriptor, table;
     std::uint32_t field, mode;
@@ -597,7 +597,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         if (input.reserved > instance) throw PackageFlagRefused("Invalid DataModel receiver");
         std::uintptr_t reference = 0, live[2]{};
         std::memcpy(&reference, input.enums, sizeof(reference));
-        if (!read(reference, live, sizeof(live)) || live[0] != instance - input.reserved
+        if (!read(reference, live, sizeof(live)) || live[0] != instance
             || live[1] != reinterpret_cast<std::uintptr_t>(hold.get()))
             throw StaleDataModel("Package flag DataModel is no longer live; retry");
         using Function = bool(*)(void*, std::string);
@@ -625,7 +625,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
             if (third.empty() || input.enums[2] > instance) throw std::runtime_error("Invalid DataModel post request");
             std::uintptr_t reference = 0, live[2]{};
             std::memcpy(&reference, input.enums, sizeof(reference));
-            if (!read(reference, live, sizeof(live)) || live[0] != instance - input.enums[2]
+            if (!read(reference, live, sizeof(live)) || live[0] != instance
                 || live[1] != reinterpret_cast<std::uintptr_t>(hold.get()))
                 throw StaleDataModel("The DataModel is no longer live; retry");
             target = reinterpret_cast<void*>(instance - input.enums[2]);

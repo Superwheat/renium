@@ -40,7 +40,7 @@ use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, is_spelled_otherwise, read_file_if_present, sha256_hex, unless_gone,
 };
-use crate::system::listing::{Kind, ListedOnce, Listing, is_folder};
+use crate::system::listing::{Kind, ListedOnce, Listing, is_apple_double, is_folder};
 use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, Waker, watch_error};
 
@@ -2413,8 +2413,8 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         .with_context(|| format!("Failed to read {}", path.display()))?;
     // Reading a pipe would wait for its writer.
     match metadata.and_then(|metadata| Kind::at(path, metadata.file_type())) {
-        Some(kind) => stamp_of(path, kind),
-        None => Ok(None),
+        Some(kind) if !is_apple_double(path) => stamp_of(path, kind),
+        _ => Ok(None),
     }
 }
 
@@ -3891,6 +3891,28 @@ impl LiveLoop {
         self.git_works.is_some()
     }
 
+    /// Takes back what a command wrote that was stopped halfway, before it goes
+    /// to Studio.
+    fn take_back_unfinished(&self) {
+        if !self.push_ready {
+            return;
+        }
+        let root = Path::new(&self.context.root);
+        match super::reconcile::history::take_back_unfinished(root) {
+            Ok(commands) => {
+                for command in commands {
+                    log_global(
+                        2,
+                        format_args!(
+                            "[renium] took back what `rbx {command}` had written when it was stopped"
+                        ),
+                    );
+                }
+            }
+            Err(error) => self.control.fail(format!("{error:#}")),
+        }
+    }
+
     /// Looks for the stores the project lost: the news of a removed one can
     /// come after that of a file beside it.
     fn look_for_stores(&mut self) {
@@ -4777,6 +4799,7 @@ impl LiveLoop {
                 thread::sleep(EVENT_DEBOUNCE);
                 continue;
             }
+            self.take_back_unfinished();
             self.hold_missing_stores();
             if self.maybe_push()? {
                 continue;
@@ -5299,8 +5322,12 @@ mod tests {
             fs::create_dir_all(&source).unwrap();
             for name in ["First", "Second"] {
                 let file = source.join(format!("{name}{round}.luau"));
+                let companion = source.join(format!("._{name}{round}.luau"));
+                fs::write(&companion, [0, 5, 22, 7]).unwrap();
                 fs::write(&file, "return 1\n").unwrap();
-                assert!(settle(&mut project).contains(&file), "{name}, {moved}");
+                let queued = settle(&mut project);
+                assert!(queued.contains(&file), "{name}, {moved}");
+                assert!(!queued.contains(&companion), "{name}, {moved}");
             }
         }
         fs::remove_dir_all(root).unwrap();

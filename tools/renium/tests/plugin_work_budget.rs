@@ -200,7 +200,7 @@ fn overlays_of_several_services_come_in_one_answer() -> mlua::Result<()> {
         local function of(service, count, known)
             return {service = service, startIndex = 1, maxCount = count, chunkStart = 1, knownPayloadHash = known}
         end
-        local answer = overlay({overlayId = "export", maxLen = 10, services = {
+        local answer = overlay({overlayId = "export", overlayPropertiesByClass = {}, maxLen = 10, services = {
             of("Teams", 10), of("Lighting", 11), of("StarterGui", 11, "StarterGui"),
         }})
         assert(answer.chunk == nil and #answer.overlays == 3)
@@ -208,7 +208,7 @@ fn overlays_of_several_services_come_in_one_answer() -> mlua::Result<()> {
         assert(answer.overlays[2] == false, "one that does not fit is asked for by itself")
         assert(answer.overlays[3].payloadCacheHit)
         local alone = of("Lighting", 11)
-        alone.overlayId, alone.maxLen, alone.chunkStart = "export", 10, 11
+        alone.overlayId, alone.overlayPropertiesByClass, alone.maxLen, alone.chunkStart = "export", {}, 10, 11
         assert(overlay(alone).chunk == "x")
     "#).exec()
 }

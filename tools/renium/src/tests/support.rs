@@ -172,6 +172,15 @@ pub(crate) fn run_seeds(
     run_seeds_and(default_seeds, &[], run)
 }
 
+/// What a seed that fails says: with `RENIUM_SIM_DUMP` also where the error
+/// came from, as `RUST_LIB_BACKTRACE=1` has it.
+pub(crate) fn told(error: &anyhow::Error) -> String {
+    match std::env::var_os("RENIUM_SIM_DUMP") {
+        Some(_) => format!("{error:?}"),
+        None => format!("{error:#}"),
+    }
+}
+
 /// `run_seeds`, by default with the seeds `named`, which failed before and lie
 /// behind `default_seeds`.
 pub(crate) fn run_seeds_and(

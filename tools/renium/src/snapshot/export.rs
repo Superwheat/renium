@@ -17,11 +17,12 @@ use crate::app::output::{compact_text_output, log_global, print_json_result};
 use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
+use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, PlacesTaken, ProjectSnapshot, PulledEdits, ScopeSet,
-    SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
-    entry_publish_state, keep_order, kept_order, last_synced_store, places_in_files, pulled_edits,
-    script_folders, sync_services,
+    KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken, ProjectSnapshot, PulledEdits,
+    ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths,
+    capture_snapshot, entry_publish_state, keep_order, kept_order, last_synced_store,
+    places_in_files, pulled_edits, script_folders, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1274,6 +1275,46 @@ impl ExportProjectStage {
         Ok(referred)
     }
 
+    /// Has the references of the pulled `stores` into those that a pull of some
+    /// services leaves name what these hold, and answers the stores that
+    /// changes.
+    fn refer_into_left_stores(
+        &self,
+        project_root: &Path,
+        stores: &[PathBuf],
+        staged: &PathMap<PublishEntryState>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut named = Vec::new();
+        if self.pull_guard.is_none() || stores.is_empty() {
+            return Ok(named);
+        }
+        let mut left = BTreeMap::new();
+        for source_root in self.source_roots(project_root)? {
+            left.extend(store_paths(&source_root)?);
+        }
+        left.retain(|_, file| {
+            let store = file.strip_prefix(project_root);
+            store.is_ok_and(|store| !staged.contains_key(store))
+        });
+        let Some(mut left) = LeftStores::of(left) else {
+            return Ok(named);
+        };
+        for store in stores {
+            let (path, file) = (self.project_root.join(store), project_root.join(store));
+            let (pulled, files) = (fs::read(&path)?, fs::read(file)?);
+            let Some(now) = left.as_the_files_name(&pulled, &files)? else {
+                continue;
+            };
+            let now = match align_settings_bytes_to_reference(&files, &now)? {
+                SettingsAlignment::Equivalent => files,
+                SettingsAlignment::Changed(_) => now,
+            };
+            write_bytes_if_changed(&path, &now)?;
+            named.push(store.clone());
+        }
+        Ok(named)
+    }
+
     /// Makes the publication keep each file `guard` finds changed, or, with
     /// `stops`, fail with nothing written where it would overwrite or delete
     /// one.
@@ -1387,6 +1428,8 @@ impl ExportProjectStage {
             }
         }
         refresh_publish_hashes(&self.project_root, &mut staged, alignments)?;
+        let named = self.refer_into_left_stores(project_root, &settings_candidates, &staged)?;
+        refresh_publish_hashes(&self.project_root, &mut staged, &named)?;
         log_phase("settings alignment", phase);
         let phase = Instant::now();
         let same_text: Vec<PathBuf> = current
@@ -1546,13 +1589,23 @@ impl ExportProjectStage {
         let phase = Instant::now();
         crate::project::version_control::wait_while_git_reads(project_root);
         let mut exchanges = cfg!(unix);
+        let destination_of = |relative: &PathBuf| {
+            let destination = project_root.join(relative);
+            match self.project_root.join(relative).is_file() {
+                true => written_place(&destination).into_owned(),
+                false => destination,
+            }
+        };
+        let begun = history::Swaps::of(
+            &self.container,
+            [&self.project_root, &backup_root],
+            (write_paths.iter()).map(|relative| (relative.clone(), destination_of(relative))),
+        );
+        let begun = history::begin_swaps(project_root, begun)?;
         let publish_result = (|| -> Result<()> {
             for relative in &write_paths {
                 let staged = self.project_root.join(relative);
-                let mut destination = project_root.join(relative);
-                if staged.is_file() {
-                    destination = written_place(&destination).into_owned();
-                }
+                let destination = destination_of(relative);
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)
                         .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -1636,9 +1689,11 @@ impl ExportProjectStage {
                 }
                 .into());
             }
+            begun.into_iter().for_each(history::Unfinished::done);
             self.active = true;
             return Err(error);
         }
+        begun.into_iter().for_each(history::Unfinished::done);
         log_phase("file swaps", phase);
         drop(swapping);
         self.active = false;

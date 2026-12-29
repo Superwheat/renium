@@ -321,6 +321,19 @@ impl std::fmt::Display for FunctionFailure {
 }
 impl std::error::Error for FunctionFailure {}
 
+/// `error` as one of a call that did not begin.
+pub(crate) fn not_sent(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<FunctionFailure>() {
+        return error;
+    }
+    FunctionFailure {
+        code: 0xE413,
+        sent: Some(false),
+        message: format!("{error:#}"),
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

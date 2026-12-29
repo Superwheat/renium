@@ -420,21 +420,10 @@ impl NativeProperty {
             let receiver = if input.mode == 4 { 52 } else { 40 };
             input.bytes[receiver..receiver + 4]
                 .copy_from_slice(&u32::try_from(model.layout.data_model_instance)?.to_le_bytes());
-            // Reuse the live shared DataModel reference used by discovery; the
-            // engine task checks it again immediately before any flag access.
-            let data = self.memory.read_vec(
-                studio.base + layout.data.virtual_address,
-                layout.data.virtual_size,
-            )?;
-            let reference = data
-                .chunks_exact(8)
-                .enumerate()
-                .find_map(|(i, word)| {
-                    (word == model.outer.to_le_bytes()
-                        && data.get(i * 8 + 8..i * 8 + 16) == Some(&model.owner.to_le_bytes()))
-                    .then_some(studio.base + layout.data.virtual_address + i * 8)
-                })
-                .context("Live DataModel reference is unavailable")?;
+            // Where the DataModel names itself and its owner, which the engine
+            // task checks again immediately before the call. Studio's data
+            // section names the edited place only while no test runs.
+            let reference = target + model.layout.self_pointer;
             input.bytes[32..40].copy_from_slice(&reference.to_le_bytes());
             model.layout.data_model_instance
         } else {
@@ -1103,9 +1092,13 @@ pub(crate) fn studio_post(
     body: &[u8],
     declared: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let input = super::super::functions::post_input(url, content_type)?;
-    input.validate_enums(declared)?;
-    batch::prepare_post(pid, input)?.post(body, Duration::from_secs(30))
+    let prepare = || {
+        let input = super::super::functions::post_input(url, content_type)?;
+        input.validate_enums(declared)?;
+        batch::prepare_post(pid, input)
+    };
+    let mut prepared = prepare().map_err(super::super::functions::not_sent)?;
+    prepared.post(body, Duration::from_secs(30))
 }
 
 #[cfg(test)]
