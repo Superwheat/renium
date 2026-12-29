@@ -5423,6 +5423,7 @@ mod tests {
         let mut project = WatchedProject {
             inputs: project_at(&root),
             watcher: FileWatcher::new(8).unwrap(),
+            synced: None,
         };
         let mut baseline = scan(&project).unwrap();
         for (from, to, below) in [
