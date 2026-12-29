@@ -5611,6 +5611,79 @@ fn run_day(
     Ok(())
 }
 
+/// The files move a script to another service while a save of the place has
+/// values that Studio changed beside it and below it.
+#[test]
+fn a_place_that_opens_again_tells_what_the_files_replaced_beside_a_moved_script() -> Result<()> {
+    for replaced in [false, true] {
+        for (again, unsaved) in [(false, false), (false, true), (true, false), (true, true)] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("level", "Level", "StringValue", "root"),
+                    ("tool", "Tool", "ModuleScript", "root"),
+                    ("price", "Price", "StringValue", "tool"),
+                ],
+            )?;
+            let set = |day: &Day, id: &str, value: &str| {
+                day.studio.borrow_mut().nodes.get_mut(id).unwrap().value = Some(value.into());
+            };
+            set(&day, "level", "first");
+            set(&day, "price", "first");
+            day.pull(&[])?;
+            day.run("lon")?;
+            let there = day.root.join("src/ServerStorage");
+            fs::create_dir_all(&there)?;
+            fs::rename(
+                day.root.join("src/ReplicatedStorage/Tool"),
+                there.join("Tool"),
+            )?;
+            set(&day, "level", "studio");
+            set(&day, "price", "studio");
+            day.save()?;
+            day.run("ps")?;
+            if unsaved {
+                let folder = Node {
+                    name: "Box".into(),
+                    class: "Folder".into(),
+                    parent: Some("root".into()),
+                    value: None,
+                    attributes: BTreeMap::new(),
+                    source: None,
+                };
+                day.studio.borrow_mut().nodes.insert("box".into(), folder);
+            }
+            if replaced {
+                day.run("ps --replace-studio")?;
+            }
+            day.reopen()?;
+            if again {
+                let lost = super::super::open_place::lost_work(day.context, day.bridge)?.paths;
+                let lost = lost.iter().map(|path| path.display().to_string());
+                day.run(&format!("ps {}", lost.collect::<Vec<_>>().join(" ")))?;
+            }
+            day.run("lon")?;
+            let wanted = ["studio", "first"][usize::from(replaced)];
+            let files = day.file_marks(None)?;
+            for id in ["level", "price"] {
+                let held = day.studio.borrow().nodes[id].value.clone();
+                assert_eq!(
+                    held.as_deref(),
+                    Some(wanted),
+                    "{id}, {replaced}, {again}, {unsaved}"
+                );
+            }
+            assert_eq!(
+                files.get(wanted),
+                Some(&2),
+                "{replaced}, {again}, {unsaved}: {files:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Studio deleted what the files changed since.
 #[test]
 fn a_pull_keeps_what_the_files_changed_in_an_instance_that_studio_deleted() -> Result<()> {
