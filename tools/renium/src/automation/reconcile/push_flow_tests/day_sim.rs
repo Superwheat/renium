@@ -3376,6 +3376,42 @@ fn a_script_stays_in_its_moved_folder_beside_a_deleted_one_of_its_text() -> Resu
 }
 
 #[test]
+fn a_reference_out_of_the_service_that_is_pulled_keeps_the_name_the_files_have() -> Result<()> {
+    for later in ["pl", "pl ReplicatedStorage", "ps --replace-studio"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "Folder", "root"),
+                ("kit", "Kit", "Folder", "tool"),
+                ("early", "Early", "ObjectValue", "root2"),
+                ("late", "Late", "StringValue", "root2"),
+            ],
+        )?;
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("early").unwrap().value = Some("kit".into());
+        drop(studio);
+        day.run("pl")?;
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("tool").unwrap().name = "Named".into();
+        studio.nodes.get_mut("late").unwrap().value = Some("new".into());
+        drop(studio);
+        let answer = day.run("pl ServerStorage")?;
+        let old = ["ReplicatedStorage", "Tool", "Kit"];
+        assert_eq!(path_of_reference(&day, "Early")?, old, "{answer}");
+        let answer = day.run(later)?;
+        let name = day.studio.borrow().nodes["tool"].name.clone();
+        assert_eq!(name == "Tool", later.starts_with("ps"), "{later}: {answer}");
+        let now = ["ReplicatedStorage", &name, "Kit"];
+        assert_eq!(path_of_reference(&day, "Early")?, now, "{later}: {answer}");
+        let studio = day.studio.borrow();
+        let value = studio.nodes["early"].value.as_deref();
+        assert_eq!(value, Some("kit"), "{later}: {answer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reference_of_an_older_store_leads_to_its_target() -> Result<()> {
     for pushes in [false, true] {
         let fixture = day_fixture()?;
