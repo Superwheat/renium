@@ -408,6 +408,8 @@ struct WallyRealmOutcome {
 struct RealmPackages {
     instances: SettingsBytecode,
     scripts: BTreeMap<PathBuf, Vec<u8>>,
+    /// The digest of the folder they were read from.
+    digest: Option<String>,
 }
 
 fn read_packages(
@@ -416,7 +418,16 @@ fn read_packages(
     storage: &LinkTargetStorage,
 ) -> Result<RealmPackages> {
     let (service, name) = (&realm.service, &realm.target_name);
-    let folder = config::read_folder(project_root, &realm.packages_dir, service, name)?;
+    let packages = &realm.packages_dir;
+    let (folder, digest) = std::thread::scope(|scope| {
+        let digest = scope.spawn(|| digest_of_folder(packages, None));
+        let folder = config::read_folder(project_root, packages, service, name);
+        (folder, digest.join())
+    });
+    let (folder, digest) = (
+        folder?,
+        digest.map_err(|_| anyhow::anyhow!("Reading {} failed", packages.display()))??,
+    );
     let scripts = folder.scripts.par_iter().map(|script| {
         let file_name = script.place.file_name().unwrap_or_default();
         let (init_name, suffix) = link_script_file_names(
@@ -446,6 +457,7 @@ fn read_packages(
     Ok(RealmPackages {
         scripts: scripts.collect::<Result<_>>()?,
         instances,
+        digest,
     })
 }
 
@@ -559,6 +571,7 @@ fn import_wally_realm(
             package: &packages.instances,
             label: "Wally",
             filesystem_target: false,
+            plans_removals: false,
             external_references,
             displace_into: None,
         },
@@ -685,11 +698,13 @@ fn wally_realm_is_fresh(
 /// knows both again without making the instances anew.
 type RealmState = BTreeMap<String, String>;
 
-fn digest_of(mut files: Vec<(String, Vec<u8>)>) -> String {
-    files.par_sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let lines = (files.par_iter())
-        .map(|(path, bytes)| format!("{path}\0{}\n", fnv1a_hex(bytes)))
-        .collect::<String>();
+/// The digest of files, each with the one of its content.
+fn digest_of(mut files: Vec<(String, String)>) -> String {
+    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let lines = files
+        .iter()
+        .map(|(path, digest)| format!("{path}\0{digest}\n"));
+    let lines = lines.collect::<String>();
     fnv1a_hex(lines.as_bytes())
 }
 
@@ -713,17 +728,15 @@ fn digest_of_folder(folder: &Path, passed: Option<&Path>) -> Result<Option<Strin
     let read = files.into_par_iter().map(|file| {
         let bytes =
             fs::read(&file).with_context(|| format!("Failed to read {}", file.display()))?;
-        Ok((relative_text(file.strip_prefix(folder)?), bytes))
+        Ok((relative_text(file.strip_prefix(folder)?), fnv1a_hex(&bytes)))
     });
     Ok(Some(digest_of(read.collect::<Result<_>>()?)))
 }
 
 fn realm_state(
-    realm: &WallyRealm,
     storage: &LinkTargetStorage,
-    (scripts, instances): (Option<String>, Option<String>),
+    (packages, scripts, instances): (Option<String>, Option<String>, Option<String>),
 ) -> Result<RealmState> {
-    let packages = digest_of_folder(&realm.packages_dir, None)?;
     let (Some(packages), Some(scripts), Some(instances)) = (packages, scripts, instances) else {
         return Ok(RealmState::new());
     };
@@ -742,18 +755,17 @@ fn realm_state(
 }
 
 /// The state that importing `packages` leads to.
-fn state_after(
-    realm: &WallyRealm,
-    storage: &LinkTargetStorage,
-    packages: &RealmPackages,
-) -> Result<RealmState> {
-    let scripts = packages.scripts.iter().map(|(path, bytes)| {
+fn state_after(storage: &LinkTargetStorage, packages: &RealmPackages) -> Result<RealmState> {
+    let scripts = packages.scripts.par_iter().map(|(path, bytes)| {
         let below = path.strip_prefix(&storage.target_path)?;
-        Ok((relative_text(below), bytes.clone()))
+        Ok((relative_text(below), fnv1a_hex(bytes)))
     });
     let scripts = digest_of(scripts.collect::<Result<_>>()?);
     let instances = package_document_fingerprint(&packages.instances)?;
-    realm_state(realm, storage, (Some(scripts), Some(instances)))
+    realm_state(
+        storage,
+        (packages.digest.clone(), Some(scripts), Some(instances)),
+    )
 }
 
 fn state_now(
@@ -771,7 +783,8 @@ fn state_now(
     )?;
     let instances = package_target_fingerprint(document, &service, &segments, &ordinals)?;
     let scripts = digest_of_folder(&storage.target_path, storage.settings_file.as_deref())?;
-    realm_state(realm, storage, (scripts, instances))
+    let packages = digest_of_folder(&realm.packages_dir, None)?;
+    realm_state(storage, (packages, scripts, instances))
 }
 
 fn resolve_wally_realm_storages(
@@ -1089,8 +1102,10 @@ fn commit_wally_changes(
         writes.insert(gitignore, RENIUM_DIR_GITIGNORE.as_bytes().to_vec());
     }
     writes.insert(link_lock_path(project_root), serialize_link_lock(lock)?);
-    removals.retain(|path| !writes.keys().any(|write| path_key(write) == path_key(path)));
-    removals.sort_by_key(|path| path_key(path));
+    let written = writes.keys().map(|path| path_key(path));
+    let written = written.collect::<HashSet<_>>();
+    removals.retain(|path| !written.contains(&path_key(path)));
+    removals.sort_by_cached_key(|path| path_key(path));
     removals.dedup_by(|left, right| path_key(left) == path_key(right));
     apply_file_mutations(writes, removals)?;
     prune_removed_source_dirs(src_root, removals);
@@ -1466,7 +1481,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
             continue;
         };
 
-        let state = state_after(realm, storage, &read)?;
+        let state = state_after(storage, &read)?;
         let external_references = referenced_settings_ids_outside(&documents, settings_file);
         let document = documents
             .get_mut(settings_file)
@@ -1595,7 +1610,7 @@ mod tests {
         let is_fresh = |document: &SettingsBytecode, realm: &WallyRealm| {
             wally_realm_is_fresh(document, realm, &storage, &packages(realm)).unwrap()
         };
-        let state = state_after(&realm, &storage, &packages(&realm)).unwrap();
+        let state = state_after(&storage, &packages(&realm)).unwrap();
         let is_known = |document: &SettingsBytecode| {
             !state.is_empty() && state_now(document, &realm, &storage).unwrap() == state
         };

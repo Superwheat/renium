@@ -55,7 +55,6 @@ use super::projection_references::{
 use super::syncback::{
     extract_projection_subtree, is_nested_project_path, projection_copy,
     projection_instance_path_parts, reverse_owners, stabilize_reference_indices_with_paths,
-    write_file_transaction,
 };
 use super::validation::{validate_nested_project, validate_project};
 use super::{
@@ -2609,15 +2608,20 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         &of_scripts,
         &is_file,
     );
-    let mut writes = Vec::with_capacity(scripts.len() + 1);
+    let mut made = HashSet::new();
     for ((index, bytes), source_path) in scripts.into_iter().zip(source_paths) {
         let source_path = source_path.with_context(|| {
             let id = &document.instances[index].settings_id;
             format!("Imported script {id} has no source path")
         })?;
-        writes.push((source_path, bytes));
+        if let Some(folder) = source_path.parent()
+            && made.insert(folder.to_path_buf())
+        {
+            fs::create_dir_all(folder)?;
+        }
+        // One that is read-only there is replaced.
+        fs::write(&source_path, &bytes).or_else(|_| atomic_write_file(&source_path, &bytes))?;
     }
-    write_file_transaction(&writes)?;
     keep_stage_document(settings_path, document)
 }
 

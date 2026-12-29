@@ -1070,6 +1070,7 @@ impl PackageLinkApply<'_, '_> {
                         package: &package,
                         label: "Package",
                         filesystem_target: storage.filesystem_target,
+                        plans_removals: true,
                         external_references: &external_references,
                         displace_into: shared_replaced_dir.as_deref(),
                     },

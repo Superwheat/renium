@@ -2648,6 +2648,9 @@ struct PackageMaterialization<'a> {
     /// What a refusal calls it.
     label: &'a str,
     filesystem_target: bool,
+    /// Whether the caller removes the scripts of what is replaced by this
+    /// plan, not by one of its own.
+    plans_removals: bool,
     external_references: &'a HashSet<String>,
     /// Files under the target that no instance owns are moved here instead of
     /// refusing the apply; only shared links set it, because their source wins.
@@ -2672,6 +2675,7 @@ fn materialize_package_target(
         package,
         label,
         filesystem_target,
+        plans_removals,
         external_references,
         displace_into,
     } = request;
@@ -2737,8 +2741,10 @@ fn materialize_package_target(
     });
     if let Some(existing) = existing {
         placement = model_placement_delta(document, existing, package, package_root)?;
-        let source_paths_before =
-            build_editor_source_paths_by_index(document, service, service_dir);
+        let source_paths_before = match plans_removals {
+            true => build_editor_source_paths_by_index(document, service, service_dir),
+            false => Vec::new(),
+        };
         let children = settings_children_by_parent(document);
         let mut subtree = Vec::new();
         collect_settings_subtree_preorder(&children, existing, &mut subtree);
