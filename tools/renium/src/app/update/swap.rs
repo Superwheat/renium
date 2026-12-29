@@ -120,9 +120,18 @@ fn beside(target: &Path, prefix: &str) -> PathBuf {
 }
 
 /// Moves programs once Windows no longer denies it: a virus scanner holds a new
-/// one while it asks its server, Defender for up to 10 s.
+/// one while it asks its server, Defender for up to 10 s, and Studio the plugin
+/// while it reads it.
 fn move_path(from: &Path, to: &Path) -> io::Result<()> {
-    retry_while_denied(300, || fs::rename(from, to))
+    const SHARING_VIOLATION: i32 = 32;
+    retry_while_denied(300, || {
+        fs::rename(from, to).map_err(|error| match error.raw_os_error() {
+            Some(SHARING_VIOLATION) if cfg!(windows) => {
+                io::Error::new(io::ErrorKind::PermissionDenied, error)
+            }
+            _ => error,
+        })
+    })
 }
 
 pub(super) fn copy_directory(source: &Path, destination: &Path) -> io::Result<()> {

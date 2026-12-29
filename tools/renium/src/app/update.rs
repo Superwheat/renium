@@ -1626,6 +1626,7 @@ fn fetch_release(
     extension_groups: BTreeMap<String, Vec<EditorExtensionInstall>>,
     plan: &mut UpdatePlan,
 ) -> Result<()> {
+    let _profile = crate::app::profile::span("the new version is fetched");
     let version = &manifest.payload.version;
     let stage = plan.stage.as_path();
     let artifacts = manifest.payload.artifacts(platform)?;
@@ -2056,6 +2057,7 @@ fn install_windows_command_files(core: &Path) -> Result<()> {
 /// The part of an update during which no daemon runs. What it replaced is back
 /// in its place when it fails.
 fn install(plan: &UpdatePlan, swap: &mut swap::Swap, lock: &LifecycleLock) -> Result<()> {
+    let _profile = crate::app::profile::span("the new version is put in place");
     crate::project::workflows::stop_all_daemons_for_update()?;
     let installed = (|| -> Result<()> {
         #[cfg(windows)]
