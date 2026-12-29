@@ -2685,9 +2685,6 @@ fn studio_status_result(
     } else {
         "unknown"
     });
-    if let Some(turn) = in_its_studio(context, bridge, line::told) {
-        result["turn"] = json!(turn);
-    }
     let mut changed_at = None;
     if let Some(state) = studio_state {
         for key in ["teamCreate", "placeVersion"] {
@@ -3679,6 +3676,9 @@ fn automation_dispatch_managed(
         );
         if let Some(summary) = live_sync_summary(&state.live_sync().status(context.id)) {
             result["liveSync"] = summary;
+        }
+        if let Some(turn) = in_its_studio(context, bridge, line::told) {
+            result["turn"] = json!(turn);
         }
         return Ok(result);
     }
