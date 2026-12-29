@@ -27,14 +27,14 @@ rbx perf stop -p 1                     # the same answer
 
 - `limit` says in a sentence whether the CPU, the GPU or a frame cap sets the rate. Judge work by the CPU and GPU times it names, not by `fps`, which stays the same until the frame is full.
 - `overBudget` is the share of frames that need more than `--budget MS` (16.7). `slowestFrames` says what took `longer` in the spikes. `leftOut` counts frames too full to record, so a spike can be among them.
-- `splitMs` divides the frame and adds up to it. `scopes` overlap and do not.
+- `splitMs` divides the frame and adds up to it. `scopes` overlap and do not. `studio` (its own windows) and `renium` are not the game's: `rbx perf analyze CAPTURE --worst game` ranks the frames without them.
 - `scripts` is exact per script and per `debug.profilebegin("NAME")` label. Its `functions` are sampled once a millisecond, so one of 0.05 ms needs `--seconds 20` or a label. What a module does counts for the script that called it, and once more in a line of its own that ends in `(sampled)`.
 - `workMs` with `--server` is how long the server worked in a heartbeat. A live one has 16.67 ms.
 - `memoryMb` and `gpuMs` belong to the whole Studio process, `luauMb` to the side you chose.
 - `errors` are those of the game since this Play began. A game that an error stopped at its start measures as a fast one.
 - `others` names the programs that took much of the processors or the graphics card meanwhile. A slow frame can be theirs: measure again without them, or compare variants, which they slow down alike.
 - `memory` says how much memory of the computer is free and what Studio holds of it, as `rbx status` does. When it runs out, Studio or a test can end at any moment. Renium says so beside the answer of any command, while a long one still runs, and before a Play or a Studio starts: `[memory] Only 1.4 of 32 GB of memory are free`, with the programs that hold most and the one that grew most. End what is yours, or tell the user which program it is. Studio keeps part of what each Play took: `rbx ro` opens it anew. When a Studio is gone that Renium did not close, the next command says how much was free just before.
-- `capture` is the recording for [`perf analyze`](performance-profiler.md). `--out FILE` keeps it.
+- `capture` is the recording for [`perf analyze`](performance-profiler.md): the worst frames with their contents, a scope in every frame, the moment an effect played, what a name means. `--out FILE` keeps it.
 
 Compare two runs only at the same picture size and render quality (`viewport`), and change the quality only when the task names one. On a Mac compare `gpuMs` only at the same frame rate, since its GPU slows down when it has little to do.
 

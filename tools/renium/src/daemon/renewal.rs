@@ -20,6 +20,7 @@ use crate::app::update;
 use crate::automation::State;
 use crate::studio::automation::recording;
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeServer};
+use crate::studio::line;
 
 /// The largest places leave less than a third of this in a daemon at rest.
 const MOST_HELD: u64 = 2 << 30;
@@ -59,7 +60,7 @@ impl Renewal {
         state: &State,
         record: &dyn Fn(u32) -> Result<()>,
     ) -> bool {
-        let works = || recording::runs() || bridge.works();
+        let works = || recording::runs() || bridge.works() || line::is_used();
         let since = self.looked.elapsed();
         let quiet = if since < LOOK_LATEST { QUIET } else { BETWEEN };
         if since < LOOK_EVERY
@@ -120,6 +121,7 @@ pub(super) fn is_left(
     if memory::quiet_for().is_none_or(|passed| passed < LEFT_AFTER)
         || bridge.works()
         || recording::runs()
+        || line::is_used()
         || !state.collab().is_idle()
         || !bridge.list_bridge_clients().is_empty()
     {

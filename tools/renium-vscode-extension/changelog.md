@@ -13,6 +13,11 @@
 - **`rbx f` and `rbx q` with a service as the class.** `-c ServerStorage` that finds nothing says how to search below that service.
 - **See a thing from every side in one picture.** `rbx sc --look-at PATH --around` shows a prop, a model or each thing of a folder from eight sides, four around it, two from above and two from below, in even light. `looksWrong` then also names what is wrong with the shapes: places where one looks through a mesh because faces are missing or turned inward, faces in one plane that flicker, on meshes and unions too, and parts or pieces of a mesh that touch nothing else. What stands against a wall or on the floor is not named for the side nobody can see.
 - **Posters that face the wall are named.** `looksWrong` said so of a SurfaceGui before, and now of a Decal and a Texture too.
+- **The worst frames in one call.** `rbx perf analyze FILE.gprx --worst game` ranks the frames by the game's own work, without Studio's windows and Renium, and shows for each what took longer, its scopes and its scripts. `--worst` also takes `scripts`, `gpu`, any other part of the split or the name of a scope.
+- **A scope over time.** `--scope NAME --each frame` prints what a step of the engine or a label took in every frame, `--each 0.5` in every half second, `--each 'MARK_*'` for each label a script set. With `--out` the same numbers are written as JSON. Before, this took one call per frame.
+- **One moment of a recording.** `--during boom`, `boom..+2`, `boom..boomOver` or `2..4.5` looks only at the frames from one label or time to another and says what took longer there than in the rest. `--frame` takes several, such as `84-120`.
+- **What scope names mean.** `rbx perf means updatePerform` explains them from Roblox's own list, and filtered answers of `perf analyze` explain the scopes they name.
+- **Studio's share told apart.** `perf` counts the work of Renium's plugin as `renium` instead of `scripts`, marks scopes that are Studio's, says how many frames are over budget without both, and no longer lists the draw calls of Studio's own panels among the game's.
 
 ### Fixes
 
@@ -25,10 +30,19 @@
 - **Values taken out of `default.project.json`.** `rbx ps` now follows when the project file no longer gives a value: Studio gets the one of the service's store, or the default. Before, it could take the old value for a change made in Studio, leave it there, and report a conflict when the file gave another one later.
 - **Notes about pictures that were not true are gone.** Faces that flicker are named only where the camera of the picture sees them, not behind a wall. A character of its own build whose shoes stand on the floor is no longer called sunk into it.
 - **"No connected Studio found" with Studio connected.** `rbx lon` and other commands that need Studio's process could now and then say this while several commands ran at the same time.
+- **A single frame says what was unusual.** `--frame N` compares it with others from all over the recording. Before, it was compared with itself.
 
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.
+
+### New
+
+- **Several agents take turns in one Studio.** `rbx turn doors 10 "fit the new doors"` gets in line and returns when it is your turn. Until `rbx turn doors -x` gives Studio back, only commands with `--turn doors` (or `RENIUM_TURN=doors` in a script) work there; those of other agents wait or say at once whose turn it is and for how long. `rbx turn doors 5 "test the locks" -- bash locks.sh` waits, runs the script, and gives Studio back by itself.
+  - The order is that in which they asked, and `rbx turn` shows who has Studio, for how long, and who is next. `-w` on `play -s`, `test`, and edits takes a place in the same line; before, whoever asked at the right moment came first.
+  - Nobody is cut off in the middle: a turn goes on past its time while its agent works or nobody else waits. An agent that is gone does not block the line, and closing Studio does not end it.
+  - Editing, searching, checking, and building files goes on in everybody's turn, and what you do in Studio yourself never waits.
+  - Agents of one chat share an MCP server. With `turn doors` as the first line of a call, their calls run side by side and no longer end each other.
 
 ### Improvements
 
