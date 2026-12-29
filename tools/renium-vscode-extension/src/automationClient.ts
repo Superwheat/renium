@@ -13,11 +13,13 @@ import {
   AUTOMATION_PROTOCOL_VERSION,
   AUTOMATION_RUNTIME_OPS,
 } from "./automationProtocol.generated";
+import { commandFailure } from "./studioSyncProtocol";
 import { delay, prefixProcessOutput } from "./utils";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_OUTPUT_BUFFER_BYTES = 8 * 1024 * 1024;
 const MAX_CHANNEL_WAIT_MS = 30_000;
+const BIND_TIMEOUT_MS = 15_000;
 
 type AutomationClientConfig = {
   projectRoot: string;
@@ -87,7 +89,7 @@ function operationRequiresRuntime(op: number, parameters: Record<string, unknown
 
 export class NoStudioError extends Error {
   public constructor() {
-    super("No Studio is open for this project.");
+    super("No Studio is open for this project. Open the place in Studio, then try again.");
   }
 }
 
@@ -326,7 +328,8 @@ export class AutomationClient {
         AUTOMATION_OP.bind,
         undefined,
         { root: config.projectRoot, place: config.placeSelector },
-        { quietWait: true, timeoutMs: 2_000 },
+        // The first request also starts Renium's background process.
+        { quietWait: true, timeoutMs: BIND_TIMEOUT_MS },
       );
       if (bound.code !== 0) {
         // A folder never becomes a project on its own; the user is asked once.
@@ -339,7 +342,7 @@ export class AutomationClient {
           offeredInit = true;
           continue;
         }
-        throw new Error(bound.automationError?.m ?? "Renium could not bind this project.");
+        throw commandFailure(bound, "Opening this project");
       }
       const result = bound.result as Record<string, unknown> | undefined;
       const id = Number(result?.id);

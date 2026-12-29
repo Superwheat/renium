@@ -910,7 +910,7 @@ class RobloxSyncController {
       return false;
     }
     const choice = await vscode.window.showInformationMessage(
-      `Renium: ${projectRoot} has no Renium project. Initialize one here? This writes renium.project.jsonc, and guides for coding agents where one is installed.`,
+      `${projectRoot} has no Renium project yet. Initialize one here? This writes renium.project.jsonc, and guides for coding agents where one is installed.`,
       "Initialize",
       "Not now",
     );
@@ -2811,6 +2811,7 @@ class RobloxSyncController {
           return;
         }
         this.liveSyncProjectRoot = cfg.projectRoot;
+        if (!options.silent) { this.declinedInitRoots.delete(cfg.projectRoot); }
         invalidateProjectSourceGraph(cfg.projectRoot);
         if (loadProjectSourceGraph(cfg.projectRoot).locations.length === 0) {
           const message = `No project source directory exists for ${cfg.projectRoot}`;

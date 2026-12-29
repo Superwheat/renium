@@ -42,7 +42,7 @@ use crate::editor::paths::{
     ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_for_indices,
     build_editor_instance_paths_with_children, build_editor_source_paths_by_index,
     build_editor_source_paths_by_index_with_children, editor_run_context_value,
-    infer_source_script, selected_editor_source_paths,
+    infer_source_script, source_paths_with_moved,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
@@ -1534,12 +1534,12 @@ fn write_model(
     }
     crate::bytecode::fill_rows(&mut document, rows.as_mut(), &read)?;
     let service_dir = crate::project::storage::source_directory(settings_file);
+    let moved = (moved.into_iter().map(|(file, place)| (place, file))).collect::<HashMap<_, _>>();
     // Without a store the scripts hold their texts.
     let source_paths = match settings_file.exists() {
-        true => selected_editor_source_paths(&document, service, &service_dir, &subtree),
+        true => source_paths_with_moved(&document, service, &service_dir, &subtree, &moved),
         false => vec![None; subtree.len()],
     };
-    let moved = (moved.into_iter().map(|(file, place)| (place, file))).collect::<HashMap<_, _>>();
     let mut instance_paths = build_editor_instance_paths_for_indices(&document, service, &subtree);
 
     let mut export_refs = BytecodeModelExportRefs {
