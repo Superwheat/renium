@@ -1,6 +1,6 @@
 use super::gamepad::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, HeldControls,
-    NativeInput, VIRTUAL_DEVICE_ID,
+    NativeInput,
 };
 use super::kept::Kept;
 use super::packages;

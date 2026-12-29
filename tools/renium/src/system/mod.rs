@@ -5,6 +5,8 @@ pub(crate) mod contents;
 #[cfg(target_os = "linux")]
 pub(crate) mod desktop;
 pub(crate) mod files;
+#[cfg(windows)]
+mod holders;
 pub(crate) mod listing;
 pub(crate) mod load;
 pub(crate) mod net;
