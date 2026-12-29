@@ -4603,6 +4603,59 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     Ok(())
 }
 
+/// The parts of a project file go for it, and only what a service is given
+/// otherwise than before is sent.
+#[test]
+fn live_sync_sends_the_values_of_a_project_file_alone() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let write = |hour: u8| {
+        let tree = format!(
+            r#"{{"Lighting":{{"$properties":{{"ClockTime":{hour}}}}},"Workspace":{{"$properties":{{"Gravity":150}}}}}}"#
+        );
+        let project = format!(r#"{{"schemaVersion":1,"sourceRoot":"src","tree":{tree}}}"#);
+        fs::write(root.join("renium.project.jsonc"), project)
+    };
+    write(9)?;
+    let parts = ["Lighting", "Workspace"].map(|it| Path::new("renium.project.jsonc").join(it));
+    let scopes = [
+        "src".into(),
+        "instances".into(),
+        parts[0].clone(),
+        parts[1].clone(),
+    ];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    write(7)?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            assert_eq!(
+                input.plan.changed_paths,
+                [Path::new("instances/Lighting.renium")]
+            );
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    let push = || coordinator.push_editor_changes(context, &setup.key, bridge, &parts, None);
+    push()?;
+    assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+    assert_eq!(push()?.summary["unchanged"], true);
+    Ok(())
+}
+
 /// `rbx ps NEW.luau` gives the script a row in the store too. Live Sync, which
 /// finds both changed, would make it a second time.
 #[test]

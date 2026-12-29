@@ -43,6 +43,28 @@ pub(crate) fn services_given_values(loaded: &LoadedProject) -> Vec<String> {
         .collect()
 }
 
+/// The project without the values its tree gives, where its services sync with
+/// these as parts of their own.
+pub(crate) fn without_values(loaded: &LoadedProject) -> Result<Option<Value>> {
+    fn leave_values(node: &mut Value) {
+        let Some(node) = node.as_object_mut() else {
+            return;
+        };
+        for name in ["$attributes", "$properties", "$tags"] {
+            node.remove(name);
+        }
+        let below = node.iter_mut().filter(|(name, _)| !name.starts_with('$'));
+        below.for_each(|(_, node)| leave_values(node));
+    }
+    if !syncs_parts(loaded) {
+        return Ok(None);
+    }
+    let mut project = serde_json::to_value(&loaded.project)?;
+    let tree = project.get_mut("tree").and_then(Value::as_object_mut);
+    (tree.into_iter().flat_map(Map::values_mut)).for_each(leave_values);
+    Ok(Some(project))
+}
+
 /// The copies of the files that described instances at the last sync.
 pub(crate) fn remembered_files(root: &Path) -> PathBuf {
     root.join(".renium").join("reconcile").join("files")
