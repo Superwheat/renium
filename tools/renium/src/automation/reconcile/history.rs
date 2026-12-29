@@ -1964,7 +1964,7 @@ fn apply_undo(
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let mut paths = folders.changed_paths(&writes, &removals);
     let mut replaced = None;
-    let mut note = || -> Result<()> {
+    let note = || -> Result<()> {
         for folder in storage::source_folders(root) {
             crate::bytecode::edit::prune_removed_source_dirs(&folder, &removals);
         }
