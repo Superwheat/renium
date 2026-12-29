@@ -74,3 +74,15 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | LOOK-004 | closed windows | `sc --preview --preview-set`, a wrong path | a picture; the screen still closed with its own text |
 | LOOK-005 | moments | `sc --run --frames-ms` | one picture; the Luau ran |
 | LOOK-006 | films from an event on | `rs --when`, `re`, `rf A B --at-ms`, a condition that never holds | two seconds from the event on; both side by side; the last one told |
+
+## F. Tests and what is read from them (areas/sessions.py)
+
+| id | feature | action | must-hold |
+|---|---|---|---|
+| SESS-001 | conditions of a start | `--setup`, `--until`, `--client-until`, `--until-console`, both results, `--stop-after` | both results; the session over |
+| SESS-002 | a start condition that stays | `--remember`, a later start | the later start waits for it |
+| SESS-003 | fixtures | `play -s` and `-x --fixture`, `test` with a verify that fails | setup stays until the end; the failure told |
+| SESS-004 | lag | `play -s --net high` | the ping rises; Studio's own values afterwards |
+| SESS-005 | input | two touches, a drag, a gamepad's button and stick, `--sample`, `--read` | the game counts each |
+| SESS-006 | cost | `perf scene`, `assets`, `network` | the busy remote by name |
+| SESS-007 | queries | classes, values, parts of values, parents, `or`; `--count-by` | exactly those instances |

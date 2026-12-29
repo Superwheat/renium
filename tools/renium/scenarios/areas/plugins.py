@@ -19,7 +19,7 @@ from pathlib import Path
 
 from run import FIXTURES, STATE, Context, Scenario, ScenarioSkip
 
-RELAY = Path(__file__).resolve().parents[3] / "renium-relay"
+RELAY = Path(os.environ.get("RENIUM_SCENARIO_RELAY", Path(__file__).resolve().parents[3] / "renium-relay"))
 MAIN = "src/ServerScriptService/Main.server.luau"
 UTIL = "src/ReplicatedStorage/Shared/Util.luau"
 
