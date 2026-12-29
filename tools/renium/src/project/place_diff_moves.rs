@@ -13,7 +13,8 @@ const MOST_ALIKE: usize = 50;
 struct Side<'a> {
     document: &'a SettingsBytecode,
     children: Vec<Vec<usize>>,
-    /// The rows the other place lacks and that have no pair yet.
+    /// The rows the other place lacks, and those of them without a pair yet.
+    lacking: Vec<bool>,
     alone: Vec<bool>,
     /// What each of those holds, without its name.
     own: Vec<u64>,
@@ -36,6 +37,7 @@ impl<'a> Side<'a> {
         Self {
             document,
             children: settings_children_by_parent(document),
+            lacking: alone.clone(),
             alone,
             whole: own.clone(),
             own,
@@ -78,7 +80,7 @@ impl<'a> Side<'a> {
         let mut inside = AHashMap::<_, usize>::new();
         let mut open = self.children[row].clone();
         while let Some(row) = open.pop() {
-            if self.alone[row] {
+            if self.lacking[row] {
                 *(inside.entry((self.instance(row).name.as_str(), self.own[row]))).or_default() +=
                     1;
                 open.extend(&self.children[row]);

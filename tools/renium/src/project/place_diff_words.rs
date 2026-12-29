@@ -437,6 +437,8 @@ struct Parts {
     scripts: Vec<Script>,
     instances: Vec<Line>,
     moves: Vec<Move>,
+    /// Where each instance with another path was, and where it is.
+    renamed: HashMap<String, String>,
 }
 
 impl Parts {
@@ -501,13 +503,23 @@ impl Parts {
         self.instances.push(line);
     }
 
+    /// Whether the line of an instance above says why this one has another path.
+    fn is_told_above(&self, was: &str, path: &str) -> bool {
+        let below = path.rmatch_indices('.').map(|(dot, _)| &path[dot..]);
+        let mut below = below.take_while(|below| was.ends_with(below));
+        below.any(|below| {
+            let above = self.renamed.get(was.strip_suffix(below).unwrap_or(was));
+            above.map(String::as_str) == path.strip_suffix(below)
+        })
+    }
+
     /// `moved` says that its new place is told with the others of its move.
     fn both(&mut self, entry: &Value, moved: bool) {
         let (path, class) = at(entry, "after").unwrap_or_default();
         let (was, was_class) = at(entry, "before").unwrap_or_default();
         let mut words = Vec::new();
         let mut told = Told::Changed;
-        if was != path && (entry["kind"] == "moved" || !same_names(entry)) {
+        if is_renamed(entry, &was, &path) && !self.is_told_above(&was, &path) {
             words.push(format!("was {was}"));
             told = Told::Renamed;
         }
@@ -523,6 +535,10 @@ impl Parts {
                     None => words.push(field_text(class, field, attribute)),
                 }
             }
+        }
+        if words.is_empty() && lines.is_none() {
+            // Other lines say it all.
+            return;
         }
         let line = Line {
             told,
@@ -549,6 +565,10 @@ fn one_sided(side: &str) -> Told {
     } else {
         Told::Gone
     }
+}
+
+fn is_renamed(entry: &Value, was: &str, path: &str) -> bool {
+    was != path && (entry["kind"] == "moved" || !same_names(entry))
 }
 
 /// Whether an instance has the names it had, whatever its numbers among
@@ -745,6 +765,13 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
     let entries = result["differences"].as_array().into_iter().flatten();
     let (moved, others): (Vec<_>, Vec<_>) =
         entries.partition(|entry| move_of(entry).is_some_and(|(_, alone)| alone));
+    for entry in &others {
+        if let (Some((was, _)), Some((path, _))) = (at(entry, "before"), at(entry, "after"))
+            && is_renamed(entry, &was, &path)
+        {
+            parts.renamed.insert(was, path);
+        }
+    }
     let step_of = |entry: &Value| Some((move_of(entry)?.0, at(entry, "after")?.0));
     for (step, path) in moved.into_iter().filter_map(step_of) {
         gather_move(&mut parts.moves, step, &path, true);

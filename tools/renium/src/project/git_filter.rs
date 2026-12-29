@@ -409,26 +409,33 @@ fn name_in_clone(git: &str, root: &Path) -> Result<()> {
     let Some((shared, top)) = repository(root) else {
         return Ok(());
     };
-    let own = own_attributes(&shared);
-    let is_named = is_named_in_clone(&shared);
-    if is_filtered(root, &top) {
-        let others = ["ls-files", "--", ":(top,attr:filter=lfs)*.renium"].map(str::to_string);
-        if !is_named && run_git_checked(git, &others, root)?.is_empty() {
-            super::version_control::append_missing_lines(&own, None, [STORES])?;
-        }
-    } else if is_named && attributes_name(root, &top, ".renium filter=") {
-        // The project went over to another one, such as Git LFS.
-        let text = fs::read_to_string(&own)?;
-        let lines = text.lines().filter(|line| *line != STORES);
-        atomic_write_file(
-            &own,
-            lines
-                .map(|line| format!("{line}\n"))
-                .collect::<String>()
-                .as_bytes(),
-        )?;
+    if !is_filtered(root, &top) {
+        return leave_to_others(root);
+    }
+    let others = ["ls-files", "--", ":(top,attr:filter=lfs)*.renium"].map(str::to_string);
+    if !is_named_in_clone(&shared) && run_git_checked(git, &others, root)?.is_empty() {
+        super::version_control::append_missing_lines(&own_attributes(&shared), None, [STORES])?;
     }
     Ok(())
+}
+
+/// Takes the filter out of the attributes of the clone again where those of
+/// the project name another one, such as Git LFS: the clone's would win.
+fn leave_to_others(root: &Path) -> Result<()> {
+    let Some((shared, top)) = repository(root) else {
+        return Ok(());
+    };
+    if !is_named_in_clone(&shared)
+        || is_filtered(root, &top)
+        || !attributes_name(root, &top, "filter=")
+    {
+        return Ok(());
+    }
+    let own = own_attributes(&shared);
+    let text = fs::read_to_string(&own)?;
+    let lines = text.lines().filter(|line| *line != STORES);
+    let kept = lines.map(|line| format!("{line}\n")).collect::<String>();
+    atomic_write_file(&own, kept.as_bytes())
 }
 
 /// Whether a project begun at `root` is in a repository that says nothing of
@@ -451,6 +458,7 @@ pub(crate) fn to_be_shown(root: &Path) -> bool {
 
 /// The filter that keeps the stores of a project already, such as Git LFS.
 pub(crate) fn other_filter(git: &str, root: &Path) -> Option<String> {
+    tell_failure(leave_to_others(root));
     let store = "instances/Workspace.renium";
     let asked = ["check-attr", "-z", "filter", "--", store].map(str::to_string);
     let told = run_git_checked(git, &asked, root).ok()?;

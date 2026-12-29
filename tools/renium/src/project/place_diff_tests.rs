@@ -958,7 +958,7 @@ Everything else is the same"
         format!(
             "- Live.rbxl  + Mine.rbxl
 Workspace.Tree1, Workspace.Tree2, Workspace.Tree3, Workspace.Tree4 moved by 2,0,0
-4 under Workspace (Part): Transparency 0 -> .5: Tree1, Tree2, Tree3, Tree4
+4 under Workspace (Part): Transparency 0 (default) -> .5: Tree1, Tree2, Tree3, Tree4
 {same}"
         )
     );
@@ -1082,6 +1082,15 @@ fn renamed_moved_and_grouped_instances_are_told_as_what_they_were() {
     };
     assert_eq!(
         crate::project::place_diff_words::text(&result, &sides, Some(50)),
-        ""
+        "- A  + B
+only in A: Workspace.Map.Old (StringValue)
+Workspace.Map.Castle (Model): was Workspace.Map.House
+Workspace.Map.Park.Lamp (Part): was Workspace.Map.Lamp
+Workspace.Map.Park.Bench (Part): was Workspace.Map.Bench
+only in B: Workspace.Map.Castle.Flag (Part)
+only in B: Workspace.Map.Park (Model)
+only in B: Workspace.Map.New (StringValue)
+Workspace.Map.Castle.Door (Part): Transparency .5 -> .25
+Everything else is the same"
     );
 }
