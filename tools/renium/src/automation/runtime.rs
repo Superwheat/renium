@@ -2192,6 +2192,10 @@ fn reuse_or_launch(
     own: bool,
     kind: Kind,
 ) -> Result<Value> {
+    // A place file has its turn in `launch_studio`.
+    let _turn = (target.file.is_none())
+        .then(|| workflows::place_turn(&target))
+        .transpose()?;
     let connected = connected_edit_studios(bridge);
     let opened = automation::opened_studio(Path::new(&context.root))
         .filter(|(place, _)| crate::studio::headless::same_place(place, &target))

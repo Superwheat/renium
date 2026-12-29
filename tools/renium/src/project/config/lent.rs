@@ -29,6 +29,38 @@ type Folders = AHashMap<String, Folder>;
 
 static LENT: LazyLock<RwLock<Folders>> = LazyLock::new(RwLock::default);
 
+/// The scripts of a staged service that the name of their row does not lead
+/// to, by the ids of their rows.
+pub(crate) type ScriptsOfRows = BTreeMap<String, PathBuf>;
+
+/// These scripts of each service of a copy that has some, by the `key` of its
+/// folder.
+static OF_ROWS: RwLock<BTreeMap<String, ScriptsOfRows>> = RwLock::new(BTreeMap::new());
+
+pub(super) fn name_scripts_of_rows(service: &Path, scripts: ScriptsOfRows) {
+    let mut named = OF_ROWS.write().unwrap_or_else(PoisonError::into_inner);
+    match scripts.is_empty() {
+        true => named.remove(&key(service)),
+        false => named.insert(key(service), scripts),
+    };
+}
+
+pub(super) fn forget_scripts_of_rows(copy: &Path) {
+    let mut named = OF_ROWS.write().unwrap_or_else(PoisonError::into_inner);
+    let copy = format!("{}/", key(copy));
+    named.retain(|service, _| !service.starts_with(&copy));
+}
+
+pub(crate) fn scripts_of_rows(service: &Path) -> ScriptsOfRows {
+    let named = OF_ROWS.read().unwrap_or_else(PoisonError::into_inner);
+    if named.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut scripts = named.get(&key(service)).cloned().unwrap_or_default();
+    scripts.retain(|_, script| stands(script));
+    scripts
+}
+
 fn held() -> RwLockReadGuard<'static, Folders> {
     LENT.read().unwrap_or_else(PoisonError::into_inner)
 }
@@ -109,6 +141,16 @@ pub(super) fn take_back(path: &Path) {
     if !none && let Some(folder) = changed().get_mut(&key(folder)) {
         folder.scripts.remove(&key(name));
     }
+}
+
+/// The script at `path` stands at `to` from here on.
+pub(super) fn move_script(path: &Path, to: PathBuf) -> io::Result<()> {
+    let Some(source) = source_of(path) else {
+        return fs::rename(path, to);
+    };
+    take_back(path);
+    lend([(source, to)]);
+    Ok(())
 }
 
 pub(super) fn take_back_below(folder: &Path) {
