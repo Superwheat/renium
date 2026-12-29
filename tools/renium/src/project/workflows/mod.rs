@@ -3729,10 +3729,10 @@ pub(crate) fn build_once(
         if let Some(changed_sources) = changed_sources {
             config::stage_project_cached(loaded, changed_sources)?
         } else {
-            config::stage_to_read(loaded, None)?
+            config::stage_to_build(loaded)?
         }
     } else {
-        config::stage_to_read(loaded, None)?
+        config::stage_to_build(loaded)?
     };
     let is_followed = !loaded.shares_with_rojo() && loaded.root.join("sourcemap.json").exists();
     if args.sourcemap || is_followed {

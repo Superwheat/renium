@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use ahash::{AHashMap, AHashSet};
@@ -36,6 +35,7 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::target::path_texts;
 use crate::editor::sync::is_lua_source_class;
+use crate::project::config::lent::{read_script, stands};
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
@@ -1114,7 +1114,7 @@ fn bytecode_export_script_source_raw(
         if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
             return result;
         }
-        return fs::read_to_string(path)
+        return read_script(path)
             .with_context(|| format!("Failed to read external source {}", path.display()));
     }
     if let Some(path) = source_path {
@@ -1429,7 +1429,7 @@ fn bytecode_export_script_source_values(
         if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
             return result;
         }
-        return fs::read_to_string(path)
+        return read_script(path)
             .with_context(|| format!("Failed to read external source {}", path.display()));
     }
     if let Some(path) = source_path {
@@ -1445,8 +1445,8 @@ fn bytecode_export_script_source_values(
 
 /// The text of a script's file, where it has one.
 fn read_source_file(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Err(_) if !path.is_file() => Ok(None),
+    match read_script(path) {
+        Err(_) if !stands(path) => Ok(None),
         read => read.map(Some).with_context(|| {
             let file = crate::project::config::project_file_of(path);
             format!("Failed to read source {}", file.display())

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once};
@@ -59,9 +60,9 @@ use super::{
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
     ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
     cache_script_naming, compile_glob, default_project_in, filter_allows_scope,
-    filter_path_segments, folder_project, keep_stage_document, left_copy, load_nested_project,
-    mapped_sources, maps_folder_projects, nested_project_name, note_stage, path_key, path_segments,
-    path_slash, project_script_naming, project_source_to_staged_relative,
+    filter_path_segments, folder_project, keep_stage_document, left_copy, lent,
+    load_nested_project, mapped_sources, maps_folder_projects, nested_project_name, note_stage,
+    path_key, path_segments, path_slash, project_script_naming, project_source_to_staged_relative,
     project_source_to_staged_relatives, project_tree_nodes, projection_path_key,
     read_metadata_sidecar, record_projection_identity, recording_stage,
     remove_cached_script_naming, resolve_project_write_path, rojo_default_sync_rules,
@@ -530,6 +531,20 @@ pub(crate) fn stage_to_read(
     loaded: &LoadedProject,
     only: Option<&BTreeSet<String>>,
 ) -> Result<ProjectionStage> {
+    stage_reading(loaded, only, false)
+}
+
+/// `stage_to_read` for a build or a sourcemap, which finds the scripts at
+/// their sources (`lent`).
+pub(crate) fn stage_to_build(loaded: &LoadedProject) -> Result<ProjectionStage> {
+    stage_reading(loaded, None, true)
+}
+
+fn stage_reading(
+    loaded: &LoadedProject,
+    only: Option<&BTreeSet<String>>,
+    lends: bool,
+) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
     let own = own_files(loaded)?;
     let Some(own) = own.as_ref() else {
@@ -540,7 +555,7 @@ pub(crate) fn stage_to_read(
     let (held, composed) =
         (services.into_iter()).partition::<Vec<_>, _>(|service| own.hold(service));
     let composed = composed.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut stage = stage_some(loaded, Some(own), &composed)?;
+    let mut stage = stage_some(loaded, Some(own), &composed, lends)?;
     if stage.is_temporary() {
         let folder = |service: String| (service.clone(), own.source_root.join(service));
         stage.own = held.into_iter().map(folder).collect();
@@ -551,18 +566,24 @@ pub(crate) fn stage_to_read(
 /// `stage_project` for what reads this service alone.
 pub fn stage_one_service(loaded: &LoadedProject, service: &str) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
-    stage_some(loaded, own_files(loaded)?.as_ref().as_ref(), &[service])
+    stage_some(
+        loaded,
+        own_files(loaded)?.as_ref().as_ref(),
+        &[service],
+        false,
+    )
 }
 
 /// `stage_project` for what reads these services alone, and writes nothing
 /// into them: they stand as in the whole project, in the copy that is kept
 /// for the next read, and nothing is composed that they do not name. Where
 /// they have their instances in their own folders and stores, they are read
-/// there.
+/// there. One that `lends` leaves the scripts at their sources.
 pub(crate) fn stage_some(
     loaded: &LoadedProject,
     own: Option<&OwnFiles>,
     services: &[&str],
+    lends: bool,
 ) -> Result<ProjectionStage> {
     let Some(own) = own.filter(|own| !services.iter().all(|service| own.hold(service))) else {
         return Ok(unstaged_project(loaded));
@@ -585,7 +606,9 @@ pub(crate) fn stage_some(
     let kept = entry.try_lock().ok().and_then(|mut kept| kept.take());
     let kept = kept.filter(|kept| kept.is_of(&project));
     let kept = kept.or_else(|| left_copy::take(loaded, &kept_under(loaded), &project));
+    let kept = kept.and_then(|kept| kept.for_one_that(lends, loaded));
     let (mut kept, _) = CachedProjection::now(loaded, project, kept, inputs, &[])?;
+    kept.lends = lends;
     kept.compose(loaded, &wanted, |named| own.hold(named), &own.source_root)?;
     let stage = kept.stage(&entry, |service| wanted.contains(service));
     if let Ok(mut slot) = entry.try_lock() {
@@ -696,7 +719,7 @@ pub(super) fn stage_services(
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
     let services = services.into_iter();
     let services = services.map(|service| (service, HashSet::new())).collect();
-    stage_services_over(loaded, stage, services)
+    stage_services_over(loaded, stage, services, false)
 }
 
 /// `stage_services` where some of their scripts stand in the stage already.
@@ -704,11 +727,12 @@ fn stage_services_over(
     loaded: &LoadedProject,
     stage: &Path,
     services: Vec<(String, HashSet<PathBuf>)>,
+    lends: bool,
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
     cache_script_naming(stage, loaded);
     let root = SourceRoot::of(loaded)?;
     let staged = |(service, standing): (String, HashSet<PathBuf>)| {
-        let record = stage_service(loaded, stage, &root, (&service, standing))
+        let record = stage_service(loaded, stage, &root, (&service, standing, lends))
             .with_context(|| format!("Failed to stage {service}"))?;
         Ok((service, Arc::new(record)))
     };
@@ -724,11 +748,11 @@ fn stage_service(
     loaded: &LoadedProject,
     stage: &Path,
     root: &SourceRoot,
-    (service, standing): (&str, HashSet<PathBuf>),
+    (service, standing, lends): (&str, HashSet<PathBuf>, bool),
 ) -> Result<StageRecord> {
     let _span = crate::app::profile::span("service composed");
     let ((), mut record) = recording_stage(|| {
-        note_stage(|record| record.standing = standing);
+        note_stage(|record| (record.standing, record.lends) = (standing, lends));
         let target = std::slice::from_ref(&service.to_string()).to_vec();
         let of_service = |target: &ProjectTarget| -> Result<bool> {
             Ok(target_segments(target)?.first().map(String::as_str) == Some(service))
@@ -850,6 +874,7 @@ fn stage_kept(
         return Ok(unstaged_project(loaded));
     }
     let kept = kept.or_else(|| left_copy::take(loaded, key, &project));
+    let kept = kept.and_then(|kept| kept.for_one_that(false, loaded));
     let mut inputs = projection_inputs(loaded)?;
     look_into(&mut inputs)?;
     let (mut kept, other_files) =
@@ -900,6 +925,16 @@ impl CachedProjection {
         self.project_hash == project_hash && self.copy.0.is_dir()
     }
 
+    /// The copy for a command that `lends`, or one that works on the files in
+    /// it. None where a script is gone.
+    fn for_one_that(mut self, lends: bool, loaded: &LoadedProject) -> Option<Self> {
+        if (!lends || self.root != loaded.root) && lent::write_out(&self.copy.0).ok()? {
+            self.left_files = None;
+        }
+        self.lends = lends;
+        Some(self)
+    }
+
     /// What `kept` holds that still is as the files are, which `inputs` tells
     /// and `changed_sources`; and whether files or folders came or went since,
     /// or nothing was kept.
@@ -919,6 +954,7 @@ impl CachedProjection {
                 services: BTreeMap::new(),
                 standing: BTreeMap::new(),
                 left_files: None,
+                lends: false,
             };
             Ok((kept, true))
         };
@@ -1077,11 +1113,20 @@ impl CachedProjection {
                 .with_context(|| format!("Failed to read {}", source.display()))?;
             match bytes {
                 Some(bytes) => writes.push((staged, bytes)),
-                None if staged.is_dir() => fs::remove_dir_all(staged)?,
-                None => _ = unless_gone(fs::remove_file(staged))?,
+                None if staged.is_dir() => {
+                    lent::take_back_below(&staged);
+                    fs::remove_dir_all(staged)?;
+                }
+                None => {
+                    lent::take_back(&staged);
+                    unless_gone(fs::remove_file(staged))?;
+                }
             }
         }
         write_file_transaction(&writes)?;
+        writes
+            .iter()
+            .for_each(|(staged, _)| lent::take_back(staged));
         for service in stale {
             let held = self.services.remove(&service).is_some();
             let earlier = self.standing.remove(&service).is_some();
@@ -1092,6 +1137,7 @@ impl CachedProjection {
                     let standing = scripts_left(&self.copy.0, &staged, changed)?;
                     self.standing.insert(service, standing);
                 } else {
+                    lent::take_back_below(&staged);
                     clear_directory(&staged, self.copy.0.parent().unwrap_or(&self.copy.0))?;
                 }
             }
@@ -1125,11 +1171,13 @@ impl CachedProjection {
                 let standing = self.standing.remove(&service);
                 if standing.is_none() {
                     // What a failed command began is not there for the next one.
-                    unless_gone(fs::remove_dir_all(self.copy.0.join(&service)))?;
+                    let begun = self.copy.0.join(&service);
+                    lent::take_back_below(&begun);
+                    unless_gone(fs::remove_dir_all(begun))?;
                 }
                 services.push((service, standing.unwrap_or_default()));
             }
-            let staged = stage_services_over(loaded, &self.copy.0, services)?;
+            let staged = stage_services_over(loaded, &self.copy.0, services, self.lends)?;
             next = (staged.values().flat_map(|record| &record.outward))
                 .filter(|named| !apart(named))
                 .filter(|named| validate_filesystem_instance_name(named, "service").is_ok())
@@ -1178,6 +1226,9 @@ impl CachedProjection {
             let staged = self.copy.0.join(service);
             if staged.is_dir() {
                 copy_directory_tree(&staged, &copy.0.join(service))?;
+                let lent = lent::below(&staged).into_iter();
+                let there = copy.0.join(service);
+                lent::lend(lent.map(|(source, script)| (source, there.join(script))));
             }
         }
         take_script_namings(&copy.0, script_namings_below(&self.copy.0));
@@ -1215,6 +1266,7 @@ impl Stands {
         match fs::metadata(path) {
             Ok(found) if found.is_dir() => Self::Folder,
             Ok(_) => Self::File,
+            Err(_) if lent::stands(path) => Self::File,
             Err(_) => Self::Nowhere,
         }
     }
@@ -1227,7 +1279,14 @@ fn scripts_left(copy: &Path, staged: &Path, changed: &[PathBuf]) -> Result<HashS
     let changed = (changed.iter())
         .map(|below| copy.join(below))
         .collect::<HashSet<_>>();
-    let mut left = HashSet::new();
+    for path in &changed {
+        lent::take_back(path);
+        lent::take_back_below(path);
+    }
+    let lent = lent::below(staged).into_iter();
+    let mut left = lent
+        .map(|(_, script)| staged.join(script))
+        .collect::<HashSet<_>>();
     let mut entries = walkdir::WalkDir::new(staged).into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry?;
@@ -1247,8 +1306,11 @@ fn scripts_left(copy: &Path, staged: &Path, changed: &[PathBuf]) -> Result<HashS
     // A folder that stands at no source was made for the files in it.
     for path in &changed {
         let above = path.ancestors().skip(1);
-        let _ =
-            (above.take_while(|folder| folder.starts_with(staged))).try_for_each(fs::remove_dir);
+        let mut above = above.take_while(|folder| folder.starts_with(staged));
+        let _ = above.try_for_each(|folder| match lent::names_in(folder).is_empty() {
+            true => fs::remove_dir(folder),
+            false => Err(ErrorKind::DirectoryNotEmpty.into()),
+        });
     }
     Ok(left)
 }
@@ -1711,6 +1773,7 @@ fn stage_module_data(
         fs::create_dir_all(parent)?;
     }
     fs::write(&output, &bytes)?;
+    lent::take_back(&output);
     let source = String::from_utf8(bytes).context("Generated adapter source is not UTF-8")?;
     let properties = Map::from_iter([("Source".to_string(), Value::String(source))]);
     update_stage_instance(
@@ -3190,6 +3253,11 @@ fn stage_standing(
     drop(sorting);
     let copying = crate::app::profile::span("source files copied");
     create_folders(made)?;
+    if is_lending() {
+        let is_script = |(_, staged): &(&PathBuf, PathBuf)| is_script_file(staged);
+        let scripts = copied.extract_if(.., |copy| is_script(copy));
+        lent::lend(scripts.map(|(file, staged)| (file.clone(), staged)));
+    }
     let copied = copied.par_iter().with_min_len(FILES_PER_TASK);
     copied.try_for_each(|(file, staged)| copy_source_file(file, staged))?;
     drop(copying);
@@ -4469,6 +4537,19 @@ fn copy_file_to_target(loaded: &LoadedProject, source: &Path, target: &Path) -> 
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(source, destination)?;
+    if is_lending() && is_script_file(&destination) {
+        lent::lend([(absolute_path(source), destination)]);
+    } else {
+        fs::copy(source, destination)?;
+    }
     Ok(())
+}
+
+/// Whether the scripts of the service being staged are left at their sources.
+fn is_lending() -> bool {
+    note_stage(|record| record.lends) == Some(true)
+}
+
+fn is_script_file(path: &Path) -> bool {
+    path_extension_is(path, &["lua", "luau"])
 }
