@@ -1504,6 +1504,10 @@ fn install_studio_patch(studio: &Path, state: &StudioPatchState) -> Result<()> {
     })();
     let _ = remove_file_if_present(&entitlements);
     if let Err(error) = result {
+        if !patch_artifacts_present(studio) {
+            remove_file_if_present(&studio_patch_journal()?)?;
+            return Err(error);
+        }
         return match restore_unmodified_studio(state) {
             Ok(()) => Err(error).context("The original Roblox Studio app was restored"),
             Err(rollback) => {
@@ -1613,7 +1617,26 @@ pub fn begin_studio_patch_removal() -> Result<StudioPatchRemoval> {
     })
 }
 
+/// Since version 13 macOS lets an app change another one only with a permission
+/// that the user gives.
+fn name_missing_permission(error: anyhow::Error) -> anyhow::Error {
+    let refused = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.raw_os_error() == Some(libc::EPERM));
+    if !refused {
+        return error;
+    }
+    error.context(
+        "macOS does not let the app that runs Renium change Roblox Studio. The user has to allow it in System Settings > Privacy & Security > App Management and restart that app; then run `rbx setup`",
+    )
+}
+
 pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
+    install_current_patch(dry_run).map_err(name_missing_permission)
+}
+
+fn install_current_patch(dry_run: bool) -> Result<PathBuf> {
     if HELPER_BYTES.is_empty() || LAUNCHER_BYTES.is_empty() {
         bail!("This Renium build does not contain macOS Studio helper artifacts");
     }
