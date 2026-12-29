@@ -130,6 +130,7 @@ This release lets Renium work natively inside Rojo projects without replacing th
 - **"Not saved" without a change.** In large places, Studio logs internal changes soon after opening or first rendering. Read-only `rbx l` calls no longer claim them as their own, so `rbx status` and `rbx play -x` stop calling an unmodified place `unsaved`.
 - **`git clean` beside a running Renium.** After deleting `.renium` while Renium ran, `rbx ps --yes` reported nothing changed and a subsequent `rbx pl` refused after a Studio edit because no baseline existed. Pushing now writes that baseline again.
 - **Pushing a new read-only link copy.** After `rbx lka` and `rbx lk`, `rbx ps` with a path or `-u` no longer refuses the new copy of a package with "Cannot edit read-only link" when it contains scripts.
+- **Scripts open in a Studio tab.** After Luau (such as `rbx l`) changed the `Source` of a script that was open in a tab, sending the text the tab still showed, as an undo does, no longer fails with "Source verification failed" until the tab is closed.
 - **Scripts in writable link copies.** `rbx lk` now writes the scripts of a writable copy as files, as it already did for read-only ones. Previously `rbx ps` created the copy in Studio without its scripts and reported it verified, the next `rbx pl` removed them from the project too, and `rbx lk --force-targets` could delete the original's script files.
 
 **References, scripts, and moves**

@@ -2698,6 +2698,7 @@ end
 
 local readScriptSource = BridgeScriptDocuments.readSource
 local setSource = BridgeScriptDocuments.setSource
+local normalizedSource = BridgeScriptDocuments.normalizedSource
 local ScriptDocumentState = BridgeScriptDocuments
 
 local ReferenceOverlay = BridgeReferenceOverlay.create({
@@ -2776,13 +2777,6 @@ local function ensureSourceParentPath(
 		current = child
 	end
 	return current
-end
-
-local function normalizedSource(source: string): string
-	if string.find(source, "\r", 1, true) == nil then
-		return source
-	end
-	return (string.gsub(string.gsub(source, "\r\n", "\n"), "\r", "\n"))
 end
 
 -- Whether a reader of the script finds it written.
