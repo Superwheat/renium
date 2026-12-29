@@ -268,6 +268,9 @@ void Closed(std::uint64_t connection) {
     Forget(connection);
 }
 
+// Until when pictures go to the window without waiting for the display.
+std::atomic<std::int64_t> displayFreeUntil{0};
+
 bool AnswersQuestion(std::tm* date, const std::int64_t* time) {
     Question question;
     if (!date || !time || !Read(*time, question)) return false;
@@ -285,6 +288,7 @@ bool AnswersQuestion(std::tm* date, const std::int64_t* time) {
     case Ask::Rests: Rests(*shared, Now(), second); break;
     // The game has read the real date before this helper came.
     case Ask::KeepsDate: shared->wall = 0; break;
+    case Ask::FreesDisplay: displayFreeUntil = Now() + question.argument * second; break;
     case Ask::Count: break;
     }
     Answer(*shared, *date, second);

@@ -10,10 +10,11 @@ use std::ops::{Range, RangeInclusive};
 
 pub(super) const SCENE: &str = include_str!("scene.luau");
 const RUNNER: &str = "perf-scene";
-/// How long a look at the largest things takes without `--all`, and how much of
-/// it goes into finding them.
+/// How long a look at the largest things takes without `--all`, how much of it
+/// finds those of a list, and how often each is measured at least.
 const LOOK_SECONDS: f64 = 15.0;
-const FINDING: f64 = 0.4;
+const FINDING: f64 = 0.2;
+const LOOK_TURNS: usize = 2;
 /// A recording ends by itself after 120 s, so another begins before a request
 /// that could last longer than this.
 const PART_SECONDS: f64 = 105.0;
@@ -194,9 +195,11 @@ impl Survey {
 
     /// What share of a frame this is, by its time or by what it draws.
     fn share(&self, cost: &Amounts, noise: f64) -> f64 {
-        let of = |what: usize| cost[what] / self.whole[what].max(1.0);
+        let calls = |of: &Amounts| of[DRAWS] + of[SHADOWS];
+        let drawn = calls(cost) / calls(&self.whole).max(1.0);
+        let triangles = cost[TRIANGLES] / self.whole[TRIANGLES].max(1.0);
         let time = (cost[CPU].max(cost[GPU]) - noise) / self.frame().max(0.1);
-        of(DRAWS).max(of(TRIANGLES)).max(time)
+        drawn.max(triangles).max(time)
     }
 
     /// How often a thing is measured. What is drawn is known after one look.
@@ -392,11 +395,7 @@ impl Survey {
             let from = self.things.iter().position(|thing| thing.list == list);
             let count = self.things.iter().filter(|thing| thing.list == list);
             let (from, count) = (from.unwrap_or(0), count.count());
-            let left = seconds * FINDING - stage.seconds();
-            let until = match list {
-                List::Things => stage.seconds() + left / 2.0,
-                _ => seconds * FINDING,
-            };
+            let until = stage.seconds() + seconds * FINDING;
             self.largest(stage, from..from + count, until)?;
         }
         self.things
@@ -411,7 +410,8 @@ impl Survey {
         });
         let mut backwards = false;
         loop {
-            let few = |thing: &Thing| thing.turns.len() < *self.turns(thing.list).start();
+            let few =
+                |thing: &Thing| thing.turns.len() < LOOK_TURNS.min(*self.turns(thing.list).start());
             let goes_on = self.timed && stage.seconds() < seconds;
             let mut due = Vec::from_iter(0..self.things.len());
             if !goes_on {
@@ -664,7 +664,13 @@ impl Survey {
             (self.things.iter()).filter(|thing| thing.list == list && !thing.turns.is_empty()),
         );
         things.sort_by(|a, b| {
-            let size = |thing: &Thing| (thing.surely(&spread), thing.drawn(DRAWS));
+            let size = |thing: &Thing| {
+                let first = match self.timed {
+                    true => thing.surely(&spread),
+                    false => self.share(&thing.turns[0], f64::INFINITY),
+                };
+                (first, thing.drawn(DRAWS))
+            };
             let ((a, a_draws), (b, b_draws)) = (size(a), size(b));
             b.total_cmp(&a).then(b_draws.total_cmp(&a_draws))
         });
@@ -1160,7 +1166,7 @@ mod tests {
         assert!(
             all.things
                 .iter()
-                .all(|thing| thing.turns.len() >= *TURNS.start())
+                .all(|thing| thing.turns.len() >= LOOK_TURNS)
         );
     }
 

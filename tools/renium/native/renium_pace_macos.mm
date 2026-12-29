@@ -288,18 +288,18 @@ tm* OnDate(const time_t* time, tm* date) {
 }
 
 // Studio waits for the display in the middle of a frame. While waits are
-// skipped, pictures go to the window without that.
+// skipped or the parts of a frame are timed, pictures go to the window without that.
 using NextDrawable = id (*)(id, SEL);
 NextDrawable nextDrawable = nullptr;
 
 id OnNextDrawable(id self, SEL name) {
     static const char hurries = 0;
     CAMetalLayer* layer = self;
-    const bool skipping = shared->skipping.load(std::memory_order_relaxed);
-    if (skipping && layer.displaySyncEnabled) {
+    const bool hurrying = shared->skipping.load(std::memory_order_relaxed) || Now() < displayFreeUntil;
+    if (hurrying && layer.displaySyncEnabled) {
         layer.displaySyncEnabled = NO;
         objc_setAssociatedObject(layer, &hurries, @YES, OBJC_ASSOCIATION_RETAIN);
-    } else if (!skipping && objc_getAssociatedObject(layer, &hurries)) {
+    } else if (!hurrying && objc_getAssociatedObject(layer, &hurries)) {
         layer.displaySyncEnabled = YES;
         objc_setAssociatedObject(layer, &hurries, nil, OBJC_ASSOCIATION_RETAIN);
     }

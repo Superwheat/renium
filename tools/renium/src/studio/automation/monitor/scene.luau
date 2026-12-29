@@ -37,7 +37,11 @@ local view = camera.CFrame
 -- When the scripts of a frame begin, and what its simulation and scripts took.
 -- Between them the frame waits for the display.
 local began, stepped, worked = 0, 0, 0
+-- On a Mac a frame waits for the display while it is drawn, which would count.
+-- This asks Renium's helper in Studio to leave that out for the next second.
+local FREES_DISPLAY = 5e15 + 8e12 + 1e6
 local function frame()
+	local _ = os.date("!*t", FREES_DISPLAY)
 	RunService.PreRender:Wait()
 	stepped = os.clock() - began
 	moved = math.max(moved, (camera.CFrame.Position - view.Position).Magnitude)
@@ -285,21 +289,26 @@ function scene.open(number)
 	return { things = told(childrenOf(nodes[number])) }
 end
 
--- What a frame takes less without each of these.
+-- What a frame takes less without each of these. Short looks follow each other
+-- at once and are all compared with the frames before the first. Lamps draw their
+-- shadows anew after anything near them was hidden, so that comes before too.
 function scene.without(sets, short)
 	local count = if short then SHORT else FRAMES
-	local less, sums = {}, { 0, 0, 0, 0, 0 }
-	settle(0)
-	local from = look(count)
+	local less, sums, before = {}, { 0, 0, 0, 0, 0 }, 0
+	local touched = hide(sets[1])
+	show()
+	settle(touched)
+	local from = look(FRAMES)
 	for index, set in sets do
 		local changed = hide(set)
-		settle(changed)
+		settle(math.max(changed, before))
 		local without = look(count)
 		show()
 		local to = from
-		if TIMED then
+		before = changed
+		if TIMED and not short then
 			settle(changed)
-			to = look(count)
+			to, before = look(count), 0
 		end
 		less[index] = {}
 		for what, value in without do
