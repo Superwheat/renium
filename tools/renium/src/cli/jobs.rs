@@ -197,6 +197,10 @@ const JOBS: &[(&str, &str)] = &[
         "perf analyze --during",
         "moment between marks labels recording during span",
     ),
+    (
+        "sc --visit",
+        "places room rooms several visit tour picture pictures screenshot screenshots streams streaming random wherever",
+    ),
     ("perf means", "mean means name names scope scopes explain"),
     (
         "perf --since",
@@ -376,7 +380,7 @@ const SHARED: &str = "automatic updates start end run history property attribute
     pass product move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon every each thing model effect light lights shadow \
     asset texture mesh sounds animations loaded most remote remotes event after fires begin begins \
-    around behind below shape flicker faces z fighting try swap other random numbers wait moves moving lamp lamps everything during names \
+    around behind below shape flicker faces z fighting room rooms visit tour streams streaming try swap other random numbers wait moves moving lamp lamps everything during names \
     happens count list class many several long keep connection connections loop minutes module without \
     another turn turns before same result answer write pass off switch luau scope single drawing";
 

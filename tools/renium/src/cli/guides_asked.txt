@@ -62,6 +62,10 @@ measure the old build against the new one | performance#Is it faster;playtest#Tr
 try a changed module without changing the project | playtest#Try other;playtest#Tests without
 compare old and new version of a script | data-inspect#Compare
 see a model from all sides | capture-device#Capture a picture
+pictures of several rooms | capture-device#Several places
+screenshot every room of a random map | capture-device#Several places
+picture of a place that streams in | capture-device#Several places
+go to a room with an attribute and take a picture | capture-device#Several places;input#Walk
 look at a prop from below | capture-device#Capture a picture
 holes in a mesh | capture-device#What;capture-device#Capture a picture
 faces that flicker | capture-device#What
