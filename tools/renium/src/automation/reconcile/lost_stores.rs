@@ -436,6 +436,56 @@ pub(super) fn leave_what_a_push_moved(
     Ok(())
 }
 
+/// Has the `files` name the scripts of the `lost` stores as `studio` does,
+/// which can have moved them since the last sync: without its store a file
+/// that stands where its script was then is that of no new one.
+pub(super) fn name_scripts_as_studio<'a>(
+    files: &mut std::borrow::Cow<ProjectSnapshot>,
+    synced: &SyncedFiles,
+    studio: &ProjectSnapshot,
+    lost: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let mut moved = Vec::new();
+    for store in lost {
+        let (Some(held), Some(SnapshotEntry::File(there))) =
+            (synced.kept(store), studio.entries.get(store))
+        else {
+            continue;
+        };
+        let held = with_ids_since(&held, there)?.map_or(held, FileBytes::from);
+        let last = PathMap::from_iter([(store.clone(), SnapshotEntry::file(held))]);
+        let mut now = script_paths_by_settings_id(&studio.entries, store)?;
+        for (id, was) in script_paths_by_settings_id(&last, store)? {
+            let Some(now) = now.remove(&id).filter(|now| *now != was) else {
+                continue;
+            };
+            let forms = [Some(was.clone()), other_file_form(&was)]
+                .into_iter()
+                .flatten();
+            let file = forms
+                .into_iter()
+                .find(|file| files.entries.contains_key(file) && synced.hashes.contains_key(file));
+            let taken = [Some(now.clone()), other_file_form(&now)];
+            let is_free = |path: &PathBuf| !files.entries.contains_key(path);
+            if let Some(file) = file
+                && taken.iter().flatten().all(is_free)
+            {
+                moved.push((file, now));
+            }
+        }
+    }
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let entries = &mut files.to_mut().entries;
+    for (file, now) in moved {
+        if let Some(text) = entries.remove(&file) {
+            entries.insert(now, text);
+        }
+    }
+    Ok(())
+}
+
 /// Those of the `synced` paths that are gone with the `lost` stores: files of
 /// their services, in either form a script's has.
 pub(super) fn gone_with_stores<'a>(

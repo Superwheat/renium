@@ -10,8 +10,9 @@ use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
 use crate::editor::paths::{
-    infer_editor_source_path_spec_in_service, named_source_path_spec, packed_link_enforcement,
-    packed_link_scripts, place_key, script_place, selected_editor_source_paths,
+    has_own_text, infer_editor_source_path_spec_in_service, named_source_path_spec,
+    packed_link_enforcement, packed_link_scripts, place_key, script_place,
+    selected_editor_source_paths,
 };
 use crate::project::package_links::LinkEnforcement;
 use crate::project::storage;
@@ -1496,6 +1497,31 @@ impl Stores<'_> {
         Ok(())
     }
 
+    /// Writes the files of those `scripts` of `service` whose text is in its
+    /// store alone, as another tool can add one. Returns which.
+    fn give_files(&mut self, service: &str, mut scripts: Vec<usize>) -> Result<Vec<usize>> {
+        if scripts.is_empty() {
+            return Ok(scripts);
+        }
+        let (mut document, mut values) = read_for_structural_edit(&self.folders.store(service))?;
+        values.materialize(&mut document, &scripts)?;
+        scripts.retain(|row| has_own_text(&document.instances[*row]));
+        if scripts.is_empty() {
+            return Ok(scripts);
+        }
+        let given = scripts.iter().map(|row| {
+            let script = &document.instances[*row];
+            json!({
+                "op": "set", "service": service, "path": script.settings_id,
+                "source": script.properties["Source"],
+            })
+        });
+        self.batch(&given.collect::<Value>())?;
+        list_again();
+        self.read.remove(service);
+        Ok(scripts)
+    }
+
     /// The scripts of `service` whose files are gone from where its store has
     /// them, which the last sync may have left elsewhere.
     fn left_behind(
@@ -1518,6 +1544,9 @@ impl Stores<'_> {
         let rows = left.iter().map(|(row, ..)| *row).collect::<Vec<_>>();
         let packed = store.packed(service, self.links.as_ref(), &rows);
         left.retain(|(row, ..)| !packed.contains(row));
+        let unknown = left.iter().filter(|(.., path)| !self.is_synced(path));
+        let given = self.give_files(service, unknown.map(|(row, ..)| *row).collect())?;
+        left.retain(|(row, ..)| !given.contains(row));
         let (mut scripts, mut files) = (Vec::new(), Vec::new());
         for (row, at, path) in left {
             files.push(path);
