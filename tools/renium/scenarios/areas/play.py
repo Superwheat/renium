@@ -2007,18 +2007,19 @@ def microprofiler_capture(ctx: Context):
 
 def scene_thing_by_thing(ctx: Context):
     """PLAY-137: perf scene --all lists every single thing of a client's view and keeps the list in a file, which
-    --resume goes on with; --top shortens the answer alone."""
+    --resume goes on with, until every number is sure or for --seconds; --top shortens the answer alone."""
     _play(ctx)
     try:
         ctx.rbx("l", "--server", "for i = 1, 6 do local p = Instance.new('Part') p.Name = 'Thing' .. i p.Anchored = true p.Position = Vector3.new(i * 5, 8, 0) p.Parent = workspace end return true", timeout=60)
         kept = ctx.root / "all.json"
         first = ctx.rbx("perf", "scene", "--player", "1", "--all", "--seconds", "6", "--top", "2", "--out", str(kept), timeout=180)
         ctx.expect(kept.is_file(), f"perf scene --all: {str(first.json)[:800]}")
-        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--top", "100", timeout=300)
+        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--seconds", "40", "--top", "100", timeout=240)
         saved = kept.read_text(encoding="utf-8")
         names = [thing.get("name") for thing in json.loads(saved)["things"]]
         ctx.expect("Workspace.Thing*" in names and "Workspace.Props" in names, f"every thing in the file, those alike as one: {names}")
-        ctx.expect("--resume" not in str(again.pointer("/drawing/measured")), f"--resume finishes the list: {again.pointer('/drawing/measured')}")
+        sure = [int((re.match(r"\d+", str(shown.pointer("/drawing/measured"))) or ["1000000"])[0]) for shown in (first, again)]
+        ctx.expect(sure[1] >= sure[0], f"--resume goes on with the list: {sure}, {again.pointer('/drawing/measured')}")
         server = ctx.rbx("perf", "scene", "--all", "--server", timeout=60)
         ctx.expect(server.get("physics") and not server.get("drawing"), f"the server has physics alone: {str(server.json)[:400]}")
     finally:

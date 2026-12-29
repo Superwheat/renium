@@ -1426,7 +1426,8 @@ def config_scope_precedence(ctx: Context):
     ctx.expect(merged.get("value") == "verify" and Path(merged.get("origin") or "") == place, f"merged: {merged}")
     _run(ctx, "cfg", "unset", key, "--scope", "place", env=env, timeout=60)
     after = _setting(_run(ctx, "cfg", "list", "--origins", env=env, timeout=60), key)
-    user = Path(env["HOME"]) / CONFIG.relative_to(Path.home()) / "config.json"
+    own = CONFIG.relative_to(Path.home()) if os.name == "nt" or sys.platform == "darwin" else Path(".config", "renium")
+    user = Path(env["HOME"]) / own / "config.json"
     ctx.expect(after.get("value") == "reconcile" and Path(after.get("origin") or "") == user, f"after unset: {after}")
     ctx.expect(_run(ctx, "cfg", "get", key, env=env, timeout=60).json == "reconcile", "get after unset")
 
