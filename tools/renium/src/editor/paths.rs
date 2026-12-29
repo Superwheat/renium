@@ -109,6 +109,32 @@ fn project_script_suffix<'a>(
     }
 }
 
+/// The suffix of a script's file in `folder`, which `is_file` tells of: a
+/// Script whose metadata gives its RunContext keeps the name it has.
+fn standing_script_suffix<'a>(
+    naming: &'a config::ProjectScriptNaming,
+    (folder, stem): (&Path, &str),
+    class_name: &str,
+    properties: &Map<String, Value>,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Option<&'a str> {
+    let suffix = project_script_suffix(naming, class_name, properties)?;
+    let server = naming.server_suffix.as_str();
+    if !naming.contexts_beside || class_name != "Script" || suffix == server {
+        return Some(suffix);
+    }
+    let stands = |suffix: &str| {
+        ["luau", "lua"].iter().any(|extension| {
+            is_file(&folder.join(format!("{stem}{suffix}.{extension}")))
+                || is_file(&folder.join(stem).join(format!("init{suffix}.{extension}")))
+        })
+    };
+    Some(match !stands(suffix) && stands(server) {
+        true => server,
+        false => suffix,
+    })
+}
+
 fn default_script_extension(policy: config::ScriptExtensionPolicy) -> &'static str {
     match policy {
         config::ScriptExtensionPolicy::Lua => "lua",
@@ -127,7 +153,8 @@ fn named_script_path(
     properties: &Map<String, Value>,
     is_file: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let suffix = project_script_suffix(naming, class_name, properties)?;
+    let place = (parent_dir, fs_stem);
+    let suffix = standing_script_suffix(naming, place, class_name, properties, is_file)?;
     let in_form = |in_folder: bool, extension: &str| match in_folder {
         true => {
             let mut path = parent_dir.join(fs_stem);
@@ -142,7 +169,9 @@ fn named_script_path(
         }
         policy => is_file(&in_form(in_folder, default_script_extension(policy))),
     };
-    let in_folder = has_children || naming.keeps_folders && !stands(false) && stands(true);
+    let told_beside = Some(suffix) != project_script_suffix(naming, class_name, properties);
+    let keeps_folder = naming.keeps_folders || told_beside;
+    let in_folder = has_children || keeps_folder && !stands(false) && stands(true);
     let path = |extension: &str| in_form(in_folder, extension);
     if naming.extension != config::ScriptExtensionPolicy::Preserve {
         return Some(path(default_script_extension(naming.extension)));
@@ -196,7 +225,8 @@ pub(crate) fn project_script_file_names_with_lookup(
 ) -> Option<ProjectScriptFileNames> {
     let naming = config::cached_script_naming(parent_dir);
     let policy = naming.extension;
-    let suffix = project_script_suffix(&naming, class_name, properties)?;
+    let place = (layout_dir, fs_stem);
+    let suffix = standing_script_suffix(&naming, place, class_name, properties, &is_file)?;
     let extensions: &[&str] = match policy {
         config::ScriptExtensionPolicy::Lua => &["lua"],
         config::ScriptExtensionPolicy::Luau => &["luau"],
@@ -236,7 +266,8 @@ pub(crate) fn existing_script_path(
 ) -> Option<PathBuf> {
     let naming = config::cached_script_naming(parent_dir);
     let policy = naming.extension;
-    let suffix = project_script_suffix(&naming, class_name, properties)?;
+    let place = (parent_dir, fs_stem);
+    let suffix = standing_script_suffix(&naming, place, class_name, properties, &is_file)?;
     let extensions: &[&str] = match policy {
         config::ScriptExtensionPolicy::Lua => &["lua"],
         config::ScriptExtensionPolicy::Luau => &["luau"],
@@ -412,7 +443,9 @@ pub(crate) fn editor_source_index(
         let held = instance.properties.get("RunContext");
         let read = || children.contexts.get(&index)?.as_deref();
         let actual = held.and_then(run_context_name).or_else(read);
-        if source_context(actual) != source_context(Some(expected)) {
+        let naming = config::cached_script_naming(service_dir);
+        let told_beside = || naming.contexts_beside && expected == naming.server_run_context.name();
+        if source_context(actual) != source_context(Some(expected)) && !told_beside() {
             return None;
         }
     }

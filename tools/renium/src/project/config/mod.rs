@@ -794,6 +794,10 @@ pub struct ProjectScriptNaming {
     /// project maps these files, and a library in them may map that folder.
     #[serde(default)]
     pub keeps_folders: bool,
+    /// Rojo reads these files too: a Script has a file with the `serverSuffix`
+    /// and its RunContext in the metadata beside it.
+    #[serde(default)]
+    pub contexts_beside: bool,
 }
 
 impl ProjectScriptNaming {
@@ -807,6 +811,7 @@ impl ProjectScriptNaming {
             client_run_context_suffix: naming.client_run_context_suffix,
             server_run_context: naming.server_run_context,
             keeps_folders: false,
+            contexts_beside: false,
         }
     }
 }
@@ -3864,6 +3869,7 @@ pub fn cache_script_naming(root: &Path, loaded: &LoadedProject) {
     let root = absolute_path(root);
     let of_root = ProjectScriptNaming {
         keeps_folders: sources.iter().any(|source| root.starts_with(source)),
+        contexts_beside: loaded.shares_with_rojo(),
         ..project_script_naming(&loaded.project)
     };
     let mapped = Arc::new(ProjectScriptNaming {

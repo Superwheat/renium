@@ -18,7 +18,9 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::bytecode::fold_derived_property;
-use crate::editor::paths::{build_editor_source_paths_by_index, infer_source_script};
+use crate::editor::paths::{
+    build_editor_source_paths_by_index, infer_source_script, run_context_name,
+};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::encode::{normalize_project_typed_value, saved_property};
@@ -517,7 +519,7 @@ pub(crate) struct FolderScript {
     pub(crate) file: PathBuf,
     pub(crate) class_name: &'static str,
     pub(crate) leaf_name: Option<String>,
-    pub(crate) run_context: Option<&'static str>,
+    pub(crate) run_context: Option<String>,
 }
 
 /// What `folder` holds as the instance `name` of `service`.
@@ -562,6 +564,24 @@ pub(crate) fn read_folder(
         let naming = super::cached_script_naming(staged.join(&place).parent()?);
         let (class_name, leaf_name, run_context) =
             infer_source_script(place.file_name()?.to_str()?, &naming)?;
+        let told = || {
+            let names = place.parent()?.iter().map(OsStr::to_str);
+            let mut target = vec![service.to_string(), name.to_string()];
+            target.extend(
+                names
+                    .chain(leaf_name.as_deref().map(Some))
+                    .flatten()
+                    .map(str::to_string),
+            );
+            let index = find_document_target_optional(&document, &target).ok()??;
+            let context = document.instances[index].properties.get("RunContext")?;
+            Some(run_context_name(context)?.to_string())
+        };
+        // A metadata file tells what the name of a script leaves open.
+        let run_context = match class_name {
+            "Script" => told().or(run_context.map(str::to_string)),
+            _ => None,
+        };
         Some(FolderScript {
             place,
             file,
@@ -1419,7 +1439,7 @@ fn lacks_rows(folder: &Path, service: &str) -> Result<bool> {
     }
     let mut store = SettingsBytecode::read_structure_file(&store)?;
     let held = store.instances.len();
-    merge_source_only_document(&mut store, &made)?;
+    merge_source_only_document(&mut store, &made);
     Ok(store.instances.len() > held)
 }
 
@@ -2682,7 +2702,7 @@ fn stage_nested_project_at_target(
             stage_adapter_format(nested, stage, target, &source, format)?;
         } else if source.is_file() {
             copy_file_to_target(nested, &source, &target_fs_path(stage, target))?;
-            refresh_stage_service_settings(&stage.join(&target[0]))?;
+            refresh_stage_rows_below(stage, target)?;
         } else {
             update_stage_instance(
                 stage,
@@ -3393,14 +3413,18 @@ fn stage_standing(
     for (staged, nested) in folder_projects {
         stage_nested_project_at_target(&nested, stage, &stage_target(stage, &staged)?)?;
     }
-    let mut described = BTreeSet::new();
-    for (_, staged) in &sidecars {
-        described.extend(stage_target(stage, staged)?.into_iter().next());
-    }
-    for service in described.iter().map(|service| stage.join(service)) {
-        if service.is_dir() {
-            refresh_stage_service_settings(&service)?;
+    if target.is_empty() {
+        let mut described = BTreeSet::new();
+        for (_, staged) in &sidecars {
+            described.extend(stage_target(stage, staged)?.into_iter().next());
         }
+        for service in described.iter().map(|service| stage.join(service)) {
+            if service.is_dir() {
+                refresh_stage_service_settings(&service)?;
+            }
+        }
+    } else if !sidecars.is_empty() {
+        refresh_stage_rows_below(stage, target)?;
     }
     merge_source_store(stage, source, target)?;
     for (file, staged) in sidecars {
@@ -4569,81 +4593,84 @@ fn override_stage_identity(
 
 /// Gives a staged service rows for the script files no store holds.
 pub(super) fn refresh_stage_service_settings(service_dir: &Path) -> Result<()> {
-    let _span = crate::app::profile::span("staged script rows");
     let service = service_dir
         .file_name()
         .and_then(OsStr::to_str)
         .context("Projection service name is not UTF-8")?;
     let generated = crate::rbx::model::source_rows_document(service_dir, service)?;
+    take_stage_rows(service_dir, &generated)
+}
+
+/// `refresh_stage_service_settings` for what stands at `target` and below it.
+fn refresh_stage_rows_below(stage: &Path, target: &[String]) -> Result<()> {
+    let service_dir = stage.join(&target[0]);
+    let generated = crate::rbx::model::source_rows_below(&service_dir, target)?;
+    take_stage_rows(&service_dir, &generated)
+}
+
+fn take_stage_rows(service_dir: &Path, generated: &SettingsBytecode) -> Result<()> {
+    let _span = crate::app::profile::span("staged script rows");
     let settings_path = service_settings_path(service_dir);
     let mut document = take_stage_document(&settings_path)?.unwrap_or(SettingsBytecode {
         version: generated.version,
         instances: Vec::new(),
     });
     let held = document.instances.len();
-    merge_source_only_document(&mut document, &generated)?;
+    merge_source_only_document(&mut document, generated);
     note_adopted(&document.instances[held..]);
     keep_stage_document(settings_path, document)
 }
 
-fn merge_source_only_document(
-    destination: &mut SettingsBytecode,
-    generated: &SettingsBytecode,
-) -> Result<()> {
+fn merge_source_only_document(destination: &mut SettingsBytecode, generated: &SettingsBytecode) {
     if destination.instances.is_empty() {
         destination.instances.clone_from(&generated.instances);
-        return Ok(());
+        return;
     }
     let children = settings_children_by_parent(destination);
-    let mut by_parent_stem = HashMap::new();
-    for (index, instance) in destination.instances.iter().enumerate() {
-        if instance.parent_index.is_none() {
-            by_parent_stem.insert(
-                (
-                    None,
-                    normalized_child_stem_key(&sanitize_name(&instance.name)),
-                ),
-                index,
-            );
-        }
-    }
-    for (parent, child_indices) in children.iter().enumerate() {
-        for (index, stem, _) in editor_child_stems(destination, child_indices) {
-            by_parent_stem.insert((Some(parent), normalized_child_stem_key(&stem)), index);
-        }
-    }
+    let new_ids = (generated.instances.iter())
+        .map(|instance| instance.settings_id.as_str())
+        .collect::<HashSet<_>>();
+    let taken_ids = (destination.instances.iter())
+        .filter(|instance| new_ids.contains(instance.settings_id.as_str()))
+        .map(|instance| instance.settings_id.clone())
+        .collect::<HashSet<_>>();
+    // The children by stem of each parent that is looked into.
+    let mut by_stem = HashMap::<Option<usize>, HashMap<String, usize>>::new();
     let mut remap = BTreeMap::new();
     for (index, instance) in generated.instances.iter().enumerate() {
         let parent = instance
             .parent_index
             .and_then(|parent| remap.get(&parent).copied());
+        let siblings = by_stem.entry(parent).or_insert_with(|| match parent {
+            None => (destination.instances.iter().enumerate())
+                .filter(|(_, instance)| instance.parent_index.is_none())
+                .map(|(index, root)| (sanitize_name(&root.name), index))
+                .map(|(stem, index)| (normalized_child_stem_key(&stem), index))
+                .collect(),
+            Some(parent) => {
+                let children = children.get(parent).map(Vec::as_slice).unwrap_or_default();
+                (editor_child_stems(destination, children).into_iter())
+                    .map(|(index, stem, _)| (normalized_child_stem_key(&stem), index))
+                    .collect()
+            }
+        });
         let stem = if parent.is_none() {
             sanitize_name(&instance.name)
         } else {
             instance.name.clone()
         };
-        let key = (parent, normalized_child_stem_key(&stem));
-        let mapped = if let Some(mapped) = by_parent_stem.get(&key).copied() {
-            mapped
-        } else {
-            let mapped = destination.instances.len();
+        let mapped = *(siblings.entry(normalized_child_stem_key(&stem))).or_insert_with(|| {
             let mut appended = instance.clone();
             appended.parent_index = parent;
-            if destination
-                .instances
-                .iter()
-                .any(|existing| existing.settings_id == appended.settings_id)
-            {
+            if taken_ids.contains(&appended.settings_id) {
                 appended.settings_id =
                     projection_settings_id("source", &format!("{}:{index}", appended.settings_id));
             }
             destination.instances.push(appended);
-            by_parent_stem.insert(key, mapped);
-            mapped
-        };
+            destination.instances.len() - 1
+        });
         remap.insert(index, mapped);
     }
-    Ok(())
 }
 
 pub(super) fn file_target_destination(

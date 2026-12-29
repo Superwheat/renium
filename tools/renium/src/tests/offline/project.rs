@@ -1306,6 +1306,113 @@ fn attributes_given_as_a_property_are_read_and_written() {
     );
 }
 
+/// Rojo has no file name for a Script that runs on clients: its metadata tells.
+#[test]
+fn a_script_keeps_the_run_context_of_its_metadata() {
+    let fx = empty_folder("rojo-context");
+    let meta = r#"{"properties": {"RunContext": "Client"}}"#;
+    let tree = r#"{"name": "a", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src"}}}}"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", tree),
+            ("src/Work.server.luau", "print(1)\n"),
+            ("src/Work.meta.json", meta),
+            ("src/In/init.server.lua", "print(2)\n"),
+            ("src/In/init.meta.json", meta),
+            ("src/Plain.server.luau", "print(3)\n"),
+        ],
+    );
+    let (root, place) = (fx.path(""), fx.path("a.rbxlx"));
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let count = |text: &str, token: u8| {
+        text.matches(&format!("<token name=\"RunContext\">{token}</token>"))
+            .count()
+    };
+    assert_eq!([0, 2].map(|token| count(&text, token)), [1, 2], "{text}");
+    let pull = |text: &str| {
+        fs::write(&place, text).unwrap();
+        let args = ["pi", &place, "-r", &root, "--replace-local"];
+        let told = fx.json(&args).ok();
+        let mut files = walkdir::WalkDir::new(fx.path("src"))
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        files.sort();
+        (told, files)
+    };
+    let names = [
+        "Plain.server.luau",
+        "Work.meta.json",
+        "Work.server.luau",
+        "init.meta.json",
+        "init.server.lua",
+    ];
+    let (told, files) = pull(&text);
+    assert_eq!(files, names, "{told}");
+    assert!(!told["changedPaths"].to_string().contains("src/"), "{told}");
+    let (told, files) = pull(&text.replace("print(1)", "print(4)"));
+    assert_eq!(files, names, "{told}");
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert_eq!(read("src/Work.server.luau"), "print(4)\n");
+    assert_eq!(read("src/Work.meta.json"), meta);
+    // What Studio changed is told where it was.
+    let server = text.replace("RunContext\">2", "RunContext\">1");
+    let (told, files) = pull(&server);
+    assert_eq!(files, names, "{told}");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let metas = ["src/Work.meta.json", "src/In/init.meta.json"].map(read);
+    assert_eq!([0, 1].map(|token| count(&text, token)), [1, 2], "{metas:?}");
+}
+
+/// The scripts of a package keep the run context that their metadata tells.
+#[test]
+fn a_package_keeps_the_run_context_of_its_scripts() {
+    let fx = empty_folder("wally-context");
+    fx.json(&["init", &fx.path("")]).ok();
+    let nested = r#"{"name": "b", "tree": {"$path": "src"}}"#;
+    let mut files = vec![(
+        "wally.toml".to_string(),
+        "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n"
+            .to_string(),
+    )];
+    for (package, context) in [("One", "Client"), ("Two", "Plugin"), ("Three", "Server")] {
+        let folder = format!("Packages/_Index/a_{package}@1.0.0/{package}");
+        let meta = format!(r#"{{"properties": {{"RunContext": "{context}"}}}}"#);
+        files.extend([
+            (format!("{folder}/default.project.json"), nested.to_string()),
+            (format!("{folder}/src/init.luau"), "return 1\n".to_string()),
+            (
+                format!("{folder}/src/Work.server.luau"),
+                "print(1)\n".to_string(),
+            ),
+            (format!("{folder}/src/Work.meta.json"), meta.clone()),
+            (
+                format!("{folder}/src/In/init.server.luau"),
+                "print(2)\n".to_string(),
+            ),
+            (format!("{folder}/src/In/init.meta.json"), meta),
+        ]);
+    }
+    let files = files
+        .iter()
+        .map(|(file, text)| (file.as_str(), text.as_str()));
+    write_files(&fx, &files.collect::<Vec<_>>());
+    let (root, place) = (fx.path(""), fx.path("a.rbxlx"));
+    fx.json(&["wally", "--project-root", &root, "--skip-install"])
+        .ok();
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    for token in [1, 2, 3] {
+        let told = format!("<token name=\"RunContext\">{token}</token>");
+        assert_eq!(text.matches(&told).count(), 2, "{token}: {text}");
+    }
+}
+
 /// Copies of one file give the same id, and Rojo takes both.
 const SAME_IDS: &str = r#"{"className": "Folder", "children": [
   {"name": "Twin", "className": "Part", "id": "twin"},

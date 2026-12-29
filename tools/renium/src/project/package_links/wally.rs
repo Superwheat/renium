@@ -422,7 +422,7 @@ fn read_packages(
         let (init_name, suffix) = link_script_file_names(
             &storage.naming,
             script.class_name,
-            script.run_context,
+            script.run_context.as_deref(),
             &file_name.to_string_lossy(),
         )
         .with_context(|| format!("Unsupported script {}", script.place.display()))?;

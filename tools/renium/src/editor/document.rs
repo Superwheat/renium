@@ -464,7 +464,11 @@ pub(crate) fn ensure_editor_source_target_with_index(
                 .properties
                 .get("RunContext")
                 .and_then(run_context_name)
-                .is_none_or(|value| !value.eq_ignore_ascii_case(run_context))
+                .is_none_or(|value| {
+                    // The name of a file does not tell these two apart.
+                    let is_kept = run_context == "Legacy" && value.eq_ignore_ascii_case("Server");
+                    !is_kept && !value.eq_ignore_ascii_case(run_context)
+                })
         {
             document.instances[target_index].properties.insert(
                 "RunContext".to_string(),
