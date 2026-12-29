@@ -16,7 +16,7 @@ These commands answer by name and path, let variants take turns so that noise fa
 | Which textures, meshes and sounds fill the memory | `rbx perf assets -p 1` |
 | What leaks | `rbx perf -p 1 --repeat 300 LUAU`, `rbx perf heap --server`, `rbx sg --unkept` |
 | What fills the connection | `rbx perf network -p 1` |
-| Which of two builds is faster | `rbx perf compare A B A B` |
+| Which of two builds is faster | `rbx play -r --random 7 --with ../old` starts the other one, `rbx perf compare A B A B` compares their recordings |
 
 ## What is slow and limits the frame rate: `rbx perf --seconds`
 

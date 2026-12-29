@@ -51,6 +51,9 @@ const PID: &str = if cfg!(target_os = "linux") {
     "pid"
 };
 
+/// What names the daemon in the note of a session's place.
+const DAEMON: &str = "daemon";
+
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
 // Its first start on Linux fetches Roblox Studio.
@@ -883,6 +886,10 @@ fn processes_in(status: &Value) -> Vec<(String, u32)> {
     processes.filter_map(named).collect()
 }
 
+fn own_daemon() -> String {
+    std::env::var("RENIUM_DAEMON_NAME").unwrap_or_default()
+}
+
 /// The pid of the engine that holds the place.
 fn engine_in(status: &Value) -> Option<u32> {
     let mut processes = processes_in(status).into_iter();
@@ -914,7 +921,7 @@ impl Session {
         });
         let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
-        fs::write(session.place_file(), serde_json::to_vec(place)?)?;
+        session.note(place)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
         #[cfg(target_os = "macos")]
         let helper = engine_path(&super::native::serializer::current_helper()?);
@@ -960,6 +967,20 @@ impl Session {
     /// Names the place, before the program runs and as long as it does.
     fn place_file(&self) -> PathBuf {
         self.0.with_extension("place")
+    }
+
+    /// Writes down the place and which daemon the command that opens it uses.
+    fn note(&self, place: &StudioReopenTarget) -> Result<()> {
+        let mut note = serde_json::to_value(place)?;
+        note[DAEMON] = json!(own_daemon());
+        Ok(fs::write(self.place_file(), note.to_string())?)
+    }
+
+    /// Whether a command that uses the same daemon as this one started it.
+    pub(crate) fn is_own(&self) -> bool {
+        let note = fs::read(self.place_file()).ok();
+        let note = note.and_then(|note| serde_json::from_slice::<Value>(&note).ok());
+        note.is_some_and(|note| note[DAEMON] == own_daemon())
     }
 
     /// Removes the files of a program that has ended or failed. One that was
@@ -1527,7 +1548,12 @@ mod tests {
         let session = Session(folder.join("1-1.json"));
         let ready = json!({ "port": port, "token": "secret", "pid": 1 });
         fs::write(&session.0, ready.to_string()).unwrap();
-        fs::write(session.place_file(), "{}").unwrap();
+        let place = json!({ "placeId": 1, "universeId": 1 });
+        session.note(&named_place(&place).unwrap()).unwrap();
+        assert!(session.is_own() && session.place().is_some());
+        let others = json!({ DAEMON: "another" }).to_string();
+        fs::write(session.place_file(), others).unwrap();
+        assert!(!session.is_own());
         let short = Duration::from_millis(100);
         let ends = thread::spawn(|| listener.accept().map(|_| listener).unwrap());
         let ended = session.call("status", json!({}), START_LIMIT).unwrap_err();

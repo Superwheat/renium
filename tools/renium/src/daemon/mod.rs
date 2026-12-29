@@ -1941,6 +1941,9 @@ fn ask_daemon(
                     }
                 } else {
                     absent_since = None;
+                    if let Ok(Some(pid)) = presence::unconnected_studio(&diagnosis) {
+                        crate::project::workflows::expect_cut_off_studio(pid);
+                    }
                     // One on the project's place would have been ended above.
                     if !ends_studio {
                         deadline = deadline

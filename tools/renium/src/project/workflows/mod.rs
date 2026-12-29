@@ -1966,6 +1966,14 @@ pub(crate) fn expect_launched_studio(pid: u32) {
     }
 }
 
+/// Tells the daemon of an open Studio that a command of its own started without
+/// a window: that command may have been ended before it said so.
+pub(crate) fn expect_cut_off_studio(pid: u32) {
+    if headless::of(pid).is_some_and(|session| session.is_own()) {
+        expect_launched_studio(pid);
+    }
+}
+
 /// Where the turns that Studios take at their launch are.
 fn launch_dir() -> Result<PathBuf> {
     Ok(crate::app::update::user_data_dir()?.join("launches"))
@@ -4910,6 +4918,11 @@ mod tests {
             ),
             ("RenderStepped", "", "Roblox: RenderStepped"),
             ("take turns studio", "rbx turn: ", "## Taking turns"),
+            (
+                "test an old version of the scripts",
+                "rbx play --with: ",
+                "## Try other scripts",
+            ),
             (
                 "see a model from every side",
                 "rbx sc --around: ",
