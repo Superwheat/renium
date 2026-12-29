@@ -8,7 +8,9 @@ These commands answer by name and path, let variants take turns so that noise fa
 | What did the worst frames do, without Studio's own work | `rbx perf analyze FILE --worst game` |
 | What did a scope, script or label take in every frame, or in one moment | `rbx perf analyze FILE --scope NAME --each frame`, `--during 2..4.5` ([profiler](performance-profiler.md)) |
 | What does the name of a scope mean | `rbx perf means updatePerform` |
-| What does every model, look, light, shadow and effect in view cost | `rbx perf scene -p 1` |
+| What does each model, look, light, shadow and effect in view cost | `rbx perf scene -p 1` |
+| What does every single thing cost, with its scripts, or only a few | `rbx perf scene -p 1 --all`, `rbx perf scene -p 1 Workspace.Map Workspace.Lamp` |
+| What do moving and changing things make others cost, which lamps draw their shadows again | `rbx perf changing -p 1` |
 | Which of these things costs most, is it faster without them | `rbx perf -p 1 --variant all '' --variant 'no rain' LUAU` |
 | What does an explosion or an opened menu cost | `rbx perf -p 1 --seconds 20 --since LUAU --every 5` |
 | Which textures, meshes and sounds fill the memory | `rbx perf assets -p 1` |
@@ -95,13 +97,19 @@ Only a capture from the device itself proves its frame rate. `analyze` and `comp
 
 ```powershell
 rbx perf scene -p 1                    # GPU and CPU ms of each model, look, light and effect in view
+rbx perf scene -p 1 --all              # the same of every single thing, with its scripts
+rbx perf changing -p 1                 # what each thing that moves or changes makes the others cost
 rbx perf assets -p 1                   # textures, meshes, sounds and animations in memory, with who uses them
 rbx perf network -p 1                  # remotes and replicated changes by name, KB each way, pings
 ```
 
 They disturb the game for a moment, so measure no frame times meanwhile.
 
-- `scene`: stand where the game is slow. It hides one thing after the other for 15 s (`--seconds`, up to 60). The draw calls and triangles of a model or look are without its shadows, which `lights` and `shadows` have. A time below its ± is noise, and more seconds make that smaller. A line without a time had too few recorded frames, most often because of those that `leftOut` counts. Things overlap, so the lines do not add up. `physics` (alone with `--server`) lists the moving assemblies and the characters.
+- `scene`: stand where the game is slow. It hides one thing after the other and compares the frames with those right before and after, without a recording, whose own work would count. In 15 s (`--seconds`) it finds the models, looks and kinds that take most and puts the others together. `scripts` is what each script takes of a frame meanwhile. Things overlap, so the lines do not add up. `physics` (alone with `--server`) lists the moving assemblies and the characters.
+- Every single thing: `scene -p 1 --all` takes the whole view apart. `scene -p 1 Workspace.Map` does that with one place, several paths measure just those, and `-` reads them from stdin, one a line. It goes on until every number is sure, some seconds for a thing and longer while other programs work; `--seconds` sets the time instead, shorter or for surer numbers. The list is saved while it grows (`file`): `--resume FILE` goes on after an interruption. `--top` sets how many lines the answer has; the file has all. What a thing makes others cost by moving is not in its line, `changing` tells that.
+- 99 of 100 times the real cost is within the ±. `under 0.05 ms` means that it cannot be told from nothing. `check` is the same measurement with nothing hidden.
+- `changing`: names what moves or changes by itself, how often, which lamps draw their shadows again for it, and what a frame takes more when of all these only that one changes. `still` is the view with all of them hidden and kept still. `alsoChanging` cannot be hidden, such as the time of day.
+- Why a small fan can cost more than its room: any change of a part (place, color, size, even while invisible or without `CastShadow`) makes every lamp with `Shadows` within about 130 studs draw all its shadows again, whatever its `Range`. One such part is enough, so stop all of them or none is gained. Parts of a Model with a Humanoid are drawn by themselves and wake no lamp: a Humanoid with `EvaluateStateMachine`, `RequiresNeck` and `BreakJointsOnDeath` off in the Model of the fan does it. A `SurfaceGui` that changes wakes none either.
 - `assets`: a mesh or picture uploaded twice has two IDs and is loaded twice. Meshes of the same size are listed together, two uploads of one picture are not found. `made` lists EditableImages (4 bytes a pixel) and EditableMeshes, `refused` the calls for which a client had no budget left.
 - `network` counts for 5 s (`--seconds`). `engine` is what the connection really carried, under `server` for all players together. A cheating player can read all that `toClient` lists. Studio's server runs at up to 240 frames a second, so what goes out every frame goes out less often live; the reply gives the factor. RemoteFunctions are not counted.
 

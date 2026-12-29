@@ -153,6 +153,14 @@ const JOBS: &[(&str, &str)] = &[
          drawing triangles tanks",
     ),
     (
+        "perf scene --all",
+        "cost costs fps every single thing everything benchmark script scripts list",
+    ),
+    (
+        "perf changing",
+        "moves moving change changes changing redraw redraws again lamp lamps shadow shadows cost costs",
+    ),
+    (
         "perf --variant",
         "cost costs fps every each thing benchmark switch off variant variants faster measure",
     ),
@@ -360,7 +368,7 @@ const SHARED: &str = "automatic updates start end run history property attribute
     pass product move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon every each thing model effect light lights shadow \
     asset texture mesh sounds animations loaded most remote remotes event after fires begin begins \
-    around behind below shape flicker faces z fighting wait during names \
+    around behind below shape flicker faces z fighting wait moves moving again lamp lamps everything during names \
     happens count list class many several long keep connection connections loop minutes module without \
     another turn turns before same result answer write pass off switch luau scope single drawing";
 

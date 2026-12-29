@@ -13,7 +13,15 @@ which sounds take the most memory | performance#What costs
 perf memory by asset | performance#What costs
 memory by asset textures loaded on the client | performance#What costs
 perf analyze | performance-profiler#Look into
-benchmark every single thing | performance#Is it faster;performance#What costs
+benchmark every single thing | performance#What costs
+i want every single thing benchmarked to see what tanks fps | performance#What costs
+cost of one model in the map | performance#What costs
+measure a list of things | performance#What costs
+which lamp redraws its shadows | performance#What costs
+what moves and makes shadows redraw | performance#What costs
+cost of a moving fan | performance#What costs
+what do the scripts of each thing cost | performance#What costs
+go on with a measurement that was interrupted | performance#What costs
 what costs most fps | performance#What costs;performance#Is it faster
 what does each thing cost in fps | performance#What costs;performance#Is it faster
 measure what tanks fps | performance#What costs;performance#Is it faster;performance#What is slow

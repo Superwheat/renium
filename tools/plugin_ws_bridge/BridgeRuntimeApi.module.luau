@@ -6623,6 +6623,20 @@ updateMouse()
 		return names
 	end
 
+	-- Those whose client gets a character by itself: Roblox still loads the first
+	-- one, or it stands here already and is on its way.
+	local function playersToSpawn()
+		local names = {}
+		local Players = game:GetService("Players")
+		for _, player in if Players.CharacterAutoLoads then Players:GetPlayers() else {} do
+			local character = player.Character
+			if BridgePace.isNew(player) or character and character:IsDescendantOf(workspace) then
+				table.insert(names, player.Name)
+			end
+		end
+		return names
+	end
+
 	local function addTestPlayers(count)
 		if runtimeContext.bridgeRole ~= "play-server" then
 			return { ok = false, error = "Clients can only be added from the play server of a running test" }
@@ -6704,6 +6718,7 @@ updateMouse()
 				players = testPlayerNames(),
 				left = leftNames,
 				spawns = game:GetService("Players").CharacterAutoLoads,
+				comes = playersToSpawn(),
 			}
 		end
 		local operationGeneration = cancellationGeneration
