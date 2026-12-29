@@ -4177,6 +4177,14 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
     if !roblox_class && !topic.is_empty() {
         own = docs_for_job(topic);
     }
+    // A name in a recording is no page of Roblox's documentation.
+    let scope = topic
+        .split_whitespace()
+        .find_map(crate::studio::automation::named_scope);
+    if let Some(scope) = scope {
+        own.commands = format!("rbx perf means:\n{scope}\n\n{}", own.commands);
+        own.is_whole |= topic.starts_with(|first: char| first.is_lowercase());
+    }
     if own.is_whole {
         return Ok(own.commands + &own.section);
     }
@@ -4895,6 +4903,18 @@ mod tests {
                 "## Listeners",
             ),
             ("playtest kept checks", "", "## Kept checks"),
+            (
+                "what does updatePerform mean",
+                "rbx perf means:\n",
+                "::updatePerform: ",
+            ),
+            ("RenderStepped", "", "Roblox: RenderStepped"),
+            ("take turns studio", "rbx turn: ", "## Taking turns"),
+            (
+                "see a model from every side",
+                "rbx sc --around: ",
+                "## Capture a picture",
+            ),
             (
                 "rejoin and read the save",
                 "rbx test --rejoin: ",

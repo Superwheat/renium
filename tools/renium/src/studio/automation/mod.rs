@@ -86,6 +86,7 @@ pub(crate) use console::{
     console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
+pub(crate) use microprofiler::named_scope;
 pub(crate) use movers::attach_script_notes;
 use network::Preset;
 pub(crate) use pushed::PushedScripts;
@@ -4710,8 +4711,7 @@ fn start_play_with_retries(
     }
 }
 
-const ALREADY_RUNNING_NOTE: &str =
-    "nothing was started: state from earlier calls remains; rbx play -r starts fresh";
+const ALREADY_RUNNING_NOTE: &str = "nothing was started: state from earlier calls remains; rbx play -r starts fresh. When it is another agent's, `-w 300` waits for its end";
 
 /// The answer of a start that found a session running: the controller's
 /// status, marked so the caller does not take what follows for a fresh

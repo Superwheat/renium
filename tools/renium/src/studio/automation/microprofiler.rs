@@ -14,6 +14,7 @@ mod meaning;
 mod moment;
 mod study;
 pub(super) use meaning::find as meanings;
+pub(crate) use meaning::named as named_scope;
 pub(super) use moment::{Each, Moment, Worst};
 pub(super) use study::variant_of;
 
