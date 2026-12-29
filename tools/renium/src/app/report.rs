@@ -1017,7 +1017,7 @@ fn app_data_directory() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-const SECRET_KEYWORDS: [&str; 9] = [
+const SECRET_KEYWORDS: [&str; 10] = [
     "api_key",
     "api-key",
     "apikey",
@@ -1025,9 +1025,14 @@ const SECRET_KEYWORDS: [&str; 9] = [
     "bearer",
     "cookie",
     "password",
+    "roblosecurity",
     "secret",
     "token",
 ];
+/// How a Roblox cookie begins.
+const COOKIE_MARK: &str = "_|warning:";
+/// Text this long, without a break and of letters and digits, is a key.
+const KEY_LENGTH: usize = 64;
 
 /// The words of a command line, for a record of it: without the keys and
 /// cookies that are given to it.
@@ -1110,6 +1115,32 @@ fn home_match_end(bytes: &[u8], start: usize, components: &[Vec<u8>]) -> Option<
     Some(position)
 }
 
+/// A key of Roblox can hold a slash too, and is longer than most paths.
+fn is_path(value: &str) -> bool {
+    value.contains('/') && (value.len() < 40 || value.starts_with(['/', '.', '~']))
+}
+
+/// The length of the cookie or key that `text` begins with.
+fn key_length(text: &str, lower: &str, before: Option<&u8>) -> Option<usize> {
+    if lower.starts_with(COOKIE_MARK) {
+        let end = text.find(|letter: char| letter.is_whitespace() || "\"'\\".contains(letter));
+        return Some(end.unwrap_or(text.len()));
+    }
+    let is_part = |byte: &u8| byte.is_ascii_alphanumeric() || b"+_=-".contains(byte);
+    if before.is_some_and(is_part) {
+        return None;
+    }
+    let key = text.as_bytes();
+    let key = &key[..key.iter().take_while(|byte| is_part(byte)).count()];
+    let kinds = [
+        u8::is_ascii_uppercase,
+        u8::is_ascii_lowercase,
+        u8::is_ascii_digit,
+    ];
+    let is_key = key.len() >= KEY_LENGTH && kinds.iter().all(|kind| key.iter().any(kind));
+    is_key.then_some(key.len())
+}
+
 fn mask_secrets(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
@@ -1124,6 +1155,12 @@ fn mask_secrets(text: &str) -> String {
             }
         }
         let Some(keyword_length) = matched else {
+            let before = bytes[..cursor].last();
+            if let Some(length) = key_length(&text[cursor..], &lower[cursor..], before) {
+                masked.push_str("[redacted]");
+                cursor += length;
+                continue;
+            }
             let character = text[cursor..].chars().next().unwrap();
             masked.push(character);
             cursor += character.len_utf8();
@@ -1150,7 +1187,7 @@ fn mask_secrets(text: &str) -> String {
             value_end += 1;
         }
         let value = &text[separator_end..value_end];
-        if separator_end > cursor && value.len() >= 8 && !value.contains('/') {
+        if separator_end > cursor && value.len() >= 8 && !is_path(value) {
             masked.push_str(&text[cursor..separator_end]);
             masked.push_str("[redacted]");
             cursor = value_end;
@@ -1285,6 +1322,21 @@ mod tests {
             redact("path key=/usr/local/bin", None),
             "path key=/usr/local/bin"
         );
+        let key = "aB3+".repeat(16);
+        let cookie = "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing.|_0Af";
+        for (text, masked) in [
+            (format!("x-api-key: {key}/{key}"), "x-api-key: [redacted]"),
+            (
+                format!("echo {key} | rbx oc key add"),
+                "echo [redacted] | rbx oc key add",
+            ),
+            (
+                format!("{{\"value\":\"{cookie}\"}}"),
+                "{\"value\":\"[redacted]\"}",
+            ),
+        ] {
+            assert_eq!(redact(&text, None), masked);
+        }
     }
 
     #[test]

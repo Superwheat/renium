@@ -560,8 +560,8 @@
         "renium.cliPath": {
           "type": "string",
           "default": "",
-          "scope": "resource",
-          "description": "Optional path to the Renium CLI. Blank uses the bundled CLI, PATH, or a local project build."
+          "scope": "machine",
+          "description": "Optional path to the Renium CLI, in User settings. Blank uses the bundled CLI, or the one on PATH."
         },
         "renium.projectRoot": {
           "type": "string",
@@ -702,6 +702,7 @@
         },
         "renium.wallySync.wallyPath": {
           "type": "string",
+          "scope": "machine",
           "default": "wally",
           "description": "Wally executable used by Sync Wally Packages."
         },
@@ -787,6 +788,7 @@
         },
         "renium.link.gitPath": {
           "type": "string",
+          "scope": "machine",
           "default": "git",
           "description": "Git executable used to fetch git link sources (public and private)."
         },
@@ -827,6 +829,7 @@
         },
         "renium.gitSync.gitPath": {
           "type": "string",
+          "scope": "machine",
           "default": "git",
           "description": "Git executable used by the Renium Git tab."
         },

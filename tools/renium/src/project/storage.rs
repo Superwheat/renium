@@ -123,6 +123,7 @@ impl Mapped {
             own,
             ..Self::default()
         };
+        super::config::ensure_reachable(&layout.loaded.root, &layout.source, "sourceRoot")?;
         for mapped in super::config::mapped_parts(&made.own, &mut made.looks) {
             made.take_in(mapped, layout, instances)?;
         }
@@ -146,6 +147,7 @@ impl Mapped {
         super::config::validate_mapped_source(&layout.loaded, &source, "tree source")?;
         let named = path_slash(&source);
         let source = absolutize_for_daemon(&mapped.root.join(source));
+        super::config::ensure_reachable(&layout.loaded.root, &source, "tree source")?;
         if !mapped.is_folder {
             return Ok(());
         }

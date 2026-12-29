@@ -41,14 +41,21 @@ jobs:
           # Every project of the repository, also one that is gone afterwards.
           git -c core.quotePath=false ls-files --with-tree=before '*renium.project.json*' ":(literal)$PROJECT" |
             sed 's|[^/]*$||' | sort -u > "$RUNNER_TEMP/projects.txt"
+          none=yes
           while read -r folder; do
-            [ -z "$folder" ] || printf '\n**%s**\n' "${folder%/}" >> "$comment"
+            title=$([ -z "$folder" ] || printf '\n**%s**\n' "${folder%/}")
             if ! ls "./$folder" 2> /dev/null | grep -q 'project\.json'; then
-              echo 'This project is gone.' >> "$comment"
+              printf '%s\n%s\n' "$title" 'This project is gone.' >> "$comment"
+              none=
               continue
             fi
-            (cd "./$folder" && "$RUNNER_TEMP/renium/renium" --output-mode text cmp before..after) > "$changes" 2>&1 < /dev/null ||
-              echo 'It could not be compared:' >> "$comment"
+            if (cd "./$folder" && "$RUNNER_TEMP/renium/renium" --output-mode text cmp before..after) > "$changes" 2>&1 < /dev/null; then
+              ! grep -q '^before and after hold the same' "$changes" || continue
+              echo "$title" >> "$comment"
+            else
+              printf '%s\n%s\n' "$title" 'It could not be compared:' >> "$comment"
+            fi
+            none=
             room=$((60000 - $(wc -c < "$comment")))
             {
               echo '~~~~~~~~diff'
@@ -62,6 +69,7 @@ jobs:
               echo '~~~~~~~~'
             } >> "$comment"
           done < "$RUNNER_TEMP/projects.txt"
+          [ -z "$none" ] || echo 'Nothing in the game changes.' >> "$comment"
           if grep -q -e '--all prints' "$comment"; then
             printf '\nAll of it: `rbx cmp %s...%s --all`\n' "$BASE" "$HEAD" >> "$comment"
           fi

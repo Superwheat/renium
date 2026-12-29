@@ -313,6 +313,16 @@ impl Film {
         Ok(Some((picture, begun + since)))
     }
 
+    /// The frame drawn last by now. A busy engine says late that it draws, and
+    /// what it drew is over by then.
+    pub(crate) fn newest(&mut self) -> Result<(Picture, Instant)> {
+        let mut last = self.next(true)?.context("Studio drew nothing")?;
+        while let Ok(Some(newer)) = self.next(false) {
+            last = newer;
+        }
+        Ok(last)
+    }
+
     /// Ends the recording and reads what it played. The file is as old as its
     /// first sample.
     pub(crate) fn sound(&mut self) -> Result<Vec<AudioPacket>> {
@@ -1281,6 +1291,10 @@ mod tests {
             }
             film
         };
+        let mut film = view.film(60.0, 1.0, false);
+        let (_, at) = film.newest().unwrap();
+        let drawn = Duration::from_millis(u64::from(film.left.frame - 1) * 200);
+        assert_eq!(at - film.begun.unwrap().1, drawn);
         let error = after(5).next(true).unwrap_err().to_string();
         assert!(error.contains("Play ended"), "{error}");
         let heard = after(2).sound().unwrap();

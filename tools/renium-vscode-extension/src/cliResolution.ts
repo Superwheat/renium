@@ -32,9 +32,11 @@ export function findExecutableOnPath(
     : [""];
 
   for (const directory of pathValue.split(path.delimiter)) {
-    const root = directory.length > 0 ? directory : process.cwd();
+    if (!path.isAbsolute(directory)) {
+      continue;
+    }
     for (const extension of extensions) {
-      const candidate = path.resolve(root, `${binaryName}${extension}`);
+      const candidate = path.resolve(directory, `${binaryName}${extension}`);
       try {
         fs.accessSync(candidate, fs.constants.F_OK | fs.constants.X_OK);
         if (fs.statSync(candidate).isFile()) {
@@ -51,8 +53,6 @@ export function findExecutableOnPath(
 function reniumCliCandidates(options: {
   configuredPath?: string;
   extensionRoot?: string;
-  roots?: readonly string[];
-  fallbackRelativePaths?: readonly string[];
   pathValue?: string;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -78,11 +78,6 @@ function reniumCliCandidates(options: {
   if (pathCandidate) {
     candidates.push(pathCandidate);
   }
-  for (const root of options.roots ?? []) {
-    for (const relativePath of options.fallbackRelativePaths ?? []) {
-      candidates.push(path.join(root, relativePath));
-    }
-  }
 
   const seen = new Set<string>();
   return candidates
@@ -95,18 +90,6 @@ function reniumCliCandidates(options: {
       seen.add(key);
       return true;
     });
-}
-
-function reniumCliFallbackRelativePaths(
-  platform: NodeJS.Platform = process.platform,
-): string[] {
-  const binaryName = reniumBinaryName(platform);
-  return [
-    binaryName,
-    `bin/${binaryName}`,
-    `tools/renium/target/release/${binaryName}`,
-    `tools/renium/target/debug/${binaryName}`,
-  ];
 }
 
 function ensureBundledExecutables(binaryPath: string): void {
@@ -122,7 +105,6 @@ function ensureBundledExecutables(binaryPath: string): void {
 export function resolveReniumCliPath(options: {
   configuredPath?: string;
   extensionRoot?: string;
-  roots?: readonly string[];
   pathValue?: string;
   platform?: NodeJS.Platform;
   arch?: string;
@@ -154,7 +136,6 @@ export function resolveReniumCliPath(options: {
     ...options,
     configuredPath: undefined,
     extensionRoot: undefined,
-    fallbackRelativePaths: reniumCliFallbackRelativePaths(platform),
   });
   const existing = candidates.find(isFile);
   if (existing) {
