@@ -210,6 +210,10 @@ impl StoredSnapshot {
         self.entries.contains_key(path)
     }
 
+    pub(super) fn holds_folder(&self, path: &Path) -> bool {
+        self.entries.get(path) == Some(&StoredEntry::Directory)
+    }
+
     pub(super) fn load_scopes(
         &self,
         root: &Path,

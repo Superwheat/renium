@@ -4791,6 +4791,82 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     Ok(())
 }
 
+/// The store of a mapped folder has a row for an empty folder in it, which
+/// goes with the folder unless it holds more than the files can.
+#[test]
+fn live_sync_sends_that_an_empty_folder_is_gone() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    fs::write(
+        root.join("renium.project.jsonc"),
+        r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+    )?;
+    let folders = ["Empty", "Empty/Deep", "Holder"];
+    let folders = folders.map(|name| Path::new("src/shared").join(name));
+    for folder in &folders {
+        fs::create_dir_all(root.join(folder))?;
+    }
+    fs::write(root.join("src/shared/A.luau"), "return 1")?;
+    let store = service_settings_path(&root.join("src/shared"));
+    let rows = [
+        ("Shared", "Folder", None),
+        ("A", "ModuleScript", Some(0)),
+        ("Empty", "Folder", Some(0)),
+        ("Deep", "Folder", Some(2)),
+        ("Holder", "Folder", Some(0)),
+        ("Part", "Part", Some(4)),
+    ];
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: (rows.into_iter())
+            .map(|(name, class, parent)| settings_instance(name, name, class, parent))
+            .collect(),
+    };
+    fs::create_dir_all(store.parent().unwrap())?;
+    document.write_file(&store)?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    for folder in &folders[..] {
+        let _ = fs::remove_dir_all(root.join(folder));
+    }
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let deletes = input.plan.instance_deletes.iter();
+            let deleted = deletes.flat_map(|delete| &delete.instances);
+            let deleted = deleted.filter_map(|it| it.path_segments.last());
+            let deleted = deleted.map(String::as_str).collect::<HashSet<_>>();
+            assert!(deleted.contains("Empty"), "{deleted:?}");
+            assert!(!deleted.contains("Holder") && !deleted.contains("Part"));
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    coordinator.push_editor_changes(context, &setup.key, bridge, &folders, None)?;
+    assert!(
+        MUTATION.with(|slot| slot.borrow_mut().take()).is_none(),
+        "nothing was sent"
+    );
+    let held = SettingsBytecode::read_file(&store)?;
+    let names = held.instances.iter().map(|row| &*row.name);
+    assert_eq!(names.collect::<Vec<_>>(), ["Shared", "A", "Holder", "Part"]);
+    Ok(())
+}
+
 /// The parts of a project file go for it, and only what a service is given
 /// otherwise than before is sent.
 #[test]
@@ -7787,6 +7863,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
     let synced = SyncedFiles {
         path: state,
         hashes: Arc::new(paths.clone().map(|path| (path, String::new())).into()),
+        ..Default::default()
     };
     let files = side(&[1, 2, 3], [2, 3], false);
     for (held, links, stands) in [
