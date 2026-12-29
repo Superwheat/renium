@@ -72,7 +72,7 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, PlainStamps, ToldPlace, files_of_service, goes_by_its_name, maps_into_service,
-    metadata_files_in, own_files, plain_stamps_below, projection_source_owner_paths,
+    metadata_files_in, own_files, plain_stamps_below, projection_source_owner_paths, read_folder,
     rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed, stage_some,
     stage_to_build, stage_to_read,
 };
@@ -2848,6 +2848,10 @@ fn take_record_properties(
     attributes: &mut Map<String, Value>,
 ) {
     properties.remove("Name");
+    take_attributes_among(properties, attributes);
+}
+
+fn take_attributes_among(properties: &mut Map<String, Value>, attributes: &mut Map<String, Value>) {
     if let Some(Value::Object(given)) = properties.get_mut("Attributes") {
         for (name, value) in std::mem::take(given) {
             attributes.entry(name).or_insert(value);
@@ -4998,6 +5002,10 @@ fn normalize_rojo_node_value(
         if attribute { None } else { Some(name) },
         value,
     );
+    // Of an instance that a file makes, the class tells what the value is.
+    if class_name.is_none() && !attribute {
+        return Ok(normalized.unwrap_or_else(|_| value.clone()));
+    }
     if let Some(target) = target {
         normalized.with_context(|| {
             format!(

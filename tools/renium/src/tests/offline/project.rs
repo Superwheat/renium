@@ -1262,6 +1262,163 @@ fn a_place_comes_back_into_folders_that_a_rojo_project_maps() {
     );
 }
 
+/// Rojo takes attributes as the property `Attributes` too.
+#[test]
+fn attributes_given_as_a_property_are_read_and_written() {
+    let fx = empty_folder("rojo-attributes");
+    let meta = |speed: u8| {
+        format!(
+            r#"{{"properties": {{"Name": "Other", "Attributes": {{"Speed": {{"Float64": {speed}}}, "Kind": "a"}}}}}}"#
+        )
+    };
+    let tree = r#"{"name": "a", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src"}}}}"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", tree),
+            ("src/Lib.luau", "return 1\n"),
+            ("src/init.meta.json", &meta(5)),
+            (
+                "src/game/default.project.json",
+                r#"{"name": "game", "tree": {"$className": "DataModel", "Lighting": {"$properties": {"Technology": "Voxel"}},
+                    "ServerStorage": {"$className": "ServerStorage", "Lib": {"$className": "Folder"}}}}"#,
+            ),
+        ],
+    );
+    let (root, place) = (fx.path(""), fx.path("a.rbxl"));
+    let build = || fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let take = || {
+        fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+            .ok();
+        fs::read_to_string(fx.path("src/init.meta.json")).unwrap()
+    };
+    build();
+    assert_eq!(take(), meta(5));
+    write_files(&fx, &[("src/init.meta.json", &meta(7))]);
+    build();
+    write_files(&fx, &[("src/init.meta.json", &meta(5))]);
+    let taken: Value = serde_json::from_str(&take()).unwrap();
+    assert_eq!(taken["properties"], json!({"Name": "Other"}), "{taken}");
+    assert_eq!(taken["attributes"]["Kind"], json!("a"), "{taken}");
+    assert!(
+        taken["attributes"]["Speed"].to_string().contains('7'),
+        "{taken}"
+    );
+}
+
+/// Rojo has no file name for a Script that runs on clients: its metadata tells.
+#[test]
+fn a_script_keeps_the_run_context_of_its_metadata() {
+    let fx = empty_folder("rojo-context");
+    let meta = r#"{"properties": {"RunContext": "Client"}}"#;
+    let tree = r#"{"name": "a", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src"}}}}"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", tree),
+            ("src/Work.server.lua", "print(1)\n"),
+            ("src/Work.meta.json", meta),
+            ("src/In/init.server.lua", "print(2)\n"),
+            ("src/In/init.meta.json", meta),
+            ("src/Plain.server.luau", "print(3)\n"),
+        ],
+    );
+    let (root, place) = (fx.path(""), fx.path("a.rbxlx"));
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let count = |text: &str, token: u8| {
+        text.matches(&format!("<token name=\"RunContext\">{token}</token>"))
+            .count()
+    };
+    assert_eq!([0, 2].map(|token| count(&text, token)), [1, 2], "{text}");
+    let pull = |text: &str| {
+        fs::write(&place, text).unwrap();
+        let args = ["pi", &place, "-r", &root, "--replace-local"];
+        let told = fx.json(&args).ok();
+        let mut files = walkdir::WalkDir::new(fx.path("src"))
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        files.sort();
+        (told, files)
+    };
+    let names = [
+        "Plain.server.luau",
+        "Work.meta.json",
+        "Work.server.lua",
+        "init.meta.json",
+        "init.server.lua",
+    ];
+    let (told, files) = pull(&text);
+    assert_eq!(files, names, "{told}");
+    assert!(!told["changedPaths"].to_string().contains("src/"), "{told}");
+    let (told, files) = pull(&text.replace("print(1)", "print(4)"));
+    assert_eq!(files, names, "{told}");
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert_eq!(read("src/Work.server.lua"), "print(4)\n");
+    assert_eq!(read("src/Work.meta.json"), meta);
+    // What Studio changed is told where it was.
+    let server = text.replace("RunContext\">2", "RunContext\">1");
+    let (told, files) = pull(&server);
+    assert_eq!(files, names, "{told}");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let metas = ["src/Work.meta.json", "src/In/init.meta.json"].map(read);
+    assert_eq!([0, 1].map(|token| count(&text, token)), [1, 2], "{metas:?}");
+}
+
+/// The scripts of a package keep the run context that their metadata tells.
+#[test]
+fn a_package_keeps_the_run_context_of_its_scripts() {
+    let fx = empty_folder("wally-context");
+    fx.json(&["init", &fx.path("")]).ok();
+    let nested = r#"{"name": "b", "tree": {"$path": "src"}}"#;
+    let mut files = vec![(
+        "wally.toml".to_string(),
+        "[package]\nname = \"a/b\"\nversion = \"0.1.0\"\nregistry = \"r\"\nrealm = \"shared\"\n"
+            .to_string(),
+    )];
+    for (package, context) in [("One", "Client"), ("Two", "Plugin"), ("Three", "Server")] {
+        let folder = format!("Packages/_Index/a_{package}@1.0.0/{package}");
+        let meta = format!(r#"{{"properties": {{"RunContext": "{context}"}}}}"#);
+        files.extend([
+            (format!("{folder}/default.project.json"), nested.to_string()),
+            (format!("{folder}/src/init.luau"), "return 1\n".to_string()),
+            (
+                format!("{folder}/src/Work.server.luau"),
+                "print(1)\n".to_string(),
+            ),
+            (format!("{folder}/src/Work.meta.json"), meta.clone()),
+            (
+                format!("{folder}/src/In/init.server.luau"),
+                "print(2)\n".to_string(),
+            ),
+            (format!("{folder}/src/In/init.meta.json"), meta),
+        ]);
+    }
+    let files = files
+        .iter()
+        .map(|(file, text)| (file.as_str(), text.as_str()));
+    write_files(&fx, &files.collect::<Vec<_>>());
+    let (root, place) = (fx.path(""), fx.path("a.rbxlx"));
+    fx.json(&["wally", "--project-root", &root, "--skip-install"])
+        .ok();
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    for token in [1, 2, 3] {
+        let told = format!("<token name=\"RunContext\">{token}</token>");
+        assert_eq!(text.matches(&told).count(), 2, "{token}: {text}");
+    }
+}
+
+/// Copies of one file give the same id, and Rojo takes both.
+const SAME_IDS: &str = r#"{"className": "Folder", "children": [
+  {"name": "Twin", "className": "Part", "id": "twin"},
+  {"name": "Which", "className": "ObjectValue", "attributes": {"Rojo_Target_Value": "twin"}}
+]}"#;
+
 /// Rojo's file stays the only one with a tree: `rbx init` names it, and what
 /// changes in the place is written into it as Rojo reads it.
 #[test]
@@ -1283,6 +1440,8 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
   {"name": "Nobody", "className": "ObjectValue", "attributes": {"Rojo_Target_Value": "gone"}}
 ]}"#,
             ),
+            ("src/server/One.model.json", SAME_IDS),
+            ("src/server/Two.model.json", SAME_IDS),
             ("src/server/Main.server.luau", "print('main')\n"),
             (
                 "src/server/Main.meta.json",
@@ -1324,6 +1483,8 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
         assert!(text.contains(&written), "{written}");
     }
 
+    assert_eq!(text.matches(">Twin</string>").count(), 2);
+
     let changed = text
         .replace("name=\"Brightness\">2<", "name=\"Brightness\">5<")
         .replace("name=\"Transparency\">0.5<", "name=\"Transparency\">0.25<");
@@ -1336,6 +1497,8 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
         read("default.project.json"),
         SHARED_WITH_ROJO.replace("\"Brightness\": 2", "\"Brightness\": 5")
     );
+    assert_eq!(read("src/server/One.model.json"), SAME_IDS);
+    assert_eq!(read("src/server/Two.model.json"), SAME_IDS);
     let door: Value = serde_json::from_str(&read("src/Door.model.json")).unwrap();
     assert_eq!(
         door["children"][0]["properties"],
@@ -2293,8 +2456,15 @@ fn a_model_file_the_tree_names_goes_both_ways() {
             (
                 "default.project.json",
                 r#"{"name": "game", "tree": {"$className": "DataModel", "ReplicatedStorage": {
-                    "One": {"$path": "one.rbxmx"}, "Two": {"$path": "two.rbxmx"}}}}"#,
+                    "One": {"$path": "one.rbxmx"}, "Two": {"$path": "two.rbxmx"},
+                    "npm": {"$path": "npm"}}}}"#,
             ),
+            // A package whose project is a model file, as React of roblox-ts.
+            (
+                "npm/vendor/default.project.json",
+                r#"{"name": "Three", "tree": {"$path": "lib.rbxmx"}}"#,
+            ),
+            ("npm/vendor/lib.rbxmx", &model(&one)),
             ("one.rbxmx", &model(&one)),
             ("two.rbxmx", &model(&two)),
         ],
@@ -2312,10 +2482,14 @@ fn a_model_file_the_tree_names_goes_both_ways() {
     assert_eq!(read("two.rbxmx"), model(&two));
 
     let built = fs::read_to_string(&place).unwrap();
-    assert_eq!(built.matches(">Twin<").count(), 4, "{built}");
+    assert_eq!(built.matches(">Twin<").count(), 6, "{built}");
+    assert_eq!(built.matches(">Three<").count(), 1, "{built}");
     fs::write(&place, built.replace(">Beside<", ">Renamed<")).unwrap();
     pull();
     assert_eq!(read("one.rbxmx"), model(&one));
+    assert_eq!(read("npm/vendor/lib.rbxmx"), model(&one));
+    let files = fs::read_dir(fx.path("npm/vendor")).unwrap();
+    assert_eq!(files.count(), 2);
     let two = read("two.rbxmx");
     assert!(
         two.contains(">Renamed<") && two.contains(">Inside<") && !two.contains(">Two<"),
@@ -2323,7 +2497,7 @@ fn a_model_file_the_tree_names_goes_both_ways() {
     );
     fx.json(&["bep", "-r", &root, "-o", &place]).ok();
     let again = fs::read_to_string(&place).unwrap();
-    assert_eq!(again.matches("<Ref name=\"Value\">").count(), 7, "{again}");
+    assert_eq!(again.matches("<Ref name=\"Value\">").count(), 10, "{again}");
 }
 
 #[test]

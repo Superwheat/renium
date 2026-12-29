@@ -1159,7 +1159,8 @@ pub(crate) fn source_only_settings_document(
     service_dir: &Path,
     service: &str,
 ) -> Result<SettingsBytecode> {
-    let (mut document, files) = source_settings_document(service_dir, service, None, &[], None)?;
+    let (mut document, files) =
+        source_settings_document(service_dir, service, None, &[], &|_| true)?;
     for (instance, file) in document.instances.iter_mut().zip(files) {
         if let Some(file) = file {
             let text = config::lent::read_script(&file)
@@ -1172,11 +1173,27 @@ pub(crate) fn source_only_settings_document(
 
 /// `source_only_settings_document` without the texts of the scripts.
 pub(crate) fn source_rows_document(service_dir: &Path, service: &str) -> Result<SettingsBytecode> {
-    source_rows(service_dir, service).map(|(document, _)| document)
+    source_rows(service_dir, service, None).map(|(document, _)| document)
 }
 
-pub(crate) fn source_rows(service_dir: &Path, service: &str) -> Result<SourceRows> {
-    source_settings_document(service_dir, service, None, &[], None)
+/// The rows of a service folder and their files, or only of what is on the
+/// way to `target` and below it.
+pub(crate) fn source_rows(
+    service_dir: &Path,
+    service: &str,
+    target: Option<&[String]>,
+) -> Result<SourceRows> {
+    let Some(target) = target.map(|target| target.join("/")) else {
+        return source_settings_document(service_dir, service, None, &[], &|_| true);
+    };
+    let enters = |folder: &str| {
+        let shared = folder.len().min(target.len());
+        let ends = |path: &str| matches!(path.as_bytes().get(shared), None | Some(b'/'));
+        folder.as_bytes()[..shared].eq_ignore_ascii_case(&target.as_bytes()[..shared])
+            && ends(folder)
+            && ends(&target)
+    };
+    source_settings_document(service_dir, service, None, &[], &enters)
 }
 
 pub(crate) fn source_structure_settings_document(
@@ -1185,7 +1202,8 @@ pub(crate) fn source_structure_settings_document(
     naming: &config::ProjectScriptNaming,
     excluded_sources: &[PathBuf],
 ) -> Result<SettingsBytecode> {
-    source_settings_document(service_dir, service, Some(naming), excluded_sources, None)
+    let excluded = excluded_sources;
+    source_settings_document(service_dir, service, Some(naming), excluded, &|_| true)
         .map(|(document, _)| document)
 }
 
@@ -1200,8 +1218,15 @@ pub(crate) fn source_structure_along(
 ) -> Result<SettingsBytecode> {
     let targets = targets.iter().map(|target| target.join("/"));
     let targets = targets.collect::<Vec<_>>();
+    let enters = |folder: &str| {
+        let leads_to = |target: &String| {
+            let below = target.strip_prefix(folder);
+            below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+        };
+        targets.iter().any(leads_to)
+    };
     let excluded = excluded_sources;
-    source_settings_document(service_dir, service, Some(naming), excluded, Some(&targets))
+    source_settings_document(service_dir, service, Some(naming), excluded, &enters)
         .map(|(document, _)| document)
 }
 
@@ -1214,7 +1239,7 @@ fn source_settings_document(
     service: &str,
     naming: Option<&config::ProjectScriptNaming>,
     excluded_sources: &[PathBuf],
-    along: Option<&[String]>,
+    enters: &dyn Fn(&str) -> bool,
 ) -> Result<SourceRows> {
     let root_class = if DEFAULT_SYNC_SERVICES.contains(&service) || is_service_class(service) {
         service
@@ -1245,7 +1270,7 @@ fn source_settings_document(
     let options = SourceSettingsOptions {
         naming,
         excluded_source_keys: &excluded_source_keys,
-        along,
+        enters,
     };
     if service_dir.is_dir() {
         let entries = directory_entries(service_dir)?;
@@ -1264,9 +1289,8 @@ fn source_settings_document(
 struct SourceSettingsOptions<'a> {
     naming: Option<&'a config::ProjectScriptNaming>,
     excluded_source_keys: &'a [String],
-    /// The paths whose folders are looked into, from the service on; all of
-    /// them where it is none.
-    along: Option<&'a [String]>,
+    /// Whether the folder at a path, from the service on, is looked into.
+    enters: &'a dyn Fn(&str) -> bool,
 }
 
 struct Entry {
@@ -1405,14 +1429,7 @@ fn append_source_only_children(
         let kind = kind_of(&entry)?;
         if kind == Some(Kind::Folder) {
             let child_path_key = format!("{path_key}/{file_name}");
-            let leads_to = |target: &String| {
-                let below = target.strip_prefix(&child_path_key);
-                below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
-            };
-            if options
-                .along
-                .is_some_and(|along| !along.iter().any(leads_to))
-            {
+            if !(options.enters)(&child_path_key) {
                 continue;
             }
             let entries = directory_entries(path)?;
@@ -2235,7 +2252,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                 document
             } else if !settings_file.exists() {
                 let (mut document, source_paths) =
-                    source_settings_document(&service_dir, &service, None, &[], None)?;
+                    source_settings_document(&service_dir, &service, None, &[], &|_| true)?;
                 for (instance, file) in document.instances.iter_mut().zip(&source_paths) {
                     let source = ("Source".to_string(), json!(EXTERNAL_SOURCE_MARKER));
                     instance.properties.extend(file.is_some().then_some(source));
@@ -3813,7 +3830,15 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         &build_editor_source_paths_by_index(&document, &service, &service_dir),
     );
     let target_parent_index = find_parent(&args.parent, &document, &settings_file)?;
-    let dom = read_model_to_import(&args.model)?;
+    let mut dom = read_model_to_import(&args.model)?;
+    // Only Studio makes a PackageLink.
+    let links = (dom.descendants())
+        .filter(|instance| instance.class == "PackageLink")
+        .map(|link| link.referent())
+        .collect::<Vec<_>>();
+    for link in &links {
+        dom.destroy(*link);
+    }
     let held = stored.unique_ids(&document)?;
     let (rows, mut outcome) = ModelRows::add(
         &mut document,
@@ -3822,15 +3847,6 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         target_parent_index,
         held,
     )?;
-    if document.instances[instances_before..]
-        .iter()
-        .any(|instance| instance.class_name == "PackageLink")
-    {
-        bail!(
-            "Models containing PackageLink instances cannot be imported; remove the link from the model first"
-        );
-    }
-
     let mut writes = outcome.source_files.clone();
     for (path, bytes) in &writes {
         crate::bytecode::check_new_source_file(path, bytes)?;
@@ -3880,6 +3896,12 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         "sourceWrites": outcome.source_writes,
         "changedPaths": changed_paths,
     });
+    if !links.is_empty() {
+        result["warning"] = json!(format!(
+            "Linked Roblox packages in the model: {}. Their instances are here without the link, so they get no updates",
+            links.len()
+        ));
+    }
     if let Some(push) = push {
         drop(document);
         result["push"] = push_stored_instances(push, false)?;

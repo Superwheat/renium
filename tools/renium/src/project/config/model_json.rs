@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::{
-    SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
+    SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
 };
 use crate::snapshot::refs::remap_store_reference_ids;
 use crate::system::files::service_settings_path;
@@ -15,7 +15,8 @@ use super::projection::{
     add_rojo_references, clear_stage_target_children, find_document_target, normalize_property_map,
     projection_settings_id, set_stage_properties, take_service_document,
 };
-use super::{keep_stage_document, parse_jsonc_value};
+use super::projection_references::given_again;
+use super::{keep_stage_document, parse_jsonc_value, take_record_properties};
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
     let mut ids = Vec::with_capacity(instances.len());
@@ -91,7 +92,14 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
     let object = value
         .as_object()
         .context("Model JSON root must be an object")?;
-    let hierarchical_instances;
+    let was_there = clear_stage_target_children(stage, target)?;
+    let service = target
+        .first()
+        .context("Model JSON target must include a service")?;
+    let settings_path = service_settings_path(&stage.join(service));
+    let mut document = take_service_document(stage, service)?;
+    let target_index = find_document_target(&document, target)?;
+    let mut hierarchical_instances;
     let (root_input_id, instances): (Option<String>, &[Value]) = match object.get("instances") {
         Some(value) => (
             None,
@@ -101,6 +109,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         ),
         None => {
             hierarchical_instances = flatten_rojo_model_json(object, target)?;
+            tell_apart_from(&document, target_index, &mut hierarchical_instances);
             let root_id = hierarchical_instances
                 .first()
                 .and_then(Value::as_object)
@@ -111,13 +120,6 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
         }
     };
     let input_ids = validate_model_json_hierarchy(instances)?;
-    let was_there = clear_stage_target_children(stage, target)?;
-    let service = target
-        .first()
-        .context("Model JSON target must include a service")?;
-    let settings_path = service_settings_path(&stage.join(service));
-    let mut document = take_service_document(stage, service)?;
-    let target_index = find_document_target(&document, target)?;
     let given = input_ids.iter().map(String::as_str).collect::<HashSet<_>>();
     let replaced = root_input_id.is_some().then_some(target_index);
     let taken = document.instances.iter().enumerate().find(|(index, held)| {
@@ -182,7 +184,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
             })?,
             None => Map::new(),
         };
-        super::take_record_properties(&mut properties, &mut attributes);
+        take_record_properties(&mut properties, &mut attributes);
         stabilize_model_json_reference_indices(&mut properties, &input_ids)?;
         stabilize_model_json_reference_indices(&mut attributes, &input_ids)?;
         let mut properties = normalize_property_map(Some(class_name), &properties)
@@ -257,6 +259,41 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
     keep_stage_document(settings_path, document)
 }
 
+/// Two files can give the same id, as copies of one do. The later one gets
+/// another here.
+fn tell_apart_from(document: &SettingsBytecode, target: usize, instances: &mut [Value]) {
+    let given = instances
+        .iter()
+        .filter_map(|instance| instance["id"].as_str());
+    let given = given.collect::<HashSet<_>>();
+    let others = || {
+        let others = document.instances.iter().enumerate();
+        others
+            .filter(|(index, _)| *index != target)
+            .map(|(_, held)| held.settings_id.as_str())
+    };
+    if !others().any(|id| given.contains(id)) {
+        return;
+    }
+    let mut taken = others().map(str::to_string).collect::<HashSet<_>>();
+    let mut renamed = HashMap::new();
+    for instance in instances {
+        if let Some(parent) = instance["parentId"].as_str().and_then(|id| renamed.get(id)) {
+            instance["parentId"] = json!(parent);
+        }
+        let id = instance["id"].as_str().unwrap_or_default();
+        if taken.contains(id) {
+            let own = (1..)
+                .map(|time| given_again(id, time))
+                .find(|own| !taken.contains(own))
+                .unwrap_or_default();
+            taken.insert(own.clone());
+            renamed.insert(id.to_string(), own.clone());
+            instance["id"] = json!(own);
+        }
+    }
+}
+
 fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Result<Vec<Value>> {
     fn field<'a>(
         object: &'a Map<String, Value>,
@@ -299,18 +336,19 @@ fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Resu
                 })?,
             None => "Folder",
         };
-        let properties = match field(object, "properties", "Properties", path)? {
+        let mut properties = match field(object, "properties", "Properties", path)? {
             Some(value) => value.as_object().cloned().with_context(|| {
                 format!("Model JSON instance '{path}' properties must be an object")
             })?,
             None => Map::new(),
         };
-        let attributes = match field(object, "attributes", "Attributes", path)? {
+        let mut attributes = match field(object, "attributes", "Attributes", path)? {
             Some(value) => value.as_object().cloned().with_context(|| {
                 format!("Model JSON instance '{path}' attributes must be an object")
             })?,
             None => Map::new(),
         };
+        take_record_properties(&mut properties, &mut attributes);
         let tags = match field(object, "tags", "Tags", path)? {
             Some(value) => value
                 .as_array()

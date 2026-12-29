@@ -10578,11 +10578,14 @@ fn record_ensured_source_changes(
 ) {
     let (upsert_instances, replace_instances) = ensured_instances;
     if let Some(run_context) = spec.run_context.as_ref() {
+        let row = (document.instances.iter())
+            .find(|instance| target.settings_id.as_ref() == Some(&instance.settings_id));
+        let context = row
+            .and_then(|row| row.properties.get("RunContext"))
+            .cloned();
+        let context = context.unwrap_or_else(|| editor_run_context_value(run_context));
         let mut properties = Map::new();
-        properties.insert(
-            "RunContext".to_string(),
-            editor_run_context_value(run_context),
-        );
+        properties.insert("RunContext".to_string(), context);
         changes.property_changes.push(EditorPropertyChange {
             service: service.to_string(),
             settings_id: target.settings_id.clone(),
