@@ -8,6 +8,7 @@
 
 ### Bug fixes
 
+- **Renium in your profile folder on Windows.** After a setting for every Studio was saved, for example with `rbx audio mute`, almost every command started in `C:\Users\NAME` failed with `studioAudioMode is global; set it without --scope`. Commands work there again, and such settings can be saved there.
 - **No error in folders without a Renium project.** With the VS Code extension installed, opening any other folder showed `Failed to refresh Explorer. No Renium project in ...`. Now only the Renium Explorer says that there is no project yet, and how to make one.
 - **Live Sync from a new folder in VS Code.** When Renium could not open the project, for example because another Renium held its port, the extension gave up after 2 seconds with `Renium could not bind this project.` It now waits for the answer and shows the reason. After `Not now`, starting Live Sync again asks again whether to make a project, and without an open Studio the message says what to do.
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
