@@ -320,7 +320,7 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
     let online = ONLINE.iter().map(|(line, _, asks)| (*line, *asks));
     let others = others.map(|name| (name, ""));
     let lines = JOBS.iter().copied().chain(online).chain(others);
-    let (mut best, mut found) = ((1, 0, 0, 0), Vec::new());
+    let (mut best, mut found) = ((1, 0, 0), Vec::new());
     let (mut ours, mut named) = (false, false);
     for (line, asks) in lines {
         let name = line.split(" -").next().unwrap_or(line);
@@ -337,7 +337,6 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
         let rank = (
             count(&job, &told),
             count(&job, &own),
-            count(&job, &|word| name == line && names.contains(&word)),
             count(&all, &|word| word.len() > 3 && told(word)),
         );
         if rank < best {
@@ -348,7 +347,10 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
             found.clear();
         }
         if rank.1 > 0 || job.len() > 1 && name == line && count(&job, &part) > 0 {
-            found.push(line.to_string());
+            // The command that goes by the very word stands first.
+            let called = name == line && names.iter().any(|name| job.contains(name));
+            let at = if called { 0 } else { found.len() };
+            found.insert(at, line.to_string());
         }
         named |= job.iter().any(|word| *word == line && word.len() <= 3);
         ours |= job

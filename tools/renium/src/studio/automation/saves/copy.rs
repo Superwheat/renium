@@ -214,6 +214,9 @@ impl Stores {
             key: format!("global/{}", seed.key),
         };
         state.objects.insert(key, object);
+        let global = "global".to_string();
+        let used = (seed.store.clone(), global, seed.key.clone(), false);
+        state.used.insert(used);
     }
 
     fn key_of_user(&self, key: &str) -> String {
@@ -1226,6 +1229,8 @@ mod tests {
             (store.to_string(), global, "7".to_string(), ordered)
         };
         assert_eq!(stores.used(), [key("Coins", false), key("Top", true)]);
+        stores.seed("5", &crate::cli::seed_argument("Pets/7=1").unwrap());
+        assert_eq!(stores.used()[1], key("Pets", false));
         let players = ["7".to_string(), "71".to_string()];
         assert_eq!(stores.unread(&players), ["71"]);
         stores.play_as(None);

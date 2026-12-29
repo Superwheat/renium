@@ -286,7 +286,7 @@ pub(crate) struct InputArgs {
         help = "Capture the client if input fails; pass FILE.png only to keep it"
     )]
     failure_shot: Option<Option<PathBuf>>,
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, help = "Play client by name or number")]
     player: Option<String>,
     #[arg(
         help = "After the actions, evaluate this Luau expression (or chunk) on the same client and return it as result; when they end with a hold, while the key is still down",
