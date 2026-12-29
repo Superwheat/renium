@@ -10,9 +10,12 @@ local Stats = game:GetService("Stats")
 -- A change is drawn in the second or third frame, and the engine puts parts that
 -- changed together again: of many it does so many a frame.
 local SETTLE, SETTLED_A_FRAME, FRAMES, SHORT, ALONE = 4, 500, 8, 2, 40
--- Without a graphics card nothing is timed, and a frame can take a second.
+-- How long the lamps are looked at to see whether they rest.
+local RESTED = 15
+-- Without a graphics card nothing is timed, and a frame can take a second. What
+-- is drawn is the same in each frame.
 if not TIMED then
-	FRAMES, SHORT, ALONE = 1, 1, 4
+	SETTLE, FRAMES, SHORT, ALONE, RESTED = 2, 1, 1, 4, 4
 end
 -- What hides a thing at once and brings it back at once. Particles that are only
 -- faded or switched off are drawn on, and those of the old effects can only be
@@ -293,8 +296,11 @@ function scene.without(sets, short)
 		settle(changed)
 		local without = look(count)
 		show()
-		settle(changed)
-		local to = look(count)
+		local to = from
+		if TIMED then
+			settle(changed)
+			to = look(count)
+		end
 		less[index] = {}
 		for what, value in without do
 			local whole = (from[what] + to[what]) / 2
@@ -320,7 +326,7 @@ local DERIVED = { Position = true, Orientation = true, Rotation = true, BrickCol
 local REACHES = 130
 -- Lamps draw their shadows anew for some more frames after a change, and those of
 -- figures in every frame.
-local RESTS_AT_MOST, RESTED = 400, 15
+local RESTS_AT_MOST = 400
 local changing, stills = {}, {}
 
 local function keepStill(model)

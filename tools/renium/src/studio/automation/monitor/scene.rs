@@ -62,15 +62,6 @@ enum List {
     Changing,
 }
 
-impl List {
-    fn turns(self) -> RangeInclusive<usize> {
-        match self {
-            List::Changing => CHANGING_TURNS,
-            _ => TURNS,
-        }
-    }
-}
-
 /// Something that is hidden as one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Thing {
@@ -208,13 +199,22 @@ impl Survey {
         of(DRAWS).max(of(TRIANGLES)).max(time)
     }
 
+    /// How often a thing is measured. What is drawn is known after one look.
+    fn turns(&self, list: List) -> RangeInclusive<usize> {
+        match list {
+            _ if !self.timed => 1..=1,
+            List::Changing => CHANGING_TURNS,
+            _ => TURNS,
+        }
+    }
+
     fn is_known(&self, thing: &Thing, spread: &Amounts) -> bool {
         let precise = self.frame() * PRECISE;
         let known = |what: &usize| {
             let (cost, noise) = thing.cost(*what, spread);
             noise <= precise.max(cost * OF_ITSELF)
         };
-        let turns = thing.list.turns();
+        let turns = self.turns(thing.list);
         thing.turns.len() >= *turns.end()
             || thing.turns.len() >= *turns.start() && [CPU, GPU].iter().all(known)
     }
@@ -234,6 +234,9 @@ impl Survey {
     /// Hides nothing for as long as others are hidden: what that seems to take
     /// is the noise.
     fn control(&mut self, stage: &mut impl Stage, among: usize) -> Result<()> {
+        if !self.timed {
+            return Ok(());
+        }
         let count = match self.things.first().map(|thing| thing.list) {
             Some(List::Changing) => 1,
             _ => CONTROLS.min(1 + among / 4),
@@ -300,8 +303,11 @@ impl Survey {
             let spread = self.spread();
             for at in 0..self.things.len() {
                 let thing = &self.things[at];
-                let large = thing.turns.len() >= *TURNS.start()
-                    && thing.surely(&spread) > self.frame() * LARGE;
+                let large = match self.timed {
+                    true => thing.surely(&spread) > self.frame() * LARGE,
+                    false => self.share(&thing.turns[0], f64::INFINITY) > LARGE,
+                };
+                let large = large && thing.turns.len() >= *self.turns(thing.list).start();
                 if large && !thing.opened {
                     self.open(stage, at)?;
                 }
@@ -343,7 +349,12 @@ impl Survey {
                         false => 0..0,
                     };
                     match inner.is_empty() {
-                        true => self.things[at].found = Some(share),
+                        true => {
+                            self.things[at].found = Some(share);
+                            if !self.timed {
+                                self.things[at].turns.push(cost);
+                            }
+                        }
                         false => sets.push_back(inner.collect()),
                     }
                 }
@@ -398,16 +409,23 @@ impl Survey {
             listed += usize::from(one_of_many);
             !one_of_many || listed <= top
         });
-        let mut due = Vec::from_iter(0..self.things.len());
-        while self
-            .things
-            .iter()
-            .any(|thing| thing.turns.len() < *TURNS.start())
-            || stage.seconds() < seconds
-        {
+        let mut backwards = false;
+        loop {
+            let few = |thing: &Thing| thing.turns.len() < *self.turns(thing.list).start();
+            let goes_on = self.timed && stage.seconds() < seconds;
+            let mut due = Vec::from_iter(0..self.things.len());
+            if !goes_on {
+                due.retain(|at| few(&self.things[*at]));
+            }
+            if due.is_empty() {
+                break;
+            }
+            if backwards {
+                due.reverse();
+            }
+            backwards = !backwards;
             self.control(stage, due.len())?;
             self.turn(stage, &due)?;
-            due.reverse();
         }
         Ok(())
     }
@@ -1144,6 +1162,22 @@ mod tests {
                 .iter()
                 .all(|thing| thing.turns.len() >= *TURNS.start())
         );
+    }
+
+    #[test]
+    fn without_a_graphics_card_one_look_at_each_thing_is_enough() {
+        for every in [true, false] {
+            let mut game = game(usize::MAX);
+            let mut all = survey(&game);
+            all.timed = false;
+            match every {
+                true => all.every(&mut game, f64::INFINITY).unwrap(),
+                false => all.look(&mut game, 60.0, 5).unwrap(),
+            }
+            assert!(all.nothing.is_empty() && all.things.len() > 1);
+            assert!(all.things.iter().all(|thing| thing.turns.len() == 1));
+            assert!(game.requests < 30, "{}", game.requests);
+        }
     }
 
     #[test]
