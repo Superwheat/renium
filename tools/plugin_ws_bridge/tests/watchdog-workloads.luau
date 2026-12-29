@@ -416,6 +416,7 @@ do
 		RunService = { IsRunning = function() return false end },
 		ScriptContext = { SetTimeout = function(_, seconds) scriptLimit = seconds end },
 		StudioTestService = {},
+		TestService = {},
 		UserInputService = {},
 	}
 	local codec = { decodeNumber = tonumber }
