@@ -3608,6 +3608,7 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let loaded = LoadedProject::new(path, root, project);
+    super::git_filter::keep_set_up(&loaded.root);
     super::storage::prepare(&loaded, false)?;
     cache_script_naming(&loaded.root.join(&loaded.project.source_root), &loaded);
     Ok(Some(loaded))
@@ -3690,6 +3691,25 @@ pub(crate) fn mapped_parts(own: &OwnParts, looks: &mut Looks) -> Vec<MappedPart>
         }
     }
     sources
+}
+
+/// Makes the folders empty that the project at `root`, a copy of a commit, maps
+/// and Git does not hold, such as those of packages. Tells of each folder it
+/// maps whether that was one.
+pub(crate) fn make_missing_folders(root: &Path) -> Result<Vec<(String, bool)>> {
+    let loaded = load_project(Some(root), None)?;
+    let parts = mapped_parts(&own_parts(&loaded)?, &mut Looks::default());
+    let folders = parts.into_iter().filter(|part| part.is_folder);
+    folders
+        .map(|part| {
+            let folder = part.root.join(&part.source);
+            let missing = !folder.exists();
+            if missing {
+                fs::create_dir_all(&folder)?;
+            }
+            Ok((path_slash(&part.source), missing))
+        })
+        .collect()
 }
 
 /// Whether `outer` syncs the folder of the project file at `path`.

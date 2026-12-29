@@ -1,0 +1,511 @@
+//! What Git holds of a store in place of its file: its text
+//! (`settings::text`). `rbx vci` names this program as the filter of the
+//! stores; Git then starts it once for a command and hands it each store that
+//! goes into the repository or comes out of it. The files of the project stay
+//! the binary ones, so nothing Renium itself does reads or writes the text.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::settings::bytecode::blocks::BlockStore;
+use crate::settings::text::{
+    data_in_text, is_text_store, says_the_same, store_of_text, text_of_store,
+};
+use crate::system::files::{atomic_write_file, strip_extended_prefix};
+use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
+use crate::system::{LockRecover, project_access};
+
+/// A larger store stays the binary one in Git: its text would make each `git
+/// add`, checkout and `rbx cmp HEAD` wait. Its changes show all the same
+/// wherever Git asks Renium for them.
+const MOST_INSTANCES: usize = 50_000;
+const LARGEST_STORE: usize = 8 << 20;
+/// GitHub takes no file of more than 100 MiB.
+const LONGEST_TEXT: usize = 104_000_000;
+/// The longest line of Git's protocol, without its length.
+const PACKET: usize = 65_516;
+/// The folder of the project whose files Git writes to another one: the paths
+/// it names there start at that folder.
+pub(crate) const PROJECT_FOLDER: &str = "RENIUM_FILTERED_PROJECT";
+
+pub(crate) const STORES: &str = "*.renium -text filter=renium diff=renium merge=renium";
+pub(crate) const ATTRIBUTES: [&str; 2] = [STORES, "*.rbxm binary diff=renium"];
+const FILTERED: &str = "filter=renium";
+
+/// The form of a store file Git holds.
+pub(crate) fn stored(bytes: Vec<u8>) -> Vec<u8> {
+    let count = BlockStore::instance_count(&bytes).unwrap_or_default();
+    if bytes.len() > LARGEST_STORE || count > MOST_INSTANCES {
+        return bytes;
+    }
+    match text_of_store(&bytes) {
+        Ok(text) if text.len() <= LONGEST_TEXT => text.into_bytes(),
+        _ => bytes,
+    }
+}
+
+/// What Git is to hold of a file of the working tree. Where the file says what
+/// Git holds already, that stays as it is, to the byte: a merge of lines
+/// leaves a text this program would write otherwise, and a store that nobody
+/// changed since `rbx vci` is still a binary one. Told otherwise, Git would
+/// take every such file for a change of the user, and refuse to pull.
+fn cleaned(bytes: Vec<u8>, path: &str, top: &Path) -> Vec<u8> {
+    let held = git(top, &["cat-file", "blob", &format!(":{path}")]);
+    let Some(held) = held else {
+        return stored(bytes);
+    };
+    if held == bytes {
+        return held;
+    }
+    let text = stored(bytes.clone());
+    let file = top.join(path);
+    let find = |keys: &[&str]| data_in_history(keys, &file.to_string_lossy(), "HEAD");
+    match held != text && is_text_store(&held) && says_the_same(&held, &bytes, &find) {
+        true => held,
+        false => text,
+    }
+}
+
+/// The file of a store Git holds as text. One that cannot be read stays text,
+/// and whatever reads it then says why.
+fn checked_out(bytes: Vec<u8>, path: &str, commit: &str) -> Vec<u8> {
+    if !is_text_store(&bytes) {
+        return bytes;
+    }
+    let mut notes = Vec::new();
+    let store = store_of_text(
+        &bytes,
+        &|keys| data_in_history(keys, path, commit),
+        &mut notes,
+    );
+    for note in notes {
+        eprintln!("[renium] {path}: {note}");
+    }
+    store.unwrap_or_else(|error| {
+        eprintln!("[renium] {path} stays text: {error:#}");
+        bytes
+    })
+}
+
+fn git(folder: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
+    let arguments = arguments.iter().map(|&text| text.to_string());
+    run_git_bytes("git", &arguments.collect::<Vec<_>>(), folder).ok()
+}
+
+/// The payloads that a text at `path` names and lost, from the commits before
+/// it, the newest first.
+fn data_in_history(keys: &[&str], path: &str, commit: &str) -> Vec<Option<String>> {
+    let mut found = vec![None; keys.len()];
+    let project = std::env::var_os(PROJECT_FOLDER).map(PathBuf::from);
+    let file = project.as_deref().unwrap_or(Path::new(".")).join(path);
+    let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
+        return found;
+    };
+    let name = name.to_string_lossy();
+    let ask = |arguments: &[&str]| {
+        let mut command = hidden_command("git");
+        command.args(arguments).current_dir(folder);
+        if project.is_some() {
+            for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+                command.env_remove(name);
+            }
+        }
+        let output = command.output().ok()?;
+        let text = output.status.success().then_some(output.stdout)?;
+        String::from_utf8(text).ok()
+    };
+    let list = [
+        "log",
+        "--format=%H",
+        "--full-history",
+        commit,
+        "--all",
+        "--",
+        &name,
+    ];
+    for commit in ask(&list).unwrap_or_default().lines() {
+        let text = ask(&["cat-file", "blob", &format!("{commit}:./{name}")]);
+        let text = text.unwrap_or_default();
+        for (key, found) in keys.iter().zip(&mut found) {
+            if found.is_none() {
+                *found = data_in_text(&text, key);
+            }
+        }
+        if found.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    found
+}
+
+/// A list of lines or a content, up to the packet that ends it. `None` where
+/// Git has closed the pipe.
+fn read_packets(from: &mut impl Read) -> Result<Option<Vec<u8>>> {
+    let mut all = Vec::new();
+    loop {
+        let mut length = [0; 4];
+        match from.read_exact(&mut length) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && all.is_empty() => {
+                return Ok(None);
+            }
+            read => read?,
+        }
+        let length = usize::from_str_radix(std::str::from_utf8(&length)?, 16)?;
+        if length == 0 {
+            return Ok(Some(all));
+        }
+        let length = length.checked_sub(4).context("Git sent a broken packet")?;
+        let start = all.len();
+        all.resize(start + length, 0);
+        from.read_exact(&mut all[start..])?;
+    }
+}
+
+fn write_packets<'a>(
+    to: &mut impl Write,
+    packets: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<()> {
+    for packet in packets {
+        write!(to, "{:04x}", packet.len() + 4)?;
+        to.write_all(packet)?;
+    }
+    Ok(to.write_all(b"0000")?)
+}
+
+/// Answers Git's long-running filter protocol until Git is through.
+pub(crate) fn serve() -> Result<()> {
+    serve_on(
+        &mut BufReader::with_capacity(1 << 16, io::stdin().lock()),
+        &mut BufWriter::with_capacity(1 << 16, io::stdout().lock()),
+    )
+}
+
+fn serve_on(from: &mut impl Read, to: &mut impl Write) -> Result<()> {
+    let hello = read_packets(from)?.context("`rbx vcf` is started by Git; `rbx vci` sets it up")?;
+    ensure!(
+        hello.starts_with(b"git-filter-client\n")
+            && memchr::memmem::find(&hello, b"version=2\n").is_some(),
+        "Git speaks another version of the filter protocol"
+    );
+    write_packets(to, [&b"git-filter-server\n"[..], b"version=2\n"])?;
+    to.flush()?;
+    read_packets(from)?.context("Git ended before it named what it can do")?;
+    write_packets(to, [&b"capability=clean\n"[..], b"capability=smudge\n"])?;
+    to.flush()?;
+    // A comparison asks for the same file twice.
+    let mut last = None::<(String, Vec<u8>, Vec<u8>)>;
+    while let Some(request) = read_packets(from)? {
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let told = |key: &str| {
+            let mut lines = request.lines();
+            lines.find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        };
+        let content = read_packets(from)?.context("Git ended before the content of a file")?;
+        let path = told("pathname").unwrap_or_default();
+        let content = match told("command") {
+            Some("clean") => {
+                let kept = last.take();
+                let kept = kept.filter(|(at, file, _)| at == path && *file == content);
+                let (_, _, text) = last.insert(kept.unwrap_or_else(|| {
+                    let text = cleaned(content.clone(), path, Path::new("."));
+                    (path.to_string(), content, text)
+                }));
+                Cow::Borrowed(&*text)
+            }
+            Some("smudge") => {
+                let commit = told("treeish").or_else(|| told("ref")).unwrap_or("HEAD");
+                Cow::Owned(checked_out(content, path, commit))
+            }
+            other => bail!("Git asks the filter for {other:?}"),
+        };
+        write_packets(to, [&b"status=success\n"[..]])?;
+        write_packets(to, content.chunks(PACKET))?;
+        write_packets(to, [])?;
+        to.flush()?;
+    }
+    Ok(())
+}
+
+/// What Git is told of the stores of a repository, as `git config` takes it.
+pub(crate) fn settings() -> Vec<(&'static str, String)> {
+    let program = std::env::current_exe().ok().map(strip_extended_prefix);
+    let program = program.and_then(|path| path.to_str().map(str::to_string));
+    let program = program
+        .unwrap_or_else(|| "renium".to_string())
+        .replace('\\', "/");
+    // Git hands the command to a shell.
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-:+".contains(&byte);
+    let program = match program.bytes().all(plain) {
+        true => program,
+        false => format!("\"{}\"", program.replace('$', "\\$").replace('`', "\\`")),
+    };
+    vec![
+        ("filter.renium.process", format!("{program} vc-filter")),
+        ("diff.renium.textconv", format!("{program} vc-textconv")),
+        // The head of each hunk names the instance its lines belong to.
+        ("diff.renium.xfuncname", "^([^ #].*)$".to_string()),
+        (
+            "merge.renium.name",
+            "Renium settings store merge".to_string(),
+        ),
+        (
+            "merge.renium.driver",
+            format!("{program} vc-merge \"%O\" \"%A\" \"%B\" --path %P"),
+        ),
+    ]
+}
+
+/// The folder of a repository's config, which its worktrees share, and the
+/// top of the working tree `root` is in.
+fn repository(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let top = root
+        .ancestors()
+        .find(|folder| folder.join(".git").exists())?;
+    let folder = super::version_control::git_folder(root)?;
+    let folder = top.join(folder);
+    let shared = fs::read_to_string(folder.join("commondir")).ok();
+    let shared = shared.map(|shared| folder.join(shared.trim()));
+    Some((shared.unwrap_or(folder), top.to_path_buf()))
+}
+
+/// Whether the config names a filter for the stores that is still there.
+fn is_set_up(config: &str) -> bool {
+    let section = config.split("[filter \"renium\"]").nth(1);
+    let command = section.and_then(|section| {
+        let lines = section
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.starts_with('['));
+        let mut commands = lines.filter_map(|line| line.trim().strip_prefix("process = "));
+        commands.next()
+    });
+    let command = command.map(|command| command.replace(['"', '\\'], ""));
+    let program = (command.as_deref()).and_then(|command| command.strip_suffix(" vc-filter"));
+    program.is_some_and(|program| program == "renium" || Path::new(program).is_file())
+}
+
+/// Whether the attributes of the repository at `top` give the stores of the
+/// project at `root` to the filter.
+fn is_filtered(root: &Path, top: &Path) -> bool {
+    let mut folders = root
+        .ancestors()
+        .take_while(|folder| folder.starts_with(top));
+    folders.any(|folder| {
+        let text = fs::read_to_string(folder.join(".gitattributes"));
+        text.is_ok_and(|text| text.contains(FILTERED))
+    })
+}
+
+/// Whether a project begun at `root` is in a repository that says nothing of
+/// its stores yet. One that does is a team's, which changes that together with
+/// `rbx vci`.
+pub(crate) fn to_be_shown(root: &Path) -> bool {
+    let Some((_, top)) = repository(root) else {
+        return false;
+    };
+    let mut folders = root.ancestors().take_while(|at| at.starts_with(&top));
+    let named = folders.any(|folder| {
+        let text = fs::read_to_string(folder.join(".gitattributes"));
+        text.is_ok_and(|text| text.contains(".renium"))
+    });
+    // Where Git holds stores already, the team decides with `rbx vci`.
+    let held = ["ls-files", "--", "*.renium"].map(str::to_string);
+    let held = run_git_checked("git", &held, root).is_ok_and(|stores| !stores.is_empty());
+    !named && !held && other_filter("git", root).is_none()
+}
+
+/// The filter that keeps the stores of a project already, such as Git LFS.
+pub(crate) fn other_filter(git: &str, root: &Path) -> Option<String> {
+    let store = "instances/Workspace.renium";
+    let asked = ["check-attr", "-z", "filter", "--", store].map(str::to_string);
+    let told = run_git_checked(git, &asked, root).ok()?;
+    let filter = told.split('\0').nth(2)?;
+    let none = ["unspecified", "unset", "set", "", "renium"].contains(&filter);
+    (!none).then(|| filter.to_string())
+}
+
+/// The stores of the project at `root` in Git's index.
+struct Index<'a> {
+    git: &'a str,
+    top: PathBuf,
+    /// The mode, id and path of each, from the top of the working tree.
+    stores: Vec<[String; 3]>,
+}
+
+impl<'a> Index<'a> {
+    fn of(git: &'a str, root: &Path) -> Result<Self> {
+        let asked = ["ls-files", "-s", "-z", "--full-name", "--", "*.renium"];
+        let listed = run_git_bytes(git, &asked.map(str::to_string), root)?;
+        let top = ["rev-parse", "--show-toplevel"].map(str::to_string);
+        let mut stores = Vec::new();
+        for entry in listed.split(|byte| *byte == 0).filter(|it| !it.is_empty()) {
+            let entry = std::str::from_utf8(entry)?;
+            let (about, path) = entry.split_once('\t').context("Git lists no path")?;
+            // One in a conflict has other stages.
+            if let [mode, id, "0"] = about.split(' ').collect::<Vec<_>>()[..] {
+                stores.push([mode, id, path].map(str::to_string));
+            }
+        }
+        Ok(Self {
+            git,
+            top: PathBuf::from(run_git_checked(git, &top, root)?),
+            stores,
+        })
+    }
+
+    fn held(&self, id: &str) -> Result<Vec<u8>> {
+        run_git_bytes(
+            self.git,
+            &["cat-file", "blob", id].map(str::to_string),
+            &self.top,
+        )
+    }
+
+    /// Has Git hold the object `id` at a path, and read the file there again
+    /// before it calls it changed: it would go by the size alone otherwise.
+    fn set(&self, mode: &str, id: &str, path: &str) -> Result<()> {
+        let entry = format!("{mode},{id},{path}");
+        let update = ["update-index", "--cacheinfo", &entry].map(str::to_string);
+        run_git_checked(self.git, &update, &self.top)?;
+        Ok(())
+    }
+}
+
+/// Has Git hold the stores it holds as binary files as text from the next
+/// commit on, all at once and as they were committed, and tells how many
+/// those are and which are too large. What the user changed in them is left to
+/// the user.
+pub(crate) fn turn_to_text(git: &str, root: &Path) -> Result<(usize, Vec<String>)> {
+    let index = Index::of(git, root)?;
+    let mut turned = 0;
+    let mut large = Vec::new();
+    for [mode, id, path] in &index.stores {
+        let bytes = index.held(id)?;
+        if is_text_store(&bytes) {
+            continue;
+        }
+        let text = stored(bytes);
+        if !is_text_store(&text) {
+            large.push(path.clone());
+            continue;
+        }
+        let name = format!("renium-store-{}-{turned}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        fs::write(&file, text)?;
+        let write = ["hash-object", "-w", "--no-filters", "--"].map(str::to_string);
+        let write = [&write[..], &[file.to_string_lossy().into_owned()]].concat();
+        let id = run_git_checked(git, &write, &index.top);
+        let _ = fs::remove_file(&file);
+        index.set(mode, &id?, path)?;
+        turned += 1;
+    }
+    Ok((turned, large))
+}
+
+/// Has the repository `root` is in show what changes in the project's stores,
+/// and leaves its other files alone.
+pub(crate) fn show_stores(root: &Path) {
+    let attributes = root.join(".gitattributes");
+    let written = super::version_control::append_missing_lines(&attributes, None, ATTRIBUTES);
+    tell_failure(written.and_then(|_| configure("git", root)));
+}
+
+fn tell_failure(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!(
+            "[renium] Git is not set up for the stores yet, the next command tries it again: {error:#}"
+        );
+    }
+}
+
+/// Tells Git of a clone what `rbx vci` told that of the project's first one:
+/// the attributes of the stores come with the repository, the program they
+/// name does not. The stores of such a clone are still text.
+///
+/// Looked at again once the attributes or the config are others: they may come
+/// with a pull while a background process runs.
+pub(crate) fn keep_set_up(root: &Path) {
+    type Stamp = Vec<Option<(SystemTime, u64)>>;
+    static SEEN: LazyLock<Mutex<HashMap<PathBuf, Stamp>>> = LazyLock::new(Default::default);
+    let Some((shared, top)) = repository(root) else {
+        return;
+    };
+    let config = shared.join("config");
+    let folders = root.ancestors().take_while(|at| at.starts_with(&top));
+    let stamp = (folders.map(|folder| folder.join(".gitattributes")))
+        .chain([config.clone()])
+        .map(|file| {
+            let about = fs::metadata(file).ok()?;
+            Some((about.modified().ok()?, about.len()))
+        })
+        .collect::<Stamp>();
+    if SEEN.lock_recover().get(root) == Some(&stamp) {
+        return;
+    }
+    let config = fs::read_to_string(config).unwrap_or_default();
+    if is_filtered(root, &top) && !is_set_up(&config) {
+        // Somebody writes the files now: the next command does it.
+        let Ok(Some(_access)) = project_access::try_acquire(root) else {
+            return;
+        };
+        // Git is told last, so that a failure before it is made good by the
+        // next command.
+        tell_failure(write_stores(root).and_then(|()| configure("git", root)));
+    }
+    SEEN.lock_recover().insert(root.to_path_buf(), stamp);
+}
+
+pub(crate) fn configure(git: &str, root: &Path) -> Result<()> {
+    for (key, value) in settings() {
+        run_git_checked(git, &["config".to_string(), key.to_string(), value], root)?;
+    }
+    Ok(())
+}
+
+/// Writes the stores a clone without the filter holds as text in their own
+/// form, which is no change of them.
+pub(super) fn write_stores(root: &Path) -> Result<()> {
+    let index = Index::of("git", root)?;
+    for [mode, id, path] in &index.stores {
+        let file = index.top.join(path);
+        let Some(text) = fs::read(&file).ok().filter(|bytes| is_text_store(bytes)) else {
+            continue;
+        };
+        let is_held = index.held(id)? == text;
+        let store = checked_out(text, &file.to_string_lossy(), "HEAD");
+        if is_text_store(&store) {
+            continue;
+        }
+        if is_held {
+            index.set(mode, id, path)?;
+        }
+        atomic_write_file(&file, &store)?;
+    }
+    Ok(())
+}
+
+/// Writes a store that is text in its own form, where that can be read. `path`
+/// is where the project has it.
+pub(super) fn write_store(file: &Path, path: &str) -> Result<()> {
+    let Ok(bytes) = fs::read(file) else {
+        return Ok(());
+    };
+    if is_text_store(&bytes) {
+        let store = checked_out(bytes, path, "HEAD");
+        if !is_text_store(&store) {
+            atomic_write_file(file, &store)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "git_filter_tests.rs"]
+mod tests;

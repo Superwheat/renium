@@ -26,6 +26,7 @@ const messages = {
   deleteInstance: node, desyncPackageLink: node, copyInstance: node, pasteInstance: node, duplicateInstance: node,
   importModel: { ...node, modelPaths: "texts" }, exportModel: node, createLink: node, resaveLink: node,
   relinkLink: node, insertPackage: { ...node, linkId: "text", name: "text" }, breakLink: node, copyPath: node,
+  showHistory: node,
 } as const satisfies Record<string, Record<string, keyof FieldValues>>;
 
 export type ExplorerMessage = {
