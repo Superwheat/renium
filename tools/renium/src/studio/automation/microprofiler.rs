@@ -10,7 +10,11 @@ use std::collections::BTreeSet;
 mod compare;
 mod gprx;
 mod join;
+mod meaning;
+mod moment;
 mod study;
+pub(super) use meaning::find as meanings;
+pub(super) use moment::{Each, Moment, Worst};
 pub(super) use study::variant_of;
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
@@ -53,7 +57,12 @@ pub(super) struct Question<'a> {
     /// How many seconds since an event are put together.
     pub step: f64,
     pub whose: Whose,
-    pub frame: Option<u32>,
+    /// The first and the last frame that it is about.
+    pub frame: Option<(u32, u32)>,
+    pub during: Option<&'a Moment>,
+    pub each: Option<&'a Each>,
+    /// What the worst frames have the most of, with its name.
+    pub worst: Option<(&'a Worst, &'a str)>,
     pub top: usize,
     pub scope: Option<&'a str>,
     pub thread: Option<&'a str>,
@@ -69,7 +78,28 @@ pub(super) struct Question<'a> {
 impl Question<'_> {
     /// Whether the whole answer is wanted, not one scope or counter of it.
     pub fn asks_all(&self) -> bool {
-        self.frame.is_none() && self.scope.is_none() && self.counter.is_none()
+        self.frame.is_none()
+            && self.during.is_none()
+            && self.each.is_none()
+            && self.worst.is_none()
+            && self.scope.is_none()
+            && self.counter.is_none()
+    }
+
+    /// Whether it is about one frame, which is told even where a part of it lacks.
+    pub fn asks_one(&self) -> bool {
+        self.frame.is_some_and(|(from, to)| from == to)
+    }
+
+    /// Whether the frame of this number is among those it is about.
+    pub fn numbers(&self, frame: u32) -> bool {
+        self.frame
+            .is_none_or(|(from, to)| (from..=to).contains(&frame))
+    }
+
+    /// Whether what the single frames took by scope is wanted.
+    pub fn tells_frames(&self) -> bool {
+        self.each.is_some() || self.every && self.scope.is_some()
     }
 
     /// The step in which so many seconds since an event are. The last one holds
@@ -520,6 +550,14 @@ pub(super) fn validate(question: &Question) -> Result<()> {
     ensure!(
         (0.01..=60.0).contains(&question.step),
         "--step takes 0.01–60 seconds"
+    );
+    ensure!(
+        question.each.is_none() || question.worst.is_none(),
+        "--each lists the frames in turn and --worst some of them: one at a time"
+    );
+    ensure!(
+        question.counter.is_none() || question.each.is_none() && question.worst.is_none(),
+        "--each and --worst go with scopes, not with --counter"
     );
     let words = [question.scope, question.thread, question.counter];
     ensure!(

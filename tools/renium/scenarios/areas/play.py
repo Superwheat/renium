@@ -1912,7 +1912,8 @@ def heap_finds_a_leak(ctx: Context):
 
 def microprofiler_capture(ctx: Context):
     """PLAY-123: a client's recording is kept with its metadata; analyze finds a script's label with its
-    callers; two variants that take turns are compared; scene and network name what is there."""
+    callers, its time in every frame and the frames in which it ran, and opens the worst ones; two variants
+    that take turns are compared; scene and network name what is there."""
     _play(ctx)
     try:
         ctx.rbx("lc", "--detach", "label", "while true do task.wait() debug.profilebegin('reniumLabel') local t = os.clock() while os.clock() - t < 0.001 do end debug.profileend() end", "1", timeout=60)
@@ -1921,6 +1922,13 @@ def microprofiler_capture(ctx: Context):
         ctx.expect(kept.is_file() and Path(str(kept) + ".json").is_file(), f"perf --out: {str(measured.json)[:600]}")
         scopes = ctx.rbx("perf", "analyze", str(kept), "--scope", "reniumLabel", timeout=60).get("scopes") or [{}]
         ctx.expect(0.9 < (scopes[0].get("ms") or 0) < 2 and scopes[0].get("callers"), f"the label: {str(scopes)[:600]}")
+        table = ctx.rbx("perf", "analyze", str(kept), "--scope", "reniumLabel", "--each", "frame", timeout=60).get("each") or []
+        ctx.expect(len(table) > 20 and "reniumLabel" in table[0], f"every frame: {str(table)[:600]}")
+        moment = ctx.rbx("perf", "analyze", str(kept), "--during", "'reniumLabel'", timeout=60)
+        ctx.expect((moment.get("frames") or 0) > 20, f"the frames of the label: {str(moment.json)[:600]}")
+        worst = ctx.rbx("perf", "analyze", str(kept), "--worst", "game", "--top", "2", timeout=60).get("worst") or {}
+        opened = [line for line in worst.get("frames") or [] if line.startswith("frame ")]
+        ctx.expect(len(opened) == 2, f"the worst frames: {str(worst)[:600]}")
         turns = ctx.rbx("perf", "--player", "1", "--seconds", "6", "--a", "return", "--b", "return", timeout=120)
         ctx.expect("no difference that can be measured" in str(turns.get("answer")) or "this computer has no graphics card" in str(turns.get("answer")), f"A against A: {turns.json}")
         scene = ctx.rbx("perf", "scene", "--player", "1", timeout=120)

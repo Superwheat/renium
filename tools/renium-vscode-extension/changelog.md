@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **The worst frames in one call.** `rbx perf analyze FILE.gprx --worst game` ranks the frames by the game's own work, without Studio's windows and Renium, and shows for each what took longer, its scopes and its scripts. `--worst` also takes `scripts`, `gpu`, any other part of the split or the name of a scope.
+- **A scope over time.** `--scope NAME --each frame` prints what a step of the engine or a label took in every frame, `--each 0.5` in every half second, `--each 'MARK_*'` for each label a script set. With `--out` the same numbers are written as JSON. Before, this took one call per frame.
+- **One moment of a recording.** `--during boom`, `boom..+2`, `boom..boomOver` or `2..4.5` looks only at the frames from one label or time to another and says what took longer there than in the rest. `--frame` takes several, such as `84-120`.
+- **What scope names mean.** `rbx perf means updatePerform` explains them from Roblox's own list, and filtered answers of `perf analyze` explain the scopes they name.
+- **Studio's share told apart.** `perf` counts the work of Renium's plugin as `renium` instead of `scripts`, marks scopes that are Studio's, says how many frames are over budget without both, and no longer lists the draw calls of Studio's own panels among the game's.
+- **A single frame says what was unusual.** `--frame N` compares it with others from all over the recording. Before, it was compared with itself.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.
