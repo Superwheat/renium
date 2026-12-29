@@ -765,15 +765,11 @@ impl State {
         project: &Path,
         root: &Path,
     ) -> Option<StudioReopenTarget> {
-        if let Some(target) = self
-            .studio_reopen_targets
-            .lock_recover()
-            .get(project.to_string_lossy().as_ref())
-            .cloned()
-        {
-            return Some(target);
-        }
-        studio_target_for_root(root)
+        // `rbx so` writes the file alone, so what this process remembers can be older.
+        studio_target_for_root(root).or_else(|| {
+            let remembered = self.studio_reopen_targets.lock_recover();
+            remembered.get(project.to_string_lossy().as_ref()).cloned()
+        })
     }
 
     pub fn recent_studio_launch(
