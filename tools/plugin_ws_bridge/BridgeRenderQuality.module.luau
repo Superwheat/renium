@@ -43,12 +43,10 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	-- goes on with that, so this one is there only while a frame is drawn, and
 	-- every frame after it is drawn at 0.
 	local function lend(service, level)
-		if level ~= 0 then
-			mark.write(true)
-		end
+		mark.write(true)
 		if lent then
 			lent.level = level
-		elseif level ~= 0 then
+		else
 			local own = { level = level }
 			own.before = frames.before:Connect(function()
 				service.QualityLevel = levelsByValue[own.level]
@@ -169,10 +167,16 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	end
 
 	-- Studio can bring back a level of its own as it opens its bar of devices,
-	-- levels and network. Has that end with the bar where the level is automatic.
+	-- levels and network. Has that end with the bar where the level is automatic,
+	-- and until then draws a test as before.
 	function api.expect()
-		local levels = read(getSettings())
-		if levels.play == 0 and (levels.game or 0) == 0 then
+		local service = getSettings()
+		local levels = read(service)
+		if levels.play ~= 0 or (levels.game or 0) ~= 0 then
+			return
+		elseif frames then
+			lend(service, 0)
+		else
 			mark.write(true)
 		end
 	end

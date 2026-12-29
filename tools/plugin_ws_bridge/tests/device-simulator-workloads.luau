@@ -668,16 +668,24 @@ do
 	begin()
 	same(renderSettings.QualityLevel.Value, 0, "the level of a frame after `rbx gfx restore`")
 	renderSettings.QualityLevel = levels[3]
+	before, begin = frames()
 	player = quality({ before = before, after = after })
 	player.handle({ action = "set", values = { play = 7 } })
 	same(renderSettings.QualityLevel.Value, 7, "a level over one that Studio keeps itself")
 	player.handle({ action = "restore" })
 	same(renderSettings.QualityLevel.Value, 3, "the level that Studio kept itself")
+	player.expect()
+	same(levelAt(begin), 3, "the level of a frame where somebody set it")
+	renderSettings.QualityLevel = levels[0]
+	player.expect()
+	renderSettings.QualityLevel = levels[8]
+	same(levelAt(begin), 0, "the level of a frame after Studio's bar brought back its own")
 
 	local function restoring()
 		return edit.api.startStopPlay({}).restoringDevice
 	end
 	device(edit, { action = "stop" })
+	player.whileDrawn({}, 3)
 	savedLevel, renderSettings.QualityLevel, renderSettings.EditQualityLevel = 2, levels[3], levels[12]
 	assert(restoring(), "Studio kept a level that a test had lent")
 	local calls = #edit.calls
