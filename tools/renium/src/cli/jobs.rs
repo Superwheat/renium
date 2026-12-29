@@ -15,7 +15,16 @@ const JOBS: &[(&str, &str)] = &[
     ("play -s", "start game"),
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
+    ("--version", "version"),
     ("play --seed", "seed"),
+    (
+        "play --with",
+        "try trial experiment temporary temporarily swap old version versions build other module without project",
+    ),
+    (
+        "play --random",
+        "random randomness seed numbers same every start deterministic reproducible",
+    ),
     ("play --saves", "datastore datastores reset fresh"),
     ("play --device", "phone tablet mobile device run start"),
     ("test --device", "phone tablet mobile device run"),
@@ -188,6 +197,10 @@ const JOBS: &[(&str, &str)] = &[
         "perf analyze --during",
         "moment between marks labels recording during span",
     ),
+    (
+        "sc --visit",
+        "room rooms several visit tour picture pictures screenshot screenshots streams random",
+    ),
     ("perf means", "mean means name names scope scopes explain"),
     (
         "perf --since",
@@ -218,7 +231,6 @@ const JOBS: &[(&str, &str)] = &[
         "terrain",
         "heightmap height map world landscape ground voxel biome cave island mountain hill river scatter hole unreachable",
     ),
-    ("--version", "version"),
 ];
 
 /// Jobs around the published game, which `rbx oc` does: what each command does
@@ -368,7 +380,7 @@ const SHARED: &str = "automatic updates start end run history property attribute
     pass product move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon every each thing model effect light lights shadow \
     asset texture mesh sounds animations loaded most remote remotes event after fires begin begins \
-    around behind below shape flicker faces z fighting wait moves moving lamp lamps everything during names \
+    around behind below shape flicker faces z fighting room rooms visit tour streams try swap other random numbers wait moves moving lamp lamps everything during names \
     happens count list class many several long keep connection connections loop minutes module without \
     another turn turns before same result answer write pass off switch luau scope single drawing";
 
