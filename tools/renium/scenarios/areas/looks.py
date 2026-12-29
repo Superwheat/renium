@@ -99,7 +99,7 @@ def moments_of_an_effect(ctx: Context):
     ctx.open_studio()
     ctx.luau(BLOCK)
     sheet = ctx.root / "moments.png"
-    run = "task.spawn(function() for i = 1, 20 do workspace.Shown.P1.Position += Vector3.new(0, 0.5, 0) task.wait() end end)"
+    run = "for i = 1, 20 do workspace.Shown.P1.Position += Vector3.new(0, 0.5, 0) task.wait() end"
     shown = ctx.rbx("sc", "--look-at", "Workspace.Shown", "--run", run, "--frames-ms", "0,100,300", "-o", str(sheet), timeout=180)
     ctx.expect(sheet.stat().st_size > 5_000, f"--frames-ms: {shown.json}")
     ctx.expect(ctx.luau("return workspace.Shown.P1.Position.Y") > 505, "the Luau ran")
@@ -134,7 +134,7 @@ def saves_of_a_test_are_a_copy(ctx: Context):
     session, --seed puts a save there first, and fresh starts over."""
     ctx.open_studio()
     game = "game:GetService('DataStoreService'):GetDataStore('Row')"
-    kept = ctx.rbx("test", "--saves", "copy", "--result", f"{game}:SetAsync('k', 41) return {game}:GetAsync('k')", "--rejoin", f"return {game}:GetAsync('k') + 1", timeout=300)
+    kept = ctx.rbx("test", "--saves", "copy", "--result", f"{game}:SetAsync('k', 41) return ({game}:GetAsync('k'))", "--rejoin", f"return {game}:GetAsync('k') + 1", timeout=300)
     ctx.expect(kept.get("result") == 41 and kept.get("rejoined") == 42, f"--rejoin: {str(kept.json)[:800]}")
     ctx.expect("Row" in str(kept.get("saves")), f"what it changed: {kept.get('saves')}")
     seeded = ctx.rbx("test", "--saves", "fresh", "--seed", 'Row/s={"Coins":7}', "--result", f"return {{ {game}:GetAsync('s').Coins, {game}:GetAsync('k') == nil }}", timeout=300)

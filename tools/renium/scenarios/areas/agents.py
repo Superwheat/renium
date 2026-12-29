@@ -188,8 +188,8 @@ def edits_go_straight_into_studio(ctx: Context):
     ctx.open_studio()
     ctx.rbx("se", "Main", 'print("main")', 'print("edited")', timeout=120)
     ctx.expect_in("edited", ctx.luau("return game.ServerScriptService.Main.Source"), "se")
-    ctx.rbx("cp", "Workspace.Props.Sign", "ReplicatedStorage.Models", "--push", timeout=120)
-    ctx.expect(ctx.luau("return game.ReplicatedStorage.Models.Sign.Value") == "hello", "cp --push")
+    ctx.rbx("cp", "Workspace.Props.Sign", "ReplicatedStorage", "--push", timeout=120)
+    ctx.expect(ctx.luau("return game.ReplicatedStorage.Sign.Value") == "hello", "cp --push")
     ctx.rbx("bem", "Workspace", "Props", "-o", "props.rbxm", timeout=60)
     ctx.rbx("bim", "ServerStorage", "--model", "props.rbxm", "--push", timeout=120)
     ctx.expect(ctx.luau("return #game.ServerStorage.Props:GetChildren()") == 3, "bim --push")
@@ -230,7 +230,7 @@ def plugins_of_studio(ctx: Context):
 
 
 def serve_while_it_runs(ctx: Context):
-    """TOOL-007: serve keeps files and Studio in sync both ways while it runs, and ending it ends that."""
+    """TOOL-007: serve keeps files and Studio in sync both ways while it runs, and Ctrl+C ends that."""
     ctx.open_studio()
     env = dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place))
     own_group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -253,12 +253,15 @@ def serve_while_it_runs(ctx: Context):
         ctx.luau("workspace.Props.Sign.Value = 'from Studio' return true")
         until(lambda: ctx.rbx("bg", "Workspace", "Props.Sign", "Value", ok=None).json == "from Studio", "Studio's edit did not reach the files")
         ctx.expect(process.poll() is None, "serve still runs")
-        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        if os.name == "nt":  # no key reaches a program that has no console
+            return
+        process.send_signal(signal.SIGINT)
         process.wait(timeout=30)
         until(lambda: ctx.rbx("lst", ok=None, timeout=60).pointer("/daemon/running") is not True, "Live Sync went on after serve ended", 30)
     finally:
         if process.poll() is None:
             process.kill()
+            ctx.rbx("lof", ok=None, timeout=60)
         log.close()
 
 
