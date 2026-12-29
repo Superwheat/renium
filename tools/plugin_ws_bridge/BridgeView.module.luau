@@ -475,7 +475,8 @@ function BridgeView.create(context)
 			RunService.Heartbeat:Wait()
 		until count >= frames or os.clock() > deadline
 		drawing:Disconnect()
-		if count < frames then
+		-- A slow computer gives the picture of what it drew by then.
+		if count < math.min(frames, 3) then
 			error("Studio draws no 3D view now: show its window, with the view as the active tab, and retry", 0)
 		end
 	end
@@ -581,8 +582,11 @@ function BridgeView.create(context)
 				table.insert(notes, `without the haze or fog of the place, which hides what is {away} studs away`)
 			end
 		end
-		if away > LOWEST_QUALITY_DRAWS then
+		if away > LOWEST_QUALITY_DRAWS and params.watch then
 			table.insert(notes, `a low render quality does not draw what is {away} studs away; \`rbx gfx max\` does`)
+		elseif away > LOWEST_QUALITY_DRAWS and not (params.size or params.level) then
+			context.enlarge(view.undo)
+			view.frames = LEVEL_FRAMES
 		end
 		local start = CFrame.lookAt(box * offset, box.Position)
 		local pivot = if shown and shown:IsA("PVInstance") and from == nil then shown:GetPivot().Position else nil

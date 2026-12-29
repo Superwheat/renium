@@ -322,9 +322,10 @@ local function leftTurned(frames, first: number, last: number, cuts): number
 	return 0
 end
 
--- When and how far a camera shakes: it turns back again and again within
--- moments, as no path and no player moves it. Tells `say` where the view does
--- not come back after it.
+-- When and how far a camera shakes: it turns back again and again on the same
+-- way within moments, as no path and no player moves it. One that a player
+-- turns around a runner shifts back where a frame has no turn. Tells `say`
+-- where the view does not come back after it.
 local function shakes(frames, say)
 	local runs, run, ways, since, cuts = {}, nil, {}, {}, {}
 	local last = nil
@@ -345,10 +346,13 @@ local function shakes(frames, say)
 			elseif step * (ways[way] or 0) < 0 then
 				if run == nil or frames[number].t - frames[run.last].t > 0.15 then
 					local early = frames[since[way]].t > frames[number].t - 0.15
-					run = { first = if early then since[way] else number - 1, backs = 0 }
+					run = { first = if early then since[way] else number - 1, backs = {} }
 					table.insert(runs, run)
 				end
-				run.backs += if run.last == number then 0 else 1
+				run.backs[way] = (run.backs[way] or 0) + 1
+				if run.backs[way] > 2 then
+					run[if way > 3 then "turns" else "shifts"] = true
+				end
 				run.last = number
 			end
 			if step * (ways[way] or 0) <= 0 then
@@ -366,7 +370,8 @@ local function shakes(frames, say)
 			studs = math.max(studs, (frame.place.Position - even.Position).Magnitude)
 			degrees = math.max(degrees, (turn(even, frame.place)))
 		end
-		if one.backs > 2 and (studs > 0.05 or degrees > 0.2) then
+		local isShake = one.turns or one.shifts and (from.scripted or (turn(from.place, to.place)) < 1)
+		if isShake and (studs > 0.05 or degrees > 0.2) then
 			table.insert(told, string.format("%.2f to %.2f s, by up to %.1f studs and %.1f degrees", from.t, to.t, studs, degrees))
 			local left = leftTurned(frames, one.first, one.last, cuts)
 			if left > 2 then

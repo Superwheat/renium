@@ -14,6 +14,7 @@
 rbx oc --help                                # the categories
 rbx oc CATEGORY --help                       # its actions, their values and filters
 rbx oc universe                              # name, playing, visits, votes
+rbx oc place update --field "description=New text"   # also displayName and serverSize; the start place's name and text are the game's
 rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 ```
 

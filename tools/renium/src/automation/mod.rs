@@ -171,6 +171,7 @@ pub struct ProtocolError {
 /// structured detail the daemon attached for the command's JSON error.
 #[derive(Debug)]
 pub struct DaemonFailure {
+    pub code: String,
     pub message: String,
     pub detail: Option<Value>,
 }
@@ -186,6 +187,7 @@ impl std::error::Error for DaemonFailure {}
 impl From<ProtocolError> for DaemonFailure {
     fn from(error: ProtocolError) -> Self {
         Self {
+            code: error.c,
             message: error.m,
             detail: error.d,
         }
@@ -663,6 +665,15 @@ impl State {
         context
     }
 
+    /// Whether every project that commands worked in is gone.
+    pub(crate) fn lost_its_projects(&self) -> bool {
+        let contexts = self.contexts.lock_recover();
+        let roots = contexts.values().map(|context| context.root.clone().into());
+        let roots = roots.collect::<Vec<PathBuf>>();
+        drop(contexts);
+        !roots.is_empty() && !roots.iter().any(|root| root.is_dir())
+    }
+
     pub fn context(&self, id: u64) -> Option<BoundContext> {
         self.contexts.lock_recover().get(&id).cloned()
     }
@@ -954,16 +965,14 @@ pub fn capabilities() -> Result<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_served_project_goes_on_beside_another_of_its_folder() {
-        let state = State::default();
-        let context = |project: &str, fingerprint: &str| BoundContext {
+    fn context_in(root: &str, project: &str, fingerprint: &str) -> BoundContext {
+        BoundContext {
             id: 0,
             initialized: true,
             project: project.to_string(),
-            root: "game".to_string(),
-            experience: "game".to_string(),
-            source: "game/src".to_string(),
+            root: root.to_string(),
+            experience: root.to_string(),
+            source: format!("{root}/src"),
             resource_lease: None,
             place_id: None,
             game_id: None,
@@ -971,7 +980,27 @@ mod tests {
             runtime_id: None,
             plugin_build: None,
             fingerprint: fingerprint.to_string(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_daemon_is_left_once_all_its_projects_are_gone() {
+        let state = State::default();
+        assert!(!state.lost_its_projects(), "it had none yet");
+        let roots = ["left-one", "left-other"].map(crate::tests::support::temp_dir);
+        for root in &roots {
+            state.insert_context(context_in(&root.to_string_lossy(), "dev", "1"));
+        }
+        std::fs::remove_dir_all(&roots[0]).unwrap();
+        assert!(!state.lost_its_projects());
+        std::fs::remove_dir_all(&roots[1]).unwrap();
+        assert!(state.lost_its_projects());
+    }
+
+    #[test]
+    fn a_served_project_goes_on_beside_another_of_its_folder() {
+        let state = State::default();
+        let context = |project: &str, fingerprint: &str| context_in("game", project, fingerprint);
         let dev = state.insert_context(context("dev", "1"));
         let main = state.insert_context(context("main", "2"));
         assert!(state.context(dev.id).is_none());
