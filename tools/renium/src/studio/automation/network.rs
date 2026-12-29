@@ -681,7 +681,9 @@ pub(crate) fn result(
     let shares = |entry: &Value| {
         entry["pid"].as_u64() == Some(u64::from(pid)) && entry["role"] == BRIDGE_ROLE_EDIT
     };
-    if limits != was || (anew && client && !clients.iter().any(shares)) {
+    let asked = limits != was || limits.is_limited();
+    let anew = anew && client && weak::was_there_before(pid) && !clients.iter().any(shares);
+    if limits != was || anew {
         if !client {
             bail!(
                 "Only a running test can have lines of limited speed: `rbx play -s -p 1 --net slow`, or `rbx net set -p 1` in one started with `-p 1 --mode play`"
@@ -700,8 +702,12 @@ pub(crate) fn result(
                     && Some(&entry["launchEditRuntimeId"]) == launch
             })
             .and_then(|entry| entry["pid"].as_u64())
-            .context("The server of this player is not connected")?;
-        weak::set(pid, server as u32, limits, anew)?;
+            .context("The server of this player is not connected");
+        let done = server.and_then(|server| weak::set(pid, server as u32, limits, anew));
+        // A player that nobody limited needs nothing of this.
+        if asked {
+            done?;
+        }
     }
     let changes = json!(request.values.lag());
     let action = match request.action.as_str() {

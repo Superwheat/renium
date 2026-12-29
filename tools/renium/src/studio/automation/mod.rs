@@ -4652,7 +4652,7 @@ fn start_play_with_retries(
         let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?;
         Ok::<_, anyhow::Error>(weak::joins(edit, in_rate))
     };
-    let _joins = rates.map(joins).transpose()?;
+    let joins = rates.map(joins).transpose()?;
     let connections = if args.restart && !args.plain {
         sessions::connections(&edit_runtime_id)
     } else {
@@ -4758,6 +4758,13 @@ fn start_play_with_retries(
         }
         if let Some(net) = args.net {
             result["net"] = json!(net);
+        }
+        let started = result["alreadyRunning"] != true && result["readyError"].is_null();
+        if let Some(problem) = (joins.as_ref())
+            .filter(|_| started)
+            .and_then(|joins| joins.problem(&result["network"]))
+        {
+            result["readyError"] = json!(problem);
         }
         return Ok(result);
     }

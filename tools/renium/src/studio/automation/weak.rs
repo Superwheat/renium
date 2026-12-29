@@ -68,6 +68,12 @@ pub(super) fn of(pid: u32) -> Weak {
     known(pid).map_or(Weak::NOT, |(weak, ..)| weak)
 }
 
+/// Whether an earlier process of Renium may have changed that player.
+pub(super) fn was_there_before(pid: u32) -> bool {
+    let started = crate::studio::diagnosis::studio_process_started_unix;
+    started(pid).is_none_or(|player| started(std::process::id()).is_none_or(|own| player <= own))
+}
+
 /// What the numbers of a player's process are to be read with.
 pub(super) fn note(pid: u32) -> Option<String> {
     let slower = of(pid).slower;
@@ -170,17 +176,33 @@ pub(super) fn seconds(pid: u32) -> Option<(Vec<u16>, f64)> {
 
 /// While it lives, a server that starts from the Edit window `edit` sends to
 /// everybody at `in_rate`, from the first packet of a join on.
-pub(super) struct Joins(Arc<AtomicBool>);
+pub(super) struct Joins {
+    ended: Arc<AtomicBool>,
+    limited: Arc<AtomicBool>,
+}
 
 impl Drop for Joins {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.ended.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Joins {
+    /// Why the players of a new test did not join over a slow line, if so.
+    pub(super) fn problem(&self, connected: &Value) -> Option<String> {
+        let mut players = connected.as_object().into_iter().flatten();
+        let failed = players.find_map(|(_, told)| told.as_str()?.strip_prefix("error: "));
+        match failed {
+            Some(error) => Some(format!("the line is not slow, only its delay, jitter and loss are there: {error}")),
+            None if self.limited.load(Ordering::Relaxed) => None,
+            None => Some("the line is slow now, but the join went at full speed: Renium could not limit the server in time".into()),
+        }
     }
 }
 
 pub(super) fn joins(edit: u32, in_rate: f64) -> Joins {
-    let ended = Arc::new(AtomicBool::new(false));
-    let over = Arc::clone(&ended);
+    let [ended, limited] = [false; 2].map(|no| Arc::new(AtomicBool::new(no)));
+    let (over, done) = (Arc::clone(&ended), Arc::clone(&limited));
     let old = test_servers(edit);
     thread::spawn(move || {
         while !over.load(Ordering::Relaxed) {
@@ -190,13 +212,14 @@ pub(super) fn joins(edit: u32, in_rate: f64) -> Joins {
                     rate: rate(in_rate),
                 };
                 if !old.contains(&server) && weaken(server, line).is_ok() {
+                    done.store(true, Ordering::Relaxed);
                     return;
                 }
             }
             thread::sleep(Duration::from_millis(100));
         }
     });
-    Joins(ended)
+    Joins { ended, limited }
 }
 
 fn test_servers(edit: u32) -> Vec<u32> {
@@ -207,4 +230,23 @@ fn test_servers(edit: u32) -> Vec<u32> {
         .map(|process| process.pid)
         .filter(|pid| of_edit.contains(pid))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_that_is_not_slow_is_told() {
+        let joins = |limited| Joins {
+            ended: Arc::default(),
+            limited: Arc::new(AtomicBool::new(limited)),
+        };
+        let slow = json!({"Player1": "slow", "Player2": "slow"});
+        assert_eq!(joins(true).problem(&slow), None);
+        assert!(joins(false).problem(&slow).unwrap().contains("the join"));
+        let failed = json!({"Player1": "slow", "Player2": "error: no helper"});
+        let told = joins(true).problem(&failed).unwrap();
+        assert!(told.contains("not slow") && told.ends_with("no helper"));
+    }
 }
