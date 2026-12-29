@@ -5,14 +5,16 @@
 //! the binary ones, so nothing Renium itself does reads or writes the text.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 
 use crate::settings::bytecode::blocks::BlockStore;
 use crate::settings::text::{
@@ -56,20 +58,76 @@ pub(crate) fn stored(bytes: Vec<u8>) -> Vec<u8> {
 /// leaves a text this program would write otherwise, and a store that nobody
 /// changed since `rbx vci` is still a binary one. Told otherwise, Git would
 /// take every such file for a change of the user, and refuse to pull.
-fn cleaned(bytes: Vec<u8>, path: &str, top: &Path) -> Vec<u8> {
-    let held = git(top, &["cat-file", "blob", &format!(":{path}")]);
+fn cleaned(bytes: Vec<u8>, path: &str, top: &Path, index: &mut HeldFiles) -> Vec<u8> {
+    let (held, text) = rayon::join(|| index.file(top, path), || stored(bytes.clone()));
     let Some(held) = held else {
-        return stored(bytes);
+        return text;
     };
     if held == bytes {
         return held;
     }
-    let text = stored(bytes.clone());
     let file = top.join(path);
     let find = |keys: &[&str]| data_in_history(keys, &file.to_string_lossy(), "HEAD");
     match held != text && is_text_store(&held) && says_the_same(&held, &bytes, &find) {
         true => held,
         false => text,
+    }
+}
+
+/// The files Git holds in the index, from one process of Git for as long as
+/// the index stays the same.
+#[derive(Default)]
+struct HeldFiles {
+    asked: Option<(Child, BufReader<ChildStdout>)>,
+    index: Option<(SystemTime, u64)>,
+}
+
+impl HeldFiles {
+    fn file(&mut self, top: &Path, path: &str) -> Option<Vec<u8>> {
+        let named = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let index = named("GIT_INDEX_FILE").or_else(|| {
+            let folder = named("GIT_DIR").or_else(|| super::version_control::git_folder(top))?;
+            Some(folder.join("index"))
+        });
+        let index = match index {
+            Some(index) => {
+                let about = fs::metadata(top.join(index)).ok()?;
+                Some((about.modified().ok()?, about.len()))
+            }
+            None => None,
+        };
+        if self.asked.is_none() || self.index != index || index.is_none() {
+            self.end();
+            let mut git = hidden_command("git");
+            let git = git.args(["cat-file", "--batch"]).current_dir(top);
+            let git = git.stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut git = git.stderr(Stdio::null()).spawn().ok()?;
+            let told = BufReader::with_capacity(1 << 16, git.stdout.take()?);
+            self.asked = Some((git, told));
+            self.index = index;
+        }
+        let (git, told) = self.asked.as_mut()?;
+        writeln!(git.stdin.as_mut()?, ":{path}").ok()?;
+        let mut head = String::new();
+        told.read_line(&mut head).ok()?;
+        let length = head.trim_end().split_once(" blob ")?.1.parse().ok()?;
+        let mut file = vec![0; length];
+        told.read_exact(&mut file).ok()?;
+        told.read_exact(&mut [0]).ok()?;
+        Some(file)
+    }
+
+    fn end(&mut self) {
+        if let Some((mut git, _)) = self.asked.take() {
+            drop(git.stdin.take());
+            let _ = git.wait();
+        }
+    }
+}
+
+impl Drop for HeldFiles {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -94,9 +152,21 @@ fn checked_out(bytes: Vec<u8>, path: &str, commit: &str) -> Vec<u8> {
     })
 }
 
-fn git(folder: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
-    let arguments = arguments.iter().map(|&text| text.to_string());
-    run_git_bytes("git", &arguments.collect::<Vec<_>>(), folder).ok()
+/// Runs a command of Git that reads `input` and says nothing but what went
+/// wrong.
+pub(crate) fn feed(command: &mut Command, input: &[u8]) -> Result<()> {
+    let command = command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().context("Could not run git")?;
+    // Where Git ends early, its own words say why.
+    let _ = child.stdin.take().map(|mut to| to.write_all(input));
+    ended(child.wait_with_output())
+}
+
+pub(crate) fn ended(output: io::Result<Output>) -> Result<()> {
+    let output = output.context("Could not run git")?;
+    let told = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{}", told.trim());
+    Ok(())
 }
 
 /// The payloads that a text at `path` names and lost, from the commits before
@@ -201,6 +271,7 @@ fn serve_on(from: &mut impl Read, to: &mut impl Write) -> Result<()> {
     to.flush()?;
     // A comparison asks for the same file twice.
     let mut last = None::<(String, Vec<u8>, Vec<u8>)>;
+    let mut index = HeldFiles::default();
     while let Some(request) = read_packets(from)? {
         let request = String::from_utf8_lossy(&request).into_owned();
         let told = |key: &str| {
@@ -214,7 +285,7 @@ fn serve_on(from: &mut impl Read, to: &mut impl Write) -> Result<()> {
                 let kept = last.take();
                 let kept = kept.filter(|(at, file, _)| at == path && *file == content);
                 let (_, _, text) = last.insert(kept.unwrap_or_else(|| {
-                    let text = cleaned(content.clone(), path, Path::new("."));
+                    let text = cleaned(content.clone(), path, Path::new("."), &mut index);
                     (path.to_string(), content, text)
                 }));
                 Cow::Borrowed(&*text)
@@ -293,7 +364,7 @@ fn is_set_up(config: &str) -> bool {
 
 /// Whether the attributes of the repository at `top` give the stores of the
 /// project at `root` to the filter.
-fn is_filtered(root: &Path, top: &Path) -> bool {
+pub(crate) fn is_filtered(root: &Path, top: &Path) -> bool {
     let mut folders = root
         .ancestors()
         .take_while(|folder| folder.starts_with(top));
@@ -368,13 +439,27 @@ impl<'a> Index<'a> {
         )
     }
 
-    /// Has Git hold the object `id` at a path, and read the file there again
-    /// before it calls it changed: it would go by the size alone otherwise.
-    fn set(&self, mode: &str, id: &str, path: &str) -> Result<()> {
-        let entry = format!("{mode},{id},{path}");
-        let update = ["update-index", "--cacheinfo", &entry].map(str::to_string);
-        run_git_checked(self.git, &update, &self.top)?;
-        Ok(())
+    /// The paths whose files say something else than Git holds there.
+    fn changed(&self) -> Result<HashSet<String>> {
+        let asked = "-c diff.relative=false diff --no-ext-diff --name-only -z -- :/*.renium";
+        let asked = asked.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let listed = String::from_utf8(run_git_bytes(self.git, &asked, &self.top)?)?;
+        Ok(listed.split_terminator('\0').map(str::to_string).collect())
+    }
+
+    /// Has Git hold the object `id` at each path, and read the file there
+    /// again before it calls it changed: it would go by the size alone
+    /// otherwise.
+    fn set(&self, entries: &[[&str; 3]]) -> Result<()> {
+        let lines = entries
+            .iter()
+            .map(|[mode, id, path]| format!("{mode} {id}\t{path}\0"));
+        let mut update = hidden_command(self.git);
+        update.args(["update-index", "-z", "--index-info"]);
+        feed(
+            update.current_dir(&self.top),
+            lines.collect::<String>().as_bytes(),
+        )
     }
 }
 
@@ -384,29 +469,38 @@ impl<'a> Index<'a> {
 /// the user.
 pub(crate) fn turn_to_text(git: &str, root: &Path) -> Result<(usize, Vec<String>)> {
     let index = Index::of(git, root)?;
-    let mut turned = 0;
-    let mut large = Vec::new();
-    for [mode, id, path] in &index.stores {
+    // The id of each new text, or none for a store that is too large.
+    let turn = |(at, [_, id, _]): (usize, &[String; 3])| -> Result<Option<Option<String>>> {
         let bytes = index.held(id)?;
         if is_text_store(&bytes) {
-            continue;
+            return Ok(None);
         }
         let text = stored(bytes);
         if !is_text_store(&text) {
-            large.push(path.clone());
-            continue;
+            return Ok(Some(None));
         }
-        let name = format!("renium-store-{}-{turned}", std::process::id());
+        let name = format!("renium-store-{}-{at}", std::process::id());
         let file = std::env::temp_dir().join(name);
         fs::write(&file, text)?;
         let write = ["hash-object", "-w", "--no-filters", "--"].map(str::to_string);
         let write = [&write[..], &[file.to_string_lossy().into_owned()]].concat();
         let id = run_git_checked(git, &write, &index.top);
         let _ = fs::remove_file(&file);
-        index.set(mode, &id?, path)?;
-        turned += 1;
+        Ok(Some(Some(id?)))
+    };
+    let ids = index.stores.par_iter().enumerate().map(turn);
+    let ids = ids.collect::<Result<Vec<_>>>()?;
+    let mut turned = Vec::new();
+    let mut large = Vec::new();
+    for ([mode, _, path], id) in index.stores.iter().zip(&ids) {
+        match id {
+            Some(Some(id)) => turned.push([mode, id, path].map(String::as_str)),
+            Some(None) => large.push(path.clone()),
+            None => {}
+        }
     }
-    Ok((turned, large))
+    index.set(&turned)?;
+    Ok((turned.len(), large))
 }
 
 /// Has the repository `root` is in show what changes in the project's stores,
@@ -473,22 +567,22 @@ pub(crate) fn configure(git: &str, root: &Path) -> Result<()> {
 /// form, which is no change of them.
 pub(super) fn write_stores(root: &Path) -> Result<()> {
     let index = Index::of("git", root)?;
-    for [mode, id, path] in &index.stores {
-        let file = index.top.join(path);
-        let Some(text) = fs::read(&file).ok().filter(|bytes| is_text_store(bytes)) else {
-            continue;
-        };
-        let is_held = index.held(id)? == text;
+    let stores = index.stores.par_iter().filter_map(|entry| {
+        let file = index.top.join(&entry[2]);
+        let text = fs::read(&file).ok().filter(|bytes| is_text_store(bytes))?;
         let store = checked_out(text, &file.to_string_lossy(), "HEAD");
-        if is_text_store(&store) {
-            continue;
-        }
-        if is_held {
-            index.set(mode, id, path)?;
-        }
-        atomic_write_file(&file, &store)?;
+        (!is_text_store(&store)).then(|| (entry.each_ref().map(String::as_str), file, store))
+    });
+    let stores = stores.collect::<Vec<_>>();
+    if stores.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let changed = index.changed()?;
+    let held = stores.iter().map(|(entry, ..)| *entry);
+    let held = held.filter(|[.., path]| !changed.contains(*path));
+    index.set(&held.collect::<Vec<_>>())?;
+    let write = |(_, file, store): &(_, PathBuf, Vec<u8>)| atomic_write_file(file, store);
+    stores.par_iter().try_for_each(write)
 }
 
 /// Writes a store that is text in its own form, where that can be read. `path`

@@ -2954,6 +2954,11 @@ pub(crate) struct Repository {
     inside: String,
 }
 
+/// Whether a file is a store as text.
+fn is_text(file: &Path) -> bool {
+    fs::read(file).is_ok_and(|bytes| crate::settings::text::is_text_store(&bytes))
+}
+
 const HOLDS_NO_PROJECT: &str = "does not hold this project";
 /// The project file of an empty project, told from every written one by its
 /// comment.
@@ -2976,31 +2981,74 @@ impl Repository {
     pub(crate) fn checkout(&self, commit: &str, folder: &Path) -> Result<()> {
         let index = folder.join(".renium").join("index");
         fs::create_dir_all(index.with_file_name(""))?;
-        let git = |arguments: &[&str]| -> Result<()> {
-            let output = hidden_command("git")
+        let project = self.top.join(&self.inside);
+        let git = |arguments: &[&str]| {
+            let mut command = hidden_command("git");
+            command
                 .args(arguments)
                 .current_dir(&self.top)
                 .env("GIT_INDEX_FILE", &index)
-                .env(git_filter::PROJECT_FOLDER, self.top.join(&self.inside))
-                .output()
-                .context("Could not run git")?;
-            if !output.status.success() {
-                bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-            }
-            Ok(())
+                .env(git_filter::PROJECT_FOLDER, &project);
+            git_filter::ended(command.output())
         };
         let tree = format!("{commit}:{}", self.inside);
         let to = format!("--work-tree={}", folder.display());
+        // The first time Git writes the stores as their texts.
+        let raw = !index.exists() && git_filter::is_filtered(&project, &self.top);
+        let filter = match raw {
+            true => &["-c", "filter.renium.process="][..],
+            false => &[],
+        };
         let whole = ["-c", "core.sparseCheckout=false", "read-tree"];
-        let written = git(&[&[to.as_str()], &whole[..], &["--reset", "-u", &tree]].concat());
+        let whole = [&[&*to], filter, &whole, &["--reset", "-u", &tree]].concat();
+        let (written, changed) = rayon::join(
+            || git(&whole),
+            || raw.then(|| self.changed_stores(commit)).flatten(),
+        );
         if written.is_err() {
             git(&["rev-parse", "--verify", &tree])
                 .with_context(|| format!("{commit} {HOLDS_NO_PROJECT}"))?;
         }
-        written
+        written?;
+        match raw {
+            true => self.write_stores(folder, changed.as_ref()),
+            false => Ok(()),
+        }
     }
 
-    /// The same for a comparison, where a commit from before the project
+    /// The stores that differ between a commit and the working tree.
+    fn changed_stores(&self, commit: &str) -> Option<HashSet<String>> {
+        let asked = ["diff-index", "--name-only", "--relative", "-z", commit];
+        let asked = [&asked[..], &["--", "*.renium"]].concat();
+        let asked = asked.into_iter().map(str::to_string).collect::<Vec<_>>();
+        let listed = run_git_bytes("git", &asked, &self.top.join(&self.inside)).ok()?;
+        let listed = String::from_utf8(listed).ok()?;
+        let stores = listed.split_terminator('\0').map(str::to_string);
+        Some(stores.collect())
+    }
+
+    /// Gives the stores Git wrote as texts to `folder` their own form. Those
+    /// that did not change stand in the working tree in it.
+    fn write_stores(&self, folder: &Path, changed: Option<&HashSet<String>>) -> Result<()> {
+        let files = walkdir::WalkDir::new(folder).into_iter().flatten();
+        let stores = files.filter(|file| file.path().extension() == Some("renium".as_ref()));
+        stores.par_bridge().try_for_each(|store| {
+            let store = store.path();
+            if !is_text(store) {
+                return Ok(());
+            }
+            let inside = store.strip_prefix(folder)?;
+            let own = self.top.join(&self.inside).join(inside);
+            let name = inside.to_string_lossy().replace('\\', "/");
+            let same = changed.is_some_and(|changed| !changed.contains(&name));
+            if same && fs::copy(&own, store).is_ok() {
+                return Ok(());
+            }
+            git_filter::write_store(store, &own.to_string_lossy())
+        })
+    }
+
+    /// `checkout` for a comparison, where a commit from before the project
     /// began, such as that of a README, stands for an empty project.
     pub(crate) fn checkout_or_empty(&self, commit: &str, folder: &Path) -> Result<()> {
         let file = folder.join(PROJECT_FILE_NAME);
@@ -3199,8 +3247,6 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
         .unwrap_or_else(|| ours.display().to_string());
     // Git keeps what its merge driver writes as it is, and holds the stores
     // of a project as text.
-    let is_text =
-        |side: &Path| fs::read(side).is_ok_and(|side| crate::settings::text::is_text_store(&side));
     let as_text = args.output.is_none() && [&ours, &theirs].iter().any(|side| is_text(side));
     if let Some(path) = args.path.as_ref().filter(|_| from_git) {
         for side in [&base, &ours, &theirs] {
