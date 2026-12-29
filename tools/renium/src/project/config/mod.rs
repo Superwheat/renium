@@ -61,16 +61,17 @@ pub(crate) use parts::{
     note_some_services, only_gives_values, project_part, remembered_files, services_given_values,
     syncs_parts, without_values, write_project_parts,
 };
+#[cfg(test)]
+pub(crate) use write_back::composed_services;
 pub(crate) use write_back::{
-    Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade,
-    services_to_send, unheld_note,
+    Unheld, UnheldKind, absent_folders, files_of, retain_unmade, services_to_send, unheld_note,
 };
 
 pub(crate) use projection::{
-    OwnFiles, ToldPlace, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
-    own_files, plain_stamps_below, projection_source_owner_paths, rewrite_staged_stores,
-    services_of_source, services_of_sources, stage_pushed, stage_some, stage_to_build,
-    stage_to_read,
+    OwnFiles, PlainStamps, ToldPlace, files_of_service, goes_by_its_name, maps_into_service,
+    metadata_files_in, own_files, plain_stamps_below, projection_source_owner_paths,
+    rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed, stage_some,
+    stage_to_build, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,

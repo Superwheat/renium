@@ -1503,10 +1503,13 @@ pub(super) fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> 
     found
 }
 
+/// Files with their lengths and times, and folders without.
+pub(crate) type PlainStamps = Vec<(PathBuf, Option<(u64, SystemTime)>)>;
+
 /// The files at and below `root` with their lengths and times, and the folders
 /// without, but for the private folders of git and Renium. None where a link
 /// stands there, or something that cannot be read.
-pub(crate) fn plain_stamps_below(root: &Path) -> Option<Vec<(PathBuf, Option<(u64, SystemTime)>)>> {
+pub(crate) fn plain_stamps_below(root: &Path) -> Option<PlainStamps> {
     let stamp = |metadata: &fs::Metadata| -> Option<Option<(u64, SystemTime)>> {
         match (metadata.is_dir(), metadata.is_file()) {
             (true, _) => Some(None),

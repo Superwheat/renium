@@ -603,15 +603,8 @@ impl ExportProjectStage {
         let tree_file = tree_file
             .as_deref()
             .and_then(|file| file.strip_prefix(project_root).ok());
-        let is_current = is_left
-            && match bring_up_to_date((project_root, &staged_root), &clone_paths, tree_file)? {
-                true => true,
-                false => {
-                    fs::remove_dir_all(&staged_root)?;
-                    fs::create_dir_all(&staged_root)?;
-                    false
-                }
-            };
+        let is_current =
+            is_left && stands_again((project_root, &staged_root), &clone_paths, tree_file)?;
         let copied = if is_current { &[][..] } else { &clone_paths };
         for relative in copied {
             let source = project_root.join(relative);
@@ -2634,7 +2627,7 @@ fn bring_up_to_date(
     }) {
         return Ok(false);
     }
-    let relative = |root: &Path, found: Vec<(PathBuf, Option<(u64, SystemTime)>)>| {
+    let relative = |root: &Path, found: config::PlainStamps| {
         let found = found.into_iter();
         let found = found.map(|(path, stamp)| Ok((path.strip_prefix(root)?.to_path_buf(), stamp)));
         found.collect::<Result<BTreeMap<_, _>>>()
@@ -2691,6 +2684,20 @@ fn bring_up_to_date(
         copy_isolated_file(&project_root.join(path), &staged_root.join(path))
     })?;
     Ok(true)
+}
+
+/// `bring_up_to_date`, or an empty stage where that cannot be.
+fn stands_again(
+    (project_root, staged_root): (&Path, &Path),
+    paths: &[PathBuf],
+    tree_file: Option<&Path>,
+) -> Result<bool> {
+    let is_current = bring_up_to_date((project_root, staged_root), paths, tree_file)?;
+    if !is_current {
+        fs::remove_dir_all(staged_root)?;
+        fs::create_dir_all(staged_root)?;
+    }
+    Ok(is_current)
 }
 
 fn project_path_is_nested(path: &Path) -> bool {

@@ -9,6 +9,7 @@
 
 ### Bug fixes
 
+- **A project file that is just being saved.** When `rbx serve` or Live Sync read a project file while the editor was still writing it, syncing paused for about 2.6 seconds, now and then. It now waits the few milliseconds the save takes. If the file really cannot be read, `rbx serve` says so and names the mistake; before, it said `Waiting for Studio`.
 - **No error in folders without a Renium project.** With the VS Code extension installed, opening any other folder showed `Failed to refresh Explorer. No Renium project in ...`. Now only the Renium Explorer says that there is no project yet, and how to make one.
 - **Live Sync from a new folder in VS Code.** When Renium could not open the project, for example because another Renium held its port, the extension gave up after 2 seconds with `Renium could not bind this project.` It now waits for the answer and shows the reason. After `Not now`, starting Live Sync again asks again whether to make a project, and without an open Studio the message says what to do.
 - **Installing without an editor, or with a broken one.** The macOS and Linux installers now offer to leave the editor extension out. An editor that does not start or is too old for the extension is skipped with a warning, where it used to end the whole installation.
