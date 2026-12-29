@@ -462,6 +462,11 @@ impl Manager {
                 TransitionPhase::CleanupPending | TransitionPhase::Off
             )
         {
+            let off = matches!(inner.state.desired, DesiredProfile::Off)
+                && matches!(inner.state.phase, TransitionPhase::Off);
+            if off && inner.state.enrollments.is_empty() {
+                return Ok(());
+            }
             return self.turn_off(&mut inner.state);
         }
         if matches!(inner.state.desired, DesiredProfile::Builtin { .. })

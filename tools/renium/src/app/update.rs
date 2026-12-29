@@ -538,6 +538,25 @@ fn normalized_start_identity(text: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Refuses what must not begin while an install, update or uninstall runs that
+/// this process is no part of.
+pub(crate) fn refuse_during_install() -> Result<()> {
+    let ours = env::var("RENIUM_LIFECYCLE_LOCK_TOKEN").ok();
+    if install_runs(&lifecycle_lock_dir()?, ours.as_deref()) {
+        bail!("Another Renium install, update, or uninstall is running");
+    }
+    validate_update_helper_reservation_for_current_process()
+}
+
+fn install_runs(root: &Path, ours: Option<&str>) -> bool {
+    fs::read_to_string(root.join("lifecycle.lock")).is_ok_and(|holder| {
+        ours.map(str::trim) != Some(holder.trim())
+            && parse_lifecycle_lock_owner(&holder)
+                .is_some_and(|owner| lifecycle_lock_owner_is_alive(&owner))
+    })
+}
+
+/// Held by an install, update or uninstall: no daemon starts meanwhile.
 pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
     let root = lifecycle_lock_dir()?;
     fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
@@ -594,6 +613,7 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                     owned: true,
                 };
                 validate_update_helper_reservation_for_current_process()?;
+                crate::daemon::wait_for_starting_daemons();
                 return Ok(lifecycle_lock);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -3996,6 +4016,24 @@ mod result_tests {
         let foreign = root.join("foreign.exe");
         fs::write(&foreign, b"other").unwrap();
         assert!(pending_update_result(&primary, &foreign, &temp, Some(&reservation)).is_none());
+    }
+
+    #[test]
+    fn a_daemon_starts_beside_no_install_but_its_own() {
+        let root = crate::tests::support::temp_dir("lifecycle-lock");
+        assert!(!install_runs(&root, None));
+        let own = std::process::id();
+        let holder = |start: &str| format!("{own}\t{start}\t1");
+        let install = holder(&process_start_identity(own).unwrap());
+        for (held, ours, runs) in [
+            (&install, None, true),
+            (&install, Some("7\tx\t1"), true),
+            (&install, Some(install.as_str()), false),
+            (&holder("ended"), None, false),
+        ] {
+            fs::write(root.join("lifecycle.lock"), held).unwrap();
+            assert_eq!(install_runs(&root, ours), runs, "{held} {ours:?}");
+        }
     }
 
     #[test]

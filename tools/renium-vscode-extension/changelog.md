@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+
 ## 0.7.9 - 2026-12-29
 
 This release lets Renium work natively inside Rojo projects without replacing them (and even stand in for `rojo` in Rokit, Aftman, or Foreman), keeps the whole place as readable text in Git and on GitHub pull requests, adds Studio plugin automation (`rbx sp`), Apple Silicon `--saves copy`, and macOS packages, reports every test error and audible sound fault automatically, and delivers large speedups across pulls, pushes, mapped folders, and multi-agent setups.

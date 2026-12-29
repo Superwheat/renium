@@ -4210,6 +4210,7 @@ fn terminate_recorded_daemon(pid: u32) -> Result<()> {
 }
 
 fn stop_all_daemons(force: bool) -> Result<()> {
+    crate::daemon::wait_for_starting_daemons();
     let stopped = stop_all_daemons_internal(force)?;
     crate::emit_global_output(
         &json!({ "ok": true, "stopped": stopped }),
