@@ -63,6 +63,8 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | TOOL-010 | measuring | `perf --variant` twice, `perf --repeat` | variants by name over several turns; what every run left |
 | TOOL-011 | ways | `go` in Edit past a gate, `--at`, `go --through` in Play | the gate named; the finish reached; the gate as before |
 | TOOL-012 | terrain | a world file with props, `terrain --push` | ground and props in Studio |
+| TOOL-013 | turns | `turn NAME MINUTES WHY` by three agents, a command without a turn, `turn`, `-x`, `turn … -- COMMAND` | the order of asking; whose turn it is and why; files stay readable; free at the end |
+| TOOL-014 | checks that stay true | a number that is never the same; another base value; a function renamed or called with too few arguments | a range, then a failure; `brokenChecks` in `ck`, `ck --types`, `se` and `ps`; found by `sg` |
 
 ## E. Pictures and films (areas/looks.py)
 
@@ -74,6 +76,8 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | LOOK-004 | closed windows | `sc --preview --preview-set`, a wrong path | a picture; the screen still closed with its own text |
 | LOOK-005 | moments | `sc --run --frames-ms` | one picture; the Luau ran |
 | LOOK-006 | films from an event on | `rs --when`, `re`, `rf A B --at-ms`, a condition that never holds | two seconds from the event on; both side by side; the last one told |
+| LOOK-007 | every side | `sc --look-at FOLDER --around` with a good thing, two faces in one plane, a loose part and a MeshPart without a mesh | one picture; the two faults by name, nothing of the good thing |
+| LOOK-008 | places of a running game | `sc -p 1 --visit` with an attribute, a tag and a path that is not there; `go tag:Shop --tp` | both places in one picture; the third in `missing`; the player where it was before; at the shop after `go` |
 
 ## F. Tests and what is read from them (areas/sessions.py)
 

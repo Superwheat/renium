@@ -727,6 +727,20 @@ def clients_via_l_and_lc(ctx: Context):
         _stop(ctx)
 
 
+def client_sees_what_the_server_changed(ctx: Context):
+    """PLAY-138: lc right after l --server sees the values and instances which that made, every time."""
+    ctx.open_studio()
+    _play(ctx)
+    try:
+        for turn in range(12):
+            made = f"workspace:SetAttribute('Turn', {turn}) local f = Instance.new('Folder') f.Name = 'Made{turn}' f.Parent = workspace return true"
+            ctx.rbx("l", "--server", made, timeout=60)
+            seen = ctx.rbx("lc", f"return workspace:GetAttribute('Turn'), workspace:FindFirstChild('Made{turn}') ~= nil", "1", timeout=60)
+            ctx.expect(seen.get("results") == [turn, True], f"turn {turn}: {seen.json}")
+    finally:
+        _stop(ctx)
+
+
 def lc_argument_mistakes(ctx: Context):
     """PLAY-043: lc argument order, extra arguments, --collect with code and l --edit -c are refused."""
     _play(ctx, "-p", "2")
@@ -1986,6 +2000,26 @@ def microprofiler_capture(ctx: Context):
         _stop(ctx)
 
 
+def scene_thing_by_thing(ctx: Context):
+    """PLAY-137: perf scene --all lists every single thing of a client's view and keeps the list in a file, which
+    --resume goes on with; --top shortens the answer alone."""
+    _play(ctx)
+    try:
+        ctx.rbx("l", "--server", "for i = 1, 6 do local p = Instance.new('Part') p.Name = 'Thing' .. i p.Anchored = true p.Position = Vector3.new(i * 5, 8, 0) p.Parent = workspace end return true", timeout=60)
+        kept = ctx.root / "all.json"
+        first = ctx.rbx("perf", "scene", "--player", "1", "--all", "--seconds", "6", "--top", "2", "--out", str(kept), timeout=180)
+        ctx.expect(kept.is_file(), f"perf scene --all: {str(first.json)[:800]}")
+        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--top", "100", timeout=300)
+        saved = kept.read_text(encoding="utf-8")
+        names = [thing.get("name") for thing in json.loads(saved)["things"]]
+        ctx.expect("Workspace.Thing*" in names and "Workspace.Props" in names, f"every thing in the file, those alike as one: {names}")
+        ctx.expect("--resume" not in str(again.pointer("/drawing/measured")), f"--resume finishes the list: {again.pointer('/drawing/measured')}")
+        server = ctx.rbx("perf", "scene", "--all", "--server", timeout=60)
+        ctx.expect(server.get("physics") and not server.get("drawing"), f"the server has physics alone: {str(server.json)[:400]}")
+    finally:
+        _stop(ctx)
+
+
 def performance_profile(ctx: Context):
     """PLAY-124: pf ls lists tiers; pf use applies a profile to the Studio pid and again after a save and
     reopen; pf off clears it."""
@@ -2293,4 +2327,6 @@ SCENARIOS = [
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
     Scenario("PLAY-135", "walk past doors and people", "small", walk_past_doors_and_people),
+    Scenario("PLAY-138", "client sees what the server changed", "small", client_sees_what_the_server_changed),
+    Scenario("PLAY-137", "scene thing by thing", "small", scene_thing_by_thing, exclusive=True),
 ]
