@@ -3519,6 +3519,67 @@ fn what_studio_moved_into_a_folder_the_files_removed_stays_until_it_is_decided()
     Ok(())
 }
 
+/// As Git has it that goes back to where a script was new, without a sync yet.
+#[test]
+fn an_older_script_that_studio_renamed_since_stays_in_the_files() -> Result<()> {
+    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
+    for by_store in [false, true] {
+        for older in [false, true] {
+            for change in ["name", "source", "parent"] {
+                for command in ["pl", "pl ReplicatedStorage", "ps", "lon"] {
+                    cases.push((by_store, older, change, command));
+                }
+            }
+        }
+    }
+    for case in cases {
+        let (by_store, older, change, command) = case;
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("box", "Box", "Folder", "root")])?;
+        let [store, scripts] = day.scopes["ReplicatedStorage"].clone();
+        let (store, script) = (
+            day.root.join(store),
+            day.root.join(scripts).join("Tool.luau"),
+        );
+        let before = fs::read(&store)?;
+        fs::write(&script, "return 'one'\n")?;
+        day.run("ps")?;
+        day.run("pl")?;
+        if older {
+            fs::write(&script, "return 'two'\n")?;
+            day.run("ps")?;
+        }
+        let mut studio = day.studio.borrow_mut();
+        let tool = studio.nodes.values_mut().find(|node| node.name == "Tool");
+        let tool = tool.context("the script is not in Studio")?;
+        match change {
+            "name" => tool.name = "Named".into(),
+            "source" => tool.source = Some("return 'studio'\n".into()),
+            _ => tool.parent = Some("box".into()),
+        }
+        drop(studio);
+        fs::write(&script, "return 'one'\n")?;
+        if !by_store {
+            fs::write(&store, before)?;
+        }
+        let mut answers = Vec::new();
+        match command {
+            "lon" => day.start_deciding(ConflictSide::Studio)?,
+            _ => answers.push(day.run(command)?),
+        }
+        let files = day.scripts()?;
+        let studio = day.studio.borrow();
+        let there = studio.nodes.values().any(|node| node.source.is_some());
+        if files.is_empty() || !there {
+            wrong.push(format!("{case:?}: {files:?} {there} {answers:?}"));
+        }
+    }
+    let all = wrong.len();
+    assert!(wrong.is_empty(), "{all}: {}", wrong.join("\n"));
+    Ok(())
+}
+
 /// As Git does that brings the old place of a folder back beside the new one,
 /// or as somebody does who makes another folder of that name there.
 #[test]

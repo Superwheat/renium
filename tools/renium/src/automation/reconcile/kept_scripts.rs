@@ -132,6 +132,38 @@ pub(super) fn with_synced_scripts(sides: &SnapshotSides<'_>) -> Result<Option<Pr
     with_kept_scripts(last, &prepared, &is_gone)
 }
 
+/// The files with the scripts in their stores that the last sync had, whose
+/// files are there still and that a merge has `dropped`: Studio has them
+/// elsewhere, or no more. `None` where the stores have them all.
+pub(super) fn with_moved_scripts(
+    sides: &SnapshotSides<'_>,
+    dropped: &HashSet<&PathBuf>,
+) -> Result<Option<ProjectSnapshot>> {
+    let Some(last) = sides.baseline else {
+        return Ok(None);
+    };
+    let files = sides.editor;
+    let is_dropped = |path: &Path| dropped.contains(&path.to_path_buf());
+    let mut prepared = HashMap::new();
+    for (store, held) in last.entries.iter().filter(|(path, _)| is_store_path(path)) {
+        let of_it = std::slice::from_ref(store);
+        let mut dropped = gone_with_stores(of_it, dropped.iter().copied(), &|_| false).peekable();
+        let now = files.entries.get(store);
+        if dropped.peek().is_none() || now.is_none_or(|now| now == held) {
+            continue;
+        }
+        let named = script_paths_by_settings_id(&files.entries, store)?;
+        let named = named.values().collect::<HashSet<_>>();
+        if dropped.all(|path| named.contains(path)) {
+            continue;
+        }
+        let (previous, current) = (settings_document(Some(held))?, settings_document(now)?);
+        let change = PreparedEditorSettingsChange { previous, current };
+        prepared.insert(store.clone(), change);
+    }
+    with_kept_scripts(files, &prepared, &is_dropped)
+}
+
 /// Adds the instance `from` has at `row`, below what holds it there.
 pub(super) fn give_instance(
     store: &mut SettingsBytecode,
