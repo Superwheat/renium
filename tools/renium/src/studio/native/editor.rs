@@ -3978,13 +3978,15 @@ fn editor_binary_export_parts_once<'a>(
                                             Some(serialization_complete_signal),
                                         )?;
                                         one_chunk &= bytes.len() <= NATIVE_BINARY_CHUNK_BYTES;
-                                        decoding.push(reference_scope.spawn(move || {
-                                            decode_native_service_dom(
-                                                &bytes,
-                                                &piece,
-                                                Arc::clone(native_decode_filter),
-                                            )
-                                        }));
+                                        decoding.push(reference_scope.spawn(for_request(
+                                            move || {
+                                                decode_native_service_dom(
+                                                    &bytes,
+                                                    &piece,
+                                                    Arc::clone(native_decode_filter),
+                                                )
+                                            },
+                                        )));
                                     }
                                     let parts = decoding
                                         .into_iter()

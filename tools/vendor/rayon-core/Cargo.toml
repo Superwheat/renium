@@ -1,0 +1,14 @@
+[package]
+name = "rayon-core"
+# Above every release of it, so that rayon takes this one.
+version = "1.99.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+web_spin_lock = ["real/web_spin_lock"]
+
+[dependencies]
+# From its repository, because Cargo takes only one 1.x from crates.io.
+real = { package = "rayon-core", git = "https://github.com/rayon-rs/rayon", tag = "rayon-core-v1.13.0" }

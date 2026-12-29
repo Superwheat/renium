@@ -190,6 +190,7 @@ fn note_work_finished() {
 }
 
 pub(crate) fn release_when_idle() {
+    crate::system::pools::let_go();
     if !ACTIVE_REQUESTS.lock_recover().is_empty() {
         return;
     }
