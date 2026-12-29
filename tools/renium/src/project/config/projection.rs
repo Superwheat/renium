@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -983,16 +983,31 @@ impl CachedProjection {
         changed.dedup();
         let mut touched = Touched::default();
         let is_text = |path: &Path| path_extension_is(path, &["lua", "luau"]);
+        // Windows and the Mac find a file renamed in case only by both names.
+        let mut spellings = HashMap::<String, usize>::new();
+        let in_any_case = |path: &Path| path.to_string_lossy().to_lowercase();
+        for source in &changed {
+            *spellings.entry(in_any_case(source)).or_default() += 1;
+        }
+        let mut names = NamesOnDisk::default();
         for source in changed {
+            let has_twin = spellings[&in_any_case(&source)] > 1;
             let relatives = project_source_to_staged_relatives(loaded, &source)?;
             if relatives.is_empty() {
                 return Ok(None);
             }
-            let is = Stands::at(&source);
+            let is = match has_twin && !names.spell(&loaded.root, &source) {
+                true => Stands::Nowhere,
+                false => Stands::at(&source),
+            };
             let below_a_root = !inputs.roots.values().any(|root| *root == source);
             let goes_by_its_name = below_a_root && loaded.project.sync_rules.is_empty();
             for relative in relatives {
-                let staged = Stands::at(&self.copy.0.join(&relative));
+                let staged = self.copy.0.join(&relative);
+                let staged = match has_twin && !names.spell(&self.copy.0, &staged) {
+                    true => Stands::Nowhere,
+                    false => Stands::at(&staged),
+                };
                 let depth = relative.components().count();
                 let service = match relative.components().next() {
                     Some(Component::Normal(service)) => service.to_str().unwrap_or_default(),
@@ -1026,7 +1041,8 @@ impl CachedProjection {
                     if staged == Stands::Nowhere {
                         touched.grown.insert(service.to_string());
                     }
-                    touched.moved.push((source.clone(), relative));
+                    let source = (is != Stands::Nowhere).then(|| source.clone());
+                    touched.moved.push((source, relative));
                 } else if depth > 1 || is != Stands::File && staged != Stands::File {
                     touched.stale.insert(service.to_string());
                     if !is_store {
@@ -1048,7 +1064,7 @@ impl CachedProjection {
         &mut self,
         loaded: &LoadedProject,
         mut stale: BTreeSet<String>,
-        moved: &[(PathBuf, PathBuf)],
+        moved: &[(Option<PathBuf>, PathBuf)],
         changed: Option<&[PathBuf]>,
     ) -> Result<()> {
         let refers =
@@ -1067,20 +1083,23 @@ impl CachedProjection {
         self.left_files = None;
         self.leave_to_readers(loaded, &stale)?;
         let _span = crate::app::profile::span("changed sources copied");
-        for (source, relative) in moved {
+        // One that is there may be read-only, or spelled in another case.
+        for (_, relative) in moved {
             let staged = self.copy.0.join(relative);
-            if source.is_dir() {
-                fs::create_dir_all(staged)?;
-                continue;
-            }
-            // One that is there may be read-only, or spelled in another case.
             match staged.is_dir() {
                 true => fs::remove_dir_all(&staged)?,
                 false => _ = unless_gone(fs::remove_file(&staged))?,
             }
-            if source.is_file() {
-                fs::create_dir_all(staged.parent().unwrap_or(&self.copy.0))?;
-                copy_source_file(source, &staged)?;
+        }
+        for (source, relative) in moved {
+            let staged = self.copy.0.join(relative);
+            match source {
+                Some(folder) if folder.is_dir() => fs::create_dir_all(staged)?,
+                Some(file) if file.is_file() => {
+                    fs::create_dir_all(staged.parent().unwrap_or(&self.copy.0))?;
+                    copy_source_file(file, &staged)?;
+                }
+                _ => {}
             }
         }
         for service in stale {
@@ -1194,8 +1213,8 @@ struct Touched {
     /// The services to compose anew.
     stale: BTreeSet<String>,
     /// The scripts and folders to have there as they are now, each with its
-    /// place in the copy.
-    moved: Vec<(PathBuf, PathBuf)>,
+    /// place in the copy. Those without a source are gone.
+    moved: Vec<(Option<PathBuf>, PathBuf)>,
     /// The services that get one of these which the copy lacks.
     grown: BTreeSet<String>,
     /// The other scripts and folders that changed, by their places there.
@@ -1218,6 +1237,28 @@ impl Stands {
             Ok(_) => Self::File,
             Err(_) => Self::Nowhere,
         }
+    }
+}
+
+/// The names in the folders asked about, as the disk spells them.
+#[derive(Default)]
+struct NamesOnDisk(HashMap<PathBuf, HashSet<OsString>>);
+
+impl NamesOnDisk {
+    /// Whether `path` and the folders it is in below `root` have these very
+    /// names there.
+    fn spell(&mut self, root: &Path, path: &Path) -> bool {
+        let mut below = path.ancestors().take_while(|entry| *entry != root);
+        below.all(|entry| {
+            let (Some(folder), Some(name)) = (entry.parent(), entry.file_name()) else {
+                return true;
+            };
+            let names = self.0.entry(folder.to_path_buf()).or_insert_with(|| {
+                let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+                entries.map(|entry| entry.file_name()).collect()
+            });
+            names.contains(name)
+        })
     }
 }
 

@@ -1008,6 +1008,58 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_rename_in_case_only_arrives_there_and_back() -> Result<()> {
+        let root = temp_dir("rojo-case");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let project =
+            r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
+        put(
+            &root,
+            &[
+                ("default.project.json", project),
+                ("src/Config.luau", "return 1"),
+                ("src/Kit/Tool.luau", "return 2"),
+            ],
+        );
+        let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+        let names = || -> Result<Vec<String>> {
+            let stage = config::stage_to_read(&loaded, None)?;
+            let service = stage.service_folders()?[0].clone();
+            let mut names = Vec::new();
+            for entry in walkdir::WalkDir::new(&service).min_depth(1) {
+                let entry = entry?;
+                let below = entry.path().strip_prefix(&service)?.to_string_lossy();
+                if !below.ends_with(".renium") {
+                    names.push(below.replace('\\', "/"));
+                }
+            }
+            names.sort_by_key(|name| name.to_lowercase());
+            Ok(names)
+        };
+        assert_eq!(names()?, ["Config.luau", "Kit", "Kit/Tool.luau"]);
+        // Wine leaves a file as it is where only the case of its name changes.
+        let rename = |from: &str, to: &str| -> Result<()> {
+            fs::rename(root.join("src").join(from), root.join("aside"))?;
+            Ok(fs::rename(root.join("aside"), root.join("src").join(to))?)
+        };
+        for (from, to) in [
+            ("Config.luau", "config.luau"),
+            ("config.luau", "Config.luau"),
+        ] {
+            rename(from, to)?;
+            assert_eq!(names()?, [to, "Kit", "Kit/Tool.luau"]);
+        }
+        for (from, to) in [("Kit", "kit"), ("kit", "Kit")] {
+            rename(from, to)?;
+            let tool = format!("{to}/Tool.luau");
+            assert_eq!(names()?, ["Config.luau", to, tool.as_str()]);
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_next_process_reads_the_scripts_of_a_left_copy_where_the_project_has_them() -> Result<()>
