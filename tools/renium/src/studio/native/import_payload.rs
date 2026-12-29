@@ -636,7 +636,9 @@ pub(super) fn encode_services(
     };
     let handle = std::thread::Builder::new()
         .name("renium-import-encode".to_string())
-        .spawn(move || encode_services_payload(state))
+        .spawn(crate::studio::bridge::for_request(move || {
+            encode_services_payload(state)
+        }))
         .context("Failed to start native import payload encoder")?;
     Ok((
         built_groups,

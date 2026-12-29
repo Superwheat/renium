@@ -1642,8 +1642,9 @@ pub(super) fn try_zero_capture_bulk_restore(
     let no_generated = pushed.generated.entries.is_empty();
     let has_extra_mutations = !extracted.extra_mutation_paths.is_empty();
     let (disk_check, before_and_history) = std::thread::scope(|scope| {
-        let disk_check = scope
-            .spawn(|| snapshot_matches_disk(zctx.root, zctx.stage.publish_paths(), held_project));
+        let disk_check = scope.spawn(crate::studio::bridge::for_request(|| {
+            snapshot_matches_disk(zctx.root, zctx.stage.publish_paths(), held_project)
+        }));
         let before_and_history = reconstruct_zero_capture_before(
             held_project,
             &extracted.service_rows,
@@ -2710,7 +2711,8 @@ fn push_compared_project(
     };
     // Where nothing is held, the files are read while Studio takes the guard.
     let (taken, begun) = std::thread::scope(|scope| {
-        let begun = (candidate_parts.is_none()).then(|| scope.spawn(|| read(false)));
+        let begun = (candidate_parts.is_none())
+            .then(|| scope.spawn(crate::studio::bridge::for_request(|| read(false))));
         let taken = take_guard();
         let begun = begun.map(|begun| begun.join().expect("The read of the files panicked"));
         (taken, begun)
@@ -2827,7 +2829,7 @@ fn push_compared_project(
         )
     } else {
         std::thread::scope(|scope| {
-            let project = scope.spawn(capture_project);
+            let project = scope.spawn(crate::studio::bridge::for_request(capture_project));
             let captured = if let (Some(moved), Some(baseline)) =
                 (scoped_capture_services, scoped_baseline.take())
             {
