@@ -46,6 +46,23 @@ test("an edit waits for Studio only while Renium has just started", async () => 
   assert.deepEqual(seen.slice(2), ["bind"], "a look in the background waits for nothing");
 });
 
+test("a new project waits for Studio as long as Renium's answer takes, not counting the question", async () => {
+  const client = new AutomationClient({ appendLine() {} } as never, () => "", undefined, async () => { asked = true; return true; }) as any;
+  let asked = false;
+  let ready = false;
+  client.send = async (_config: unknown, label: string, _op: number, _id: number, parameters: { waitSeconds: number }, options: { timeoutMs: number }) => {
+    if (label === "bind") {
+      return asked
+        ? { code: 0, result: { id: 1, runtimeId: ready ? "studio" : null } }
+        : { code: 1, automationError: { c: "no_project" }, output: "" };
+    }
+    assert.ok(parameters.waitSeconds > 9 && options.timeoutMs > parameters.waitSeconds * 1_000);
+    ready = true;
+    return { code: 0, result: { clients: [{ runtimeId: "studio" }] } };
+  };
+  assert.equal(await client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), 1);
+});
+
 function reader(): { feed(data: Buffer | string): void; lines: string[]; errors: Error[] } {
   const lines: string[] = [];
   const errors: Error[] = [];
