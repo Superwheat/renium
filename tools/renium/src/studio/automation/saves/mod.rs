@@ -714,9 +714,13 @@ impl Real for StudioReal<'_> {
 }
 
 fn started_from(changed: usize, unreadable: Option<&str>, dropped: usize) -> String {
+    let keys = |count: usize| match count {
+        1 => "1 changed key".to_string(),
+        _ => format!("{count} changed keys"),
+    };
     let from = match unreadable {
         _ if changed > 0 => {
-            return format!("the copy of the earlier test, with {changed} changed keys");
+            return format!("the copy of the earlier test, with {}", keys(changed));
         }
         Some(reason) => format!("empty stores: {reason}"),
         None => "the real data".to_string(),
@@ -724,7 +728,8 @@ fn started_from(changed: usize, unreadable: Option<&str>, dropped: usize) -> Str
     match dropped {
         0 => from,
         _ => format!(
-            "{from}; the copy of the earlier test, with {dropped} changed keys, ended when Studio closed"
+            "{from}; the copy of the earlier test, with {}, ended when Studio closed",
+            keys(dropped)
         ),
     }
 }
@@ -862,6 +867,12 @@ mod tests {
                 None,
                 3,
                 "the copy of the earlier test, with 2 changed keys",
+            ),
+            (
+                1,
+                None,
+                0,
+                "the copy of the earlier test, with 1 changed key",
             ),
             (0, None, 0, "the real data"),
             (

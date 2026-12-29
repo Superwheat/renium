@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
@@ -425,8 +425,8 @@ struct Control {
     /// When the session last did something that a wait for it to settle waits out.
     last_activity: Mutex<Instant>,
     file_changes: Mutex<FileChanges>,
-    /// Since when saved files wait for their push.
-    saved_at: Mutex<Option<Instant>>,
+    saved: Mutex<SavedFiles>,
+    marks: AtomicUsize,
     saved_settled: Condvar,
     sync_active: Mutex<bool>,
     sync_idle: Condvar,
@@ -519,7 +519,8 @@ impl Control {
             generation: AtomicU64::new(0),
             last_activity: Mutex::new(Instant::now()),
             file_changes: Mutex::new(FileChanges::default()),
-            saved_at: Mutex::default(),
+            saved: Mutex::default(),
+            marks: AtomicUsize::default(),
             saved_settled: Condvar::new(),
             sync_active: Mutex::new(false),
             sync_idle: Condvar::new(),
@@ -860,10 +861,17 @@ impl Control {
     /// Waits until the files saved by now are in Studio: what runs there next
     /// finds them, and holds back no push of them while it runs. A push that
     /// failed or may not go is not waited for, nor one that waits since long.
-    fn wait_for_saved_files(&self) {
-        let mut saved = self.saved_at.lock_recover();
-        while let Some(at) = *saved {
-            let remaining = SAVED_FILES_LIMIT.saturating_sub(at.elapsed());
+    /// While another command held Studio, until `free`, none could go, and the
+    /// news of a file may still be unread.
+    fn wait_for_saved_files(&self, free: Option<Instant>) {
+        let mark = free.map_or(0, |_| self.mark());
+        let mut saved = self.saved.lock_recover();
+        while saved.since.is_some() || saved.read < mark {
+            let waited = saved
+                .since
+                .max(free)
+                .map_or(Duration::MAX, |at| at.elapsed());
+            let remaining = SAVED_FILES_LIMIT.saturating_sub(waited);
             if remaining.is_zero() || !self.delivers_file_edits() {
                 return;
             }
@@ -871,6 +879,26 @@ impl Control {
                 .saved_settled
                 .wait_timeout(saved, remaining)
                 .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Puts a mark behind the news of files that came so far; 0 where none fits.
+    fn mark(&self) -> usize {
+        let mark = self.marks.fetch_add(1, Ordering::Relaxed) + 1;
+        let waker = self.waker.get();
+        if waker.is_some_and(|waker| waker.mark(mark)) {
+            mark
+        } else {
+            0
+        }
+    }
+
+    fn has_read(&self, mark: usize) {
+        let mut saved = self.saved.lock_recover();
+        if saved.read < mark {
+            saved.read = mark;
+            drop(saved);
+            self.saved_settled.notify_all();
         }
     }
 
@@ -931,8 +959,8 @@ impl Control {
     }
 
     fn update_pending(&self, pending: &BTreeSet<PathBuf>) {
-        let mut saved = self.saved_at.lock_recover();
-        *saved = (!pending.is_empty()).then(|| saved.unwrap_or_else(Instant::now));
+        let mut saved = self.saved.lock_recover();
+        saved.since = (!pending.is_empty()).then(|| saved.since.unwrap_or_else(Instant::now));
         drop(saved);
         self.saved_settled.notify_all();
         self.status.lock_recover().pending_paths = pending
@@ -1707,10 +1735,11 @@ impl Manager {
         studio_sync_activity(&self.plugin_status(context_id)) != studio_sync_activity(state)
     }
 
-    /// Before a command runs something in the Edit window of its project.
-    pub(crate) fn wait_for_saved_files(&self, context_id: u64) {
+    /// Before a command runs something in the Edit window of its project, which
+    /// others held until `free` where it had to wait for them.
+    pub(crate) fn wait_for_saved_files(&self, context_id: u64, free: Option<Instant>) {
         if let Some(control) = self.control(context_id) {
-            control.wait_for_saved_files();
+            control.wait_for_saved_files(free);
         }
     }
 
@@ -3214,6 +3243,7 @@ where
 struct ProjectEventOutcome {
     changed: bool,
     rescan: bool,
+    mark: Option<usize>,
 }
 
 fn receive_project_event(
@@ -3226,7 +3256,7 @@ fn receive_project_event(
 ) -> Result<ProjectEventOutcome> {
     let mut outcome = ProjectEventOutcome::default();
     match project.watcher.receiver().recv_timeout(timeout) {
-        Ok(Ok(event)) if event.paths.is_empty() => {}
+        Ok(Ok(event)) if event.paths.is_empty() => outcome.mark = event.tracker(),
         Ok(Ok(_)) if control.file_pause_count.load(Ordering::Acquire) > 0 => {
             outcome.rescan = true;
         }
@@ -3525,6 +3555,15 @@ impl PreparedPush {
     }
 }
 
+/// What a command that runs in Studio next waits for.
+#[derive(Default)]
+struct SavedFiles {
+    /// Since when saved files wait for their push.
+    since: Option<Instant>,
+    /// The mark up to which the news of files is read.
+    read: usize,
+}
+
 struct LiveLoop {
     context: BoundContext,
     bridge: Arc<BridgeServer>,
@@ -3548,6 +3587,8 @@ struct LiveLoop {
     reconcile_retry_delay: Duration,
     concurrent_edit_retries: u32,
     git_works: Option<(Instant, String)>,
+    /// The last mark that came with the news of files.
+    mark: usize,
     /// The stores last said to be missing.
     missing: BTreeSet<PathBuf>,
     // Files a pull kept back while Studio also changed them: their next
@@ -3606,6 +3647,7 @@ impl LiveLoop {
             reconcile_retry_delay: Duration::ZERO,
             concurrent_edit_retries: 0,
             git_works: None,
+            mark: 0,
             missing: BTreeSet::new(),
             studio_conflicts: BTreeSet::new(),
             shared_links_due: None,
@@ -3742,6 +3784,11 @@ impl LiveLoop {
         if file_control.push_immediately {
             self.last_event = Instant::now() - EVENT_DEBOUNCE;
             self.push_retry_delay = Duration::ZERO;
+        }
+        self.mark = project_event.mark.unwrap_or(self.mark);
+        // A look at all files is still to find what came during a pause.
+        if !self.rescan_pending {
+            self.control.has_read(self.mark);
         }
         self.apply_retry_requests();
         Ok(file_control.retry_later)
@@ -5717,6 +5764,40 @@ mod tests {
     }
 
     #[test]
+    fn a_command_behind_another_one_waits_for_the_files_saved_meanwhile() {
+        let root = crate::tests::support::temp_dir("live-behind");
+        let session = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
+        let watcher = crate::system::watch::FileWatcher::new(8).unwrap();
+        session.waker.set(watcher.waker()).unwrap();
+        let saved = BTreeSet::from([root.join("src/A.luau")]);
+        for known in [false, true] {
+            if known {
+                session.update_pending(&saved);
+                session.saved.lock_recover().since = Instant::now().checked_sub(SAVED_FILES_LIMIT);
+            }
+            let sent = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let command = scope.spawn(|| {
+                    session.wait_for_saved_files(Some(Instant::now()));
+                    sent.load(Ordering::Acquire)
+                });
+                let limit = Duration::from_secs(10);
+                let news = watcher.receiver().recv_timeout(limit).unwrap().unwrap();
+                session.update_pending(&saved);
+                session.has_read(news.tracker().unwrap());
+                thread::sleep(Duration::from_millis(60));
+                sent.store(true, Ordering::Release);
+                session.update_pending(&BTreeSet::new());
+                assert!(command.join().unwrap(), "known: {known}");
+            });
+        }
+        drop(watcher);
+        let began = Instant::now();
+        session.wait_for_saved_files(Some(began));
+        assert!(began.elapsed() < SAVED_FILES_LIMIT / 2);
+    }
+
+    #[test]
     fn a_session_delivers_file_edits_only_while_it_runs_and_writes() {
         let root = crate::tests::support::temp_dir("live-delivers");
         let session = |mode, resolution_required| {
@@ -5759,7 +5840,7 @@ mod tests {
 
         let waits = |session: &Control| {
             let began = Instant::now();
-            session.wait_for_saved_files();
+            session.wait_for_saved_files(None);
             began.elapsed()
         };
         let long = SAVED_FILES_LIMIT / 2;
@@ -5781,7 +5862,7 @@ mod tests {
             assert!(after_delivery && waited < long, "{waited:?}");
         });
         writing.update_pending(&saved);
-        *writing.saved_at.lock_recover() = Instant::now().checked_sub(SAVED_FILES_LIMIT);
+        writing.saved.lock_recover().since = Instant::now().checked_sub(SAVED_FILES_LIMIT);
         assert!(waits(&writing) < long, "it waits since long");
         writing.update_pending(&BTreeSet::new());
         writing.update_pending(&saved);

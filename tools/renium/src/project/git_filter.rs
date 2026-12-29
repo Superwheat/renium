@@ -43,10 +43,14 @@ const FILTERED: &str = "filter=renium";
 /// The attributes of 0.7.8 have this too.
 const MERGED: &str = "merge=renium";
 
+fn is_too_large(bytes: &[u8]) -> bool {
+    let count = BlockStore::instance_count(bytes).unwrap_or_default();
+    bytes.len() > LARGEST_STORE || count > MOST_INSTANCES
+}
+
 /// The form of a store file Git holds.
 pub(crate) fn stored(bytes: Vec<u8>) -> Vec<u8> {
-    let count = BlockStore::instance_count(&bytes).unwrap_or_default();
-    if bytes.len() > LARGEST_STORE || count > MOST_INSTANCES {
+    if is_too_large(&bytes) {
         return bytes;
     }
     match text_of_store(&bytes) {
@@ -59,8 +63,15 @@ pub(crate) fn stored(bytes: Vec<u8>) -> Vec<u8> {
 /// Git holds already, that stays as it is, to the byte: a merge of lines
 /// leaves a text this program would write otherwise, and a store that nobody
 /// changed since `rbx vci` is still a binary one. Told otherwise, Git would
-/// take every such file for a change of the user, and refuse to pull.
+/// take every such file for a change of the user, and refuse to pull. The
+/// stores of a branch that names no filter stay the files they are.
 fn cleaned(bytes: Vec<u8>, path: &str, top: &Path, index: &mut HeldFiles) -> Vec<u8> {
+    let folder = top.join(path);
+    if !is_filtered(folder.parent().unwrap_or(top), top)
+        && repository(top).is_some_and(|(shared, _)| is_named_in_clone(&shared))
+    {
+        return bytes;
+    }
     let (held, text) = rayon::join(|| index.file(top, path), || stored(bytes.clone()));
     let Some(held) = held else {
         return text;
@@ -380,6 +391,53 @@ fn attributes_name(root: &Path, top: &Path, attribute: &str) -> bool {
     })
 }
 
+fn own_attributes(shared: &Path) -> PathBuf {
+    shared.join("info").join("attributes")
+}
+
+fn is_named_in_clone(shared: &Path) -> bool {
+    let text = fs::read_to_string(own_attributes(shared));
+    text.is_ok_and(|text| text.lines().any(|line| line == STORES))
+}
+
+/// Names the filter in the attributes of the clone too, which hold for every
+/// branch. A rebase with an older Git, such as 2.34, goes by those of the
+/// branch it began on: it wrote the texts of the other one as they are and
+/// then took them for changes of the user. `cleaned` leaves the stores of a
+/// branch that has no filter as they are.
+fn name_in_clone(git: &str, root: &Path) -> Result<()> {
+    let Some((shared, top)) = repository(root) else {
+        return Ok(());
+    };
+    if !is_filtered(root, &top) {
+        return leave_to_others(root);
+    }
+    let others = ["ls-files", "--", ":(top,attr:filter=lfs)*.renium"].map(str::to_string);
+    if !is_named_in_clone(&shared) && run_git_checked(git, &others, root)?.is_empty() {
+        super::version_control::append_missing_lines(&own_attributes(&shared), None, [STORES])?;
+    }
+    Ok(())
+}
+
+/// Takes the filter out of the attributes of the clone again where those of
+/// the project name another one, such as Git LFS: the clone's would win.
+fn leave_to_others(root: &Path) -> Result<()> {
+    let Some((shared, top)) = repository(root) else {
+        return Ok(());
+    };
+    if !is_named_in_clone(&shared)
+        || is_filtered(root, &top)
+        || !attributes_name(root, &top, "filter=")
+    {
+        return Ok(());
+    }
+    let own = own_attributes(&shared);
+    let text = fs::read_to_string(&own)?;
+    let lines = text.lines().filter(|line| *line != STORES);
+    let kept = lines.map(|line| format!("{line}\n")).collect::<String>();
+    atomic_write_file(&own, kept.as_bytes())
+}
+
 /// Whether a project begun at `root` is in a repository that says nothing of
 /// its stores yet. One that does is a team's, which changes that together with
 /// `rbx vci`.
@@ -400,6 +458,7 @@ pub(crate) fn to_be_shown(root: &Path) -> bool {
 
 /// The filter that keeps the stores of a project already, such as Git LFS.
 pub(crate) fn other_filter(git: &str, root: &Path) -> Option<String> {
+    tell_failure(leave_to_others(root));
     let store = "instances/Workspace.renium";
     let asked = ["check-attr", "-z", "filter", "--", store].map(str::to_string);
     let told = run_git_checked(git, &asked, root).ok()?;
@@ -506,6 +565,22 @@ pub(crate) fn turn_to_text(git: &str, root: &Path) -> Result<(usize, Vec<String>
         }
     }
     index.set(&turned)?;
+    // Git will take those it does not hold yet in the same form.
+    let new = [
+        "ls-files",
+        "-o",
+        "--exclude-standard",
+        "-z",
+        "--full-name",
+        "--",
+        "*.renium",
+    ];
+    let new = run_git_bytes(git, &new.map(str::to_string), root)?;
+    for path in String::from_utf8_lossy(&new).split_terminator('\0') {
+        if fs::read(index.top.join(path)).is_ok_and(|store| is_too_large(&store)) {
+            large.push(path.to_string());
+        }
+    }
     Ok((turned.len(), large))
 }
 
@@ -560,6 +635,8 @@ pub(crate) fn keep_set_up(root: &Path) {
         // Git is told last, so that a failure before it is made good by the
         // next command.
         tell_failure(write_stores(root).and_then(|()| configure("git", root)));
+    } else {
+        tell_failure(name_in_clone("git", root));
     }
     SEEN.lock_recover().insert(root.to_path_buf(), stamp);
 }
@@ -568,7 +645,7 @@ pub(crate) fn configure(git: &str, root: &Path) -> Result<()> {
     for (key, value) in settings() {
         run_git_checked(git, &["config".to_string(), key.to_string(), value], root)?;
     }
-    Ok(())
+    name_in_clone(git, root)
 }
 
 /// Writes the stores a clone without the filter holds as text in their own

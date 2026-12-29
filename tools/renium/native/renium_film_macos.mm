@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -16,11 +17,12 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 #include "renium_film.h"
 
 // Hands the pictures of the 3D view to Renium: with the commands that draw one
-// and give it to the window, the graphics card also writes it as NV12 into the
-// memory both share.
+// and give it to the window, the graphics card also writes it into the memory
+// both share, as NV12 for a recording and with all its colors for one picture.
 namespace {
 // The same picture as renium_film_shader.hlsl makes.
 constexpr char kTurn[] = R"metal(
@@ -47,9 +49,16 @@ kernel void turn(texture2d<float, access::read> picture [[texture(0)]], device u
     place[0] = uchar(both.x);
     place[1] = uchar(both.y);
 }
+kernel void keep(texture2d<float, access::read> picture [[texture(0)]], device uchar4* pixels [[buffer(0)]],
+                 constant Size& size [[buffer(1)]], uint2 at [[thread_position_in_grid]]) {
+    pixels[at.y * size.pitch + at.x] = uchar4(saturate(picture.read(at).bgra) * 255.0 + 0.5);
+}
 )metal";
 
-struct Film {
+struct Film : std::enable_shared_from_this<Film> {
+    std::string name;
+    // Whether it takes all colors.
+    bool whole = false;
     FilmHeader* header = nullptr;
     std::size_t bytes = 0;
     pid_t host = 0;
@@ -78,8 +87,8 @@ struct Film {
 };
 
 std::mutex filmMutex;
-std::shared_ptr<Film> film;
-// The layer whose pictures may be read because of a recording.
+std::vector<std::shared_ptr<Film>> films;
+// The layer whose pictures may be read because of these.
 CAMetalLayer* opened = nil;
 
 std::int64_t Now() { return static_cast<std::int64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); }
@@ -93,7 +102,7 @@ void Film::Use(id<MTLDevice> on) {
     if (device == on) return;
     NSError* error = nil;
     id<MTLLibrary> library = [on newLibraryWithSource:@(kTurn) options:nil error:&error];
-    id<MTLFunction> function = [library newFunctionWithName:@"turn"];
+    id<MTLFunction> function = [library newFunctionWithName:whole ? @"keep" : @"turn"];
     id<MTLComputePipelineState> made = function ? [on newComputePipelineStateWithFunction:function error:&error] : nil;
     [function release];
     [library release];
@@ -136,9 +145,11 @@ void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
     Use(commands.device);
     next = next && now < next + interval ? next + interval : now + interval;
 
-    const auto width = static_cast<std::uint32_t>(back.width & ~1ul), height = static_cast<std::uint32_t>(back.height & ~1ul);
-    const std::uint32_t pitch = (width + 3) & ~3u;
-    const std::uint64_t wanted = std::uint64_t{pitch} * height / 2 * 3;
+    // NV12 has one color for each two by two pixels.
+    const NSUInteger odd = whole ? 0 : 1;
+    const auto width = static_cast<std::uint32_t>(back.width & ~odd), height = static_cast<std::uint32_t>(back.height & ~odd);
+    const std::uint32_t pitch = whole ? width : (width + 3) & ~3u;
+    const std::uint64_t wanted = whole ? std::uint64_t{width} * height * 4 : std::uint64_t{pitch} * height / 2 * 3;
     if (wanted > header->slot_bytes) return header->wanted.store(wanted, std::memory_order_release);
     std::uint32_t at = 0;
     while (at < header->slots && (busy[at] || header->slot[at].number.load(std::memory_order_acquire))) ++at;
@@ -154,7 +165,7 @@ void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
     [encoder setBuffer:memory offset:kFilmPictures + at * header->slot_bytes atIndex:0];
     [encoder setBytes:size length:sizeof(size) atIndex:1];
     const NSUInteger across = turn.threadExecutionWidth;
-    [encoder dispatchThreads:MTLSizeMake(width / 2, height / 2, 1)
+    [encoder dispatchThreads:MTLSizeMake(width >> odd, height >> odd, 1)
         threadsPerThreadgroup:MTLSizeMake(across, turn.maxTotalThreadsPerThreadgroup / across, 1)];
     [encoder endEncoding];
     busy[at] = true;
@@ -166,7 +177,7 @@ void Film::Take(id<MTLCommandBuffer> commands, id<CAMetalDrawable> shown) {
     const auto number = ++sent;
     // All of it stays until the graphics card is done with it: Studio's commands
     // keep nothing alive.
-    const auto kept = film;
+    const auto kept = shared_from_this();
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         std::lock_guard lock(filmMutex);
         if (done.status == MTLCommandBufferStatusError) Say(*kept->header, "The graphics card failed in the middle of a picture");
@@ -181,33 +192,39 @@ std::atomic<bool> wanted{false};
 // Before Studio gets the next room to draw in: while recorded it can be read.
 void Open(CAMetalLayer* layer) {
     std::lock_guard lock(filmMutex);
-    if (film && film->Running() && film->Shows(layer)) {
+    bool shown = false;
+    for (const auto& film : films) shown |= film->Running() && film->Shows(layer);
+    if (shown) {
         if (!layer.framebufferOnly) return;
         opened = layer;
         layer.framebufferOnly = NO;
     } else if (opened == layer) {
         opened = nil;
         layer.framebufferOnly = YES;
-        wanted = film != nullptr;
+        wanted = !films.empty();
     }
 }
 
 void Keep(CAMetalLayer* layer, id<CAMetalDrawable> room) {
     std::lock_guard lock(filmMutex);
-    if (!film || layer != film->layer) return;
-    [film->drawn release];
-    film->drawn = [room retain];
+    for (const auto& film : films) {
+        if (layer != film->layer) continue;
+        [film->drawn release];
+        film->drawn = [room retain];
+    }
 }
 
 // The commands that draw the view and hand it over, before they start.
 void See(id<MTLCommandBuffer> commands) {
     std::lock_guard lock(filmMutex);
-    if (!film || !film->drawn) return;
-    const auto shown = std::exchange(film->drawn, nil);
-    try {
-        if (film->Running()) film->Take(commands, shown);
-    } catch (const std::exception& error) { Say(*film->header, error.what()); }
-    [shown release];
+    for (const auto& film : films) {
+        const auto shown = std::exchange(film->drawn, nil);
+        if (!shown) continue;
+        try {
+            if (film->Running()) film->Take(commands, shown);
+        } catch (const std::exception& error) { Say(*film->header, error.what()); }
+        [shown release];
+    }
 }
 
 using NextDrawable = id (*)(id, SEL);
@@ -282,16 +299,18 @@ FilmHeader* Room(const std::string& name, std::size_t& bytes) {
 }
 
 // Starts to hand pictures to the process `host` at most `fps` times a second,
-// or ends that where `name` is empty.
-void ReniumFilm(const std::string& name, double fps, int host) {
+// with all their colors where they are `whole`, or ends that without `fps`.
+void ReniumFilm(const std::string& name, double fps, int host, bool whole) {
     @autoreleasepool {
-        if (name.empty()) {
+        if (!fps) {
             std::lock_guard lock(filmMutex);
-            film.reset();
-            wanted = opened != nil;
+            std::erase_if(films, [&](const auto& film) { return film->name == name; });
+            wanted = opened != nil || !films.empty();
             return;
         }
         auto next = std::make_shared<Film>();
+        next->name = name;
+        next->whole = whole;
         next->header = Room(name, next->bytes);
         next->host = host;
         next->interval = static_cast<std::int64_t>(1e9 / fps);
@@ -302,9 +321,11 @@ void ReniumFilm(const std::string& name, double fps, int host) {
         if (!device) throw std::runtime_error("Studio does not draw with Metal");
         next->Use(device);
         std::lock_guard lock(filmMutex);
-        if (film && film->Running()) throw std::runtime_error("This Studio is being recorded already");
+        std::erase_if(films, [](const auto& film) { return !film->Running(); });
+        if (!whole && std::ranges::any_of(films, [](const auto& film) { return !film->whole; }))
+            throw std::runtime_error("This Studio is being recorded already");
         Hook(device);
-        film = std::move(next);
+        films.push_back(std::move(next));
         wanted = true;
     }
 }

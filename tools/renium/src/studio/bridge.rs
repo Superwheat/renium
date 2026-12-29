@@ -176,6 +176,10 @@ impl std::error::Error for BridgeResponseTimeout {}
 
 pub(crate) const BUSY: &str = "Studio still works on an earlier request and took no further one";
 pub(crate) const ENDED: &str = "closed or crashed before this command was done";
+/// Of a server or a player of a Play that is only just starting.
+pub(crate) const NOT_YET: &str = "has not connected to Renium yet";
+/// Of a player whose window is there and answers nothing right now.
+pub(crate) const SEND_AGAIN: &str = "is busy; send the command again";
 
 pub(crate) fn ended_text(target: BridgeTarget) -> String {
     match target {
@@ -1543,7 +1547,7 @@ impl BridgeServer {
             (Some(player), false) => {
                 format!("The window of {player} has closed; this Play has {has}")
             }
-            (None, true) => format!("No client of this Play is {selector}; none is connected yet"),
+            (None, true) => format!("{name} {NOT_YET}"),
             (None, false) => {
                 let of_test =
                     |client: &PlayRuntime| client.player == format!("Player{}", client.number);
@@ -3450,7 +3454,7 @@ impl BridgeServer {
 
         if matching_socket_count == 0 {
             self.selected_studio_runs()?;
-            bail!("No connected {} bridge found", Self::target_label(target));
+            bail!(self.not_connected(target, None));
         }
         bail!("Matching Studio bridge omitted its runtime identity; reinstall the Renium plugin")
     }
@@ -3595,6 +3599,10 @@ impl BridgeServer {
         );
         if ready_channels < required_channels {
             self.selected_studio_runs()?;
+            if ready_channels == 0 && matches!(target, BridgeTarget::Server | BridgeTarget::Client)
+            {
+                bail!(self.not_connected(target, None));
+            }
             bail!(
                 "Only {}/{} persistent {} plugin bridge channels are ready{}. Missing ports: {:?}",
                 ready_channels,
@@ -3642,13 +3650,25 @@ impl BridgeServer {
                     .map_or_else(|| Self::studio_pid_for_peer(&socket.peer, socket.port), Ok);
             }
         }
-        bail!(
-            "No connected {} bridge{} found",
-            Self::target_label(target),
-            player
-                .map(|selector| format!(" for player {selector}"))
-                .unwrap_or_default()
-        )
+        bail!(self.not_connected(target, player))
+    }
+
+    /// Why no connection answers for `target`.
+    fn not_connected(&self, target: BridgeTarget, player: Option<&str>) -> String {
+        let clients = self.play_runtimes(BridgeTarget::Client, None);
+        match target {
+            BridgeTarget::Edit | BridgeTarget::Main => {
+                "No connected Studio found; `rbx status` tells which are open".to_string()
+            }
+            BridgeTarget::Client => match Self::pick_client(&clients, player) {
+                Some(client) => format!("{} {SEND_AGAIN}", client.player),
+                None => self.no_client(&clients, player),
+            },
+            BridgeTarget::Server if clients.is_empty() => {
+                crate::studio::automation::sessions::no_play(self)
+            }
+            BridgeTarget::Server => format!("The server of this Play {NOT_YET}"),
+        }
     }
 
     pub(crate) fn cached_bridge_info_for_target(

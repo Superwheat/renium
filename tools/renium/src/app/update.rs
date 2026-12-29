@@ -16,13 +16,12 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
 use crate::system::files::{
-    atomic_write_file, hex, home_directory, read_file_if_present, resolved_current_executable,
-    retry_denied, retry_while_denied, sha256_hex,
+    atomic_write_file, home_directory, read_file_if_present, resolved_current_executable,
+    retry_denied, sha256_hex,
 };
 use crate::system::tools::child_command;
 
@@ -35,6 +34,11 @@ const SHARED_CORE_FILES: &[&str] = if cfg!(target_os = "linux") {
     &[AGENT_INSTRUCTIONS_FILE]
 };
 const SHARED_CORE_LAUNCHERS: [&str; 2] = ["rbx", "rbx.cmd"];
+const PROGRAM: &str = if cfg!(windows) {
+    "renium.exe"
+} else {
+    "renium"
+};
 const AGENT_INSTRUCTIONS_FILE: &str = "renium-agents.md";
 const AGENT_GUIDES_DIRECTORY: &str = "renium-guides";
 const UPDATE_NOTICE_INTERVAL_MS: u128 = 60 * 60 * 1000;
@@ -44,6 +48,8 @@ static UPDATE_NOTICE_PRINTED: AtomicBool = AtomicBool::new(false);
 mod auto;
 #[path = "update/check.rs"]
 mod check;
+#[path = "update/swap.rs"]
+mod swap;
 
 pub(crate) use auto::{NO_STUDIO, install_when_idle, other_processes, subcommand};
 
@@ -257,12 +263,11 @@ struct DeferredUpdateResult {
     notices: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// What an update installs and does afterwards. On Windows Renium 0.7.9 and older
+/// write it into a file for the program they update to (`run_update_helper`).
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DeferredUpdatePlan {
-    transaction_id: String,
-    phase: String,
-    originals: Option<DeferredUpdateOriginals>,
+struct UpdatePlan {
     version: String,
     target: PathBuf,
     stage: PathBuf,
@@ -273,8 +278,6 @@ struct DeferredUpdatePlan {
     components: Vec<UpdateComponent>,
     #[serde(default)]
     studio_reopen_targets: Vec<crate::automation::OpenStudio>,
-    #[serde(default)]
-    local_studios_left_open: usize,
     #[serde(default)]
     unattended: bool,
 }
@@ -293,13 +296,13 @@ struct EditorExtensionInstall {
     root: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct DeferredExtensionInstall {
     source: PathBuf,
     editors: Vec<EditorExtensionInstall>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct DeferredFileInstall {
     source: PathBuf,
     target: PathBuf,
@@ -315,22 +318,6 @@ struct UpdateHelperReservation {
     helper_pid: Option<u32>,
     helper_start_identity: Option<String>,
     phase: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct DeferredUpdateOriginals {
-    file_backups: Vec<PathBackup>,
-    extension_backups: Vec<ExtensionRootBackup>,
-    core_backups: Vec<PathBackup>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PathBackup {
-    target: PathBuf,
-    backup: PathBuf,
-    existed: bool,
-    directory: bool,
-    sha256: Option<String>,
 }
 
 pub(crate) struct LifecycleLock {
@@ -441,8 +428,10 @@ fn renium_processes() -> Vec<(u32, String)> {
     processes
 }
 
+/// The new daemon starts its own. Everything else that runs from `root` goes on:
+/// a command somebody has given, an agent's server.
 #[cfg(windows)]
-fn stop_renium_processes_under(root: &Path) {
+fn stop_audio_and_fps_workers_under(root: &Path) {
     use windows_sys::Win32::System::Threading::{
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
     };
@@ -454,10 +443,8 @@ fn stop_renium_processes_under(root: &Path) {
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
         |pid, image, handle| {
             if image.to_ascii_lowercase().starts_with(&prefix) {
-                // The client owns this stdio connection. Its next worker
-                // starts from the replacement executable at the same path.
                 let line = crate::studio::performance::process_command_line(pid);
-                if line.as_deref().and_then(auto::subcommand) == Some("mcp") {
+                if !line.as_deref().is_some_and(auto::is_worker) {
                     return;
                 }
                 // SAFETY: the handle is the one whose image was read, opened with PROCESS_TERMINATE.
@@ -538,14 +525,41 @@ fn normalized_start_identity(text: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+pub(crate) const INSTALL_RUNS: &str = "Another Renium install, update, or uninstall is running";
+/// An install holds its lock for seconds, on a slow computer for longer.
+const INSTALL_ENDS_WITHIN: Duration = Duration::from_secs(120);
+
 /// Refuses what must not begin while an install, update or uninstall runs that
 /// this process is no part of.
 pub(crate) fn refuse_during_install() -> Result<()> {
     let ours = env::var("RENIUM_LIFECYCLE_LOCK_TOKEN").ok();
-    if install_runs(&lifecycle_lock_dir()?, ours.as_deref()) {
-        bail!("Another Renium install, update, or uninstall is running");
+    if install_runs(&lifecycle_lock_dir()?, ours.as_deref()) || another_update_helper_runs()? {
+        bail!(INSTALL_RUNS);
     }
-    validate_update_helper_reservation_for_current_process()
+    Ok(())
+}
+
+/// Returns once no install, update or uninstall runs that this process is no
+/// part of, or fails when that takes too long.
+pub(crate) fn wait_for_install() -> Result<()> {
+    let started = Instant::now();
+    let mut told = false;
+    while let Err(error) = refuse_during_install() {
+        let waited = started.elapsed();
+        if waited > INSTALL_ENDS_WITHIN || !says_install_runs(&error) {
+            return Err(error);
+        }
+        if !told && waited > Duration::from_secs(2) {
+            eprintln!("[renium] waiting for a Renium install or update to finish");
+            told = true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+pub(crate) fn says_install_runs(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains(INSTALL_RUNS)
 }
 
 fn install_runs(root: &Path, ours: Option<&str>) -> bool {
@@ -556,8 +570,19 @@ fn install_runs(root: &Path, ours: Option<&str>) -> bool {
     })
 }
 
-/// Held by an install, update or uninstall: no daemon starts meanwhile.
+/// Held by an install, update or uninstall: no daemon starts meanwhile. Waits
+/// for another one to end.
 pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
+    loop {
+        wait_for_install()?;
+        match take_lifecycle_lock() {
+            Err(error) if says_install_runs(&error) => {}
+            taken => return taken,
+        }
+    }
+}
+
+fn take_lifecycle_lock() -> Result<LifecycleLock> {
     let root = lifecycle_lock_dir()?;
     fs::create_dir_all(&root).with_context(|| format!("Could not create {}", root.display()))?;
     let path = root.join("lifecycle.lock");
@@ -612,7 +637,9 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                     token,
                     owned: true,
                 };
-                validate_update_helper_reservation_for_current_process()?;
+                if another_update_helper_runs()? {
+                    bail!(INSTALL_RUNS);
+                }
                 crate::daemon::wait_for_starting_daemons();
                 return Ok(lifecycle_lock);
             }
@@ -639,7 +666,7 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                     bail!("The Renium lifecycle lock is malformed");
                 };
                 if lifecycle_lock_owner_is_alive(&owner) {
-                    bail!("Another Renium install, update, or uninstall is running");
+                    bail!(INSTALL_RUNS);
                 }
                 match fs::create_dir(&cleanup_path) {
                     Ok(()) => {}
@@ -670,7 +697,7 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
                 }
                 if lifecycle_lock_owner_is_alive(&owner) {
                     drop(cleanup);
-                    bail!("Another Renium install, update, or uninstall is running");
+                    bail!(INSTALL_RUNS);
                 }
                 if path.is_dir() {
                     fs::remove_dir_all(&path)
@@ -687,6 +714,9 @@ pub(crate) fn acquire_lifecycle_lock() -> Result<LifecycleLock> {
         }
     }
 }
+
+/// The phase of a helper that has put the new version in place.
+const HELPER_INSTALLED: &str = "installed";
 
 fn update_helper_reservation_path() -> Result<PathBuf> {
     Ok(lifecycle_state_dir()?.join("update-helper-reservation.json"))
@@ -735,26 +765,25 @@ fn reservation_process_is_alive(pid: u32, expected_start: &str) -> bool {
         && process_start_identity(pid).as_deref() == Some(expected_start)
 }
 
-fn validate_update_helper_reservation_for_current_process() -> Result<()> {
-    let Some(reservation) = read_update_helper_reservation()? else {
-        return Ok(());
-    };
-    let current_pid = std::process::id();
-    let current_start = process_start_identity(current_pid);
-    if let (Some(helper_pid), Some(helper_start)) = (
-        reservation.helper_pid,
-        reservation.helper_start_identity.as_deref(),
-    ) && reservation_process_is_alive(helper_pid, helper_start)
-    {
-        if helper_pid == current_pid && current_start.as_deref() == Some(helper_start) {
-            return Ok(());
+fn another_update_helper_runs() -> Result<bool> {
+    let reservation = read_update_helper_reservation()?;
+    Ok(reservation.is_some_and(|reservation| installs_still(&reservation)))
+}
+
+/// Whether the update of an older Renium still waits for its helper, or the
+/// helper, unless it is this process, has not put the new version in place yet.
+fn installs_still(reservation: &UpdateHelperReservation) -> bool {
+    let helper = reservation
+        .helper_pid
+        .zip(reservation.helper_start_identity.as_deref());
+    match helper {
+        Some((pid, start)) if reservation_process_is_alive(pid, start) => {
+            pid != std::process::id() && reservation.phase != HELPER_INSTALLED
         }
-        bail!("A Renium update helper is still running");
+        _ => {
+            reservation_process_is_alive(reservation.parent_pid, &reservation.parent_start_identity)
+        }
     }
-    if reservation_process_is_alive(reservation.parent_pid, &reservation.parent_start_identity) {
-        bail!("A Renium update is waiting for its helper to take ownership");
-    }
-    Ok(())
 }
 
 pub fn run_update(args: UpdateArgs) -> Result<()> {
@@ -825,32 +854,86 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
             if delegate_extension_owned_update(&args)? {
                 return Ok(());
             }
-            let lifecycle_lock = acquire_lifecycle_lock()?;
-            recover_running_core_install()?;
-            // Finishing an interrupted update stops daemons and reopens the
-            // Studios it had closed, which nobody asked an unattended one for.
-            if args.unattended && pending_update_transaction_path()?.is_file() {
-                bail!("An interrupted update waits to be finished: run `rbx upd apply`");
-            }
-            if let Some(version) =
-                recover_pending_update_transaction(&lifecycle_lock, &args.manifest)?
-            {
-                return crate::app::output::emit_global_output(
-                    &json!({
-                        "ok": true,
-                        "version": version,
-                        "recoveryScheduled": true,
-                        "restartRequired": true,
-                    }),
-                    &format!(
-                        "Rescheduled the interrupted Renium {version} update; it will finish after this process exits"
-                    ),
-                );
-            }
+            let _turn = match take_update_turn(args.unattended)? {
+                Some(turn) => turn,
+                None => return Ok(()),
+            };
+            wait_for_install()?;
+            // Renium 0.7.9 and older kept it to go on with an update that was cut off.
+            let _ = fs::remove_file(lifecycle_state_dir()?.join("update-transaction.json"));
+            discard_replaced_programs();
             cleanup_orphaned_update_stages()?;
             let manifest = check::manifest(&args.manifest)?;
-            apply_update(manifest, &args, &lifecycle_lock)
+            apply_update(manifest, &args)
         }
+    }
+}
+
+/// Two updates never run at the same time. None once the one before has already
+/// installed another version than this one is.
+fn take_update_turn(unattended: bool) -> Result<Option<fs::File>> {
+    let root = lifecycle_state_dir()?;
+    fs::create_dir_all(&root)?;
+    let path = root.join("update.lock");
+    let turn = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    if turn.try_lock().is_ok() {
+        return Ok(Some(turn));
+    }
+    if unattended {
+        bail!("Another Renium update is running");
+    }
+    eprintln!("[renium] another update is running; this one waits for it");
+    turn.lock()?;
+    let installed = program_version(&resolved_current_executable()?)?;
+    if installed == crate::app::build::VERSION {
+        return Ok(Some(turn));
+    }
+    crate::app::output::emit_global_output(
+        &json!({ "ok": true, "version": installed, "applied": [] }),
+        &format!("Another update has just installed Renium {installed}"),
+    )?;
+    Ok(None)
+}
+
+fn program_version(program: &Path) -> Result<String> {
+    let output = child_command(program)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("Failed to start {}", program.display()))?;
+    let told = String::from_utf8_lossy(&output.stdout);
+    match told.trim().strip_prefix("renium ") {
+        Some(version) if output.status.success() => Ok(version.to_string()),
+        _ => bail!(
+            "{} does not run here ({}): {}",
+            program.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+/// Removes the programs that updates have replaced and that have ended since.
+pub(crate) fn discard_replaced_programs() {
+    let program = resolved_current_executable().ok();
+    let folder = program.as_deref().and_then(Path::parent);
+    let plugins = crate::app::setup::roblox_plugins_dir().ok();
+    let commands = home_directory().map(|home| home.join(".renium/bin"));
+    for folder in [
+        folder,
+        folder.and_then(Path::parent),
+        plugins.as_deref(),
+        commands.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        swap::discard_left_behind(folder);
+        swap::discard_left_behind(&folder.join(AGENT_GUIDES_DIRECTORY));
     }
 }
 
@@ -950,6 +1033,42 @@ fn prepare_connected_studios_for_update(local_action: &str) -> Result<StudioUpda
             .context("The Renium daemon returned no Studio update result")?,
     )
     .context("The Renium daemon returned an invalid Studio update result")
+}
+
+pub(crate) fn local_places_need_a_choice(open: usize) -> String {
+    format!(
+        "{open} connected local Studio place(s) need a close choice before the plugin can be updated: add --local-places save-and-close, leave-open or terminate"
+    )
+}
+
+/// Says before the download that the daemon will ask for that choice.
+fn refuse_open_local_places() -> Result<()> {
+    let request = crate::automation::Request {
+        v: crate::automation::PROTOCOL_VERSION,
+        id: current_millis().min(u128::from(u64::MAX)) as u64,
+        op: crate::automation::op::STUDIOS,
+        cx: None,
+        p: json!({ "waitSeconds": 0 }),
+    };
+    let answer = crate::automation::client::try_send_request(&request);
+    let Some(studios) = answer.ok().flatten().and_then(|response| response.r) else {
+        return Ok(());
+    };
+    let published = |id: &serde_json::Value| id.as_i64().is_some_and(|id| id > 0);
+    let open = studios["clients"].as_array().map_or(0, |clients| {
+        let edited = clients.iter().filter(|client| client["role"] == "edit");
+        edited
+            .filter(|client| {
+                client["localFile"].is_string()
+                    || !published(&client["gameId"])
+                    || !published(&client["placeId"])
+            })
+            .count()
+    });
+    if open > 0 {
+        bail!(local_places_need_a_choice(open));
+    }
+    Ok(())
 }
 
 fn reopen_studios(closed: &[crate::automation::OpenStudio]) {
@@ -1206,32 +1325,15 @@ fn verify_manifest(manifest: &SignedUpdateManifest) -> Result<()> {
         .context("Update manifest signature verification failed")
 }
 
-fn apply_update(
-    manifest: SignedUpdateManifest,
+fn requested_components(
+    manifest: &SignedUpdateManifest,
     args: &UpdateApplyArgs,
-    _lifecycle_lock: &LifecycleLock,
-) -> Result<()> {
-    let UpdateApplyArgs {
-        component: requested,
-        dry_run,
-        force,
-        extension_root,
-        editor_cli,
-        local_places,
-        unattended,
-        ..
-    } = args;
-    if *unattended {
-        auto::refuse_when_busy()?;
-    }
-    if tool_manager().is_some() {
-        bail!("{}", how_to_update());
-    }
-    let platform = platform_key();
-    let components = &manifest.payload.artifacts(&platform)?;
-    let mut requested = if requested.is_empty() {
+    components: &PlatformArtifacts,
+    platform: &str,
+) -> Result<Vec<UpdateComponent>> {
+    let mut requested = if args.component.is_empty() {
         default_update_components(components)?
-    } else if requested
+    } else if (args.component)
         .iter()
         .any(|name| name.eq_ignore_ascii_case("all"))
     {
@@ -1244,7 +1346,7 @@ fn apply_update(
         .filter(|component| component.available(components))
         .collect()
     } else {
-        requested
+        (args.component)
             .iter()
             .map(|name| UpdateComponent::parse(name))
             .collect::<Result<Vec<_>>>()?
@@ -1272,7 +1374,7 @@ fn apply_update(
         .with_context(|| format!("Invalid current version {}", crate::app::build::VERSION))?;
     let release = Version::parse(&manifest.payload.version)
         .with_context(|| format!("Invalid release version {}", manifest.payload.version))?;
-    if release < current && !force {
+    if release < current && !args.force {
         bail!(
             "Release {} is older than installed version {}; pass --force to downgrade",
             manifest.payload.version,
@@ -1296,6 +1398,27 @@ fn apply_update(
             );
         }
     }
+    Ok(requested)
+}
+
+fn apply_update(manifest: SignedUpdateManifest, args: &UpdateApplyArgs) -> Result<()> {
+    let UpdateApplyArgs {
+        dry_run,
+        extension_root,
+        editor_cli,
+        local_places,
+        unattended,
+        ..
+    } = args;
+    if *unattended {
+        auto::refuse_when_busy()?;
+    }
+    if tool_manager().is_some() {
+        bail!("{}", how_to_update());
+    }
+    let platform = platform_key();
+    let components = &manifest.payload.artifacts(&platform)?;
+    let requested = requested_components(&manifest, args, components, &platform)?;
     let apply_cli = requested.contains(&UpdateComponent::Cli);
     let update_plugin = requested.contains(&UpdateComponent::Plugin);
     let repair_core = cfg!(target_os = "macos") && update_plugin;
@@ -1391,255 +1514,207 @@ fn apply_update(
             ),
         );
     }
-    let stage = fresh_temp_dir(&format!("renium-update-{}", manifest.payload.version))?;
-    let staged: Result<_> = (|| {
-        let plugin = if requested.contains(&UpdateComponent::Plugin) {
-            Some(fetch_artifact(
-                components
-                    .plugin
-                    .as_ref()
-                    .context("This release has no Studio plugin artifact")?,
-                &stage,
-                "Renium.rbxm",
-            )?)
-        } else {
-            None
-        };
-        let mut staged_extensions = Vec::new();
-        for (index, (target_platform, editors)) in extension_groups.iter().enumerate() {
-            let file_name = format!("renium-{index}.vsix");
-            fetch_artifact(
-                manifest
-                    .payload
-                    .components
-                    .get(target_platform)
-                    .and_then(|target| target.extension.as_ref())
-                    .with_context(|| {
-                        format!(
-                            "Release {} has no extension artifact for {target_platform}",
-                            manifest.payload.version
-                        )
-                    })?,
-                &stage,
-                &file_name,
-            )?;
-            staged_extensions.push(DeferredExtensionInstall {
-                source: stage.join(file_name),
-                editors: editors.clone(),
-            });
-        }
-        let core = if apply_cli || managed_studio_platform.as_deref() == Some(platform.as_str()) {
-            let bytes = fetch_artifact(
-                components
-                    .cli
-                    .as_ref()
-                    .context("This release has no core artifact")?,
-                &stage,
-                "core.zip",
-            )?;
-            Some(extract_core_bundle(&bytes, &stage.join("core"))?)
-        } else {
-            None
-        };
-        let managed_studio_core = if let Some(target_platform) = managed_studio_platform.as_deref()
-        {
-            if target_platform == platform {
-                core.clone()
-            } else {
-                let bytes = fetch_artifact(
-                    manifest
-                        .payload
-                        .components
-                        .get(target_platform)
-                        .and_then(|target| target.cli.as_ref())
-                        .with_context(|| {
-                            format!(
-                                "Release {} has no core artifact for managed Studio on {target_platform}",
-                                manifest.payload.version
-                            )
-                        })?,
-                    &stage,
-                    "managed-studio-core.zip",
-                )?;
-                Some(extract_core_bundle(
-                    &bytes,
-                    &stage.join("managed-studio-core"),
-                )?)
-            }
-        } else {
-            None
-        };
-        Ok((plugin, staged_extensions, core, managed_studio_core))
-    })();
-    let (plugin_bytes, staged_extensions, core_root, managed_studio_core_root) = match staged {
-        Ok(artifacts) => artifacts,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(error);
-        }
-    };
-    if let Some(bytes) = plugin_bytes.as_deref() {
-        crate::app::setup::validate_rbxm_version(bytes, &manifest.payload.version)?;
+    if update_plugin && !*unattended && matches!(local_places, LocalPlaceUpdateBehavior::Ask) {
+        refuse_open_local_places()?;
     }
     let target =
         resolved_current_executable().context("Failed to locate the running Renium CLI")?;
-    let mut plan = DeferredUpdatePlan {
-        transaction_id: format!("{}-{}", std::process::id(), current_millis()),
-        phase: "staged".to_string(),
-        originals: None,
+    let stage = fresh_temp_dir(&format!("renium-update-{}", manifest.payload.version))?;
+    let _stage = crate::system::files::OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&stage);
+    });
+    let mut plan = UpdatePlan {
         version: manifest.payload.version.clone(),
         target,
         stage: stage.clone(),
-        core_stage: if apply_cli { core_root } else { None },
-        managed_studio_core_stage: managed_studio_core_root,
-        plugin: plugin_target.as_ref().map(|target| DeferredFileInstall {
+        core_stage: None,
+        managed_studio_core_stage: None,
+        plugin: plugin_target.map(|target| DeferredFileInstall {
             source: stage.join("Renium.rbxm"),
-            target: target.clone(),
+            target,
         }),
-        extension_installs: staged_extensions,
-        components: requested.clone(),
+        extension_installs: Vec::new(),
+        components: requested,
         studio_reopen_targets: Vec::new(),
-        local_studios_left_open: 0,
         unattended: *unattended,
     };
-    plan.originals = match prepare_update_originals(&plan) {
-        Ok(originals) => Some(originals),
-        Err(error) => {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(error);
+    fetch_release(
+        &manifest,
+        &platform,
+        managed_studio_platform.as_deref(),
+        extension_groups,
+        &mut plan,
+    )?;
+    let mut swap = prepare_swap(&plan)?;
+    let owned_by_extension = cli_is_extension_owned(&plan.target);
+    let mut told = ExtensionsInstalled::default();
+    if owned_by_extension {
+        told = install_extensions(&plan);
+        if !told.failed.is_empty() {
+            bail!(told.failed.join("; "));
         }
-    };
+    }
     let studio_preparation = if *unattended {
-        prepare_connected_studios_for_update(auto::NO_STUDIO)
-            .and_then(|preparation| auto::refuse_when_busy().map(|()| preparation))
+        prepare_connected_studios_for_update(auto::NO_STUDIO)?
     } else if update_plugin {
-        prepare_connected_studios_for_update(local_places.protocol_value())
+        prepare_connected_studios_for_update(local_places.protocol_value())?
     } else {
-        Ok(StudioUpdatePreparation::default())
-    };
-    let studio_preparation = match studio_preparation {
-        Ok(preparation) => preparation,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(error);
-        }
+        StudioUpdatePreparation::default()
     };
     plan.studio_reopen_targets = studio_preparation.reopen_targets;
-    plan.local_studios_left_open = studio_preparation.left_open;
-    if let Err(error) = crate::project::workflows::stop_all_daemons_for_update() {
-        reopen_studios(&plan.studio_reopen_targets);
-        let _ = fs::remove_dir_all(&stage);
-        return Err(error);
-    }
-    plan.phase = "prepared".to_string();
-    #[cfg(windows)]
-    {
-        if let Err(error) = schedule_windows_update(&plan, plan.core_stage.as_deref()) {
+    if owned_by_extension || update_plugin || !swap.is_empty() {
+        let installed = acquire_lifecycle_lock().and_then(|lock| {
+            if *unattended {
+                auto::refuse_when_busy()?;
+            }
+            install(&plan, &mut swap, &lock)
+        });
+        if let Err(error) = installed {
             reopen_studios(&plan.studio_reopen_targets);
             return Err(error);
         }
-        let result_path = deferred_update_result_path()?;
-        crate::app::output::emit_global_output(
-            &json!({
-                "ok": true,
-                "version": manifest.payload.version,
-                "platform": platform,
-                "applied": [],
-                "scheduled": requested,
-                "restartRequired": true,
-                "resultPath": result_path,
-                "localStudios": studio_preparation.local_places,
-                "localStudiosLeftOpen": plan.local_studios_left_open,
-            }),
-            &format!(
-                "Scheduled the Renium {} update; it will finish after this process exits",
-                manifest.payload.version
-            ),
-        )
     }
-    #[cfg(not(windows))]
+    let held = swap.held().iter().map(|guide| still_old(guide));
+    let held = held.collect::<Vec<_>>();
+    drop(swap);
+    if owned_by_extension {
+        reopen_studios(&plan.studio_reopen_targets);
+    } else {
+        told = finish_update(&plan);
+    }
+    told.notices.extend(held);
+    if !told.failed.is_empty()
+        && (extension_root.is_some() || plan.components == [UpdateComponent::Extension])
     {
-        write_pending_update_transaction(&plan)?;
-        plan.phase = "applying".to_string();
-        write_pending_update_transaction(&plan)?;
-        let result = (|| -> Result<(Vec<UpdateComponent>, Vec<UpdateComponent>)> {
-            for notice in apply_staged_update_plan(&plan, _lifecycle_lock)? {
-                eprintln!("[renium] warning: {notice}");
-            }
-            Ok((plan.components.clone(), Vec::new()))
-        })();
-        let (applied, scheduled) = match result {
-            Ok(value) => {
-                reopen_studios(&plan.studio_reopen_targets);
-                value
-            }
-            Err(error) => {
-                let rollback = plan
-                    .originals
-                    .as_ref()
-                    .context("The update transaction has no original-state baseline")
-                    .and_then(restore_update_originals);
-                if let Err(rollback_error) = rollback {
-                    reopen_studios(&plan.studio_reopen_targets);
-                    return Err(error).context(format!(
-                        "Update rollback was incomplete: {rollback_error:#}"
-                    ));
-                }
-                reopen_studios(&plan.studio_reopen_targets);
-                clear_pending_update_transaction()?;
-                let _ = fs::remove_dir_all(&stage);
-                return Err(error);
-            }
-        };
-        plan.phase = "applied".to_string();
-        write_pending_update_transaction(&plan)?;
-        clear_pending_update_transaction()?;
-        if scheduled.is_empty()
-            && let Err(error) = fs::remove_dir_all(&stage)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "[renium] warning: failed to remove update stage {}: {error}",
-                stage.display()
-            );
-        }
-        let restart_required = !scheduled.is_empty();
-        let text = if scheduled.is_empty() {
-            format!(
-                "Updated {} component(s) to {}",
-                applied.len(),
-                manifest.payload.version
-            )
+        let applied = plan.components.len() > 1;
+        let before = if applied {
+            format!("Renium {} is installed, but: ", plan.version)
         } else {
-            format!(
-                "Scheduled the Renium CLI replacement for {}; it will finish after this process exits",
-                manifest.payload.version
-            )
+            String::new()
         };
-        crate::app::output::emit_global_output(
-            &json!({
-                "ok": true,
-                "version": manifest.payload.version,
-                "platform": platform,
-                "applied": applied,
-                "scheduled": scheduled,
-                "restartRequired": restart_required,
-                "localStudios": studio_preparation.local_places,
-                "localStudiosLeftOpen": plan.local_studios_left_open,
-            }),
-            &text,
-        )
+        bail!("{before}{}", told.failed.join("; "));
     }
+    let notices = [told.failed, told.notices].concat();
+    for notice in &notices {
+        eprintln!("[renium] warning: {notice}");
+    }
+    // The schema an agent's program has read stays that of the version before.
+    let reconnect = if env::var_os("RENIUM_VIA_MCP").is_some() {
+        ". Reconnect MCP to refresh the tool schema"
+    } else {
+        ""
+    };
+    crate::app::output::emit_global_output(
+        &json!({
+            "ok": true,
+            "version": plan.version,
+            "platform": platform,
+            "applied": plan.components,
+            "localStudios": studio_preparation.local_places,
+            "localStudiosLeftOpen": studio_preparation.left_open,
+            "notices": notices,
+        }),
+        &format!(
+            "Updated {} component(s) to {}{reconnect}",
+            plan.components.len(),
+            plan.version
+        ),
+    )
 }
 
-#[derive(Serialize, Deserialize)]
-struct ExtensionRootBackup {
-    root: PathBuf,
-    backup: PathBuf,
-    names: Vec<String>,
-    hashes: BTreeMap<String, String>,
-    obsolete: Option<Vec<u8>>,
-    existed: bool,
+/// Downloads what `plan` installs, all of it at once, into its stage.
+fn fetch_release(
+    manifest: &SignedUpdateManifest,
+    platform: &str,
+    managed_studio_platform: Option<&str>,
+    extension_groups: BTreeMap<String, Vec<EditorExtensionInstall>>,
+    plan: &mut UpdatePlan,
+) -> Result<()> {
+    let _profile = crate::app::profile::span("the new version is fetched");
+    let version = &manifest.payload.version;
+    let stage = plan.stage.as_path();
+    let artifacts = manifest.payload.artifacts(platform)?;
+    let core_of = |platform: &str| {
+        let target = manifest.payload.components.get(platform);
+        let core = target.and_then(|target| target.cli.clone());
+        core.with_context(|| format!("Release {version} has no core artifact for {platform}"))
+    };
+    let extension_of = |platform: &str| {
+        let target = manifest.payload.components.get(platform);
+        let extension = target.and_then(|target| target.extension.clone());
+        extension
+            .with_context(|| format!("Release {version} has no extension artifact for {platform}"))
+    };
+    let updates_core = plan.components.contains(&UpdateComponent::Cli);
+    let needs_core = updates_core || managed_studio_platform == Some(platform);
+    let fetches_plugin = plan.plugin.is_some();
+    let extensions = extension_groups.into_iter().enumerate();
+    let extensions = extensions
+        .map(|(index, (platform, editors))| {
+            let source = stage.join(format!("renium-{index}.vsix"));
+            (platform, DeferredExtensionInstall { source, editors })
+        })
+        .collect::<Vec<_>>();
+    let (core, studio_core) = thread::scope(|scope| -> Result<_> {
+        let core = needs_core.then(|| {
+            scope.spawn(|| -> Result<PathBuf> {
+                let bytes = fetch_artifact(&core_of(platform)?, stage, "core.zip")?;
+                let core = extract_core_bundle(&bytes, &stage.join("core"))?;
+                // It also lets a virus scanner have its look while the old one still runs.
+                if updates_core {
+                    let brought = program_version(&core.join(PROGRAM))?;
+                    if &brought != version {
+                        bail!("The program of release {version} says that it is {brought}");
+                    }
+                }
+                Ok(core)
+            })
+        });
+        let studio_core = managed_studio_platform
+            .filter(|studio| *studio != platform)
+            .map(|studio| {
+                scope.spawn(|| -> Result<PathBuf> {
+                    let file = "managed-studio-core.zip";
+                    let bytes = fetch_artifact(&core_of(studio)?, stage, file)?;
+                    extract_core_bundle(&bytes, &stage.join("managed-studio-core"))
+                })
+            });
+        let plugin = fetches_plugin.then(|| {
+            scope.spawn(|| -> Result<()> {
+                let plugin = artifacts.plugin.as_ref();
+                let plugin = plugin.context("This release has no Studio plugin artifact")?;
+                let bytes = fetch_artifact(plugin, stage, "Renium.rbxm")?;
+                crate::app::setup::validate_rbxm_version(&bytes, version)
+            })
+        });
+        let extensions = (extensions.iter())
+            .map(|(platform, install)| {
+                scope.spawn(|| -> Result<()> {
+                    let name = install.source.file_name().and_then(OsStr::to_str);
+                    let name = name.context("The extension has no file name")?;
+                    fetch_artifact(&extension_of(platform)?, stage, name).map(|_| ())
+                })
+            })
+            .collect::<Vec<_>>();
+        for fetched in extensions.into_iter().chain(plugin) {
+            joined(fetched)?;
+        }
+        Ok((
+            core.map(joined).transpose()?,
+            studio_core.map(joined).transpose()?,
+        ))
+    })?;
+    plan.extension_installs = extensions.into_iter().map(|(_, install)| install).collect();
+    plan.managed_studio_core_stage = managed_studio_platform
+        .and(studio_core)
+        .or_else(|| managed_studio_platform.and(core.clone()));
+    plan.core_stage = core.filter(|_| updates_core);
+    Ok(())
+}
+
+fn joined<T>(thread: thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+    let ended = thread.join();
+    ended.unwrap_or_else(|_| bail!("A part of the update ended unexpectedly"))
 }
 
 fn extension_roots() -> Vec<PathBuf> {
@@ -1754,342 +1829,6 @@ fn has_renium_extension(root: &Path) -> bool {
     })
 }
 
-fn plan_editor_installs(plan: &DeferredUpdatePlan) -> Vec<EditorExtensionInstall> {
-    let mut editors = plan
-        .extension_installs
-        .iter()
-        .flat_map(|install| install.editors.iter().cloned())
-        .collect::<Vec<_>>();
-    editors.sort_by(|left, right| left.root.cmp(&right.root));
-    editors.dedup_by(|left, right| paths_equal(&left.root, &right.root));
-    editors
-}
-
-fn snapshot_extension_installation(
-    stage: &Path,
-    editors: &[EditorExtensionInstall],
-) -> Result<Vec<ExtensionRootBackup>> {
-    let mut snapshots = Vec::new();
-    let mut roots = editors
-        .iter()
-        .map(|editor| editor.root.clone())
-        .collect::<Vec<_>>();
-    roots.sort();
-    roots.dedup();
-    for (index, root) in roots.into_iter().enumerate() {
-        let backup = stage.join("extension-backup").join(index.to_string());
-        let mut names = Vec::new();
-        let mut hashes = BTreeMap::new();
-        let existed = root.is_dir();
-        if existed {
-            for entry in fs::read_dir(&root)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() || !is_renium_extension_dir(&entry.path()) {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let destination = backup.join(&name);
-                copy_directory(&entry.path(), &destination)?;
-                hashes.insert(name.clone(), directory_sha256(&destination)?);
-                names.push(name);
-            }
-        }
-        let obsolete = fs::read(root.join(".obsolete")).ok();
-        snapshots.push(ExtensionRootBackup {
-            root,
-            backup,
-            names,
-            hashes,
-            obsolete,
-            existed,
-        });
-    }
-    Ok(snapshots)
-}
-
-fn restore_extension_installation(snapshots: &[ExtensionRootBackup]) -> Result<()> {
-    let mut errors = Vec::new();
-    for snapshot in snapshots {
-        let result = (|| -> Result<()> {
-            if !snapshot.root.is_dir() && snapshot.existed {
-                fs::create_dir_all(&snapshot.root)?;
-            }
-            if !snapshot.root.is_dir() {
-                return Ok(());
-            }
-            for entry in fs::read_dir(&snapshot.root)? {
-                let entry = entry?;
-                let kept = (snapshot.names.iter()).any(|name| entry.file_name() == **name);
-                if !kept && entry.file_type()?.is_dir() && is_renium_extension_dir(&entry.path()) {
-                    fs::remove_dir_all(entry.path())?;
-                }
-            }
-            for name in &snapshot.names {
-                restore_path_backup(&PathBackup {
-                    target: snapshot.root.join(name),
-                    backup: snapshot.backup.join(name),
-                    existed: true,
-                    directory: true,
-                    sha256: snapshot.hashes.get(name).cloned(),
-                })?;
-            }
-            let obsolete = snapshot.root.join(".obsolete");
-            if let Some(bytes) = snapshot.obsolete.as_deref() {
-                install_bytes(&obsolete, bytes)?;
-            } else if obsolete.is_file() {
-                fs::remove_file(obsolete)?;
-            }
-            if !snapshot.existed {
-                let _ = fs::remove_dir(&snapshot.root);
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            errors.push(format!("{}: {error}", snapshot.root.display()));
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        bail!("Extension rollback was incomplete: {}", errors.join("; "))
-    }
-}
-
-fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
-    fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let source = entry.path();
-        let destination = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_directory(&source, &destination)?;
-        } else {
-            copy_file(&source, &destination)?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_file(source: &Path, destination: &Path) -> Result<()> {
-    fs::copy(source, destination)
-        .with_context(|| format!("Failed to write {}", destination.display()))?;
-    Ok(())
-}
-
-fn directory_sha256(path: &Path) -> Result<String> {
-    let mut entries = walkdir::WalkDir::new(path)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter()
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    entries.sort_by(|left, right| left.path().cmp(right.path()));
-    let mut digest = Sha256::new();
-    for entry in entries {
-        let relative = entry.path().strip_prefix(path)?;
-        digest.update(relative.to_string_lossy().replace('\\', "/").as_bytes());
-        digest.update([0]);
-        if entry.file_type().is_dir() {
-            digest.update(b"d");
-        } else {
-            digest.update(b"f");
-            digest.update(fs::read(entry.path())?);
-        }
-        digest.update([0]);
-    }
-    Ok(hex(&digest.finalize()))
-}
-
-fn path_sha256(path: &Path, directory: bool) -> Result<String> {
-    if directory {
-        directory_sha256(path)
-    } else {
-        crate::system::files::file_sha256_hex(path)
-    }
-}
-
-fn snapshot_path(target: &Path, backup: &Path) -> Result<PathBackup> {
-    let existed = target.exists();
-    let directory = target.is_dir();
-    if directory {
-        copy_directory(target, backup)?;
-    } else if existed {
-        if let Some(parent) = backup.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        copy_file(target, backup)?;
-    }
-    Ok(PathBackup {
-        target: target.to_path_buf(),
-        backup: backup.to_path_buf(),
-        existed,
-        directory,
-        sha256: existed
-            .then(|| path_sha256(backup, directory))
-            .transpose()?,
-    })
-}
-
-fn verify_path_backup(backup: &PathBackup) -> Result<()> {
-    if !backup.existed {
-        return Ok(());
-    }
-    let expected = backup
-        .sha256
-        .as_deref()
-        .context("A transaction backup hash is missing")?;
-    if path_sha256(&backup.backup, backup.directory)? != expected {
-        bail!(
-            "Transaction backup {} no longer matches its recorded hash",
-            backup.backup.display()
-        );
-    }
-    Ok(())
-}
-
-/// Puts back what an update replaced. What it had not come to yet stays: the
-/// disk may have no room for a copy, or the user no right to write there.
-fn restore_path_backup(backup: &PathBackup) -> Result<()> {
-    verify_path_backup(backup)?;
-    if !backup.existed {
-        if backup.target.is_dir() {
-            fs::remove_dir_all(&backup.target)?;
-        } else if backup.target.exists() {
-            fs::remove_file(&backup.target)?;
-        }
-        return Ok(());
-    }
-    if path_sha256(&backup.target, backup.directory).ok() == backup.sha256 {
-        return Ok(());
-    }
-    if backup.directory {
-        install_directory(&backup.backup, &backup.target)
-    } else {
-        install_bytes(&backup.target, &fs::read(&backup.backup)?)
-    }
-}
-
-fn shared_core_install_paths(target: &Path, core_root: &Path) -> Result<Vec<PathBuf>> {
-    let root = target
-        .parent()
-        .context("The running Renium CLI has no installation directory")?;
-    let mut paths = vec![target.to_path_buf()];
-    for name in SHARED_CORE_LAUNCHERS {
-        let source = core_root.join(name);
-        let destination = root.join(name);
-        if source.is_file() && destination.is_file() && is_renium_launcher(&destination) {
-            paths.push(destination);
-        }
-    }
-    if core_root.join(AGENT_INSTRUCTIONS_FILE).is_file() {
-        paths.push(root.join(AGENT_INSTRUCTIONS_FILE));
-    }
-    if core_root.join(AGENT_GUIDES_DIRECTORY).is_dir() {
-        paths.push(root.join(AGENT_GUIDES_DIRECTORY));
-    }
-    Ok(paths)
-}
-
-fn prepare_update_originals(plan: &DeferredUpdatePlan) -> Result<DeferredUpdateOriginals> {
-    let root = plan.stage.join("originals");
-    fs::create_dir(&root).with_context(|| format!("Failed to create {}", root.display()))?;
-    let file_targets = plan
-        .plugin
-        .as_ref()
-        .into_iter()
-        .map(|install| install.target.clone())
-        .collect::<Vec<_>>();
-    let mut file_backups = Vec::new();
-    for (index, target) in file_targets.iter().enumerate() {
-        file_backups.push(snapshot_path(
-            target,
-            &root.join("files").join(index.to_string()),
-        )?);
-    }
-    let editors = plan_editor_installs(plan);
-    let extension_backups = if editors.is_empty() {
-        Vec::new()
-    } else {
-        snapshot_extension_installation(&root.join("extensions"), &editors)?
-    };
-    let mut core_backups = Vec::new();
-    if plan.components.contains(&UpdateComponent::Cli)
-        && let Some(core_root) = plan.core_stage.as_deref()
-    {
-        if let Some(target_root) = managed_core_root(&plan.target) {
-            core_backups.push(snapshot_path(
-                &target_root,
-                &root.join("core").join("directory"),
-            )?);
-        } else {
-            for (index, target) in shared_core_install_paths(&plan.target, core_root)?
-                .into_iter()
-                .enumerate()
-            {
-                core_backups.push(snapshot_path(
-                    &target,
-                    &root.join("core").join(index.to_string()),
-                )?);
-            }
-        }
-    }
-    Ok(DeferredUpdateOriginals {
-        file_backups,
-        extension_backups,
-        core_backups,
-    })
-}
-
-fn verify_update_originals(originals: &DeferredUpdateOriginals) -> Result<()> {
-    for backup in originals.file_backups.iter().chain(&originals.core_backups) {
-        verify_path_backup(backup)?;
-    }
-    for snapshot in &originals.extension_backups {
-        for name in &snapshot.names {
-            let expected = snapshot
-                .hashes
-                .get(name)
-                .with_context(|| format!("Missing extension backup hash for {name}"))?;
-            let actual = directory_sha256(&snapshot.backup.join(name))?;
-            if !actual.eq_ignore_ascii_case(expected) {
-                bail!("Extension backup {name} no longer matches its recorded hash");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn restore_update_originals(originals: &DeferredUpdateOriginals) -> Result<()> {
-    let mut errors = Vec::new();
-    #[cfg(windows)]
-    for backup in &originals.core_backups {
-        if backup.directory {
-            stop_renium_processes_under(&backup.target);
-        }
-    }
-    for backup in originals.core_backups.iter().rev() {
-        if let Err(error) = restore_path_backup(backup) {
-            errors.push(format!("{}: {error:#}", backup.target.display()));
-        }
-    }
-    if let Err(error) = restore_extension_installation(&originals.extension_backups) {
-        errors.push(format!("{error:#}"));
-    }
-    for backup in originals.file_backups.iter().rev() {
-        if let Err(error) = restore_path_backup(backup) {
-            errors.push(format!("{}: {error:#}", backup.target.display()));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if let Err(error) = crate::studio::native::serializer::setup_studio_patch(false) {
-        errors.push(format!("Roblox Studio patch: {error:#}"));
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        bail!("Update rollback was incomplete: {}", errors.join("; "))
-    }
-}
-
 fn extract_core_bundle(bytes: &[u8], destination: &Path) -> Result<PathBuf> {
     fs::create_dir(destination)
         .with_context(|| format!("Failed to create {}", destination.display()))?;
@@ -2119,22 +1858,17 @@ fn extract_core_bundle(bytes: &[u8], destination: &Path) -> Result<PathBuf> {
             fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
         }
     }
-    let executable_name = if cfg!(windows) {
-        "renium.exe"
-    } else {
-        "renium"
-    };
     let mut executables = Vec::new();
     for entry in walkdir::WalkDir::new(destination).follow_links(false) {
         let entry = entry?;
-        if entry.file_type().is_file() && entry.file_name() == executable_name {
+        if entry.file_type().is_file() && entry.file_name() == PROGRAM {
             executables.push(entry.into_path());
         }
     }
     executables.sort();
     if executables.len() != 1 {
         bail!(
-            "Core archive must contain exactly one {executable_name}; found {}",
+            "Core archive must contain exactly one {PROGRAM}; found {}",
             executables.len()
         );
     }
@@ -2164,109 +1898,6 @@ fn managed_core_root(target: &Path) -> Option<PathBuf> {
     let root = target.parent()?.to_path_buf();
     let expected = installer_core_root()?;
     paths_equal(&root, &expected).then_some(root)
-}
-
-fn recover_running_core_install() -> Result<()> {
-    let current =
-        resolved_current_executable().context("Failed to locate the running Renium CLI")?;
-    if let Some(target_root) = managed_core_root(&current) {
-        recover_core_install(&target_root)?;
-    }
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::recover_studio_patch_install()?;
-    Ok(())
-}
-
-fn recover_core_install(target_root: &Path) -> Result<()> {
-    let parent = target_root
-        .parent()
-        .context("Core installation directory has no parent")?;
-    if !parent.is_dir() {
-        return Ok(());
-    }
-    let executable = if cfg!(windows) {
-        "renium.exe"
-    } else {
-        "renium"
-    };
-    let mut reserved = Vec::new();
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let reserved_name = entry.file_name().to_str().is_some_and(|name| {
-            name.starts_with(".renium-previous-")
-                || name.starts_with(".renium-core-previous-")
-                || name.starts_with(".renium-install-")
-                || name.starts_with(".renium-core-next-")
-        });
-        if reserved_name {
-            reserved.push(entry.path());
-        }
-    }
-    reserved.sort();
-    let backups = reserved
-        .iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| {
-                    name.starts_with(".renium-previous-")
-                        || name.starts_with(".renium-core-previous-")
-                })
-                && path.join(executable).is_file()
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let stages = reserved
-        .iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| {
-                    name.starts_with(".renium-install-") || name.starts_with(".renium-core-next-")
-                })
-                && path.join(executable).is_file()
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    if !target_root.is_dir() {
-        let recovery = if backups.len() > 1 {
-            bail!(
-                "Multiple interrupted Renium core backups need manual cleanup in {}",
-                parent.display()
-            );
-        } else if let Some(backup) = backups.first() {
-            Some(backup)
-        } else {
-            if stages.len() > 1 {
-                bail!(
-                    "Multiple interrupted Renium core stages need manual cleanup in {}",
-                    parent.display()
-                );
-            }
-            stages.first()
-        };
-        if let Some(recovery) = recovery {
-            move_folder(recovery, target_root).with_context(|| {
-                format!(
-                    "Failed to restore Renium core from {} to {}",
-                    recovery.display(),
-                    target_root.display()
-                )
-            })?;
-        }
-    }
-    if target_root.is_dir() {
-        for path in reserved {
-            if path.exists() {
-                fs::remove_dir_all(&path)
-                    .with_context(|| format!("Failed to remove {}", path.display()))?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn installer_core_root() -> Option<PathBuf> {
@@ -2327,207 +1958,6 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
-#[cfg(windows)]
-fn path_is_within(path: &Path, root: &Path) -> bool {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let path = path.to_string_lossy().replace('\\', "/");
-    let root = root.to_string_lossy().replace('\\', "/");
-    path.eq_ignore_ascii_case(&root)
-        || path
-            .get(root.len()..)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-            && path[..root.len()].eq_ignore_ascii_case(&root)
-}
-
-#[cfg(windows)]
-fn plan_mutates_running_executable(plan: &DeferredUpdatePlan) -> Result<bool> {
-    let current =
-        resolved_current_executable().context("Failed to locate the running Renium CLI")?;
-    if plan.components.contains(&UpdateComponent::Cli) && paths_equal(&current, &plan.target) {
-        return Ok(true);
-    }
-    Ok(plan_editor_installs(plan)
-        .iter()
-        .any(|editor| path_is_within(&current, &editor.root)))
-}
-
-fn prepare_core_directory(source: &Path, target_root: &Path) -> Result<PathBuf> {
-    let parent = target_root
-        .parent()
-        .context("Core installation directory has no parent")?;
-    for attempt in 0..1_000_u32 {
-        let candidate = parent.join(format!(
-            ".renium-core-next-{}-{}-{attempt}",
-            std::process::id(),
-            current_millis()
-        ));
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                let result = copy_directory(source, &candidate);
-                #[cfg(unix)]
-                let result = result.and_then(|()| ensure_core_permissions(&candidate));
-                if let Err(error) = result {
-                    let _ = fs::remove_dir_all(&candidate);
-                    return Err(error);
-                }
-                return Ok(candidate);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    bail!("Could not allocate a fresh core installation stage")
-}
-
-// Windows permits renaming a running image, but won't delete its last
-// hard link. Retire only that file, outside the rollback tree, and reclaim
-// it on the next update after the host disconnects.
-#[cfg(windows)]
-fn remove_old_image(file: &Path, parent: &Path) -> std::io::Result<()> {
-    match fs::remove_file(file) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let name = crate::app::output::automation_token(".renium-mapped");
-            fs::rename(file, parent.join(format!("{name}.exe")))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(windows)]
-fn remove_retired_images(parent: &Path) {
-    if let Ok(files) = fs::read_dir(parent) {
-        for entry in files.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(".renium-mapped_") && name.ends_with(".exe"))
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
-/// Moves a folder of programs once Windows no longer denies it: a virus scanner
-/// holds a new program while it asks its server, Defender for up to 10 s.
-fn move_folder(from: &Path, to: &Path) -> std::io::Result<()> {
-    retry_while_denied(300, || fs::rename(from, to))
-}
-
-/// Puts a copy of the folder `source` in place of `target` once all of it is
-/// written.
-fn install_directory(source: &Path, target: &Path) -> Result<()> {
-    let prepared = prepare_core_directory(source, target)?;
-    let installed = if target.is_dir() {
-        replace_core_directory(target, &prepared)
-    } else {
-        move_folder(&prepared, target)
-            .with_context(|| format!("Failed to install {}", target.display()))
-    };
-    if installed.is_err() {
-        let _ = fs::remove_dir_all(&prepared);
-    }
-    installed
-}
-
-fn replace_core_directory(target_root: &Path, prepared: &Path) -> Result<()> {
-    #[cfg(windows)]
-    stop_renium_processes_under(target_root);
-    let parent = target_root
-        .parent()
-        .context("Core installation directory has no parent")?;
-    let backup = parent.join(format!(
-        ".renium-core-previous-{}-{}",
-        std::process::id(),
-        current_millis()
-    ));
-    move_folder(target_root, &backup)
-        .with_context(|| format!("Failed to stage {}", target_root.display()))?;
-    if let Err(error) = move_folder(prepared, target_root) {
-        let restore = move_folder(&backup, target_root);
-        return Err(error)
-            .with_context(|| format!("Failed to install {}", target_root.display()))
-            .context(restore.err().map_or_else(
-                || "The previous core was restored".to_string(),
-                |error| format!("Core rollback failed: {error}"),
-            ));
-    }
-    #[cfg(windows)]
-    {
-        remove_retired_images(parent);
-        for exe in ["rbx.exe", "renium.exe"] {
-            let _ = remove_old_image(&backup.join(exe), parent);
-        }
-    }
-    if let Err(error) = fs::remove_dir_all(&backup) {
-        eprintln!(
-            "[renium] warning: failed to remove core backup {}: {error}",
-            backup.display()
-        );
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn install_windows_rbx_aliases(target_root: &Path) -> Result<()> {
-    let cli = target_root.join("renium.exe");
-    let home = env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .context("USERPROFILE is unavailable")?;
-    let stable_root = home.join(".renium").join("bin");
-    fs::create_dir_all(&stable_root)?;
-    remove_retired_images(&stable_root);
-    for alias in [target_root.join("rbx.exe"), stable_root.join("rbx.exe")] {
-        remove_old_image(&alias, alias.parent().unwrap())?;
-        if fs::hard_link(&cli, &alias).is_err() {
-            fs::copy(&cli, &alias)?;
-        }
-    }
-    for stale in [
-        target_root.join("rbx-run.ps1"),
-        stable_root.join("rbx-run.ps1"),
-        stable_root.join("renium.exe"),
-    ] {
-        if stale.is_file() {
-            fs::remove_file(stale)?;
-        }
-    }
-    // Git Bash resolves `rbx` to rbx.exe by itself; the POSIX launcher only
-    // doubled the cost of every call, so neither root keeps one.
-    for stale in [target_root.join("rbx"), stable_root.join("rbx")] {
-        if stale.is_file() && is_renium_launcher(&stale) {
-            fs::remove_file(stale)?;
-        }
-    }
-    for launcher in SHARED_CORE_LAUNCHERS {
-        let source = target_root.join(launcher);
-        if launcher != "rbx" && source.is_file() {
-            fs::copy(source, stable_root.join(launcher))?;
-        }
-    }
-    let agent_instructions = target_root.join(AGENT_INSTRUCTIONS_FILE);
-    if agent_instructions.is_file() {
-        fs::copy(
-            agent_instructions,
-            stable_root.join(AGENT_INSTRUCTIONS_FILE),
-        )?;
-    }
-    let agent_guides = target_root.join(AGENT_GUIDES_DIRECTORY);
-    if agent_guides.is_dir() {
-        let destination = stable_root.join(AGENT_GUIDES_DIRECTORY);
-        if destination.is_dir() {
-            fs::remove_dir_all(&destination)?;
-        } else if destination.exists() {
-            fs::remove_file(&destination)?;
-        }
-        copy_directory(&agent_guides, &destination)?;
-    }
-    Ok(())
-}
-
 fn is_renium_launcher(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|text| {
         let text = text.to_ascii_lowercase();
@@ -2535,139 +1965,250 @@ fn is_renium_launcher(path: &Path) -> bool {
     })
 }
 
-fn install_shared_core_files(target: &Path, core_root: &Path) -> Result<()> {
+/// Writes what `plan` installs beside what it replaces.
+fn prepare_swap(plan: &UpdatePlan) -> Result<swap::Swap> {
+    let mut swap = swap::Swap::default();
+    if let Some(core) = plan.core_stage.as_deref() {
+        if let Some(root) = managed_core_root(&plan.target) {
+            #[cfg(windows)]
+            finish_windows_core(core)?;
+            swap.add(core, &root)?;
+            drop_old_guides(&mut swap, core, &root);
+            #[cfg(windows)]
+            add_windows_commands(&mut swap, core, &root)?;
+        } else {
+            add_shared_core_files(&mut swap, &plan.target, core)?;
+        }
+    }
+    // On a Mac the setup of the new version installs it (`set_up_updated_studio`).
+    if !cfg!(target_os = "macos")
+        && let Some(plugin) = &plan.plugin
+    {
+        swap.add(&plugin.source, &plugin.target)?;
+    }
+    Ok(swap)
+}
+
+fn add_shared_core_files(swap: &mut swap::Swap, target: &Path, core: &Path) -> Result<()> {
     let root = target
         .parent()
         .context("The running Renium CLI has no installation directory")?;
-    let executable = if cfg!(windows) {
-        "renium.exe"
-    } else {
-        "renium"
-    };
-    let mut installs = vec![(core_root.join(executable), target.to_path_buf())];
+    swap.add(&core.join(PROGRAM), target)?;
     for name in SHARED_CORE_LAUNCHERS {
-        let source = core_root.join(name);
-        let destination = root.join(name);
+        let (source, destination) = (core.join(name), root.join(name));
         if source.is_file() && destination.is_file() && is_renium_launcher(&destination) {
-            installs.push((source, destination));
+            swap.add(&source, &destination)?;
         }
     }
-    for name in SHARED_CORE_FILES {
-        let source = core_root.join(name);
-        if source.is_file() {
-            installs.push((source, root.join(name)));
+    for name in SHARED_CORE_FILES.iter().chain([&AGENT_GUIDES_DIRECTORY]) {
+        let source = core.join(name);
+        if source.exists() {
+            swap.add(&source, &root.join(name))?;
         }
     }
-    for (source, destination) in installs {
-        install_bytes(&destination, &fs::read(source)?)?;
+    drop_old_guides(swap, core, root);
+    Ok(())
+}
+
+fn drop_old_guides(swap: &mut swap::Swap, core: &Path, root: &Path) {
+    let guides = core.join(AGENT_GUIDES_DIRECTORY);
+    if guides.is_dir() {
+        swap.drop_others(&guides, &root.join(AGENT_GUIDES_DIRECTORY));
     }
-    let agent_guides = core_root.join(AGENT_GUIDES_DIRECTORY);
-    if agent_guides.is_dir() {
-        install_directory(&agent_guides, &root.join(AGENT_GUIDES_DIRECTORY))?;
+}
+
+#[cfg(windows)]
+fn finish_windows_core(core: &Path) -> Result<()> {
+    let _ = fs::remove_file(core.join("rbx"));
+    let (program, command) = (core.join(PROGRAM), core.join("rbx.exe"));
+    fs::hard_link(&program, &command).or_else(|_| fs::copy(&program, &command).map(|_| ()))?;
+    Ok(())
+}
+
+/// The folder of commands gets what people and agents use there. Git Bash
+/// resolves `rbx` to rbx.exe by itself; the POSIX launcher only doubled the cost
+/// of every call, so neither folder keeps one.
+#[cfg(windows)]
+fn add_windows_commands(swap: &mut swap::Swap, core: &Path, root: &Path) -> Result<()> {
+    let commands = windows_commands()?;
+    for name in [
+        "rbx.cmd",
+        AGENT_INSTRUCTIONS_FILE,
+        AGENT_GUIDES_DIRECTORY,
+        "rbx.exe",
+    ] {
+        if core.join(name).exists() {
+            swap.add(&core.join(name), &commands.join(name))?;
+        }
+    }
+    drop_old_guides(swap, core, &commands);
+    for stale in ["rbx-run.ps1", "renium.exe"].map(|name| commands.join(name)) {
+        if stale.is_file() {
+            swap.drop_file(stale);
+        }
+    }
+    for launcher in [root, &commands].map(|folder| folder.join("rbx")) {
+        if is_renium_launcher(&launcher) {
+            swap.drop_file(launcher);
+        }
     }
     Ok(())
 }
 
-fn apply_staged_update_plan(
-    plan: &DeferredUpdatePlan,
-    _lifecycle_lock: &LifecycleLock,
-) -> Result<Vec<String>> {
-    let mut notices = Vec::new();
-    if let Some(plugin) = plan.plugin.as_ref() {
-        let bytes = fs::read(&plugin.source)
-            .with_context(|| format!("Failed to read {}", plugin.source.display()))?;
-        crate::app::setup::validate_rbxm_version(&bytes, &plan.version)?;
-        #[cfg(target_os = "macos")]
-        let installed_by_setup = if let Some(core_root) = plan
-            .managed_studio_core_stage
-            .as_deref()
-            .or(plan.core_stage.as_deref())
-        {
-            let target_dir = plugin
-                .target
-                .parent()
-                .context("Studio plugin target has no parent")?;
-            let mut command = Command::new(core_root.join("renium"));
-            command
-                .arg("setup")
-                .arg("--repair")
-                .arg("--file")
-                .arg(&plugin.source);
-            // An older release only puts its own native helper back in a full setup.
-            if Version::parse(&plan.version)? >= Version::parse(crate::app::build::VERSION)? {
-                command.arg("--dir").arg(target_dir);
-            }
-            _lifecycle_lock.apply_to_command(&mut command);
-            let status = command
-                .status()
-                .context("Failed to start the updated Renium Studio setup")?;
-            if !status.success() {
-                bail!("Updated Renium Studio setup exited with {status}");
-            }
-            true
-        } else {
-            false
-        };
-        #[cfg(not(target_os = "macos"))]
-        let installed_by_setup = false;
-        if !installed_by_setup {
-            install_bytes(&plugin.target, &bytes)?;
+#[cfg(windows)]
+fn windows_commands() -> Result<PathBuf> {
+    let home = env::var_os("USERPROFILE").context("USERPROFILE is unavailable")?;
+    Ok(PathBuf::from(home).join(".renium").join("bin"))
+}
+
+/// The part of an update during which no daemon runs. What it replaced is back
+/// in its place when it fails.
+fn install(plan: &UpdatePlan, swap: &mut swap::Swap, lock: &LifecycleLock) -> Result<()> {
+    let _profile = crate::app::profile::span("the new version is put in place");
+    crate::project::workflows::stop_all_daemons_for_update()?;
+    let installed = (|| -> Result<()> {
+        #[cfg(windows)]
+        if let Some(core) = managed_core_root(&plan.target).filter(|_| plan.core_stage.is_some()) {
+            stop_audio_and_fps_workers_under(&core);
         }
+        swap.put()?;
+        #[cfg(target_os = "macos")]
+        set_up_updated_studio(plan, lock)?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = (plan, lock);
+        Ok(())
+    })();
+    let Err(error) = installed else {
+        return Ok(());
+    };
+    Err(error.context(match swap.go_back() {
+        Ok(()) => "The update failed and the version before it is back in place".to_string(),
+        Err(back) => format!("The update failed. {back:#}"),
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn set_up_updated_studio(plan: &UpdatePlan, lock: &LifecycleLock) -> Result<()> {
+    use crate::studio::native::serializer;
+
+    serializer::recover_studio_patch_install()?;
+    let Some(plugin) = &plan.plugin else {
+        serializer::keep_helper_of_update();
+        return Ok(());
+    };
+    // The managed Studio can need the program of another processor than this one.
+    let program = match &plan.managed_studio_core_stage {
+        Some(core) if Some(core) != plan.core_stage.as_ref() => core.join(PROGRAM),
+        _ => plan.target.clone(),
+    };
+    let before = fs::read(&plugin.target).ok();
+    let mut command = Command::new(program);
+    command
+        .args(["setup", "--repair", "--file"])
+        .arg(&plugin.source);
+    // An older release only puts its own native helper back in a full setup.
+    if Version::parse(&plan.version)? >= Version::parse(crate::app::build::VERSION)? {
+        let folder = plugin.target.parent();
+        let folder = folder.context("Studio plugin target has no parent")?;
+        command.arg("--dir").arg(folder);
     }
-    for install in &plan.extension_installs {
-        for editor in &install.editors {
-            let output = child_command(&editor.cli)
-                .arg("--extensions-dir")
-                .arg(&editor.root)
-                .arg("--install-extension")
-                .arg(&install.source)
-                .arg("--force")
-                .output()
-                .with_context(|| format!("Failed to start {}", editor.cli.display()))?;
-            if output.status.success() {
-                continue;
-            }
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            if editor_requires_restart(&text) {
-                notices.push(format!(
-                    "{} must be restarted before its Renium extension can update to {}; after restarting it, run `rbx upd apply --component extension`",
+    lock.apply_to_command(&mut command);
+    let status = command
+        .status()
+        .context("Failed to start the updated Renium Studio setup")?;
+    if !status.success() {
+        let restored = match before {
+            Some(before) => install_bytes(&plugin.target, &before),
+            None => Ok(()),
+        }
+        .and_then(|()| serializer::setup_studio_patch(false));
+        let error = anyhow::anyhow!("Updated Renium Studio setup exited with {status}");
+        return Err(match restored {
+            Ok(_) => error,
+            Err(back) => error.context(format!("Roblox Studio was not put back: {back:#}")),
+        });
+    }
+    serializer::keep_helper_of_update();
+    Ok(())
+}
+
+fn still_old(guide: &Path) -> String {
+    format!(
+        "another program holds {}, so it is still the one of the version before; `rbx upd apply` replaces it once that has ended",
+        guide.display()
+    )
+}
+
+/// What needs no lock: other commands go on meanwhile.
+fn finish_update(plan: &UpdatePlan) -> ExtensionsInstalled {
+    thread::scope(|scope| {
+        let extensions = scope.spawn(|| install_extensions(plan));
+        reopen_studios(&plan.studio_reopen_targets);
+        extensions.join().unwrap_or_default()
+    })
+}
+
+#[derive(Default)]
+struct ExtensionsInstalled {
+    notices: Vec<String>,
+    failed: Vec<String>,
+}
+
+fn install_extensions(plan: &UpdatePlan) -> ExtensionsInstalled {
+    let retry = "`rbx upd apply --component extension`";
+    let install = |extension: &Path, editor: &EditorExtensionInstall| {
+        let output = child_command(&editor.cli)
+            .arg("--extensions-dir")
+            .arg(&editor.root)
+            .arg("--install-extension")
+            .arg(extension)
+            .arg("--force")
+            .output()
+            .with_context(|| format!("Failed to start {}", editor.cli.display()))?;
+        if output.status.success() {
+            return Ok(None);
+        }
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if editor_requires_restart(&text) {
+            return Ok(Some(format!(
+                "{} must be restarted before its Renium extension can update to {}; after restarting it, run {retry}",
+                editor_display_name(&editor.cli),
+                plan.version
+            )));
+        }
+        let detail = text
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty() && !line.starts_with("at "))
+            .unwrap_or("");
+        bail!(
+            "{} exited with {}: {detail}",
+            editor.cli.display(),
+            output.status
+        )
+    };
+    let mut told = ExtensionsInstalled::default();
+    thread::scope(|scope| {
+        let installs = (plan.extension_installs.iter())
+            .flat_map(|install| (install.editors.iter()).map(|editor| (&install.source, editor)))
+            .map(|(extension, editor)| (editor, scope.spawn(|| install(extension, editor))))
+            .collect::<Vec<_>>();
+        for (editor, installed) in installs {
+            match joined(installed) {
+                Ok(notice) => told.notices.extend(notice),
+                Err(error) => told.failed.push(format!(
+                    "the Renium extension of {} was not updated to {}: {error:#}. {retry} tries it again",
                     editor_display_name(&editor.cli),
                     plan.version
-                ));
-                continue;
+                )),
             }
-            let detail = text
-                .lines()
-                .map(str::trim)
-                .rfind(|line| !line.is_empty() && !line.starts_with("at "))
-                .unwrap_or("");
-            bail!(
-                "Extension installer {} exited with {}: {detail}",
-                editor.cli.display(),
-                output.status
-            );
         }
-    }
-    if plan.components.contains(&UpdateComponent::Cli)
-        && let Some(core_root) = plan.core_stage.as_deref()
-    {
-        #[cfg(windows)]
-        if let Some(target_root) = managed_core_root(&plan.target) {
-            install_directory(core_root, &target_root)?;
-            install_windows_rbx_aliases(&target_root)?;
-        } else {
-            install_shared_core_files(&plan.target, core_root)?;
-        }
-        #[cfg(not(windows))]
-        install_cli_update(&plan.target, core_root)?;
-    }
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::keep_helper_of_update();
-    Ok(notices)
+    });
+    told
 }
 
 fn editor_requires_restart(installer_output: &str) -> bool {
@@ -2686,268 +2227,14 @@ fn editor_display_name(cli: &Path) -> String {
     }
 }
 
-fn pending_update_transaction_path() -> Result<PathBuf> {
-    Ok(lifecycle_state_dir()?.join("update-transaction.json"))
-}
-
-fn write_pending_update_transaction(plan: &DeferredUpdatePlan) -> Result<()> {
-    let path = pending_update_transaction_path()?;
-    let mut bytes = serde_json::to_vec_pretty(plan)?;
-    bytes.push(b'\n');
-    install_bytes(&path, &bytes)
-}
-
-fn clear_pending_update_transaction() -> Result<()> {
-    let path = pending_update_transaction_path()?;
-    recover_file_install(&path)?;
-    if path.is_file() {
-        fs::remove_file(&path).with_context(|| format!("Failed to remove {}", path.display()))?;
-    }
-    Ok(())
-}
-
-fn prepared_plan_is_superseded(
-    phase: &str,
-    plan_version: &str,
-    current_version: &str,
-    latest_version: Option<&str>,
-) -> bool {
-    if phase != "prepared" {
-        return false;
-    }
-    let Ok(staged) = Version::parse(plan_version) else {
-        return false;
-    };
-    if Version::parse(current_version).is_ok_and(|current| staged <= current) {
-        return true;
-    }
-    latest_version
-        .and_then(|latest| Version::parse(latest).ok())
-        .is_some_and(|latest| latest > staged)
-}
-
-fn recover_pending_update_transaction(
-    lifecycle_lock: &LifecycleLock,
-    manifest_source: &str,
-) -> Result<Option<String>> {
-    let path = pending_update_transaction_path()?;
-    recover_file_install(&path)?;
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let mut plan: DeferredUpdatePlan = serde_json::from_slice(
-        &fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?,
-    )
-    .with_context(|| format!("Invalid update transaction journal {}", path.display()))?;
-    let originals = plan
-        .originals
-        .as_ref()
-        .context("The interrupted update has no durable original-state baseline")?;
-    verify_update_originals(originals)?;
-    if plan.phase == "applied" {
-        clear_pending_update_transaction()?;
-        if let Err(error) = fs::remove_dir_all(&plan.stage)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "[renium] warning: failed to remove completed update stage {}: {error}",
-                plan.stage.display()
-            );
-        }
-        return Ok(None);
-    }
-    if plan.phase == "prepared" {
-        let latest = fetch_manifest(manifest_source)
-            .ok()
-            .filter(|manifest| verify_manifest(manifest).is_ok())
-            .map(|manifest| manifest.payload.version);
-        if prepared_plan_is_superseded(
-            &plan.phase,
-            &plan.version,
-            crate::app::build::VERSION,
-            latest.as_deref(),
-        ) {
-            clear_pending_update_transaction()?;
-            if let Err(error) = fs::remove_dir_all(&plan.stage)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!(
-                    "[renium] warning: failed to remove superseded update stage {}: {error}",
-                    plan.stage.display()
-                );
-            }
-            return Ok(None);
-        }
-    }
-    crate::project::workflows::stop_all_daemons_for_update()?;
-    #[cfg(windows)]
-    if plan_mutates_running_executable(&plan)? {
-        schedule_windows_update(&plan, plan.core_stage.as_deref())?;
-        return Ok(Some(plan.version));
-    }
-    plan.phase = "applying".to_string();
-    write_pending_update_transaction(&plan)?;
-    let notices = match apply_staged_update_plan(&plan, lifecycle_lock) {
-        Ok(notices) => notices,
-        Err(error) => {
-            if let Err(rollback_error) = restore_update_originals(
-                plan.originals
-                    .as_ref()
-                    .context("The interrupted update has no original-state baseline")?,
-            ) {
-                reopen_studios(&plan.studio_reopen_targets);
-                return Err(error).context(format!(
-                    "Interrupted update rollback was incomplete: {rollback_error:#}"
-                ));
-            }
-            reopen_studios(&plan.studio_reopen_targets);
-            clear_pending_update_transaction()?;
-            return Err(error).context(format!(
-                "Could not finish the interrupted Renium {} update; the original installation was restored",
-                plan.version
-            ));
-        }
-    };
-    for notice in &notices {
-        eprintln!("[renium] warning: {notice}");
-    }
-    reopen_studios(&plan.studio_reopen_targets);
-    plan.phase = "applied".to_string();
-    write_pending_update_transaction(&plan)?;
-    clear_pending_update_transaction()?;
-    if let Err(error) = fs::remove_dir_all(&plan.stage)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!(
-            "[renium] warning: failed to remove recovered update stage {}: {error}",
-            plan.stage.display()
-        );
-    }
-    Ok(None)
-}
-
-#[cfg(windows)]
-fn schedule_windows_update(plan: &DeferredUpdatePlan, core_root: Option<&Path>) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-
-    let plan_path = plan.stage.join("update-plan.json");
-    fs::write(&plan_path, serde_json::to_vec(plan)?)
-        .with_context(|| format!("Failed to write {}", plan_path.display()))?;
-    let helper_source = core_root.map_or(resolved_current_executable()?, |root| {
-        root.join("renium.exe")
-    });
-    let helper = env::temp_dir().join(format!(
-        "renium-update-helper-{}-{}.exe",
-        std::process::id(),
-        current_millis()
-    ));
-    fs::copy(&helper_source, &helper)
-        .with_context(|| format!("Failed to create update helper {}", helper.display()))?;
-    let result = deferred_update_result_path()?;
-    let result_parent = result
-        .parent()
-        .context("Deferred update result has no parent directory")?;
-    fs::create_dir_all(result_parent)?;
-    let result_probe = result_parent.join(format!(
-        ".update-result-probe-{}-{}",
-        std::process::id(),
-        current_millis()
-    ));
-    fs::write(&result_probe, b"probe")?;
-    fs::remove_file(&result_probe)?;
-    if result.is_file() {
-        fs::remove_file(&result)?;
-    }
-    let fallback_result = helper.with_extension("result.json");
-    let mut command = Command::new(&helper);
-    command
-        .arg("update-helper")
-        .arg("--parent-pid")
-        .arg(std::process::id().to_string())
-        .arg("--plan")
-        .arg(&plan_path)
-        .arg("--result")
-        .arg(&result)
-        .arg("--fallback-result")
-        .arg(&fallback_result)
-        .arg("--transaction-id")
-        .arg(&plan.transaction_id)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x08000000);
-    write_pending_update_transaction(plan)?;
-    let parent_start_identity = process_start_identity(std::process::id())
-        .context("Could not read the update parent process start identity")?;
-    let mut reservation = UpdateHelperReservation {
-        transaction_id: plan.transaction_id.clone(),
-        helper: helper.clone(),
-        parent_pid: std::process::id(),
-        parent_start_identity,
-        helper_pid: None,
-        helper_start_identity: None,
-        phase: "reserved".to_string(),
-    };
-    write_update_helper_reservation(&reservation)?;
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = clear_update_helper_reservation(&plan.transaction_id);
-            let _ = fs::remove_file(&helper);
-            return Err(error).context("Failed to schedule the Renium CLI replacement");
-        }
-    };
-    let helper_pid = child.id();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let helper_start_identity = loop {
-        if let Some(identity) = process_start_identity(helper_pid) {
-            break identity;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = clear_update_helper_reservation(&plan.transaction_id);
-            let _ = fs::remove_file(&helper);
-            bail!("Could not read the update helper process start identity");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    reservation.helper_pid = Some(helper_pid);
-    reservation.helper_start_identity = Some(helper_start_identity);
-    reservation.phase = "spawned".to_string();
-    if let Err(error) = write_update_helper_reservation(&reservation) {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = clear_update_helper_reservation(&plan.transaction_id);
-        let _ = fs::remove_file(&helper);
-        return Err(error).context("Failed to publish update helper ownership");
-    }
-    // Send the receipt before exiting. The helper can claim and remove
-    // its reservation before the MCP host gets scheduled again.
-    if env::var_os("RENIUM_MCP_UPDATE_RECEIPT").is_some() {
-        println!("{}{}", MCP_RECEIPT, serde_json::to_string(&reservation)?);
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn install_cli_update(target: &Path, core_root: &Path) -> Result<()> {
-    if let Some(target_root) = managed_core_root(target) {
-        install_directory(core_root, &target_root)
-    } else {
-        install_shared_core_files(target, core_root)
-    }
-}
-
+/// The end of an update from Renium 0.7.9 or older on Windows: that one starts
+/// the program it has downloaded and exits, for it to take its place.
 pub fn run_update_helper(args: UpdateHelperArgs) -> Result<()> {
     let helper = env::current_exe().context("Failed to locate the update helper")?;
-    let mut plan: DeferredUpdatePlan = serde_json::from_slice(
+    let plan: UpdatePlan = serde_json::from_slice(
         &fs::read(&args.plan).with_context(|| format!("Failed to read {}", args.plan.display()))?,
     )
     .context("Invalid deferred update plan")?;
-    if plan.transaction_id != args.transaction_id {
-        bail!("The deferred update plan does not match this helper reservation");
-    }
     let helper_start_identity = process_start_identity(std::process::id())
         .context("Could not read the update helper process start identity")?;
     let reservation_deadline = Instant::now() + Duration::from_secs(1);
@@ -2976,106 +2263,45 @@ pub fn run_update_helper(args: UpdateHelperArgs) -> Result<()> {
         if Instant::now() >= parent_deadline {
             bail!("The previous Renium process did not exit within 30 seconds");
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(10));
     }
-    let lifecycle_lock = acquire_lifecycle_lock()?;
-    reservation.phase = "claimed".to_string();
-    write_update_helper_reservation(&reservation)?;
-    let outcome = (|| -> Result<Vec<String>> {
-        #[cfg(windows)]
-        if plan.unattended
-            && let Err(error) = auto::refuse_when_anything_runs()
-        {
-            let _ = clear_pending_update_transaction();
-            let _ = fs::remove_dir_all(&plan.stage);
-            return Err(error);
+    let installed = acquire_lifecycle_lock().and_then(|lock| {
+        let _ = fs::remove_file(lifecycle_state_dir()?.join("update-transaction.json"));
+        if plan.unattended {
+            auto::refuse_when_busy()?;
         }
-        crate::project::workflows::stop_all_daemons_for_update()?;
-        if let Some(target_root) = managed_core_root(&plan.target) {
-            recover_core_install(&target_root)?;
+        let mut swap = prepare_swap(&plan)?;
+        install(&plan, &mut swap, &lock)?;
+        reservation.phase = HELPER_INSTALLED.to_string();
+        let _ = write_update_helper_reservation(&reservation);
+        Ok(swap.held().iter().map(|guide| still_old(guide)).collect())
+    });
+    let (error, notices): (_, Vec<String>) = match installed {
+        Ok(held) => {
+            let told = finish_update(&plan);
+            (None, [told.failed, told.notices, held].concat())
         }
-        #[cfg(target_os = "macos")]
-        crate::studio::native::serializer::recover_studio_patch_install()?;
-        verify_update_originals(
-            plan.originals
-                .as_ref()
-                .context("The deferred update has no original-state baseline")?,
-        )?;
-        plan.phase = "applying".to_string();
-        write_pending_update_transaction(&plan)?;
-        let notices = match apply_staged_update_plan(&plan, &lifecycle_lock) {
-            Ok(notices) => notices,
-            Err(error) => {
-                if let Err(rollback_error) = restore_update_originals(
-                    plan.originals
-                        .as_ref()
-                        .context("The deferred update has no original-state baseline")?,
-                ) {
-                    reopen_studios(&plan.studio_reopen_targets);
-                    return Err(error).context(format!(
-                        "Deferred update rollback was incomplete: {rollback_error:#}"
-                    ));
-                }
-                reopen_studios(&plan.studio_reopen_targets);
-                return Err(error);
-            }
-        };
-        reopen_studios(&plan.studio_reopen_targets);
-        plan.phase = "applied".to_string();
-        write_pending_update_transaction(&plan)?;
-        clear_pending_update_transaction()?;
-        Ok(notices)
-    })();
-    let errors = outcome
-        .as_ref()
-        .err()
-        .map(|error| vec![format!("{error:#}")])
-        .unwrap_or_default();
-    let notices = outcome.as_ref().ok().cloned().unwrap_or_default();
-    if outcome.is_ok()
-        && let Err(error) = fs::remove_dir_all(&plan.stage)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!(
-            "[renium] warning: failed to remove update stage {}: {error}",
-            plan.stage.display()
-        );
-    }
+        Err(error) => {
+            reopen_studios(&plan.studio_reopen_targets);
+            (Some(error), Vec::new())
+        }
+    };
+    let _ = fs::remove_dir_all(&plan.stage);
     let record = DeferredUpdateResult {
-        ok: errors.is_empty(),
+        ok: error.is_none(),
         version: plan.version,
         target: plan.target,
-        error: (!errors.is_empty()).then(|| errors.join("; ")),
+        error: error.as_ref().map(|error| format!("{error:#}")),
         helper,
         notices,
     };
-    let primary_written = match write_deferred_update_result(&args.result, &record) {
-        Ok(()) => true,
-        Err(error) => match write_deferred_update_result(&args.fallback_result, &record) {
-            // Keep the reservation as the exact address of the fallback result.
-            Ok(()) => false,
-            Err(fallback_error) => {
-                eprintln!(
-                    "[renium] warning: update completed but neither result file could be written: {error:#}; fallback: {fallback_error:#}"
-                );
-                false
-            }
-        },
-    };
-    if primary_written && let Err(error) = clear_update_helper_reservation(&plan.transaction_id) {
-        eprintln!(
-            "[renium] warning: failed to clear the completed update helper reservation: {error:#}"
-        );
-    }
-    drop(lifecycle_lock);
-    if record.ok {
-        Ok(())
+    // The reservation stays as the address of a result beside the helper.
+    if write_deferred_update_result(&args.result, &record).is_ok() {
+        clear_update_helper_reservation(&args.transaction_id)?;
     } else {
-        bail!(
-            "{}",
-            record.error.as_deref().unwrap_or("Deferred update failed")
-        )
+        write_deferred_update_result(&args.fallback_result, &record)?;
     }
+    error.map_or(Ok(()), Err)
 }
 
 fn fetch_artifact(artifact: &UpdateArtifact, stage: &Path, file_name: &str) -> Result<Vec<u8>> {
@@ -3398,73 +2624,6 @@ fn write_deferred_update_result(path: &Path, result: &DeferredUpdateResult) -> R
     let mut bytes = serde_json::to_vec_pretty(result)?;
     bytes.push(b'\n');
     install_bytes(path, &bytes)
-}
-
-#[cfg(windows)]
-const MCP_RECEIPT: &str = "\x1eRENIUM_MCP_UPDATE:";
-
-/// The CLI must exit before its helper can swap the installation. Keep
-/// the MCP call open until its own helper has finished, so the next step
-/// starts a fresh worker and can never fall into the middle of the swap.
-#[cfg(windows)]
-pub(super) fn finish_mcp_update(parent_pid: u32, text: &mut String) -> Result<()> {
-    let Some(receipt) = text.lines().find_map(|line| line.strip_prefix(MCP_RECEIPT)) else {
-        return Ok(());
-    };
-    let reservation: UpdateHelperReservation = serde_json::from_str(receipt)?;
-    anyhow::ensure!(
-        reservation.parent_pid == parent_pid,
-        "Unexpected update receipt"
-    );
-    *text = text
-        .lines()
-        .filter(|line| !line.starts_with(MCP_RECEIPT))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if let (Some(pid), Some(identity)) =
-        (reservation.helper_pid, &reservation.helper_start_identity)
-    {
-        let started = Instant::now();
-        while reservation_process_is_alive(pid, identity) {
-            anyhow::ensure!(
-                started.elapsed() < Duration::from_secs(900),
-                "Update helper is still running. Let it finish before using Renium."
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-    let bytes = fs::read(deferred_update_result_path()?)
-        .or_else(|_| fs::read(reservation.helper.with_extension("result.json")))
-        .context("No update result. Run rbx upd check before retrying")?;
-    let result: DeferredUpdateResult = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        result.helper == reservation.helper,
-        "Update result belongs to another installation. Run rbx upd check."
-    );
-    anyhow::ensure!(
-        result.ok,
-        "Update failed: {}",
-        result.error.as_deref().unwrap_or("run rbx upd check")
-    );
-    if let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str(text) {
-        if let Some(applied) = object.remove("scheduled") {
-            object.insert("applied".into(), applied);
-        }
-        object.remove("recoveryScheduled");
-        object.insert("restartRequired".into(), json!(false));
-        object.insert("notices".into(), json!(result.notices));
-        *text = serde_json::to_string(&object)?;
-    } else {
-        *text = format!(
-            "Updated to {}. New commands use the installed CLI. Reconnect MCP to refresh the tool schema.",
-            result.version
-        );
-        for notice in result.notices {
-            text.push('\n');
-            text.push_str(&notice);
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn report_pending_update_result() {
@@ -3926,31 +3085,6 @@ mod result_tests {
     }
 
     #[test]
-    fn a_new_program_folder_waits_for_a_program_that_reads_it() {
-        let root = crate::tests::support::temp_dir("held-program");
-        let _cleanup = crate::system::files::OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let [installed, new] = ["installed", "new"].map(|name| {
-            fs::create_dir(root.join(name)).unwrap();
-            fs::write(root.join(name).join("program"), name).unwrap();
-            root.join(name)
-        });
-        let held = fs::File::open(new.join("program")).unwrap();
-        let reader = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(200));
-            drop(held);
-        });
-        let replaced = replace_core_directory(&installed, &new);
-        reader.join().unwrap();
-        replaced.unwrap();
-        assert_eq!(
-            fs::read_to_string(installed.join("program")).unwrap(),
-            "new"
-        );
-    }
-
-    #[test]
     fn update_results_use_exact_paths_and_recover_legacy_helpers_once() {
         let root = crate::tests::support::temp_dir("update-results");
         let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -4037,6 +3171,50 @@ mod result_tests {
     }
 
     #[test]
+    fn commands_go_on_once_the_helper_of_an_older_update_has_installed() {
+        let mut other = crate::tests::support::sleeper();
+        let start = process_start_identity(other.id());
+        let reservation = |phase: &str, helper: bool, parent: &str| UpdateHelperReservation {
+            transaction_id: "test".into(),
+            helper: PathBuf::new(),
+            parent_pid: other.id(),
+            parent_start_identity: parent.into(),
+            helper_pid: helper.then_some(other.id()),
+            helper_start_identity: start.clone().filter(|_| helper),
+            phase: phase.into(),
+        };
+        let started = start.clone().unwrap();
+        let runs = [
+            installs_still(&reservation("reserved", false, &started)),
+            installs_still(&reservation("spawned", true, "ended")),
+            installs_still(&reservation(HELPER_INSTALLED, true, "ended")),
+            installs_still(&reservation("spawned", false, "ended")),
+        ];
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(runs, [true, true, false, false]);
+    }
+
+    #[test]
+    fn the_plan_of_renium_0_7_9_is_read() {
+        let backup = json!({ "target": "p", "backup": "b", "existed": true, "directory": false, "sha256": "0" });
+        let plan = json!({
+            "transactionId": "7-1", "phase": "prepared", "version": "0.7.10",
+            "originals": { "file_backups": [backup], "extension_backups": [], "core_backups": [] },
+            "target": "bin/renium.exe", "stage": "stage", "coreStage": "stage/core",
+            "managedStudioCoreStage": null,
+            "plugin": { "source": "stage/Renium.rbxm", "target": "Plugins/Renium.rbxm" },
+            "extensionInstalls": [{ "source": "a.vsix", "editors": [{ "cli": "code", "root": "r" }] }],
+            "components": ["cli", "plugin", "extension"],
+            "studioReopenTargets": [], "localStudiosLeftOpen": 1, "unattended": true
+        });
+        let plan: UpdatePlan = serde_json::from_value(plan).unwrap();
+        assert_eq!(plan.core_stage.as_deref(), Some(Path::new("stage/core")));
+        assert_eq!(plan.extension_installs[0].editors.len(), 1);
+        assert!(plan.unattended && plan.components.len() == 3);
+    }
+
+    #[test]
     fn a_helper_reads_its_reservation_while_the_update_writes_it() {
         let root = crate::tests::support::temp_dir("update-reservation");
         let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -4072,42 +3250,6 @@ mod result_tests {
         });
         let left = helper_reservation_in(&path).unwrap().unwrap();
         assert_eq!(left.helper_pid, Some(29));
-    }
-
-    /// Without room for a copy, what is removed first is gone.
-    #[test]
-    fn going_back_leaves_alone_what_the_update_had_not_replaced() {
-        let root = crate::tests::support::temp_dir("update-restore");
-        let _cleanup = crate::system::files::OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let (program, guides) = (root.join("bin/renium"), root.join("bin/guides"));
-        fs::create_dir_all(&guides).unwrap();
-        fs::write(&program, "old").unwrap();
-        fs::write(guides.join("sync.md"), "old").unwrap();
-        let backups = [&program, &guides]
-            .map(|path| {
-                snapshot_path(
-                    path,
-                    &root.join("originals").join(path.file_name().unwrap()),
-                )
-            })
-            .map(Result::unwrap);
-        let made = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
-        let before = [made(&program), made(&guides.join("sync.md"))];
-        backups
-            .iter()
-            .for_each(|backup| restore_path_backup(backup).unwrap());
-        assert_eq!([made(&program), made(&guides.join("sync.md"))], before);
-
-        fs::write(&program, "new").unwrap();
-        fs::write(guides.join("new.md"), "new").unwrap();
-        backups
-            .iter()
-            .for_each(|backup| restore_path_backup(backup).unwrap());
-        assert_eq!(fs::read(&program).unwrap(), b"old");
-        assert!(guides.join("sync.md").is_file() && !guides.join("new.md").exists());
-        assert_eq!(fs::read_dir(root.join("bin")).unwrap().count(), 2);
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -4154,37 +3296,6 @@ mod result_tests {
             let root = Path::new("/home/user").join(folder);
             assert_eq!(editor_manages(&root, Path::new(cli)), manages, "{folder}");
         }
-    }
-
-    #[test]
-    fn prepared_update_plan_is_superseded_by_newer_or_current_version() {
-        assert!(prepared_plan_is_superseded(
-            "prepared",
-            "0.6.12",
-            "0.6.11",
-            Some("0.6.14")
-        ));
-        assert!(prepared_plan_is_superseded(
-            "prepared", "0.6.12", "0.6.12", None
-        ));
-        assert!(prepared_plan_is_superseded(
-            "prepared", "0.6.12", "0.6.14", None
-        ));
-        assert!(!prepared_plan_is_superseded(
-            "applying",
-            "0.6.12",
-            "0.6.11",
-            Some("0.6.14")
-        ));
-        assert!(!prepared_plan_is_superseded(
-            "prepared",
-            "0.6.14",
-            "0.6.12",
-            Some("0.6.14")
-        ));
-        assert!(!prepared_plan_is_superseded(
-            "prepared", "0.6.14", "0.6.12", None
-        ));
     }
 
     #[test]

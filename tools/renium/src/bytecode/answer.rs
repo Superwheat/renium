@@ -211,17 +211,17 @@ pub(crate) fn listed<'p, K: Clone + Eq + Hash>(
 }
 
 /// At most `most` lines of the listing of `paths` for a field of an answer,
-/// and whether there are more.
+/// and how many of the paths they leave out.
 pub(crate) fn listed_paths<'p>(
     paths: impl IntoIterator<Item = &'p EditorInstancePath>,
     most: usize,
     shared: impl Fn(usize, usize) -> bool,
-) -> (Vec<Value>, bool) {
+) -> (Vec<Value>, usize) {
     let items = paths.into_iter().map(|path| ((), path)).collect::<Vec<_>>();
     let lines = listed(&items);
-    let cut = lines.len() > most;
+    let left_out = lines.iter().skip(most).map(|line| line.items.len()).sum();
     let shown = lines.iter().take(most).map(|line| line.path(&shared));
-    (shown.collect(), cut)
+    (shown.collect(), left_out)
 }
 
 /// `paths` for a field of an answer: how many there are and the first few.
