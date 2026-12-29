@@ -4,8 +4,10 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use rayon::prelude::*;
+use regex::Regex;
 use serde_json::{Value, json};
 
 use super::Failure;
@@ -16,10 +18,12 @@ use super::tools::{
     Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, is_filed_as,
     named_places, path_names, read_script, relative, script_files,
 };
+use crate::app::mcp::checks::{self, Chunk};
 use crate::cli::ScriptGrepArgs;
 use crate::project::config;
 use crate::project::package_links::refuse_read_only_copy;
 use crate::project::sourcemap::SourcemapNode;
+use crate::system::files::canonical_path;
 
 const LISTED: usize = 50;
 /// How many of the lines a move or a new name rewrote an answer shows.
@@ -1507,33 +1511,126 @@ pub(crate) fn astray(
         (found, names)
     });
     let read = read.collect::<Vec<_>>();
+    let map = OnceCell::new();
+    let leads_nowhere = |target: &Target| {
+        let is_whole = matches!(target, Target::At(names) if names.len() > 1);
+        if !is_whole || target.is_computed() || is_filed(target) {
+            return false;
+        }
+        let map = map.get_or_init(|| {
+            let built = mapping.built().ok();
+            built.map(|map| Requires::of_scripts(map, Scripts::of(map, |_| true)))
+        });
+        map.as_ref().is_some_and(|map| map.leads_nowhere(target))
+    };
+    let at_line = |file: &str, text: &str, line: usize| {
+        let text = text.lines().nth(line - 1).unwrap_or_default();
+        format!("{file}:{line}: {}", text.trim())
+    };
     let (mut broken, mut names) = (Vec::new(), Vec::new());
-    let mut map = None;
     for (script, (requires, undefined)) in scripts.iter().zip(read) {
         let file = relative(&loaded.root, script.file);
-        for Require { line, target, .. } in requires {
-            let is_whole = matches!(&target, Target::At(names) if names.len() > 1);
-            if !is_whole || target.is_computed() || is_filed(&target) {
-                continue;
-            }
-            let map = map.get_or_insert_with(|| {
-                let built = mapping.built().ok();
-                built.map(|map| Requires::of_scripts(map, Scripts::of(map, |_| true)))
-            });
-            if map.as_ref().is_some_and(|map| map.leads_nowhere(&target)) {
-                let text = script.now.lines().nth(line - 1).unwrap_or_default();
-                broken.push(format!("{file}:{line}: {}", text.trim()));
-            }
-        }
+        let astray = requires.iter().filter(|found| leads_nowhere(&found.target));
+        broken.extend(astray.map(|found| at_line(&file, script.now, found.line)));
         names.extend(undefined.into_iter().map(|(name, lines)| {
             let lines = lines.iter().map(usize::to_string).collect::<Vec<_>>();
             format!("{file}:{}: {name}", lines.join(","))
         }));
     }
-    let told = [("brokenRequires", broken), ("undefinedNames", names)];
+    let chunks = checks::chunks(&loaded.root);
+    let mut checks = calls_of_none(&mapping, &chunks);
+    for chunk in &chunks {
+        let (found, _) = requires(&chunk.text, &["ServerScriptService".into(), "".into()]);
+        let astray = found.iter().filter(|found| leads_nowhere(&found.target));
+        let file = told_file(&loaded.root, &chunk.file);
+        checks.extend(astray.map(|found| at_line(&file, &chunk.text, found.line)));
+    }
+    let told = [
+        ("brokenRequires", broken),
+        ("undefinedNames", names),
+        ("brokenChecks", checks),
+    ];
     let told = told.into_iter().filter(|(_, lines)| !lines.is_empty());
     told.map(|(key, lines)| (key, first_lines(lines, &[])))
         .collect()
+}
+
+/// A file of a kept check, which can stand above the folder of the place.
+pub(super) fn told_file(project: &Path, file: &Path) -> String {
+    let project = canonical_path(project).unwrap_or_default();
+    let around = checks::root(&project).unwrap_or_default();
+    relative(&around, Path::new(&relative(&project, file)))
+}
+
+/// The lines of kept checks that call a function of a module by a name that no
+/// script of the project has.
+fn calls_of_none(mapping: &ScriptMapping, chunks: &[Chunk]) -> Vec<String> {
+    static MODULE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\w+)\s*(?::[^=\n]+)?=\s*require\b").unwrap());
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        let required = r"require\s*\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)";
+        Regex::new(&format!(r"({required}|\w+)\s*[.:]\s*([A-Za-z_]\w*)\s*\(")).unwrap()
+    });
+    static OWN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[.]\s*(\w+)\s*=[^=]|function\s+[\w.]+[.:](\w+)").unwrap());
+    let own = chunks
+        .iter()
+        .flat_map(|chunk| OWN.captures_iter(&chunk.text));
+    let own = own.filter_map(|found| found.iter().skip(1).flatten().next());
+    let own = own.map(|name| name.as_str()).collect::<HashSet<_>>();
+    let mut calls = Vec::new();
+    for chunk in chunks {
+        let modules = MODULE.captures_iter(&chunk.text);
+        let modules = modules.map(|found| found.extract::<1>().1[0]);
+        let modules = modules.collect::<HashSet<_>>();
+        for found in CALL.captures_iter(&chunk.text) {
+            let (of, name) = (&found[1], found.get(2).expect("the pattern has it"));
+            let is_module = of.starts_with("require") || modules.contains(of);
+            if is_module && !own.contains(name.as_str()) {
+                calls.push((chunk, name));
+            }
+        }
+    }
+    let missing = calls.iter().map(|(_, name)| name.as_str());
+    let mut missing = missing.collect::<BTreeSet<_>>();
+    // Most stand in the modules the checks name.
+    let is_named = |file: &&PathBuf| {
+        let name = file.file_name().and_then(|name| name.to_str());
+        let name = name
+            .and_then(|name| name.split('.').next())
+            .unwrap_or_default();
+        chunks.iter().any(|chunk| chunk.text.contains(name))
+    };
+    let (first, others) = match missing.is_empty() {
+        true => return Vec::new(),
+        false => mapping.tree().0.iter().partition::<Vec<_>, _>(is_named),
+    };
+    for files in [first, others] {
+        if missing.is_empty() {
+            break;
+        }
+        let any = missing.iter().copied().collect::<Vec<_>>().join("|");
+        let any = Regex::new(&format!(r"\b(?:{any})\b")).expect("names are words");
+        let had = files.par_iter().flat_map_iter(|file| {
+            let text = read_script(file, "ck").unwrap_or_default();
+            let had = any.find_iter(&text).map(|found| found.as_str().to_owned());
+            had.collect::<HashSet<_>>()
+        });
+        for name in had.collect::<HashSet<_>>() {
+            missing.remove(name.as_str());
+        }
+    }
+    let gone = calls
+        .iter()
+        .filter(|(_, name)| missing.contains(name.as_str()));
+    let gone = gone.map(|(chunk, name)| {
+        let line = chunk.text[..name.start()].matches('\n').count() + 1;
+        let file = told_file(mapping.root, &chunk.file);
+        format!("{file}:{line}: no script has {}", name.as_str())
+    });
+    let mut gone = gone.collect::<Vec<_>>();
+    gone.dedup();
+    gone
 }
 
 /// Adds to the result of a command what is `astray`.
@@ -1544,6 +1641,12 @@ pub(crate) fn note_astray(result: &mut Value, astray: Vec<(&'static str, Vec<Str
         let new = new.filter(|line| !told.contains(line)).collect::<Vec<_>>();
         result[key] = json!([told, new].concat());
     }
+}
+
+/// `astray` of a push that names no scripts, which leaves the kept checks.
+pub(crate) fn astray_checks(project: &Path) -> Vec<(&'static str, Vec<String>)> {
+    let loaded = config::try_load_project(None, Some(project)).ok().flatten();
+    loaded.map_or_else(Vec::new, |loaded| astray(&loaded, &[]))
 }
 
 /// `astray` of script files as they are.
@@ -1738,7 +1841,58 @@ fn changes_to_requires(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tools::script_grep_at;
     use super::*;
+
+    #[test]
+    fn a_kept_check_that_uses_what_is_gone_is_told() {
+        let root = crate::tests::support::temp_dir("broken-checks");
+        let write = |file: &str, text: &str| {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let services = "src/ServerScriptService/Services";
+        write("renium.project.jsonc", "{\"schemaVersion\": 1}");
+        write(
+            &format!("{services}/Shop.luau"),
+            "local Shop = {}\nfunction Shop.Open() end\nreturn Shop",
+        );
+        write(
+            "tools/probe.luau",
+            "local Services = game.ServerScriptService.Services\nlocal Shop = require(Services.Shop)\nShop.Open()\nShop.Fake = print\nShop.Fake(1)\nShop:Close()\nworkspace:Raise()",
+        );
+        write(
+            "RENIUM/checks/shop.txt",
+            "# proves: it opens\n\n> play -s\n| Shop.Sell()\n\n> l --server 'require(game.ServerScriptService.Services.Shop).Buy(1)\n  require(game.ServerScriptService.Services.Bank)'\n\n> l --server -f tools/probe.luau\n",
+        );
+        let shop = root.join(services).join("Shop.luau");
+        let told = astray_files(&[shop]);
+        assert_eq!(
+            told,
+            [(
+                "brokenChecks",
+                vec![
+                    "RENIUM/checks/shop.txt:6: no script has Buy".to_owned(),
+                    "tools/probe.luau:6: no script has Close".to_owned(),
+                    "RENIUM/checks/shop.txt:7: require(game.ServerScriptService.Services.Bank)"
+                        .to_owned(),
+                ]
+            )]
+        );
+        let source = root.join("src");
+        for (word, file) in [
+            ("Close", "tools/probe.luau"),
+            ("Bank", "RENIUM/checks/shop.txt"),
+        ] {
+            let hits = script_grep_at(&root, &source, &json!({ "query": word }));
+            let hits = hits.map_err(|failure| failure.0.m).unwrap();
+            assert_eq!(hits["results"][0]["path"], file, "{hits}");
+        }
+        let answers = script_grep_at(&root, &source, &json!({ "query": "Sell" }));
+        let answers = answers.map_err(|failure| failure.0.m).unwrap();
+        assert_eq!(answers["results"], json!([]));
+    }
 
     #[test]
     fn a_require_follows_what_a_move_or_a_new_name_took_away() {

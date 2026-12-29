@@ -915,6 +915,11 @@ mod tests {
     }
 
     #[test]
+    fn the_server_of_a_test_waits_for_the_scripts_it_tries() {
+        native_test_passes("renium-test-copy-test.exe");
+    }
+
+    #[test]
     fn a_large_shader_cache_leaves_the_working_set_and_still_reads_right() {
         native_test_passes("renium-shader-cache-test.exe");
     }

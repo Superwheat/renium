@@ -214,6 +214,8 @@ macro_rules! calls {
             separate_saves_port() -> Option<u16> = super::separate_saves_port;
             separate_saves(test: Option<u32>, port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
             restore_saves() -> () = super::restore_saves;
+            try_scripts(swaps: &[crate::studio::native::test_copy::Swap]) -> () = super::try_scripts;
+            scripts_tried() -> () = super::scripts_tried;
             skip_waits(test: &str) -> () = super::skip_waits;
             weaken(ask: super::Weaken) -> [u64; 2] = super::weaken;
             history_diagnostic(title: &str) -> Value = super::history_diagnostic;

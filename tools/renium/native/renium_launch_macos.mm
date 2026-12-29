@@ -15,6 +15,7 @@
 #include "renium_panels_macos.h"
 #include "renium_saves_macos.h"
 #include "renium_settings_wait.h"
+#include "renium_test_copy.h"
 #endif
 #include "renium_players_macos.h"
 
@@ -65,6 +66,7 @@ void startPlayers()
         for (NSString* argument in NSProcessInfo.processInfo.arguments)
             server.emplace_back(argument.UTF8String);
     }
+    renium_test_copy::start(server);
     renium_players::start(server, enginePath, launcherPath);
 }
 

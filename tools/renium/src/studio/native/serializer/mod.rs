@@ -31,6 +31,8 @@ mod packages;
 pub(crate) mod probes;
 #[cfg(any(windows, target_os = "macos", test))]
 mod save_requests;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use super::test_copy::{scripts_tried, try_scripts};
 mod texture_memory;
 pub(crate) use texture_memory::with_texture_memory;
 #[cfg(any(windows, target_os = "linux"))]

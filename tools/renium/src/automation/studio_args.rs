@@ -11,6 +11,7 @@ use crate::cli::{
     StartStopPlayArgs, StudioChangeStateArgs, StudioDeviceArgs, TypeArgs, UiArgs, WaitUntilArgs,
 };
 use crate::studio::automation::network::Preset;
+use crate::studio::automation::trial::Trial;
 use crate::studio::automation::{DEFAULT_LUAU_TIMEOUT_SECONDS, PushedScripts, run_limit};
 
 fn object(parameters: &Value) -> Result<&Map<String, Value>> {
@@ -231,6 +232,13 @@ pub(super) fn play(operation: u16, parameters: &Value) -> Result<StartStopPlayAr
             .map(Vec::deserialize)
             .transpose()?
             .unwrap_or_default(),
+        with: Vec::new(),
+        random: None,
+        trial: object
+            .get("trial")
+            .map(Option::<Trial>::deserialize)
+            .transpose()?
+            .flatten(),
         block_http: boolean(object, "blockHttp")?,
         net: object
             .get("net")
@@ -297,6 +305,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         frames_ms: None,
         run: None,
         levels: Vec::new(),
+        around: optional_number(object, "around")?,
         view: object
             .get("view")
             .map(|view| serde_json::from_value(view.clone()))

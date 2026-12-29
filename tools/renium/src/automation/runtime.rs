@@ -52,6 +52,7 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, EditGateGuard, RequestEditRuntime,
     RuntimeGateGuard, bind_request_edit_runtime, ended_text, request_edit_runtime,
 };
+use crate::studio::line::{self, Starts};
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use crate::system::listing::ListedOnce;
@@ -584,7 +585,7 @@ fn refuse_direct_edit_during_play(
 ) -> Result<()> {
     if edit_runtime_in_play(bridge, context.runtime_id.as_deref()) {
         bail!(
-            "Studio is in Play, so `rbx {command}` cannot change the Edit place now; stop the session (`rbx play -x`) and run it again, or edit the saved data (`rbx bs`, `rbx rm`) and push it afterwards"
+            "Studio is in Play, so `rbx {command}` cannot change the Edit place now. Edit the saved data (`rbx bs`, `rbx br`) and push it afterwards, or stop the session if it is yours (`rbx play -x`). When another agent plays, `-w 300` waits for its end"
         );
     }
     Ok(())
@@ -1364,7 +1365,9 @@ fn wait_until_written(
     let mut log_read = Instant::now();
     while !place_written_since(file, before).unwrap_or(false) {
         if !crate::daemon::is_process_alive(pid) {
-            bail!("{}", ended_text(BridgeTarget::Edit));
+            let memory = crate::daemon::shortage::before_end(pid);
+            let memory = memory.map_or(String::new(), |memory| format!(". {memory}"));
+            bail!("{}{memory}", ended_text(BridgeTarget::Edit));
         }
         if log_read.elapsed() >= LOG_STEP {
             if let Some(reason) = crate::studio::diagnosis::failed_save(pid, began) {
@@ -1973,7 +1976,15 @@ fn diagnose_place(
 ) -> Value {
     let place = state.and_then(|state| context_place(context, state, clients));
     let root = Path::new(&context.root);
-    crate::studio::diagnosis::diagnose(clients, place.as_ref(), root, &context.selector)
+    let mut diagnosis =
+        crate::studio::diagnosis::diagnose(clients, place.as_ref(), root, &context.selector);
+    if crate::studio::diagnosis::is_closed(&diagnosis)
+        && let Some(lost) = crate::daemon::shortage::lost(root)
+        && let Some(verdict) = diagnosis["verdict"].as_str()
+    {
+        diagnosis["verdict"] = json!(format!("{verdict} {lost}"));
+    }
+    diagnosis
 }
 
 fn check_open_with(
@@ -2521,6 +2532,24 @@ fn keep_running(bridge: &BridgeServer, runtime_id: &str, clients: &[Value], stat
     }
 }
 
+/// What the processes of a project's Studios hold, and what of them Renium can
+/// use natively.
+/// `pids` are the Edit windows, `windows` also those of their Plays.
+fn note_processes(result: &mut Value, pids: Vec<u32>, windows: &[u32]) {
+    if let Some(memory) = crate::daemon::shortage::known(windows) {
+        result["memory"] = json!(memory);
+    }
+    if pids.len() == 1 {
+        result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
+    } else if !pids.is_empty() {
+        result["nativeSessions"] = json!(
+            pids.into_iter()
+                .map(crate::studio::native::serializer::probes::cached)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 fn studio_status_result(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2638,26 +2667,17 @@ fn studio_status_result(
     if controller_play_running == Some(false) && controller_play_starting == Some(false) {
         clients.retain(|client| client["role"] == "edit");
     }
-    let mut pids = clients
-        .iter()
-        .filter(|client| client["role"] == "edit")
-        .filter_map(|client| {
-            client["pid"]
-                .as_u64()
-                .and_then(|pid| u32::try_from(pid).ok())
-        })
-        .collect::<Vec<_>>();
-    pids.sort_unstable();
-    pids.dedup();
-    if pids.len() == 1 {
-        result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
-    } else if !pids.is_empty() {
-        result["nativeSessions"] = json!(
-            pids.into_iter()
-                .map(crate::studio::native::serializer::probes::cached)
-                .collect::<Vec<_>>()
-        );
-    }
+    let pids = |edit_only: bool| {
+        let clients = clients.iter();
+        let clients = clients.filter(|client| !edit_only || client["role"] == "edit");
+        let mut pids = clients
+            .filter_map(|client| u32::try_from(client["pid"].as_u64()?).ok())
+            .collect::<Vec<_>>();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    };
+    note_processes(&mut result, pids(true), &pids(false));
     note_busy(bridge, &mut clients);
     crate::studio::diagnosis::note_outdated(&mut clients);
     result["clients"] = json!(clients);
@@ -3445,14 +3465,18 @@ fn failure_with(
     bridge: &BridgeServer,
 ) -> impl Fn(anyhow::Error) -> automation::Failure + Copy {
     move |error| {
-        let closed = operation != op::STUDIO_CLOSE
-            && !error.is::<crate::snapshot::export::IncompleteRollback>()
-            && (context.runtime_id.as_deref()).is_some_and(|runtime| bridge.studio_ended(runtime));
-        let error = if closed {
-            log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
-            anyhow::anyhow!(ended_text(BridgeTarget::Edit))
-        } else {
-            error
+        let runtime = context.runtime_id.as_deref();
+        let closed = runtime.filter(|runtime| {
+            operation != op::STUDIO_CLOSE
+                && !error.is::<crate::snapshot::export::IncompleteRollback>()
+                && bridge.studio_ended(runtime)
+        });
+        let error = match closed {
+            Some(runtime) => {
+                log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
+                anyhow::anyhow!(bridge.ended_text(runtime, BridgeTarget::Edit))
+            }
+            None => error,
         };
         operation_failure(operation, parameters, error)
     }
@@ -3675,6 +3699,9 @@ fn automation_dispatch_managed(
         );
         if let Some(summary) = live_sync_summary(&state.live_sync().status(context.id)) {
             result["liveSync"] = summary;
+        }
+        if let Some(turn) = in_its_studio(context, bridge, line::told) {
+            result["turn"] = json!(turn);
         }
         return Ok(result);
     }
@@ -5651,7 +5678,11 @@ fn automation_execute_request(
         |operation| operation.name.to_string(),
     );
     let elapsed = started.elapsed().as_millis();
-    let level = if request.op == op::BIND { 4 } else { 3 };
+    let level = if matches!(request.op, op::BIND | op::TURN) {
+        4
+    } else {
+        3
+    };
     if let Some(profile) = crate::app::profile::report(&name, started) {
         log_global(4, format_args!("{}", profile.trim_end()));
     }
@@ -5902,6 +5933,10 @@ fn automation_execute_request_inner(
                     bridge,
                     bridge_wait_seconds,
                 );
+            }
+            if operation.id == op::TURN {
+                let context = bound_context::resolve(state, bridge, context_id)?;
+                return in_its_studio(&context, bridge, |studio| line::serve(studio, &request.p));
             }
             let disconnected_open = operation.id == op::STUDIO_OPEN
                 || studio_pid_request(request, state)
@@ -6278,7 +6313,7 @@ fn automation_response(
         // Such a push need not wait behind what Live Sync sends now.
         if request.op == op::REVIEW_APPLY
             && let Some(id) = request.p["reviewId"].as_str()
-            && let Some(push) = state.reviewed_push(id)
+            && let Some((op::PUSH, push)) = state.reviewed(id)
             && let Some(context) = request.cx.and_then(|id| state.context(id))
             && let Some(result) = left_to_live_sync(&context, &push, state, bridge)
         {
@@ -6428,6 +6463,61 @@ fn play_window(
     })
 }
 
+/// Does `act` with the Studio that a request of this context works in.
+fn in_its_studio<T>(
+    context: &automation::BoundContext,
+    bridge: &BridgeServer,
+    act: impl FnOnce(&line::Studio) -> T,
+) -> T {
+    let window = context.runtime_id.as_deref();
+    act(&line::Studio {
+        root: &context.root,
+        window,
+        is_open: &|window| bridge.is_connected(window),
+        playing: &|| sessions::playing(bridge, window?),
+    })
+}
+
+/// Lets a request that works in Studio in when it is its agent's turn there.
+fn enter_studio(
+    request: &automation::Request,
+    context: &automation::BoundContext,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    lease: Option<&BridgeRequestLease>,
+) -> std::result::Result<Option<line::Inside>, automation::Failure> {
+    let reviewed = (request.op == op::REVIEW_APPLY)
+        .then(|| state.reviewed(request.p["reviewId"].as_str()?))
+        .flatten();
+    let (operation, parameters) = match &reviewed {
+        Some((operation, parameters)) => (*operation, parameters),
+        None => (request.op, &request.p),
+    };
+    if operation != op::STUDIO_OPEN && !automation_requires_runtime(operation, parameters) {
+        return Ok(None);
+    }
+    let starts = match operation {
+        op::PLAY_START
+            if parameters["probe"] != true
+                && parameters["leave"] != true
+                && parameters["addPlayers"].is_null() =>
+        {
+            Starts::Play
+        }
+        op::PLAY_STOP if parameters["restart"] == true => Starts::PlayAgain,
+        _ => Starts::Nothing,
+    };
+    let seconds = parameters["bridgeWaitSeconds"]
+        .as_f64()
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .clamp(20.0, automation::client::MAX_BRIDGE_WAIT_SECONDS);
+    let command = || crate::cli::command_of(operation_name(operation));
+    let limit = Duration::from_secs_f64(seconds);
+    in_its_studio(context, bridge, |studio| {
+        line::enter(studio, &command, starts, limit, lease).map(Some)
+    })
+}
+
 /// A request that waited longer for its turn had another command before it.
 const BEHIND_ANOTHER: Duration = Duration::from_millis(20);
 
@@ -6464,6 +6554,25 @@ fn execute_gated(
     }
     let cancelled = |error: anyhow::Error| {
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
+    };
+    let context = request.cx.and_then(|id| state.context(id));
+    let _inside = match context.filter(|_| gate.is_some()) {
+        Some(context) => {
+            match enter_studio(
+                request,
+                &context,
+                state,
+                bridge,
+                request_lease.map(Arc::as_ref),
+            ) {
+                // Live Sync sends these files whosever turn it is.
+                Err(busy) if request.op == op::PUSH => {
+                    return left_to_live_sync(&context, &request.p, state, bridge).ok_or(busy);
+                }
+                inside => inside?,
+            }
+        }
+        None => None,
     };
     let finds_files =
         matches!(gate, Some(None)) && matches!(request.op, op::LUAU | op::WAIT | op::SHOT);
@@ -6550,6 +6659,16 @@ fn execute_gated(
     };
     drop(gate_wait);
     let window = play_window(request, state, bridge);
+    let studio = window.as_deref().and_then(|window| {
+        bridge
+            .studio_pid_for_runtime(BridgeTarget::Edit, window)
+            .ok()
+    });
+    if let Some(pid) = studio
+        && let Some(context) = request.cx.and_then(|id| state.context(id))
+    {
+        crate::daemon::shortage::serves(pid, Path::new(&context.root));
+    }
     if let Some((_, owner)) = &play {
         for news in sessions::news(owner, false) {
             crate::daemon::emit_request_notice(&news);
@@ -6580,6 +6699,9 @@ fn execute_gated(
         let project = request.cx.and_then(|id| state.context(id));
         let project = project.as_ref().map(|context| Path::new(&context.root));
         play_news::tell(bridge, window, plays, project, &result);
+    }
+    if let Some(pid) = studio {
+        crate::daemon::shortage::tell(pid);
     }
     if automation::reconcile::import_settle::active() {
         automation::reconcile::import_settle::finish_gated_request(
@@ -8498,7 +8620,7 @@ mod tests {
                 0.1,
                 None,
             );
-            let _ = done.send((response, worker.state.reviewed_push(&review)));
+            let _ = done.send((response, worker.state.reviewed(&review)));
         });
         let (response, kept) = answer
             .recv_timeout(Duration::from_secs(5))
@@ -8510,6 +8632,52 @@ mod tests {
             (&json!(true), &json!(false))
         );
         assert!(kept.is_none(), "a review counts once");
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_request_stays_out_of_studio_in_the_turn_of_another_agent() {
+        if !runs_in_its_own_process("a_request_stays_out_of_studio_in_the_turn_of_another_agent") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let context = studios.state.context(studios.a).unwrap();
+        let other = studios.state.context(studios.b).unwrap();
+        let ask = json!({ "action": "ask", "name": "lamps", "minutes": 5 });
+        let begun = in_its_studio(&context, &studios.bridge, |studio| {
+            line::serve(studio, &ask)
+        });
+        assert!(begun.is_ok_and(|begun| begun["yours"] == true));
+        let review = |operation, parameters| json!({ "reviewId": studios.state.prepare_review(&context, operation, parameters) });
+        let enters = |turn: &str, context: &automation::BoundContext, op: u16, p: &Value| {
+            let request = json!({ "v": 1, "id": 1, "op": op, "cx": context.id, "p": p });
+            let request = serde_json::from_value(request).unwrap();
+            let done = crate::daemon::fixture_request_notices(crate::daemon::Caller {
+                turn: turn.to_string(),
+                is_agent: true,
+                ..Default::default()
+            });
+            let entered = enter_studio(&request, context, &studios.state, &studios.bridge, None);
+            done();
+            entered.is_ok()
+        };
+        let edited = json!({ "editor": true });
+        for (op, parameters, works) in [
+            (op::LUAU, json!({}), true),
+            (op::SHOT, json!({ "player": "1" }), true),
+            (op::PLAY_START, json!({}), true),
+            (op::STUDIO_OPEN, json!({}), true),
+            (op::REMOVE, edited.clone(), true),
+            (op::REVIEW_APPLY, review(op::PUSH, json!({})), true),
+            (op::REVIEW_APPLY, review(op::REMOVE, edited), true),
+            (op::REVIEW_APPLY, review(op::REMOVE, json!({})), false),
+            (op::REMOVE, json!({}), false),
+            (op::FIND, json!({}), false),
+        ] {
+            assert_eq!(enters("", &context, op, &parameters), !works, "{op}");
+            assert!(enters("lamps", &context, op, &parameters), "{op}");
+            assert!(enters("", &other, op, &parameters), "{op}");
+        }
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

@@ -378,6 +378,41 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
         _stop(ctx)
 
 
+def a_trial_runs_in_one_test_alone(ctx: Context):
+    """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one test, whose
+    files and Edit window keep theirs; --random gives two starts the same numbers; play -r runs the project's."""
+    if HEADLESS:
+        refused = ctx.rbx("play", "-s", "--random", "7", ok=False, timeout=60)
+        ctx.expect_in("needs a Studio with a window", refused.error, "headless")
+        return
+    ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
+    ctx.rbx("ps", MAIN, "--yes", timeout=120)
+    said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)
+    try:
+        with tempfile.TemporaryDirectory() as other:
+            tried = Path(other) / "src/ServerScriptService"
+            tried.mkdir(parents=True)
+            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
+            (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
+            started = ctx.rbx("play", "-s", "--with", other, timeout=300)
+        ctx.expect(started.get("mode") == "multi" and started.get("players") == 1, f"play -s --with: {started.json}")
+        ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")
+        for text, count in (("^tried$", 1), ("^extra$", 1), ("^own", 0)):
+            ctx.expect(_poll(ctx, lambda: said(text).get("matched") == count), f"{text} {count} times in the test's console")
+        ctx.expect_in('print("own"', ctx.read(MAIN), "the project keeps its script")
+        again = ctx.rbx("play", "-r", timeout=300)
+        ctx.expect(again.get("mode") == "play" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")
+        ctx.expect(_poll(ctx, lambda: said("^own").get("matched") == 1), "play -r runs the project's script")
+        numbers = []
+        for _ in range(2):
+            ctx.rbx("play", "-r", "--random", "7", timeout=300)
+            _poll(ctx, lambda: said("^own").get("matched") == 1)
+            numbers.append(re.findall(r"own (\d+)", str(said("^own").json)))
+        ctx.expect(numbers[0] and numbers[0] == numbers[1], f"--random 7 twice: {numbers}")
+    finally:
+        _stop(ctx)
+
+
 def restart_in_a_reopened_window(ctx: Context):
     """PLAY-006: play -r with nothing running in a reopened Edit window starts as the project's last start
     did, says which parts it repeats and does not call itself a restart."""
@@ -1023,7 +1058,7 @@ def detach_refusals(ctx: Context):
     """PLAY-062: --detach needs Play and a short name; --stop and --lifetime need --collect / --detach."""
     ctx.open_studio()
     ctx.expect_in("Detached runners need Play", ctx.rbx("l", "--detach", "x", "return 1", ok=False, timeout=60).error, "detach in Edit")
-    ctx.expect_in("Runner names use up to 64", ctx.rbx("l", "--detach", "a b", "return 1", ok=False, timeout=60).error, "runner name with a space")
+    ctx.expect_in("A runner's name is one line of up to 64", ctx.rbx("l", "--detach", "a\nb", "return 1", ok=False, timeout=60).error, "runner name of two lines")
     stop = ctx.rbx("l", "--stop", "return 1", ok=False, timeout=60)
     ctx.expect(stop.code == 1 and "--collect" in stop.error, f"--stop without --collect: {stop.code} {stop.error[:300]}")
     lifetime = ctx.rbx("l", "--lifetime", "5", "return 1", ok=False, timeout=60)
@@ -1879,6 +1914,9 @@ def perf_refusals(ctx: Context):
     for words, problem in (
         (["heap"], "running Play session"),
         (["scene"], "looks at a running Play"),
+        (["changing"], "looks at a running Play"),
+        (["snapshot", "--all"], "go with `rbx perf scene"),
+        (["assets", "-p", "1", "--top", "200000"], "--top takes 1"),
         (["assets", "--server"], "No play server is connected"),
         (["snapshot", "--out", str(ctx.root / "s.json")], "--out goes with"),
         (["start", "--seconds", "5", "--a", "return", "--b", "return"], "--a, --b and --variant measure and answer"),
@@ -1920,7 +1958,8 @@ def heap_finds_a_leak(ctx: Context):
 
 def microprofiler_capture(ctx: Context):
     """PLAY-123: a client's recording is kept with its metadata; analyze finds a script's label with its
-    callers; two variants that take turns are compared; scene and network name what is there."""
+    callers, its time in every frame and the frames in which it ran, and opens the worst ones; two variants
+    that take turns are compared; scene and network name what is there."""
     _play(ctx)
     try:
         ctx.rbx("lc", "--detach", "label", "while true do task.wait() debug.profilebegin('reniumLabel') local t = os.clock() while os.clock() - t < 0.001 do end debug.profileend() end", "1", timeout=60)
@@ -1929,10 +1968,24 @@ def microprofiler_capture(ctx: Context):
         ctx.expect(kept.is_file() and Path(str(kept) + ".json").is_file(), f"perf --out: {str(measured.json)[:600]}")
         scopes = ctx.rbx("perf", "analyze", str(kept), "--scope", "reniumLabel", timeout=60).get("scopes") or [{}]
         ctx.expect(0.9 < (scopes[0].get("ms") or 0) < 2 and scopes[0].get("callers"), f"the label: {str(scopes)[:600]}")
+        table = ctx.rbx("perf", "analyze", str(kept), "--scope", "reniumLabel", "--each", "frame", timeout=60).get("each") or []
+        ctx.expect(len(table) > 20 and "reniumLabel" in table[0], f"every frame: {str(table)[:600]}")
+        moment = ctx.rbx("perf", "analyze", str(kept), "--during", "'reniumLabel'", timeout=60)
+        ctx.expect((moment.get("frames") or 0) > 20, f"the frames of the label: {str(moment.json)[:600]}")
+        worst = ctx.rbx("perf", "analyze", str(kept), "--worst", "game", "--top", "2", timeout=60).get("worst") or {}
+        opened = [line for line in worst.get("frames") or [] if line.startswith("frame ")]
+        ctx.expect(len(opened) == 2, f"the worst frames: {str(worst)[:600]}")
         turns = ctx.rbx("perf", "--player", "1", "--seconds", "6", "--a", "return", "--b", "return", timeout=120)
         ctx.expect("no difference that can be measured" in str(turns.get("answer")) or "this computer has no graphics card" in str(turns.get("answer")), f"A against A: {turns.json}")
         scene = ctx.rbx("perf", "scene", "--player", "1", timeout=120)
         ctx.expect(scene.pointer("/drawing/models") and scene.get("physics"), f"perf scene: {str(scene.json)[:600]}")
+        ctx.rbx("lc", "--detach", "mover", "local p = Instance.new('Part') p.Name = 'ReniumMover' p.Anchored = true p.Parent = workspace while true do task.wait() p.Position = Vector3.new(math.sin(os.clock()), 8, 0) end", timeout=60)
+        kept = ctx.root / "scene.json"
+        named = ctx.rbx("perf", "scene", "--player", "1", "Workspace.ReniumMover", "--out", str(kept), timeout=120)
+        ctx.expect("Workspace.ReniumMover" in str(named.pointer("/drawing/models")) and kept.is_file(), f"perf scene PATH: {str(named.json)[:600]}")
+        ctx.expect_in("is not on this client", ctx.rbx("perf", "scene", "--player", "1", "Workspace.NoSuchThing", ok=False, timeout=60).error, "perf scene of a path that is not there")
+        changing = ctx.rbx("perf", "changing", "--player", "1", timeout=300)
+        ctx.expect("Workspace.ReniumMover" in str(changing.get("changing")), f"perf changing: {str(changing.json)[:600]}")
         network = ctx.rbx("perf", "network", "--player", "1", "--seconds", "1", timeout=60)
         ctx.expect("engine" in (network.json or {}) and "toServer" in network.json and network.get("pingMs"), f"perf network: {str(network.json)[:600]}")
         assets = ctx.rbx("perf", "assets", "--player", "1", timeout=60)
@@ -2167,6 +2220,7 @@ SCENARIOS = [
     Scenario("PLAY-003", "--mode run and server", "small", run_and_server_modes),
     Scenario("PLAY-004", "play refusals before Studio", "small", play_refusals_before_studio),
     Scenario("PLAY-005", "-r keeps or overrides the shape", "small", restart_keeps_or_overrides_the_shape),
+    Scenario("PLAY-136", "a trial runs in one test alone", "small", a_trial_runs_in_one_test_alone),
     Scenario("PLAY-006", "-r in a reopened window", "small", restart_in_a_reopened_window),
     Scenario("PLAY-007", "start right after a stop", "small", start_right_after_a_stop),
     Scenario("PLAY-020", "multi-client session lifecycle", "small", multi_client_session_lifecycle),

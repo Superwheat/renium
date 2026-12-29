@@ -29,7 +29,7 @@ rbx play -s --until 'shared.Ready' --console 40 --shot --stop-after
 ```
 
 - The parts run in this order: `--at`, `--setup`, `--until`, `--client-until`, `--until-console`, then the results.
-- The start returns when every character stands in the game with its stats, tools and UI and the loading screen is gone, so add no wait for these. After 10 s, or 30 s for a loading screen, it returns anyway and `notReady` names what still changes, and at once when a player fell out of the map. Data the game loads later needs `--until`.
+- The start returns when every character stands in the game with its stats, tools and UI and the loading screen is gone, so add no wait for these. After 10 s, or 30 s for a loading screen or a first character that Roblox is slow to send, it returns anyway and `notReady` names what still changes, and at once when a player fell out of the map. Data the game loads later needs `--until`.
 - A game that spawns nobody by itself, such as one that begins in a menu, is not waited for. `--no-ready` waits for no player at all.
 - `--at PATH` or `--at X,Y,Z` stands the first player there as `stand(me, ...)` does, and fails the start when they do not get there.
 - After a failed wait or chunk the session stays open. Repeat the corrected chunk with `rbx l --server` or `rbx lc`, not with another start.
@@ -65,6 +65,25 @@ rbx play -x
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds the errors you have not been told yet, and `earlierErrors` names the most frequent of the others with how often they came. `rbx co --all --level error` lists all of them while Play runs.
+
+## Try other scripts in one test
+
+`--with` starts a test in which other scripts run in place of the project's. The project's files, the Edit window, Live Sync and everybody else keep theirs, and the next start has the project's again: nothing to push, to put back or to agree on. Use it for an experiment, a measurement, an old version, or a repair while somebody else works on the same script.
+
+```powershell
+rbx play -s --with Shop=../try/Shop.luau             # one script, its new text in a file anywhere
+rbx play -s --with ../old                            # every script of a folder laid out like the project
+rbx play -s --with ../try/Pay.server.luau --with Rain=   # the script of that name, and none called Rain
+rbx test --with ../old --random 7 --server 'return shared.score'
+```
+
+- A folder has the scripts to try at the same paths as the project, `../old/src/ServerScriptService/Main.server.luau`; scripts it lacks stay the project's. A whole copy of the project, such as `git worktree add ../old COMMIT`, runs its scripts and none it lacks.
+- A path the project does not have adds a script. Only scripts are tried; other instances come from the Edit window, and a script that is not pushed yet is not in it.
+- `trial` in the answer names the scripts that differ. `rbx co` shows lines of the files tried.
+- `--random SEED` has the game draw the same random numbers in every such start: `math.random`, `Random.new()` and seeds from the clock. `stillRandom` names lines it cannot reach, such as `GenerateGUID`. The order in which players and loading take their numbers can still differ.
+- To compare old and new give both the same `--random`, and one of them `--with`.
+- The test has a server of its own, also with one player, who is then Player1 without the saves of your account. It takes a few seconds longer to start than ordinary Play. It needs a Studio with a window.
+- `play -r` starts the project's scripts, also after a trial; give `--with` and `--random` again to keep them.
 
 ## Several players, late joins and leaving
 
@@ -136,7 +155,8 @@ rbx do buy item=Cat price=80                 # with other values
 - What `l --edit` steps change is in the Play that starts after them, and `do` undoes it when the check ends.
 - `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures.
 - An error that did not come when the check was kept fails it, whichever step it came in. Errors known then stand in its file as `# error:` lines. When a check fails, the reply names the scripts that changed since it last passed.
-- Values that vary between two sessions become `<varies>` and are no longer checked. When that hits the value you test, let it settle first (`--until`), or start with `--saves fresh` when the check changes saved data.
+- When something differs, `do` runs the check once more. What was as kept in one of the two runs is told and stays checked. A number that is a little different every time gets a range (`<0.4..0.66s>`), and only long ids and times become `<varies>`, which is not checked; the reply names both. Anything else fails with the old and both new values until you `--accept` it: that gives numbers a range and leaves other parts open. Let the value you test settle first (`--until`), and start with `--saves fresh` when the check changes saved data.
+- `rbx ps`, `rbx se` and `rbx ck` list `brokenChecks`: kept checks that use a function or module no script has any more, also in script files their steps run. `rbx ck --types` also finds arguments that no longer fit. `rbx sg` searches the checks and those files too.
 - It starts Play when the check needs it, leaves a session that was open running, and restarts one that is older than the place. It does not touch a Play someone started in Studio. Steps with `--saves copy` get a new copy of the real data on every run.
 
 ## Tests without Studio: unit tests, or any Luau script on the files
@@ -158,6 +178,6 @@ What only computes is tried this way in a second, also while Studio is busy: `re
 
 ## Shared sessions and leftover windows
 
-- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone.
+- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone. Agents that each need a Play of their own take turns with `rbx turn` ([links](links.md)).
 - When Studio closes, its Play is gone too. `play -r` starts the same session again.
 - The windows of a test you started close with their Edit window. Any that stayed (`orphans` in `status`) are closed by `rbx sx` or `rbx play -x` for this place, by `rbx play --kill-orphans` for every place.

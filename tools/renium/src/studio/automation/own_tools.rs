@@ -9,7 +9,7 @@ use regex::Regex;
 use super::frames;
 use crate::system::LockRecover;
 
-const COSTS: &str = "`rbx perf scene -p 1` tells what each model, look, light and effect in view costs, and `rbx perf -p 1 --variant NAME LUAU`, one for each thing you switch, compares them with the noise: `rbx docs performance`";
+const COSTS: &str = "`rbx perf scene -p 1 --all` tells what every single thing in view costs and how sure each number is (`scene -p 1 PATH...` only those), and `rbx perf -p 1 --variant NAME LUAU` compares states you switch: `rbx docs performance`";
 const MEMORY: &str = "`rbx perf assets -p 1` lists the textures, meshes and sounds in memory by size with who uses them, `rbx perf --repeat N LUAU` what every run leaves behind, `rbx perf heap` which script holds it: `rbx docs performance`";
 const LISTENERS: &str = "what this chunk connected or scheduled ends 120 s after it; `--detach NAME --lifetime SECONDS` keeps it longer: `rbx docs runtime listeners`";
 

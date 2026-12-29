@@ -624,6 +624,21 @@ function BridgePluginRuntime.start(context)
 		standIn = function(place, make)
 			return Config.view.standIn(place, make)
 		end,
+		shapes = whenNeeded("BridgeShape", {
+			find = function(path)
+				return Config.looks.find(path)
+			end,
+			things = function(target)
+				return Config.looks.things(target)
+			end,
+			partsOf = function(thing)
+				return Config.looks.partsOf(thing)
+			end,
+			box = function(thing, parts)
+				return Config.looks.box(thing, parts)
+			end,
+			pathOf = RuntimeApi.pathOf,
+		}).shapes,
 	})
 	if RunService:IsEdit() then
 		Config.looks.watch()
@@ -645,6 +660,7 @@ function BridgePluginRuntime.start(context)
 		find = Config.looks.find,
 		box = Config.looks.box,
 		isPlace = Config.looks.isPlace,
+		things = Config.looks.things,
 		element = RuntimeApi.elementAt,
 		motion = motion,
 		unixMs = BridgePace.unixMillis,
@@ -5380,6 +5396,9 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
 		Config.studioChanges.noteCollisionGroups()
+		if params.serverChunks and Config.bridgeRole == "play-client" then
+			RuntimeApi.awaitServer(params.serverChunks)
+		end
 		local function run()
 			return leases.with(
 				leaseId,

@@ -30,6 +30,14 @@ local FLAT = { 40, 65, 15 }
 -- Where a row of poses is seen from, mostly beside it, and with what lens.
 local STRIP_FROM = Vector3.new(0.85, 0.2, -0.5)
 local STRIP_LENS = 30
+-- From where `around` shows a thing whose front is -Z, four in a row.
+local SIDES = {
+	Vector3.new(0, 0.3, -1), Vector3.new(1, 0.3, 0), Vector3.new(0, 0.3, 1), Vector3.new(-1, 0.3, 0),
+	Vector3.new(0.6, 1, -0.6), Vector3.new(-0.6, 1, 0.6), Vector3.new(0.6, -1, -0.6), Vector3.new(-0.6, -1, 0.6),
+}
+local AROUND_LENS = 30
+local MOST_AROUND = 6
+local MOST_COPIED = 3000
 local SAMPLES = {
 	Vector3.zero,
 	Vector3.new(0, 0.8, 0), Vector3.new(0, -0.7, 0),
@@ -117,8 +125,9 @@ end
 -- `context`: `find(path)` gives an instance or nil and an error,
 -- `box(target, parts)` the place and size of `parts`, or of its visible parts
 -- with what their effects reach and then the middle and size of the parts alone,
--- `isPlace(folder)` whether it is one place, `ground(x, z)` a place on the
--- ground, `element(x, y)` what the interface draws at a point of the screen,
+-- `isPlace(folder)` whether it is one place, `things(folder)` what it holds one
+-- by one, `ground(x, z)` a place on the ground, `element(x, y)` what the
+-- interface draws at a point of the screen,
 -- `load(target, seconds)` waits for its meshes and says how many are missing,
 -- `inTheWay(camera, place, fov)` says what fills most of the picture from too near,
 -- `set` writes a property and `move` a parent without a Live Sync change,
@@ -465,6 +474,74 @@ function BridgeView.create(context)
 		end, { ok = true, lookAt = context.motion.nameOf(target), lines = strip.lines, motion = strip.facts, note = loading(strip.model) }
 	end
 
+	-- Shows things from all sides beside every map, each side on a copy turned to
+	-- the camera and so far away that it fills its share of the picture: one or
+	-- two of them in rows of four, more with a row for each.
+	local function showAround(params, view, camera, target)
+		light(view.undo, camera)
+		local things, count = context.things(target), 0
+		local last = math.min(#things, params.around + MOST_AROUND - 1)
+		local shown = last - params.around + 1
+		if shown < 1 then
+			error(`{context.pathOf(target)} has {#things} things with visible parts, so none with the number {params.around}`, 0)
+		end
+		local columns = if shown > 2 then #SIDES else #SIDES / 2
+		local lines = shown * #SIDES / columns
+		-- With the sun behind the camera no side that it sees is dark.
+		local eye = CFrame.lookAt(SHELF.Position, SHELF.Position - game:GetService("Lighting"):GetSunDirection())
+		local compass = game:GetService("CoreGui"):FindFirstChild("ViewSelectorScreenGui")
+		if compass then
+			put(view.undo, compass, "Enabled", false)
+		end
+		local shape = shapeOf(camera)
+		local tall = math.tan(math.rad(AROUND_LENS) / 2)
+		local shelf, names = Instance.new("Model"), {}
+		for index = params.around, last do
+			local thing = things[index]
+			local size
+			if #thing:GetDescendants() > MOST_COPIED then
+				error(`{context.pathOf(thing)} has more than {MOST_COPIED} parts and other instances: name a thing in it`, 0)
+			end
+			for _, side in SIDES do
+				local slot = standIn(thing) or error(`{context.pathOf(thing)} cannot be copied`, 0)
+				size = slot.size
+				for _, part in slot.model:GetDescendants() do
+					if part:IsA("BasePart") then
+						part.CastShadow = false
+					end
+				end
+				local across, down = (count % columns + 0.5) / columns, (count // columns + 0.5) / lines
+				local way = eye:VectorToWorldSpace(Vector3.new((2 * across - 1) * tall * shape, (1 - 2 * down) * tall, -1)).Unit
+				local far = BridgeView.distance(size / 2, side.Unit, AROUND_LENS, shape * lines / columns, 1 / lines)
+				local from = CFrame.lookAt(SHELF.Position + way * (far - 1), SHELF.Position + way * far, eye.YVector)
+				local place = from * CFrame.lookAt(side.Unit, Vector3.zero):Inverse()
+				slot.model:PivotTo(place * slot.box:ToObjectSpace(slot.model:GetPivot()))
+				slot.model.Parent = shelf
+				count += 1
+			end
+			table.insert(names, `{thing.Name} {math.round(size.X)}x{math.round(size.Y)}x{math.round(size.Z)}`)
+		end
+		table.insert(view.undo, function()
+			context.move(shelf, nil)
+			shelf:Destroy()
+		end)
+		context.move(shelf, camera)
+		local notes = {
+			`each from the front, the right, behind, the left{if columns == #SIDES then ", " else "; under it from "}above in front, above behind, below in front, below behind`,
+		}
+		table.insert(notes, loading(shelf))
+		if #things > 1 then
+			table.insert(notes, `from the top, with the studs of each: {table.concat(names, ", ")}`)
+		end
+		if #things > shown then
+			table.insert(notes, `things {params.around} to {last} of {#things}{if last < #things then `; --around {last + 1} shows the next` else ""}`)
+		end
+		view.fov, view.look = AROUND_LENS, SHELF.Position + eye.LookVector
+		return function()
+			return eye
+		end, { ok = true, lookAt = context.pathOf(target), note = table.concat(notes, "; ") }
+	end
+
 	-- A window in the background draws fewer frames than its game runs.
 	local function drawn(frames: number)
 		local count, deadline = 0, os.clock() + DRAWING_SECONDS
@@ -498,7 +575,7 @@ function BridgeView.create(context)
 		view.frames = if params.level then LEVEL_FRAMES else 3
 		local camera = assert(workspace.CurrentCamera, "No CurrentCamera is available")
 		-- In Edit nobody plays with the interface over what is looked at.
-		if params.hideUi or params.play or not RunService:IsRunning() and (params.path or params.lookAt or params.stand) then
+		if params.hideUi or params.play or params.around or not RunService:IsRunning() and (params.path or params.lookAt or params.stand) then
 			hideInterface(view.undo)
 		end
 		if params.light then
@@ -523,8 +600,8 @@ function BridgeView.create(context)
 			if target == nil then
 				error(problem, 0)
 			end
-			if params.play then
-				local goal, result = showStrip(params, view, camera, target)
+			if params.play or params.around then
+				local goal, result = (if params.play then showStrip else showAround)(params, view, camera, target)
 				show(view, camera, goal)
 				return result
 			end

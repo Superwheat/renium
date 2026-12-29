@@ -104,7 +104,7 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 
 ## Check scripts
 
-`rbx ck` parses the scripts Git reports as changed, or the files, folders and names you give; `rbx ck -` reads stdin. It fails on a syntax error and lists `brokenRequires` (requires that lead to no module) and `undefinedNames`. `se`, `ps` and `ba --batch` run the same check by themselves.
+`rbx ck` parses the scripts Git reports as changed, or the files, folders and names you give; `rbx ck -` reads stdin. It fails on a syntax error and lists `brokenRequires` (requires that lead to no module), `undefinedNames` and `brokenChecks` (kept checks that use what is gone). `se`, `ps` and `ba --batch` run the same check by themselves.
 
 `rbx ck --types src` adds `typeErrors`, lint `warnings` and `oldApi`, as Studio's Script Analysis would; `--strict` reads every script as `--!strict`. While scripts are changed and not committed it lists only what the last commit does not have and counts the rest in `asBefore` (`--all` lists all). More than 40 errors are counted by message and script; name one script to see each of its own. The first run downloads the checker (6 MB). On Linux it needs Ubuntu 22.04, Debian 12, Fedora 34 or newer; `rbx ck` without `--types` runs on older ones too.
 
