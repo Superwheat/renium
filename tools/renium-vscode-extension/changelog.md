@@ -4,6 +4,7 @@
 
 ### New
 
+- **Try scripts in one test without touching the project.** `rbx play -s --with Shop=../try/Shop.luau` runs that file in place of the project's script, and `--with ../old` a whole folder or an older copy of the project, with new scripts and without those it lacks. The project's files, the Edit window and everybody who works in them keep theirs, and the next start has the project's again. `--random 7` gives the game's scripts the same random numbers in every such start, so that an old and a new version can be compared, and names the lines it cannot reach. Both work with `rbx test` and with several players. Such a test has a server of its own, also with one player.
 - **What every single thing costs.** `rbx perf scene -p 1 --all` measures every model, look, light, effect, interface, and script of a client's view, with a margin of error for each number. Pass paths, or `-` with a list from stdin, to measure only those. The list is saved as it grows, and `--resume FILE` continues after an interruption. It no longer needs a recording, whose own work used to count toward the result.
 - **What moving and changing things make others cost.** `rbx perf changing -p 1` lists what changes by itself, how often, and what each adds to a frame, including the shadows that lamps draw again because of it.
 - **One limit for long lists.** `rbx perf` accepts `--top` up to 100000 for every list; `assets --top 3000` was refused twice with two different limits.

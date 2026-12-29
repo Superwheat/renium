@@ -13,7 +13,7 @@ use super::pushed::awaited_child;
 use super::{console_entry_level, explain_all_missing, play_news, wait_for_player_bridge};
 use crate::app::output::{ensure_plugin_api_ok, print_json_output};
 use crate::automation::op;
-use crate::automation::tools::ScriptMapping;
+use crate::automation::tools::{ScriptMapping, relative};
 use crate::cli::PluginConsoleOutputArgs;
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::project::config;
@@ -263,6 +263,8 @@ fn source_snippet(text: &str, project_root: &Path, scripts: &ScriptMapping) -> O
         let file = scripts.first_file(&normalize_play_script_path(&path))?;
         Some((file, line))
     })?;
+    let tried = super::trial::files(project_root).remove(&rel_file);
+    let rel_file = tried.map_or(rel_file, |file| relative(project_root, &file));
     let full = project_root.join(&rel_file);
     let content = std::fs::read_to_string(&full).ok()?;
     let source_line = content.lines().nth(line_no.checked_sub(1)?)?.trim();
