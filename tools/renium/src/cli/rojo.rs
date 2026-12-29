@@ -989,7 +989,10 @@ mod tests {
         });
         let project =
             r#"{"name":"R","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
-        put(&root, &[("default.project.json", project)]);
+        put(
+            &root,
+            &[("default.project.json", project), ("src/A.luau", "")],
+        );
         let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
         let script = root.join("src/A.luau");
         for text in ["return 1", "return 22", "return 333"] {
