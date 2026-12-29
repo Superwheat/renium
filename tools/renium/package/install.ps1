@@ -532,6 +532,21 @@ function Select-ReniumEditor {
     }
 }
 
+# File by file, as Windows moves no folder in which a terminal stands or a file is open.
+function Move-ReniumFiles([string]$from, [string]$to) {
+    New-Item -ItemType Directory -Path $to -Force | Out-Null
+    foreach ($entry in @(Get-ChildItem -LiteralPath $from -Force)) {
+        $target = Join-Path $to $entry.Name
+        if ($entry.PSIsContainer) {
+            Move-ReniumFiles $entry.FullName $target
+        }
+        else {
+            Move-Item -LiteralPath $entry.FullName -Destination $target -Force
+        }
+    }
+    Remove-Item -LiteralPath $from -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Write-ReniumTransactionJournal {
     param([object]$Journal, [string]$Path)
     $temporary = "$Path.$PID.tmp"
@@ -664,12 +679,12 @@ function Restore-ReniumInstallTransaction {
     }
     [Environment]::SetEnvironmentVariable("Path", [string]$journal.UserPath, "User")
     if (Test-Path -LiteralPath $journal.InstallRoot) {
-        Remove-Item -LiteralPath $journal.InstallRoot -Recurse -Force
+        Remove-Item -LiteralPath $journal.InstallRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
     if ($journal.CoreExisted) {
-        New-Item -ItemType Directory -Path (Split-Path -Parent $journal.InstallRoot) -Force |
-            Out-Null
-        Copy-Item -LiteralPath (Join-Path $root "core") -Destination $journal.InstallRoot -Recurse
+        New-Item -ItemType Directory -Path $journal.InstallRoot -Force | Out-Null
+        Get-ChildItem -LiteralPath (Join-Path $root "core") -Force |
+            Copy-Item -Destination $journal.InstallRoot -Recurse -Force
     }
     if ($journal.CoreExisted) {
         Install-ReniumCommandAliases
@@ -1062,9 +1077,9 @@ try {
             }
         }
         if (Test-Path -LiteralPath $installRoot) {
-            Move-Item -LiteralPath $installRoot -Destination $previousInstall
+            Move-ReniumFiles $installRoot $previousInstall
         }
-        Move-Item -LiteralPath $stagedInstall -Destination $installRoot
+        Move-ReniumFiles $stagedInstall $installRoot
         & (Join-Path $installRoot "renium.exe") setup
         if ($LASTEXITCODE -ne 0) {
             throw "The Studio plugin setup failed with exit code $LASTEXITCODE"
