@@ -63,6 +63,7 @@
 - **Companion files of macOS.** On exFAT and network drives, and in archives made on a Mac, a file such as `._Main.server.luau` can stand beside each script. Renium took it for a script of its own and sent it to Studio, and a Rojo project with a `._default.project.json` did not build at all. Both are left alone now, by Live Sync, too.
 - **First setup on a Mac.** Where macOS keeps `rbx setup` from changing Roblox Studio, it now names the App Management permission that is missing, and no failed rollback of a Studio that was never changed.
 - **Names that a disk takes for the same one.** A pull that stops because two scripts would be one file says so and what to do.
+- **Several agents in Git worktrees of one project.** `rbx vci`, and the first command in a new clone or worktree, set up Git for the project's stores. When several did that at the same moment, most failed with "could not lock config file". Each now waits for its turn.
 - **A crash of Studio is told at once by `rbx play -x`.** It used to wait 40 s for the test to end.
 - **Rebasing a branch from before the stores were text.** With an older Git, such as the 2.34 of Ubuntu 22.04, `git rebase main` stopped at its first commit and named local changes that were none. It now goes through. A clone gets this with its next `rbx` command.
 - **Sourcemaps of further projects stay out of Git.** `rbx vci` ignored `sourcemap.json` in the project folder and in `places` only, so that of a second project in the repository showed up as a new file again and again.
