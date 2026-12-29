@@ -278,32 +278,13 @@ pub(crate) fn held() -> u64 {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn held() -> u64 {
-    // SAFETY: the structure is plain numbers, of the version that is asked for.
-    unsafe {
-        let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
-        let asked = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V2,
-            (&raw mut usage).cast(),
-        );
-        match asked {
-            0 => usage.ri_phys_footprint,
-            _ => 0,
-        }
-    }
+    crate::system::held::footprint(std::process::id()).unwrap_or(0)
 }
 
 #[test]
 fn what_the_process_holds_counts_memory_in_use() {
-    #[cfg(windows)]
-    // SAFETY: both names end in a zero, and the library is always loaded.
-    unsafe {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-        let system = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
-        // Wine reports no private memory.
-        if GetProcAddress(system, c"wine_get_version".as_ptr().cast()).is_some() {
-            return;
-        }
+    if crate::tests::support::hides_private_memory() {
+        return;
     }
     let test = "daemon::memory::what_the_process_holds_counts_memory_in_use";
     if !crate::tests::support::runs_in_its_own_process(test) {
