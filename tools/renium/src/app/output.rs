@@ -1083,6 +1083,19 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
             let counts = counts.into_iter().filter(|_| all_listed);
             let counts = counts.map(|(done, count)| json!(format!("{count} {done}")));
             ops.splice(..0, counts.collect::<Vec<_>>());
+            // `applied` counts them, and all of them did what was written.
+            if ops.is_empty() && !all_listed {
+                result.remove("ops");
+                result.remove("truncated");
+            }
+        }
+        if let Some(left_out) = result.remove("leftOut").and_then(|count| count.as_u64()) {
+            let lists = ["instances", "removed", "renamed"];
+            let list = lists.into_iter().find(|key| result.contains_key(*key));
+            if let Some(list) = list.and_then(|key| result.get_mut(key)?.as_array_mut()) {
+                list.push(json!(format!("+{left_out} more")));
+                result.remove("truncated");
+            }
         }
     }
     if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
@@ -1092,6 +1105,13 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
         push.remove("persistence");
         if push.is_empty() {
             result.remove("push");
+        }
+    }
+    if !keep_ids && result.get("verified") == Some(&Value::Bool(true)) {
+        // Studio holds what the edit wrote.
+        result.remove("studioApplied");
+        if result.contains_key("set") {
+            result.remove("studio");
         }
     }
     if result.get("verified") == Some(&Value::Bool(true))
@@ -1107,7 +1127,7 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
 
 /// `created` or `set` for an op of a batch that did what it says and left
 /// nothing to tell.
-fn done_as_written(op: &Value) -> Option<&'static str> {
+pub(crate) fn done_as_written(op: &Value) -> Option<&'static str> {
     let fields = op.as_object()?;
     let done = match (op["op"].as_str()?, op["action"].as_str()) {
         (_, Some("created")) => "created",
@@ -1448,6 +1468,31 @@ mod tests {
                     "upsert StarterGui.Shop.At action=created attributeTypes={\"Spot\":\"Vector3\"}",
                     "clone StarterGui.B count=2 from=StarterGui.A",
                 ],
+            })
+        );
+        let mut long = serde_json::json!({
+            "ok": true, "changedPaths": ["instances/Workspace.renium"], "applied": 120, "truncated": true,
+            "ops": [{ "op": "upsert", "path": "Workspace.A", "action": "created" }],
+        });
+        super::trim_store_edit_result(&mut long, false);
+        assert_eq!(
+            long,
+            serde_json::json!({
+                "ok": true, "changedPaths": ["instances/Workspace.renium"], "applied": 120,
+            })
+        );
+        let mut set = serde_json::json!({
+            "ok": true, "changedPaths": ["instances/Workspace.renium"], "set": ["Anchored"],
+            "instances": ["Workspace.A"], "leftOut": 4, "truncated": true,
+            "studio": { "Anchored": true }, "studioApplied": { "missing": [], "renamed": 1 },
+            "verified": true,
+        });
+        super::trim_store_edit_result(&mut set, false);
+        assert_eq!(
+            set,
+            serde_json::json!({
+                "ok": true, "changedPaths": ["instances/Workspace.renium"], "set": ["Anchored"],
+                "instances": ["Workspace.A", "+4 more"], "verified": true,
             })
         );
         let line = "user_Renium.rbxm.Renium.Renium.BridgeView:264: ";

@@ -1683,7 +1683,8 @@ fn built_scripts(tag: &str, tree: &str, scripts: &[&str]) -> Vec<(String, String
     files.extend((scripts.iter().zip(&texts)).map(|(script, text)| (*script, text.as_str())));
     write_files(&fx, &files);
     let (project, model) = (fx.path("default.project.json"), fx.path("Lib.rbxm"));
-    fx.text(&["build", "--project", &project, "-o", &model]).ok();
+    fx.text(&["build", "--project", &project, "-o", &model])
+        .ok();
     let model = rbx_binary::from_reader(&*fs::read(model).unwrap()).unwrap();
     let source = rbx_dom_weak::ustr("Source");
     (model.descendants().skip(1))

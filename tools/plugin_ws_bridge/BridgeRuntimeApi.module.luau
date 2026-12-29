@@ -3238,7 +3238,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local name = pathOf(target)
 		local held = if turned then "" else "the game holds the camera, so "
-		local problem = `{name} is not on screen; {held}go there first (rbx go)`
+		local problem = `{name} is not on screen; {held}look at it or go there first (look {name}, rbx go)`
 		if center then
 			local under, eye = center.under, camera.CFrame.Position
 			local inTheWay = under.gui or under.part

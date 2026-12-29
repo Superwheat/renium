@@ -3525,7 +3525,7 @@ fn set_property_of_several(
     let shared = |item: usize, level| {
         stands[item] && store_paths.shares_name(&document, edited[item], level)
     };
-    let (instances, truncated) = listed_paths(&paths, EXAMPLES, shared);
+    let (instances, left_out) = listed_paths(&paths, EXAMPLES, shared);
     // One write covers them all, so the outcome of the first names the
     // properties set and every changed path.
     let outcome = assignments_result(outcomes[0].clone(), &args.property, inline_values);
@@ -3540,8 +3540,9 @@ fn set_property_of_several(
     result["settingsFile"] = json!(settings_file);
     add_attribute_types(&mut result, outcomes.iter().flatten());
     note_settled(&mut result, told);
-    if truncated && !args.ground {
+    if left_out > 0 && !args.ground {
         result["truncated"] = json!(true);
+        result["leftOut"] = json!(left_out);
     }
     let moved = (outcomes.iter())
         .filter_map(|set| {
@@ -3646,7 +3647,7 @@ pub(crate) fn bytecode_rename_where(
         .cloned()
         .unwrap_or_default();
     let lines = listed(&names.iter().zip(&paths).collect::<Vec<_>>());
-    let truncated = lines.len() > EXAMPLES;
+    let left_out = (lines.iter().skip(EXAMPLES).map(|line| line.items.len())).sum::<usize>();
     let renamed = (lines.into_iter().take(EXAMPLES))
         .map(|line| json!({ "from": line.path(unshared), "to": names[line.items[0]] }))
         .collect::<Vec<_>>();
@@ -3660,8 +3661,9 @@ pub(crate) fn bytecode_rename_where(
         "changedPaths": changed_paths,
         "settingsFile": settings_file,
     });
-    if truncated {
+    if left_out > 0 {
         result["truncated"] = json!(true);
+        result["leftOut"] = json!(left_out);
     }
     if push {
         let matches = PushedMatches {

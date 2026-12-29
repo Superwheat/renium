@@ -2186,6 +2186,9 @@ fn errors_to_report(
         let earlier = side.as_object_mut()?.remove("earlierErrors")?;
         earlier.as_u64()
     };
+    if !args.errors {
+        console::drop_chat_start(&mut errors);
+    }
     let sides = errors.as_object_mut().into_iter();
     let earlier = sides
         .flat_map(|sides| sides.values_mut())
@@ -7491,6 +7494,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             });
             gui_capture::Source::View
         }
+        Err(refused) if cfg!(target_os = "macos") => return Err(refused),
         Err(refused) => bail!(
             "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         ),
@@ -8767,18 +8771,23 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 const SERVER_IS_FROZEN: Duration = Duration::from_secs(35);
 /// A stop that takes this long says what it waited for.
 const SLOW_STOP: Duration = Duration::from_secs(3);
+/// One in which nothing of the game took long is only told from here on.
+const VERY_SLOW_STOP: Duration = Duration::from_secs(10);
 
-fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> String {
-    if waits.is_empty() {
-        let seconds = began.elapsed().unwrap_or_default().as_secs();
-        if !game_ran {
-            return format!("the test was still starting; Studio took {seconds} s to end it");
-        }
-        return format!(
-            "the game took {seconds} s to close; `rbx sg BindToClose` finds what it runs then"
-        );
+fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> Option<String> {
+    if !waits.is_empty() {
+        return Some(waits.join("; "));
     }
-    waits.join("; ")
+    let took = began.elapsed().unwrap_or_default();
+    let seconds = took.as_secs();
+    match game_ran {
+        false => Some(format!(
+            "the test was still starting; Studio took {seconds} s to end it"
+        )),
+        true => {
+            (took >= VERY_SLOW_STOP).then(|| format!("Studio took {seconds} s to end the test"))
+        }
+    }
 }
 
 /// Ends the test of an Edit window and returns once its DataModels are gone.
@@ -8859,6 +8868,7 @@ pub(crate) fn stop_play_session(
                     state = current;
                     None
                 }
+                Err(error) if bridge.studio_ended(edit_runtime_id) => return Err(error),
                 Err(error) => Some(error),
             };
             if own_processes && frozen.is_none() {
@@ -8877,6 +8887,7 @@ pub(crate) fn stop_play_session(
                         let closing =
                             crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
                         stop_waited_for(&closing.waits, !connected.is_empty(), began)
+                            .unwrap_or_default()
                     }
                 };
                 bail!(
@@ -8899,12 +8910,10 @@ pub(crate) fn stop_play_session(
         result["waitedFor"] = json!(
             "another Studio's test had ended, and Studio's Edit window had taken this one for ended too; its server waits 4 s for the window then"
         );
-    } else if began.elapsed().unwrap_or_default() >= SLOW_STOP {
-        result["waitedFor"] = json!(stop_waited_for(
-            &closing.waits,
-            !connected.is_empty(),
-            began
-        ));
+    } else if began.elapsed().unwrap_or_default() >= SLOW_STOP
+        && let Some(reason) = stop_waited_for(&closing.waits, !connected.is_empty(), began)
+    {
+        result["waitedFor"] = json!(reason);
     }
     if !closing.errors.is_empty() {
         result["closeErrors"] = json!(closing.errors);
@@ -9576,6 +9585,26 @@ mod play_state_tests {
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert_eq!(*asked.lock().unwrap(), ["server", "edit"]);
+    }
+
+    #[test]
+    fn a_stop_ends_when_studio_crashes() {
+        let mut studio = crate::tests::support::sleeper();
+        let bridge = fixture();
+        let running = |_: &Value| json!({ "ok": true, "running": true, "mode": "play" });
+        let window = data_model(&bridge, edit_info("edit", 20), running);
+        runs_in(&bridge, 0, "edit", studio.id());
+        let began = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                studio.kill().unwrap();
+                studio.wait().unwrap();
+                window.shutdown(std::net::Shutdown::Both).unwrap();
+            });
+            assert!(stop_play_session(&bridge, "edit", None, &thread::sleep).is_err());
+        });
+        assert!(began.elapsed() < STOP_TIMEOUT / 4);
     }
 
     #[test]
@@ -11608,7 +11637,7 @@ mod virtual_input_tests {
         for message in [
             "Path segment 'Shop' not found under Players.A.PlayerGui.Main",
             "Path segment 'Redeem' matched nothing under Main.Shop. Nearby: Main.Shop.Close",
-            "Workspace.Door is not on screen; go there first (rbx go)",
+            "Workspace.Door is not on screen; look at it or go there first (look Workspace.Door, rbx go)",
         ] {
             assert!(later(message) && !first(message));
         }

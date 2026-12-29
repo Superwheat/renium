@@ -1,8 +1,8 @@
 //! The default daemon installs a newer release by itself once Renium is idle:
 //! no Studio is connected, nothing has asked it for anything for a while, and
-//! it is the only Renium process left. An update stops every daemon, installs
-//! the editor extension and, on Windows, ends every process of the install, so
-//! it waits for anything else of Renium that runs, whichever copy that is.
+//! it is the only Renium process left. An update stops every daemon and
+//! installs the editor extension, so it waits for anything else of Renium that
+//! runs, whichever copy that is.
 
 use std::fs;
 use std::path::PathBuf;
@@ -78,7 +78,7 @@ fn due(record: &Record, version: &str, now: u128) -> bool {
 
 /// Whether a process with this command line is one the daemon itself keeps:
 /// the argument after the program names a worker.
-fn is_worker(command_line: &str) -> bool {
+pub(super) fn is_worker(command_line: &str) -> bool {
     subcommand(command_line).is_some_and(|command| WORKERS.contains(&command))
 }
 
@@ -172,13 +172,6 @@ pub(super) fn refuse_when_busy() -> Result<()> {
             .map(|(_, pid)| pid),
     );
     refuse_other_work(&allowed)
-}
-
-/// The helper that finishes an unattended update on Windows runs after that
-/// daemon was stopped: whatever runs now has started since.
-#[cfg(windows)]
-pub(super) fn refuse_when_anything_runs() -> Result<()> {
-    refuse_other_work(&[std::process::id()])
 }
 
 /// Starts the install of `version` when the daemon that asks is all that is

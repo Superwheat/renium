@@ -79,7 +79,7 @@ fn told(ran: Vec<(u32, String, f64)>, all: Option<f64>, own: &[u32], cores: f64)
     let names = names.map(|(name, took)| format!("{name} {took:.1}"));
     Some(format!(
         "other programs took {:.1} of the {cores} processors: {}",
-        all - own,
+        (all - own).min(cores),
         Vec::from_iter(names).join(", ")
     ))
 }
@@ -190,6 +190,13 @@ mod tests {
             told(ran(4.0), Some(10.5), &[1], 16.0).as_deref(),
             Some(
                 "other programs took 7.5 of the 16 processors: render 5.0, programs that ended 2.5"
+            )
+        );
+        // Both clocks are read one after the other.
+        assert_eq!(
+            told(ran(15.0), Some(19.5), &[1], 16.0).as_deref(),
+            Some(
+                "other programs took 16.0 of the 16 processors: render 16.0, programs that ended 0.5"
             )
         );
     }
