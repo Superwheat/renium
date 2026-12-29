@@ -698,11 +698,13 @@ fn wally_realm_is_fresh(
 /// knows both again without making the instances anew.
 type RealmState = BTreeMap<String, String>;
 
-fn digest_of<T: AsRef<[u8]> + Send + Sync>(mut files: Vec<(String, T)>) -> String {
-    files.par_sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let lines = (files.par_iter())
-        .map(|(path, bytes)| format!("{path}\0{}\n", fnv1a_hex(bytes.as_ref())))
-        .collect::<String>();
+/// The digest of files, each with the one of its content.
+fn digest_of(mut files: Vec<(String, String)>) -> String {
+    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let lines = files
+        .iter()
+        .map(|(path, digest)| format!("{path}\0{digest}\n"));
+    let lines = lines.collect::<String>();
     fnv1a_hex(lines.as_bytes())
 }
 
@@ -726,7 +728,7 @@ fn digest_of_folder(folder: &Path, passed: Option<&Path>) -> Result<Option<Strin
     let read = files.into_par_iter().map(|file| {
         let bytes =
             fs::read(&file).with_context(|| format!("Failed to read {}", file.display()))?;
-        Ok((relative_text(file.strip_prefix(folder)?), bytes))
+        Ok((relative_text(file.strip_prefix(folder)?), fnv1a_hex(&bytes)))
     });
     Ok(Some(digest_of(read.collect::<Result<_>>()?)))
 }
@@ -754,9 +756,9 @@ fn realm_state(
 
 /// The state that importing `packages` leads to.
 fn state_after(storage: &LinkTargetStorage, packages: &RealmPackages) -> Result<RealmState> {
-    let scripts = packages.scripts.iter().map(|(path, bytes)| {
+    let scripts = packages.scripts.par_iter().map(|(path, bytes)| {
         let below = path.strip_prefix(&storage.target_path)?;
-        Ok((relative_text(below), bytes))
+        Ok((relative_text(below), fnv1a_hex(bytes)))
     });
     let scripts = digest_of(scripts.collect::<Result<_>>()?);
     let instances = package_document_fingerprint(&packages.instances)?;
@@ -1608,7 +1610,7 @@ mod tests {
         let is_fresh = |document: &SettingsBytecode, realm: &WallyRealm| {
             wally_realm_is_fresh(document, realm, &storage, &packages(realm)).unwrap()
         };
-        let state = state_after(&realm, &storage, &packages(&realm)).unwrap();
+        let state = state_after(&storage, &packages(&realm)).unwrap();
         let is_known = |document: &SettingsBytecode| {
             !state.is_empty() && state_now(document, &realm, &storage).unwrap() == state
         };
