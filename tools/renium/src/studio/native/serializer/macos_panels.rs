@@ -284,6 +284,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_server_of_a_test_waits_for_the_scripts_it_tries() {
+        assert!(
+            std::process::Command::new(concat!(env!("OUT_DIR"), "/renium-test-copy-test"))
+                .status()
+                .expect("run macOS test copy test")
+                .success()
+        );
+    }
+
     use super::super::super::arm64_flow::assembly::{load as load_word, *};
     use super::super::image::sample::{DATA, Sample};
     use super::*;

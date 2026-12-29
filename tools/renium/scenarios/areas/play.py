@@ -378,6 +378,41 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
         _stop(ctx)
 
 
+def a_trial_runs_in_one_test_alone(ctx: Context):
+    """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one test, whose
+    files and Edit window keep theirs; --random gives two starts the same numbers; play -r runs the project's."""
+    if HEADLESS:
+        refused = ctx.rbx("play", "-s", "--random", "7", ok=False, timeout=60)
+        ctx.expect_in("needs a Studio with a window", refused.error, "headless")
+        return
+    ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
+    ctx.rbx("ps", MAIN, "--yes", timeout=120)
+    said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)
+    try:
+        with tempfile.TemporaryDirectory() as other:
+            tried = Path(other) / "src/ServerScriptService"
+            tried.mkdir(parents=True)
+            (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
+            (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
+            started = ctx.rbx("play", "-s", "--with", other, timeout=300)
+        ctx.expect(started.get("mode") == "multi" and started.get("players") == 1, f"play -s --with: {started.json}")
+        ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")
+        for text, count in (("^tried$", 1), ("^extra$", 1), ("^own", 0)):
+            ctx.expect(_poll(ctx, lambda: said(text).get("matched") == count), f"{text} {count} times in the test's console")
+        ctx.expect_in('print("own"', ctx.read(MAIN), "the project keeps its script")
+        again = ctx.rbx("play", "-r", timeout=300)
+        ctx.expect(again.get("mode") == "play" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")
+        ctx.expect(_poll(ctx, lambda: said("^own").get("matched") == 1), "play -r runs the project's script")
+        numbers = []
+        for _ in range(2):
+            ctx.rbx("play", "-r", "--random", "7", timeout=300)
+            _poll(ctx, lambda: said("^own").get("matched") == 1)
+            numbers.append(re.findall(r"own (\d+)", str(said("^own").json)))
+        ctx.expect(numbers[0] and numbers[0] == numbers[1], f"--random 7 twice: {numbers}")
+    finally:
+        _stop(ctx)
+
+
 def restart_in_a_reopened_window(ctx: Context):
     """PLAY-006: play -r with nothing running in a reopened Edit window starts as the project's last start
     did, says which parts it repeats and does not call itself a restart."""
@@ -2177,6 +2212,7 @@ SCENARIOS = [
     Scenario("PLAY-003", "--mode run and server", "small", run_and_server_modes),
     Scenario("PLAY-004", "play refusals before Studio", "small", play_refusals_before_studio),
     Scenario("PLAY-005", "-r keeps or overrides the shape", "small", restart_keeps_or_overrides_the_shape),
+    Scenario("PLAY-136", "a trial runs in one test alone", "small", a_trial_runs_in_one_test_alone),
     Scenario("PLAY-006", "-r in a reopened window", "small", restart_in_a_reopened_window),
     Scenario("PLAY-007", "start right after a stop", "small", start_right_after_a_stop),
     Scenario("PLAY-020", "multi-client session lifecycle", "small", multi_client_session_lifecycle),

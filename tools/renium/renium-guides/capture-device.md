@@ -9,6 +9,7 @@ rbx sc -p 1                                   # what client 1 sees
 rbx sc --studio                               # the Edit view, during ordinary Play the play view
 rbx sc --look-at Workspace.Dummy              # one thing from a free side; with -p 1 in Play
 rbx sc --look-at ReplicatedStorage.Props --around    # every side of each thing in it, and what is wrong with their shapes
+rbx sc -p 1 --visit '@Kind=lab' tag:Shop      # several places of a running game, wherever they are in it
 rbx sc -p 1 --crop Main.Shop                  # one GUI element, every pixel
 rbx sc --from spawn                           # what a player sees who stands there; also --from PATH
 rbx sc --from 0,60 --look-at -300,-300        # X,Z alone is a player's eyes on the ground there
@@ -20,11 +21,24 @@ rbx sc thumbnail.png --look-at Workspace.Scene --from 10,6,20 --fov 50 --no-ui -
 - `--no-ui` hides the interface, `--lit` lights a dark place for the picture, `--annotate PATH` draws a border around an element.
 - `--level 1` draws the picture as a weak device does, 21 at best, and puts Studio's level back. `sc --levels 1,8,21` shows them side by side.
 - `--look-at`, `--from`, `--fov`, `--no-ui`, `--lit` and `--level` also work on `rs`, and on `inp` with `--shot` or `--frames-ms`.
-- When `view.note` says that something hides the thing or fills the picture, take the picture from elsewhere.
+- When `view.note` says that something hides the thing or fills the picture, take the picture from elsewhere. A room that nobody sees from outside is shown from inside.
 - A client has nothing of ServerStorage. Look at what is kept there in Edit.
 - A picture of a client waits up to 1.5 s for a still screen (`--no-settle` does not), and `--wait-assets 5` waits longer for its images.
 - Give a file name only when the user should have the file. Without one it stays outside the project, and Renium removes it later.
 - Through MCP you see the picture in the reply. From a shell open the file at `path`: a path alone is not a look at it.
+
+## Several places of a running game: `--visit`
+
+```powershell
+rbx sc -p 1 --visit '@Kind=lab' '@Kind=hall' Workspace.Tower -o places.png
+rbx sc -p 1 --visit tag:Shop tag:Shop                 # the nearest one and the next
+rbx sc -p 1 --visit "Workspace.House @Kind=lab @Floor=2" --levels 1,21
+```
+
+- Use it for a map that a script builds at random, that streams, or that shows only what is near. It brings the player to each place, waits until all of it is there, takes the picture and puts the player back. You need no script that finds the place, no `go` and no wait. In Edit it shows the places without moving anybody.
+- Name a place by its path or by what it is: `@Kind=lab` is an attribute, `tag:Shop` a tag, `is:Seat` a class, `name:Lamp*` a name and `Transparency>0.5` a property. `=`, `!=`, `<`, `<=`, `>` and `>=` compare, and `*` stands for any text. In one pair of quotes all have to hold, below the path written first. `--look-at` and `go` take the same.
+- A place that is not in this game is named in `missing`, with what there is in its stead: `nothing in Workspace has @Kind=attic; Kind is office (12), hall (3)`. The other places are shown all the same.
+- `visited` tells by the number under each picture what it shows and from where. A room is seen from inside, from the spot that shows most of it.
 
 ## Does it still look the same: `--same-as`
 

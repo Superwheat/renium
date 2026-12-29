@@ -103,15 +103,9 @@ static void set(Arguments& arguments, std::string_view name, std::string value)
         at[1] = std::move(value);
 }
 
-// What the players of this test emulate, or nothing if that cannot be told.
-// Studio saves the values of that service one after another, each in a part of
-// its own, and packing leaves the short ones as they are. Its ids are others in
-// every place, or packed with the number the service has there, and nobody tells
-// the players.
-static std::string emulated()
+// The place that a Studio saved last for a test, or none if that is long ago.
+static std::filesystem::path written()
 {
-    constexpr std::string_view service = "PlayerEmulatorService", id = "Id\x1f";
-    constexpr uint32_t head = 32, longest = 4096, name = 8;
     std::error_code error;
     std::filesystem::path place;
     auto newest = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(1);
@@ -127,6 +121,19 @@ static std::string emulated()
                 newest = written;
             }
         }
+    return place;
+}
+
+// What the players of this test emulate, or nothing if that cannot be told.
+// Studio saves the values of that service one after another, each in a part of
+// its own, and packing leaves the short ones as they are. Its ids are others in
+// every place, or packed with the number the service has there, and nobody tells
+// the players.
+static std::string emulated()
+{
+    constexpr std::string_view service = "PlayerEmulatorService", id = "Id\x1f";
+    constexpr uint32_t head = 32, longest = 4096, name = 8;
+    const auto place = written();
     if (place.empty())
         return "";
     std::ifstream file(place, std::ios::binary);

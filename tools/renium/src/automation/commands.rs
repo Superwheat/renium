@@ -14,7 +14,7 @@ use crate::app;
 use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
-use crate::project::config;
+use crate::project::{config, workflows};
 use crate::studio::automation::recording_review::{Tell, review};
 use crate::studio::headless::Session;
 use crate::studio::renium::Kind;
@@ -80,6 +80,9 @@ pub(crate) fn wait_for_launched_studio(
                 json!((started.elapsed().as_secs_f64() * 10.0).round() / 10.0),
             );
             return Ok(());
+        }
+        if answers.is_some() {
+            workflows::expect_cut_off_studio(pid);
         }
         thread::sleep(delay.saturating_sub(asked.elapsed()));
         let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);

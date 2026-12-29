@@ -2605,6 +2605,8 @@ pub(crate) enum SavesMode {
 const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice";
 const NET_HELP: &str = "Delay, jitter and loss of every client of this test, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
 const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given";
+const WITH_HELP: &str = "Run other scripts in this session alone: those of a folder laid out like the project (a copy of the project runs its scripts and none it lacks), or one, as in Shop=try/Shop.luau; Shop= goes without it. The project, Studio's Edit window and whoever works in them keep theirs, and the next start has the project's again. The test gets a server of its own. Repeatable";
+const RANDOM_HELP: &str = "Have the game's scripts draw the same random numbers in every session started with this seed, whatever Random.new(), math.random and seeds from the clock gave them; the answer names the lines that still differ";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
 #[derive(Parser)]
@@ -2668,6 +2670,22 @@ pub(super) struct StartStopPlayArgs {
         conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
     )]
     pub(super) seed: Vec<Seed>,
+    #[arg(
+        help = WITH_HELP,
+        long,
+        value_name = "FOLDER|SCRIPT=FILE",
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) with: Vec<String>,
+    #[arg(
+        help = RANDOM_HELP,
+        long,
+        value_name = "SEED",
+        conflicts_with_all = ["stop", "add_players", "leave", "kill_orphans"]
+    )]
+    pub(super) random: Option<u32>,
+    #[arg(skip)]
+    pub(super) trial: Option<crate::studio::automation::trial::Trial>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(
@@ -2935,6 +2953,10 @@ pub(super) struct TestPlayArgs {
     pub(super) saves: Option<SavesMode>,
     #[arg(help = SEED_HELP, long, value_name = "STORE/KEY=JSON", value_parser = seed_argument)]
     pub(super) seed: Vec<Seed>,
+    #[arg(help = WITH_HELP, long, value_name = "FOLDER|SCRIPT=FILE")]
+    pub(super) with: Vec<String>,
+    #[arg(help = RANDOM_HELP, long, value_name = "SEED")]
+    pub(super) random: Option<u32>,
     #[arg(help = BLOCK_HTTP_HELP, long)]
     pub(super) block_http: bool,
     #[arg(help = NET_HELP, long, value_name = "PRESET")]
@@ -3044,6 +3066,9 @@ impl TestPlayArgs {
             mode: self.mode,
             saves: self.saves,
             seed: self.seed,
+            with: self.with,
+            random: self.random,
+            trial: None,
             block_http: self.block_http,
             net: self.net,
             until: self.until,
@@ -3688,7 +3713,7 @@ pub(super) struct GotoArgs {
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(
-        help = "Parts, models or positions (X,Y,Z, or X,Z for the ground there) to reach in this order",
+        help = "Parts, models or positions (X,Y,Z, or X,Z for the ground there) to reach in this order; also what a thing is, such as '@Kind=lab', tag:Shop or \"name:Door* @Floor=2\"",
         value_name = "PART_PATH",
         required_unless_present = "pos"
     )]
@@ -3736,7 +3761,7 @@ pub(super) struct GotoArgs {
     pub(super) speed_multiplier: f64,
 }
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 pub(super) struct ShotArgs {
     #[arg(
         long,
@@ -3855,6 +3880,14 @@ pub(super) struct ShotArgs {
         conflicts_with_all = ["from", "fov", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
     )]
     pub(super) around: Option<u32>,
+    #[arg(
+        help = "Show these places side by side, in a test with the player brought to each and back: a path, or what the place is, such as '@Kind=lab', tag:Shop or \"name:Room* @Floor=2\". Waits until it is loaded, shows a room from inside, and says which of them this game does not have. The same one twice is the next nearest",
+        long,
+        value_name = "PLACE",
+        num_args = 1..,
+        conflicts_with_all = ["look_at", "from", "around", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
+    )]
+    pub(super) visit: Vec<String>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
@@ -3920,6 +3953,11 @@ pub(super) struct CameraArgs {
     #[arg(skip)]
     #[serde(skip)]
     pub(super) around: Option<u32>,
+    /// The player is brought to what it looks at: of several to the one that
+    /// has this number by its distance.
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) visit: Option<u32>,
 }
 
 #[derive(Parser)]

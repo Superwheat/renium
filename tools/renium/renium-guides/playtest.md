@@ -66,6 +66,25 @@ rbx play -x
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds the errors you have not been told yet, and `earlierErrors` names the most frequent of the others with how often they came. `rbx co --all --level error` lists all of them while Play runs.
 
+## Try other scripts in one test
+
+`--with` starts a test in which other scripts run in place of the project's. The project's files, the Edit window, Live Sync and everybody else keep theirs, and the next start has the project's again: nothing to push, to put back or to agree on. Use it for an experiment, a measurement, an old version, or a repair while somebody else works on the same script.
+
+```powershell
+rbx play -s --with Shop=../try/Shop.luau             # one script, its new text in a file anywhere
+rbx play -s --with ../old                            # every script of a folder laid out like the project
+rbx play -s --with ../try/Pay.server.luau --with Rain=   # the script of that name, and none called Rain
+rbx test --with ../old --random 7 --server 'return shared.score'
+```
+
+- A folder has the scripts to try at the same paths as the project, `../old/src/ServerScriptService/Main.server.luau`; scripts it lacks stay the project's. A whole copy of the project, such as `git worktree add ../old COMMIT`, runs its scripts and none it lacks.
+- A path the project does not have adds a script. Only scripts are tried; other instances come from the Edit window, and a script that is not pushed yet is not in it.
+- `trial` in the answer names the scripts that differ. `rbx co` shows lines of the files tried.
+- `--random SEED` has the game draw the same random numbers in every such start: `math.random`, `Random.new()` and seeds from the clock. `stillRandom` names lines it cannot reach, such as `GenerateGUID`. The order in which players and loading take their numbers can still differ.
+- To compare old and new give both the same `--random`, and one of them `--with`.
+- The test has a server of its own, also with one player, who is then Player1 without the saves of your account. It takes a few seconds longer to start than ordinary Play. It needs a Studio with a window.
+- `play -r` starts the project's scripts, also after a trial; give `--with` and `--random` again to keep them.
+
 ## Several players, late joins and leaving
 
 ```powershell
