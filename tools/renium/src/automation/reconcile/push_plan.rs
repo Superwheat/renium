@@ -2202,7 +2202,8 @@ mod review_threshold_tests {
     #[test]
     fn new_files_make_their_instances_alone() -> Result<()> {
         let meta = r#"{"properties":{"RunContext":"Client"},"attributes":{"A":1}}"#;
-        let rows: [(&[(&str, &str)], &[&str], &[&str]); 4] = [
+        type Row<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a [&'a str]);
+        let rows: [Row; 4] = [
             (
                 &[("Fresh.server.luau", "--1"), ("Fresh.meta.json", meta)],
                 &["Fresh"],

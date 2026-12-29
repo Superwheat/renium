@@ -7,7 +7,8 @@ use crate::editor::sync::studio_service_instances;
 use crate::snapshot::export::{SettledFiles, service_publish_paths};
 use crate::system::files::{atomic_write_note, exact_path_key, read_file_if_present};
 
-type Mapped = BTreeMap<Vec<String>, String>;
+/// What the project maps, by the places of the instances.
+pub(crate) type Mapped = BTreeMap<Vec<String>, String>;
 
 /// The file of these beside the `state` of the last sync.
 fn mapped_path(state: &Path) -> PathBuf {
@@ -62,10 +63,24 @@ pub(crate) fn refuse_unmapped(
     (root, state): (&Path, &Path),
     services: &[String],
 ) -> Result<()> {
+    let gone = unmapped_in_studio(bridge, (root, state), services)?;
+    if !gone.is_empty() {
+        bail!(unmapped_message(root, &gone)?);
+    }
+    Ok(())
+}
+
+/// The places in `services` that the project no longer maps and where Studio
+/// still has something.
+pub(crate) fn unmapped_in_studio(
+    bridge: &BridgeServer,
+    (root, state): (&Path, &Path),
+    services: &[String],
+) -> Result<Mapped> {
     let mut gone = last_mapped(&mapped_path(state))?;
     gone.retain(|target, _| services.contains(&target[0]));
     if gone.is_empty() {
-        return Ok(());
+        return Ok(gone);
     }
     config::retain_unmade(root, &mut gone)?;
     let of = gone.keys().map(|target| target[0].clone());
@@ -75,20 +90,21 @@ pub(crate) fn refuse_unmapped(
             target[0] != service || held.iter().any(|row| row.path_segments == *target)
         });
     }
-    if gone.is_empty() {
-        return Ok(());
-    }
+    Ok(gone)
+}
+
+pub(crate) fn unmapped_message(root: &Path, gone: &Mapped) -> Result<String> {
     let project = config::load_project(None, Some(root))?.path;
     let project = exact_path_key(project.strip_prefix(root).unwrap_or(&project));
     let places = (gone.iter())
         .map(|(target, source)| format!("{source} to {}", target.join(".")))
         .collect::<Vec<_>>();
     let services = (gone.keys().map(|target| target[0].as_str())).collect::<BTreeSet<_>>();
-    bail!(
+    Ok(format!(
         "{project} no longer maps {}, which Studio still has. Rename or delete it in Studio, or let `rbx ps -s {} --replace-studio` make Studio as the files have it. Nothing was changed.",
         places.join(" and "),
         Vec::from_iter(services).join(",")
-    )
+    ))
 }
 
 #[cfg(test)]

@@ -40,6 +40,9 @@ pub(crate) struct PairSetup {
     pub(crate) moot_decisions: Vec<MootDecision>,
     /// What Studio changed that no file of the project can say.
     pub(crate) unheld: Vec<config::Unheld>,
+    /// The state of Studio in which it held the last sync, which a changed
+    /// project no longer compares by.
+    pub(crate) synced: Option<StudioCheckpoint>,
 }
 
 /// Names the scripts a first sync took from Studio that the files lack. Rojo
@@ -1617,6 +1620,7 @@ impl Coordinator {
             || record.has_open_review()
             || record.baseline.is_none()
             || runtime_replaced;
+        let synced = record.synced_checkpoint().cloned();
         if configuration_changed {
             note_configuration_change(&mut record);
         }
@@ -1662,6 +1666,7 @@ impl Coordinator {
             note: None,
             moot_decisions: Vec::new(),
             unheld: Vec::new(),
+            synced,
         })
     }
 
@@ -1888,6 +1893,37 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Makes Studio as the files have it in the services with something the
+    /// project no longer maps, where Studio holds the last sync alone.
+    fn remove_unmapped(
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        setup: &PairSetup,
+        unmapped: &Mapped,
+    ) -> Result<()> {
+        let (guard, now) = current_studio_change_guard_with_state(context, bridge, |_| Ok(()))?;
+        let is_synced = setup
+            .synced
+            .as_ref()
+            .is_some_and(|it| it.matches_state(context, &now));
+        log_global(
+            5,
+            format_args!(
+                "[renium] no longer mapped: {} places, Studio as last synced: {is_synced}",
+                unmapped.len()
+            ),
+        );
+        if !is_synced || !setup.mode.writes() {
+            bail!(unmapped_message(Path::new(&context.root), unmapped)?);
+        }
+        let services = unmapped.keys().map(|target| target[0].clone());
+        let services = Vec::from_iter(services.collect::<BTreeSet<_>>());
+        let args = json!({ "verifySources": true, "yes": true });
+        let args = automation_push_args(context, &args, false)?;
+        push_project_delta(context, bridge, &services, args, Some(&guard))?;
+        Ok(())
+    }
+
     fn reconcile_sides(
         &self,
         context: &BoundContext,
@@ -1899,7 +1935,10 @@ impl Coordinator {
         let _selection = bound_context::select_for_thread(context);
         let root = Path::new(&context.root);
         let state = pull_state_path(root, &setup.key);
-        refuse_unmapped(bridge, (root, &state), &sync_services())?;
+        let unmapped = unmapped_in_studio(bridge, (root, &state), &sync_services())?;
+        if !unmapped.is_empty() {
+            Self::remove_unmapped(context, bridge, setup, &unmapped)?;
+        }
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
@@ -2369,6 +2408,7 @@ impl Coordinator {
             note: None,
             moot_decisions: Vec::new(),
             unheld: Vec::new(),
+            synced: record.synced_checkpoint().cloned(),
         })
     }
 
@@ -3714,6 +3754,7 @@ mod decision_tests {
             note: None,
             moot_decisions: Vec::new(),
             unheld: Vec::new(),
+            synced: None,
         }
     }
 

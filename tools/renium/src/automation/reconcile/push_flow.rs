@@ -3072,7 +3072,7 @@ fn push_compared_project(
         &mut prepared_settings,
         bulk_patches,
     )?;
-    let folders = new_empty_folders(root, &differences, (&project, &studio))?;
+    let folders = new_empty_folders(&root, &differences, (&project, &studio))?;
     plan.changed_paths.extend(folders);
     extend_replaced_service_references(
         (&project, &studio),

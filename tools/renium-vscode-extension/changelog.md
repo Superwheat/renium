@@ -26,6 +26,7 @@
 ### Bug fixes
 
 - **A new script with its `.meta.json`.** In Rojo projects, saving both at once, as a branch switch does, stopped Live Sync and `rbx serve` with `Could not identify the previous instance`. Now both arrive together. The same goes for a data file or model that is new in a folder with other files.
+- **Changed folder mappings in Rojo projects.** Renaming, moving or removing a folder's entry in `default.project.json` could turn Live Sync off, with a message that Studio still has the old folder. Studio now follows the change, unless something there was edited since the last sync.
 - **Empty folders in Rojo projects.** A mapped folder without files, or a new empty folder in a mapped one, now appears in Studio at once. It only came with the next change to its service.
 - **What holds up `rbx serve`.** When something in the project keeps it from syncing, such as two files for one instance, `rbx serve` says so and names your files. It used to say `Waiting for Studio` and name copies in Renium's own folder.
 - **A project file that is just being saved.** When `rbx serve` or Live Sync read a project file while the editor was still writing it, syncing paused for about 2.6 seconds, now and then. It now waits the few milliseconds the save takes. If the file really cannot be read, `rbx serve` says so and names the mistake; before, it said `Waiting for Studio`.
