@@ -9,6 +9,10 @@ First find where the map lives. `rbx sg -i -E 'map.*:Clone\('` shows rounds that
 2. `rbx bs Workspace.Harbor --ground --push` sets down what stands out, with what stands on it. `rbx bs Workspace.Harbor.Car --ground --push` takes one thing, a sunk one up. Name what you left.
 3. One picture, no Play.
 
+**Props you built or changed**
+1. `rbx sc --look-at ReplicatedStorage.Props --around` shows each from eight sides and names holes, faces turned the wrong way, faces that flicker and loose pieces, of all things in the folder at once. Fix each line, then look at the picture yourself: is it what it should be, does it stand on something, is it closed from below?
+2. Where they stand in the map: `rbx sc --look-at Workspace.Harbor.Awning --around`, which leaves out what a wall or the ground hides.
+
 **Terrain, or a world of thousands of studs**
 1. `rbx terrain --help` shows a world file: a height function or a PNG height map, materials by slope and height, water, caves, roads and rivers as `path`, props with a `where`, walls. Write that file, no voxels and no scatter script.
 2. `rbx terrain world.luau` builds it in the project in seconds. Read its map and `looksWrong` (holes, places out of reach, pits, things in the air) and repeat until both are right, then `--push`.

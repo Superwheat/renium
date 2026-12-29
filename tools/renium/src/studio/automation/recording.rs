@@ -2163,11 +2163,11 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
         if !motion.is_null() {
             result["motion"] = motion;
         }
-        if let Some(wrong) = looks::told(bridge, wrong, true) {
+        if let Some(wrong) = looks::told(bridge, wrong, Some(looks::MOST_LINES)) {
             result["looksWrong"] = json!(wrong);
         }
     }
-    let screen = screen.and_then(|screen| looks::told(bridge, screen, false));
+    let screen = screen.and_then(|screen| looks::told(bridge, screen, None));
     for line in screen.into_iter().flatten() {
         match result["looksWrong"].as_array_mut() {
             Some(lines) => lines.push(json!(line)),

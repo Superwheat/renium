@@ -4,7 +4,9 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local roblox = require("@lune/roblox")
 
-local Vector2, Color3, Enum = roblox.Vector2, roblox.Color3, roblox.Enum
+local Vector2, Color3 = roblox.Vector2, roblox.Color3
+-- Two that Lune does not know.
+local Enum = setmetatable({ MeshAttribute = {}, CompressionAlgorithm = {} }, { __index = roblox.Enum })
 -- Lune has no FromNormalId, and its lookAt gives no turn for a look along +Z.
 local Vector3 = setmetatable({
 	FromNormalId = function(side)
@@ -23,10 +25,11 @@ local PARENTS = {
 	Part = { "BasePart", "PVInstance" },
 	MeshPart = { "BasePart", "PVInstance" },
 	WedgePart = { "BasePart", "PVInstance" },
-	UnionOperation = { "BasePart", "PVInstance" },
+	UnionOperation = { "PartOperation", "BasePart", "PVInstance" },
 	SpawnLocation = { "BasePart", "PVInstance" },
 	Shirt = { "Clothing" },
 	Decal = { "FaceInstance" },
+	Texture = { "Decal", "FaceInstance" },
 	Model = { "PVInstance" },
 	Frame = { "GuiObject" },
 	CanvasGroup = { "GuiObject" },
@@ -155,6 +158,9 @@ function Fake:Clone()
 		child:Clone().Parent = copy
 	end
 	return copy
+end
+function Fake:ClearAllChildren()
+	self.children = {}
 end
 function Fake:PivotTo(place)
 	local from = self:GetPivot()
@@ -328,7 +334,31 @@ local services = {
 			return { Min = Vector2.new(0, -58), Max = Vector2.new(1874, 1022) }
 		end,
 	},
-	Lighting = new("Lighting", new("DataModel"), { Brightness = 0, ClockTime = 0, Ambient = Color3.new() }),
+	Lighting = new("Lighting", new("DataModel"), {
+		Brightness = 0,
+		ClockTime = 0,
+		Ambient = Color3.new(),
+		GetSunDirection = function()
+			return Vector3.new(0.6, 0.8, 0)
+		end,
+	}),
+	EncodingService = {
+		CompressBuffer = function(_, data)
+			return data
+		end,
+		Base64Encode = function(_, data)
+			return data
+		end,
+	},
+	SerializationService = {
+		SerializeInstancesAsync = function(_, copies)
+			for index, copy in copies do
+				assert(#copy.children == 0 and copy.Parent == nil)
+				copies[index] = copy.Name
+			end
+			return buffer.fromstring(table.concat(copies, " "))
+		end,
+	},
 	ContentProvider = {
 		GetAssetFetchStatus = function(_, content)
 			return { Name = if content == "rbxassetid://404" then "Failure" elseif arriving[content] then "Loading" else "Success" }
@@ -350,6 +380,24 @@ local services = {
 		end,
 	},
 	AssetService = {
+		CreateEditableMeshAsync = function(_, content)
+			assert(content.Uri == "axe", "Not allowed")
+			return {
+				Destroy = function() end,
+				GetVertices = function()
+					return { 11, 12, 13, 14 }
+				end,
+				GetFaces = function()
+					return { 1 }
+				end,
+				BatchGetValues = function()
+					return { Vector3.zero, Vector3.xAxis, Vector3.yAxis, Vector3.zAxis }
+				end,
+				BatchGetFaceAttributes = function()
+					return { { 11, 12, 13, 14 } }
+				end,
+			}
+		end,
 		CreateEditableImageAsync = function(_, content)
 			local corner = buffer.fromstring(if content == "rbxassetid://boxed" then "\0\0\0\255" else "\0\0\0\0")
 			return { Size = Vector2.new(512, 512), Destroy = function() end, ReadPixelsBuffer = function()
@@ -418,6 +466,7 @@ local function pathOf(instance)
 	end
 	return table.concat(names, ".")
 end
+local readsShapes = {}
 local Looks, View, Effects = load("BridgeLooks"), load("BridgeView"), load("BridgeEffects")
 local cutout = 0
 local view
@@ -456,6 +505,16 @@ local looks = Looks.create({
 	standIn = function(place, make)
 		return view.standIn(place, make)
 	end,
+	shapes = function(params)
+		return readsShapes.shapes(params)
+	end,
+})
+readsShapes = load("BridgeShape").create({
+	find = looks.find,
+	things = looks.things,
+	partsOf = looks.partsOf,
+	box = looks.box,
+	pathOf = pathOf,
 })
 local watched = true
 local motion = load("BridgeMotion").create({ pathOf = pathOf })
@@ -497,6 +556,7 @@ view = View.create({
 	load = looks.load,
 	inTheWay = looks.inTheWay,
 	isPlace = looks.isPlace,
+	things = looks.things,
 	effects = Effects,
 	move = function(instance, parent)
 		instance.Parent = parent
@@ -624,6 +684,16 @@ expect("a mesh whose texture failed", part(Workspace, "Vase", Vector3.new(180, 4
 local board = part(Workspace, "Board", Vector3.new(150, 5, 101.6), Vector3.new(6, 4, 1))
 new("Frame", new("SurfaceGui", board, { Enabled = true, Face = Enum.NormalId.Front }))
 expect("a board with its text against the wall", board, "Workspace.Board: the Front side with its SurfaceGui is against Workspace.Wall")
+local poster = part(Workspace, "Poster", Vector3.new(150, 12, 101.1), Vector3.new(3, 4, 0.2))
+local back = new("Decal", poster, { Face = Enum.NormalId.Front, Transparency = 0 })
+expect("a poster with its picture against the wall", poster, "Workspace.Poster: the Front side with its Decal is against Workspace.Wall")
+new("Texture", poster, { Face = Enum.NormalId.Back, Transparency = 0 })
+expect("one with a picture on its other side too", poster, "")
+back.Face = Enum.NormalId.Top
+expect("one whose pictures are free", poster, "")
+local wide = part(Workspace, "Banner", Vector3.new(158, 16, 101.1), Vector3.new(30, 2, 0.2))
+new("Decal", wide, { Face = Enum.NormalId.Front, Transparency = 0 })
+expect("a banner that reaches beyond the wall", wide, "")
 local framed = part(Workspace, "Framed", Vector3.new(300, 2, 100), Vector3.new(6, 4, 1))
 new("Frame", new("SurfaceGui", framed, { Enabled = true, Face = Enum.NormalId.Front }))
 part(Workspace, "Frame", Vector3.new(300, 2.5, 100), Vector3.new(8, 5, 2), { class = "UnionOperation" })
@@ -634,7 +704,7 @@ local bare = { Material = Enum.Material.SmoothPlastic, Color = Color3.fromRGB(25
 local placeholder = "is one plain color all over (#ffc800) and looks like a placeholder: a second color, a rim, a mark or a material would make it look finished"
 local disc = part(Workspace, "Disc", Vector3.new(-300, 1, 0), Vector3.new(0.4, 2, 2), bare)
 expect("a coin that is one yellow disc", disc, `Workspace.Disc: {placeholder}`)
-new("Decal", disc)
+new("Decal", disc, { Face = Enum.NormalId.Top, Transparency = 0 })
 expect("one with a picture on it", disc, "")
 local figure = new("Model", Workspace, { Name = "Figure" })
 local body = part(figure, "Body", Vector3.new(-320, 1, 0), Vector3.new(2, 2, 1), bare)
@@ -1063,6 +1133,60 @@ assert(shot.ok and shot.note == "from the top left, with the studs of each: Axe 
 local left, right = eye.children[1].children[1].children[1], eye.children[1].children[2].children[1]
 assert(left.Position.X - right.Position.X >= 1 and math.abs(left.Position.Y - right.Position.Y) < 2, "Side by side")
 view.release()
+
+-- All sides of the things at once, each on a copy turned to the camera, and
+-- their shapes as Renium judges them.
+local function sidesShown(first)
+	shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models", around = first }, nil, "lease")
+	assert(shot.ok, shot.error)
+	local from, copies = eye.CFrame, eye.children[1].children
+	local columns, lines, sides = 4, #copies / 4, {}
+	for index, slot in copies do
+		local shown = slot:QueryDescendants("BasePart")[1]
+		local at = from:PointToObjectSpace(shown.Position)
+		local tall = -at.Z * math.tan(math.rad(eye.FieldOfView) / 2)
+		local wide = tall * eye.ViewportSize.X / eye.ViewportSize.Y
+		local column, line = (at.X / wide + 1) / 2 * columns, (1 - at.Y / tall) / 2 * lines
+		assert(math.abs(column - (index - 1) % columns - 0.5) < 0.01 and math.abs(line - (index - 1) // columns - 0.5) < 0.01, `Copy {index} is at {column}, {line}`)
+		local side = shown.CFrame:PointToObjectSpace(from.Position).Unit
+		local function sign(number)
+			return if number > 0.35 then "+" elseif number < -0.35 then "-" else "0"
+		end
+		table.insert(sides, sign(side.X) .. sign(side.Y) .. sign(side.Z))
+		assert(math.max(shown.Size.X, shown.Size.Y) < 2 * tall / lines, "It is whole in its place")
+	end
+	view.release()
+	return `{#copies} {table.concat(sides, " ", 1, 8)}: {shot.note}`
+end
+local each = "8 00- +00 00+ -00 ++- -++ +-- --+: each from the front, the right, behind, the left; under it from above in front, above behind, below in front, below behind; from the top, with the studs of each: "
+local both = sidesShown(1)
+assert(both == string.gsub(each, "^8", "16") .. "Axe 1x4x1, Mug 1x1x1", both)
+local second = sidesShown(2)
+assert(second == `{each}Mug 1x1x1; things 2 to 2 of 2`, second)
+shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models", around = 3 }, nil, "lease")
+assert(shot.error == "ReplicatedStorage.Models has 2 things with visible parts, so none with the number 3", shot.error)
+axe.MeshContent, axe.DoubleSided = { Uri = "axe" }, false
+local shapes = looks.looks({ shape = "ReplicatedStorage.Models", first = 1 })
+assert(shapes.ok and #shapes.things == 2 and shapes.next == nil, shapes.error)
+local head = shapes.things[1]
+assert(head.path == "ReplicatedStorage.Models.Axe" and head.parts[1].kind == "Mesh" and head.parts[1].mesh == 0 and head.bytes == 8 + 12 * 6)
+local data = buffer.fromstring(head.data)
+assert(buffer.readu32(data, 0) == 4 and buffer.readu32(data, 4) == 2 and buffer.readf32(data, 8 + 12) == 1)
+assert(buffer.readu32(data, 56 + 16) == 2 and buffer.readu32(data, 56 + 20) == 3, "A face with four corners is two triangles")
+assert(shapes.things[2].parts[1].kind == "Block" and shapes.things[2].bytes == 0)
+axe.MeshContent = { Uri = "somebody else's" }
+shapes = looks.looks({ shape = "ReplicatedStorage.Models.Axe", first = 1 })
+assert(shapes.things[1].parts[1].kind == "Box" and shapes.things[1].bytes == 0, "Studio does not give its triangles")
+local arch = new("Model", ReplicatedStorage, { Name = "Arch" })
+new("Decal", part(arch, "Bow", Vector3.zero, BLOCK, { class = "UnionOperation", Archivable = true, UsePartColor = true }), { Transparency = 0 })
+part(arch, "Foot", Vector3.new(0, 4, 0), BLOCK, { class = "UnionOperation", Archivable = true, UsePartColor = false })
+shapes = looks.looks({ shape = "ReplicatedStorage.Arch", first = 1 })
+local bow, foot = table.unpack(shapes.things[1].parts)
+assert(shapes.unions == "Bow Foot" and foot.kind == "Union" and foot.mesh == 1 and foot.colored and bow.mesh == 0 and not bow.colored, "Unions are told as a model file")
+arch:Destroy()
+shapes = looks.looks({ shape = "Workspace.Map.Crate", first = 1 })
+local near = shapes.things[1].parts
+assert(#near == 3 and near[1].near == nil and near[3].path == "Workspace.Baseplate" and near[3].near, "What it stands on is told too")
 local leaf = part(models, "Leaf", Vector3.new(5, 5, 5), Vector3.new(2, 9, 2), { Transparency = 1 })
 new("Decal", leaf, { Transparency = 0, Texture = "" })
 shot = view.cameraCapture({ action = "prepare", path = "ReplicatedStorage.Models" }, nil, "lease")
@@ -1122,6 +1246,11 @@ assert(not flash.Enabled, "and is as it was afterwards")
 Run.running = true
 eye.CFrame = CFrame.lookAt(Vector3.new(-203, 6, 20), Vector3.new(-200, 5, 0))
 expect("what flickers in view of a player", nil, (string.gsub(flickers, "Sign(.-)Board", "Board%1Sign")))
+local between = part(Workspace, "Wall", Vector3.new(-203, 6, 10), Vector3.new(40, 40, 1))
+expect("what flickers behind a wall", nil, "")
+between.Transparency = 0.5
+expect("and behind glass", nil, (string.gsub(flickers, "Sign(.-)Board", "Board%1Sign")))
+between.Parent = nil
 eye.CFrame = CFrame.lookAt(Vector3.new(-203, 6, -20), Vector3.new(-200, 5, 0))
 expect("and what flickers on the far side", nil, "")
 eye.CFrame = CFrame.new(0, 10, -300)
@@ -1130,9 +1259,14 @@ expect("a rig of its own kind, whose box may reach lower than what is drawn", ni
 eye.follows = "Ann (removed)"
 expect("a camera that follows somebody who is gone", nil, "the camera follows Ann (removed)")
 eye.follows = nil
-expect("the same one asked about", beast, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate\nits Head is anchored")
-beast:FindFirstChild("Legs").Name = "Left Leg"
+expect("the same one asked about", beast, "its Head is anchored")
+local leg = beast:FindFirstChild("Legs")
+leg.Name = "Left Leg"
 expect("a character whose feet are known", nil, "Workspace.Beast: stands 1.5 studs deep in Workspace.Baseplate")
+local bone = new("Bone", leg)
+expect("feet that bones move away from their part", nil, "")
+expect("the same when it is asked about", beast, "its Head is anchored")
+bone.Parent = nil
 table.remove(Workspace.children, table.find(Workspace.children, beast))
 eye.CFrame = CFrame.new(1, 2, 3)
 local gui = new("PlayerGui", new("Player", Players), {})
