@@ -250,10 +250,14 @@ impl HeldTree {
         Ok(read)
     }
 
+    /// Nobody waits for another here: a thread of the pool that works it out
+    /// can take on the work of a command that needs the same tree meanwhile.
     fn topology(&self) -> Option<&SingleStoreTopology> {
-        (self.topology)
-            .get_or_init(|| compute_single_store_topology(&self.structure.instances))
-            .as_ref()
+        if self.topology.get().is_none() {
+            let topology = compute_single_store_topology(&self.structure.instances);
+            let _ = self.topology.set(topology);
+        }
+        self.topology.get()?.as_ref()
     }
 }
 
@@ -4962,5 +4966,35 @@ mod tests {
         assert_eq!(mat.get("enumType"), Some(&json!("Enum.Material")));
         assert_eq!(mat.get("name"), Some(&json!("Plastic")));
         assert!(!decoded.instances[1].attributes.contains_key("RBX_Ignore"));
+    }
+
+    /// Commands of several projects ask for the same tree at once where their
+    /// stores hold the same instances, each on a thread of the shared pool.
+    #[test]
+    fn projects_with_the_same_instances_never_wait_for_each_other() {
+        let instances = (0..2_000).map(|row| {
+            let parent = (row > 0).then_some(0);
+            part_instance(&row.to_string(), "Part", "Part", parent, Map::new())
+        });
+        let structure = Arc::new(SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: instances.collect(),
+        });
+        let (told, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+            let pool = pool.unwrap();
+            for round in 0..200 {
+                let tree = HeldTree::new((round, 0, [0; 16]), Arc::clone(&structure));
+                std::thread::scope(|projects| {
+                    for _ in 0..8 {
+                        projects.spawn(|| pool.install(|| assert!(tree.topology().is_some())));
+                    }
+                });
+            }
+            told.send(()).unwrap();
+        });
+        let done = done.recv_timeout(std::time::Duration::from_secs(60));
+        done.expect("the commands wait for each other");
     }
 }

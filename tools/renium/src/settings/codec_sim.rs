@@ -3,7 +3,7 @@
 //! Each seed generates a store document, a tree of instances whose
 //! properties and attributes reach every value path of the encoder, and
 //! states for each value the form decoding must give back. With
-//! d1 = decode(encode(d0)), five laws must hold:
+//! d1 = decode(encode(d0)), six laws must hold:
 //!
 //! 1. d1 holds d0's instances: the same ids, names, classes and parents, in
 //!    the same order. The structure decode gives them without values, and the
@@ -25,6 +25,8 @@
 //!    names every local target by index.
 //! 5. Keeping untouched property columns in their compact form while
 //!    editing selected rows produces exactly the eager encoder's bytes.
+//! 6. The text of the store (`settings::text`) gives d1 back, its instances in
+//!    the order of their tree, and the store of that text has the same text.
 //!
 //! Laws 1, 2, 3 and 5 hold for the store written as v11 and as v12 (see
 //! `bytecode::blocks`): each reader gives both files the same answers, and
@@ -1852,7 +1854,31 @@ fn format_laws(
     reencoded(&bytes, &d1, format)?;
     super::bytecode::property_edit::sim::check_codec_document(&bytes)
         .map_err(|error| format!("law 5: selective property edit differs: {error:#}"))?;
+    text_kept(&bytes, &d1)?;
     Ok((bytes, d1))
+}
+
+/// Law 6.
+fn text_kept(bytes: &[u8], d1: &SettingsBytecode) -> Result<(), String> {
+    use super::text::{in_tree_order, store_of_text, text_of_store};
+
+    let failed = |what: &str| {
+        let what = what.to_string();
+        move |error: anyhow::Error| format!("law 6: {what}: {error:#}")
+    };
+    let text = text_of_store(bytes).map_err(failed("the store has no text"))?;
+    let mut notes = Vec::new();
+    let store = store_of_text(text.as_bytes(), &|_| Vec::new(), &mut notes)
+        .map_err(failed("its text does not read"))?;
+    let mut read = decode_settings_bytecode(&store).map_err(failed("its text gives no store"))?;
+    read.version = d1.version;
+    if !same_document(&read, &in_tree_order(d1.copied())) || !notes.is_empty() {
+        return Err(format!("law 6: the text gives another document {notes:?}"));
+    }
+    if text_of_store(&store).map_err(failed("the store of the text has none"))? != text {
+        return Err("law 6: the store of the text has another text".to_string());
+    }
+    Ok(())
 }
 
 fn breaks(doc: &Doc, law: &str) -> bool {

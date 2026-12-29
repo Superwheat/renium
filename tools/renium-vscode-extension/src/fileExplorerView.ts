@@ -345,6 +345,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       deleteInstance: (node?: FileExplorerNode) => Promise<void>;
       desyncPackageLink: (node?: FileExplorerNode) => Promise<void>;
       copyPath: (node?: FileExplorerNode) => Promise<void>;
+      showHistory: (node?: FileExplorerNode) => Promise<void>;
       importModel: (node?: FileExplorerNode, modelPaths?: string[]) => Promise<void>;
       exportModel: (node?: FileExplorerNode) => Promise<void>;
       createLink: (node?: FileExplorerNode) => Promise<void>;
@@ -1318,6 +1319,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         return;
       case "copyPath":
         await this.actions.copyPath(node);
+        return;
+      case "showHistory":
+        await this.actions.showHistory(node);
         return;
       default:
         return;

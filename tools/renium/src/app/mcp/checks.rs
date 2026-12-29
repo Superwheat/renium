@@ -212,6 +212,7 @@ impl Line {
 }
 
 pub(super) fn shown(args: &[String]) -> String {
+    let args = crate::app::report::without_secrets(args.iter().cloned());
     let words = args.iter().map(|word| quoted(word));
     cut(&words.collect::<Vec<_>>().join(" "), 90)
 }

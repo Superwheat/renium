@@ -352,7 +352,7 @@ fn a_pull_into_the_project_file_counts_as_synced() -> Result<()> {
         );
         let synced = load_record(&context, "pair")?.unwrap().baseline.unwrap();
         assert!(synced.load_scopes(&root, "pair", parts)? == now, "{file}");
-        fs::remove_dir_all(root)?;
+        let _ = fs::remove_dir_all(root);
     }
     Ok(())
 }

@@ -403,9 +403,8 @@ def pull_over_a_read_only_file(ctx: Context):
 
 
 def symlinked_script_and_directory(ctx: Context):
-    """SYNC-217 (N8): symlinks under src are ignored by directory walks and by an explicit path push
-    (the canonical path leaves src); the pushes stay no-ops without an error and Studio is
-    unchanged. The row records the behavior; nothing promises symlink support."""
+    """SYNC-217 (N8): symlinks under src that stay in the project are followed: a push sends what is
+    behind them, and a pull writes there and leaves the links."""
     _offline(ctx)
     ctx.write("ext/Linked.server.luau", "return 217\n")
     ctx.write("ext/Mods/Mod.luau", "return { mod = 217 }\n")
@@ -416,11 +415,11 @@ def symlinked_script_and_directory(ctx: Context):
     linked = ctx.luau('return game.ServerScriptService:FindFirstChild("Linked") ~= nil')
     mods = ctx.luau('return game.ServerStorage:FindFirstChild("Mods") ~= nil')
     ctx.log.append(f"symlinks: walk {walked.json}; direct {direct.json}; Linked={linked} Mods={mods}")
-    ctx.expect(_count(ctx, "game.ServerScriptService") == 1 and ctx.luau("return #game.ServerStorage:GetChildren()") == 0, "symlink pushes changed Studio unexpectedly")
-    _studio_edit(ctx, 'workspace.Props.Sign.Value = "symlink 217"')
+    ctx.expect(_count(ctx, "game.ServerScriptService") == 2 and linked is True and mods is True, "the pushes did not send what is behind the symlinks")
+    _studio_edit(ctx, 'game.ServerScriptService.Linked.Source = "return 218\\n"')
     result = ctx.rbx("pl", ok=None, timeout=120)
     ctx.expect(result.ok, f"pull with symlinks in src: {result.error[:300]}")
-    ctx.expect((ctx.root / "src/ServerScriptService/Linked.server.luau").is_symlink() and ctx.read("ext/Linked.server.luau").strip() == "return 217", "the pull disturbed the symlink or its target")
+    ctx.expect((ctx.root / "src/ServerScriptService/Linked.server.luau").is_symlink() and ctx.read("ext/Linked.server.luau").strip() == "return 218", "the pull did not write behind the symlink")
 
 
 # ---------------------------------------------------------------- C. watcher events

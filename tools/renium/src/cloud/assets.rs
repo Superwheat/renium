@@ -474,7 +474,12 @@ pub(crate) fn check_images(root: &Path, images: &[String]) -> Result<(), Failure
         .try_for_each(|source| typed_image(root, source).map(drop))
 }
 
-fn multipart_body(metadata: &Value, name: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+pub(crate) fn multipart_body(
+    metadata: &Value,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
