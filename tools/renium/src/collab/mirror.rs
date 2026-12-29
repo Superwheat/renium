@@ -22,7 +22,7 @@ use crate::project::config;
 use crate::snapshot::export::is_store_path;
 use crate::system::LockRecover;
 use crate::system::files::{
-    atomic_write_file_if, fnv1a, is_gone, is_spelled_otherwise, still_gone,
+    atomic_write_file_if, fnv1a, is_gone, is_spelled_otherwise, remove_file_if, still_gone,
 };
 use crate::system::listing::Listing;
 use crate::system::project_access;
@@ -702,27 +702,22 @@ impl Mirror {
     /// Brings the file to `content`, or away.
     fn put(&mut self, key: &str, content: Option<&Content>, source: Source) -> Result<()> {
         let path = self.path_of(key)?;
+        let expected = self.agreed(key);
+        let check = |path: &Path| {
+            let held = match path.is_file() {
+                true => read_settled(path)?,
+                false => None,
+            };
+            match held.as_deref().map_or(hash_of(None), fnv1a) == expected {
+                true => Ok(()),
+                false => Err(SavedMeanwhile.into()),
+            }
+        };
         if let Some(content) = content {
             clear_other_spelling(&self.root, &path)?;
-            let expected = self.agreed(key);
-            atomic_write_file_if(&path, &content.bytes(), || {
-                let held = match path.is_file() {
-                    true => read_settled(&path)?,
-                    false => None,
-                };
-                match held.as_deref().map_or(hash_of(None), fnv1a) == expected {
-                    true => Ok(()),
-                    false => Err(SavedMeanwhile.into()),
-                }
-            })?;
+            atomic_write_file_if(&path, &content.bytes(), check)?;
         } else if is_there(&self.root, &path) {
-            match std::fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error)
-                        .with_context(|| format!("Could not delete {}", path.display()));
-                }
-                _ => {}
-            }
+            remove_file_if(&path, check)?;
         }
         self.agree(key, content, Some(source));
         Ok(())
@@ -1466,6 +1461,47 @@ fn read_settled(path: &Path) -> Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_while_the_file_is_replaced_or_removed_stays() {
+        let folder = std::env::temp_dir().join(format!("renium-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.luau");
+        for (before, is_removal) in [(Some("old"), false), (None, false), (Some("old"), true)] {
+            for is_saved in [false, true] {
+                let _ = std::fs::remove_file(&path);
+                if let Some(before) = before {
+                    std::fs::write(&path, before).unwrap();
+                }
+                let asked = std::cell::Cell::new(0);
+                let check = |at: &Path| {
+                    let held = std::fs::read_to_string(at).ok();
+                    asked.set(asked.get() + 1);
+                    if is_saved && asked.get() == 1 {
+                        std::fs::write(&path, "saved").unwrap();
+                    }
+                    match held.as_deref() == before {
+                        true => Ok(()),
+                        false => Err(SavedMeanwhile.into()),
+                    }
+                };
+                let done = match is_removal {
+                    true => remove_file_if(&path, check),
+                    false => atomic_write_file_if(&path, b"new", check),
+                };
+                assert_eq!(done.is_err(), is_saved);
+                let expected = match (is_saved, is_removal) {
+                    (true, _) => Some("saved"),
+                    (false, true) => None,
+                    (false, false) => Some("new"),
+                };
+                assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), expected);
+                let left = std::fs::read_dir(&folder).unwrap().count();
+                assert_eq!(left, usize::from(expected.is_some()));
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn remote_keys_stay_inside_the_project() {

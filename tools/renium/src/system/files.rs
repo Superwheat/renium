@@ -1090,17 +1090,92 @@ pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
 /// for what Renium noted of a sync, whose reader takes a file that a power
 /// cut left torn for no note, and for what only counts while a process runs.
 pub(crate) fn atomic_write_note(path: &Path, content: &[u8]) -> Result<()> {
-    replace_with_parts(path, [content], false, || Ok(()))
+    publish_temp(&write_temp(path, [content], false)?, path)
 }
 
-/// `atomic_write_file` that asks `may_replace` once the new content is on the
-/// disk, right before that takes the place of the old one.
+/// `atomic_write_file` where the file at `path` is one that `check` accepts. A
+/// save that lands while the file is replaced is put back, with the error of
+/// `check`, which is asked again about what was replaced.
 pub(crate) fn atomic_write_file_if(
     path: &Path,
     content: &[u8],
-    may_replace: impl FnOnce() -> Result<()>,
+    check: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
-    replace_with_parts(path, [content], true, may_replace)
+    let temp_path = write_temp(path, [content], true)?;
+    let linked = temp_path_for(path);
+    let written = replace_if(&temp_path, &linked, path, content, check);
+    let _ = fs::remove_file(&temp_path);
+    let _ = fs::remove_file(&linked);
+    written
+}
+
+fn replace_if(
+    temp_path: &Path,
+    linked: &Path,
+    path: &Path,
+    content: &[u8],
+    check: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    check(path)?;
+    let place = written_place(path);
+    let replaced = match fs::symlink_metadata(&place) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match move_no_replace(temp_path, &place) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    check(path)?;
+                    publish_temp(temp_path, path)
+                }
+                moved => moved.with_context(|| format!("Failed to write {}", path.display())),
+            };
+        }
+        Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
+            if exchange(&place, temp_path).is_ok() {
+                temp_path
+            } else if fs::hard_link(&place, linked).is_ok() {
+                // Programs on Windows save into the file itself, which the
+                // second name still shows once the first is replaced.
+                publish_temp(temp_path, path)?;
+                linked
+            } else {
+                return publish_temp(temp_path, path);
+            }
+        }
+        _ => return publish_temp(temp_path, path),
+    };
+    let checked = check(replaced);
+    if checked.is_err() && file_contents_match(&place, content)?.0 {
+        replace_file(replaced, &place, false)?;
+    }
+    checked
+}
+
+/// Removes the file at `path` where `check` accepts it. A save that lands
+/// meanwhile is put back, as `atomic_write_file_if` does.
+pub(crate) fn remove_file_if(path: &Path, check: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    check(path)?;
+    let removed = temp_path_for(path);
+    let is_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    if is_file && fs::rename(path, &removed).is_ok() {
+        let checked = check(&removed);
+        if checked.is_err() {
+            match move_no_replace(&removed, path) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(error).with_context(|| {
+                        format!("{} is kept as {}", path.display(), removed.display())
+                    });
+                }
+                _ => {}
+            }
+        }
+        let _ = fs::remove_file(&removed);
+        return checked;
+    }
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("Could not delete {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `atomic_write_file` of `parts` one after another, without joining them.
@@ -1108,7 +1183,7 @@ pub(crate) fn atomic_write_parts<'a>(
     path: &Path,
     parts: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
-    replace_with_parts(path, parts, true, || Ok(()))
+    publish_temp(&write_temp(path, parts, true)?, path)
 }
 
 /// Creates `temp_path`, which becomes `path`, and the folder of that. Another
@@ -1128,12 +1203,12 @@ fn create_with_folder(temp_path: &Path, path: &Path) -> Result<File> {
     file.with_context(|| format!("Failed to create {}", temp_path.display()))
 }
 
-fn replace_with_parts<'a>(
+/// Writes `parts` to a temporary file, which is to become `path`.
+fn write_temp<'a>(
     path: &Path,
     parts: impl IntoIterator<Item = &'a [u8]>,
     durable: bool,
-    may_replace: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let temp_path = temp_path_for(path);
     let result = (|| -> Result<()> {
         let mut file = create_with_folder(&temp_path, path)?;
@@ -1145,14 +1220,13 @@ fn replace_with_parts<'a>(
             force_to_disk(&file)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
-        drop(file);
-        may_replace()
+        Ok(())
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    publish_temp(&temp_path, path)
+    Ok(temp_path)
 }
 
 pub(crate) fn sanitize_name(input: &str) -> String {
