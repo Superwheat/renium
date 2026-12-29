@@ -327,7 +327,6 @@ fn creator_command(
         }
     }
     if result["status"] == "running"
-        && wait_job.is_some_and(|wait| wait > 0.0)
         && let Some(id) = result["jobId"].as_str()
     {
         result["next"] = json!(format!("rbx js {id} --wait-seconds 120"));
@@ -3547,9 +3546,11 @@ mod tests {
         let (result, output, _) = capture_output(CaptureMode::Structured, || {
             super::creator_command(op::GENERATE_MODEL, None, json!({}), None, Some(12.)).map(drop)
         });
-        crate::daemon::TEST_DAEMON.set(None);
         assert!(result.is_err());
         assert_eq!(output.unwrap()["ok"], false);
+        let started = super::creator_command(op::GENERATE_MODEL, None, json!({}), None, None);
+        crate::daemon::TEST_DAEMON.set(None);
+        assert_eq!(started.unwrap()["next"], "rbx js one --wait-seconds 120");
     }
 
     #[test]

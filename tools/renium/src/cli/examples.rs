@@ -208,7 +208,10 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "ai",
         "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm\n  rbx ai 123456789 987654321 --parent ServerStorage.Props --name Palm --name Rock",
     ),
-    ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
+    (
+        "gm",
+        "Examples:\n  rbx gm \"small wooden cabin\" --size 24,16,20 --wait-job\n  rbx gm \"treasure chest\" --part Box --part Lid --max-triangles 4000 --parent ReplicatedStorage.Props --name Chest --wait-job",
+    ),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
     (
         "iu",

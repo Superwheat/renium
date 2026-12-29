@@ -20,7 +20,8 @@ rbx ai ASSET_ID OTHER_ID --parent ServerStorage.Props --name Crate --name Barrel
 ## Generate a model
 
 ```powershell
-rbx gm "small wooden crate" --parent Workspace --name Crate --wait-job
+rbx gm "small wooden crate" --parent Workspace --name Crate --size 4,4,4 --wait-job
+rbx gm "treasure chest" --part Box --part Lid --max-triangles 4000 --name Chest --wait-job   # Box and Lid become parts of their own
 rbx js JOB_ID --wait-seconds 120
 ```
 
