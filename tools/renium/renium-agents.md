@@ -30,7 +30,7 @@ See each asked thing work once, then stop: one case stands for all that run the 
 - Behavior: set up the state (money, place, timer, one hit from dying), do it as a player does (`inp`, `go`), read the value it changes. A range, price or cooldown: one value just inside, one just outside. If it must last: the one next moment that could break it (respawn, second round, other tab; for a rejoin what is saved).
 - Motion, handling, effects: real client and input, `rbx inp -p 1 key E --frames-ms 0,100,200,400`; an effect alone, in Edit, `rbx sc --look-at ReplicatedStorage.VFX.Hit --frames-ms 0,60,120,250,500`. A longer stretch is a film (`rs`, `re`), whose `jumps` names each flash or pop. Measure what has a number, then hand over: feel and taste are the user's.
 - A second player (`-p 2`) only when they must act or see. When they only look (a pet, an effect, a name tag), get everything right alone and start with them last. With `--saves copy` that start is also the rejoin: Player1 has what you saved alone. A clone of the character can be hit.
-- Frame rate, lag: `rbx perf -p 1 --seconds 5` before and after, under the same load. A reply with `held` measured a window that drew a quarter of its frames: do what it names and measure again.
+- Frame rate, lag: `rbx perf -p 1 --seconds 5` before and after, under the same load; what each thing in view costs: `rbx perf scene -p 1`. A reply with `held` measured a window that drew a quarter of its frames: do what it names and measure again.
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
@@ -101,12 +101,18 @@ Without Live Sync, Studio's changes come with `rbx pl` and file changes go with 
 ## Places, Git, other agents
 
 - Several places: `places/<alias>/src` (`rbx pa PLACE_ID NAME` adds one, 0 for one not published yet), and `place` (or `--place`) names one, as does a path that holds it (`places/lobby/src/Main.luau`). A place file: `rbx pi FILE` imports it without Studio. Open another place only with `rbx so FILE|PLACE_ID`, never by starting Studio yourself; never take focus or global input.
-- The project is plain files: commit `src`, `instances`, `RENIUM/checks` and `renium.project.jsonc`. `rbx vci` once per project makes Git hold the stores as text, so `git diff`, `git blame` and pull requests show every property. Who changed it and when: `rbx cmp HEAD Workspace.Map.Door --log`; `git revert` takes one old change back and keeps the later ones. CI needs only `rbx`: `rbx build`, `rbx ck src --types`, `rbx test --offline` (the `NAME.spec.luau` scripts, without Studio).
+- The project is plain files: commit `src`, `instances`, `RENIUM/checks` and `renium.project.jsonc`. `rbx vci` once per project makes Git hold the stores as text, so `git diff`, `git blame` and pull requests show every property. Who changed it and when: `rbx cmp HEAD Workspace.Map.Door --log`; `git revert` takes one old change back and keeps the later ones. CI needs only `rbx`: `rbx build`, `rbx ck src --types`, `rbx test --offline` (the `NAME.spec.luau` scripts, without Studio; with a path any script, in `src` or not).
 - Another agent on the project: your own Git worktree and your own place in it (`rbx bep -o place.rbxl`, `rbx so place.rbxl`) before you write to Studio. Never stop or restart a Play you did not start.
 - Publishing, uploads and purchases need the user's authorization. Game settings, products, bans and live servers go through `rbx oc` (`rbx oc routes`), not place files.
 - Studio's plugins: `rbx sp` lists their buttons and panels, `rbx sp "Tag Editor"` presses one, `rbx sp "Tag Editor" click Search text Lava --shot` works in its panel: `RENIUM/plugins.md`.
 - A newer Renium: `rbx upd apply` when no Play is running, then reread the guides. A Renium failure: `RENIUM/bug-reports.md`.
 
-## When a command is not above
+## Before you write a tool of your own
 
-`rbx docs undo a change` names the command for a job and what its guide says. `rbx docs` lists the guides, `rbx docs sync` prints one.
+`rbx docs` takes a question in your own words and answers with the command and what its guide says: `rbx docs which model costs the most fps`, `rbx docs undo a change`. Ask it before you write a script that measures, compares, records, waits or repeats, and when a command falls short, because it may have an option for that. Its answers are short: do not cut them with `head` or `cut`. `rbx docs` alone lists the guides, `rbx docs sync` prints one. What agents built by hand though it was there:
+
+- Switching things off to see what each costs: `rbx perf scene -p 1`, `rbx perf -p 1 --variant NAME LUAU`. What fills the memory: `rbx perf assets -p 1`.
+- Waiting for Studio to run what only computes: `rbx test --offline FILE` runs any script with the project's modules, without Studio.
+- Loops that ask again and again: `rbx wait`, and `-w 300` while another agent has Studio.
+- Comparing pictures and films: `rbx sc --same-as before.png`, `rbx sc --levels 1,8,21`, `rbx rf A.mp4 B.mp4`.
+- Sending one probe with other values: `rbx l -f FILE -a 5`. All of a long answer: `-o FILE`. A listener for more than 120 s: `rbx lc --detach NAME`.
