@@ -233,7 +233,7 @@ def serve_while_it_runs(ctx: Context):
     """TOOL-007: serve keeps files and Studio in sync both ways while it runs, and Ctrl+C ends that."""
     ctx.open_studio()
     env = dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place))
-    own_group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    own_group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True, "preexec_fn": lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)}
     log = open(ctx.root.parent / f"{ctx.root.name}-serve.log", "w+", encoding="utf-8")
     process = subprocess.Popen([RBX, "serve"], cwd=ctx.root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **own_group)
 

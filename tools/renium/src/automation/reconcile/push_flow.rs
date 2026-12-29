@@ -268,7 +268,11 @@ fn reuse_verified_full_push(
         super::common_state::wait_until_settled(&record);
         if left.changed.is_empty() && !record.exists() {
             let (paths, held) = (&candidate.cached.paths, &candidate.cached.project);
+            let same = MergeChanges::default();
+            let same = Some((&paths[..], &same));
+            let learned = super::open_place::learn_studio(context, bridge, (held, held), same)?;
             remember_pushed(context, bridge, paths, held)?;
+            learned.keep(context, bridge)?;
         }
         if let Some(runtime) = context.runtime_id.as_deref() {
             candidate.cached.renew();

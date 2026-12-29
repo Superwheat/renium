@@ -2544,7 +2544,7 @@ fn day_place(context: &BoundContext) -> Result<PathBuf> {
     Ok(place)
 }
 
-fn no_record(identity: &PairIdentity) -> PairRecord {
+pub(super) fn no_record(identity: &PairIdentity) -> PairRecord {
     PairRecord {
         version: RECORD_VERSION,
         identity: identity.clone(),

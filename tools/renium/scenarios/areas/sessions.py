@@ -106,7 +106,7 @@ def touch_drag_and_gamepad(ctx: Context):
         seen = ctx.rbx("lc", SEEN, "1", timeout=60).get("results")[0]
         ctx.expect(seen.get("Stick") is True, f"the stick: {seen}")
         walked = ctx.rbx("inp", "-p", "1", "hold", "W", "800", "--sample", "root(me).AssemblyLinearVelocity.Magnitude", "--read", "Pad.One.Text", timeout=60)
-        ctx.expect("One" in json.dumps(walked.get("read")) and walked.get("sample"), f"--read and --sample: {str(walked.json)[:800]}")
+        ctx.expect("One" in json.dumps(walked.get("read")) and walked.get("samples"), f"--read and --sample: {str(walked.json)[:800]}")
     finally:
         _stop(ctx)
 
