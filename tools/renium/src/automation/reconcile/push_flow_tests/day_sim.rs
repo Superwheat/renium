@@ -2957,6 +2957,90 @@ fn a_reference_whose_target_both_sides_renamed_is_no_conflict() -> Result<()> {
 }
 
 #[test]
+fn what_a_number_tells_from_its_namesake_keeps_its_name_when_its_file_moves() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (class, holds) in [
+        ("Folder", true),
+        ("ModuleScript", true),
+        ("ModuleScript", false),
+    ] {
+        // What stands where it goes comes before it, after it, or is not there.
+        for (into, there) in [
+            ("ServerStorage", None),
+            ("ReplicatedStorage/Pack", None),
+            ("ReplicatedStorage/Pack", Some("a")),
+            ("ReplicatedStorage/Pack", Some("z")),
+        ] {
+            for commands in [&["ps"][..], &["lon"], &["pl", "ps"]] {
+                let fixture = day_fixture()?;
+                let mut below = vec![
+                    ("pack", "Pack", "Folder", "root"),
+                    ("one", "Box", class, "root"),
+                    ("two", "Box", class, "root"),
+                ];
+                if holds {
+                    below.push(("first", "Tool", "ModuleScript", "one"));
+                    below.push(("second", "Tool", "ModuleScript", "two"));
+                    below.push(("mark", "Mark", "Folder", "two"));
+                }
+                if let Some(there) = there {
+                    below.push((there, "Box", class, "pack"));
+                    below.push(("held", "Tool", "ModuleScript", there));
+                }
+                let mut day = day_of(&fixture, &below)?;
+                let kind = if class == "Folder" || holds {
+                    ""
+                } else {
+                    ".luau"
+                };
+                let own = day.root.join("src/ReplicatedStorage");
+                let into = day.root.join("src").join(into);
+                fs::create_dir_all(&into)?;
+                let name = format!("Box_2{kind}");
+                fs::rename(own.join(&name), into.join(&name))?;
+                let mut wanted = day.studio.borrow().nodes.clone();
+                let parent = if into.ends_with("Pack") {
+                    "pack"
+                } else {
+                    "root2"
+                };
+                wanted.get_mut("two").context("no such row")?.parent = Some(parent.into());
+                let mut answers = Vec::new();
+                for command in commands {
+                    answers.push(format!("{:?}", day.run(command)));
+                }
+                let is_there = day.studio.borrow().nodes == wanted;
+                let [files, studio] = day.stand()?;
+                let texts = day.scripts()?;
+                let texts = texts
+                    .iter()
+                    .map(|path| fs::read_to_string(day.root.join(path)));
+                let texts = texts.collect::<io::Result<BTreeSet<_>>>()?;
+                let own = wanted.values().filter_map(|node| node.source.clone());
+                if !is_there || files != studio || texts != own.collect() {
+                    let nodes = &day.studio.borrow().nodes;
+                    let rows = nodes.iter().filter_map(|(id, node)| {
+                        Some(format!("{id}={} in {}", node.name, node.parent.as_deref()?))
+                    });
+                    let rows = rows.collect::<Vec<_>>();
+                    wrong.push(format!(
+                        "{class} {holds} {parent} {there:?} {commands:?}: {rows:?} {:?} {files:?} {answers:?}",
+                        day.scripts()?
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
 fn a_new_reference_of_studio_follows_what_the_files_moved_to_its_service() -> Result<()> {
     for by_folder in [true, false] {
         let fixture = day_fixture()?;

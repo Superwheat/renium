@@ -24,6 +24,7 @@ use crate::settings::tree::{
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
     absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key,
+    unique_child_stem,
 };
 
 /// Where an instance stands: the name `Folders` has for the folder of its
@@ -520,7 +521,10 @@ fn follow_all_moves(
     loop {
         looks += 1;
         match follow_as_found(folders, synced, bridge, reach, (&mut followed, gone)) {
-            Err(error) if looks < 20 && error.is::<FileIsBack>() => list_again(),
+            Err(error) if looks < 20 && error.is::<FileIsBack>() => {
+                followed.retain(|moved: &Followed| moved.file.exists());
+                list_again();
+            }
             Err(error) => return Err(error),
             Ok(apart) => {
                 // One that is there again is back, or another script took its name.
@@ -2404,7 +2408,67 @@ impl Stores<'_> {
         Ok(None)
     }
 
+    /// Gives what a number (`Name_2`) tells from others of its name the file
+    /// name it has beside those where it goes, and has the files looked at
+    /// again then.
+    fn renumber(&mut self, steps: &[Step]) -> Result<()> {
+        let mut back = None;
+        for Step { id, from, to } in steps {
+            let (above, name) = (&to[..to.len() - 1], &to[to.len() - 1]);
+            let stays = place_key(above) == place_key(&from[..from.len() - 1]);
+            if stays || place_key(&to[to.len() - 1..]) != place_key(&from[from.len() - 1..]) {
+                continue;
+            }
+            let store = self.store(&from[0])?;
+            let instance = &store.document.instances[store.rows[id]];
+            let (own, class) = (instance.name.clone(), instance.class_name.clone());
+            if normalized_child_stem_key(&own) == normalized_child_stem_key(name) {
+                continue;
+            }
+            let store = self.store(&above[0])?;
+            let beside = store.at(above).map(|row| &store.children[row][..]);
+            let beside = editor_child_stems(&store.document, beside.unwrap_or_default());
+            let beside = beside.into_iter().map(|(_, stem, _)| stem);
+            let files = self
+                .on_disk
+                .iter()
+                .filter_map(|path| self.folders.place(path));
+            let files = files.filter(|at| at.len() > above.len() && stands_in(at, &above.to_vec()));
+            let mut used = (beside.chain(files.map(|mut at| at.swap_remove(above.len()))))
+                .map(|stem| normalized_child_stem_key(&stem))
+                .filter(|stem| *stem != normalized_child_stem_key(name))
+                .collect();
+            let stem = unique_child_stem(&own, &class, &mut used, &mut AHashMap::new());
+            if normalized_child_stem_key(&stem) == normalized_child_stem_key(name) {
+                continue;
+            }
+            let folder = self.folders.path(to);
+            let file = (self.on_disk.iter())
+                .find(|path| (self.folders.place(path)).is_some_and(|at| at == *to))
+                .filter(|path| !path.starts_with(&folder));
+            let (path, now) = match file {
+                Some(file) => {
+                    let kind = file.file_name().and_then(|file| file.to_str());
+                    let kind = kind.and_then(|file| file.strip_prefix(name.as_str()));
+                    let kind = kind.context("A script file has the name of its script")?;
+                    (file.clone(), format!("{stem}{kind}"))
+                }
+                None => (folder, stem),
+            };
+            let now = path.with_file_name(now);
+            if !now.exists() {
+                fs::rename(&path, &now).with_context(|| {
+                    let [path, now] = [&path, &now].map(|path| path.display());
+                    format!("{path} is to be {now}, where no other has its name")
+                })?;
+                back = Some(now);
+            }
+        }
+        back.map_or(Ok(()), |path| Err(FileIsBack(path).into()))
+    }
+
     fn apply(&mut self, steps: Vec<Step>, tried: &mut HashSet<[String; 3]>) -> Result<bool> {
+        self.renumber(&steps)?;
         let mut ops = Vec::new();
         let mut made = HashMap::new();
         for Step { id, from, to } in steps {
