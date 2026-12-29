@@ -24,7 +24,7 @@ rbx perf analyze A.gprx B.gprx --scope pets     # a line for each of several, wi
 ## Play as on a slow phone or computer: `rbx pf`
 
 ```powershell
-rbx play -s -p 1                                  # a player with a process of its own
+rbx play -s -p 1 --mode play                      # a player with a process of its own
 rbx pf use galaxy-a14 -p 1                        # or how many times slower: rbx pf use 4x -p 1
 rbx pf off -p 1
 ```

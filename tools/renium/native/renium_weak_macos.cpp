@@ -77,6 +77,8 @@ mach_msg_type_number_t threadCount = 0;
 }
 
 namespace renium_weak {
+bool IsOwn(std::uint16_t) { return false; }
+
 void Deliver(const Packet& packet) {
     if (packet.size) realSendTo(packet.socket, packet.data.data(), packet.data.size(), 0, reinterpret_cast<const sockaddr*>(&packet.to), packet.size);
     else realSend(packet.socket, packet.data.data(), packet.data.size(), 0);

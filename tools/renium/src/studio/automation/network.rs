@@ -313,46 +313,76 @@ pub(crate) fn command(args: NetworkArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
+/// A second of a player: the KB it got and, once its game runs, ping,
+/// instances, frames and the longest of these in ms.
+type Second = (f64, Option<[f64; 4]>);
+
+/// The seconds since the first packet of the line, or since the game began
+/// where that came first or no line counts.
+fn seconds(result: &Value) -> BTreeMap<i64, Second> {
+    let line = result["lineSeconds"].as_array();
+    let begins = |key: &str| -result[key].as_f64().unwrap_or(0.0);
+    let (line_begins, game_begins) = (begins("lineAge"), begins("age"));
+    let zero = line.map_or(game_begins, |_| line_begins.min(game_begins));
+    let mut seconds = BTreeMap::<i64, Second>::new();
+    let rows = result["rows"].as_array().into_iter().flatten();
+    for row in rows.filter_map(|row| serde_json::from_value::<[f64; 6]>(row.clone()).ok()) {
+        let [at, received, rest @ ..] = row;
+        let second = (at + game_begins - zero).round() as i64;
+        seconds.insert(second, (received, Some(rest)));
+    }
+    for (at, received) in line.into_iter().flatten().enumerate() {
+        let second = at as i64 + (line_begins - zero).round() as i64;
+        seconds.entry(second).or_default().0 = received.as_f64().unwrap_or(0.0);
+    }
+    seconds
+}
+
 /// What a player got of its server, a line for each second in which something
-/// happened and one for all quiet ones between two of these.
+/// happened and one for all alike ones between two of these.
 fn received(result: &Value) -> Value {
     const QUIET_KB: f64 = 5.0;
-    let rows = result["rows"].as_array().into_iter().flatten();
-    let rows = rows.filter_map(|row| serde_json::from_value::<[f64; 6]>(row.clone()).ok());
-    let mut spans = Vec::<Vec<[f64; 6]>>::new();
-    for row in rows {
+    let mut spans = Vec::<Vec<(i64, Second)>>::new();
+    for (at, second) in seconds(result) {
         let last = spans.last().and_then(|span| span.last());
-        let quiet = |row: &[f64; 6]| row[1] < QUIET_KB;
-        let goes_on = last.is_some_and(|last| {
-            quiet(last) && quiet(&row) && (last[3] - row[3]).abs() < 0.01 * last[3]
+        let goes_on = last.is_some_and(|(_, last)| match (last.1, second.1) {
+            (Some(before), Some(now)) => {
+                last.0 < QUIET_KB
+                    && second.0 < QUIET_KB
+                    && (before[1] - now[1]).abs() < 0.01 * before[1]
+            }
+            (before, now) => before.is_none() && now.is_none(),
         });
         match spans.last_mut() {
-            Some(span) if goes_on => span.push(row),
-            _ => spans.push(vec![row]),
+            Some(span) if goes_on => span.push((at, second)),
+            _ => spans.push(vec![(at, second)]),
         }
     }
-    let line = |span: &Vec<[f64; 6]>| {
-        let (first, last) = (span[0], span[span.len() - 1]);
-        let most = |at: usize| span.iter().map(|row| row[at]).fold(0.0, f64::max);
-        let middle = |at: usize| span.iter().map(|row| row[at]).sum::<f64>() / span.len() as f64;
-        let time = match span.len() {
-            1 => format!("{} s", first[0]),
-            _ => format!("{}-{} s", first[0], last[0]),
+    let line = |span: &Vec<(i64, Second)>| {
+        let (first, last) = (span[0].0, span[span.len() - 1].0);
+        let count = span.len() as f64;
+        let received = span.iter().map(|(_, second)| second.0).sum::<f64>() / count;
+        let time = if first == last {
+            format!("{first} s")
+        } else {
+            format!("{first}-{last} s")
         };
+        let rows = span.iter().filter_map(|(_, second)| second.1);
+        let rows = rows.collect::<Vec<_>>();
+        let Some([_, instances, ..]) = rows.last() else {
+            return format!("{time}: {received:.0} KB/s, the game does not run there yet");
+        };
+        let most = |at: usize| rows.iter().map(|row| row[at]).fold(0.0, f64::max);
+        let frames = rows.iter().map(|row| row[2]).sum::<f64>() / count;
         format!(
-            "{time}: {:.0} KB/s, ping {:.0} ms, {} instances, {:.0} frames/s, longest {:.0} ms",
-            middle(1),
-            most(2),
-            last[3],
-            middle(4),
-            most(5)
+            "{time}: {received:.0} KB/s, ping {:.0} ms, {instances} instances, {frames:.0} frames/s, longest {:.0} ms",
+            most(0),
+            most(3)
         )
     };
     let mut told = json!({"received": spans.iter().map(line).collect::<Vec<_>>()});
-    for key in ["line", "settings"] {
-        if !result[key].is_null() {
-            told[key] = result[key].clone();
-        }
+    if !result["line"].is_null() {
+        told["line"] = result["line"].clone();
     }
     told
 }
@@ -638,7 +668,7 @@ pub(crate) fn result(
     if limits != was || (anew && client && !clients.iter().any(shares)) {
         if !client {
             bail!(
-                "Only a running test can have lines of limited speed: `rbx play -s -p 1 --net slow`, or `rbx net set -p 1` in a test started with `-p`"
+                "Only a running test can have lines of limited speed: `rbx play -s -p 1 --net slow`, or `rbx net set -p 1` in one started with `-p 1 --mode play`"
             );
         }
         let entry = |runtime: &str| {
@@ -687,6 +717,10 @@ pub(crate) fn result(
     ensure_plugin_api_ok(&result)?;
     if request.action == "watch" {
         result["line"] = json!(weak::line(pid));
+        if let Some((seconds, age)) = weak::seconds(pid) {
+            result["lineSeconds"] = json!(seconds);
+            result["lineAge"] = json!(age);
+        }
         return Ok(result);
     }
     result["pid"] = json!(pid);
@@ -777,13 +811,31 @@ mod tests {
             row(5, 1.0, 2000),
         ];
         assert_eq!(
-            received(&json!({"rows": rows, "line": null})),
+            received(&json!({"rows": rows, "age": 6.3, "line": null})),
             json!({"received": [
                 "0 s: 90 KB/s, ping 40 ms, 500 instances, 60 frames/s, longest 17 ms",
                 "1 s: 80 KB/s, ping 41 ms, 900 instances, 60 frames/s, longest 17 ms",
                 "2-4 s: 1 KB/s, ping 44 ms, 1000 instances, 60 frames/s, longest 17 ms",
                 "5 s: 1 KB/s, ping 45 ms, 2000 instances, 60 frames/s, longest 17 ms",
             ]})
+        );
+        // The line counts from the join on, and more exactly.
+        let joined = json!({
+            "rows": rows[..2], "age": 2.4, "lineAge": 5.5, "lineSeconds": [120, 122, 121, 99, 3]
+        });
+        assert_eq!(
+            received(&joined),
+            json!({"received": [
+                "0-2 s: 121 KB/s, the game does not run there yet",
+                "3 s: 99 KB/s, ping 40 ms, 500 instances, 60 frames/s, longest 17 ms",
+                "4 s: 3 KB/s, ping 41 ms, 900 instances, 60 frames/s, longest 17 ms",
+            ]})
+        );
+        // It was limited while the game ran already.
+        let later = json!({"rows": rows[..3], "age": 3.0, "lineAge": 1.1, "lineSeconds": [7]});
+        assert_eq!(
+            received(&later)["received"][2],
+            "2 s: 7 KB/s, ping 42 ms, 1000 instances, 60 frames/s, longest 17 ms"
         );
     }
 

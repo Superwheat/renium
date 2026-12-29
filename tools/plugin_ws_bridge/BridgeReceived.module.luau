@@ -37,7 +37,7 @@ function BridgeReceived.watch(stats, players, heartbeat, clock)
 	end)
 
 	return function()
-		return rows
+		return rows, clock() - began
 	end
 end
 

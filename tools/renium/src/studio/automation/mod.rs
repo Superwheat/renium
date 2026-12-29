@@ -3459,6 +3459,8 @@ pub(crate) fn trim_quiet_live_status(result: &mut Value) {
     }
 }
 
+const NO_LINE_WITHOUT_PLAYERS: &str =
+    "A test without players has no line to one: leave out --mode run, or --net";
 const JOINS_ORDINARY_PLAY: &str = "--join records ordinary Play, which runs in the Edit window; a server and clients of their own start before anything can record them. `rbx play -r -p 1 --join` starts that one";
 
 fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
@@ -3513,6 +3515,11 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
         }
         if args.players.is_some_and(|players| players > 1) || args.mode.is_some() {
             bail!("{JOINS_ORDINARY_PLAY}");
+        }
+        if args.net.is_some_and(|net| net.rates().is_some()) {
+            bail!(
+                "A player on a slow line has a window of its own, which --join cannot record: leave it out, `rbx net watch -p 1` tells what arrived in each second"
+            );
         }
     }
     if args.block_http && args.saves.is_none_or(|saves| saves == SavesMode::Real) {
@@ -4578,6 +4585,12 @@ fn start_play_with_retries(
     device: Option<&Value>,
     wait: PollWait<'_>,
 ) -> Result<Value> {
+    let rates = args.net.and_then(Preset::rates);
+    let plan = match plan {
+        PlayLaunchPlan::Play if rates.is_some() => PlayLaunchPlan::Multi(1),
+        PlayLaunchPlan::Run if rates.is_some() => bail!("{NO_LINE_WITHOUT_PLAYERS}"),
+        plan => plan,
+    };
     if plan
         .players()
         .is_some_and(|players| !(1..=8).contains(&players))
@@ -4595,17 +4608,11 @@ fn start_play_with_retries(
     }
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
     let _lent = args.net.map(network::lend);
-    let _joins = match args.net.and_then(Preset::rates) {
-        Some(_) if plan.players().is_none() => bail!(
-            "`--net {}` has a line of limited speed, which needs a player with a process of its own: add `-p 1`",
-            args.net.map_or("", Preset::name)
-        ),
-        Some((in_rate, _)) => Some(weak::joins(
-            bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
-            in_rate,
-        )),
-        None => None,
+    let joins = |(in_rate, _)| {
+        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?;
+        Ok::<_, anyhow::Error>(weak::joins(edit, in_rate))
     };
+    let _joins = rates.map(joins).transpose()?;
     let connections = if args.restart && !args.plain {
         sessions::connections(&edit_runtime_id)
     } else {
@@ -5343,11 +5350,14 @@ fn launch_play_session(
     let mut last_seen = (false, 0usize);
     let mut ask_again = started;
     let mut unseen = started;
+    let slow_line = launch.net.is_some_and(|net| net.rates().is_some());
+    let mut arrived = 0;
     loop {
         let clients = test_launch_clients(bridge, launch);
-        let server_ready = clients
+        let server = clients
             .iter()
-            .any(|entry| entry["role"] == BRIDGE_ROLE_PLAY_SERVER);
+            .find(|entry| entry["role"] == BRIDGE_ROLE_PLAY_SERVER);
+        let server_ready = server.is_some();
         let client_count = clients
             .iter()
             .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
@@ -5392,7 +5402,8 @@ fn launch_play_session(
         watch.observe(status.as_ref().ok(), &clients);
         // A window that waits for a slow network or a busy computer looks the
         // same as one that stands still, so the next try gets all its time.
-        let tries_again = launch.first && started.elapsed() < START_RETRY_WINDOW * 9 / 10;
+        let tries_again =
+            launch.first && !slow_line && started.elapsed() < START_RETRY_WINDOW * 9 / 10;
         if own_windows && let Some(reason) = watch.check_windows(&clients, tries_again)? {
             return Ok(LaunchOutcome::Ignored(reason));
         }
@@ -5409,7 +5420,20 @@ fn launch_play_session(
             last_seen = (server_ready, client_count);
             last_progress = Instant::now();
         }
-        if Instant::now() >= plan.start_deadline(started, last_progress) {
+        // A large place takes its time on a slow line.
+        let carried = server
+            .filter(|_| slow_line)
+            .and_then(|server| server["pid"].as_u64())
+            .map_or(0, |server| weak::carried(server as u32));
+        if carried > arrived + weak::IDLE_KB {
+            arrived = carried;
+            last_progress = Instant::now();
+        }
+        let mut deadline = plan.start_deadline(started, last_progress);
+        if slow_line {
+            deadline = deadline.max(last_progress + Duration::from_secs(60));
+        }
+        if Instant::now() >= deadline {
             return Err(start_timeout_error(plan, last_seen, &last_status));
         }
     }

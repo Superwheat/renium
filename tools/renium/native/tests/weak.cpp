@@ -80,7 +80,11 @@ void CarriesOnlySoMuch() {
     CHECK(arrived.size() > 10 && arrived.size() < 60 && std::ranges::is_sorted(arrived));
     CHECK(took > static_cast<double>(arrived.size()) / 50 * 0.95 && took < static_cast<double>(arrived.size()) / 50 + 0.1);
     Asks(Ask::Tell, slow.port(), 0);
-    CHECK(answer[0] == arrived.size() * 1028 && static_cast<std::uint32_t>(answer[1]) == 100 - arrived.size());
+    const auto carried = static_cast<std::uint32_t>(answer[0]);
+    CHECK(carried == arrived.size() * 1028 / 1000 && static_cast<std::uint32_t>(answer[1]) == 100 - arrived.size());
+    CHECK(answer[0] >> 32 >= 200 && answer[0] >> 32 < 5000);
+    Asks(Ask::Seconds, slow.port(), 0);
+    CHECK(std::max(carried, static_cast<std::uint32_t>(answer[0] & 0xffff)) - std::min(carried, static_cast<std::uint32_t>(answer[0] & 0xffff)) <= 1);
     // One rule for everybody who has none of their own.
     Asks(Ask::Limit, 0, kRate);
     Asks(Ask::Limit, slow.port(), 0);
@@ -108,6 +112,19 @@ void KnowsItsOwnPort() {
     CHECK(answer[0] == player.port());
 }
 
+#ifdef _WIN32
+// What a process sends to itself is not on the line, and not its player's port.
+void LeavesOwnPacketsAlone() {
+    const End from, to;
+    self = GetCurrentProcessId();
+    Asks(Ask::Limit, 0, 1028);
+    for (int at = 0; at < 50; ++at) from.send(to, at);
+    CHECK(to.receive(0.05).size() == 50);
+    Asks(Ask::Limit, 0, 0);
+    self = 0;
+}
+#endif
+
 double Works() {
     volatile double value = 1;
     const auto begun = Clock::now();
@@ -131,6 +148,7 @@ int main() {
 #ifdef _WIN32
     WSADATA winsock;
     CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+    LeavesOwnPacketsAlone();
 #endif
     CarriesOnlySoMuch();
     KnowsItsOwnPort();

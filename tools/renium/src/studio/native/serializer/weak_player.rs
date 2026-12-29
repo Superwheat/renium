@@ -8,9 +8,12 @@ pub(crate) enum Weaken {
     Line { port: u16, rate: f64 },
     /// The port it sends from, or 0.
     OwnPort,
-    /// The bytes that went to `port`, or to all with 0, and below the
-    /// milliseconds that a packet waits now the number of lost ones.
+    /// The KB that went to `port`, or to all with 0, below the milliseconds
+    /// since the first packet, and the lost packets below the milliseconds that
+    /// one waits now.
     Told { port: u16 },
+    /// The KB of eight seconds from `first` on, 16 bits each.
+    Seconds { port: u16, first: u32 },
     /// It works so many times slower.
     Slower { times: f64 },
 }
@@ -23,6 +26,7 @@ impl Weaken {
             Self::OwnPort => (1, 0, 0.0),
             Self::Told { port } => (2, port, 0.0),
             Self::Slower { times } => (3, 0, times),
+            Self::Seconds { port, first } => (4, port, first.into()),
         }
     }
 }

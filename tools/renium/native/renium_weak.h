@@ -46,10 +46,13 @@ struct Packet {
 };
 /// Sends it as the system does. A `size` of 0: to where the socket is connected.
 void Deliver(const Packet& packet);
+/// Whether this process itself is at that end: Studio on Windows wakes its own
+/// threads by such packets, which no line carries.
+bool IsOwn(std::uint16_t port);
 
 struct Told {
     std::uint64_t carried = 0;
-    std::uint32_t lost = 0, waitingMs = 0;
+    std::uint32_t lost = 0, waitingMs = 0, ageMs = 0;
 };
 
 /// The port at the other end of a socket that talks to this machine over UDP.
@@ -80,7 +83,9 @@ public:
     /// every other end without a line of its own.
     void Limit(std::uint16_t port, double rate) {
         const std::lock_guard lock(mutex_);
+        inside_.clear();
         rates_[port] = rate;
+        if (rate <= 0) lines_.erase(port);
         limits_ = std::ranges::any_of(rates_, [](const auto& rate) { return rate.second > 0; });
         watches_ = limits_ || asks_;
     }
@@ -92,6 +97,9 @@ public:
         const auto port = PeerOf(socket, to);
         if (!port) return false;
         std::unique_lock lock(mutex_);
+        const auto [inside, isNew] = inside_.try_emplace(port);
+        if (isNew) inside->second = IsOwn(port);
+        if (inside->second) return false;
         if (asks_) Note(socket);
         const auto own = rates_.find(port);
         const double rate = own != rates_.end() ? own->second : rates_[0];
@@ -101,6 +109,7 @@ public:
         copy(packet.data);
         auto& line = lines_[port];
         const auto now = Clock::now();
+        if (line.seconds.empty()) line.began = now;
         const auto begins = std::max(line.free, now);
         if (Seconds(begins - now).count() > std::max(kLongestWait, kLeastRoom / rate)) {
             ++line.told.lost;
@@ -109,6 +118,9 @@ public:
         const auto length = static_cast<double>(packet.data.size()) + kAround;
         line.free = packet.due = begins + std::chrono::duration_cast<Clock::duration>(Seconds(length / rate));
         line.told.carried += static_cast<std::uint64_t>(length);
+        const auto second = static_cast<std::size_t>(Seconds(packet.due - line.began).count());
+        if (second >= line.seconds.size()) line.seconds.resize(second + 1);
+        line.seconds[second] += static_cast<std::uint32_t>(length);
         packets_.push(std::move(packet));
         if (!std::exchange(runs_, true)) std::thread([this] { Run(); }).detach();
         lock.unlock();
@@ -119,6 +131,7 @@ public:
     /// The port this process sends from, and 0 if it sends nothing for a while.
     std::uint16_t Own() {
         std::unique_lock lock(mutex_);
+        inside_.clear();
         asks_ = watches_ = true;
         noted_.wait_for(lock, std::chrono::seconds(2), [this] { return !asks_; });
         asks_ = false;
@@ -135,14 +148,24 @@ public:
             told.lost += line.told.lost;
             const auto waits = std::chrono::duration_cast<std::chrono::milliseconds>(line.free - Clock::now()).count();
             told.waitingMs = std::max(told.waitingMs, static_cast<std::uint32_t>(std::max<long long>(waits, 0)));
+            told.ageMs = std::max(told.ageMs, static_cast<std::uint32_t>(Seconds(Clock::now() - line.began).count() * 1000));
         }
         return told;
     }
 
+    /// The KB that arrived at `port` in the second `at` since its first packet.
+    std::uint16_t Second(std::uint16_t port, std::size_t at) {
+        const std::lock_guard lock(mutex_);
+        const auto line = lines_.find(port);
+        if (line == lines_.end() || at >= line->second.seconds.size()) return 0;
+        return static_cast<std::uint16_t>(std::min<std::uint32_t>((line->second.seconds[at] + 500) / 1000, UINT16_MAX));
+    }
+
 private:
     struct Line {
-        Clock::time_point free{};
+        Clock::time_point free{}, began{};
         Told told;
+        std::vector<std::uint32_t> seconds;
     };
 
     void Note(Socket socket) {
@@ -178,6 +201,7 @@ private:
     std::atomic<bool> watches_{false};
     bool limits_ = false, asks_ = false, runs_ = false;
     std::uint16_t own_ = 0;
+    std::map<std::uint16_t, bool> inside_;
     std::map<std::uint16_t, double> rates_;
     std::map<std::uint16_t, Line> lines_;
     std::priority_queue<Packet> packets_;
@@ -222,8 +246,12 @@ private:
     static constexpr int kFindsAgain = 40;
 
     void Run() {
+        // Stopping many threads takes a while itself, so each has worked from
+        // the middle of `Go` to the middle of `Stop`.
+        const auto middle = [](Clock::time_point from) { return from + (Clock::now() - from) / 2; };
         Others others;
-        double owed = 0;
+        double owed = 0, going = 0;
+        auto went = Clock::now();
         for (int at = 0;; ++at) {
             const double times = times_;
             if (times <= 1) {
@@ -233,15 +261,18 @@ private:
                 return;
             }
             if (at % kFindsAgain == 0) others.Find();
-            const auto begun = Clock::now();
             others.Sleep(kWorks);
-            const auto stopped = Clock::now();
-            owed += Seconds(stopped - begun).count() * (times - 1);
+            const auto stops = Clock::now();
             others.Stop();
+            const auto stopped = middle(stops);
+            owed += Seconds(stopped - went).count() * (times - 1);
             // A processor that sleeps meanwhile is much slower at first.
-            while (Seconds(Clock::now() - stopped).count() < owed) Awake();
+            while (Seconds(Clock::now() - stopped).count() + going < owed) Awake();
+            const auto goes = Clock::now();
             others.Go();
-            owed = std::clamp(owed - Seconds(Clock::now() - stopped).count(), -kMostOwed, kMostOwed);
+            went = middle(goes);
+            going = Seconds(went - goes).count();
+            owed = std::clamp(owed - Seconds(went - stopped).count(), -kMostOwed, kMostOwed);
         }
     }
 
@@ -252,7 +283,7 @@ private:
 inline Processor& processor = *new Processor;
 
 /// What Renium asks of a process, and the answer.
-enum class Ask : std::uint32_t { Limit, Own, Tell, Slow, Count };
+enum class Ask : std::uint32_t { Limit, Own, Tell, Slow, Seconds, Count };
 inline bool Do(Ask ask, std::uint16_t port, double value, std::uint64_t (&answer)[2]) {
     switch (ask) {
         case Ask::Limit: lines.Limit(port, value); return true;
@@ -260,10 +291,16 @@ inline bool Do(Ask ask, std::uint16_t port, double value, std::uint64_t (&answer
         case Ask::Slow: processor.Slow(value); return true;
         case Ask::Tell: {
             const auto told = lines.Tell(port);
-            answer[0] = told.carried;
+            answer[0] = std::uint64_t{told.ageMs} << 32 | static_cast<std::uint32_t>(told.carried / 1000);
             answer[1] = std::uint64_t{told.waitingMs} << 32 | told.lost;
             return true;
         }
+        // Eight seconds from the one in `value` on, the first one lowest.
+        case Ask::Seconds:
+            answer[0] = answer[1] = 0;
+            for (std::size_t at = 0; at < 8; ++at)
+                answer[at / 4] |= std::uint64_t{lines.Second(port, static_cast<std::size_t>(value) + at)} << at % 4 * 16;
+            return true;
         default: return false;
     }
 }

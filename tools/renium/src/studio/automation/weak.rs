@@ -82,7 +82,7 @@ fn rate(megabits: f64) -> f64 {
     megabits * 1e6 / 8.0
 }
 
-pub(super) const OWN_PROCESS: &str = "In an ordinary Play the player is in one process with its server and Edit window. A slow line or processor needs a player of its own: `rbx play -r -p 1`";
+pub(super) const OWN_PROCESS: &str = "In an ordinary Play the player is in one process with its server and Edit window. A slow line or processor needs one with a window of its own: `rbx play -r -p 1 --mode play`";
 
 /// Gives the player in the process `pid` what `wanted` says, beside the server
 /// in `server`. With `anew` also what this process of Renium takes for done,
@@ -124,14 +124,48 @@ pub(super) fn set(pid: u32, server: u32, wanted: Weak, anew: bool) -> Result<()>
 /// What the line to a player did so far.
 pub(super) fn line(pid: u32) -> Option<Value> {
     let (weak, server, port) = known(pid)?;
-    let [bytes, rest] = weaken(server, Weaken::Told { port }).ok()?;
-    (weak.in_rate > 0.0).then(|| {
-        json!({
-            "carriedKB": bytes / 1000,
-            "lostPackets": rest as u32,
-            "waitsMs": rest >> 32,
-        })
-    })
+    if weak.in_rate <= 0.0 {
+        return None;
+    }
+    let [carried, rest] = weaken(server, Weaken::Told { port }).ok()?;
+    Some(json!({
+        "carriedKB": carried as u32,
+        "lostPackets": rest as u32,
+        "waitsMs": rest >> 32,
+    }))
+}
+
+/// More than a player gets that only stays connected.
+pub(super) const IDLE_KB: u32 = 20;
+
+/// The KB that a server sent to all its players over slow lines.
+pub(super) fn carried(server: u32) -> u32 {
+    weaken(server, Weaken::Told { port: 0 }).map_or(0, |[carried, _]| carried as u32)
+}
+
+const MOST_SECONDS: u32 = 900;
+
+/// The KB that the line to a player carried in each second, and how many
+/// seconds ago the first one of these began.
+pub(super) fn seconds(pid: u32) -> Option<(Vec<u16>, f64)> {
+    let (weak, server, port) = known(pid)?;
+    if weak.in_rate <= 0.0 {
+        return None;
+    }
+    let [told, _] = weaken(server, Weaken::Told { port }).ok()?;
+    let age = (told >> 32) as f64 / 1000.0;
+    let whole = age as u32;
+    let mut first = whole.saturating_sub(MOST_SECONDS);
+    let left_out = f64::from(first);
+    let mut seconds = Vec::new();
+    while first < whole {
+        for eight in weaken(server, Weaken::Seconds { port, first }).ok()? {
+            seconds.extend([0, 16, 32, 48].map(|at| (eight >> at) as u16));
+        }
+        first += 8;
+    }
+    seconds.truncate((whole - left_out as u32) as usize);
+    Some((seconds, age - left_out))
 }
 
 /// While it lives, a server that starts from the Edit window `edit` sends to

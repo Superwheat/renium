@@ -5119,7 +5119,8 @@ function BridgePluginRuntime.start(context)
 		assert((p.client == true) == isClient, "Network target changed; select the current client")
 		if p.action == "watch" then
 			assert(received, "Only a player receives something")
-			return { ok = true, rows = received(), runtimeId = Config.bridgeRuntimeId }
+			local rows, age = received()
+			return { ok = true, rows = rows, age = age, runtimeId = Config.bridgeRuntimeId }
 		end
 		if isClient then
 			assert(not RunService:IsEdit() and game:GetService("Players").LocalPlayer ~= nil, "The selected play client has stopped")

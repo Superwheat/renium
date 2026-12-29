@@ -37,5 +37,6 @@ assert(rows()[3][5] == 2 and rows()[3][6] == 500 and math.abs(rows()[3][2] - 120
 -- A second in which no frame came is not made up.
 run(3, 3)
 assert(rows()[5][1] == 4 and rows()[5][6] == 3000, "a frame of three seconds")
+assert(select(2, rows()) == 7, "how long ago the first second began")
 run(1000, 0.5)
 assert(#rows() == 900, "old seconds go")

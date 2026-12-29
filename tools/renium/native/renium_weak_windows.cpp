@@ -5,11 +5,13 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <winternl.h>
 #include <string_view>
 #include "renium_weak.h"
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ntdll.lib")
+#pragma comment(lib, "iphlpapi.lib")
 extern "C" NTSYSAPI NTSTATUS NTAPI NtGetNextThread(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attributes, ULONG flags, PHANDLE next);
 
 namespace {
@@ -149,11 +151,30 @@ bool Install() {
     return installed;
 }
 
+DWORD self = GetCurrentProcessId();
+
+template <typename Table>
+bool Holds(ULONG family, std::uint16_t port) {
+    std::vector<char> data;
+    ULONG size = 0;
+    DWORD result;
+    while ((result = GetExtendedUdpTable(data.data(), &size, FALSE, family, UDP_TABLE_OWNER_PID, 0)) == ERROR_INSUFFICIENT_BUFFER) data.resize(size);
+    if (result != NO_ERROR || data.empty()) return false;
+    const auto& table = *reinterpret_cast<const Table*>(data.data());
+    return std::any_of(table.table, table.table + table.dwNumEntries, [&](const auto& one) {
+        return one.dwOwningPid == self && ntohs(static_cast<u_short>(one.dwLocalPort)) == port;
+    });
+}
+
 HANDLE threads[2048];
 std::size_t threadCount = 0;
 }
 
 namespace renium_weak {
+bool IsOwn(std::uint16_t port) {
+    return Holds<MIB_UDPTABLE_OWNER_PID>(AF_INET, port) || Holds<MIB_UDP6TABLE_OWNER_PID>(AF_INET6, port);
+}
+
 void Deliver(const Packet& packet) {
     if (packet.size) realSendTo(packet.socket, packet.data.data(), static_cast<int>(packet.data.size()), 0, reinterpret_cast<const sockaddr*>(&packet.to), packet.size);
     else realSend(packet.socket, packet.data.data(), static_cast<int>(packet.data.size()), 0);

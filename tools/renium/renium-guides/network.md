@@ -6,7 +6,7 @@ rbx net set -p 2 --preset poor               # one client of the running test
 rbx net set -p 1 --preset high --out-loss 0.2
 rbx play -s -p 1 --net slow                  # a line that carries little, from the first packet of the join on
 rbx net set -p 2 --in-rate 2 --out-rate 0.5  # megabits a second to and from client 2
-rbx net watch -p 1                           # KB received, ping, instances and frames of each second since the join
+rbx net watch -p 1                           # KB received, ping, instances and frames of each second
 rbx net show -p 1
 rbx net restore -p 1                         # the values from before the first change; reset sets all to zero
 ```
@@ -31,6 +31,6 @@ rbx net restore -p 1                         # the values from before the first 
 ## A line that carries little
 
 - `--in-rate` and `--out-rate` (0.05 to 1000 Mbit/s, 0 lifts them) hold the packets between server and client back as a slow line does: what it cannot carry yet waits, the ping rises, and what would wait longer than 0.3 s is lost. 1 Mbit/s is 125 KB/s.
-- That needs a client with a process of its own, so a test with `-p N`; `-p 1` is enough. An ordinary Play has server and client in one process and refuses it. Only what goes between server and client is slowed: meshes, pictures and sounds come from Roblox at full speed.
-- What a player sees while a large place arrives: `rbx play -s -p 1 --net slow --client-until Main.Shop`, then `rbx net watch -p 1`. It is kept from the join on, so no script of your own has to count along. `line` tells how much the line carried, how many packets it lost and how long one waits now.
+- That needs a client with a process of its own, so `--net slow` and `--net mobile` start one, also with `-p 1`. For `net set` start the test with `-p 1 --mode play` or more players: an ordinary Play has server and client in one process and refuses it. Only what goes between server and client is slowed: meshes, pictures and sounds come from Roblox at full speed.
+- What a player sees while a large place arrives: `rbx play -s -p 1 --net slow --client-until Main.Shop`, then `rbx net watch -p 1`. On a slow line it counts from the first packet of the join on, also what comes before the game runs there; otherwise from when the game runs, by Studio's own figures, which can be a third off for short bursts. No script of your own has to count along. The start waits as long as the place still arrives. `line` tells how much the line carried, how many packets it lost and how long one waits now.
 - One player with a slow line beside one without: `rbx play -s -p 2`, `rbx net set -p 2 --preset slow`, then `rbx sc` of both.

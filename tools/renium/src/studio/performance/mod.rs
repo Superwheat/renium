@@ -1020,7 +1020,7 @@ impl Manager {
     }
 }
 
-const WINDOWS_ONLY: &str = "Performance profiles limit all of Studio on Windows only. One player of a test works slower on every system: `rbx play -s -p 1`, then `rbx pf use galaxy-a14 -p 1`; `rbx gfx 1` shows the look of a weak graphics card";
+const WINDOWS_ONLY: &str = "Performance profiles limit all of Studio on Windows only. One player of a test works slower on every system: `rbx play -s -p 1 --mode play`, then `rbx pf use galaxy-a14 -p 1`; `rbx gfx 1` shows the look of a weak graphics card";
 const LIMITS: &str = "A profile limits the CPU, cores and memory of Studio's processes, not the GPU, memory speed, storage or screen: judge the GPU by gpuMs of `rbx perf -p 1 --seconds 5` at the level `rbx gfx` sets";
 
 fn phase_name(phase: TransitionPhase) -> &'static str {
