@@ -1166,6 +1166,7 @@ pub(crate) fn settle_script_paths(
         );
         let no_text = SnapshotEntry::file(Vec::new());
         let mut one_sided = Vec::new();
+        let mut without_text = HashSet::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
         for (id, desired) in &merged_paths {
@@ -1179,6 +1180,7 @@ pub(crate) fn settle_script_paths(
                 (Some(path), None) => {
                     // Where its text went with the store, Studio gets it empty.
                     let text = editor.entries.get(path).or(lost.then_some(&no_text));
+                    without_text.extend(text.is_none().then_some(id.as_str()));
                     one_sided.push((desired, text));
                     continue;
                 }
@@ -1262,6 +1264,7 @@ pub(crate) fn settle_script_paths(
             touched.insert(desired.clone());
             placed.push(desired.clone());
         }
+        leave_out_scripts(merged, &settings_path, &without_text, &mut touched)?;
         let desired_paths = merged_paths.values().collect::<HashSet<_>>();
         let stale = baseline_paths
             .values()
@@ -1326,6 +1329,35 @@ pub(crate) fn settle_script_paths(
         }
     }
     settle_placed_scripts(sides, merged, changes, &placed, &vacated, touched);
+    Ok(())
+}
+
+/// Takes the `scripts` that neither side has a text of out of a merged store,
+/// as a push does: their files went before any sync knew them.
+fn leave_out_scripts(
+    merged: &mut PathMap<SnapshotEntry>,
+    store: &Path,
+    scripts: &HashSet<&str>,
+    touched: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let mut document = settings_document(merged.get(store))?;
+    let gone = (document.instances.iter().enumerate())
+        .filter(|(_, row)| scripts.contains(row.settings_id.as_str()))
+        .filter(|(_, row)| !crate::editor::paths::has_own_text(row))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let service = service_of(store).context("The store of a script names no service")?;
+    let (folder, _) = folder_of_scripts(store)?;
+    crate::editor::paths::remove_scripts_without_files(&mut document, &service, &folder, gone)?;
+    let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+    merged.insert(store.to_path_buf(), held);
+    touched.insert(store.to_path_buf());
     Ok(())
 }
 

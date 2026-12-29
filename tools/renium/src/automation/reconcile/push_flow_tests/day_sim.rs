@@ -4064,6 +4064,45 @@ fn a_script_the_files_deleted_stays_away_when_the_place_studio_saved_it_in_opens
 }
 
 #[test]
+fn a_new_script_whose_file_goes_before_any_sync_is_deleted() -> Result<()> {
+    for command in ["lon", "ps", "pl"] {
+        for [known, holds] in [[true, false], [false, false], [false, true]] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(&fixture, &[("tool", "Tool", "ModuleScript", "root")])?;
+            if !known {
+                crate::system::files::wait_for_discards();
+                fs::remove_dir_all(day.root.join(".renium"))?;
+                let key = day.identity.pair_key();
+                write_record(day.context, &key, &no_record(&day.identity))?;
+                day.open()?;
+            }
+            let add = |parent: &str, name: &str, class: &str| {
+                day.edit_row(json!({
+                    "op": "add", "parent": parent, "name": name, "class": class,
+                }))
+            };
+            add("ReplicatedStorage", "Made", "ModuleScript")?;
+            let mut file = "src/ReplicatedStorage/Made.luau";
+            if holds {
+                add("ReplicatedStorage.Made", "Below", "Folder")?;
+                file = "src/ReplicatedStorage/Made/init.luau";
+            }
+            fs::remove_file(day.root.join(file))?;
+            let case = format!("{command}, known {known}, holds {holds}");
+            day.run(command).with_context(|| case.clone())?;
+            day.run("lon").with_context(|| case.clone())?;
+            let left = [PathBuf::from("src/ReplicatedStorage/Tool.luau")];
+            assert_eq!(day.scripts()?, left, "{case}");
+            let studio = day.studio.borrow();
+            let made = studio.nodes.values().find(|node| node.name == "Made");
+            let class = made.map(|made| made.class.as_str());
+            assert_eq!(class, holds.then_some("Folder"), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_deleted_instance_stays_away_that_studio_got_while_its_store_was_gone() -> Result<()> {
     for class in ["Folder", "ModuleScript"] {
         let fixture = day_fixture()?;
