@@ -7,6 +7,7 @@
 - **`rbx test --offline` runs any script.** It takes files outside `src` and `-` for a script on stdin, and shows what they print and return, so a module that only computes can be tried in a second without Studio.
 - **More of Roblox's values in tests without Studio.** Added are the missing functions of `CFrame` (`fromOrientation`, `fromEulerAnglesYXZ`, `fromAxisAngle`, `lookAlong`, `Lerp`, `ToOrientation`, `ToAxisAngle` and others), `Vector2`, and `Vector3`, `Random:NextUnitVector`, `Rect`, and `Ray`. A function that does not exist there is named in the error instead of "attempt to call a nil value".
 - **`rbx f` and `rbx q` with a service as the class.** `-c ServerStorage` that finds nothing says how to search below that service.
+- **`rbx ps FILE -u` no longer doubles instances after `rbx pi`.** With a place that the open Studio had just saved and a project imported from it that was never synced, the first `-u` push could create all instances of the service a second time where siblings share a name. It now sends only what is new, once, and names a value that differs as a conflict.
 
 ## 0.8.0 - 2026-12-29
 
