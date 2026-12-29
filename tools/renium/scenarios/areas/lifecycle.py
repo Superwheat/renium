@@ -729,12 +729,14 @@ def little_memory_is_told(ctx: Context):
     ctx.expect(memory, "status has the memory")
     try:
         # A limit that every computer is below stands in for a full one.
-        _run(ctx, "dm", "restart", env=_env(ctx, RENIUM_SHORT_MEMORY_MB=100_000_000), timeout=90)
-        time.sleep(3)
-        short = ctx.rbx("l", "return 2", timeout=90)
+        ctx.rbx("dm", "stop", timeout=60)
+        low = _env(ctx, RENIUM_SHORT_MEMORY_MB=100_000_000)
+        _run(ctx, "status", "-w", "30", env=low, ok=None, timeout=90)
+        time.sleep(2)
+        short = _run(ctx, "l", "return 2", env=low, timeout=90)
         ctx.expect(short.get("results") == [2] and "[memory]" in short.stderr + short.stdout, f"told beside the answer: {short.stdout}{short.stderr}")
     finally:
-        ctx.rbx("dm", "restart", timeout=90)
+        ctx.rbx("dm", "stop", ok=None, timeout=60)
         ctx.rbx("status", "-w", "30", ok=None, timeout=90)
 
 

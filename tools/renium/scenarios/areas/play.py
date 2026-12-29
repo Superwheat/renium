@@ -1974,9 +1974,10 @@ def scene_thing_by_thing(ctx: Context):
         kept = ctx.root / "all.json"
         first = ctx.rbx("perf", "scene", "--player", "1", "--all", "--seconds", "6", "--top", "2", "--out", str(kept), timeout=180)
         ctx.expect(kept.is_file(), f"perf scene --all: {str(first.json)[:800]}")
+        begun = len(json.loads(kept.read_text(encoding="utf-8"))["things"])
+        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--top", "100", timeout=300)
         saved = kept.read_text(encoding="utf-8")
-        ctx.expect(all(f"Thing{i}" in saved for i in range(1, 7)), f"every thing in the file: {saved[:800]}")
-        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--seconds", "4", timeout=180)
+        ctx.expect(len(json.loads(saved)["things"]) > begun and all(f"Thing{i}" in saved for i in range(1, 7)), f"every thing in the file: {saved[:1500]}")
         ctx.expect("Thing" in json.dumps(again.json), f"--resume: {str(again.json)[:800]}")
         both = ctx.rbx("perf", "scene", "--all", "--server", ok=False, timeout=60)
         ctx.expect(both.error, "--all on the server is refused")
