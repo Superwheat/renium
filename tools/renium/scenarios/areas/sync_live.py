@@ -121,16 +121,16 @@ def pull_replaces_files_and_records_undo(ctx: Context):
     """SYNC-060: pl writes Studio state into the files and the sync history undoes it once."""
     ctx.open_studio()
     before_main = ctx.read(MAIN)
-    before_anchored = ctx.rbx("bg", "Workspace", "-i", "editor:2", "Anchored").json
+    before_anchored = ctx.rbx("bg", "Workspace", "Props.Crate[1]", "Anchored").json
     _studio_edit(ctx, 'workspace.Props.Crate.Anchored = not workspace.Props.Crate.Anchored; game.ServerScriptService.Main.Source = "return 9"')
     pulled = ctx.rbx("pl", timeout=120)
     history = pulled.get("historyId") or "latest"
-    ctx.expect(ctx.rbx("bg", "Workspace", "-i", "editor:2", "Anchored").json == (not before_anchored), "store has the Studio value")
+    ctx.expect(ctx.rbx("bg", "Workspace", "Props.Crate[1]", "Anchored").json == (not before_anchored), "store has the Studio value")
     ctx.expect(ctx.read(MAIN).strip() == "return 9", "file has the Studio source")
     restored = ctx.rbx("rev", "--sync", history, "--details", timeout=60)
     ctx.expect(restored.get("changedPathCount", 0) >= 2, f"undo restored: {restored.json}")
     ctx.expect(ctx.read(MAIN) == before_main, "Main restored")
-    ctx.expect(ctx.rbx("bg", "Workspace", "-i", "editor:2", "Anchored").json == before_anchored, "store restored")
+    ctx.expect(ctx.rbx("bg", "Workspace", "Props.Crate[1]", "Anchored").json == before_anchored, "store restored")
     again = ctx.rbx("rev", "--sync", str(restored.get("historyId") or history), "--details", ok=None, timeout=60)
     ctx.expect(not again.ok or again.get("changedPathCount", 0) == 0, f"the same pull undone twice changed files again: {again.json}")
     ctx.expect(ctx.read(MAIN) == before_main, "Main still restored after the second undo")
@@ -878,6 +878,13 @@ def chunked_review_honors_the_project_threshold(ctx: Context):
     with _review_threshold_zero(ctx):
         created = ctx.rbx("ba", "--batch", "-", stdin=json.dumps({"ops": ops}), timeout=600)
         ctx.expect(created.get("applied") == len(ops), f"batch created {created.get('applied')} of {len(ops)}")
+        ids = {row["n"]: row["id"] for row in ctx.rbx("f", "Workspace", "--path", "Bulk", "--all", timeout=60).json}
+        ctx.expect(set(ids) == {"Bulk", *names}, f"the store holds {len(ids)} of the {len(ops)} instances")
+        ctx.rbx("cfg", "set", "liveSync.changesThreshold", "0", timeout=60)
+        held = ctx.rbx("ps", WORKSPACE, "-u", ok=False, timeout=600)
+        ctx.expect(held.get("heldForReview") is True and held.get("reviewInstances", 0) >= count,
+                   f"a chunked review with the project threshold at 0 was not held: {held.json}")
+        ctx.expect(ctx.luau("return workspace:FindFirstChild('Bulk') == nil") is True, "Studio unchanged by the held review")
         ctx.rbx("cfg", "set", "liveSync.changesThreshold", "100000", timeout=60)
         started = time.monotonic()
         pushed = ctx.rbx("ps", WORKSPACE, "-u", ok=None, timeout=600)
@@ -891,21 +898,11 @@ def chunked_review_honors_the_project_threshold(ctx: Context):
                 break
             time.sleep(3)
         ctx.expect(counted.ok and (counted.get("results") or [None])[0] == count, f"every Part reached Studio: {counted.json or counted.error[:200]}")
-        ctx.rbx("l", "workspace.Bulk:Destroy() return true", "-t", "60", timeout=120)
-        ctx.rbx("cfg", "set", "liveSync.changesThreshold", "0", timeout=60)
-        held = ctx.rbx("ps", WORKSPACE, "-u", ok=False, timeout=600)
-        ctx.expect(held.get("heldForReview") is True and held.get("reviewInstances", 0) >= count,
-                   f"a chunked review with the project threshold at 0 was not held: {held.json}")
-        ctx.expect(ctx.luau("return workspace:FindFirstChild('Bulk') == nil") is True, "Studio unchanged by the held review")
-        # Check the import identity round trip after the review checks: a pull
-        # also captures engine defaults, which would change their payload.
-        ctx.rbx("cfg", "set", "liveSync.changesThreshold", "100000", timeout=60)
-        ctx.rbx("ps", WORKSPACE, "-u", timeout=600)
         renamed = count // 2
         ctx.luau(f'workspace.Bulk[{json.dumps(names[renamed])}].Name = "RenamedPart" return true')
         ctx.rbx("pl", "-s", "Workspace", timeout=600)
-        expected_ids = {op["id"]: op["path"].rsplit(".", 1)[-1] for op in created["ops"]}
-        expected_ids[created["ops"][renamed + 1]["id"]] = "RenamedPart"
+        expected_ids = {id: name for name, id in ids.items()}
+        expected_ids[ids[names[renamed]]] = "RenamedPart"
         pulled = ctx.rbx("f", "Workspace", "--path", "Bulk", "--all", timeout=60).json
         ctx.expect(len(pulled) == len(expected_ids) and {row["id"]: row["n"] for row in pulled} == expected_ids,
                    "every imported instance keeps its store id after a Studio rename and pull")
