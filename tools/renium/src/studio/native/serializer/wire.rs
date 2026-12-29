@@ -215,6 +215,7 @@ macro_rules! calls {
             separate_saves(test: Option<u32>, port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
             restore_saves() -> () = super::restore_saves;
             skip_waits(test: &str) -> () = super::skip_waits;
+            weaken(ask: super::Weaken) -> [u64; 2] = super::weaken;
             history_diagnostic(title: &str) -> Value = super::history_diagnostic;
             register_history(title: &str, token: &str) -> () = register_history;
             observe_terrain(title: &str, relay_path: &[String], catch_up: bool) -> () = super::observe_terrain;

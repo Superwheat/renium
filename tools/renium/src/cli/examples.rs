@@ -33,7 +33,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "net",
-        "Examples:\n  rbx net presets\n  rbx net set --player 1 --preset mid\n  rbx net set --player 1 --in-delay 50 --out-jitter 10\n  rbx net show --player 2\n  rbx net restore --player 1\n  rbx play -s --net high              every client, from its first frame on",
+        "Examples:\n  rbx net presets\n  rbx net set --player 1 --preset mid\n  rbx net set --player 1 --in-delay 50 --out-jitter 10\n  rbx net set -p 2 --in-rate 2 --out-rate 0.5   megabits a second\n  rbx net watch -p 2                  what the player received each second since the join\n  rbx net show --player 2\n  rbx net restore --player 1\n  rbx play -s --net high              every client, from its first frame on",
     ),
     (
         "plugin",
@@ -198,7 +198,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "pf",
-        "Examples:\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
+        "Examples:\n  rbx pf use galaxy-a14 -p 1\n  rbx pf use 4x -p 2\n  rbx pf off -p 1\n  rbx pf ls\n  rbx pf use iphone-11\n  rbx pf show\n  rbx pf off\n  rbx pf adv cpu=25 cores=2 headroom=1g prio=low",
     ),
     (
         "as",

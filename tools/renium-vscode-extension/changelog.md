@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **A player on a slow connection.** `rbx play -s -p 1 --net slow` (or `mobile`, or `rbx net set -p 2 --in-rate 2 --out-rate 0.5` in a running test, in megabits a second) holds the packets between the server and that player back as a slow line does, from the first moment of the join on. Until now only delay and loss could be simulated.
+- **What a player received, second by second.** `rbx net watch -p 1` tells KB, ping, instances and frames of each second since the join, without a script of your own that has to count along.
+- **One player on a weak phone, on Windows, macOS and Linux.** `rbx pf use galaxy-a14 -p 1`, or `4x`, has one player of a test work that many times slower while the server, the other players and Studio keep their speed. `rbx perf` says so beside its numbers, so that nobody takes them for the game's. Until now `rbx pf` slowed all of Studio down, and only on Windows.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.

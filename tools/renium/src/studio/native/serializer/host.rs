@@ -266,7 +266,8 @@ passed_by_value!(
     Option<i64>,
     Duration,
     NativeOperation,
-    PackageAction
+    PackageAction,
+    super::Weaken
 );
 
 macro_rules! passed_by_reference {

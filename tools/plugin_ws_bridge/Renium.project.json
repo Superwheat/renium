@@ -109,6 +109,9 @@
       "BridgeUnits": {
         "$path": "BridgeUnits.module.luau"
       },
+      "BridgeReceived": {
+        "$path": "BridgeReceived.module.luau"
+      },
       "BridgePerformance": {
         "$path": "BridgePerformance.module.luau"
       },

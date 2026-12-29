@@ -5109,9 +5109,18 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput
 	Config.bridgeMethodHandlers.deviceSimulator = RuntimeApi.deviceSimulator
+	-- A line or processor that Renium's helper makes slow goes by the real time.
+	local endRealTime = nil
+	local received = if RunService:IsClient() and not RunService:IsEdit()
+		then requireChildModule("BridgeReceived").watch(game:GetService("Stats"), game:GetService("Players"), RunService.Heartbeat, os.clock)
+		else nil
 	Config.bridgeMethodHandlers.networkSimulation = function(p)
 		local isClient = Config.bridgeRole == "play-client"
 		assert((p.client == true) == isClient, "Network target changed; select the current client")
+		if p.action == "watch" then
+			assert(received, "Only a player receives something")
+			return { ok = true, rows = received(), runtimeId = Config.bridgeRuntimeId }
+		end
 		if isClient then
 			assert(not RunService:IsEdit() and game:GetService("Players").LocalPlayer ~= nil, "The selected play client has stopped")
 		elseif p.action ~= "show" then
@@ -5119,6 +5128,13 @@ function BridgePluginRuntime.start(context)
 		end
 		if p.action == "set" then
 			renderQuality.expect()
+		end
+		if p.realTime ~= nil and pace then
+			local ended = endRealTime
+			endRealTime = if p.realTime then pace.keepReal() else nil
+			if ended then
+				ended()
+			end
 		end
 		local result = networkSimulation.handle(p)
 		result.runtimeId = Config.bridgeRuntimeId

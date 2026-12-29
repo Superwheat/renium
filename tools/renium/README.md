@@ -275,11 +275,13 @@ rbx perf --player 1 --seconds 20 --a 'LUAU' --b 'LUAU'   # is B faster than A
 rbx perf scene --player 1         # what of the view costs drawing (assets, network)
 rbx perf heap --server
 rbx perf analyze FILE.gprx --frame 84 --scope '*Script*'
+rbx net watch --player 1          # what the player received each second since the join
+rbx pf use galaxy-a14 --player 1  # one player of a test on a weak phone, on every system
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
 - `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
-- `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
+- `net` applies per-client latency, jitter, packet loss, and bandwidth (`normal`, `mid`, `high`, `poor`, `mobile`, `slow`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
 - `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `assets` and `network` name what costs drawing, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline.
 
 ## Packages, publishing, Open Cloud, and Git

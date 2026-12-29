@@ -4,6 +4,9 @@ use serde_json::{Map, Value, json};
 
 use crate::app;
 use crate::automation::{commands::daemon_result, op};
+use crate::cli::BridgeConnectionArgs;
+use crate::studio::automation::network;
+use crate::studio::performance::times_slower;
 
 #[derive(Args)]
 pub(crate) struct PerformanceArgs {
@@ -27,15 +30,29 @@ enum PerformanceCommand {
     List,
     #[command(name = "cal", alias = "calibrate", about = "Calibrate this computer")]
     Calibrate,
-    #[command(name = "use", about = "Apply a profile to connected Studio processes")]
+    #[command(
+        name = "use",
+        about = "Slow one player of a test, or every connected Studio, down"
+    )]
     Use {
-        #[arg(help = "Profile, as `rbx pf ls` names it")]
+        #[arg(help = "Profile, as `rbx pf ls` names it; with -p also how many times slower: 4x")]
         name: String,
+        #[command(flatten)]
+        whom: PlayerArgs,
     },
     #[command(name = "show", alias = "status", about = "Show applied constraints")]
-    Show,
-    #[command(name = "off", about = "Remove every performance constraint")]
-    Off,
+    Show {
+        #[command(flatten)]
+        whom: PlayerArgs,
+    },
+    #[command(
+        name = "off",
+        about = "Remove every performance constraint, or that of one player"
+    )]
+    Off {
+        #[command(flatten)]
+        whom: PlayerArgs,
+    },
     #[command(name = "adv", alias = "advanced", about = "Apply exact constraints")]
     Advanced {
         #[arg(
@@ -49,13 +66,38 @@ enum PerformanceCommand {
     },
 }
 
+#[derive(Args)]
+struct PlayerArgs {
+    #[arg(
+        short,
+        long,
+        help = "One player of the running test, by name or number, on every system"
+    )]
+    player: Option<String>,
+    #[command(flatten)]
+    bridge: BridgeConnectionArgs,
+}
+
 pub(crate) fn run(args: PerformanceArgs) -> Result<()> {
+    let slower = match &args.command {
+        PerformanceCommand::Use { name, whom } if whom.player.is_some() => {
+            Some((whom, Some(times_slower(name)?)))
+        }
+        PerformanceCommand::Off { whom } => Some((whom, Some(1.0))),
+        PerformanceCommand::Show { whom } => Some((whom, None)),
+        _ => None,
+    };
+    if let Some((whom, slower)) = slower
+        && let Some(player) = &whom.player
+    {
+        return network::processor(player, slower, &whom.bridge);
+    }
     let parameters = match args.command {
         PerformanceCommand::List => json!({ "action": "list" }),
         PerformanceCommand::Calibrate => json!({ "action": "calibrate" }),
-        PerformanceCommand::Use { name } => json!({ "action": "use", "name": name }),
-        PerformanceCommand::Show => json!({ "action": "show" }),
-        PerformanceCommand::Off => json!({ "action": "off" }),
+        PerformanceCommand::Use { name, .. } => json!({ "action": "use", "name": name }),
+        PerformanceCommand::Show { .. } => json!({ "action": "show" }),
+        PerformanceCommand::Off { .. } => json!({ "action": "off" }),
         PerformanceCommand::Advanced { values } => {
             let mut parameters =
                 Map::from_iter([("action".to_string(), Value::String("advanced".to_string()))]);

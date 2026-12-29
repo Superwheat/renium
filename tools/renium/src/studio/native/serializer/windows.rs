@@ -77,6 +77,8 @@ mod saves;
 mod texture_memory;
 #[path = "windows_undo_selection.rs"]
 mod undo_selection;
+#[path = "windows_weak.rs"]
+mod weak;
 pub(crate) use crate::project::workflows::windows_launch::{Heard, hear};
 pub(crate) use audio::{AudioOutputGate, AudioTap};
 pub(crate) use film::FilmHook;
@@ -96,6 +98,7 @@ pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(super) use texture_memory::set_permission;
 pub(crate) use undo_selection::keep_selection_across_undo;
+pub(crate) use weak::weaken;
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;

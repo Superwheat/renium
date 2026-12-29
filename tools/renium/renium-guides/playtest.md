@@ -145,7 +145,7 @@ rbx do buy item=Cat price=80                 # with other values
 
 ## What a joining player waits for
 
-`rbx play -s --join --client-until Main.Shop` records the join of ordinary Play, also with `--net high`. `phases` lead from the launch to the condition, `waits` name script and call with their seconds, `scripts` who worked longest, `frozen` the frames of 0.1 s and more. Leave the launch out of the time a player waits, because it is Studio's own; compare it only between builds.
+`rbx play -s --join --client-until Main.Shop` records the join of ordinary Play, also with `--net high`. What arrives on a line that carries little: `--net slow -p 1` and `rbx net watch -p 1` ([network](network.md)). `phases` lead from the launch to the condition, `waits` name script and call with their seconds, `scripts` who worked longest, `frozen` the frames of 0.1 s and more. Leave the launch out of the time a player waits, because it is Studio's own; compare it only between builds.
 
 ## Shared sessions and leftover windows
 

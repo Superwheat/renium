@@ -109,7 +109,7 @@ const JOBS: &[(&str, &str)] = &[
     ),
     (
         "net",
-        "simulate lag latency ping jitter slow bad internet network",
+        "simulate lag latency ping jitter slow bad internet network bandwidth connection mobile data received",
     ),
     ("publish", "publish deploy release"),
     ("as", "toolbox marketplace"),

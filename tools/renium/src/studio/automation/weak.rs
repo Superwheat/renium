@@ -1,0 +1,176 @@
+//! One player of a test on a line that carries little, or on a slower
+//! processor. Both need a process of its own for that player: an ordinary Play
+//! has it in the one of its server and Edit window.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::test_processes::{studio_process_table, test_descendants};
+use super::*;
+use crate::app::update::process_start_identity;
+use crate::studio::native::serializer::{Weaken, weaken};
+use crate::system::LockRecover;
+use anyhow::ensure;
+
+/// Megabits a second to and from the player, 0 for as much as there is, and how
+/// many times slower it works.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Weak {
+    pub(super) in_rate: f64,
+    pub(super) out_rate: f64,
+    pub(super) slower: f64,
+}
+
+impl Weak {
+    pub(super) const NOT: Self = Self {
+        in_rate: 0.0,
+        out_rate: 0.0,
+        slower: 1.0,
+    };
+
+    pub(super) fn is_limited(self) -> bool {
+        self != Self::NOT
+    }
+
+    pub(super) fn has_line(self) -> bool {
+        self.in_rate > 0.0 || self.out_rate > 0.0
+    }
+
+    pub(super) fn write(self, settings: &mut Value) {
+        for (name, value, none) in [
+            ("inRate", self.in_rate, 0.0),
+            ("outRate", self.out_rate, 0.0),
+            ("slower", self.slower, 1.0),
+        ] {
+            if value != none {
+                settings[name] = json!(value);
+            }
+        }
+    }
+}
+
+/// The weak players, by their process and when it started, each with the
+/// process of its server and the port it has there.
+type Players = HashMap<(u32, String), (Weak, u32, u16)>;
+static PLAYERS: Mutex<Option<Players>> = Mutex::new(None);
+
+fn key(pid: u32) -> Option<(u32, String)> {
+    Some((pid, process_start_identity(pid)?))
+}
+
+fn known(pid: u32) -> Option<(Weak, u32, u16)> {
+    let players = PLAYERS.lock_recover();
+    let players = players.as_ref().filter(|players| !players.is_empty())?;
+    players.get(&key(pid)?).copied()
+}
+
+pub(super) fn of(pid: u32) -> Weak {
+    known(pid).map_or(Weak::NOT, |(weak, ..)| weak)
+}
+
+/// What the numbers of a player's process are to be read with.
+pub(super) fn note(pid: u32) -> Option<String> {
+    let slower = of(pid).slower;
+    (slower > 1.0).then(|| {
+        format!(
+            "this player works {slower} times slower than this computer (`rbx pf`): script and frame times, also ones the game takes itself, are those of the slow player"
+        )
+    })
+}
+
+fn rate(megabits: f64) -> f64 {
+    megabits * 1e6 / 8.0
+}
+
+pub(super) const OWN_PROCESS: &str = "In an ordinary Play the player is in one process with its server and Edit window. A slow line or processor needs a player of its own: `rbx play -r -p 1`";
+
+/// Gives the player in the process `pid` what `wanted` says, beside the server
+/// in `server`. With `anew` also what this process of Renium takes for done,
+/// as an earlier one may have changed the player.
+pub(super) fn set(pid: u32, server: u32, wanted: Weak, anew: bool) -> Result<()> {
+    let (before, _, mut port) = known(pid).unwrap_or((Weak::NOT, server, 0));
+    if wanted == before && !anew {
+        return Ok(());
+    }
+    ensure!(pid != server, OWN_PROCESS);
+    if anew || wanted.in_rate != before.in_rate || wanted.out_rate != before.out_rate {
+        if port == 0 {
+            port = weaken(pid, Weaken::OwnPort)?[0] as u16;
+            ensure!(
+                port != 0,
+                "The player sends nothing to its server, so its line cannot be found"
+            );
+        }
+        let line = |port, megabits| Weaken::Line {
+            port,
+            rate: rate(megabits),
+        };
+        weaken(server, line(port, wanted.in_rate))?;
+        weaken(pid, line(0, wanted.out_rate))?;
+    }
+    if anew || wanted.slower != before.slower {
+        let times = wanted.slower;
+        weaken(pid, Weaken::Slower { times })?;
+    }
+    let mut players = PLAYERS.lock_recover();
+    let players = players.get_or_insert_default();
+    players.retain(|(pid, _), _| crate::daemon::is_process_alive(*pid));
+    if let Some(key) = key(pid) {
+        players.insert(key, (wanted, server, port));
+    }
+    Ok(())
+}
+
+/// What the line to a player did so far.
+pub(super) fn line(pid: u32) -> Option<Value> {
+    let (weak, server, port) = known(pid)?;
+    let [bytes, rest] = weaken(server, Weaken::Told { port }).ok()?;
+    (weak.in_rate > 0.0).then(|| {
+        json!({
+            "carriedKB": bytes / 1000,
+            "lostPackets": rest as u32,
+            "waitsMs": rest >> 32,
+        })
+    })
+}
+
+/// While it lives, a server that starts from the Edit window `edit` sends to
+/// everybody at `in_rate`, from the first packet of a join on.
+pub(super) struct Joins(Arc<AtomicBool>);
+
+impl Drop for Joins {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn joins(edit: u32, in_rate: f64) -> Joins {
+    let ended = Arc::new(AtomicBool::new(false));
+    let over = Arc::clone(&ended);
+    let old = test_servers(edit);
+    thread::spawn(move || {
+        while !over.load(Ordering::Relaxed) {
+            for server in test_servers(edit) {
+                let line = Weaken::Line {
+                    port: 0,
+                    rate: rate(in_rate),
+                };
+                if !old.contains(&server) && weaken(server, line).is_ok() {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    Joins(ended)
+}
+
+fn test_servers(edit: u32) -> Vec<u32> {
+    let table = studio_process_table();
+    let of_edit = test_descendants(&table, edit);
+    (table.iter())
+        .filter(|process| process.test_role == Some(BRIDGE_ROLE_PLAY_SERVER))
+        .map(|process| process.pid)
+        .filter(|pid| of_edit.contains(pid))
+        .collect()
+}

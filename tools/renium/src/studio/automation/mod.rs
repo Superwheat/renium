@@ -78,6 +78,7 @@ pub(crate) mod studio_login;
 pub(crate) mod test_processes;
 mod wait_parts;
 mod watched_value;
+mod weak;
 
 pub(crate) use console::{
     console_entry_line, get_console_output_command, get_console_output_result,
@@ -4504,7 +4505,7 @@ impl PlayLaunchPlan {
             Self::Play | Self::Run => request["mode"] = json!(self.plugin_mode()),
         }
         if let Some(net) = launch.net {
-            request["network"] = json!(net.values());
+            request["network"] = json!(net.values().lag());
         }
         request
     }
@@ -4591,6 +4592,17 @@ fn start_play_with_retries(
     }
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
     let _lent = args.net.map(network::lend);
+    let _joins = match args.net.and_then(Preset::rates) {
+        Some(_) if plan.players().is_none() => bail!(
+            "`--net {}` has a line of limited speed, which needs a player with a process of its own: add `-p 1`",
+            args.net.map_or("", Preset::name)
+        ),
+        Some((in_rate, _)) => Some(weak::joins(
+            bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id)?,
+            in_rate,
+        )),
+        None => None,
+    };
     let connections = if args.restart && !args.plain {
         sessions::connections(&edit_runtime_id)
     } else {
