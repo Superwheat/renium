@@ -4,8 +4,9 @@
 use std::any::Any;
 use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -546,7 +547,7 @@ fn entries_of(folder: &Path) -> std::io::Result<Entries> {
             continue;
         };
         let name = entry.file_name();
-        if name != ".renium" {
+        if name != ".renium" && !is_apple_double(folder, &name) {
             let behind = (kind == Kind::Link).then(|| around.behind(&entry.path()));
             let is_link = behind.is_some();
             found.push((name, behind.flatten().unwrap_or(kind), is_link));
@@ -559,6 +560,17 @@ fn entries_of(folder: &Path) -> std::io::Result<Entries> {
     }
     found.sort_unstable_by(|(name, ..), (other, ..)| name.cmp(other));
     Ok(found)
+}
+
+/// Whether macOS made the file `name` for what a disk cannot keep with a file:
+/// one stands beside each on some drives, and in archives made on a Mac.
+fn is_apple_double(folder: &Path, name: &OsStr) -> bool {
+    let mut start = [0; 4];
+    name.as_encoded_bytes().starts_with(b"._")
+        && fs::File::open(folder.join(name))
+            .and_then(|mut file| file.read_exact(&mut start))
+            .is_ok()
+        && start == [0, 5, 22, 7]
 }
 
 /// Adds what stands in a folder and in those below it, whose entries stand next
@@ -626,7 +638,14 @@ mod tests {
         assert!(listing.has(&root.join("a b/x.luau")) && !listing.has(&root.join("a b")));
 
         put("new.luau");
-        assert!(Listing::of(&root).has(&root.join("new.luau")));
+        let new = Listing::of(&root);
+        assert!(new.has(&root.join("new.luau")));
+        put("._named so.luau");
+        fs::write(root.join("._new.luau"), b"\0\x05\x16\x07\0\x02\0\0Mac OS X").unwrap();
+        assert_eq!(
+            names(&Listing::of(&root), &root).len(),
+            names(&new, &root).len() + 1
+        );
         let outer = ListedOnce::begin();
         let held = Listing::of(&root);
         put("a/later.luau");
