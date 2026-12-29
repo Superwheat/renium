@@ -186,29 +186,32 @@ impl<'p> Created<'p> {
         SoughtStrings::of(self.ids.iter().copied(), services, names.into_iter())
     }
 
+    /// Nobody waits for another here: a thread of the pool that works them out
+    /// can take on another store meanwhile, which asks for the same.
     fn places(&self) -> &Places {
-        self.places.get_or_init(|| {
-            let mut places = Places::default();
-            for CreatedIn {
-                path, store, first, ..
-            } in &self.stores
+        if let Some(places) = self.places.get() {
+            return places;
+        }
+        let mut places = Places::default();
+        for CreatedIn {
+            path, store, first, ..
+        } in &self.stores
+        {
+            let mut above = crate::project::storage::store_target(path).unwrap_or_default();
+            above.pop();
+            let root = store
+                .instances
+                .iter()
+                .find(|instance| instance.parent_index.is_none());
+            let root = root.map_or("", |root| root.name.as_str());
+            for mut path in
+                build_editor_instance_paths_for_indices(store, root, first).into_values()
             {
-                let mut above = crate::project::storage::store_target(path).unwrap_or_default();
-                above.pop();
-                let root = store
-                    .instances
-                    .iter()
-                    .find(|instance| instance.parent_index.is_none());
-                let root = root.map_or("", |root| root.name.as_str());
-                for mut path in
-                    build_editor_instance_paths_for_indices(store, root, first).into_values()
-                {
-                    path.put_below(&above);
-                    places.add(path);
-                }
+                path.put_below(&above);
+                places.add(path);
             }
-            places
-        })
+        }
+        self.places.get_or_init(|| places)
     }
 
     /// Whether `reference` leads to one of them or into one. `stays` are the
@@ -442,4 +445,47 @@ fn a_push_sends_again_what_refers_to_an_instance_it_creates() -> Result<()> {
     );
     assert!(sent(&files, &files)?.is_empty());
     Ok(())
+}
+
+/// The stores are looked through on the shared threads, and any reference
+/// there can be the first that asks for the places.
+#[test]
+fn places_never_wait_for_the_thread_that_reads_them() {
+    let instance = |row: usize| {
+        let name = if row == 0 { "Workspace" } else { "Part" };
+        let parent = (row > 0).then_some(0);
+        SettingsBytecodeInstance::new(row.to_string(), name.into(), name.into(), parent)
+    };
+    let store = SettingsBytecode {
+        instances: (0..2_000).map(instance).collect(),
+        ..Default::default()
+    };
+    let (told, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let plan = ReconcilePushPlan::default();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+        let pool = pool.unwrap();
+        for _ in 0..200 {
+            let created = Created {
+                ids: HashSet::new(),
+                of_service: HashMap::new(),
+                plan: &plan,
+                stores: vec![CreatedIn {
+                    path: Path::new("instances/Workspace.renium"),
+                    service: "Workspace".into(),
+                    store: Cow::Borrowed(&store),
+                    first: (1..2_000).collect(),
+                }],
+                places: OnceLock::new(),
+            };
+            std::thread::scope(|askers| {
+                for _ in 0..8 {
+                    askers.spawn(|| pool.install(|| assert!(!created.places().0.is_empty())));
+                }
+            });
+        }
+        told.send(()).unwrap();
+    });
+    let done = done.recv_timeout(std::time::Duration::from_secs(60));
+    done.expect("the threads wait for each other");
 }
