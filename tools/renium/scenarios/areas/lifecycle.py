@@ -524,8 +524,8 @@ def place_flag_selects_another_studio(ctx: Context):
 
 
 def two_places_need_a_pin(ctx: Context):
-    """LIFE-021: with two Studios on same-named places, an unpinned command from a third project and a bare
-    --place name are refused as ambiguous; the project's own Studio, an absolute --place path and a relative one
+    """LIFE-021: with two Studios on same-named places, an unpinned command from a third project opens
+    that project's own place and never answers from the others; the project's own Studio, an absolute --place path and a relative one
     answer; status --all lists both."""
     ctx.open_studio()
     other = ctx.root.parent / f"{ctx.root.name}-other"
@@ -543,12 +543,12 @@ def two_places_need_a_pin(ctx: Context):
         third = ctx.root.parent / f"{ctx.root.name}-third"
         shutil.copytree(ctx.root, third, ignore=IGNORE)
         try:
-            ambiguous = subprocess.run([RBX, "--output-mode", "json", "l", "return 1"], cwd=third, env=unpinned_env, capture_output=True, text=True, timeout=60)
-            answer = ambiguous.stdout + ambiguous.stderr
-            ctx.expect("More than one Studio" in answer or "no connected Studio matches this project" in answer, f"a third project neither binds a foreign window nor stays silent: {ambiguous.stdout[-200:]} {ambiguous.stderr[-200:]}")
-            bare = _run(ctx, "--place", "Scenario", "l", "return 1", env=unpinned_env, cwd=third, ok=False, timeout=60)
-            ctx.expect_in("More than one Studio runtime matches this project", bare.error, "a bare name matching both")
+            opened = subprocess.run([RBX, "--output-mode", "json", "l", "return 1"], cwd=third, env=unpinned_env, capture_output=True, text=True, timeout=240)
+            ctx.expect('"results":[1]' in opened.stdout and "third" in opened.stderr, f"a third project opens its own place: {opened.stdout[-200:]} {opened.stderr[-300:]}")
+            bare = _run(ctx, "--place", "Scenario", "cs", env=unpinned_env, cwd=third, timeout=60)
+            ctx.expect("third" in json.dumps(bare.json), f"a bare name matching all is the project's own: {bare.json}")
         finally:
+            subprocess.run([RBX, "sx", "--terminate"], cwd=third, env=unpinned_env, capture_output=True, text=True, timeout=60)
             shutil.rmtree(third, ignore_errors=True)
         pinned = ctx.rbx("l", "return 1", timeout=60)
         ctx.expect(pinned.get("results") == [1], f"pinned call: {pinned.json}")
@@ -1077,7 +1077,7 @@ def invalid_config_blocks_commands_not_doctor(ctx: Context):
     """LIFE-053: an invalid config value blocks status and shows as a configuration error in dr."""
     ctx.write(".renium/config.json", '{"logLevel":5}\n')
     status = ctx.rbx("status", ok=False, timeout=60)
-    ctx.expect_in("Configuration key 'logLevel' must be off, error,", status.error, "status refused")
+    ctx.expect_in("logLevel takes one of off, error,", status.error, "status refused")
     doctor = ctx.rbx("dr", "--json", ok=False, timeout=120)
     configuration = next(c for c in doctor.get("checks") or [] if c.get("name") == "configuration")
     ctx.expect(configuration.get("status") == "error", f"configuration check: {configuration}")
@@ -1336,7 +1336,7 @@ def place_order(ctx: Context):
     _run(ctx, "pa", "333", "Other", env=env, timeout=60)
     _run(ctx, "po", "333", "222", env=env, timeout=60)
     ctx.expect(json.loads(ctx.read("renium.experience.json")).get("placeOrder") == [333, 222], "placeOrder written")
-    ctx.expect_in("p.order must contain every configured published place ID exactly once", _run(ctx, "po", "222", env=env, ok=False, timeout=60).error, "partial order")
+    ctx.expect_in("The order takes each published place id once", _run(ctx, "po", "222", env=env, ok=False, timeout=60).error, "partial order")
 
 
 # ---------------------------------------------------------------- H. configuration
@@ -1352,7 +1352,7 @@ def config_round_trip(ctx: Context):
     ctx.expect(unset.get("action") == "unset" and str(unset.get("path")).endswith("config.json"), f"cfg unset: {unset.json}")
     ctx.expect(ctx.rbx("cfg", "get", "liveSync.initialSyncPriority").json == "reconcile", "default restored")
     refused = ctx.rbx("cfg", "set", "nope.key", "1", ok=False)
-    ctx.expect_in("Unknown Renium configuration key", refused.error, "unknown key")
+    ctx.expect_in("Unknown setting 'nope.key'", refused.error, "unknown key")
     listing = ctx.rbx("cfg", "list")
     ctx.expect(any(item.get("name") == "bridgePorts" for item in listing.get("settings") or []), f"cfg list: {listing.json}")
 
@@ -1381,7 +1381,7 @@ def config_unset_reset_export(ctx: Context):
     """LIFE-072 (L5): unset of a missing key is refused, reset deletes the file, export writes the merged settings;
     a key cfg set accepts is listed by cfg list."""
     env = _env(ctx, **_scratch_home(ctx))
-    ctx.expect_in("is not set in", _run(ctx, "cfg", "unset", "nosuch", env=env, ok=False, timeout=60).error, "unset missing")
+    ctx.expect_in("Unknown setting 'nosuch'", _run(ctx, "cfg", "unset", "nosuch", env=env, ok=False, timeout=60).error, "unset missing")
     _run(ctx, "cfg", "set", "liveSync.initialSyncPriority", "verify", env=env, timeout=60)
     _run(ctx, "cfg", "export", "-o", "m.json", env=env, timeout=60)
     exported = json.loads(ctx.read("m.json"))
@@ -1399,11 +1399,11 @@ def config_validation(ctx: Context):
     without writing a file."""
     env = _env(ctx, **_scratch_home(ctx))
     cases = [
-        (("cfg", "set", "logLevel", "loud"), "Configuration key 'logLevel' must be off, error,"),
-        (("cfg", "set", "bogus", "1"), "Unknown Renium configuration key 'bogus'"),
+        (("cfg", "set", "logLevel", "loud"), "logLevel takes one of off, error,"),
+        (("cfg", "set", "bogus", "1"), "Unknown setting 'bogus'"),
         (("cfg", "set", "place", "x", "--scope", "merged"), "--scope merged is read-only"),
         (("cfg", "get", "bogus"), "Unknown setting 'bogus'"),
-        (("cfg", "set", "studioAudioMode", "auto"), "studioAudioMode is global"),
+        (("cfg", "set", "studioAudioMode", "auto", "--scope", "place"), "studioAudioMode is global"),
     ]
     for args, message in cases:
         ctx.expect_in(message, _run(ctx, *args, env=env, ok=False, timeout=60).error, " ".join(args))

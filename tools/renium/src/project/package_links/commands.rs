@@ -676,6 +676,7 @@ pub(super) fn externalize_target_scripts(
     (service, segments, ordinals): &(String, Vec<String>, Vec<usize>),
     service_dir: &Path,
     package: Option<&SettingsBytecode>,
+    read_only: bool,
     changes: &mut LinkApplyChanges,
 ) -> Result<bool> {
     let Some(root) =
@@ -737,7 +738,7 @@ pub(super) fn externalize_target_scripts(
                     "Source".to_string(),
                     Value::String(EXTERNAL_SOURCE_MARKER.to_string()),
                 );
-                changes.mirror_permissions.insert(path.clone(), true);
+                changes.mirror_permissions.insert(path.clone(), read_only);
                 externalized = true;
             }
             continue;
@@ -748,7 +749,7 @@ pub(super) fn externalize_target_scripts(
         );
         changes.mark_settings_ids(service, std::slice::from_ref(&instance.settings_id));
         changes.mark_path(path);
-        changes.mirror_permissions.insert(path.clone(), true);
+        changes.mirror_permissions.insert(path.clone(), read_only);
         changes
             .transaction_writes
             .insert(path.clone(), source.into_bytes());
@@ -1039,13 +1040,17 @@ impl PackageLinkApply<'_, '_> {
                 ));
             }
         }
-        if (shared_replaced_dir.is_some() || restoring.is_some() || target.read_only)
-            && !args.check
+        let is_kept_as_the_package =
+            shared_replaced_dir.is_some() || restoring.is_some() || target.read_only;
+        if !args.check
             && externalize_target_scripts(
                 document,
                 document_selector,
                 &storage.source_root,
-                SettingsBytecode::read_file(package_path).ok().as_ref(),
+                (is_kept_as_the_package.then(|| SettingsBytecode::read_file(package_path)))
+                    .and_then(Result::ok)
+                    .as_ref(),
+                is_kept_as_the_package,
                 changes,
             )?
         {

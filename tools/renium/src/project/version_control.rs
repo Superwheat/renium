@@ -204,6 +204,10 @@ pub(crate) fn wait_while_git_reads(root: &Path) {
     }
 }
 
+const TEXT_NEEDS_079: &str = "Commit this once everybody on the project has Renium 0.7.9: \
+    older versions cannot read stores that are text in Git. \
+    `git restore --staged --worktree .gitattributes` and `git restore --staged instances` undo it";
+
 /// Keeps the map in `guides`, which Renium rewrites as the project changes,
 /// out of Git.
 pub(crate) fn ensure_project_map_ignored(guides: &Path, map: &str) -> Result<()> {
@@ -313,6 +317,7 @@ pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
         "gitInitialized": git_initialized,
         "gitConfigured": git_configured,
         "storesStagedAsText": turned_to_text,
+        "note": (turned_to_text > 0).then_some(TEXT_NEEDS_079),
         "storesKeptBinary": kept_binary,
         "storesKeptBy": other_filter,
         "gitRoot": git_root,

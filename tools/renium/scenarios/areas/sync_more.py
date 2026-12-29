@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from run import Context, Scenario
+from run import Context, Scenario, ScenarioSkip
 
 MAIN = "src/ServerScriptService/Main.server.luau"
 UTIL = "src/ReplicatedStorage/Shared/Util.luau"
@@ -408,7 +408,12 @@ def symlinked_script_and_directory(ctx: Context):
     _offline(ctx)
     ctx.write("ext/Linked.server.luau", "return 217\n")
     ctx.write("ext/Mods/Mod.luau", "return { mod = 217 }\n")
-    os.symlink(ctx.root / "ext/Linked.server.luau", ctx.root / "src/ServerScriptService/Linked.server.luau")
+    try:
+        os.symlink(ctx.root / "ext/Linked.server.luau", ctx.root / "src/ServerScriptService/Linked.server.luau")
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            raise ScenarioSkip("this Windows account may not create symbolic links") from error
+        raise
     os.symlink(ctx.root / "ext/Mods", ctx.root / "src/ServerStorage/Mods", target_is_directory=True)
     walked = ctx.rbx("ps", "src", "--yes", timeout=120)
     direct = ctx.rbx("ps", "src/ServerScriptService/Linked.server.luau", "--yes", timeout=120)
@@ -610,7 +615,7 @@ def store_property_conflict_on_both_sides(ctx: Context):
     started = ctx.rbx("lon", ok=False, timeout=200)
     ctx.expect_in("Sync needs review", started.error, "store conflict reported")
     conflict_text = f"{started.error}\n{json.dumps(started.get('conflicts') or [])}"
-    ctx.expect("Workspace.renium" in conflict_text and "Sign" in started.error and "Value" in started.error, f"conflict names the store, instance and property: {conflict_text[:300]}")
+    ctx.expect("Workspace/Props/Sign" in conflict_text and "property Value" in conflict_text, f"conflict names the store, instance and property: {conflict_text[:300]}")
     ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "studio" and ctx.rbx("bg", "Workspace", "Props.Sign", "Value").json == "file", "neither side written")
     ctx.rbx("lon", "--prefer", "editor", "--wait", "60", timeout=200)
     ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "file", "file side applied")
@@ -957,15 +962,13 @@ def control_commands_with_nothing_to_do(ctx: Context):
 
 
 def lon_without_studio_and_bad_flags(ctx: Context):
-    """SYNC-256: lon with Studio closed fails with the reopen verdict and creates no marker;
-    invalid --prefer and --initial-sync-priority values are refused."""
+    """SYNC-256: lon with Studio closed opens the place again and starts; invalid --prefer and --initial-sync-priority values are refused."""
     _offline(ctx)
     ctx.close_studio(save=True)
-    started = ctx.rbx("lon", ok=False, timeout=120)
-    text = (started.error + json.dumps(started.json or {})).lower()
-    ctx.expect("studio" in text, f"no Studio verdict: {text[:300]}")
-    ctx.expect(not (ctx.root / ".renium" / "live-watch-state.enabled").exists(), "marker written without a session")
-    ctx.reopen_studio()
+    started = ctx.rbx("lon", timeout=200)
+    ctx.expect(started.pointer("/daemon/running") is True, f"lon did not start: {started.json}")
+    ctx.open_studio()
+    ctx.rbx("lof", timeout=60)
     for args in (["lon", "--prefer", "bogus"], ["lon", "--initial-sync-priority", "bogus"]):
         result = ctx.rbx(*args, ok=None, timeout=120)
         ctx.expect(not result.ok, f"{' '.join(args)} was accepted: {result.json}")

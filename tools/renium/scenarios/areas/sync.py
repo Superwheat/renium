@@ -102,7 +102,7 @@ def ps_empty_list_file(ctx: Context):
     _studio_edit(ctx, 'Instance.new("Part", workspace).Name = "Only"')
     ctx.write("list.txt", "")
     refused = ctx.rbx("ps", "-f", "list.txt", "--yes", ok=False, timeout=120)
-    ctx.expect_in("contain no paths", refused.error, "empty list error")
+    ctx.expect_in("are empty", refused.error, "empty list error")
     ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") ~= nil') is True, "Studio untouched by the refused push")
 
 
@@ -151,7 +151,8 @@ def ps_service_store_sends_edits_or_replaces_the_service(ctx: Context):
     ctx.rbx("bs", "Workspace", "-i", "editor:2", "-p", "Anchored", "--bool", "true")
     ctx.rbx("rm", "Workspace", "-i", "Props.Sign", timeout=60)
     sent = ctx.rbx("ps", WORKSPACE, "--yes", timeout=120)
-    ctx.expect_in("Studio has changes of its own in Workspace", str(sent.get("note")), "the push names what it left alone")
+    ctx.expect_in("Studio has changes of its own", str(sent.get("note")), "the push says it left something alone")
+    ctx.expect_in("instances/Workspace.renium", str(sent.get("note")), "the push names what it left alone")
     ctx.expect(ctx.luau("return workspace.Props.Crate.Anchored") is True, "Crate anchored")
     ctx.expect(ctx.luau('return workspace.Props:FindFirstChild("Sign") == nil') is True, "Sign removed as in the files")
     ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") ~= nil') is True, "Studio-only Part kept by the store push")
@@ -166,7 +167,8 @@ def ps_unfiltered_sends_edits_or_replaces_studio(ctx: Context):
     _studio_edit(ctx, 'Instance.new("Part", workspace).Name = "Only"')
     ctx.write(MAIN, 'print("main")\nreturn 9\n')
     sent = ctx.rbx("ps", "--yes", timeout=180)
-    ctx.expect_in("Studio has changes of its own in Workspace", str(sent.get("note")), "the push names what it left alone")
+    ctx.expect_in("Studio has changes of its own", str(sent.get("note")), "the push says it left something alone")
+    ctx.expect_in("instances/Workspace.renium", str(sent.get("note")), "the push names what it left alone")
     ctx.expect_in("return 9", _source(ctx, "game.ServerScriptService.Main"), "Main in Studio")
     ctx.expect(ctx.luau('return workspace:FindFirstChild("Only") ~= nil') is True, "Studio-only Part kept by a plain push")
     first = ctx.rbx("ps", "--yes", "--replace-studio", timeout=180)
@@ -378,17 +380,16 @@ def independent_edits_merge_on_start(ctx: Context):
 
 
 def reopen_older_in_verify_then_scoped_push(ctx: Context):
-    """SYNC-091 (Drift Battles, Nov 1): a place reopened older than the files in verify priority lists the
-    difference, a scoped push resolves it, status does not report unresolved changes, and lon settles."""
+    """SYNC-091 (Nov 1): a place reopened older than the files gets the work it lost sent again and says so, a
+    scoped push finds it there, status does not report unresolved changes, and lon settles."""
     _live(ctx)
     ctx.write(UTIL, "return { version = 2 }\n")
     _settled(ctx)
     ctx.close_studio(save=False)
     ctx.rbx("cfg", "set", "liveSync.initialSyncPriority", "verify")
-    ctx.reopen_studio()
+    reopened = ctx.reopen_studio()
+    ctx.expect_in("Util.luau", str(reopened.get("note")), "ro names what it sent again")
     time.sleep(3)
-    details = ctx.rbx("lst", "--details", ok=None, timeout=120)
-    ctx.expect_in("pull: src", details.error, "verify-mode difference listing")
     ctx.rbx("lof", ok=None)
     pushed = ctx.rbx("ps", "--yes", "--verify-sources", UTIL, timeout=120)
     ctx.expect(pushed.get("verified") is True or pushed.get("unchanged") is True or pushed.get("sourceVerified"), f"scoped push result: {pushed.json}")

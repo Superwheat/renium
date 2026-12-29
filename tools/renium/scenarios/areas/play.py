@@ -1311,7 +1311,7 @@ def walk_and_teleport(ctx: Context):
         ctx.expect_in("not found", ctx.rbx("go", "Props.Nope", "-p", "1", ok=False, timeout=60).error, "go to a missing part")
         ctx.expect_in("--pos takes X,Y,Z, or X,Z for the ground there, got 1", ctx.rbx("go", "--pos", "1", "-p", "1", ok=False, timeout=60).error, "go --pos 1")
         far = ctx.rbx("go", "--pos", "900,5,900", "-t", "3", "-p", "1", ok=False, timeout=60)
-        ctx.expect_in("the character was still walking at", far.error, "too far for 3 s")
+        ctx.expect("the character was still walking at" in far.error or "studs short: no way on" in far.error, f"too far for 3 s: {far.error}")
     finally:
         _stop(ctx)
 
@@ -1872,7 +1872,7 @@ def perf_refusals(ctx: Context):
         (["scene"], "looks at a running Play"),
         (["assets", "--server"], "No play server is connected"),
         (["snapshot", "--out", str(ctx.root / "s.json")], "--out goes with"),
-        (["start", "--seconds", "5", "--a", "return", "--b", "return"], "--a and --b go with"),
+        (["start", "--seconds", "5", "--a", "return", "--b", "return"], "--a, --b and --variant measure and answer"),
         (["--frame", "3"], "go with `rbx perf analyze"),
     ):
         ctx.expect_in(problem, ctx.rbx("perf", *words, ok=False, timeout=60).error, f"perf {words[0]}")

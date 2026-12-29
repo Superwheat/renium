@@ -541,6 +541,10 @@ impl RbxPlaceFormat {
         .and_then(|()| Ok(writer.flush()?))
         .with_context(|| format!("Failed to write {}", path.display()))?;
         drop(writer);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create {}", parent.display()))?;
+        }
         crate::system::files::publish_temp(&temporary, path)
     }
 }
@@ -4245,6 +4249,21 @@ fn a_row_whose_content_names_an_instance_is_kept_for_the_supplemental_pass() -> 
         .map(|(_, index, _)| *index)
         .collect::<Vec<_>>();
     assert_eq!(kept, [3]);
+    Ok(())
+}
+
+/// The temporary file of a project lies in its `.renium`, not beside the target.
+#[cfg(test)]
+#[test]
+fn a_place_is_written_into_a_folder_that_is_not_there_yet() -> Result<()> {
+    let root = crate::tests::support::temp_dir("place-into-new-folder");
+    fs::create_dir_all(root.join(".renium"))?;
+    fs::write(root.join(".renium/.gitignore"), "*")?;
+    let place = root.join("build/deep/place.rbxl");
+    let dom = RbxWeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+    RbxPlaceFormat::Binary.write(&place, &dom, &[])?;
+    assert!(place.is_file());
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
