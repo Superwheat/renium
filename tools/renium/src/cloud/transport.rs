@@ -398,7 +398,7 @@ pub(crate) fn execute_with_identity(
     let batch: CloudBatch = serde_json::from_value(parameters.clone()).map_err(|error| {
         Failure::new(
             "bad_req",
-            format!("Invalid cloud payload: {error}"),
+            format!("The batch is not as `rbx oc batch --help` shows it: {error}"),
             false,
             "cloud",
         )
@@ -406,10 +406,14 @@ pub(crate) fn execute_with_identity(
     if batch.requests.is_empty() {
         return Err(Failure::new(
             "bad_req",
-            "cloud requires at least one request",
+            "The batch has no requests",
             false,
             "cloud",
         ));
+    }
+    // A wrong address is told before a missing key.
+    for request in &batch.requests {
+        address(identity, request)?;
     }
     // Only Open Cloud itself is asked with a credential, so the public addresses
     // of Roblox need none.
@@ -420,12 +424,20 @@ pub(crate) fn execute_with_identity(
         batch.oauth_env.as_deref(),
         "cloud",
     )?;
-    let responses = batch
-        .requests
-        .iter()
-        .enumerate()
-        .map(|(index, request)| execute_request(identity, &auth, index, request))
-        .collect::<Result<Vec<_>, _>>()?;
+    let total = batch.requests.len();
+    let mut responses = Vec::with_capacity(total);
+    for request in &batch.requests {
+        match execute_request(identity, &auth, request) {
+            Ok(response) => responses.push(response),
+            Err(failure) if total == 1 => return Err(failure),
+            Err(Failure(mut error)) => {
+                let (at, method, path) = (responses.len() + 1, &request.method, &request.path);
+                error.m = format!("Request {at} of {total}, {method} {path}: {}", error.m);
+                error.d.get_or_insert_default()["responses"] = json!(responses);
+                return Err(Failure(error));
+            }
+        }
+    }
     Ok(json!({ "responses": responses }))
 }
 
@@ -475,7 +487,7 @@ pub(crate) fn execute_authorized(
             "cloud",
         )
     })?;
-    execute_request(identity, auth, 0, &request)
+    execute_request(identity, auth, &request)
 }
 
 pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
@@ -520,7 +532,6 @@ pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
 fn execute_request(
     identity: CloudIdentity,
     auth: &CloudAuth,
-    index: usize,
     request: &CloudRequest,
 ) -> Result<Value, Failure> {
     let method = request.method.trim().to_ascii_uppercase();
@@ -528,29 +539,20 @@ fn execute_request(
         method.as_str(),
         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
     ) {
-        return Err(bad_request(format!(
-            "cloud request {index} has unsupported method {method}"
-        )));
+        return Err(bad_request(format!("Unsupported method {method}")));
     }
-    let (host, path) = split_host(request.path.trim());
+    let (host, path) = address(identity, request)?;
     // Only Open Cloud itself is sent the credential.
     let auth = match host {
         API_ROOT => auth,
         _ => &CloudAuth::Anonymous,
     };
-    let path = expand_path(identity, path, &request.path_params)
-        .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?;
-    let mut url = url::Url::parse(&format!("{host}{path}")).map_err(|error| {
-        bad_request(format!(
-            "cloud request {index} has an invalid path: {error}"
-        ))
-    })?;
+    let mut url = url::Url::parse(&format!("{host}{path}"))
+        .map_err(|error| bad_request(format!("Invalid path: {error}")))?;
     {
         let mut pairs = url.query_pairs_mut();
         for (name, value) in &request.query {
-            for value in query_values(name, value)
-                .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?
-            {
+            for value in query_values(name, value).map_err(bad_request)? {
                 pairs.append_pair(name, &value);
             }
         }
@@ -562,18 +564,18 @@ fn execute_request(
         + usize::from(!request.url_encoded.is_empty())
         + usize::from(request.raw_file.is_some());
     if body_count > 1 {
-        return Err(bad_request(format!(
-            "cloud request {index} has more than one body type"
-        )));
+        return Err(bad_request(
+            "The request has more than one body".to_string(),
+        ));
     }
     if request.content_type.is_some()
         && request.raw_file.is_none()
         && request.body.is_none()
         && request.files.is_empty()
     {
-        return Err(bad_request(format!(
-            "cloud request {index} uses contentType without a body or file"
-        )));
+        return Err(bad_request(
+            "The request has a contentType without a body or file".to_string(),
+        ));
     }
     let multipart =
         if request.form.is_empty() && request.json_parts.is_empty() && request.files.is_empty() {
@@ -586,16 +588,13 @@ fn execute_request(
                     &request.files,
                     request.content_type.as_deref(),
                 )
-                .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?,
+                .map_err(bad_request)?,
             )
         };
     let url_encoded = if request.url_encoded.is_empty() {
         None
     } else {
-        Some(
-            url_encoded_body(&request.url_encoded)
-                .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?,
-        )
+        Some(url_encoded_body(&request.url_encoded).map_err(bad_request)?)
     };
     let raw = upload_body(
         &method,
@@ -603,7 +602,7 @@ fn execute_request(
         request.raw_file.as_deref(),
         request.content_type.as_deref(),
     )
-    .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?;
+    .map_err(bad_request)?;
     let url = url.to_string();
     let custom_json = request
         .body
@@ -612,7 +611,7 @@ fn execute_request(
         .map(|(body, content_type)| {
             serde_json::to_vec(body)
                 .map(|body| (content_type, body))
-                .map_err(|error| bad_request(format!("cloud request {index}: {error}")))
+                .map_err(|error| bad_request(error.to_string()))
         })
         .transpose()?;
     let headers = request
@@ -629,22 +628,18 @@ fn execute_request(
                     "authorization" | "content-length" | "content-type" | "host" | "x-api-key"
                 )
             {
-                return Err(bad_request(format!(
-                    "cloud request {index} has an invalid or reserved header {name}"
-                )));
+                return Err(bad_request(format!("Invalid or reserved header {name}")));
             }
             let value = scalar(value).ok_or_else(|| {
                 bad_request(format!(
-                    "cloud request {index} header {name} must be a string, number, or boolean"
+                    "Header {name} must be a string, number, or boolean"
                 ))
             })?;
             if value
                 .chars()
                 .any(|character| matches!(character, '\r' | '\n'))
             {
-                return Err(bad_request(format!(
-                    "cloud request {index} header {name} contains a line break"
-                )));
+                return Err(bad_request(format!("Header {name} contains a line break")));
             }
             Ok((name.as_str(), value))
         })
@@ -713,7 +708,7 @@ fn execute_request(
                 return Err(Failure::new(
                     "cloud_http",
                     format!(
-                        "Open Cloud request {index} failed: {}",
+                        "The request to Roblox failed: {}",
                         format_transport_error(&error, auth)
                     ),
                     transport_error_is_retryable(&error),
@@ -732,9 +727,7 @@ fn execute_request(
     } else {
         read_response(response)
     }
-    .map_err(|message| {
-        Failure::new("cloud_http", message, false, "cloud").detail(json!({ "index": index }))
-    })?;
+    .map_err(|message| Failure::new("cloud_http", message, false, "cloud"))?;
     if !(200..300).contains(&response.status) {
         let (code, retry) = match response.status {
             401 | 403 => ("cloud_auth", false),
@@ -744,15 +737,11 @@ fn execute_request(
         };
         return Err(Failure::new(
             code,
-            format!(
-                "Open Cloud request {index} returned HTTP {}",
-                response.status
-            ),
+            format!("Roblox returned HTTP {}", response.status),
             retry,
             "cloud",
         )
         .detail(json!({
-            "index": index,
             "status": response.status,
             "headers": response.headers,
             "body": response.body,
@@ -1265,6 +1254,13 @@ fn split_host(address: &str) -> (&str, &str) {
     host.map_or((API_ROOT, address), |end| address.split_at(end))
 }
 
+/// The host that a request goes to and the path on it.
+fn address(identity: CloudIdentity, request: &CloudRequest) -> Result<(&str, String), Failure> {
+    let (host, path) = split_host(request.path.trim());
+    let path = expand_path(identity, path, &request.path_params).map_err(bad_request)?;
+    Ok((host, path))
+}
+
 fn expand_path(
     identity: CloudIdentity,
     template: &str,
@@ -1471,7 +1467,7 @@ mod tests {
             secret: "\u{feff}SUPER_SECRET_API_KEY_12345".to_string(),
             name: "the stored key test".to_string(),
         };
-        let err = execute_request(identity(), &auth, 0, &request).unwrap_err();
+        let err = execute_request(identity(), &auth, &request).unwrap_err();
         assert!(
             !err.0.m.contains("SUPER_SECRET_API_KEY_12345"),
             "API key leaked in error message: {}",
@@ -1483,7 +1479,7 @@ mod tests {
             token: "\u{feff}SUPER_SECRET_OAUTH_TOKEN_999".to_string(),
             name: "the OAuth token in ROBLOX_OAUTH_TOKEN".to_string(),
         };
-        let err = execute_request(identity(), &oauth, 0, &request).unwrap_err();
+        let err = execute_request(identity(), &oauth, &request).unwrap_err();
         assert!(
             !err.0.m.contains("SUPER_SECRET_OAUTH_TOKEN_999"),
             "OAuth token leaked in error message: {}",
@@ -1589,6 +1585,20 @@ mod tests {
         assert!(refused.ends_with("/place failed: HTTP 404"), "{refused}");
         assert_eq!(fs::read(&file).unwrap(), b"place");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_request_of_a_batch_is_named() {
+        let batch = json!({ "anonymous": true, "requests": [
+            { "method": "LOOK", "path": "/cloud/v2/users/1" },
+            { "method": "GET", "path": "/cloud/v2/users/2" },
+        ] });
+        let failure = execute_with_identity(identity(), &batch).unwrap_err().0;
+        assert_eq!(
+            failure.m,
+            "Request 1 of 2, LOOK /cloud/v2/users/1: Unsupported method LOOK"
+        );
+        assert_eq!(failure.d, Some(json!({ "responses": [] })));
     }
 
     #[test]

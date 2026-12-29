@@ -613,6 +613,9 @@ impl<'a> Line<'a> {
                 let shown = commands.filter(|command| !command.is_hide_set());
                 let told = match nearest(&word, shown.map(|command| command.get_name())) {
                     Some(near) => format!("did you mean `{names} {near}`?"),
+                    None if super::command().find_subcommand(&word).is_some() => {
+                        format!("`rbx {word}` is a command of its own")
+                    }
                     None => format!("it takes {}", self.takes()),
                 };
                 format!("`{names}` has no {word}; {told}")
@@ -896,6 +899,7 @@ mod tests {
             (&["--limit=3", "co"], &["co", "--limit=3"]),
             (&["-s", "play"], &["play", "-s"]),
             (&["oc", "bans"], &["oc", "restriction"]),
+            (&["oc", "logs", "5"], &["oc", "server", "logs", "5"]),
             (
                 &["oc", "--universe", "5", "ban", "1", "Cheating"],
                 &[
@@ -1010,6 +1014,10 @@ mod tests {
             (
                 &["dm", "begin"],
                 "`rbx dm` has no begin; it takes list, status, ",
+            ),
+            (
+                &["oc", "publish"],
+                "`rbx oc` has no publish; `rbx publish` is a command of its own",
             ),
             (
                 &["oc", "dat", "stores"],

@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import { withPausedFileWrites } from "./pausedFileWrites";
 import type { CommandRunResult } from "./automationClient";
 import { logPackageDragDebug } from "./fileExplorer";
+import { linkPathKey } from "./fileExplorerCore";
 import { renderCommandArgs } from "./gitSync";
 import {
   type CliLinkStatusLink,
@@ -806,7 +807,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       await this.refreshFileExplorerSafe();
     }
     if (!options.silent) {
-      vscode.window.showInformationMessage(`Broke link on ${service}.${pathSegments[pathSegments.length - 1] ?? ""}. It is now editable.`);
+      vscode.window.showInformationMessage(`Broke link on ${(pathSegments[0] === service ? pathSegments : [service, ...pathSegments]).join(".")}. It is now editable.`);
     }
   }
 
@@ -953,8 +954,9 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
         if (target.missing === true || target.resolved === false) {
           continue;
         }
-        if (typeof target.pathKey === "string" && target.pathKey.length > 0) {
-          keys[target.pathKey] = target.broken ? "broken" : "linked";
+        const key = target.service && target.path && linkPathKey(target.service, [target.service, ...target.path]);
+        if (key) {
+          keys[key] = target.broken ? "broken" : "linked";
         }
       }
     } catch {
@@ -1456,6 +1458,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
   public async revealLinkSourceForFile(uri: vscode.Uri | undefined): Promise<void> {
     const target = uri ?? vscode.window.activeTextEditor?.document.uri;
     if (!target) {
+      vscode.window.showInformationMessage("Open or select a linked file first.");
       return;
     }
     const info = await this.linkInfoForFile(target);

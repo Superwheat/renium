@@ -18,6 +18,7 @@ type SettingsStoreSelectHandler = (node: {
 export class SettingsStoreEditorProvider implements vscode.CustomReadonlyEditorProvider {
   public static readonly viewType = "renium.reniumEditor";
   private readonly iconNames: string[];
+  private compared: vscode.Uri[] = [];
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -32,6 +33,11 @@ export class SettingsStoreEditorProvider implements vscode.CustomReadonlyEditorP
   }
 
   public resolveCustomEditor(document: vscode.CustomDocument, panel: vscode.WebviewPanel): void {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    if (tab && !tab.input) {
+      this.compareAsText(document.uri, tab);
+      return;
+    }
     if (document.uri.scheme !== "file") {
       // A version from Git, which no file on the disk holds.
       const { viewColumn } = panel;
@@ -110,14 +116,14 @@ export class SettingsStoreEditorProvider implements vscode.CustomReadonlyEditorP
       if (!message || typeof message !== "object") {
         return;
       }
-      const msg = message as { type?: string; node?: Parameters<SettingsStoreSelectHandler>[0] };
+      const msg = message as { type?: string; reveal?: boolean; node?: Parameters<SettingsStoreSelectHandler>[0] };
       if (msg.type === "ready") {
         if (!ready) {
           ready = true;
           scheduleDecode();
         }
       } else if (msg.type === "select" && msg.node) {
-        if (!revealedProperties) {
+        if (msg.reveal && !revealedProperties) {
           revealedProperties = true;
           void vscode.commands.executeCommand("workbench.view.extension.reniumContainer");
         }
@@ -137,6 +143,21 @@ export class SettingsStoreEditorProvider implements vscode.CustomReadonlyEditorP
     });
   }
 
+  /** A VS Code that does not know `workbench.diffEditorAssociations` opens this viewer for each side of a comparison, which it names no input for. */
+  private compareAsText(side: vscode.Uri, tab: vscode.Tab): void {
+    this.compared.push(side);
+    if (this.compared.length < 2) {
+      setTimeout(() => { this.compared = []; }, 2000);
+      return;
+    }
+    const [original, modified] = this.compared.sort((a, b) => Number(a.scheme === "file") - Number(b.scheme === "file"));
+    this.compared = [];
+    const { viewColumn } = tab.group;
+    void vscode.window.tabGroups.close(tab, true).then(() => vscode.commands.executeCommand(
+      "vscode.diff", storeTextUri(original), storeTextUri(modified), tab.label, { preview: true, viewColumn },
+    ));
+  }
+
   private async decodeAndPost(
     webview: vscode.Webview,
     filePath: string,
@@ -148,7 +169,7 @@ export class SettingsStoreEditorProvider implements vscode.CustomReadonlyEditorP
       if (isCurrent()) {
         void webview.postMessage({
         type: "error",
-        message: "Could not locate renium.exe. Set renium.cliPath or build the CLI.",
+        message: "Renium was not found. Set renium.cliPath to it.",
         });
       }
       return;
@@ -217,12 +238,14 @@ var storeBrowser=createSettingsStoreTree({
   emptyClass:'hint',
   errorClass:'err',
   emptyHtml:'<div class="hint">This store has no instances.</div>',
-  onSelect:function(node){vscode.postMessage({type:'select',node:{name:node.name,className:node.className,settingsId:node.settingsId,properties:node.properties||{},attributes:node.attributes||{}}})}
+  onSelect:function(node,chosen){vscode.postMessage({type:'select',reveal:chosen===true,node:{name:node.name,className:node.className,settingsId:node.settingsId,properties:node.properties||{},attributes:node.attributes||{}}})}
 });
+var shown=false;
 window.addEventListener('message',function(e){
   var m=e.data||{};
   if(m.type==='tree'){
-    storeBrowser.setTree(m.result);
+    storeBrowser.setTree(m.result,shown);
+    shown=true;
   }else if(m.type==='error'){
     storeBrowser.setError(m.message||'Could not read this file.');
   }

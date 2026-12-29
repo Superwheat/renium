@@ -16,6 +16,7 @@ const JOBS: &[(&str, &str)] = &[
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
     ("play --seed", "seed"),
+    ("play --saves", "datastore datastores"),
     ("play --device", "phone tablet mobile device run start test"),
     ("test --rejoin", "rejoin"),
     ("cs", "players"),
@@ -110,12 +111,13 @@ const JOBS: &[(&str, &str)] = &[
         "net",
         "simulate lag latency ping jitter slow bad internet network",
     ),
-    ("publish", "deploy release"),
+    ("publish", "publish deploy release"),
     ("as", "toolbox marketplace"),
     ("ai", "insert free model"),
     ("gm", "generate"),
     ("collab", "share friend teammate together work"),
     ("upd", "upgrade"),
+    ("upd auto", "automatic updates"),
     ("cfg", "settings"),
     ("docs", "guide manual api documentation"),
     ("report", "feedback"),
@@ -149,7 +151,7 @@ pub(crate) const ONLINE: &[(&str, &str, &str)] = &[
     (
         "oc universe migrate",
         "Restart the live servers that run an older version",
-        "servers outdated",
+        "restart outdated",
     ),
     (
         "oc universe message",
@@ -187,9 +189,14 @@ pub(crate) const ONLINE: &[(&str, &str, &str)] = &[
         "download",
     ),
     (
+        "oc place update",
+        "Change the name, description or player limit of a place; the start place's name and text are the game's",
+        "description title",
+    ),
+    (
         "oc place history",
-        "Versions of the live place, with author and time",
-        "published older",
+        "Published versions of the live place, with author and time",
+        "older",
     ),
     ("oc pass create", "Make a game pass", "pass gamepass"),
     ("oc product create", "Make a developer product", "product"),
@@ -264,7 +271,7 @@ const PLAIN: &str = "something a an the all my of in into to from for on at with
     changes changing image images";
 
 /// Words for a job that Roblox's documentation has pages on as well.
-const SHARED: &str = "start end run history property attribute click tap press button drag key \
+const SHARED: &str = "automatic updates start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
     pass product move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon";
@@ -345,7 +352,10 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
             found.clear();
         }
         if rank.1 > 0 || job.len() > 1 && name == line && count(&job, &part) > 0 {
-            found.push(line.to_string());
+            // The command that goes by the very word stands first.
+            let called = name == line && names.iter().any(|name| job.contains(name));
+            let at = if called { 0 } else { found.len() };
+            found.insert(at, line.to_string());
         }
         named |= job.iter().any(|word| *word == line && word.len() <= 3);
         ours |= job
@@ -408,7 +418,8 @@ pub(crate) fn about(parent: &Command, line: &str) -> String {
         Some(option) => (Some(parent), Some(option)),
         None => {
             let mut parts = line.split(" -");
-            let command = parts.next().and_then(|name| parent.find_subcommand(name));
+            let mut names = parts.next().unwrap_or_default().split(' ');
+            let command = names.try_fold(parent, |parent, name| parent.find_subcommand(name));
             (command, parts.next())
         }
     };
@@ -476,5 +487,36 @@ pub(crate) fn unknown(path: &[String]) -> anyhow::Error {
         (_, None) => {
             anyhow::anyhow!("Unknown command '{name}'. `{listing} --help` lists the commands")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn silent(command: &Command, line: &str, found: &mut Vec<String>) {
+        if command.get_about().is_none() {
+            found.push(line.to_owned());
+        }
+        for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+            let choices = arg.get_action().takes_values() && !arg.get_possible_values().is_empty();
+            if arg.get_help().is_none() && !choices {
+                found.push(format!("{line}: {}", arg.get_id()));
+            }
+        }
+        for below in command.get_subcommands().filter(|one| !one.is_hide_set()) {
+            silent(below, &format!("{line} {}", below.get_name()), found);
+        }
+    }
+
+    #[test]
+    fn the_help_says_what_every_command_and_option_does() {
+        let mut found = Vec::new();
+        for command in crate::cli::command().get_subcommands() {
+            if !command.is_hide_set() {
+                silent(command, command.get_name(), &mut found);
+            }
+        }
+        assert!(found.is_empty(), "without a word: {}", found.join("\n"));
     }
 }

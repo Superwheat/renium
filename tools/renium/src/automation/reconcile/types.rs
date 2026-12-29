@@ -1016,6 +1016,18 @@ impl LastSync {
         self.files().filter(|_| !self.sent)?.kept(path)
     }
 
+    /// The instances of the store of `service` as it had them, where that is
+    /// not `store`.
+    pub(crate) fn store_beside(
+        &self,
+        service: &str,
+        store: &[u8],
+    ) -> Option<Arc<SettingsBytecode>> {
+        let (_, held) = self.files()?.store_of(service)?;
+        let is_other = &held[..] != store;
+        is_other.then(|| SettingsBytecode::held_structure(&held).ok())?
+    }
+
     /// What the place file holds of `service` itself, where it was saved
     /// after the sync.
     pub(crate) fn saved_root(&self, service: &str) -> Option<Map<String, Value>> {

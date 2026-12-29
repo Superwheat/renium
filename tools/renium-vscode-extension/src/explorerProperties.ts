@@ -1176,9 +1176,9 @@ export function verdeTypeForValue(value: unknown, dataType?: string): string {
       break;
   }
   const record = recordValue(value);
-  const typeName = record?._type;
+  const typeName = record?._type ?? sequenceKind(record);
   if (typeof typeName === "string") {
-    return typeName === "EnumItem" ? dataType ?? "string" : typeName;
+    return typeName === "EnumItem" ? dataType ?? `Enum.${String(record?.enumType ?? "").replace(/^Enum\./, "")}` : typeName;
   }
   if (typeof value === "boolean") {
     return "boolean";
@@ -1190,7 +1190,7 @@ export function verdeTypeForValue(value: unknown, dataType?: string): string {
 }
 
 function color3ToVerde(value: unknown): { R: number; G: number; B: number } {
-  const record = recordValue(value);
+  const record = Array.isArray(value) ? { r: value[0], g: value[1], b: value[2] } : recordValue(value);
   return {
     R: pascalNumberMember(record, "r", "R"),
     G: pascalNumberMember(record, "g", "G"),
@@ -1425,8 +1425,14 @@ function cframeToVerde(value: unknown): { Position: { X: number; Y: number; Z: n
   };
 }
 
+/** The store keeps a sequence attribute as `{ NumberSequence: { keypoints } }`. */
+function sequenceKind(record: Record<string, unknown> | undefined): string | undefined {
+  return ["NumberSequence", "ColorSequence"].find((kind) => recordValue(record?.[kind]));
+}
+
 function sequenceToVerde(value: unknown, valueKind: "number" | "color"): { Keypoints: unknown[] } {
-  const record = recordValue(value);
+  const outer = recordValue(value);
+  const record = recordValue(outer?.[sequenceKind(outer) ?? ""]) ?? outer;
   const keypoints = Array.isArray(record?.keypoints) ? record.keypoints : Array.isArray(record?.Keypoints) ? record.Keypoints : [];
   return {
     Keypoints: keypoints.map((raw) => {

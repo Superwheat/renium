@@ -28,14 +28,23 @@ enum PerformanceCommand {
     #[command(name = "cal", alias = "calibrate", about = "Calibrate this computer")]
     Calibrate,
     #[command(name = "use", about = "Apply a profile to connected Studio processes")]
-    Use { name: String },
+    Use {
+        #[arg(help = "Profile, as `rbx pf ls` names it")]
+        name: String,
+    },
     #[command(name = "show", alias = "status", about = "Show applied constraints")]
     Show,
     #[command(name = "off", about = "Remove every performance constraint")]
     Off,
     #[command(name = "adv", alias = "advanced", about = "Apply exact constraints")]
     Advanced {
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "KEY=VALUE",
+            help = "cpu, cores, headroom, mem and prio; save=NAME keeps them as a profile"
+        )]
         values: Vec<String>,
     },
 }

@@ -1821,7 +1821,16 @@ impl ExportProjectStage {
         {
             lost.clear();
         }
-        let mut merges = !conflicts.is_empty() || !lost.is_empty();
+        // Beside a store that stays, Studio's text is no file of its own where
+        // the script goes by the other form of it.
+        let edits_other_form = || {
+            let forms = scripts_in_another_form(current.keys(), current, staged, &naming);
+            kept.iter().any(|path| is_store_path(path))
+                && forms.iter().any(|(local, studio)| {
+                    publish_digest(current.get(local)) != publish_digest(staged.get(studio))
+                })
+        };
+        let mut merges = !conflicts.is_empty() || !lost.is_empty() || edits_other_form();
         let mut moved = Vec::new();
         if !merges {
             moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
@@ -2517,8 +2526,8 @@ fn instance_key(folder: &Path, name: &str) -> (String, String) {
     (folder.to_string_lossy().to_lowercase(), name.to_lowercase())
 }
 
-fn scripts_in_another_form(
-    unsynced: &[PathBuf],
+fn scripts_in_another_form<'a>(
+    unsynced: impl IntoIterator<Item = &'a PathBuf>,
     current: &PathMap<PublishEntryState>,
     staged: &PathMap<PublishEntryState>,
     naming: &config::ProjectScriptNaming,
@@ -2530,8 +2539,10 @@ fn scripts_in_another_form(
         })
         .filter_map(|(path, _)| Some((script_instance(path, naming)?, path)))
         .collect::<HashMap<_, _>>();
-    unsynced
-        .iter()
+    if studio_scripts.is_empty() {
+        return Vec::new();
+    }
+    (unsynced.into_iter())
         .filter(|path| !staged.contains_key(*path))
         .filter_map(|path| {
             let studio = studio_scripts.get(&script_instance(path, naming)?)?;
@@ -5918,6 +5929,69 @@ mod publication_tests {
         let files = files.unwrap();
         let told = [&built, Path::new(SOURCE)].map(|path| files.contains_key(path));
         assert_eq!(told, [true, false]);
+    }
+
+    /// Studio's copy of a nested project is its files', wherever an import puts
+    /// the script that stands for its folder.
+    #[test]
+    fn a_nested_project_comes_back_as_it_is() -> Result<()> {
+        let root = crate::tests::support::temp_dir("nested-project-back");
+        let write = |path: &str, text: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write(
+            "default.project.json",
+            r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        );
+        write("src/shared/A.luau", "return 1");
+        write(
+            "src/shared/lib/default.project.json",
+            r#"{"name":"lib","tree":{"$path":"src"}}"#,
+        );
+        write("src/shared/lib/src/init.luau", "return 2");
+        let services = ["ReplicatedStorage".to_string()];
+        let script = Path::new("src/shared/lib/src/init.luau");
+        let mut wrong = Vec::new();
+        for imported in [None, Some("lib.luau"), Some("lib/init.luau")] {
+            let mut stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+            stage.last_sync = Some(SyncedFiles::default());
+            let folder = stage.import_project_root.join("ReplicatedStorage/Shared");
+            if let Some(imported) = imported {
+                fs::remove_dir_all(folder.join("lib"))?;
+                let at = folder.join(imported);
+                fs::create_dir_all(at.parent().unwrap())?;
+                fs::write(at, "return 3")?;
+                // Studio's rows have ids of their own.
+                let store = stage.import_project_root.join("ReplicatedStorage");
+                let store = crate::system::files::service_settings_path(&store);
+                let mut rows = SettingsBytecode::read_file(&store)?;
+                for (index, row) in rows.instances.iter_mut().enumerate() {
+                    row.settings_id = format!("studio-{index}");
+                }
+                rows.write_file(&store)?;
+            }
+            stage.finish_projection(false)?;
+            let held = fs::read_to_string(stage.project_root.join(script)).ok();
+            let wanted = if imported.is_some() {
+                "return 3"
+            } else {
+                "return 2"
+            };
+            if held.as_deref() != Some(wanted) {
+                wrong.push((
+                    imported,
+                    held,
+                    crate::project::config::lent::scripts_of_rows(
+                        &stage.import_project_root.join("ReplicatedStorage"),
+                    ),
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     impl Fixture {

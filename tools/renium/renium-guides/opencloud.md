@@ -14,6 +14,7 @@
 rbx oc --help                                # the categories
 rbx oc CATEGORY --help                       # its actions, their values and filters
 rbx oc universe                              # name, playing, visits, votes
+rbx oc place update --field "description=New text"   # also displayName and serverSize; the start place's name and text are the game's
 rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 ```
 
@@ -21,7 +22,7 @@ rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 - `--field a.b=value` sets JSON fields, `-q NAME=VALUE` query parameters, `--form` and `--file` form fields. USER is an ID or a username.
 - Lists take `-l N`, `--pages N`, `--all`, `--filter EXPRESSION` and `--cursor TOKEN`; `"more": true` means there is more.
 - Over Roblox's rate limit (30 analytics queries a minute) a call waits as long as Roblox says, up to a minute at a time, and goes on by itself. Do not add pauses or repeat it.
-- `--wait` waits for an operation that runs on. `rbx oc request METHOD PATH` calls an endpoint without a command of its own, with a large body from stdin.
+- `--wait` waits for an operation that runs on. `rbx oc request METHOD PATH` calls an endpoint without a command of its own, with a large body from stdin; `rbx oc batch --json FILE` sends several in one go, and its `--help` shows the file.
 
 ## Find and download a game
 
