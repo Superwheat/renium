@@ -1,439 +1,614 @@
--- What the camera sees, by what drawing it takes. Models and looks are hidden on
--- this client, halves of them first: the draw calls and triangles that a picture
--- lacks then lead to the ones that matter. These and every kind of effect are
--- then hidden one by one, again and again, while a recording runs, in which a
--- label names what each frame is without. Nothing of it replicates.
+-- What each thing on this client takes of a frame, by what the frames are
+-- shorter without it. One thing after the other is hidden for some frames, which
+-- are compared with those right before and after, when all is there: so no
+-- recording is needed, whose own work would count. Between two answers all is as
+-- the game has it, and nothing of it replicates.
 local Lighting = game:GetService("Lighting")
-local Stats = game:GetService("Stats")
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local SETTLE, FRAMES, TURNS, SMALL, LARGE = 4, 5, 4, 0.02, 0.25
+local Stats = game:GetService("Stats")
+-- A change is drawn in the second or third frame, and the engine puts parts that
+-- changed together again: of many it does so many a frame.
+local SETTLE, SETTLED_A_FRAME, FRAMES, SHORT, ALONE = 4, 500, 8, 2, 40
 -- Without a graphics card nothing is timed, and a frame can take a second.
-local SHADED, LOTS, SEARCH_SECONDS, LONGEST = 8, 16, 15, 110
 if not TIMED then
-	SHADED, LOTS, SEARCH_SECONDS = 4, 4, 60
+	FRAMES, SHORT, ALONE = 1, 1, 4
 end
--- What these made stays in view after they are off: until Clear, or for so many
--- seconds where there is none.
-local LASTING, LONGEST_FILL = { ParticleEmitter = 0, Trail = 0, Sparkles = 2.5, Fire = 4, Smoke = 6 }, 5
-local EFFECTS = { ParticleEmitter = "particles", Fire = "particles", Smoke = "particles", Sparkles = "particles",
-	Beam = "beams and trails", Trail = "beams and trails", PointLight = "lights", SpotLight = "lights",
-	SurfaceLight = "lights", BillboardGui = "guis in the world", SurfaceGui = "guis in the world",
+-- What hides a thing at once and brings it back at once. Particles that are only
+-- faded or switched off are drawn on, and those of the old effects can only be
+-- switched off, so they are waited for.
+local EVERYTHING = "BasePart, Decal, ParticleEmitter, Beam, Trail, Fire, Smoke, Sparkles, Light, LayerCollector, Highlight, Clouds, PostEffect"
+local FADED = { ParticleEmitter = "Size", Trail = "WidthScale" }
+local SLOW, FADES = { Fire = true, Smoke = true, Sparkles = true }, 150
+local KINDS = { Decal = "decals and textures", Texture = "decals and textures", ParticleEmitter = "particles", Fire = "particles",
+	Smoke = "particles", Sparkles = "particles", Beam = "beams and trails", Trail = "beams and trails", PointLight = "lights",
+	SpotLight = "lights", SurfaceLight = "lights", BillboardGui = "guis in the world", SurfaceGui = "guis in the world",
 	Highlight = "highlights", ScreenGui = "guis on the screen", Clouds = "clouds" }
 
-local camera = workspace.CurrentCamera
-local started, still, moved = os.clock(), camera.CFrame.Position, 0
-local before = {}
--- Lasting effects are off while the rest is looked at, each with its own cost.
-local off, fill = {}, 0
-local drawn, beats = 0, 0
-local beat = RunService.Heartbeat:Connect(function()
-	beats += 1
-end)
+-- Everything that can be measured, by its number.
+local nodes = {}
+local hidden = {}
+local camera, moved = workspace.CurrentCamera, 0
+local view = camera.CFrame
 
-local function wait(frames)
-	for _ = 1, frames do
-		RunService.PreRender:Wait()
-	end
-	drawn += frames
-	if os.clock() - started > LONGEST then
-		error(`this view takes more than {LONGEST} s to go through at its frame rate; look at less of it`, 0)
-	end
-	moved = math.max(moved, (camera.CFrame.Position - still).Magnitude)
+-- When the scripts of a frame begin, and what its simulation and scripts took.
+-- Between them the frame waits for the display.
+local began, stepped, worked = 0, 0, 0
+local function frame()
+	RunService.PreRender:Wait()
+	stepped = os.clock() - began
+	moved = math.max(moved, (camera.CFrame.Position - view.Position).Magnitude)
 end
-
-local function waitFor(seconds)
-	local from = os.clock()
-	while os.clock() - from < seconds do
-		wait(1)
+local function frames(count)
+	for _ = 1, count do
+		frame()
 	end
 end
 
-local function count()
-	wait(1)
-	return { Stats.SceneDrawcallCount + Stats.UI2DDrawcallCount + Stats.UI3DDrawcallCount,
-		Stats.SceneTriangleCount + Stats.UI2DTriangleCount + Stats.UI3DTriangleCount }
+local COUNTERS = { "SceneDrawcallCount", "UI2DDrawcallCount", "UI3DDrawcallCount", "SceneTriangleCount", "UI2DTriangleCount", "UI3DTriangleCount", "ShadowsDrawcallCount" }
+local function middle(values)
+	table.sort(values)
+	return (values[(#values + 1) // 2] + values[#values // 2 + 1]) / 2
 end
-
--- A change is drawn in the second or third frame, and Studio takes more calls at
--- first for many parts that changed: a count is right once it stands still.
-local function read()
-	wait(1)
-	local last, now = nil, count()
-	for _ = 1, 8 do
-		last, now = now, count()
-		if math.abs(now[1] - last[1]) <= now[1] * 0.02 + 1 and math.abs(now[2] - last[2]) <= now[2] * 0.02 then
-			break
-		end
+-- What a frame takes and draws now.
+local function look(count)
+	local cpu, gpu, draws, triangles, shadows = {}, {}, {}, {}, 0
+	for index = 1, count do
+		frame()
+		cpu[index], gpu[index] = (Stats.RenderCPUFrameTime + stepped + worked) * 1000, Stats.RenderGPUFrameTime * 1000
+		draws[index] = Stats.SceneDrawcallCount + Stats.UI2DDrawcallCount + Stats.UI3DDrawcallCount
+		triangles[index] = Stats.SceneTriangleCount + Stats.UI2DTriangleCount + Stats.UI3DTriangleCount
+		-- Each frame draws the shadows of only some lights anew.
+		shadows += Stats.ShadowsDrawcallCount / count
 	end
-	return now
+	return { middle(cpu), middle(gpu), middle(draws), middle(triangles), shadows }
 end
 
--- Each frame draws the shadows of only some lights anew.
-local function shadows()
-	local counts = { 0, 0 }
-	wait(SETTLE)
-	for _ = 1, SHADED do
-		wait(1)
-		counts[1] += Stats.ShadowsDrawcallCount / SHADED
-		counts[2] += Stats.ShadowsTriangleCount / SHADED
-	end
-	return counts
-end
-
-local function putOut(effect)
-	effect.Enabled = false
-	if LASTING[effect.ClassName] == 0 then
-		effect:Clear()
-	end
-end
-
-local function hide(groups)
-	for _, group in ipairs(groups) do
-		for _, thing in group.things do
-			if off[thing[1]] then
-				putOut(thing[1])
-			else
-				before[thing] = thing[1][thing[2]]
-				thing[1][thing[2]] = thing[3]
+-- How many things it hid, or as many as their old effects take to fade.
+local function hide(numbers)
+	local count = 0
+	for _, number in numbers do
+		for _, thing in nodes[number].things do
+			local instance, property = thing[1], thing[2]
+			if hidden[thing] == nil and instance[property] ~= thing[3] then
+				hidden[thing] = instance[property]
+				instance[property] = thing[3]
+				count = if SLOW[instance.ClassName] then math.max(count, FADES * SETTLED_A_FRAME) else count + 1
 			end
 		end
 	end
+	return count
 end
-
 -- What the game sets while a thing is hidden stays.
-local function show()
-	for thing, value in before do
-		if thing[1][thing[2]] == thing[3] then
+local function bring(things)
+	for _, thing in things do
+		local value = hidden[thing]
+		if value ~= nil and thing[1][thing[2]] == thing[3] then
 			thing[1][thing[2]] = value
 		end
+		hidden[thing] = nil
 	end
-	table.clear(before)
+end
+local function show()
+	local things = {}
+	for thing in hidden do
+		things[#things + 1] = thing
+	end
+	bring(things)
+end
+local function settle(count)
+	frames(math.min(SETTLE + count // SETTLED_A_FRAME, FADES))
 end
 
-local function relight(slowToo)
-	for effect in off do
-		if slowToo or LASTING[effect.ClassName] == 0 then
-			effect.Enabled = true
+-- What hides an instance and all in it. A gui is hidden as a whole.
+local function add(things, instance)
+	if instance:IsA("GuiObject") then
+		if instance.Visible then
+			things[#things + 1] = { instance, "Visible", false }
+		end
+	elseif instance:IsA("BasePart") then
+		if not instance:IsA("Terrain") and instance.Transparency < 1 and instance.LocalTransparencyModifier < 1 then
+			things[#things + 1] = { instance, "LocalTransparencyModifier", 1 }
+		end
+	elseif instance:IsA("Decal") then
+		if instance.Transparency < 1 and instance.LocalTransparencyModifier < 1 then
+			things[#things + 1] = { instance, "LocalTransparencyModifier", 1 }
+		end
+	elseif KINDS[instance.ClassName] or instance:IsA("PostEffect") then
+		if instance.Enabled then
+			local size = FADED[instance.ClassName]
+			things[#things + 1] = if size then { instance, size, NumberSequence.new(0) } else { instance, "Enabled", false }
 		end
 	end
 end
-
-local whole, baseline, reads = nil, nil, 0
-local searchUntil = 0
-
-local function less(from, now)
-	return { math.max(from[1] - now[1], 0), math.max(from[2] - now[2], 0) }
+local function thingsIn(instance)
+	local things = {}
+	add(things, instance)
+	if not instance:IsA("GuiBase2d") then
+		for _, inner in instance:QueryDescendants(EVERYTHING) do
+			add(things, inner)
+		end
+	end
+	return things
 end
 
-local function costOf(groups)
-	if reads % 8 == 0 then
-		baseline = read()
-	end
-	reads += 1
-	hide(groups)
-	local cost = less(baseline, read())
-	show()
-	for _, group in ipairs(groups) do
-		for _, thing in group.things do
-			local own = off[thing[1]]
-			if own then
-				cost[1] += own[1]
-				cost[2] += own[2]
+local function put(name, instance, things)
+	local node = { name = name, instances = { instance }, things = things }
+	nodes[#nodes + 1] = node
+	node.number = #nodes
+	return node
+end
+
+-- Siblings of one name are one thing, and so are loose parts whose names only
+-- count on.
+local function childrenOf(node)
+	local byName, found = {}, {}
+	for _, instance in node.instances do
+		for _, child in instance:GetChildren() do
+			local things = thingsIn(child)
+			if #things == 0 then
+				continue
+			end
+			local key = if child:IsA("BasePart") then `{string.gsub(child.Name, "%d+$", "")}*` else child.Name
+			local known = byName[key]
+			if known then
+				table.move(things, 1, #things, #known.things + 1, known.things)
+				known.instances[#known.instances + 1] = child
+				known.name = if known.last == child.Name then known.name else `{node.name}.{key}`
+			else
+				known = put(`{node.name}.{child.Name}`, child, things)
+				known.last = child.Name
+				byName[key] = known
+				found[#found + 1] = known
 			end
 		end
 	end
-	return cost
-end
-
-local function shareOf(cost)
-	return math.max(cost[1] / math.max(whole[1], 1), cost[2] / math.max(whole[2], 1))
-end
-
-local function find(groups, found, cost, guessed)
-	if #groups == 0 then
-		return
+	if #found == 1 and #found[1].things == #node.things then
+		return childrenOf(found[1])
 	end
-	cost = cost or costOf(groups)
-	local small = shareOf(cost) < SMALL
-	if small or os.clock() > searchUntil then
-		found.small += #groups
-		found.late = found.late or not small
-		for index, value in cost do
-			found.rest[index] += value
-		end
-	elseif #groups == 1 then
-		groups[1].cost = if guessed then costOf(groups) else cost
-		table.insert(found.groups, groups[1])
-	else
-		local middle = #groups // 2
-		local first = table.move(groups, 1, middle, 1, {})
-		local firstCost = costOf(first)
-		find(first, found, firstCost)
-		find(table.move(groups, middle + 1, #groups, 1, {}), found, less(cost, firstCost), true)
-	end
+	return found
 end
 
-local function put(groups, name, thing, source)
-	local group = groups[name]
-	if not group then
-		group = { name = name, things = {}, source = source }
-		groups[name] = group
-		groups[#groups + 1] = group
-	end
-	group.things[#group.things + 1] = thing
-end
-
-local function visit(root, each)
-	local all = root:QueryDescendants("Instance")
-	all[#all + 1] = root
-	for _, instance in all do
-		if instance:IsA("BasePart") and not instance:IsA("Terrain") then
-			if instance.Transparency < 1 and instance.LocalTransparencyModifier < 1 then
-				each(instance, { instance, "LocalTransparencyModifier", 1 })
-			end
-		elseif (EFFECTS[instance.ClassName] or instance:IsA("PostEffect")) and (instance.Enabled or off[instance]) then
-			each(instance, { instance, "Enabled", false })
+-- Whether a thing only holds others: it is looked at one by one, however little
+-- it takes. What else has parts of its own is so where it takes much.
+local function holds(node)
+	for _, instance in node.instances do
+		if instance:FindFirstChildOfClass("Humanoid") then
+			return false
+		elseif not instance:IsA("BasePart") and not instance:IsA("GuiBase2d")
+			and (not instance:IsA("Model") or instance:FindFirstChildOfClass("Model") or instance:FindFirstChildOfClass("Folder")) then
+			return true
 		end
 	end
+	return false
 end
-
--- Puts the lasting effects out in small lots, which counts what each one costs.
--- Those that take seconds to go share the cost of their kind.
-local function putOutLasting()
-	local classes = {}
-	visit(workspace, function(effect)
-		if LASTING[effect.ClassName] then
-			put(classes, effect.ClassName, effect)
-		end
-	end)
-	for _, class in ipairs(classes) do
-		local size = math.ceil(#class.things / if LASTING[class.name] == 0 then LOTS else 1)
-		for first = 1, #class.things, size do
-			local lot, cost = table.move(class.things, first, math.min(first + size - 1, #class.things), 1, {}), nil
-			for _, effect in lot do
-				off[effect] = { 0, 0 }
-				putOut(effect)
-				if LASTING[class.name] == 0 then
-					fill = math.clamp(if class.name == "Trail" then effect.Lifetime else effect.Lifetime.Max, fill, LONGEST_FILL)
-				end
-			end
-			waitFor(LASTING[class.name])
-			local now = read()
-			cost, baseline = less(baseline, now), now
-			for _, effect in lot do
-				off[effect] = { cost[1] / #lot, cost[2] / #lot }
-			end
-		end
+local function told(list)
+	local lines = {}
+	for index, node in list do
+		lines[index] = { number = node.number, name = node.name, things = #node.things, holds = holds(node) }
 	end
+	return lines
 end
 
-local function look(part)
+local function lookOf(part)
 	local surface = part:FindFirstChildOfClass("SurfaceAppearance")
 	local mesh = if part:IsA("MeshPart") then part.MeshId elseif part:IsA("Part") then part.Shape.Name else part.ClassName
 	local texture = if surface then surface.ColorMapContent.Uri or "" elseif part:IsA("MeshPart") then part.TextureID else ""
 	return `{mesh} {part.Material.Name}{if texture == "" then "" else " " .. texture}`
 end
 
-local function results()
-	return { groups = {}, small = 0, rest = { 0, 0 } }
-end
-
--- A model that takes much of the frame says little: its children take its place,
--- unless they all have one name.
-local models = results()
-local function split(root, own)
-	local groups, found = {}, results()
-	for _, child in root:GetChildren() do
-		visit(child, function(_, thing)
-			put(groups, child:GetFullName(), thing, child)
-		end)
-	end
-	if own and (#groups < 2 or os.clock() > searchUntil) then
-		table.insert(models.groups, own)
-		return
-	end
-	find(groups, found)
-	models.small += found.small
-	models.late = models.late or found.late
-	for index, value in found.rest do
-		models.rest[index] += value
-	end
-	for _, group in found.groups do
-		if shareOf(group.cost) > LARGE and not group.source:FindFirstChildOfClass("Humanoid") then
-			split(group.source, group)
-		else
-			table.insert(models.groups, group)
-		end
-	end
-end
-
-local function byShare(groups)
-	table.sort(groups, function(a, b)
-		return shareOf(a.cost) > shareOf(b.cost)
-	end)
-end
-
-local function label(view)
-	for _ = 1, FRAMES do
-		wait(1)
-		debug.profilebegin(`renium:{view}`)
-		debug.profileend()
-	end
-end
-
--- Particles and trails take their lifetime to come back. So the kinds with such
--- effects have one turn and the others the next, each after a look at what is left.
-local function takeTurns(kinds, others)
-	local steady, lasting, views = {}, { {}, {} }, 0
-	for side, groups in { kinds, others } do
-		for _, group in groups do
-			views += 1
-			group.view = views
-			local turns = steady
-			for _, thing in group.things do
-				turns = if off[thing[1]] then lasting[side] else turns
-			end
-			table.insert(turns, group)
-		end
-	end
-	local function without(group)
-		hide({ group })
-		wait(SETTLE)
-		label(group.view)
-		show()
-	end
-	local begun, turn = os.clock(), 0
-	-- No time counts in a window whose frames Studio leaves out.
-	while TIMED and drawn >= beats * 0.75 and (turn < TURNS or os.clock() - begun < SECONDS) do
-		turn += 1
-		relight(false)
-		waitFor(fill)
-		wait(SETTLE)
-		label(0)
-		for index = 1, #steady do
-			-- Backwards every second turn, so what grows meanwhile evens out.
-			without(steady[if turn % 2 == 0 then #steady + 1 - index else index])
-		end
-		for _, group in lasting[turn % 2 + 1] do
-			wait(SETTLE)
-			label(0)
-			without(group)
-		end
-	end
-end
-
-local function counted(cost)
-	return `{math.round(cost[1])} draw calls, {math.round(cost[2])} triangles`
-end
-
-local function listed(found)
-	byShare(found.groups)
-	local lines = {}
-	for index, group in found.groups do
-		if index <= TOP then
-			local untimed = ""
-			for _, thing in group.things do
-				untimed = if TIMED and (LASTING[thing[1].ClassName] or 0) > 0 then "; Fire, Smoke and Sparkles are not timed" else untimed
-			end
-			lines[index] = { name = group.name, view = (group.same or group).view, cost = `{counted(group.cost)} ({#group.things} things{untimed})` }
-		end
-	end
-	if found.small > 0 then
-		local which = if found.late then "more, for which the time was too short," else "smaller ones"
-		table.insert(lines, { name = `{found.small} {which} together`, cost = counted(found.rest) })
-	end
-	return lines
-end
-
-local function measure()
-	whole = read()
-	baseline = whole
-	local shaded = shadows()
-	local everything, kinds, looks = { things = {} }, results(), results()
-	local byKind, byLook = {}, {}
-	local function sort(instance, thing)
-		table.insert(everything.things, thing)
-		if instance:IsA("PostEffect") then
-			put(byKind, instance:GetFullName(), thing)
-		elseif not instance:IsA("BasePart") then
-			put(byKind, EFFECTS[instance.ClassName], thing)
-		else
-			put(byLook, look(instance), thing)
-			if instance.Transparency > 0 then
-				put(byKind, "transparent parts", thing)
-			end
-		end
-	end
-	local roots = { workspace, game:GetService("Players").LocalPlayer.PlayerGui }
-	for _, root in roots do
-		visit(root, sort)
-	end
-	visit(Lighting, sort)
-	if Lighting.GlobalShadows then
-		put(byKind, "shadows", { Lighting, "GlobalShadows", false })
-	end
-	for _, group in ipairs(byKind) do
-		if group.name == "lights" or group.name == "shadows" then
-			hide({ group })
-			group.cost = less(shaded, shadows())
-			show()
-		end
-	end
-	-- No count below has shadows in it, and without them a frame is drawn sooner.
-	if not TIMED then
-		Lighting.GlobalShadows = false
-		for _, light in if byKind.lights then byKind.lights.things else {} do
-			off[light[1]] = { 0, 0 }
-			putOut(light[1])
-		end
-	end
-	putOutLasting()
-	for index, group in ipairs(byKind) do
-		group.cost = group.cost or costOf({ group })
-		kinds.groups[index] = group
-	end
-	local left = started + SEARCH_SECONDS - os.clock()
-	searchUntil = os.clock() + left / 2
-	for _, root in roots do
-		split(root)
-	end
-	searchUntil = started + SEARCH_SECONDS
-	find(byLook, looks)
-	-- One model can be all there is of a look: the same things are timed once.
-	local others, known = {}, {}
-	for _, found in { kinds, models, looks } do
-		for _, group in found.groups do
-			local first = group.things[1][1]
-			if known[first] and #known[first].things == #group.things then
-				group.same = known[first]
-			else
-				known[first] = group
-				if found ~= kinds then
-					table.insert(others, group)
+local function find(path)
+	local at = game
+	for index, name in path.names do
+		local left, found = path.numbers[index] or 1, nil
+		for _, child in at:GetChildren() do
+			if child.Name == name or at == game and child.ClassName == name then
+				left -= 1
+				if left == 0 then
+					found = child
+					break
 				end
 			end
 		end
+		if not found and name == "PlayerGui" then
+			found = Players.LocalPlayer.PlayerGui
+		end
+		assert(found, `{path.text} is not on this client: {at:GetFullName()} has no {name}{if path.numbers[index] then `[{path.numbers[index]}]` else ""}`)
+		at = found
 	end
-	byShare(others)
-	reads = 0
-	local rest = costOf({ everything })
-	takeTurns(kinds.groups, table.move(others, 1, math.min(#others, TOP // 2 + 1), 1, {}))
-	return {
-		view = `{counted(whole)}; of these terrain, sky and Studio itself {counted(less(whole, rest))}. Shadows take {counted(shaded)} more`,
-		models = listed(models),
-		looks = listed(looks),
-		kinds = listed(kinds),
-		moved = if moved > 0.1 then `The camera moved {math.round(moved * 10) / 10} studs meanwhile, so the frames do not show one view; let the game hold it still` else nil,
-	}
+	return at
 end
 
-local cameraType, sun = camera.CameraType, Lighting.GlobalShadows
-camera.CameraType = Enum.CameraType.Scriptable
-local ok, result = pcall(measure)
-beat:Disconnect()
-show()
-relight(true)
-Lighting.GlobalShadows = sun
-camera.CameraType = cameraType
-assert(ok, result)
-return result
+local scene = {}
+
+-- What can be measured: the things of the paths, or all there is, with what the
+-- frames take as the game runs by itself.
+function scene.list(paths)
+	local things, looks, kinds = {}, {}, {}
+	for _, path in paths do
+		local instance = find(path)
+		local inside = thingsIn(instance)
+		assert(#inside > 0, `{path.text} shows nothing on this client`)
+		things[#things + 1] = put(path.text, instance, inside)
+	end
+	if #paths == 0 then
+		local byKind, byLook = {}, {}
+		local function sort(list, name, instance, thing)
+			local known = list[name]
+			if known then
+				table.insert(known.things, thing)
+			else
+				list[name] = put(name, instance, { thing })
+			end
+		end
+		for _, root in { workspace, Players.LocalPlayer.PlayerGui, Lighting } do
+			local inside = thingsIn(root)
+			if #inside > 0 and root ~= Lighting then
+				things[#things + 1] = put(root.Name, root, inside)
+			end
+			for _, thing in inside do
+				local instance = thing[1]
+				if not instance:IsA("BasePart") then
+					sort(byKind, KINDS[instance.ClassName] or instance:GetFullName(), instance, thing)
+					continue
+				end
+				sort(byLook, lookOf(instance), instance, thing)
+				if instance.Transparency > 0 then
+					sort(byKind, "transparent parts", instance, thing)
+				end
+			end
+		end
+		if Lighting.GlobalShadows then
+			sort(byKind, "shadows of the sun", Lighting, { Lighting, "GlobalShadows", false })
+		end
+		for _, lights in { byKind.lights } do
+			for _, thing in lights.things do
+				if thing[1].Shadows then
+					sort(byKind, "shadows of lights", thing[1], { thing[1], "Shadows", false })
+				end
+			end
+		end
+		for list, into in { [byLook] = looks, [byKind] = kinds } do
+			for _, node in list do
+				into[#into + 1] = node
+			end
+		end
+	end
+	settle(0)
+	return { things = told(things), looks = told(looks), kinds = told(kinds), now = look(ALONE) }
+end
+
+function scene.open(number)
+	return { things = told(childrenOf(nodes[number])) }
+end
+
+-- What a frame takes less without each of these.
+function scene.without(sets, short)
+	local count = if short then SHORT else FRAMES
+	local less, sums = {}, { 0, 0, 0, 0, 0 }
+	settle(0)
+	local from = look(count)
+	for index, set in sets do
+		local changed = hide(set)
+		settle(changed)
+		local without = look(count)
+		show()
+		settle(changed)
+		local to = look(count)
+		less[index] = {}
+		for what, value in without do
+			local whole = (from[what] + to[what]) / 2
+			less[index][what] = whole - value
+			sums[what] += whole / #sets
+		end
+		from = to
+	end
+	return { less = less, whole = sums, moved = moved }
+end
+
+-- What can make others cost more by changing.
+local CHANGING = { "BasePart", "Decal", "Light", "ParticleEmitter", "Beam", "Trail", "DataModelMesh", "SurfaceAppearance", "Bone",
+	"GuiBase2d", "UIBase", "PostEffect", "Atmosphere", "Clouds", "Sky", "Lighting" }
+-- What Studio tells beside the property that was set.
+local DERIVED = { Position = true, Orientation = true, Rotation = true, BrickColor = true, WorldCFrame = true, WorldPosition = true, WorldOrientation = true,
+	AssemblyCenterOfMass = true, CenterOfMass = true, AssemblyMass = true, Mass = true, ExtentsCFrame = true, ExtentsSize = true, ContentText = true,
+	TextBounds = true, TextFits = true, AbsolutePosition = true, AbsoluteSize = true, AbsoluteRotation = true, AbsoluteContentSize = true,
+	AbsoluteCanvasSize = true, AbsoluteWindowSize = true }
+-- A part that changes makes all lamps so near draw all their shadows anew, also
+-- one that nobody sees. Only parts of a Model with a Humanoid do not: the engine
+-- draws those by themselves.
+local REACHES = 130
+-- Lamps draw their shadows anew for some more frames after a change, and those of
+-- figures in every frame.
+local RESTS_AT_MOST, RESTED = 400, 15
+local changing, stills = {}, {}
+
+local function keepStill(model)
+	local humanoid = Instance.new("Humanoid")
+	humanoid.EvaluateStateMachine, humanoid.RequiresNeck, humanoid.BreakJointsOnDeath = false, false, false
+	humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	humanoid.Parent = model
+	stills[model] = humanoid
+end
+local function letGo(model)
+	if stills[model] then
+		stills[model]:Destroy()
+		stills[model] = nil
+	end
+end
+-- Whether the lamps draw a part by itself.
+local function isFigure(instance)
+	while instance and instance ~= workspace do
+		if instance:IsA("Model") and instance:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		instance = instance.Parent
+	end
+	return false
+end
+-- How many lamps these reach.
+local function lampsNear(things)
+	local count = 0
+	for _, light in workspace:QueryDescendants("Light") do
+		local at = light.Parent
+		local place = if at:IsA("Attachment") then at.WorldPosition elseif at:IsA("BasePart") then at.Position else nil
+		if not place or not light.Enabled or not light.Shadows then
+			continue
+		end
+		for _, thing in things do
+			if thing[1]:IsA("BasePart") and (thing[1].Position - place).Magnitude < REACHES then
+				count += 1
+				break
+			end
+		end
+	end
+	return count
+end
+
+-- The outermost thing around an instance that does more than hold others.
+local function around(instance)
+	local holders = {}
+	while instance and instance ~= workspace and instance ~= Lighting and not instance:IsA("PlayerGui") do
+		table.insert(holders, 1, instance)
+		instance = instance.Parent
+	end
+	if instance then
+		for index, holder in holders do
+			if index == #holders or not holds({ instances = { holder } }) then
+				return holder
+			end
+		end
+	end
+	return instance
+end
+local function keyOf(thing)
+	return if thing.Parent and thing.Parent ~= game then `{thing.Parent:GetFullName()}.{(string.gsub(thing.Name, "%d+$", ""))}` else thing.Name
+end
+
+-- What changes by itself, how often, and what a frame takes with all of it.
+function scene.changes(seconds)
+	local found, keys, wanted = {}, {}, {}
+	local function note(instance, what)
+		local key = keys[instance]
+		if not key then
+			local thing = around(instance)
+			if not thing then
+				return
+			end
+			key = keyOf(thing)
+			keys[instance] = key
+			local entry = found[key] or { things = {}, changes = {} }
+			found[key], entry.things[thing] = entry, true
+		end
+		local entry = found[key]
+		entry.changes[what] = (entry.changes[what] or 0) + 1
+		entry.wakes = entry.wakes or instance:IsA("BasePart") and not isFigure(instance)
+	end
+	local function matters(instance)
+		local known = wanted[instance.ClassName]
+		if known == nil then
+			known = false
+			for _, class in CHANGING do
+				known = known or instance:IsA(class)
+			end
+			wanted[instance.ClassName] = known
+		end
+		return known
+	end
+	local places, animators = {}, workspace:QueryDescendants("Animator")
+	for _, part in workspace:QueryDescendants("BasePart") do
+		if not part.Anchored then
+			places[part] = part.CFrame
+		end
+	end
+	local connections = {
+		game.ItemChanged:Connect(function(instance, property)
+			if typeof(instance) == "Instance" and not DERIVED[property]
+				and not (property == "CFrame" and places[instance]) and matters(instance) then
+				note(instance, property)
+			end
+		end),
+		game.DescendantAdded:Connect(function(instance)
+			if matters(instance) then
+				note(instance, "new")
+			end
+		end),
+	}
+	local started = os.clock()
+	repeat
+		frame()
+		-- What physics and animations move tells nobody.
+		for part, place in places do
+			local now = part.CFrame
+			if now ~= place then
+				places[part] = now
+				note(part, "CFrame")
+			end
+		end
+		for _, animator in animators do
+			if #animator:GetPlayingAnimationTracks() > 0 then
+				note(animator, "animation")
+			end
+		end
+	until os.clock() - started > seconds
+	for _, connection in connections do
+		connection:Disconnect()
+	end
+	local lasted, things, others = os.clock() - started, {}, {}
+	for key, entry in found do
+		local whats, inside, instances = {}, {}, {}
+		for what, times in entry.changes do
+			whats[#whats + 1] = { what, times }
+		end
+		table.sort(whats, function(a, b)
+			return a[2] > b[2]
+		end)
+		for index, what in whats do
+			whats[index] = `{what[1]} {math.ceil(what[2] / lasted)}`
+		end
+		local beside = `{table.concat(whats, ", ", 1, math.min(#whats, 3))} a second`
+		for thing in entry.things do
+			instances[#instances + 1] = thing
+			for _, one in if thing == workspace or thing == Lighting then {} else thingsIn(thing) do
+				inside[#inside + 1] = one
+			end
+		end
+		if #inside == 0 and not entry.changes.new then
+			others[#others + 1] = `{key}: {beside}`
+			continue
+		end
+		local node = put(if #instances == 1 then instances[1]:GetFullName() else key, instances[1], inside)
+		changing[key] = node
+		node.models = {}
+		if entry.wakes then
+			local lamps, loose = lampsNear(inside), false
+			for _, instance in instances do
+				if instance:IsA("Model") then
+					node.models[#node.models + 1] = instance
+				else
+					loose = true
+				end
+			end
+			if lamps > 0 then
+				beside ..= `; makes {lamps} lamps draw their shadows again{if loose then ", also in `still`, for it is in no Model of its own" else ""}`
+			end
+		end
+		things[#things + 1] = { number = node.number, name = node.name, things = math.max(#instances, 1), holds = false, beside = beside }
+	end
+	settle(0)
+	return { things = things, others = others, now = look(ALONE) }
+end
+
+local function rest()
+	local before = math.huge
+	for _ = 1, RESTS_AT_MOST // RESTED do
+		local drawn = 0
+		for _ = 1, RESTED do
+			frame()
+			drawn += Stats.ShadowsDrawcallCount / RESTED
+		end
+		if drawn >= before * 0.95 - 1 then
+			return
+		end
+		before = drawn
+	end
+end
+-- What a frame takes more when only each of these changes, and all else that
+-- changes is hidden.
+function scene.alone(sets)
+	local shown = {}
+	local connection = workspace.DescendantAdded:Connect(function(instance)
+		local thing = around(instance)
+		local node = thing and changing[keyOf(thing)]
+		if node then
+			local from = #node.things
+			add(node.things, instance)
+			local new = node.things[from + 1]
+			if new and not shown[node.number] then
+				hidden[new] = new[1][new[2]]
+				new[1][new[2]] = new[3]
+				if thing:IsA("Model") and not stills[thing] and not isFigure(thing) then
+					keepStill(thing)
+				end
+			end
+		end
+	end)
+	local all = {}
+	for _, node in changing do
+		all[#all + 1] = node.number
+		for _, model in node.models do
+			keepStill(model)
+		end
+	end
+	local more, sums = {}, { 0, 0, 0, 0, 0 }
+	local ok, problem = pcall(function()
+		settle(hide(all))
+		rest()
+		local from = look(ALONE)
+		for index, set in sets do
+			for _, number in set do
+				shown[number] = true
+				bring(nodes[number].things)
+				for _, model in nodes[number].models do
+					letGo(model)
+				end
+			end
+			settle(0)
+			local with = look(ALONE)
+			table.clear(shown)
+			hide(set)
+			for _, number in set do
+				for _, model in nodes[number].models do
+					keepStill(model)
+				end
+			end
+			rest()
+			local to = look(ALONE)
+			more[index] = {}
+			for what, value in with do
+				local still = (from[what] + to[what]) / 2
+				more[index][what] = value - still
+				sums[what] += still / #sets
+			end
+			from = to
+		end
+	end)
+	connection:Disconnect()
+	assert(ok, problem)
+	return { less = more, whole = sums, moved = moved }
+end
+
+-- The view stands still while an answer is on its way, whatever the game does.
+local function answer(action, ...)
+	local cameraType, started = camera.CameraType, os.clock()
+	camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, view
+	RunService:BindToRenderStep("ReniumScene", -math.huge, function()
+		began = os.clock()
+	end)
+	local animates = 0
+	local first = RunService.PreAnimation:Connect(function()
+		animates = os.clock()
+	end)
+	-- What the game runs in the same step comes before this.
+	local last = RunService.Heartbeat:Connect(function()
+		task.defer(function()
+			worked = os.clock() - animates
+		end)
+	end)
+	local results = table.pack(pcall(scene[action], ...))
+	first:Disconnect()
+	last:Disconnect()
+	RunService:UnbindFromRenderStep("ReniumScene")
+	show()
+	for model in table.clone(stills) do
+		letGo(model)
+	end
+	camera.CameraType = cameraType
+	assert(results[1], results[2])
+	results[2].seconds = os.clock() - started
+	return results[2]
+end
+
+local asked = Instance.new("BindableFunction")
+asked.OnInvoke = answer
+shared.reniumScene = asked

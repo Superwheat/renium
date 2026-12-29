@@ -4,7 +4,7 @@ Good: the same scene measures faster and looks and plays the same.
 
 1. Find what limits the game.
    - Worse the longer one plays: a leak. `rbx sg --unkept` prints the connections made again and again that nothing ends, each with what makes it. None: `rbx perf -p 1 --repeat 300 'LUAU'` (or `--server`) runs the trigger and names what every run leaves behind. Ordinary `play -s` shows a leak of the server too.
-   - Always slow: `play -s --at` the place, `perf -p 1 --seconds 5`. `limit` names what takes the frame. Rendering or the GPU: `perf scene -p 1` gives the milliseconds of each model, look and effect in view. Physics: its `physics`. Scripts: `scripts`.
+   - Always slow: `play -s --at` the place, `perf -p 1 --seconds 5`. `limit` names what takes the frame. Rendering or the GPU: `perf scene -p 1` gives the milliseconds of each model, look and effect in view, with `--all` of every single thing, and `perf changing -p 1` which moving or changing thing makes lamps draw their shadows again. Physics: its `physics`. Scripts: `scripts`.
    - How much the server works under many players, without the client beside it: `play -s -p 1 --mode play`, `l --server "return crowd(39)"`, `perf --server --seconds 5`: how long it works in a heartbeat with 40 characters. What [`crowd`](../runtime.md) does not cover, it says.
    - Joining: `play -s --join --client-until CONDITION`, the game's own sign that one can play, says what the player waited for; once more with `--net high`.
    - Which of several things costs most: `perf -p 1 --variant all '' --variant 'no rain' LUAU --variant 'no shadows' LUAU`, each with one thing off, in one call.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **What every single thing costs.** `rbx perf scene -p 1 --all` measures every model, look, light, effect, interface, and script of a client's view, with a margin of error for each number. Pass paths, or `-` with a list from stdin, to measure only those. The list is saved as it grows, and `--resume FILE` continues after an interruption. It no longer needs a recording, whose own work used to count toward the result.
+- **What moving and changing things make others cost.** `rbx perf changing -p 1` lists what changes by itself, how often, and what each adds to a frame, including the shadows that lamps draw again because of it.
+- **One limit for long lists.** `rbx perf` accepts `--top` up to 100000 for every list; `assets --top 3000` was refused twice with two different limits.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.

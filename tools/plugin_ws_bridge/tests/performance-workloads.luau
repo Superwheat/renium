@@ -282,104 +282,170 @@ assert(made.largest[2] == "0.5 MB image of 512x256: Workspace.Hill" and string.f
 assert(made.ofTheServer == "Workspace.Sent: meshes the server made; a client draws them as a plain box, so make them on the client", made.ofTheServer)
 print("Assets: each is named once, with its memory and its users")
 
--- A view of 20 rocks of one look, a pane of glass, a blur and dust, in which each
--- part is a draw call of 10 triangles. The dust has 100 more, which stay after it
--- is off and take a second to come back. Whatever happens, all of it is shown again.
--- Where Studio draws one frame in four, or no graphics card draws, only what each
--- thing draws is counted. A lamp draws its shadows in every second frame.
-for _, way in { "whole", "breaks", "held", "without a card" } do
-	local now, labels, beat = 0, {}, nil
-	local breaks = way == "breaks"
+-- A view of 20 rocks, a pane of glass, a blur, dust and a lamp whose shadows
+-- take the graphics card long. Each part is a draw call of 10 triangles and
+-- takes the processor 0.1 ms. Whatever happens, all of it is shown again.
+for _, breaks in { false, true } do
+	local now, frame, first, animates, beat, deferred = 0, 0, nil, nil, nil, {}
+	local parents = { MeshPart = "BasePart", Part = "BasePart", BlurEffect = "PostEffect", PointLight = "Light" }
 	local function thing(class, name, children, values)
 		values = values or {}
 		values.ClassName, values.Name, values.children = class, name, children or {}
-		values.IsA = function(_, asked) return asked == class or asked == "PostEffect" and class == "BlurEffect" or asked == "BasePart" and class == "Part" end
+		values.IsA = function(_, asked) return asked == class or asked == parents[class] end
 		values.GetFullName = function() return if values.Parent then `{values.Parent:GetFullName()}.{name}` else name end
 		values.GetChildren = function() return values.children end
-		values.FindFirstChildOfClass = function() return nil end
-		values.QueryDescendants = function()
+		values.FindFirstChildOfClass = function(_, asked)
+			for _, child in values.children do
+				if child.ClassName == asked then return child end
+			end
+			return nil
+		end
+		values.QueryDescendants = function(_, classes)
 			local found = {}
 			for _, child in values.children do
-				table.insert(found, child)
-				table.move(child:QueryDescendants(), 1, 100, #found + 1, found)
+				if table.find(string.split(classes, ", "), child.ClassName) or table.find(string.split(classes, ", "), parents[child.ClassName] or "") then
+					table.insert(found, child)
+				end
+				table.move(child:QueryDescendants(classes), 1, 100, #found + 1, found)
 			end
 			return found
 		end
 		for _, child in values.children do child.Parent = values end
 		return values
 	end
+	local near = setmetatable({}, { __sub = function() return { Magnitude = 100 } end })
 	local function part(name, transparency, material)
-		return thing("Part", name, {}, { Transparency = transparency, LocalTransparencyModifier = 0, Shape = { Name = "Block" }, Material = { Name = material } })
+		return thing("Part", name, {}, { Transparency = transparency, LocalTransparencyModifier = 0, Position = near, Shape = { Name = "Block" }, Material = { Name = material } })
 	end
 	local rocks = {}
-	for index = 1, 20 do rocks[index] = part("Rock", 0, "Slate") end
-	local dust, specks = nil, 100
-	dust = thing("ParticleEmitter", "Dust", {}, { Enabled = true, Lifetime = { Max = 1 }, Clear = function() specks = 0 end })
+	for index = 1, 20 do rocks[index] = part(`Rock{index}`, 0, "Slate") end
+	local dust = thing("ParticleEmitter", "Dust", {}, { Enabled = true, Size = 1 })
 	local blur = thing("BlurEffect", "Blur", {}, { Enabled = true })
-	local lamp, frame = thing("PointLight", "Lamp", {}, { Enabled = true }), 0
+	local lamp = thing("PointLight", "Lamp", {}, { Enabled = true, Shadows = true })
+	-- A fan can turn, which keeps the lamp awake for 30 frames, but not when a
+	-- Humanoid is in its Model.
+	local fan = thing("Model", "Fan", { part("Blade", 0, "Metal") })
+	local stills = 0
+	local turns, awake, told = false, math.huge, {}
+	local function signal(name)
+		return { Connect = function(_, handler)
+			told[name] = handler
+			return { Disconnect = function() told[name] = nil end }
+		end }
+	end
 	local camera = { CameraType = "Custom", CFrame = { Position = setmetatable({}, { __sub = function() return { Magnitude = 0 } end }) } }
 	local place = {
-		Workspace = thing("Workspace", "Workspace", { thing("Folder", "Rocks", rocks), part("Pane", 0.5, "Glass"), dust, lamp }, { CurrentCamera = camera }),
+		Workspace = thing("Workspace", "Workspace", { thing("Folder", "Rocks", rocks), part("Pane", 0.5, "Glass"), dust, fan }, { CurrentCamera = camera, DescendantAdded = signal("added") }),
 		Lighting = thing("Lighting", "Lighting", { blur }, { GlobalShadows = true }),
 		Players = { LocalPlayer = { PlayerGui = thing("PlayerGui", "PlayerGui") } },
-		RunService = {
-			PreRender = { Wait = function()
-				frame += 1
-				now += if breaks and #labels > 40 then 60 else 1 / 60
-				specks = if dust.Enabled then math.min(specks + 100 / 60, 100) else specks
-				for _ = 1, if way == "held" then 4 else 1 do
-					beat()
-				end
-			end },
-			Heartbeat = { Connect = function(_, handler)
-				beat = handler
-				return { Disconnect = function() beat = nil end }
-			end },
-		},
 	}
-	local function hidden()
+	local bulb = place.Workspace.children[2]
+	bulb.children[1], lamp.Parent = lamp, bulb
+	local function shown()
 		local count = 0
-		for _, item in place.Workspace:QueryDescendants() do
-			count += if item.LocalTransparencyModifier == 1 then 1 else 0
+		for _, item in place.Workspace:QueryDescendants("Part") do
+			count += if item.LocalTransparencyModifier == 0 then 1 else 0
 		end
 		return count
 	end
+	place.RunService = {
+		BindToRenderStep = function(_, _, _, handler) first = handler end,
+		UnbindFromRenderStep = function() first = nil end,
+		PreRender = { Wait = function()
+			frame += 1
+			assert(not breaks or frame < 90, "the round is over")
+			if turns then
+				if told.changed then
+					told.changed(fan.children[1], "CFrame")
+					told.changed(fan.children[1], "Position")
+					told.changed(place.Lighting, "ClockTime")
+				end
+				if stills == 0 then
+					awake = frame + 30
+				end
+			end
+			animates()
+			now += 0.0005
+			beat()
+			for _, handler in deferred do handler() end
+			table.clear(deferred)
+			now += 0.01 -- The display is not ready yet, which is no work.
+			first()
+		end },
+		PreAnimation = { Connect = function(_, handler)
+			animates = handler
+			return { Disconnect = function() animates = nil end }
+		end },
+		Heartbeat = { Connect = function(_, handler)
+			beat = handler
+			return { Disconnect = function() beat = nil end }
+		end },
+	}
 	place.Stats = setmetatable({}, { __index = function(_, name)
-		if string.find(name, "^Shadows") then
-			return (if place.Lighting.GlobalShadows then 5 else 0) + (if lamp.Enabled then frame % 2 * 20 else 0)
-		end
-		return if name == "SceneDrawcallCount" then 21 - hidden() elseif name == "SceneTriangleCount" then 210 - hidden() * 10 + specks else 0
+		local lit = lamp.Enabled and lamp.Shadows and frame < awake
+		return if name == "RenderGPUFrameTime" then if lit then 0.005 else 0.002
+			elseif name == "RenderCPUFrameTime" then shown() / 10000
+			elseif name == "ShadowsDrawcallCount" then if lit then 6 else 0
+			elseif name == "SceneDrawcallCount" then shown()
+			elseif name == "SceneTriangleCount" then shown() * 10 + if dust.Size == 1 then 100 else 0
+			else 0
 	end })
-	local ok, seen = pcall(luau.load(`local TOP, SECONDS, TIMED = 5, 1, {way ~= "without a card"} ` .. fs.readFile("tools/renium/src/studio/automation/monitor/scene.luau"), {
+	local shared = {}
+	luau.load("local TIMED = true " .. fs.readFile("tools/renium/src/studio/automation/monitor/scene.luau"), {
 		environment = {
-			game = { GetService = function(_, name) return place[name] end }, workspace = place.Workspace,
-			os = { clock = function() return now end }, Enum = { CameraType = { Scriptable = "Scriptable" } },
-			debug = { profilebegin = function(label) table.insert(labels, `{label} {hidden()} {blur.Enabled} {math.round(specks)}`) end, profileend = function() end },
+			game = {
+				GetService = function(_, name) return place[name] end, GetChildren = function() return { place.Workspace } end, GetFullName = function() return "Game" end,
+				ItemChanged = signal("changed"), DescendantAdded = signal("new"),
+			}, workspace = place.Workspace, shared = shared,
+			typeof = function() return "Instance" end,
+			os = { clock = function() return now end }, Enum = { CameraType = { Scriptable = "Scriptable" }, HumanoidDisplayDistanceType = {} },
+			task = { defer = function(handler) table.insert(deferred, handler) end }, Instance = { new = function(class)
+				stills += if class == "Humanoid" then 1 else 0
+				return { Destroy = function() stills -= 1 end }
+			end },
+			NumberSequence = { new = function(value) return value end },
 		},
-	}))
-	assert(ok ~= breaks and hidden() == 0 and blur.Enabled and dust.Enabled and camera.CameraType == "Custom" and not beat, "all is shown again")
-	assert(lamp.Enabled and place.Lighting.GlobalShadows, "the lights are on again")
+	})()
+	local function ask(...) return shared.reniumScene.OnInvoke(...) end
+	local listed = ask("list", {})
+	local numbers = {}
+	for _, kind in listed.kinds do numbers[kind.name] = kind.number end
+	local isWhole = #listed.things == 1 and listed.things[1].holds and listed.things[1].things == 24 and #listed.looks == 3
+	assert(isWhole and numbers["Lighting.Blur"] and numbers["shadows of lights"] and numbers["transparent parts"] and numbers.particles)
+	local inside = {}
+	for _, inner in ask("open", listed.things[1].number).things do inside[inner.name] = inner end
+	local pile = inside["Workspace.Rocks"]
+	assert(pile.things == 20 and pile.holds and inside["Workspace.Pane"].things == 2)
+	assert(#ask("open", pile.number).things == 0, "rocks that only count on are one thing, which is the pile itself")
+	local ok, answered = pcall(ask, "without", { { pile.number }, {}, { numbers["shadows of lights"] }, { numbers.particles } })
+	assert(ok ~= breaks and shown() == 22 and lamp.Shadows and dust.Size == 1 and camera.CameraType == "Custom", "all is shown again")
+	assert(not beat and not first and not animates, "nothing runs between two answers")
 	if breaks then
-		assert(string.find(seen, "at its frame rate", 1, true), seen)
+		assert(string.find(answered, "the round is over", 1, true), answered)
 		continue
 	end
-	local line = seen.models[1]
-	assert(line.name == "Workspace.Rocks" and line.cost == "20 draw calls, 200 triangles (20 things)", line.cost)
-	assert(#seen.kinds == 5 and seen.looks[1].view == line.view, "the same things under another name are hidden once")
-	local costs, views = {}, {}
-	for _, kind in seen.kinds do costs[kind.name], views[kind.name] = kind.cost, kind.view end
-	assert(costs.particles == "0 draw calls, 100 triangles (1 things)", costs.particles)
-	assert(costs.lights == "10 draw calls, 10 triangles (1 things)" and costs.shadows == "5 draw calls, 5 triangles (1 things)", costs.lights)
-	assert(seen.view == "21 draw calls, 310 triangles; of these terrain, sky and Studio itself 0 draw calls, 0 triangles. Shadows take 15 draw calls, 15 triangles more", seen.view)
-	if way == "held" or way == "without a card" then
-		assert(#labels == 0)
-		continue
+	local function close(values, wanted)
+		for index, value in wanted do
+			if math.abs(values[index] - value) > 1e-6 then return false end
+		end
+		return true
 	end
-	assert(table.find(labels, `renium:{line.view} 20 true 100`), "a label says what a frame is without")
-	local times = {}
-	for _, label in labels do times[label] = (times[label] or 0) + 1 end
-	assert(times["renium:0 0 true 100"] >= 20 and times[`renium:{views.particles} 0 true 0`] >= 10 and not times["renium:0 0 true 0"])
-	assert(times[`renium:{views["Lighting.Blur"]} 0 false 100`] and times[`renium:{views["transparent parts"]} 1 true 100`])
+	assert(close(answered.less[1], { 2, 0, 20, 200, 0 }), "the rocks take the processor 2 ms")
+	assert(close(answered.less[2], { 0, 0, 0, 0, 0 }), "nothing takes nothing")
+	assert(close(answered.less[3], { 0, 3, 0, 0, 6 }) and close(answered.less[4], { 0, 0, 0, 100, 0 }))
+	assert(close(answered.whole, { 2.7, 5, 22, 320, 6 }))
+	assert(ask("list", { { text = "Workspace.Rocks", names = { "Workspace", "Rocks" }, numbers = {} } }).things[1].name == "Workspace.Rocks")
+	local missing, why = pcall(ask, "list", { { text = "Workspace.Tree", names = { "Workspace", "Tree" }, numbers = {} } })
+	turns = true
+	fan.children[1].Anchored = true
+	local changes = ask("changes", 0.05)
+	assert(#changes.things == 1 and changes.things[1].name == "Workspace.Fan" and string.match(changes.things[1].beside, "^CFrame %d+ a second; makes 1 lamps draw their shadows again$"))
+	assert(#changes.others == 1 and string.find(changes.others[1], "Lighting: ClockTime ", 1, true) and not told.changed and not told.new)
+	local alone = ask("alone", { { changes.things[1].number }, {} })
+	assert(close(alone.less[1], { 0.1, 3, 1, 10, 6 }), "a fan that turns costs its own time and the shadows of the lamp")
+	assert(close(alone.less[2], { 0, 0, 0, 0, 0 }) and close(alone.whole, { 2.6, 2, 21, 310, 0 }))
+	assert(shown() == 22 and not told.added and stills == 0)
+	assert(not missing and string.find(why, "Workspace.Tree is not on this client: Workspace has no Tree", 1, true), why)
 end
 print("Scene: each thing is hidden by itself, and shown again whatever happens")
 
