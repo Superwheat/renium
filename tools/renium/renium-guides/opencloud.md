@@ -51,5 +51,5 @@ rbx oc data get Counters 'day{00..15}' total --select profile.score --sum e,l --
 
 - One `get` reads up to 4096 keys, ranges included. `--select` returns only these fields, `--sum` adds up numbers below each named field (`'*'` for the whole value), `--group-by` groups keys such as `a|b|c` by their parts, and `--raw` keeps the entries beside the totals. Check `missing`, `errors` and `notInAnyEntry` in the answer.
 - The scope is `global` unless `--scope` names another. IDs in filters start with the scope.
-- `rbx oc data revisions STORE KEY` lists earlier values of an entry.
+- What did a player have before? `rbx oc data revisions STORE KEY` lists the versions of an entry, `rbx oc data get STORE KEY@REVISION` reads one of them, and `KEY@latest:2026-12-01T06:00:00Z` the one of that moment. `upsert` with that value brings it back. Do it only when the user asks for it and while the player is offline: a server they are in saves over it.
 - `rbx oc ordered list Wins -l 20` reads ordered stores, `rbx oc memory queue-add Matchmaking '{"userId":42}' --field ttl=60s` memory stores.

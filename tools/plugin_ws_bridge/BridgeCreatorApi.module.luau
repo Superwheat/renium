@@ -514,7 +514,10 @@ function BridgeCreatorApi.create(runtimeContext)
 		local id = tostring(params.jobId or "")
 		local job = jobs[id]
 		if job == nil then
-			return { ok = false, error = "Creator job wasn't found" }
+			return {
+				ok = false,
+				error = "This Studio knows no such job. It keeps the last 32 until the place closes; what a finished one made is in the place",
+			}
 		end
 		return {
 			ok = true,

@@ -217,8 +217,6 @@ if not "%result%"=="0" (
   exit /b %result%
 )
 echo Installation complete.
-echo Open a new terminal to use the renium command.
-echo Restart your editor and Roblox Studio.
 pause
 exit /b 0
 

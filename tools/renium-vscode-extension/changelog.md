@@ -21,9 +21,10 @@
 - **Projects from other people.** When a project that is new on your computer maps, links, or caches a hidden or system folder, or all of `Documents`, Renium asks you to allow it once: `rbx cfg set trustedProjects PATH`. Folders beside the project, such as `"$path": "../shared"`, workflows, and projects you already had work as before.
 - **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 - **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
-
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
 - **Open Cloud calls wait out Roblox's rate limits.** A call that comes too early waits as long as Roblox says and then goes on, where it used to give up after 15 seconds. Refusals give Roblox's own sentence.
+- **`rbx docs` knows more jobs.** `rbx docs ban a player`, `restart servers` or `make a game pass` now names the `rbx oc` command that does it. Before, it only showed Roblox's instructions for its website. It also knows more everyday questions, such as `undo my last push` or `simulate slow internet`.
+- **Data files as instances, explained.** The configuration guide shows how prices in a JSON file or texts in a CSV file become instances of the game (`adapters`), and `rbx ad --help` says what each of its commands does.
 
 ### Bug fixes
 
@@ -35,6 +36,7 @@
 - **Public Roblox addresses need no key.** `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`, which our own guide shows, was refused without a key and because of the `?`.
 - **Downloads of a place that break off.** `rbx oc fetch` tries again when Roblox's file server is busy, leaves no half file behind, and no longer prints the signed address or blames the key.
 - **Saved data in a test with `--saves copy` on a busy computer.** The first save could hang or fail when Studio did not say in time what the save replaced. Renium now waits 5 seconds for that and keeps the save.
+- **Refused publishes.** When Roblox is still busy with an earlier upload, `rbx publish --open-cloud` no longer asks you to close a Team Create session in which nobody is, and a refusal such as a missing permission no longer comes with `Publish was not confirmed`.
 - **The hour of a place that Rojo built.** Projects imported from one before 0.7.9 hold only `ClockTime`. Every push said that Studio had changes of its own in `Lighting`, `rbx cmp` showed a difference, and `--replace-studio` left Studio's hour as it was.
 - **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.
@@ -43,7 +45,10 @@
 - **Renium in your profile folder on Windows.** After a setting for every Studio was saved, for example with `rbx audio mute`, almost every command started in `C:\Users\NAME` failed with `studioAudioMode is global; set it without --scope`. Commands work there again, and such settings can be saved there.
 - **No error in folders without a Renium project.** With the VS Code extension installed, opening any other folder showed `Failed to refresh Explorer. No Renium project in ...`. Now only the Renium Explorer says that there is no project yet, and how to make one.
 - **Live Sync from a new folder in VS Code.** When Renium could not open the project, for example because another Renium held its port, the extension gave up after 2 seconds with `Renium could not bind this project.` It now waits for the answer and shows the reason. After `Not now`, starting Live Sync again asks again whether to make a project, and without an open Studio the message says what to do.
-- **Installing without an editor, or with a broken one.** The macOS and Linux installers now offer to leave the editor extension out. An editor that does not start or is too old for the extension is skipped with a warning, where it used to end the whole installation.
+- **Installing without an editor, or with a broken one.** The installers now offer to leave the editor extension out. An editor that does not start or is too old for the extension is skipped with a warning, where it used to end the whole installation. VSCodium is found on Windows too.
+- **Your PATH on Windows.** The installer keeps entries such as `%USERPROFILE%\tools` in the user's PATH as they are. It used to replace them with the folder they stood for.
+- **Installing on Windows takes seconds.** `Install-Renium.cmd` downloads Renium in 1 second where it took about 100 on the same connection, because Windows PowerShell spent the time drawing a progress bar.
+- **Uninstalling with the installer.** On Windows it undid itself when an editor on the PC did not have the Renium extension, and said that Renium was removed. An editor that does not start no longer keeps Renium installed either, on any system.
 - **`rbx setup` on Linux before Studio has run.** It failed, so after an installation coding agents had the MCP server but no note about Renium. Now setup gives them both, also when the notes file of one agent cannot be written, the plugin comes with the first `rbx so`, and `rbx setup --status` also says which agents know Renium. On a Mac without Roblox Studio, setup installs the plugin and says to run it again once Studio is there.
 - **Updating on Windows while a program of an earlier version still runs.** An agent's Renium that has been open since before the last update no longer makes the next one fail, and what it held on to is removed once it has ended.
 - **An update that is cut off.** When the computer goes off or the process is ended while the new version goes in, a whole program is there afterwards, the old or the new one, and `rbx upd apply` finishes the rest.
@@ -64,11 +69,23 @@
 - **Companion files of macOS.** On exFAT and network drives, and in archives made on a Mac, a file such as `._Main.server.luau` can stand beside each script. Renium took it for a script of its own and sent it to Studio, and a Rojo project with a `._default.project.json` did not build at all. Both are left alone now, by Live Sync, too.
 - **First setup on a Mac.** Where macOS keeps `rbx setup` from changing Roblox Studio, it now names the App Management permission that is missing, and no failed rollback of a Studio that was never changed.
 - **Names that a disk takes for the same one.** A pull that stops because two scripts would be one file says so and what to do.
+- **Several agents in Git worktrees of one project.** `rbx vci`, and the first command in a new clone or worktree, set up Git for the project's stores. When several did that at the same moment, most failed with "could not lock config file". Each now waits for its turn.
 - **A crash of Studio is told at once by `rbx play -x`.** It used to wait 40 s for the test to end.
 - **Rebasing a branch from before the stores were text.** With an older Git, such as the 2.34 of Ubuntu 22.04, `git rebase main` stopped at its first commit and named local changes that were none. It now goes through. A clone gets this with its next `rbx` command.
 - **Sourcemaps of further projects stay out of Git.** `rbx vci` ignored `sourcemap.json` in the project folder and in `places` only, so that of a second project in the repository showed up as a new file again and again.
 - **`rbx vci` names every store that stays binary.** `storesKeptBinary` listed those Git held already, so it was empty in a new repository, whatever the size of the stores.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
+- **Rojo projects come out of `rbx build` and `rbx sourcemap` as Rojo makes them.** Compared on 1757 project files of 959 public repositories:
+  - Two files of one name, such as `Shop.lua` beside `Shop.client.lua` or `Shop.lua` beside a folder `Shop`, are an instance each. One of them was lost, or the build refused them.
+  - A script whose project or `.meta.json` gives it a `RunContext` runs there. The value was lost.
+  - Names with a dot in the tree, such as `"Shop.story"`, get their script. It was left out silently, and so was a script that the tree makes by `$className` alone.
+  - An instance in a `.model.json` whose name stands in its `properties` has that name.
+  - The tree can give a service a model file as its `$path`, tags as a property, and more instances below a library, a script or a text.
+  - A `.meta.json` beside a file that the tree maps by itself is read. Before, only those in mapped folders were.
+  - Paths in the sourcemap have no `./` in the middle.
+  - Fields that Rojo passes over in `.meta.json`, `.model.json` and `syncRules` no longer stop the build, and folders in `src` that the tree does not name stay out of it.
+- **`rbx syncback` leaves the project file alone where nothing changed.** From a place that Rojo had written as `.rbxlx`, it took the `Position` of parts out of `default.project.json`, and it wrote colors given as `[64, 64, 74]` in a form that Rojo cannot read. New instances below a node with `$ignoreUnknownInstances` are now written too, as Rojo does; they were left out without a word.
+- **`rbx fmt-project` formats Rojo's project files exactly as `rojo fmt-project` does**, with the fields in the same order and the numbers written alike.
 - **`rbx me` with a misspelled script.** It answered `Creating a script takes its className`. Now it says that the script was not found, or which scripts share the name.
 - **Removing a folder that Studio just moved something into.** When the files removed a folder and somebody had moved an instance into it in Studio since the last sync, a plain `rbx ps` deleted both, without a word. It now sends nothing and asks which side counts, as `rbx ps FILE` already did.
 - **Going back to an older commit.** When Git went back to a commit from before a script was first synced, and the script had been renamed or moved in Studio since, `rbx pl` deleted its file and did not write the new one. The next push then took the script out of Studio, too. The file now follows the script.

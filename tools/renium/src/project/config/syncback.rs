@@ -1861,7 +1861,7 @@ fn overlay_owner_provenance_at(
         let service_dir = root.join(target.first().context("Overlay target has no service")?);
         let ((), mut record) = recording_stage(|| {
             stage_mount(loaded, &root, &staged_mount)?;
-            refresh_stage_service_settings(&service_dir)
+            refresh_stage_service_settings(&service_dir).map(drop)
         })?;
         let mut document = (record
             .documents
