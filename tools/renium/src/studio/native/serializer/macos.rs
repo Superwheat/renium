@@ -72,10 +72,8 @@ pub(super) fn probe_operation(
                 "Target is not Roblox Studio"
             );
             let view = studio_view(pid, true)?;
-            crate::studio::input::preflight_capture_access()?;
-            Ok(
-                json!({"executable":executable,"view":view,"contract":"PID-scoped macOS window APIs"}),
-            )
+            let film = film::probe(pid)?;
+            Ok(json!({"executable":executable,"view":view,"contract":film["contract"]}))
         }
         NativeOperation::StudioActions => {
             properties::studio_action::NativeMacStudioAction::probe(pid)

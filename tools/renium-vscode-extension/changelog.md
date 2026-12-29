@@ -5,6 +5,7 @@
 ### Improvements
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+- **Pictures on a Mac without the Screen Recording permission.** `rbx sc` and the pictures of `rbx inp` take what Studio draws straight from Studio, as recordings do. They no longer need the permission, show every client of a test with several players, and have Roblox's own menu, chat and player list in them.
 
 ### Bug fixes
 
