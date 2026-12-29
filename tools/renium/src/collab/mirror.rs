@@ -1972,8 +1972,11 @@ mod tests {
         guest.open("guest").materialize(false, true, "").unwrap();
         guest.mirror().refresh_inputs().unwrap();
         let src = host.root.join("src");
-        std::fs::rename(src.join("door.luau"), src.join("Door.luau")).unwrap();
-        std::fs::rename(src.join("kit"), src.join("Kit")).unwrap();
+        // Wine does nothing where only the capital letters change.
+        for (from, to) in [("door.luau", "Door.luau"), ("kit", "Kit")] {
+            std::fs::rename(src.join(from), src.join("between")).unwrap();
+            std::fs::rename(src.join("between"), src.join(to)).unwrap();
+        }
         host.mirror().rescan().unwrap();
         for _ in 0..3 {
             exchange(&mut host, &mut guest);
