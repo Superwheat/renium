@@ -1,6 +1,20 @@
 # Performance: frame rate, memory, traffic
 
-## What limits the frame rate: `rbx perf --seconds`
+These commands answer by name and path, let variants take turns so that noise falls out, and keep Studio drawing at full speed behind other windows. Look here before you write a script that measures:
+
+| Question | Command |
+|---|---|
+| What limits the frame rate, which script is slow, what makes the spikes | `rbx perf -p 1 --seconds 5`, the server with `--server` |
+| What does every model, look, light, shadow and effect in view cost | `rbx perf scene -p 1` |
+| Which of these things costs most, is it faster without them | `rbx perf -p 1 --variant all '' --variant 'no rain' LUAU` |
+| What does an explosion or an opened menu cost | `rbx perf -p 1 --seconds 20 --since LUAU --every 5` |
+| Which textures, meshes and sounds fill the memory | `rbx perf assets -p 1` |
+| What leaks | `rbx perf -p 1 --repeat 300 LUAU`, `rbx perf heap --server`, `rbx sg --unkept` |
+| What fills the connection | `rbx perf network -p 1` |
+| What is in one frame or one scope of a recording | `rbx perf analyze FILE` ([profiler](performance-profiler.md)) |
+| Which of two builds is faster | `rbx perf compare A B A B` |
+
+## What is slow and limits the frame rate: `rbx perf --seconds`
 
 ```powershell
 rbx perf -p 1 --seconds 5              # a client
@@ -13,13 +27,13 @@ rbx perf stop -p 1                     # the same answer
 
 - `limit` says in a sentence whether the CPU, the GPU or a frame cap sets the rate. Judge work by the CPU and GPU times it names, not by `fps`, which stays the same until the frame is full.
 - `overBudget` is the share of frames that need more than `--budget MS` (16.7). `slowestFrames` says what took `longer` in the spikes. `leftOut` counts frames too full to record, so a spike can be among them.
-- `splitMs` divides the frame and adds up to it. `scopes` overlap and do not.
+- `splitMs` divides the frame and adds up to it. `scopes` overlap and do not. `studio` (its own windows) and `renium` are not the game's: `rbx perf analyze CAPTURE --worst game` ranks the frames without them.
 - `scripts` is exact per script and per `debug.profilebegin("NAME")` label. Its `functions` are sampled once a millisecond, so one of 0.05 ms needs `--seconds 20` or a label. What a module does counts for the script that called it, and once more in a line of its own that ends in `(sampled)`.
 - `workMs` with `--server` is how long the server worked in a heartbeat. A live one has 16.67 ms.
 - `memoryMb` and `gpuMs` belong to the whole Studio process, `luauMb` to the side you chose.
 - `errors` are those of the game since this Play began. A game that an error stopped at its start measures as a fast one.
 - `others` names the programs that took much of the processors or the graphics card meanwhile. A slow frame can be theirs: measure again without them, or compare variants, which they slow down alike.
-- `capture` is the recording for [`perf analyze`](performance-profiler.md). `--out FILE` keeps it.
+- `capture` is the recording for [`perf analyze`](performance-profiler.md): the worst frames with their contents, a scope in every frame, the moment an effect played, what a name means. `--out FILE` keeps it.
 
 Compare two runs only at the same picture size and render quality (`viewport`), and change the quality only when the task names one. On a Mac compare `gpuMs` only at the same frame rate, since its GPU slows down when it has little to do.
 
@@ -67,7 +81,7 @@ rbx perf stop -p 1
 - `since` has a line for the frames before, and one for each half second after it (`--step`, `--top` of them): the middle, slow and longest frame, CPU, GPU, draw calls and triangles, with what took longer than before below it. An average over the whole time hides a peak of 0.2 s.
 - The time begins when the Luau is done, or each time the event fires that it returns. Several times are put together, which tells a peak of the effect from a chance one. `sinceEvent` in `slowestFrames` is the time of each.
 
-## Captures from a phone or a live server
+## MicroProfiler captures from a phone or a live server
 
 Only a capture from the device itself proves its frame rate. `analyze` and `compare` read the `.x.html` it saves. The user has to take it:
 

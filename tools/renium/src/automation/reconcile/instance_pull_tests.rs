@@ -252,6 +252,7 @@ fn a_part_moved_outside_the_world_names_the_state_of_its_weld() {
             path: PathBuf::new(),
             now: now.into(),
             restructured: None,
+            refers_out: false,
         };
         settles_weld_states(&before, &mut store)
             .unwrap()
@@ -1199,13 +1200,14 @@ fn what_came_or_moved_disturbs_no_other_row() {
         row(&number.to_string(), name, class, parent, values)
     };
     let part = |number, name, parent| instance(number, name, "Part", parent, json!({}));
+    let elsewhere = json!({"_type": "Ref", "pathSegments": ["Lighting", "Sky"]});
     let held = encoded(&settings_document(vec![
         instance(1, "Workspace", "Workspace", None, json!({})),
         instance(2, "A", "Folder", Some(0), json!({})),
         part(3, "X", Some(1)),
         part(4, "X", Some(1)),
         part(5, "Y", Some(1)),
-        instance(6, "B", "Folder", Some(0), json!({})),
+        instance(6, "B", "Folder", Some(0), json!({"Value": elsewhere})),
         part(7, "Z", Some(5)),
     ]));
     let entry = |kind: &str, path: &[&str]| TouchedInstance {
@@ -1227,6 +1229,7 @@ fn what_came_or_moved_disturbs_no_other_row() {
     };
     let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
     let target = ["Workspace".to_string()];
+    let refers_out = std::cell::Cell::new(false);
     let pull_of = |entries: &[TouchedInstance], rows, for_files| {
         let mut plan = StructurePull::plan(&target, &held, entries, &known).unwrap();
         let references = plan.references().unwrap();
@@ -1236,10 +1239,9 @@ fn what_came_or_moved_disturbs_no_other_row() {
             texts: Vec::new(),
             alone: Vec::new(),
         };
-        let (bytes, _) = plan
-            .apply(captured, &known, (&references, None, for_files), None)?
-            .store
-            .unwrap();
+        let taken = plan.apply(captured, &known, (&references, None, for_files), None)?;
+        refers_out.set(taken.refers_out);
+        let (bytes, _) = taken.store.unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
         let ids = rows.iter().map(|row| row.settings_id.as_str());
         Ok(ids.collect::<Vec<_>>().join(" "))
@@ -1255,6 +1257,14 @@ fn what_came_or_moved_disturbs_no_other_row() {
         pull_of(&entries, rows, for_files)
     };
     let pull = |new, for_files| pull_told(arrived("N", 8, 2), new, for_files);
+    for (value, out) in [
+        (json!({"_type": "Ref", "instanceIndex": 2}), false),
+        (elsewhere, true),
+    ] {
+        let new = instance(8, "N", "ObjectValue", None, json!({"Value": value}));
+        pull(new, true).unwrap();
+        assert_eq!(refers_out.get(), out);
+    }
     for for_files in [true, false] {
         let pulled = pull(part(8, "N", None), for_files);
         assert_eq!(pulled, Ok("1 2 8 4 6 7 3".into()));
@@ -1923,6 +1933,7 @@ fn a_store_that_loses_what_a_file_tells_of_is_not_taken() {
             path: "instances/ReplicatedStorage/Shared.renium".into(),
             now: encoded(&now).into(),
             restructured: Some(now),
+            refers_out: false,
         };
         loses_told(Some(&told), &encoded(&held(&kit)), &store).unwrap()
     };
@@ -2083,6 +2094,7 @@ fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
             path: path.into(),
             now: now.into(),
             restructured: None,
+            refers_out: false,
         };
         let written = [touched(script, b"return 1"), touched(store, &moved)];
         let paths = written.iter().map(|file| file.path.clone());

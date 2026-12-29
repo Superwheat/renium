@@ -4334,16 +4334,18 @@ fn handle_managed_live_status_command(
 /// Claims Live Sync of the Edit window's Team Create place for this session,
 /// without a word where the place is not in Team Create, and has Studio track
 /// its changes from now on: Studio's status, and all it said to the claim. A
-/// place that a collaborator's Renium holds is left as it is.
+/// place that a collaborator's Renium holds is left as it is. A session that
+/// `runs` still has to pull what Studio changed before.
 fn begin_live_tracking(
     context: &automation::BoundContext,
     parameters: &Value,
+    runs: bool,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<(Value, Value), automation::Failure> {
     let phase = Instant::now();
     let mut parameters = parameters.clone();
-    parameters["reset"] = json!(true);
+    parameters["reset"] = json!(!runs);
     parameters["replaceServices"] = json!(true);
     parameters["sharesWithRojo"] = json!(shares_with_rojo(context));
     let mut plugin = {
@@ -4356,7 +4358,11 @@ fn begin_live_tracking(
             bridge_wait_seconds,
             false,
         )
-        .inspect_err(|_| release_live_sync_claim(context, bridge))?
+        .inspect_err(|_| {
+            if !runs {
+                release_live_sync_claim(context, bridge);
+            }
+        })?
     };
     automation::live::log_live_timing("startup Studio tracking", phase);
     let begun = plugin["begun"].take();
@@ -4378,10 +4384,14 @@ fn start_managed_live_operation(
     options: &LiveOperationOptions,
 ) -> std::result::Result<(Value, Value, Instant), automation::Failure> {
     state.live_sync().clear_restore_failure(context);
+    let runs = || state.live_sync().runs(context);
     let (initial_plugin, begun) =
-        begin_live_tracking(context, parameters, bridge, bridge_wait_seconds)?;
+        begin_live_tracking(context, parameters, runs(), bridge, bridge_wait_seconds)?;
     let older = automation::live::older_sessions(&begun["liveSyncLock"]);
     let cleanup_failed_start = |mut failure: automation::Failure| {
+        if runs() {
+            return failure;
+        }
         let cleanup = {
             let _gate = acquire_context_gate(bridge, context, op::LIVE_STOP);
             automation_dispatch_with_retry(
@@ -4834,7 +4844,8 @@ fn automation_live_operation_result(
         let begun = if plugin["tracking"] == true {
             claim_live_sync(context, bridge)
         } else {
-            begin_live_tracking(context, parameters, bridge, bridge_wait_seconds).map(
+            let runs = state.live_sync().runs(context);
+            begin_live_tracking(context, parameters, runs, bridge, bridge_wait_seconds).map(
                 |(started, begun)| {
                     plugin = started;
                     begun
@@ -8134,6 +8145,55 @@ mod tests {
     }
 
     #[test]
+    fn a_start_under_a_running_live_sync_keeps_what_studio_changed() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info};
+        use tungstenite::{Message, WebSocket, protocol::Role};
+        let name = "a_start_under_a_running_live_sync_keeps_what_studio_changed";
+        if !runs_in_its_own_process(name) {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let peer = connect(&studios.bridge, 0, edit_info("live", 21));
+        let (asked, resets) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut peer = WebSocket::from_raw_socket(peer, Role::Client, None);
+            while let Ok(message) = peer.read() {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request["method"] == "getStudioChangeState" {
+                    let _ = asked.send(request["params"]["reset"] == true);
+                }
+                let answer = json!({ "id": request["id"], "ok": true, "result": { "ok": true } });
+                if peer.send(Message::Text(answer.to_string().into())).is_err() {
+                    break;
+                }
+            }
+        });
+        let context = (studios.state)
+            .attach_context_runtime(studios.a, "live".into(), None)
+            .unwrap();
+        let live = studios.state.live_sync();
+        for runs in [false, true] {
+            if runs {
+                live.fixture_writing(context.id, Path::new(&context.root), Some("live"));
+            }
+            assert_eq!(live.runs(&context), runs);
+            let begun = begin_live_tracking(
+                &context,
+                &json!({}),
+                live.runs(&context),
+                &studios.bridge,
+                1.,
+            );
+            assert!(begun.is_ok(), "{}", begun.unwrap_err().0.m);
+            assert_eq!(resets.try_iter().collect::<Vec<_>>(), [!runs]);
+        }
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
     fn a_push_after_its_studio_closed_names_the_way_on() {
         use crate::automation::authorization::signed_fixture_request;
         if !runs_in_its_own_process("a_push_after_its_studio_closed_names_the_way_on") {
@@ -8421,7 +8481,7 @@ mod tests {
         let context = studios.state.context(studios.a).unwrap();
         let approved = |push: Value| approved_by_live_sync(&context, &push, &studios.state);
         assert!(approved(json!({})).is_none());
-        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root, None);
         assert_eq!(approved(json!({ "yes": false })).unwrap()["yes"], true);
         assert!(approved(json!({ "replaceStudio": true })).is_none());
         let gate = acquire_context_gate(&studios.bridge, &context, op::PUSH);

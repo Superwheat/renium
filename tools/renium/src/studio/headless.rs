@@ -420,6 +420,10 @@ fn open_with(
         Some(file) => json!({ "path": engine_path(file) }),
         None => json!({ "placeId": target.place_id, "universeId": target.game_id }),
     };
+    if let Some(engine) = left_half_open(sessions, &target) {
+        started(engine);
+        return Ok(engine);
+    }
     let session = Session::start(program, plugin, sessions, &target)?;
     let opening = thread::spawn({
         let session = session.clone();
@@ -452,6 +456,36 @@ fn open_with(
         let _ = session.close();
     }
     opened
+}
+
+/// The engine in which a command that was ended opened the place, where it ran
+/// too late for anybody to find it. A program that has none yet is closed, but
+/// not while it makes the copy of Roblox Studio that the next one needs too.
+fn left_half_open(sessions: &Path, target: &StudioReopenTarget) -> Option<u32> {
+    let opens = |left: &Session| {
+        let place = fs::read(left.place_file()).ok();
+        let place = place.and_then(|place| serde_json::from_slice(&place).ok());
+        place.is_some_and(|place| same_place(&place, target))
+    };
+    sessions_in(sessions).filter(opens).find_map(|left| {
+        let mut note = WaitNote::new();
+        loop {
+            // One without a place answers with an error.
+            let said = left.status().unwrap_or_else(|_| json!({}));
+            if said.is_null() {
+                return None;
+            }
+            if let Some(engine) = engine_in(&said) {
+                return Some(engine);
+            }
+            let Some(preparing) = said["preparing"].as_str() else {
+                let _ = left.close();
+                return None;
+            };
+            note.tell(|| preparing.to_owned());
+            thread::sleep(Duration::from_millis(100));
+        }
+    })
 }
 
 /// Notes that a request goes to the Studio `pid`: only a session that nobody
@@ -1224,9 +1258,21 @@ impl Session {
         self.call("stop", json!({}), CLOSE_LIMIT).map(drop)
     }
 
-    /// Ends the engine with the test it runs. The place is not saved.
+    /// Ends the engine with the test it runs. The place is not saved, but the
+    /// game gets the time in which it saves, which only a stop gives it.
     pub(crate) fn close(&self) -> Result<()> {
         wait_for_notes();
+        if self.in_test() == Some(true) {
+            let asked = Instant::now();
+            let mut note = WaitNote::new();
+            let _ = self.stop_test();
+            while self.in_test() == Some(true) && asked.elapsed() < CLOSE_LIMIT {
+                note.tell(|| {
+                    "Waiting for the game to save and end, before Studio closes".to_owned()
+                });
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
         self.call("close", json!({}), CLOSE_LIMIT)?;
         // Its process ends a little later, and nobody shall wait for it then.
         let _ = fs::remove_file(self.place_file());
@@ -1262,6 +1308,7 @@ mod tests {
             let path = format!("Z:{}", place.to_string_lossy().replace('/', "\\"));
             let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
             let engine = engine.trim().parse::<u32>().ok();
+            let stopped = place.with_file_name("stopped");
             let answer = match request["method"].as_str().unwrap() {
                 "status" if place.with_file_name("busy").exists() => json!({ "result": {} }),
                 method @ ("open" | "status") => {
@@ -1273,7 +1320,7 @@ mod tests {
                         "signed_in": !place.with_file_name("signed-out").exists(),
                         "unsaved": place.with_file_name("changed").exists(),
                         "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
-                        "play": "Running(Solo)",
+                        "play": if stopped.exists() { "Stopped" } else { "Running(Solo)" },
                         "ended": "it took 9 GB",
                         "processes": [
                             { "name": "edit", "pid": 32, "unix_pid": engine },
@@ -1333,7 +1380,14 @@ mod tests {
                     assert_eq!(request["params"], asked);
                     json!({ "result": {} })
                 }
-                "close" => json!({ "result": {} }),
+                "stop" => {
+                    fs::write(stopped, "").unwrap();
+                    json!({ "result": {} })
+                }
+                "close" => {
+                    assert!(stopped.exists(), "the game had no time to save");
+                    json!({ "result": {} })
+                }
                 method => json!({ "error": { "message": format!("no {method} here") } }),
             };
             // One that hung is no longer listened to.
@@ -1350,6 +1404,43 @@ mod tests {
         let pid = start(&mut |pid| told = Some(pid));
         assert_eq!(told, Some(pid));
         crate::studio::input::terminate_studio_process(pid).unwrap();
+    }
+
+    fn one_that_was_left_half_open_is_not_opened_twice(
+        sessions: &Path,
+        place: &StudioReopenTarget,
+        open: impl Fn() -> u32,
+    ) -> u32 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let left = Session(sessions.join("1-9.json"));
+        let ready = json!({ "port": port, "token": "secret", "pid": 1 });
+        fs::write(&left.0, ready.to_string()).unwrap();
+        fs::write(left.place_file(), serde_json::to_vec(place).unwrap()).unwrap();
+        let asked = thread::spawn(move || {
+            let says = [
+                json!({ "result": { "preparing": "fetches" } }),
+                json!({ "error": { "message": "no place is open" } }),
+                json!({ "error": { "message": "no place is open" } }),
+                json!({ "result": {} }),
+            ];
+            let asked = listener.incoming().flatten().zip(says);
+            let asked = asked.map(|(stream, says)| {
+                let request = BufReader::new(&stream).lines().nth(1).unwrap().unwrap();
+                writeln!(&stream, "{says}").unwrap();
+                serde_json::from_str::<Value>(&request).unwrap()["method"].take()
+            });
+            asked.take(4).collect::<Vec<_>>()
+        });
+        let engine = open();
+        assert_eq!(
+            asked.join().unwrap(),
+            ["status", "status", "status", "close"]
+        );
+        assert!(!left.place_file().exists());
+        fs::remove_file(&left.0).unwrap();
+        assert_eq!(open(), engine, "a second one");
+        engine
     }
 
     fn a_copy_is_told_once(copies: Vec<String>) {
@@ -1600,6 +1691,15 @@ mod tests {
         nobody_waits_for_one_that_closes(&session, pid, &target(&home, "My Game.rbxl"));
         crate::studio::input::terminate_studio_process(pid).unwrap();
         assert!(of(std::process::id()).is_none());
+
+        let engine = one_that_was_left_half_open_is_not_opened_twice(
+            &home.0.join("sessions"),
+            &target(&home, "My Game.rbxl"),
+            || start(&home, "My Game.rbxl", &mut |_| ()).unwrap(),
+        );
+        let opened = of(engine).unwrap();
+        crate::studio::input::terminate_studio_process(engine).unwrap();
+        opened.forget();
 
         one_too_busy_to_answer_is_named_by_its_opening(&home, |told| {
             start(&home, "My Game.rbxl", told).unwrap()
