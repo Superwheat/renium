@@ -232,18 +232,21 @@ fn locked_id_target(
     })
 }
 
-fn reconcile_package_target_names(
+/// The bytes and the instances of each store that only scripts are linked into.
+type MirrorStructures = HashMap<PathBuf, (Vec<u8>, SettingsBytecode)>;
+
+fn reconcile_target_names(
     project_root: &Path,
     src_root: &Path,
     targets: &mut [ResolvedLinkTarget],
-    documents: &HashMap<PathBuf, SettingsBytecode>,
+    (documents, structures): (&HashMap<PathBuf, SettingsBytecode>, &MirrorStructures),
     manifest: &mut LinkManifest,
     (lock, named): (&mut super::LinkLock, &dyn Fn(&ResolvedLinkTarget) -> bool),
 ) -> Result<bool> {
     let mut changed = false;
     for target in targets {
         // A detached target stays detached wherever its instance goes.
-        if target.package_source.is_none() || !target.resolved || target.broken {
+        if !target.resolved || target.broken {
             continue;
         }
         let Some(storage) = target.storage.as_ref() else {
@@ -265,7 +268,9 @@ fn reconcile_package_target_names(
         else {
             continue;
         };
-        let Some(document) = documents.get(settings_file) else {
+        let document = (documents.get(settings_file))
+            .or_else(|| structures.get(settings_file).map(|(_, document)| document));
+        let Some(document) = document else {
             continue;
         };
         let Some(actual) = link_target_from_settings_id(target, document, settings_id) else {
@@ -282,8 +287,6 @@ fn reconcile_package_target_names(
             &old_segments,
             &old_ordinals,
         ));
-        let new_ref_key = link_target_ref_key(&actual);
-        let old_ref_key = link_target_key(&target.service, &old_segments, &old_ordinals);
         let detached = manifest
             .broken
             .iter()
@@ -295,13 +298,40 @@ fn reconcile_package_target_names(
             .flat_map(|link| &link.targets)
             .filter(|other| other.service == target.service)
             .map(|other| (link_target_ref_key(other), other))
-            .filter(|(key, _)| *key != old_ref_key && !detached.contains(key))
+            .filter(|(key, _)| *key != old_key && !detached.contains(key))
             .any(|(_, other)| {
                 let (segments, ordinals) =
                     (link_target_segments(other), link_target_ordinals(other));
                 selector_starts_with(&new_segments, &new_ordinals, &segments, &ordinals)
                     || selector_starts_with(&segments, &ordinals, &new_segments, &new_ordinals)
             });
+        if target.package_source.is_none() {
+            let held = &entry.targets[&old_key].files;
+            let moved = (settings_id, &actual);
+            let found = match taken {
+                true => None,
+                false => {
+                    moved_mirror_files((project_root, src_root), target, document, moved, held)?
+                }
+            };
+            let Some((storage, files)) = found else {
+                continue;
+            };
+            let entry = lock.entries.get_mut(&target.link_id);
+            if let Some(locked) = entry.and_then(|entry| entry.targets.get_mut(&old_key)) {
+                for (old, new) in target.files.iter().zip(&files) {
+                    let [old, new] =
+                        [old, new].map(|file| link_mirror_lock_key(project_root, &file.mirror));
+                    if let Some(held) = locked.files.remove(&old) {
+                        locked.files.insert(new, held);
+                    }
+                }
+            }
+            target.files = files;
+            follow_target(target, actual, storage, manifest, lock)?;
+            changed = true;
+            continue;
+        }
         let new_storage = match locked_id_target(
             (project_root, src_root),
             target,
@@ -334,38 +364,87 @@ fn reconcile_package_target_names(
             Some(storage) => *storage,
             None => resolve_link_target_storage(project_root, src_root, &actual, true, true)?,
         };
-        let manifest_target = manifest
-            .links
-            .iter_mut()
-            .find(|link| link.id == target.link_id)
-            .and_then(|link| {
-                link.targets
-                    .iter_mut()
-                    .find(|candidate| link_target_ref_key(candidate) == old_ref_key)
-            })
-            .context("Renium link target disappeared while updating its name")?;
-        *manifest_target = actual;
-        manifest.broken.retain(|candidate| {
-            let key = link_target_ref_key(candidate);
-            key != old_ref_key && key != new_ref_key
-        });
-        if let Some(entry) = lock.entries.get_mut(&target.link_id) {
-            migrate_link_target_lock(
-                entry,
-                &target.service,
-                &old_segments,
-                &old_ordinals,
-                &target.service,
-                &new_segments,
-                &new_ordinals,
-            );
-        }
-        target.target_segments = new_segments;
-        target.target_ordinals = new_ordinals;
-        target.storage = Some(new_storage);
+        follow_target(target, actual, new_storage, manifest, lock)?;
         changed = true;
     }
     Ok(changed)
+}
+
+/// Writes that `target` stands at `actual` now to the manifest and the lock.
+fn follow_target(
+    target: &mut ResolvedLinkTarget,
+    actual: LinkTargetRef,
+    storage: LinkTargetStorage,
+    manifest: &mut LinkManifest,
+    lock: &mut super::LinkLock,
+) -> Result<()> {
+    let new_segments = link_target_segments(&actual);
+    let new_ordinals = link_target_ordinals(&actual);
+    let new_key = link_target_ref_key(&actual);
+    let old_key = link_target_key(
+        &target.service,
+        &target.target_segments,
+        &target.target_ordinals,
+    );
+    let link = (manifest.links.iter_mut()).find(|link| link.id == target.link_id);
+    let targets = link.into_iter().flat_map(|link| &mut link.targets);
+    let mut targets = targets.filter(|candidate| link_target_ref_key(candidate) == old_key);
+    *(targets.next()).context("Renium link target disappeared while updating its name")? = actual;
+    manifest.broken.retain(|candidate| {
+        let key = link_target_ref_key(candidate);
+        key != old_key && key != new_key
+    });
+    if let Some(entry) = lock.entries.get_mut(&target.link_id) {
+        migrate_link_target_lock(
+            entry,
+            &target.service,
+            &target.target_segments,
+            &target.target_ordinals,
+            &target.service,
+            &new_segments,
+            &new_ordinals,
+        );
+    }
+    target.target_segments = new_segments;
+    target.target_ordinals = new_ordinals;
+    target.storage = Some(storage);
+    Ok(())
+}
+
+/// Whether the instance with the locked id is the copy of a script or folder
+/// source under a new name or parent: nothing stands at the manifest path, and
+/// a file there still holds the text the link gave it. An id Renium made stays
+/// with its instance, so a copy that was edited since counts too.
+fn moved_mirror_files(
+    (project_root, src_root): (&Path, &Path),
+    target: &ResolvedLinkTarget,
+    document: &SettingsBytecode,
+    (settings_id, moved): (&str, &LinkTargetRef),
+    held: &BTreeMap<String, String>,
+) -> Result<Option<(LinkTargetStorage, Vec<super::LinkFilePair>)>> {
+    let (service, segments, ordinals) = link_target_document_selector(target, document)?;
+    let at_path =
+        resolve_editor_instance_by_path_ordinals(document, &service, &segments, &ordinals);
+    let is_twin = link_target_ordinals(moved).iter().any(|at| *at != 1);
+    let Some(source) = target
+        .source_path
+        .as_ref()
+        .filter(|_| at_path.is_none() && !is_twin)
+    else {
+        return Ok(None);
+    };
+    let storage = resolve_link_target_storage(project_root, src_root, moved, true, true)?;
+    let files = super::mirror_files(project_root, moved, &storage, source, source.is_dir())?;
+    let holds = |(old, new): (&super::LinkFilePair, &super::LinkFilePair)| {
+        let held = held.get(&link_mirror_lock_key(project_root, &old.mirror));
+        let text = fs::read(&new.mirror).ok();
+        text.zip(held)
+            .is_some_and(|(text, held)| *held == fnv1a_hex(&text))
+    };
+    let is_there = files.iter().any(|file| file.mirror.exists());
+    let is_copy = is_there
+        && (settings_id.starts_with("editor:") || target.files.iter().zip(&files).any(holds));
+    Ok(is_copy.then_some((storage, files)))
 }
 
 /// The path of the instance that a target's path meets under another letter
@@ -1220,7 +1299,9 @@ impl MirrorLinkApply<'_> {
                 format!("Failed to read link source {}", pair.canonical.display())
             })?;
             let mirror_current = fs::read_to_string(&pair.mirror).ok();
-            let locally_edited = !target_forced
+            let mirror_changed = mirror_current.as_deref() != Some(content.as_str());
+            let locally_edited = mirror_changed
+                && !target_forced
                 && !target.read_only
                 && mirror_current.as_ref().is_some_and(|current| {
                     target_lock
@@ -1228,7 +1309,6 @@ impl MirrorLinkApply<'_> {
                         .get(lock_key)
                         .is_some_and(|synced| *synced != fnv1a_hex(current.as_bytes()))
                 });
-            let mirror_changed = mirror_current.as_deref() != Some(content.as_str());
             if !args.check && !locally_edited && mirror_changed {
                 if mirror_current.as_ref().is_some_and(|current| {
                     target_lock.files.get(lock_key) != Some(&fnv1a_hex(current.as_bytes()))
@@ -1356,6 +1436,7 @@ impl MirrorLinkApply<'_> {
                 Some(document.instances[index].settings_id.clone())
             },
         );
+        target_lock.settings_id.clone_from(&root_settings_id);
         changes.link_results.push(json!({
             "id": target.link_id,
             "service": target.service,
@@ -1543,6 +1624,18 @@ pub(super) fn apply_project_links_inner(
         return Err(no_such_link(&manifest, id));
     }
     let mut targets = resolve_link_targets(&project_root, &src_root, &manifest, &options);
+    if !args.check && restoring.is_none() {
+        // A copy whose file was moved by hand keeps its instance.
+        let gone = |target: &&ResolvedLinkTarget| {
+            !target.broken && target.files.iter().any(|file| !file.mirror.exists())
+        };
+        let stores = targets.iter().filter(gone);
+        let mut stores =
+            stores.filter_map(|target| target.storage.as_ref()?.settings_file.as_ref());
+        if let Some(store) = stores.find(|store| store.is_file()) {
+            crate::automation::reconcile::locked_in_line(store, || Ok(()))?;
+        }
+    }
     let mut target_settings_files: Vec<PathBuf> = targets
         .iter()
         .filter(|target| target.resolved && !target.broken)
@@ -1589,11 +1682,11 @@ pub(super) fn apply_project_links_inner(
     let forced = |target: &ResolvedLinkTarget| args.force_targets || named(target);
     let mut lock = read_link_lock(&project_root)?;
     let manifest_changed = restoring.is_none()
-        && reconcile_package_target_names(
+        && reconcile_target_names(
             &project_root,
             &src_root,
             &mut targets,
-            &documents,
+            (&documents, &mirror_structures),
             &mut manifest,
             (&mut lock, &named),
         )?;
@@ -1619,9 +1712,13 @@ pub(super) fn apply_project_links_inner(
                 );
             }
             changes.warnings.push(format!(
-                "{}: {}",
+                "{}: {}{}",
                 target.link_id,
-                target.unresolved_reason.clone().unwrap_or_default()
+                target.unresolved_reason.clone().unwrap_or_default(),
+                match target.source_is_local {
+                    true => "",
+                    false => "; its copy stays as it is",
+                }
             ));
             continue;
         }
@@ -1850,7 +1947,11 @@ pub(super) fn apply_project_links_inner(
     );
     if crate::app::output::compact_text_output() {
         // The per-link id list repeats `changedSettingsIds`; `-I` takes that one.
-        let links = result["links"].as_array_mut().into_iter().flatten();
+        let links = result
+            .get_mut("links")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten();
         for map in links.filter_map(Value::as_object_mut) {
             map.remove("settingsIds");
             map.retain(|_, value| !value.is_null() && *value != json!(false));
@@ -2095,7 +2196,7 @@ pub(crate) fn link_status(mut args: LinkStatusArgs) -> Result<()> {
         project_link_status(&args, &project_root, &src_root, &manifest_path, &manifest);
     crate::app::output::strip_empty(&mut result);
     if crate::app::output::compact_text_output() && result["ok"] == json!(true) {
-        result = json!({ "ok": true, "links": link_lines(&result) });
+        result = json!({ "ok": true, "links": link_lines(&project_root, &result) });
     }
     if let Some(shared) = shared::shared_link_status(&project_root)? {
         result["shared"] = shared;
@@ -2107,7 +2208,7 @@ pub(crate) fn link_status(mut args: LinkStatusArgs) -> Result<()> {
 
 /// A line for each link: its source and its targets, with what is not as it
 /// should be about each.
-pub(super) fn link_lines(status: &Value) -> Vec<String> {
+pub(super) fn link_lines(project_root: &Path, status: &Value) -> Vec<String> {
     let rows = |key: &str| status[key].as_array().into_iter().flatten();
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let lines = rows("links").map(|link| {
@@ -2126,7 +2227,11 @@ pub(super) fn link_lines(status: &Value) -> Vec<String> {
             let is = |key: &str| target[key] == json!(true);
             let files = target["mirrors"].as_array().into_iter().flatten();
             let files = files.filter(|file| file["drift"] == json!(true));
-            let files = files.map(|file| text(&file["path"])).collect::<Vec<_>>();
+            let files = files.map(|file| {
+                let file = PathBuf::from(text(&file["path"]));
+                exact_path_key(file.strip_prefix(project_root).unwrap_or(&file))
+            });
+            let files = files.collect::<Vec<_>>();
             let state = match () {
                 () if target["reason"].is_string() => text(&target["reason"]),
                 () if is("missing") => "missing".to_string(),
@@ -2660,6 +2765,7 @@ pub(crate) fn link_add(mut args: LinkAddArgs) -> Result<()> {
             "linkCount": manifest.links.len(),
             "targetCount": target_count,
             "target": target_out,
+            "next": format!("{} lk", rbx_for(&project_root)),
         }),
         args.pretty,
     )
@@ -3532,9 +3638,9 @@ fn local_package_source_path(project_root: &Path, link: &LinkEntry) -> Result<Op
     let package_path = resolve_local_link_path(project_root, path);
     if !is_package_path(&package_path) {
         bail!(
-            "Link {} source is not a renium package: {}",
+            "Link {0} copies {path}, which is a script file or a folder and stays; `{1} lkb --link {0} --remove` takes the link off",
             link.id,
-            package_path.display()
+            rbx_for(project_root)
         );
     }
     if shared::experience_package_path(project_root, path).is_some() {

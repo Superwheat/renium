@@ -42,6 +42,14 @@ pub(crate) const ATTRIBUTES: [&str; 2] = [STORES, "*.rbxm binary diff=renium"];
 const FILTERED: &str = "filter=renium";
 /// The attributes of 0.7.8 have this too.
 const MERGED: &str = "merge=renium";
+/// What a clone says of the files of links and places. Named in the clone and
+/// not in the project: the Renium of a teammate from before 0.8.0 has no merge
+/// for them, and Git merges their lines there.
+const LINK_FILES: [&str; 3] = [
+    "renium-link.json merge=renium-links",
+    "link.lock.json merge=renium-links",
+    "renium.experience.json merge=renium-links",
+];
 
 fn is_too_large(bytes: &[u8]) -> bool {
     let count = BlockStore::instance_count(bytes).unwrap_or_default();
@@ -330,6 +338,7 @@ pub(crate) fn settings() -> Vec<(&'static str, String)> {
         true => program,
         false => format!("\"{}\"", program.replace('$', "\\$").replace('`', "\\`")),
     };
+    let merge = format!("{program} vc-merge \"%O\" \"%A\" \"%B\" --path %P");
     vec![
         ("filter.renium.process", format!("{program} vc-filter")),
         ("diff.renium.textconv", format!("{program} vc-textconv")),
@@ -339,10 +348,9 @@ pub(crate) fn settings() -> Vec<(&'static str, String)> {
             "merge.renium.name",
             "Renium settings store merge".to_string(),
         ),
-        (
-            "merge.renium.driver",
-            format!("{program} vc-merge \"%O\" \"%A\" \"%B\" --path %P"),
-        ),
+        ("merge.renium.driver", merge.clone()),
+        ("merge.renium-links.name", "Renium link merge".to_string()),
+        ("merge.renium-links.driver", merge),
     ]
 }
 
@@ -393,6 +401,24 @@ fn attributes_name(root: &Path, top: &Path, attribute: &str) -> bool {
 
 fn own_attributes(shared: &Path) -> PathBuf {
     shared.join("info").join("attributes")
+}
+
+/// Has Git merge the links that two branches added, in the clone alone.
+fn merge_links_in_clone(git: &str, root: &Path) -> Result<()> {
+    let Some((shared, top)) = repository(root) else {
+        return Ok(());
+    };
+    let own = own_attributes(&shared);
+    let text = fs::read_to_string(&own).unwrap_or_default();
+    if !attributes_name(root, &top, MERGED) || LINK_FILES.iter().all(|line| text.contains(line)) {
+        return Ok(());
+    }
+    for (key, value) in settings() {
+        if key.starts_with("merge.renium-links.") {
+            run_git_checked(git, &["config".to_string(), key.to_string(), value], root)?;
+        }
+    }
+    super::version_control::append_missing_lines(&own, None, LINK_FILES).map(drop)
 }
 
 fn is_named_in_clone(shared: &Path) -> bool {
@@ -589,7 +615,15 @@ pub(crate) fn turn_to_text(git: &str, root: &Path) -> Result<(usize, Vec<String>
 pub(crate) fn show_stores(root: &Path) {
     let attributes = root.join(".gitattributes");
     let written = super::version_control::append_missing_lines(&attributes, None, ATTRIBUTES);
-    tell_failure(written.and_then(|_| configure("git", root)));
+    let written = written.and_then(|_| {
+        // A Rojo project has its own say about the sourcemap.
+        if !root.join("default.project.json").exists() {
+            let ignored = root.join(".gitignore");
+            super::version_control::append_missing_lines(&ignored, None, ["sourcemap.json"])?;
+        }
+        configure("git", root)
+    });
+    tell_failure(written);
 }
 
 fn tell_failure(result: Result<()>) {
@@ -636,7 +670,7 @@ pub(crate) fn keep_set_up(root: &Path) {
         // next command.
         tell_failure(write_stores(root).and_then(|()| configure("git", root)));
     } else {
-        tell_failure(name_in_clone("git", root));
+        tell_failure(name_in_clone("git", root).and_then(|()| merge_links_in_clone("git", root)));
     }
     SEEN.lock_recover().insert(root.to_path_buf(), stamp);
 }
@@ -645,7 +679,8 @@ pub(crate) fn configure(git: &str, root: &Path) -> Result<()> {
     for (key, value) in settings() {
         run_git_checked(git, &["config".to_string(), key.to_string(), value], root)?;
     }
-    name_in_clone(git, root)
+    name_in_clone(git, root)?;
+    merge_links_in_clone(git, root)
 }
 
 /// Writes the stores a clone without the filter holds as text in their own

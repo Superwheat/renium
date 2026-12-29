@@ -382,6 +382,28 @@ pub(super) fn pack_target(
     })
 }
 
+/// The shared subtree of `link` as its own place has it.
+fn pack_shared_link(layout: &ExperienceLayout, link: &SharedLinkRecord) -> Result<PackedShare> {
+    let source = layout.place(&link.source).with_context(|| {
+        format!(
+            "Source place {} is not in {EXPERIENCE_FILE}; share it again from its place",
+            link.source
+        )
+    })?;
+    let (links, target) = (load_place_links(&source.root)?, shared_target(link));
+    pack_shared_subtree(&links, &target, false).or_else(|error| {
+        if read_linked_target(&links, &target)?.is_some() {
+            return Err(error);
+        }
+        bail!(
+            "{} is not in {} any more; `rbx --place {1} lkp --share --id {} --path PATH` names where it is now",
+            target_label(&target),
+            link.source,
+            link.id
+        )
+    })
+}
+
 fn stored_package(path: &Path) -> Option<(SettingsBytecode, String)> {
     let package = SettingsBytecode::read_file(path).ok()?;
     let fingerprint = package_document_fingerprint(&package).ok()?;
@@ -587,17 +609,7 @@ fn propagate_link_into(
     propagation: &Propagation<'_>,
     entry: &mut Map<String, Value>,
 ) -> Result<()> {
-    let source = layout.place(&link.source).with_context(|| {
-        format!(
-            "Source place {} is not in {EXPERIENCE_FILE}; share it again from its place",
-            link.source
-        )
-    })?;
-    let packed = pack_shared_subtree(
-        &load_place_links(&source.root)?,
-        &shared_target(link),
-        false,
-    )?;
+    let packed = pack_shared_link(layout, link)?;
     let package_path = shared_package_path(&layout.root, &link.id);
     let repacked = stored_package(&package_path)
         .is_none_or(|(_, fingerprint)| fingerprint != packed.fingerprint);
@@ -647,11 +659,7 @@ fn status_entry(layout: &ExperienceLayout, link: &SharedLinkRecord, skip: Option
     entry.insert("service".to_string(), json!(link.service));
     entry.insert("path".to_string(), json!(link_target_segments(&target)));
     let stored = stored_package(&shared_package_path(&layout.root, &link.id));
-    let packed = layout
-        .place(&link.source)
-        .with_context(|| format!("Source place {} is not in {EXPERIENCE_FILE}", link.source))
-        .and_then(|source| pack_shared_subtree(&load_place_links(&source.root)?, &target, false));
-    match packed {
+    match pack_shared_link(layout, link) {
         Ok(packed) => {
             let stale = stored
                 .as_ref()
@@ -931,6 +939,7 @@ fn upsert_shared_record(
     layout: &ExperienceLayout,
     records: &mut Vec<SharedLinkRecord>,
     record: &SharedLinkRecord,
+    has_moved: bool,
 ) -> Result<bool> {
     let target = shared_target(record);
     let key = link_target_ref_key(&target);
@@ -950,7 +959,8 @@ fn upsert_shared_record(
         return Ok(true);
     };
     let same_target = link_target_ref_key(&shared_target(existing)) == key;
-    if !same_target || existing.source != record.source && layout.place(&existing.source).is_some()
+    if !same_target && !has_moved
+        || existing.source != record.source && layout.place(&existing.source).is_some()
     {
         bail!(
             "Shared link {} already shares {} from {}; choose another --id",
@@ -968,7 +978,7 @@ fn link_consumer_place(
     layout: &ExperienceLayout,
     place: &ExperiencePlace,
     record: &SharedLinkRecord,
-    create: bool,
+    (create, has_moved): (bool, bool),
 ) -> Result<std::result::Result<ConsumerUpdate, String>> {
     let target = shared_target(record);
     let label = target_label(&target);
@@ -995,6 +1005,10 @@ fn link_consumer_place(
         overlapping_link(&links.manifest, &target).filter(|owner| *owner != record.id)
     {
         return Ok(Err(format!("{label} overlaps its link {owner}")));
+    }
+    // The copies stay where they are when the shared folder itself moved.
+    if has_moved && existing.is_some() {
+        return apply_consumer(links, &record.id).map(Ok);
     }
     if !create && read_linked_target(&links, &target)?.is_none() {
         return Ok(Err(format!("no {label}")));
@@ -1077,7 +1091,12 @@ pub(super) fn share_link_pack(mut args: LinkPackArgs) -> Result<()> {
         ords: link_target_output_ordinals(link_target_ordinals(&target)),
     };
     let mut records = layout.shared_links.clone();
-    let records_changed = upsert_shared_record(&layout, &mut records, &record)?;
+    let had = (records.iter()).find(|had| had.id == id && had.source == source && **had != record);
+    let has_moved = match had {
+        Some(had) => read_linked_target(&source_links, &shared_target(had))?.is_none(),
+        None => false,
+    };
+    let records_changed = upsert_shared_record(&layout, &mut records, &record, has_moved)?;
     let package_path = shared_package_path(&layout.root, &id);
     write_bytes_if_changed(&package_path, &packed.bytes)?;
     if records_changed {
@@ -1092,7 +1111,7 @@ pub(super) fn share_link_pack(mut args: LinkPackArgs) -> Result<()> {
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
     for place in layout.places.iter().filter(|place| place.alias != source) {
-        match link_consumer_place(&layout, place, &record, args.all_places) {
+        match link_consumer_place(&layout, place, &record, (args.all_places, has_moved)) {
             Ok(Ok(update)) => {
                 linked.push(place.alias.clone());
                 notes.add(&place.alias, update);

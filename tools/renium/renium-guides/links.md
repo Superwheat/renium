@@ -52,11 +52,12 @@ rbx lkb --path ReplicatedStorage.Shared.Logger --remove
 - `rbx lkd --id ID` deletes an unused package; `--action delete-uses` also removes its copies, `--action unlink-uses` keeps them as normal instances.
 - A pull puts read-only copies back (`readOnlyLinksRestored`). That does not tell which side is newer: run `lk` to take the source, or push the copy's path to apply the package in Studio. `--override-packages` pushes a changed copy until the next pull.
 - A link whose source cannot be reached stops no other work: its copy stays as it is and read-only, and each command says so in one line. Put the source back, or `rbx lkb --link ID` makes the copy yours.
-- Deleting a copy turns its link off; the warning holds the `lka` call that puts it back.
+- Deleting a copy turns its link off; the warning holds the `lka` call that puts it back. A copy you rename or move, with a command or as a file, stays linked under its new path with the next `lk`.
+- Links that two branches added come together in a merge on your machine, and the merge button of GitHub may call them a conflict. Where both changed the same link, `rbx vcm --staged renium-link.json --prefer ours|theirs` decides it.
 
 ### Shared code across places
 
-`rbx --place lobby lkp --share --path ReplicatedStorage.Public` makes the subtree of `lobby` the source, and every place that has the same path follows it read-only (`--all-places`: also those without it). Edit it only in `lobby`, then `rbx lk --experience`; Live Sync does this by itself. `rbx lks --experience` shows `stale` packs and each place as `ok`, `drift` or `missing`.
+`rbx --place lobby lkp --share --path ReplicatedStorage.Public` makes the subtree of `lobby` the source, and every place that has the same path follows it read-only (`--all-places`: also those without it). Edit it only in `lobby`, then `rbx lk --experience`; Live Sync does this by itself. `rbx lks --experience` shows `stale` packs and each place as `ok`, `drift` or `missing`. After the folder got another name or parent in `lobby`, `rbx --place lobby lkp --share --id ID --path PATH` names where it is now; the copies stay where they are.
 
 Other files found under a shared copy move to `.renium/link-replaced/ID/`. A Roblox PackageLink at the root is left out (`strippedPackageLinks`).
 

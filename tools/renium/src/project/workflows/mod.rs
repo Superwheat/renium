@@ -3381,7 +3381,7 @@ pub(crate) fn refresh_outdated_agent_instructions(
             .is_ok_and(|project| project.is_some() || root.join(EXPERIENCE_FILE).is_file());
         !only_reads && is_ours && Guides::of(&root).adds(an_agent_runs_this())
     };
-    if !had_guides && !adds() {
+    if !had_guides && !adds() || has_newer_guides(&root) {
         return Ok(None);
     }
     let same_text = |path: &Path, expected: &[u8]| {
@@ -3445,6 +3445,14 @@ pub(crate) fn refresh_outdated_agent_instructions(
             "updated {count} agent guides; reread {PROJECT_INSTRUCTIONS_FILE} before the next Renium step"
         ),
     }))
+}
+
+/// Whether a newer Renium wrote the guides, as a teammate may have: two
+/// versions in one repository would rewrite each other's in turn.
+fn has_newer_guides(root: &Path) -> bool {
+    let text = fs::read_to_string(root.join(PROJECT_INSTRUCTIONS_FILE)).unwrap_or_default();
+    let version = |text| semver::Version::parse(text).ok();
+    agent_instruction_version(&text).and_then(version) > version(env!("CARGO_PKG_VERSION"))
 }
 
 /// The folder that holds the guide copies and the map of the project
@@ -4736,7 +4744,12 @@ mod tests {
             agent_guides()?.len()
         );
         assert_eq!(refreshed()?, Some(every));
-        fs::remove_file(root.join(PROJECT_INSTRUCTIONS_FILE))?;
+        let guides = root.join(PROJECT_INSTRUCTIONS_FILE);
+        let newer = "<!-- renium-version: 999.0.0 -->\nof a teammate\n";
+        fs::write(&guides, newer)?;
+        assert_eq!(refreshed()?, None);
+        assert_eq!(fs::read_to_string(&guides)?, newer);
+        fs::remove_file(guides)?;
         assert_eq!(
             refresh_outdated_agent_instructions(Some(&project), true)?,
             None
