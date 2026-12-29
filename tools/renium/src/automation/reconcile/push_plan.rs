@@ -239,7 +239,11 @@ fn append_described_changes(
     plan: &mut ReconcilePushPlan,
 ) -> Result<()> {
     let root = &stage.project_root;
-    let described = described_paths(root, &plan.changed_paths)?;
+    let mut described = described_paths(root, &plan.changed_paths)?;
+    let lacked = stage.lacked_by(studio)?;
+    let folders = (lacked.into_iter())
+        .filter(|path| plan.changed_paths.contains(path) && root.join(path).is_dir());
+    described.extend(folders);
     if described.is_empty() {
         return Ok(());
     }
@@ -392,7 +396,7 @@ fn last_sent(
     (described, changed): (&HashSet<PathBuf>, &HashSet<PathBuf>),
     services: &[String],
 ) -> Result<Option<HashMap<String, SettingsBytecode>>> {
-    if !stage.lacked_by(held).is_empty() {
+    if !stage.lacked_by(held)?.is_empty() {
         return Ok(None);
     }
     let scripts = (changed.iter())
@@ -426,10 +430,11 @@ fn services_as_held(
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
     let changed = changed.union(described).cloned().collect();
     let new = new_since(stage, held, (&changed, services));
+    let lacked = stage.lacked_by(held)?;
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
     }
-    let documents = config::services_to_send(folders, services, &stage.lacked_by(held));
+    let documents = config::services_to_send(folders, services, &lacked);
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
     }
@@ -452,6 +457,11 @@ pub(super) fn described_changes(
     let root = &stage.project_root;
     let mut plan = ReconcilePushPlan::default();
     let services = services_for_snapshot_paths(context, described);
+    // A mapped folder gives what is in it for as long as it is mapped.
+    let described = &(described.iter())
+        .filter(|path| !root.join(path).is_dir())
+        .cloned()
+        .collect::<HashSet<_>>();
     let folders = (root.as_path(), Path::new(&context.root));
     let mut held = match last_sent(stage, folders, held, (described, changed), &services)? {
         Some(documents) => documents,
@@ -2314,6 +2324,167 @@ mod review_threshold_tests {
                 for name in there {
                     assert_eq!(is_made(name), Some(false), "{name}, {sent_before}");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first push of a project, each row with what it maps, its files and
+    /// the instances that Studio is to get.
+    #[test]
+    fn a_first_push_makes_every_mapped_folder() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        const SERVICE: &str = "ReplicatedStorage";
+        let rows: [(&str, &[&str], &[&str]); 9] = [
+            (
+                r#"{"Empty":{"$path":"src/empty"}}"#,
+                &["src/empty/.gitkeep"],
+                &["Empty"],
+            ),
+            (
+                r#"{"Empty":{"$path":"src/empty"}}"#,
+                &["src/empty/"],
+                &["Empty"],
+            ),
+            (
+                r#"{"Empty":{"$path":"src/empty"}}"#,
+                &["src/empty/below/README.md"],
+                &["Empty", "Empty.below"],
+            ),
+            (
+                r#"{"Kit":{"$className":"Folder","Bare":{"$className":"Folder"}}}"#,
+                &[],
+                &["Kit", "Kit.Bare"],
+            ),
+            (
+                r#"{"Kit":{"$className":"Folder","Inner":{"$path":"src/inner"}}}"#,
+                &["src/inner/.gitkeep"],
+                &["Kit", "Kit.Inner"],
+            ),
+            (
+                r#"{"Kit":{"$className":"Folder","Inner":{"$path":"src/inner"}}}"#,
+                &["src/inner/Main.luau", "src/inner/README.md"],
+                &["Kit", "Kit.Inner", "Kit.Inner.Main"],
+            ),
+            (
+                r#"{"Kit":{"Inner":{"$path":"src/inner"}}}"#,
+                &["src/inner/.gitkeep"],
+                &["Kit", "Kit.Inner"],
+            ),
+            (
+                r#"{"Kit":{"$className":"Folder","$path":"src/kit"}}"#,
+                &["src/kit/.gitkeep"],
+                &["Kit"],
+            ),
+            (
+                r#"{"Shared":{"$path":"src/shared"},"Empty":{"$path":"src/empty"},"Kit":{"$className":"Folder","Inner":{"$path":"src/inner"},"Bare":{"$className":"Folder"}}}"#,
+                &[
+                    "src/shared/Main.luau",
+                    "src/empty/.gitkeep",
+                    "src/inner/.gitkeep",
+                ],
+                &[
+                    "Empty",
+                    "Kit",
+                    "Kit.Bare",
+                    "Kit.Inner",
+                    "Shared",
+                    "Shared.Main",
+                ],
+            ),
+        ];
+        let services = [SERVICE.to_string()];
+        let source = Path::new("src");
+        for (tree, files, expected) in rows {
+            for replace in [false, true] {
+                let case = format!("{tree} {files:?} {replace}");
+                let root = crate::tests::support::temp_dir("first-push-folders");
+                let _cleanup = crate::system::files::OnDrop::new(|| {
+                    let _ = fs::remove_dir_all(&root);
+                });
+                fs::create_dir_all(root.join("src"))?;
+                for file in files {
+                    let path = root.join(file);
+                    if file.ends_with('/') {
+                        fs::create_dir_all(path)?;
+                        continue;
+                    }
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    fs::write(path, "return 1")?;
+                }
+                fs::write(
+                    root.join("renium.project.jsonc"),
+                    format!(r#"{{"schemaVersion":1,"tree":{{"{SERVICE}":{tree}}}}}"#),
+                )?;
+                let mut stage = ExportProjectStage::create(&root, source, &services)?;
+                let captured = stage.import_project_root.join(SERVICE);
+                fs::remove_dir_all(&captured)?;
+                fs::create_dir_all(&captured)?;
+                let alone = settings_instance(SERVICE, SERVICE, SERVICE, None);
+                settings_document(vec![alone])
+                    .write_file(&crate::system::files::service_settings_path(&captured))?;
+                stage.last_sync = Some(crate::snapshot::export::SyncedFiles::default());
+                stage.finish_projection(false)?;
+                let project = capture_snapshot(&root, stage.publish_paths())?;
+                let mut studio = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+                stage.settle_unheld(&mut studio, (!replace).then_some(&project))?;
+                let mut differences = snapshot_differences(&project, &studio)?;
+                differences.retain(|path| !only_a_folder(&project, &studio, path));
+                let mut plan = reconciliation_push_plan_for_paths_with_prepared_settings(
+                    &studio,
+                    &project,
+                    &differences,
+                    &HashMap::new(),
+                    false,
+                    replace,
+                )?;
+                (plan.changed_paths).extend(stage.lacked_folders(&studio, &project)?);
+                let sent = (differences, &*plan.changed_paths);
+                super::super::push_flow::stage_sent_paths(&stage, sent, &project, true)?;
+                append_described_changes(&context(&root), (&stage, source), &studio, &mut plan)?;
+                let mut given = config::composed_services(&stage.project_root, &services, &[])?;
+                let given = given.remove(SERVICE).context("The service is not given")?;
+                let named = |mut index: usize| {
+                    let mut names = Vec::new();
+                    while let Some(parent) = given.instances[index].parent_index {
+                        names.push(&*given.instances[index].name);
+                        index = parent;
+                    }
+                    names.reverse();
+                    names.join(".")
+                };
+                let sent = |index: &usize| {
+                    let target = format!("{SERVICE}/{}", given.instances[*index].settings_id);
+                    plan.target_settings_ids.contains(&target)
+                };
+                let scripts = (plan.changed_paths.iter()).filter(|path| is_source_path(path));
+                let mut made = (0..given.instances.len())
+                    .filter(sent)
+                    .map(named)
+                    .collect::<BTreeSet<_>>();
+                for script in scripts {
+                    let folder = script.parent().and_then(Path::file_name).unwrap();
+                    let inside = (0..given.instances.len())
+                        .map(named)
+                        .find(|name| name.to_lowercase().ends_with(folder.to_str().unwrap()))
+                        .context("The script's folder is not given")?;
+                    made.insert(format!("{inside}.Main"));
+                    made.insert(inside);
+                }
+                assert_eq!(made.iter().collect::<Vec<_>>(), expected, "{case}");
+                let known = plan
+                    .previous_paths
+                    .values()
+                    .map(|place| &place.path_segments);
+                let known = known.collect::<Vec<_>>();
+                assert!(
+                    known.iter().all(|place| **place == [SERVICE]),
+                    "{case}: {known:?}"
+                );
+                let other = (plan.changed_paths.iter()).find(|path| {
+                    !is_source_path(path) && !crate::snapshot::export::is_store_path(path)
+                });
+                assert!(replace || other.is_none(), "{case}: {other:?}");
             }
         }
         Ok(())

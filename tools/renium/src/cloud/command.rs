@@ -240,6 +240,9 @@ pub(crate) const JOBS: &[(&[&str], &[&str])] = &[
     ),
     (&["version", "versions", "history"], &["place", "history"]),
     (&["places"], &["place", "list"]),
+    (&["log", "logs"], &["server", "logs"]),
+    (&["restart", "migrate"], &["universe", "migrate"]),
+    (&["metrics"], &["analytics", "metrics"]),
     (&["player", "players", "servers"], &["server"]),
     (
         &[
@@ -375,7 +378,7 @@ impl CloudMethod {
 const BATCH_HELP: &str = r#"The requests run one after the other, up to the first that fails:
   {"requests": [
     {"method": "GET", "path": "/cloud/v2/users/1"},
-    {"method": "PATCH", "path": "/cloud/v2/universes/{universe}", "query": {"updateMask": "displayName"}, "body": {"displayName": "Name"}}
+    {"method": "PATCH", "path": "/cloud/v2/universes/{universe}/places/{place}", "query": {"updateMask": "displayName"}, "body": {"displayName": "Lobby"}}
   ]}
 A request also takes id, which its answer repeats, pathParams, form, files, headers, outputFile and timeoutSeconds."#;
 
@@ -901,7 +904,7 @@ fn batch_command(
     let mut batch = read_json(&args.json)?;
     let object = batch
         .as_object_mut()
-        .context("Cloud batch must be an object")?;
+        .context("The batch is not as `rbx oc batch --help` shows it: the list stands in an object, as its requests")?;
     object
         .entry("keyEnv")
         .or_insert_with(|| Value::String(key_env.to_string()));
@@ -911,7 +914,18 @@ fn batch_command(
             .or_insert_with(|| Value::String(oauth_env.to_string()));
     }
     object.entry("anonymous").or_insert(Value::Bool(anonymous));
-    execute_with_identity(identity, &batch).map_err(cloud_error)
+    execute_with_identity(identity, &batch).map_err(|Failure(mut error)| {
+        let detail = error.d.as_mut().and_then(Value::as_object_mut);
+        let answers = detail.and_then(|detail| detail.remove("responses"));
+        error.d = error.d.filter(|detail| *detail != json!({}));
+        let error = cloud_error(Failure(error));
+        match answers {
+            Some(answers) if answers != json!([]) => {
+                anyhow::anyhow!("{error}\nThe requests before it went through: {answers}")
+            }
+            _ => error,
+        }
+    })
 }
 
 pub(crate) fn cloud_error(failure: Failure) -> anyhow::Error {

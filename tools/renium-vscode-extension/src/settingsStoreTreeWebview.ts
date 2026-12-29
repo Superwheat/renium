@@ -85,15 +85,18 @@ function createSettingsStoreTree(options){
   }
   function select(id){
     selectedId=id;var node=byId[id];paint();
-    if(node)options.onSelect(node);
+    if(node)options.onSelect(node,true);
   }
-  function setTree(value){
-    tree=value;expanded={};selectedId=null;query='';searchCollapsed={};searchElement.value='';treeElement.scrollTop=0;indexTree();
+  function setTree(value,again){
+    tree=value;
+    if(!again){expanded={};selectedId=null;query='';searchCollapsed={};searchElement.value='';treeElement.scrollTop=0}
+    indexTree();
+    searchElement.placeholder=tree?('Search '+tree.instanceCount+' instances'):'Search';
+    if(again){render();return}
     var large=tree&&tree.instanceCount>800;
     var roots=(tree&&tree.roots)||[];
     (function walk(list,depth){for(var i=0;i<list.length;i++){var node=list[i];if(node.children&&node.children.length&&(!large||depth===0))expanded[node.settingsId]=true;if(node.children)walk(node.children,depth+1)}})(roots,0);
     selectedId=roots.length?roots[0].settingsId:null;
-    searchElement.placeholder=tree?('Search '+tree.instanceCount+' instances'):'Search';
     render();
     if(selectedId)options.onSelect(byId[selectedId]);
   }

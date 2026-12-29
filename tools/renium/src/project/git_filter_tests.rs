@@ -370,6 +370,70 @@ fn a_clone_of_a_project_from_0_7_8_is_set_up_and_its_stores_stay_binary() {
 }
 
 #[test]
+fn links_two_branches_added_merge_in_the_clone() {
+    let root = temp_dir("git-filter-links");
+    let git = |arguments: &[&str]| {
+        let owned = arguments.iter().map(|&text| text.to_string());
+        run_git_checked("git", &owned.collect::<Vec<_>>(), &root)
+    };
+    git(&["init"]).unwrap();
+    fs::write(root.join(".gitattributes"), ATTRIBUTES.join("\n")).unwrap();
+    git(&["add", "-A"]).unwrap();
+    configure("git", &root).unwrap();
+    let named = git(&[
+        "check-attr",
+        "merge",
+        "a/renium-link.json",
+        "a/.renium/link.lock.json",
+    ]);
+    assert_eq!(named.unwrap().matches("merge: renium-links").count(), 2);
+    let attributes = root.join(".git").join("info").join("attributes");
+    let held = fs::read(&attributes).unwrap();
+    configure("git", &root).unwrap();
+    assert_eq!(fs::read(&attributes).unwrap(), held);
+
+    let link = |id: &str, name: &str| {
+        json!({
+            "id": id, "readOnly": true, "source": {"type": "local", "path": "links/A.luau"},
+            "targets": [{"service": "ReplicatedStorage", "path": ["ReplicatedStorage", name]}],
+        })
+    };
+    let file = |name: &str, links: serde_json::Value| {
+        let path = root.join(name);
+        fs::write(
+            &path,
+            json!({"version": 1, "links": links, "broken": []}).to_string(),
+        )
+        .unwrap();
+        Some(path)
+    };
+    let merge = |theirs| {
+        let ours = file("ours", json!([link("a", "A"), link("b", "B")]));
+        let merged = super::super::version_control::vc_merge(crate::cli::args::VcMergeArgs {
+            base: file("base", json!([link("a", "A")])),
+            ours: ours.clone(),
+            theirs: file("theirs", theirs),
+            staged: None,
+            path: Some("renium-link.json".to_string()),
+            output: None,
+            prefer: None,
+            resolve: Vec::new(),
+            pretty: false,
+        });
+        (merged, fs::read_to_string(ours.unwrap()).unwrap())
+    };
+    let (merged, text) = merge(json!([link("a", "A"), link("c", "C")]));
+    merged.unwrap();
+    let ids = ["\"a\"", "\"b\"", "\"c\""].map(|id| text.matches(id).count());
+    assert_eq!(ids, [1, 1, 1], "{text}");
+    // Two links to one place are no manifest: the user has to say which.
+    let (merged, text) = merge(json!([link("a", "A"), link("c", "B")]));
+    assert!(merged.is_err());
+    assert!(text.contains("<<<<<<< ours"), "{text}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_merge_of_texts_gives_text_and_one_of_files_a_file() {
     let root = temp_dir("git-filter-merge");
     let with = |name: &str, property: &str| {

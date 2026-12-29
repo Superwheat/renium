@@ -17,6 +17,7 @@ import {
   pickWorkspaceRoot,
   type RobloxModelFormat,
 } from "./utils";
+import { isBinaryProjectFile, storeTextUri } from "./storeDiff";
 import { FileExplorerModel } from "./fileExplorerModel";
 import { FileExplorerViewProvider } from "./fileExplorerView";
 import { FilePropertiesViewProvider } from "./filePropertiesView";
@@ -91,6 +92,7 @@ export class FileExplorerController implements vscode.Disposable {
       desyncPackageLink: (node) => this.desyncPackageLink(node),
       copyPath: (node) => this.copyPath(node),
       showHistory: (node) => this.showHistory(node),
+      showText: (title, text, current) => this.showText(title, text, current),
       importModel: (node, modelPaths) => this.importModel(node, modelPaths),
       exportModel: (node) => this.exportModel(node),
       createLink: (node) => this.createLink(node),
@@ -763,6 +765,16 @@ export class FileExplorerController implements vscode.Disposable {
       await vscode.window.showTextDocument(document, { preview: true });
     } catch (error) {
       vscode.window.showErrorMessage(`Could not read the history of ${instance}. ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async showText(title: string, text: string, current?: vscode.Uri): Promise<void> {
+    const before = this.readonlyScriptProvider.uriForText(`${title} (before)`, text);
+    if (current) {
+      const now = isBinaryProjectFile(current) ? storeTextUri(current) : current;
+      await vscode.commands.executeCommand("vscode.diff", before, now, `History: ${title}`);
+    } else {
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(before), { preview: true });
     }
   }
 

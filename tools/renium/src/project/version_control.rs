@@ -3221,6 +3221,53 @@ impl VcResolve for VcSides {
     }
 }
 
+/// Merges the three versions of a file of links or places by its entries.
+/// What both sides changed is a conflict, which stands in the file as Git
+/// marks one, unless `prefer` (`true` ours) decides it.
+fn merge_link_file(
+    label: &str,
+    [base, ours, theirs]: [&Path; 3],
+    output: Option<&Path>,
+    prefer: Option<bool>,
+) -> Result<()> {
+    // The next `rbx lk` finds out what the lock says of a copy both changed.
+    let prefer = prefer.or(label.ends_with("link.lock.json").then_some(true));
+    let read = |path: &Path| {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let text = text.trim_start_matches('\u{feff}').trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(text)
+            .map(Some)
+            .with_context(|| format!("Invalid JSON in {label}"))
+    };
+    let merged = read(base).and_then(|base| {
+        super::json_merge::merged(
+            base.as_ref(),
+            read(ours)?.as_ref(),
+            read(theirs)?.as_ref(),
+            prefer,
+        )
+    });
+    let merged = merged.and_then(|merged| super::package_links::link_file_text(label, &merged));
+    match merged {
+        Ok(text) => write_bytes_if_changed(output.unwrap_or(ours), text.as_bytes()).map(drop),
+        Err(error) if output.is_some() => Err(error),
+        Err(error) => {
+            let names = ["ours", "base", "theirs"].map(|name| ["-L".to_string(), name.to_string()]);
+            let files = [ours, base, theirs].map(|file| file.display().to_string());
+            let mut arguments = vec!["merge-file".to_string()];
+            arguments.extend(names.into_iter().flatten().chain(files));
+            let _ = run_git_checked("git", &arguments, Path::new("."));
+            bail!(
+                "{label}: {error:#}. `rbx vcm --staged {label} --prefer ours|theirs` takes that side for it, and every other change of both sides stays; then `git add {label}`"
+            )
+        }
+    }
+}
+
 pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     let staged = args.staged.as_deref().map(staged_versions).transpose()?;
     if let Some(versions) = &staged {
@@ -3249,6 +3296,20 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
         .path
         .clone()
         .unwrap_or_else(|| ours.display().to_string());
+    if Path::new(&label)
+        .extension()
+        .is_some_and(|kind| kind == "json")
+    {
+        let output = args.output.as_deref();
+        merge_link_file(&label, [&base, &ours, &theirs], output, sides.rest)?;
+        return match staged.is_some() {
+            true => print_json_output(
+                &json!({"ok": true, "path": label, "next": format!("git add {label}")}),
+                args.pretty,
+            ),
+            false => Ok(()),
+        };
+    }
     // Git keeps what its merge driver writes as it is, and holds the stores
     // of a project as text.
     let as_text = args.output.is_none() && [&ours, &theirs].iter().any(|side| is_text(side));
