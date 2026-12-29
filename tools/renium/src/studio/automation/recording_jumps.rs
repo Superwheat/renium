@@ -33,6 +33,9 @@ const LARGE: usize = BLOCKS / 33;
 /// And at least so many of them high and wide: the edge of something that
 /// moves passes over a strip at once.
 const THICK: usize = 3;
+/// In how many pictures in a row a thinner strip flips at least: something
+/// that shakes while it moves passes back over its edge once or twice.
+const LASTS: usize = 4;
 const MOST_TOLD: usize = 4;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -271,15 +274,31 @@ impl Jumps {
             }
             second
         };
-        let turns = |block: usize| {
-            let (Some(next), Some(earlier)) = (after.first(), before.get(1)) else {
+        let turns_at = |at: usize, block: usize| {
+            let around = (at.checked_sub(2))
+                .and_then(|first| self.seen.get(first))
+                .zip(self.seen.get(at + 1));
+            let Some((earlier, next)) = around else {
                 return false;
             };
+            let (last, this) = (&self.seen[at - 1], &self.seen[at]);
             let (into, out) = (this.change[block], next.change[block]);
             let least = into.min(out).min(last.change[block]);
             least > LEAST
+                && this.step - earlier.until <= NEAR
+                && next.step - this.step <= NEAR
                 && differs(&next.points, &last.points, block) < 0.3 * least
                 && differs(&this.points, &earlier.points, block) < 0.3 * least
+        };
+        let turns = |block: usize| turns_at(at, block);
+        let lasts = |block: usize| {
+            let turning = |at: &usize| turns_at(*at, block);
+            let after = (at..self.seen.len()).take_while(turning).count();
+            after > 0 && after + (0..at).rev().take_while(turning).count() >= LASTS
+        };
+        let is_thick = |blocks: &[usize]| {
+            let [_, _, width, height] = area(blocks);
+            (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32
         };
         let marked = |is: &dyn Fn(usize) -> bool| {
             let marked = (0..BLOCKS)
@@ -293,9 +312,17 @@ impl Jumps {
         };
 
         // What goes back and forth between two places turns at both.
-        let (blocks, weight) = marked(&turns);
-        let all = (0..BLOCKS).filter(|block| turns(*block)).count();
-        if all >= SMALLEST && blocks.len() >= STRONG.0 || is_enough(&blocks, weight) {
+        let flips = |is: &dyn Fn(usize) -> bool| {
+            let (blocks, weight) = marked(is);
+            let all = (0..BLOCKS).filter(|block| is(*block)).count();
+            let enough = all >= SMALLEST && blocks.len() >= STRONG.0 || is_enough(&blocks, weight);
+            enough.then_some((blocks, weight))
+        };
+        let found = flips(&turns).and_then(|(blocks, weight)| match is_thick(&blocks) {
+            true => Some((blocks, weight)),
+            false => flips(&lasts),
+        });
+        if let Some((blocks, weight)) = found {
             return self.add(at, &blocks, weight, Kind::Flips(self.seen[at].frame));
         }
         let (blocks, weight) =
@@ -341,8 +368,7 @@ impl Jumps {
             return;
         }
 
-        let [_, _, width, height] = area(&blocks);
-        let thick = (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32;
+        let thick = is_thick(&blocks);
         let motion = if thick {
             0.5 * mean(&blocks, usual)
         } else {
@@ -627,6 +653,21 @@ mod tests {
         assert!(
             matches!(small[..], [(15..18, Kind::Flips(20..24))]),
             "{small:?}"
+        );
+        // The upper edge of a head that shakes a little while it walks, and of
+        // one that never stops.
+        let shakes = |until: u32| {
+            film(40, 0, |picture| {
+                let up = (20..until).contains(&picture) && picture % 2 == 0;
+                let top = if up { 110 } else { 120 };
+                vec![([300, top, 60, 230 - top], 230)]
+            })
+        };
+        assert_eq!(shakes(24), [], "a step or two");
+        let shaken = shakes(34);
+        assert!(
+            matches!(shaken[..], [(20..24, Kind::Flips(30..35))]),
+            "{shaken:?}"
         );
         let blinks = film(90, 0, |picture| {
             let on = [20, 40, 60].contains(&picture);
