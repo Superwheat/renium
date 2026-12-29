@@ -52,7 +52,6 @@ import {
   resolveExplorerCliPath,
   runJsonCli,
   settingsFileForService,
-  workspaceRoot,
 } from "./fileExplorerCore";
 
 const MAX_STORE_DROPPED_BASE64_CHARS = 4 * Math.ceil(MAX_STORE_DROPPED_BYTES / 3);
@@ -149,9 +148,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     if (process.platform !== "win32" || this.packageCursorProcess) {
       return;
     }
-    const root = workspaceRoot();
     const config = getExplorerConfig();
-    const cursorPollCliPath = resolveExplorerCliPath(root, config.cliPath);
+    const cursorPollCliPath = resolveExplorerCliPath(config.cliPath);
     const { child } = spawnTrackedProcess(
       cursorPollCliPath,
       ["cursor-poll", "--interval-ms", "16"],

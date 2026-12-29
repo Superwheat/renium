@@ -34,6 +34,9 @@ pub(super) fn probe_operation(
 ) -> Result<serde_json::Value> {
     use serde_json::json;
     match operation {
+        NativeOperation::Gamepad if crate::studio::headless::of(pid).is_some() => {
+            Ok(json!({"contract": "requests to headless Studio"}))
+        }
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
         | NativeOperation::Capture
@@ -46,7 +49,8 @@ pub(super) fn probe_operation(
         | NativeOperation::TerrainObservation
         | NativeOperation::AttributeObservation
         | NativeOperation::TextureMemory
-        | NativeOperation::FpsUnlock => {
+        | NativeOperation::FpsUnlock
+        | NativeOperation::Gamepad => {
             let resolved = match title {
                 "" => super::target_name(pid, title).unwrap_or_default(),
                 title => title.to_owned(),
@@ -72,10 +76,8 @@ pub(super) fn probe_operation(
                 "Target is not Roblox Studio"
             );
             let view = studio_view(pid, true)?;
-            crate::studio::input::preflight_capture_access()?;
-            Ok(
-                json!({"executable":executable,"view":view,"contract":"PID-scoped macOS window APIs"}),
-            )
+            let film = film::probe(pid)?;
+            Ok(json!({"executable":executable,"view":view,"contract":film["contract"]}))
         }
         NativeOperation::StudioActions => {
             properties::studio_action::NativeMacStudioAction::probe(pid)
@@ -105,9 +107,6 @@ pub(super) fn probe_operation(
             probe_file(&process_executable_path(pid)?, operation)
         }
         NativeOperation::InstanceLimit => instance_limit(&process_executable_path(pid)?),
-        NativeOperation::Gamepad if crate::studio::headless::of(pid).is_some() => {
-            Ok(json!({"contract": "requests to headless Studio"}))
-        }
         _ => Err(unsupported(operation).into()),
     }
 }
@@ -144,6 +143,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
         | NativeOperation::FpsUnlock
+        | NativeOperation::Gamepad
         | NativeOperation::PackageNotices
         | NativeOperation::SeparateSaves
         | NativeOperation::TestPanels
@@ -236,7 +236,6 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::Input => {
             "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
         }
-        NativeOperation::Gamepad => "Virtual gamepad input is only supported on Windows",
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
         }
@@ -1504,6 +1503,10 @@ fn install_studio_patch(studio: &Path, state: &StudioPatchState) -> Result<()> {
     })();
     let _ = remove_file_if_present(&entitlements);
     if let Err(error) = result {
+        if !patch_artifacts_present(studio) {
+            remove_file_if_present(&studio_patch_journal()?)?;
+            return Err(error);
+        }
         return match restore_unmodified_studio(state) {
             Ok(()) => Err(error).context("The original Roblox Studio app was restored"),
             Err(rollback) => {
@@ -1613,7 +1616,26 @@ pub fn begin_studio_patch_removal() -> Result<StudioPatchRemoval> {
     })
 }
 
+/// Since version 13 macOS lets an app change another one only with a permission
+/// that the user gives.
+fn name_missing_permission(error: anyhow::Error) -> anyhow::Error {
+    let refused = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.raw_os_error() == Some(libc::EPERM));
+    if !refused {
+        return error;
+    }
+    error.context(
+        "macOS does not let the app that runs Renium change Roblox Studio. The user has to allow it in System Settings > Privacy & Security > App Management and restart that app; then run `rbx setup`",
+    )
+}
+
 pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
+    install_current_patch(dry_run).map_err(name_missing_permission)
+}
+
+fn install_current_patch(dry_run: bool) -> Result<PathBuf> {
     if HELPER_BYTES.is_empty() || LAUNCHER_BYTES.is_empty() {
         bail!("This Renium build does not contain macOS Studio helper artifacts");
     }

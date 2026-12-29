@@ -29,6 +29,12 @@ pub(crate) struct PluginArgs {
     command: PluginCommand,
 }
 
+impl PluginArgs {
+    pub(crate) fn installs(&self) -> bool {
+        matches!(self.command, PluginCommand::Install { path: Some(_), .. })
+    }
+}
+
 #[derive(Subcommand)]
 enum PluginCommand {
     /// Create a standalone Rust starter, with its SDK included. Does not build it.

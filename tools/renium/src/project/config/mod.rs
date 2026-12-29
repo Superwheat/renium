@@ -42,6 +42,7 @@ mod model_json;
 mod parts;
 mod projection;
 mod projection_references;
+mod reach;
 mod syncback;
 mod validation;
 mod write_back;
@@ -61,6 +62,7 @@ pub(crate) use parts::{
     note_some_services, only_gives_values, project_part, remembered_files, services_given_values,
     syncs_parts, without_values, write_project_parts,
 };
+pub(crate) use reach::{distrust, ensure_reachable, is_of_git, may_change, note_since};
 pub(crate) use write_back::{
     Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,
 };
@@ -4167,7 +4169,7 @@ pub(crate) fn rojo_project_files(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut projects = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        if is_rojo_project(&path) {
+        if is_rojo_project(&path) && !crate::system::listing::is_apple_double(&path) {
             projects.push(path);
         }
     }
@@ -4220,19 +4222,44 @@ fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> 
 }
 
 /// The settings that only the user can give, for every Studio here.
-const USER_SETTINGS: [&str; 4] = [
+const USER_SETTINGS: [&str; 5] = [
+    reach::SETTING,
     "studioAudioMode",
     "studioFpsMode",
     "studioProgram",
     "studioHeadlessProgram",
 ];
 
+/// Programs the editor starts, which it takes from the user's settings alone.
+const PROGRAM_SETTINGS: [&str; 4] = [
+    "cliPath",
+    "gitSync.gitPath",
+    "link.gitPath",
+    "wallySync.wallyPath",
+];
+
+impl ConfigArgs {
+    /// Whether it sets which programs run here, or which projects are trusted.
+    pub(crate) fn chooses_programs(&self) -> bool {
+        let ConfigCommand::Set(set) = &self.command else {
+            return false;
+        };
+        let key = set.key.split('=').next().unwrap_or_default();
+        config_setting(key).is_ok_and(|setting| {
+            let own = [reach::SETTING, "studioProgram", "studioHeadlessProgram"];
+            own.contains(&setting.key) || PROGRAM_SETTINGS.contains(&setting.key)
+        })
+    }
+}
+
 /// Where a setting goes: the scope a command named, else the only one it can have.
 fn scope_of(named: Option<ConfigScope>, key: &str) -> ConfigScope {
-    named.unwrap_or(match USER_SETTINGS.contains(&key) {
-        true => ConfigScope::User,
-        false => ConfigScope::Place,
-    })
+    named.unwrap_or(
+        match USER_SETTINGS.contains(&key) || PROGRAM_SETTINGS.contains(&key) {
+            true => ConfigScope::User,
+            false => ConfigScope::Place,
+        },
+    )
 }
 
 fn validate_scope(scope: ConfigScope, value: &Value) -> Result<()> {
@@ -6118,6 +6145,7 @@ mod tests {
             json!({"studioAudioMode": "auto"}),
             json!({"studioAudioMode": "mute"}),
             json!({"studioProgram": "renium"}),
+            json!({"trustedProjects": ["/home/me/shared"]}),
             json!({"studioHeadlessProgram": "/opt/renium-engine/renium-headless"}),
         ] {
             validate_merged_config(&value).unwrap();

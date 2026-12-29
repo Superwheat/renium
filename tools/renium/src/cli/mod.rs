@@ -343,7 +343,7 @@ fn names() -> clap::Command {
         *subcommand = std::mem::take(subcommand).after_help(*examples);
     }
     command.term_width(0).before_help(
-        "New here? In a Roblox project folder run `rbx init` once, then read the RENIUM.md it creates.",
+        "New here? Run `rbx init` once in a folder for your game, open the place in Studio, and `rbx lon` keeps the two in sync. `rbx docs` lists the guides; an agent reads the RENIUM.md that init writes for it.",
     ).after_help(
         "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
@@ -1136,7 +1136,7 @@ pub(super) enum Commands {
     #[command(
         name = "setup",
         alias = "setup-renium",
-        about = "Install or repair the CLI, plugin and PATH"
+        about = "Install or repair the Studio plugin and tell the coding agents here of Renium"
     )]
     Setup(SetupArgs),
     #[command(
@@ -2087,10 +2087,10 @@ pub(super) struct LuauRunnerArgs {
         help = "Seconds a detached runner stays alive, up to 3600"
     )]
     pub(super) lifetime: f64,
-    /// Set for a run the user issued: during Play its connections and
-    /// scheduled threads stay alive for a while after the chunk returns.
+    /// Set for a run the user issued: how many seconds its connections and
+    /// scheduled threads stay alive during Play after the chunk returns.
     #[arg(skip)]
-    pub(super) keep_alive: bool,
+    pub(super) keep_alive: Option<f64>,
 }
 
 #[derive(Parser)]
@@ -3489,15 +3489,12 @@ pub(super) struct SetupArgs {
         long
     )]
     pub(super) dir: Option<String>,
-    #[arg(
-        help = "Only download/copy without installing; print where the plugin would go",
-        long
-    )]
+    #[arg(help = "Change nothing; print where the plugin would go", long)]
     pub(super) dry_run: bool,
     #[arg(help = "Report the installation state", long)]
     pub(super) status: bool,
     #[arg(
-        help = "Reinstall the Studio plugin and the agent hints (PATH is left as the installer set it)",
+        help = "Install the Studio plugin and the notes for agents again (PATH stays as the installer set it)",
         long,
         alias = "reinstall"
     )]

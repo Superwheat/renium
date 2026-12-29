@@ -1839,15 +1839,12 @@ pub(crate) fn start(
         false => BridgeTarget::Client,
     };
     let pid = bridge.studio_pid_for_selector(shows, player)?;
-    // Only copying a window needs what a Mac may refuse, not what Studio itself
-    // hands over.
     let refused = (!windowless)
-        .then(input_inject::preflight_capture_access)
-        .and_then(Result::err)
-        .filter(|_| {
-            cfg!(not(target_os = "macos"))
-                || probes::run(pid, "", NativeOperation::Recording).is_err()
-        });
+        .then(|| match cfg!(target_os = "macos") {
+            true => probes::run(pid, "", NativeOperation::Recording).map(drop),
+            false => input_inject::preflight_capture_access(),
+        })
+        .and_then(Result::err);
     // Longer than the recording, which ends by itself without a word.
     let watched = |size| {
         Some(Watched {

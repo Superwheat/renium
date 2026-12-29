@@ -545,7 +545,11 @@ function virtualInput:SendTextInput(text)
 end
 
 local players = new("Players", nil, { Name = "Players" })
-local localPlayer = new("Player", players, { Name = "Player1" })
+local localPlayer = new("Player", players, {
+	Name = "Player1",
+	DevComputerCameraMode = roblox.Enum.DevComputerCameraMovementMode.Classic,
+	DevTouchCameraMode = roblox.Enum.DevTouchCameraMovementMode.Classic,
+})
 function localPlayer:GetNetworkPing()
 	return 0.03
 end
@@ -659,6 +663,9 @@ local runtimeGame = {
 	SetAttribute = function() end,
 }
 local codec = {}
+local Gaze = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeGaze.module.luau"), {
+	environment = { game = runtimeGame, workspace = services.Workspace, Enum = Enum, Vector2 = Vector2, Vector3 = Vector3, CFrame = CFrame },
+})()
 local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), {
 	environment = {
 		game = runtimeGame,
@@ -684,7 +691,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		os = virtualOs,
 		task = virtualTask,
 		script = { Parent = { BridgePace = { unixMillis = function() return math.round(virtualClock * 1000) end },
-			BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+			BridgeGaze = Gaze, BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
 		require = function(module) return module end,
 	},
 })()
@@ -1234,7 +1241,7 @@ do
 	result = input(click)
 	assert(
 		lines(result)
-			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, in a Studio with a window on a Mac only Escape there|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
+			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
 		lines(result)
 	)
 	readScreen({ watch = {} })
@@ -2706,7 +2713,7 @@ part("Aside", workspace, -200, 300, 50, 60)
 part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
 for _, name in { "Behind", "Aside" } do
 	message = failure({ clickPath("Workspace." .. name) })
-	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so go there first (rbx go)`, message)
+	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so look at it or go there first (look Workspace.{name}, rbx go)`, message)
 end
 local facing, behind = camera.CFrame, workspace:FindFirstChild("Behind")
 camera.CameraType = Enum.CameraType.Custom

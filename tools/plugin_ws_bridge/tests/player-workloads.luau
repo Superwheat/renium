@@ -104,6 +104,7 @@ local function client()
 	new("PlayerGui", player)
 	local backpack = new("Backpack", player)
 	local shown = { replicator = true }
+	local gaze = { turn = function(camera, look) camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + look) end }
 	local module = luau.load(source, {
 		environment = {
 			game = {
@@ -126,6 +127,8 @@ local function client()
 			workspace = workspace,
 			os = { clock = function() return clock end },
 			Enum = Enum,
+			script = { Parent = { BridgeGaze = gaze } },
+			require = function(module) return module end,
 			Vector3 = Vector3,
 			CFrame = CFrame,
 			RaycastParams = { new = function() return {} end },

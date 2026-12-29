@@ -4451,6 +4451,14 @@ fn a_word_names_the_scripts_of_a_service_without_a_store_and_of_a_mapped_folder(
         fs::create_dir_all(fx.root.join(file).parent().unwrap()).unwrap();
         fs::write(fx.root.join(file), "return 1\n").unwrap();
     }
+    // What macOS puts beside a file on some drives is none of the project.
+    for file in ["src/StarterPack/Tools/._Axe.luau", "._a.project.json"] {
+        fs::write(fx.root.join(file), b"\0\x05\x16\x07\0\x02\0\0Mac OS X").unwrap();
+    }
+    let scripts = run("f StarterPack -c ModuleScript").ok();
+    assert_eq!(scripts.as_array().map(Vec::len), Some(1), "{scripts}");
+    let projects = crate::project::config::rojo_project_files(&fx.root).unwrap();
+    assert!(projects.is_empty(), "{projects:?}");
     assert_eq!(run("f Axe").ok()[0]["path"], "StarterPack.Tools.Axe");
     let refused = run("bs Tools -p Nope=1").err();
     assert!(

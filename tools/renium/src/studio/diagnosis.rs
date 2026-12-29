@@ -628,6 +628,12 @@ pub(crate) fn blocked_launch() -> Option<String> {
     studio_permission_prompts().launch_block
 }
 
+/// Whether macOS shows a question that may hold a window until it is answered.
+pub(crate) fn a_question_waits() -> bool {
+    let prompts = studio_permission_prompts();
+    prompts.unread > 0 || !prompts.named.is_empty()
+}
+
 /// How long a Studio's request to open its place must have stayed pending
 /// before a permission prompt on screen counts as what holds it. A launch
 /// that proceeds logs the start of the open within a second of asking.
@@ -1545,6 +1551,8 @@ pub(crate) fn is_hopeless(diagnosis: &Value, clients: &[Value]) -> bool {
             && !may_still_connect(diagnosis, clients)
 }
 
+pub(crate) const NOT_CONNECTED: &str = "The project's Studio did not connect";
+
 /// The refusal of a request that found no Studio of its project after
 /// `waited`: the verdict alone where none runs or the place is not open.
 pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
@@ -1556,7 +1564,7 @@ pub(crate) fn refusal(diagnosis: &Value, waited: Duration) -> String {
         true => String::new(),
         false => format!(" within {:.1}s", waited.as_secs_f64()),
     };
-    format!("No Studio runtime connected to this project{within}. {verdict}")
+    format!("{NOT_CONNECTED}{within}. {verdict}")
 }
 
 /// What a request waits for while no Studio of its project is connected.
