@@ -236,7 +236,8 @@ fn named_push(
 
 /// A full push whose files match the last verified one answers "unchanged"
 /// when Studio still carries that push's proof; otherwise the candidate is
-/// handed on so the new push can continue its native observers.
+/// handed on so the new push can continue its native observers. Where the
+/// record of the last sync is gone (`git clean`), it is written again.
 fn reuse_verified_full_push(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -262,6 +263,13 @@ fn reuse_verified_full_push(
         log_global(5, format_args!("[renium] baseline: full push unchanged"));
         let left = &candidate.cached.left;
         let answer = own_changes::unchanged_answer(context, bridge, services, left)?;
+        let key = PairIdentity::from_context(context, bridge)?.pair_key();
+        let record = pull_state_path(Path::new(&context.root), &key);
+        super::common_state::wait_until_settled(&record);
+        if left.changed.is_empty() && !record.exists() {
+            let (paths, held) = (&candidate.cached.paths, &candidate.cached.project);
+            remember_pushed(context, bridge, paths, held)?;
+        }
         if let Some(runtime) = context.runtime_id.as_deref() {
             candidate.cached.renew();
             bridge

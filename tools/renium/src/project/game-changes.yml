@@ -20,6 +20,7 @@ jobs:
       HEAD: ${{ github.event.pull_request.head.sha }}
       PULL: ${{ github.event.pull_request.number }}
       GH_TOKEN: ${{ github.token }}
+      PROJECT: "{project}"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -31,23 +32,40 @@ jobs:
           unzip -q "$RUNNER_TEMP/renium.zip" -d "$RUNNER_TEMP/renium"
           chmod +x "$RUNNER_TEMP/renium/renium"
       - name: Compare the game before and after
-        working-directory: "{folder}"
         run: |
-          title='Changes in the game'
-          "$RUNNER_TEMP/renium/renium" --output-mode text cmp "$BASE...$HEAD" > "$RUNNER_TEMP/changes.txt" 2>&1 ||
-            title='The game could not be compared'
-          {
-            echo '<!-- renium game changes -->'
-            echo "### $title"
-            echo '~~~~~~~~diff'
-            head -c 60000 "$RUNNER_TEMP/changes.txt"
-            echo
-            echo '~~~~~~~~'
-            if [ "$(wc -c < "$RUNNER_TEMP/changes.txt")" -gt 60000 ]; then
-              echo "The rest did not fit here. \`rbx cmp $BASE...$HEAD\` shows all of it."
+          git tag -f before "$(git merge-base "$BASE" "$HEAD")" > /dev/null
+          git tag -f after "$HEAD" > /dev/null
+          comment="$RUNNER_TEMP/comment.md"
+          changes="$RUNNER_TEMP/changes.txt"
+          printf '<!-- renium game changes -->\n### Changes in the game\n' > "$comment"
+          # Every project of the repository, also one that is gone afterwards.
+          git -c core.quotePath=false ls-files --with-tree=before '*renium.project.json*' ":(literal)$PROJECT" |
+            sed 's|[^/]*$||' | sort -u > "$RUNNER_TEMP/projects.txt"
+          while read -r folder; do
+            [ -z "$folder" ] || printf '\n**%s**\n' "${folder%/}" >> "$comment"
+            if ! ls "./$folder" 2> /dev/null | grep -q 'project\.json'; then
+              echo 'This project is gone.' >> "$comment"
+              continue
             fi
-          } > "$RUNNER_TEMP/comment.md"
-          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+            (cd "./$folder" && "$RUNNER_TEMP/renium/renium" --output-mode text cmp before..after) > "$changes" 2>&1 < /dev/null ||
+              echo 'It could not be compared:' >> "$comment"
+            room=$((60000 - $(wc -c < "$comment")))
+            {
+              echo '~~~~~~~~diff'
+              # A comment holds 65536 characters.
+              if [ "$(wc -c < "$changes")" -le "$room" ]; then
+                cat "$changes"
+              elif [ "$room" -gt 0 ]; then
+                head -c "$room" "$changes" | sed '$d'
+                echo '… more than fits here, --all prints it'
+              fi
+              echo '~~~~~~~~'
+            } >> "$comment"
+          done < "$RUNNER_TEMP/projects.txt"
+          if grep -q -e '--all prints' "$comment"; then
+            printf '\nAll of it: `rbx cmp %s...%s --all`\n' "$BASE" "$HEAD" >> "$comment"
+          fi
+          cat "$comment" >> "$GITHUB_STEP_SUMMARY"
       # A pull request from a fork may not write comments: its changes stand in
       # the summary of this run.
       - name: Tell it on the pull request

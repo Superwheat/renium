@@ -149,6 +149,7 @@ pub(crate) fn decode_for_row_chunks(
     bytes: &[u8],
 ) -> Result<(SettingsBytecode, RetainedRowColumns)> {
     let _span = crate::app::profile::span("store retained row columns");
+    let bytes = &*super::super::super::text::as_store(bytes)?;
     if super::super::blocks::is_block_store(bytes) {
         let (structure, blocks) = super::super::blocks::RowBlocks::decode(bytes)?;
         return Ok((structure, RetainedRowColumns::of_blocks(blocks)));

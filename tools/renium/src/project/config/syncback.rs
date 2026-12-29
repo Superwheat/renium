@@ -34,6 +34,7 @@ use crate::system::files::{
     atomic_write_file, discard_directory, path_extension_is, read_file_if_present,
     service_settings_path, sha256_hex,
 };
+use crate::system::listing::Listing;
 use crate::system::watch::FileWatcher;
 
 use super::adapter_format::{
@@ -127,7 +128,7 @@ fn create_adapter_stage(loaded: &LoadedProject, name: &str) -> Result<Projection
     if source_root.is_dir() {
         copy_directory_tree(&source_root, &copy.0)?;
     }
-    cache_script_naming(&copy.0, &loaded.project);
+    cache_script_naming(&copy.0, loaded);
     Ok(ProjectionStage::of_copy(copy, BTreeMap::new()))
 }
 
@@ -888,19 +889,12 @@ struct Found {
 
 impl Found {
     fn in_folder(folder: &Path) -> Result<Self> {
-        let mut found = Self::default();
-        if folder.is_dir() {
-            for entry in walkdir::WalkDir::new(folder).min_depth(1) {
-                let entry =
-                    entry.with_context(|| format!("Failed to scan {}", folder.display()))?;
-                if entry.file_type().is_dir() {
-                    found.folders.push(entry.into_path());
-                } else {
-                    found.files.push(entry.into_path());
-                }
-            }
-        }
-        Ok(found)
+        let listing = Listing::anew(folder);
+        let folders = listing.folders_under(folder).iter();
+        Ok(Self {
+            files: listing.all_under(folder)?.to_vec(),
+            folders: folders.filter(|at| *at != folder).cloned().collect(),
+        })
     }
 
     /// Leaves out the folders below `folder` that are projects of their own,
@@ -1831,7 +1825,7 @@ fn overlay_owner_provenance_at(
         .context("Overlay reverse owner no longer matches a project mount")?;
     let root = fresh_projection_stage(&env::temp_dir(), "renium-overlay-owner-")?;
     let result = (|| {
-        cache_script_naming(&root, &loaded.project);
+        cache_script_naming(&root, loaded);
         let mut staged_mount = mount.clone();
         staged_mount.target = staged_target.clone();
         let target = staged_target.segments();

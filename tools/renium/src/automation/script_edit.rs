@@ -1738,7 +1738,7 @@ fn add_script(loaded: &LoadedProject, path: &Path, source: &str, pushes: bool) -
         .file_name()
         .and_then(|name| name.to_str())
         .with_context(|| format!("{file} has no file name"))?;
-    config::cache_script_naming(&loaded.root, &loaded.project);
+    config::cache_script_naming(&loaded.root, loaded);
     let naming = config::project_script_naming(&loaded.project);
     let Some((class, stem, _)) = crate::editor::paths::infer_source_script(file_name, &naming)
     else {

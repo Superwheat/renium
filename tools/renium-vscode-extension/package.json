@@ -298,6 +298,11 @@
         "category": "Renium"
       },
       {
+        "command": "renium.fileExplorer.showHistory",
+        "title": "Show History",
+        "category": "Renium"
+      },
+      {
         "command": "renium.fileExplorer.importModel",
         "title": "Import Roblox Model",
         "category": "Renium"
@@ -374,6 +379,9 @@
       ]
     },
     "configurationDefaults": {
+      "workbench.diffEditorAssociations": {
+        "*.renium": "default"
+      },
       "remote.portsAttributes": {
         "renium(\\.exe)?\\W+(bd|bridge-daemon)\\W": {
           "label": "Renium",
@@ -468,6 +476,11 @@
         },
         {
           "command": "renium.fileExplorer.copyPath",
+          "when": "view == renium.fileExplorer",
+          "group": "navigation"
+        },
+        {
+          "command": "renium.fileExplorer.showHistory",
           "when": "view == renium.fileExplorer",
           "group": "navigation"
         }

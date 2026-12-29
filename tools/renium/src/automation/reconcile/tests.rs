@@ -263,21 +263,15 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_change()
--> Result<()> {
-    let root = crate::tests::support::temp_dir("restored-pull-baseline");
-    let project = root.join("renium.project.jsonc");
-    fs::write(&project, br#"{"schemaVersion":1,"sourceRoot":"src"}"#)?;
-    fs::create_dir_all(root.join("src/ReplicatedStorage/Pkg"))?;
-    let source = PathBuf::from("src/ReplicatedStorage/Pkg/Config.luau");
-    let added = PathBuf::from("src/ReplicatedStorage/Pkg/Added.luau");
-    fs::write(root.join(&source), b"return 'package'")?;
-    fs::write(root.join(&added), b"return 'added by restore'")?;
+/// The project at `root`, whose files at `paths` Live Sync last recorded.
+fn with_last_sync(root: &Path, key: &str, paths: &[PathBuf]) -> Result<BoundContext> {
     let context = BoundContext {
         id: 1,
         initialized: true,
-        project: project.to_string_lossy().into_owned(),
+        project: root
+            .join("renium.project.jsonc")
+            .to_string_lossy()
+            .into_owned(),
         root: root.to_string_lossy().into_owned(),
         experience: String::new(),
         source: root.join("src").to_string_lossy().into_owned(),
@@ -289,12 +283,12 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         plugin_build: None,
         fingerprint: String::new(),
     };
-    let initial = capture_snapshot(&root, &[PathBuf::from("src")])?;
+    let initial = capture_snapshot(root, paths)?;
     let record = PairRecord {
         version: RECORD_VERSION,
         identity: PairIdentity {
             experience: root.to_string_lossy().into_owned(),
-            project: project.to_string_lossy().into_owned(),
+            project: context.project.clone(),
             fingerprint: String::new(),
             game_id: None,
             place_id: None,
@@ -303,7 +297,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         mode: PairMode::Reconcile,
         conflict_preference: ConflictPreference::None,
         runtime_settings: Map::new(),
-        baseline: Some(store::StoredSnapshot::write(&root, "pull-test", &initial)?),
+        baseline: Some(store::StoredSnapshot::write(root, key, &initial)?),
         head: None,
         conflicts: Arc::default(),
         resolution_required: false,
@@ -314,7 +308,67 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         differences: Vec::new(),
         studio_differs: false,
     };
-    write_record(&context, "pull-test", &record)?;
+    write_record(&context, key, &record)?;
+    Ok(context)
+}
+
+/// Live Sync's record has what a pull wrote into the tree of the project,
+/// whichever file holds that.
+#[test]
+fn a_pull_into_the_project_file_counts_as_synced() -> Result<()> {
+    let link = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
+    let own = r#"{"schemaVersion":1,"tree":{"Lighting":{"$properties":{"Brightness":2}}}}"#;
+    let rojo = r#"{"name":"both","tree":{"$className":"DataModel","Lighting":{"$properties":{"Brightness":2}}}}"#;
+    for (file, own, rojo) in [
+        ("renium.project.jsonc", own, None),
+        ("default.project.json", link, Some(rojo)),
+    ] {
+        let root = crate::tests::support::temp_dir("pull-into-project-file");
+        fs::write(root.join("renium.project.jsonc"), own)?;
+        if let Some(rojo) = rojo {
+            fs::write(root.join(file), rojo)?;
+        }
+        fs::create_dir_all(root.join("src"))?;
+        let part = PathBuf::from(file).join("Lighting");
+        let parts = std::slice::from_ref(&part);
+        let initial = capture_snapshot(&root, parts)?;
+        let context = with_last_sync(&root, "pair", parts)?;
+        let services = ["Lighting".into()];
+        let stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+        let store = service_settings_path(&stage.import_project_root.join("Lighting"));
+        let mut studio = SettingsBytecode::read_file(&store)?;
+        (studio.instances[0].properties).insert("Brightness".into(), json!(5.0));
+        studio.write_file(&store)?;
+        stage.finish_projection(false)?;
+        let mut published = stage.publish(&root, false)?;
+        let pulled = published.take_pulled();
+        let bridge = crate::studio::bridge::routing_tests::fixture();
+        Coordinator::default().advance_pulled_baseline(&context, &bridge, "pair", pulled)?;
+        let now = capture_snapshot(&root, parts)?;
+        let text = fs::read_to_string(root.join(file))?;
+        assert!(
+            now != initial && text.contains("\"Brightness\":5"),
+            "{text}"
+        );
+        let synced = load_record(&context, "pair")?.unwrap().baseline.unwrap();
+        assert!(synced.load_scopes(&root, "pair", parts)? == now, "{file}");
+        let _ = fs::remove_dir_all(root);
+    }
+    Ok(())
+}
+
+#[test]
+fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_change()
+-> Result<()> {
+    let root = crate::tests::support::temp_dir("restored-pull-baseline");
+    let project = root.join("renium.project.jsonc");
+    fs::write(&project, br#"{"schemaVersion":1,"sourceRoot":"src"}"#)?;
+    fs::create_dir_all(root.join("src/ReplicatedStorage/Pkg"))?;
+    let source = PathBuf::from("src/ReplicatedStorage/Pkg/Config.luau");
+    let added = PathBuf::from("src/ReplicatedStorage/Pkg/Added.luau");
+    fs::write(root.join(&source), b"return 'package'")?;
+    fs::write(root.join(&added), b"return 'added by restore'")?;
+    let context = with_last_sync(&root, "pull-test", &[PathBuf::from("src")])?;
     let studio = SnapshotEntry::file(b"return 'studio'");
     let mut restored = crate::snapshot::export::PublishedProjectChanges {
         studio_overrides: PathMap::from([

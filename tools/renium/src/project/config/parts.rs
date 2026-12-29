@@ -353,6 +353,15 @@ impl DescribedFiles {
         Ok(Self::of_project(try_load_project(None, Some(path))?))
     }
 
+    /// Whether the project maps `folder` or something in it by itself.
+    pub(crate) fn maps_from(&self, folder: &Path) -> bool {
+        let sources = self.project.iter().flat_map(|(_, sources)| sources);
+        let folder = absolute_path(folder);
+        sources
+            .into_iter()
+            .any(|source| source.starts_with(&folder))
+    }
+
     /// The files as many as `levels` below `folder`, but for what the project
     /// maps from there.
     pub(crate) fn within(&self, folder: &Path, levels: usize) -> Vec<PathBuf> {
