@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
+use rayon::prelude::*;
 use rbx_dom_weak::types::VariantType as RbxVariantType;
 use rbx_reflection::DataType as RbxDataType;
 use serde::Deserialize;
@@ -6080,7 +6081,8 @@ fn write_file_mutations(
     paths.sort_by_key(|path| exact_path_key(path));
     paths.dedup_by(|left, right| exact_path_key(left) == exact_path_key(right));
     let originals = paths
-        .iter()
+        .par_iter()
+        .with_min_len(crate::system::files::FILES_PER_TASK)
         .map(|path| read_file_if_present(path))
         .collect::<io::Result<Vec<_>>>()?;
     let in_place = removals.is_empty()
