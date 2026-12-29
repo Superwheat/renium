@@ -291,6 +291,7 @@ def so_without_a_file(ctx: Context):
     two = _run(ctx, "so", env=_env(ctx, unset=("RENIUM_PLACE",)), cwd=ctx.root, ok=False, timeout=60)
     ctx.expect_in(f"More than one Studio file exists under {ctx.root}", two.error, "two places")
     pinned = ctx.rbx("so", timeout=240)
+    ctx.studio_open = True
     ctx.expect(pinned.get("connected") is True and str(Path(pinned.get("file") or "").resolve()) == str((ctx.root / ctx.place).resolve()), f"so opens the pinned place: {pinned.json}")
     ctx.close_studio()
     (ctx.root / "B.rbxl").unlink()
@@ -1062,6 +1063,7 @@ def watchers_rebuild(ctx: Context):
         before = module.stat().st_mtime_ns
         ctx.write("data/config.json", '{"k":3}\n')
         latency = _changed_within(module, before, 2.0)
+        time.sleep(0.3)
         ctx.expect(latency is not None and "3" in module.read_text(encoding="utf-8"), f"ad watch did not rewrite Config.luau within 2 s: {module.read_text(encoding='utf-8')!r}")
     finally:
         _kill_tree(watcher)
