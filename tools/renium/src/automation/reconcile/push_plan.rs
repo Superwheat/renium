@@ -239,7 +239,16 @@ fn append_described_changes(
     plan: &mut ReconcilePushPlan,
 ) -> Result<()> {
     let root = &stage.project_root;
-    let described = described_paths(root, &plan.changed_paths)?;
+    let mut described = described_paths(root, &plan.changed_paths)?;
+    // A folder that is gone and held nothing is an instance less.
+    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
+    let gone = (plan.changed_paths.iter()).filter(|path| {
+        let mut held = studio.entries.at_and_below(path).peekable();
+        held.peek().is_some()
+            && held.all(|(_, entry)| is_folder(entry))
+            && !root.join(path).exists()
+    });
+    described.extend(gone.cloned());
     if described.is_empty() {
         return Ok(());
     }
@@ -261,17 +270,19 @@ fn append_described_changes(
 }
 
 /// Those of `paths` that are folders without a file that makes an instance,
-/// which the project at `root` makes instances of and Studio has nothing of.
-pub(crate) fn new_empty_folders(
+/// where the project at `root` makes instances of folders and one side alone
+/// has them. No file tells of these.
+pub(crate) fn empty_folders_apart(
     root: &Path,
     paths: &HashSet<PathBuf>,
     (files, studio): (&ProjectSnapshot, &ProjectSnapshot),
 ) -> Result<Vec<PathBuf>> {
     let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
-    let is_new = |path: &&PathBuf| {
-        files.entries.get(*path).is_some_and(is_folder) && !studio.entries.contains_key(*path)
+    let is_apart = |path: &&PathBuf| {
+        let sides = [files, studio].map(|side| side.entries.get(*path));
+        matches!(sides, [Some(folder), None] | [None, Some(folder)] if is_folder(folder))
     };
-    let mut folders = paths.iter().filter(is_new).cloned().collect::<Vec<_>>();
+    let mut folders = paths.iter().filter(is_apart).cloned().collect::<Vec<_>>();
     if folders.is_empty() {
         return Ok(folders);
     }
@@ -286,8 +297,10 @@ pub(crate) fn new_empty_folders(
     let loaded = config::load_project(None, Some(root))?;
     let mapped = config::projection_source_owner_paths(&loaded);
     folders.retain(|folder| {
+        let is_new = files.entries.contains_key(folder);
         let folder = loaded.root.join(folder);
-        mapped.iter().any(|source| folder.starts_with(source))
+        let of = |source: &PathBuf| folder.starts_with(source) && (is_new || folder != *source);
+        mapped.iter().any(of)
     });
     Ok(folders)
 }
@@ -2200,13 +2213,20 @@ mod review_threshold_tests {
         let files = capture_snapshot(&root, &paths)?;
         let paths = files.entries.keys().cloned().collect::<HashSet<_>>();
         let new = |studio: &ProjectSnapshot| -> Result<Vec<PathBuf>> {
-            let mut new = new_empty_folders(&root, &paths, (&files, studio))?;
+            let mut new = empty_folders_apart(&root, &paths, (&files, studio))?;
             new.sort();
             Ok(new)
         };
         let sent = ["box", "shared/Kept", "shared/Sub", "shared/Sub/Deep"].map(PathBuf::from);
         assert_eq!(new(&ProjectSnapshot::default())?, sent);
         assert!(new(&files)?.is_empty());
+        // One that is gone is told too, but not the mapped folder itself.
+        fs::remove_dir_all(root.join("shared/Sub"))?;
+        fs::remove_dir(root.join("box"))?;
+        let left = capture_snapshot(&root, &[PathBuf::from("shared")])?;
+        let mut gone = empty_folders_apart(&root, &paths, (&left, &files))?;
+        gone.sort();
+        assert_eq!(gone, sent[2..]);
         Ok(())
     }
 
@@ -2283,7 +2303,13 @@ mod review_threshold_tests {
                 let rows = &rows["ReplicatedStorage"].instances;
                 let is_made = |name: &str| {
                     let row = rows.iter().find(|row| row.name == name);
-                    row.map(|row| plan.recreates("ReplicatedStorage", &row.settings_id))
+                    row.map(|row| {
+                        let service = "ReplicatedStorage".to_string();
+                        (plan.target_settings_ids)
+                            .contains(&format!("{service}/{}", row.settings_id))
+                            && !(plan.previous_paths)
+                                .contains_key(&(service, row.settings_id.clone()))
+                    })
                 };
                 for name in made {
                     assert_eq!(is_made(name), Some(true), "{name}, {sent_before}");
@@ -2299,6 +2325,78 @@ mod review_threshold_tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The context a `.meta.json` gives a script stands over the one its file's
+    /// name tells, which a push would send with the script.
+    #[test]
+    fn a_metadata_file_tells_the_context_of_its_script() -> Result<()> {
+        let root = crate::tests::support::temp_dir("context-of-metadata");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        fs::create_dir_all(root.join("src/shared"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        )?;
+        for script in ["Told", "Plain"] {
+            fs::write(root.join(format!("src/shared/{script}.server.luau")), "--1")?;
+        }
+        let metadata = root.join("src/shared/Told.meta.json");
+        fs::write(&metadata, r#"{"properties":{"RunContext":"Client"}}"#)?;
+        let contexts = || -> Result<[Option<String>; 2]> {
+            let loaded = config::load_project(None, Some(&root))?;
+            let stage = config::stage_pushed(&loaded, &root, None)?;
+            let of = |script: &str| {
+                let script = format!("ReplicatedStorage/Shared/{script}.server.luau");
+                let script = stage.root().join(script);
+                let service = "ReplicatedStorage";
+                crate::editor::paths::infer_editor_source_path_spec(stage.root(), service, &script)
+                    .and_then(|spec| spec.run_context)
+            };
+            Ok([of("Told"), of("Plain")])
+        };
+        let legacy = || Some("Legacy".to_string());
+        assert_eq!(contexts()?, [None, legacy()]);
+        fs::remove_file(metadata)?;
+        assert_eq!(contexts()?, [legacy(), legacy()]);
+        Ok(())
+    }
+
+    /// A folder that held nothing goes from Studio once the files lost it.
+    #[test]
+    fn an_empty_folder_that_is_gone_is_deleted() -> Result<()> {
+        let root = crate::tests::support::temp_dir("gone-empty-folder");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        fs::create_dir_all(config::remembered_files(&root))?;
+        fs::create_dir_all(root.join("src/shared/Empty/Deep"))?;
+        fs::write(root.join("src/shared/A.luau"), "return 1")?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        )?;
+        let paths = [PathBuf::from("src/shared")];
+        let held = capture_snapshot(&root, &paths)?;
+        fs::remove_dir_all(root.join("src/shared/Empty"))?;
+        let (source, services) = (Path::new("src"), ["ReplicatedStorage".to_string()]);
+        let stage = ExportProjectStage::create(&root, source, &services)?;
+        let files = capture_snapshot(&root, &paths)?;
+        let known = held.entries.keys().cloned().collect();
+        let mut plan = ReconcilePushPlan {
+            changed_paths: empty_folders_apart(&root, &known, (&files, &held))?,
+            ..Default::default()
+        };
+        assert_eq!(plan.changed_paths.len(), 2);
+        append_described_changes(&context(&root), (&stage, source), &held, &mut plan)?;
+        let deleted = plan.instance_deletes.iter().flat_map(|it| &it.instances);
+        let mut names = deleted.filter_map(|it| it.path_segments.last());
+        assert!(names.any(|name| name == "Empty"));
+        assert!(names.all(|name| name == "Deep"));
+        assert!(!stage.project_root.join("src/shared/Empty").exists());
         Ok(())
     }
 

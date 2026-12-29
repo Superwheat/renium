@@ -61,6 +61,21 @@ pub(crate) fn scripts_of_rows(service: &Path) -> ScriptsOfRows {
     scripts
 }
 
+/// Whether the row of the `script` in a staged service has another name or
+/// context than the script's file.
+pub(crate) fn is_named_by_its_row(service: &Path, script: &Path) -> bool {
+    let named = OF_ROWS.read().unwrap_or_else(PoisonError::into_inner);
+    if named.is_empty() {
+        return false;
+    }
+    let scripts = named.get(&key(service));
+    scripts.is_some_and(|scripts| {
+        let name = script.file_name();
+        let mut alike = scripts.values().filter(|other| other.file_name() == name);
+        alike.any(|other| key(other) == key(script))
+    })
+}
+
 fn held() -> RwLockReadGuard<'static, Folders> {
     LENT.read().unwrap_or_else(PoisonError::into_inner)
 }

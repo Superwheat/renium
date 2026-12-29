@@ -1462,6 +1462,9 @@ pub(super) fn build_reconcile_push_plan(
         &mut prepared,
         bulk_patches,
     )?;
+    let root = Path::new(&context.root);
+    let folders = empty_folders_apart(root, &changes.studio, (merged, studio))?;
+    plan.changed_paths.extend(folders);
     attach_capture_identities(&mut plan, captured, &prepared)?;
     plan.order = plan.placed(context, studios_order(merged, studio, &prepared)?);
     if let Some(guard) = writes_saved_fields {
@@ -2960,7 +2963,7 @@ impl Coordinator {
             &mut prepared_settings,
             (!promoted_services.is_empty(), &kept),
         )?;
-        let folders = new_empty_folders(root, &in_rows, (&current, &previous))?;
+        let folders = empty_folders_apart(root, &in_rows, (&current, &previous))?;
         plan.changed_paths.extend(folders);
         plan.unread.retain(|path| root.join(path).is_file());
         if !plan.unread.is_empty() {

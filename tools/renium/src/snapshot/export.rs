@@ -995,9 +995,15 @@ impl ExportProjectStage {
             SnapshotEntry::File(_) => Kind::File,
             SnapshotEntry::Symlink { .. } => Kind::Link,
         };
-        let unsent = self.not_sent_yet();
+        // Folders that Studio has no instance for, which no file in them tells.
+        let makes = |(path, entry): (&PathBuf, &SnapshotEntry)| match entry {
+            SnapshotEntry::File(_) => holds_instances(path) || described(path),
+            SnapshotEntry::Directory => false,
+            SnapshotEntry::Symlink { .. } => true,
+        };
+        let mut unsent = self.not_sent_yet();
+        unsent.retain(|folder| !files.entries.at_and_below(folder).any(makes));
         for (path, entry) in own_entries(&files.entries, kind, described) {
-            // Studio lacks the instance of such a folder.
             if matches!(entry, SnapshotEntry::Directory)
                 && unsent.iter().any(|folder| path.starts_with(folder))
             {

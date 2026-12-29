@@ -821,6 +821,7 @@ fn stage_service(
         let of_service = |target: &ProjectTarget| -> Result<bool> {
             Ok(target_segments(target)?.first().map(String::as_str) == Some(service))
         };
+        lent::name_scripts_of_rows(&stage.join(service), BTreeMap::new());
         let folder = root.folder.join(service);
         let store = crate::project::storage::service_store(&folder);
         if store.is_file() && crate::project::storage::source_directory(&store) == folder {

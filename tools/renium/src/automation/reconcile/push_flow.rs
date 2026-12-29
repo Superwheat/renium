@@ -2982,10 +2982,13 @@ fn push_compared_project(
         })
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| !externally_managed_only.contains(path));
+    let folders = empty_folders_apart(&root, &differences, (&project, &studio))?;
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
-        .filter(|path| !super::verify::only_a_folder(&compared, &studio, path))
+        .filter(|path| {
+            folders.contains(path) || !super::verify::only_a_folder(&compared, &studio, path)
+        })
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| differences.contains(path));
     log_reconcile_timing(
@@ -3072,7 +3075,6 @@ fn push_compared_project(
         &mut prepared_settings,
         bulk_patches,
     )?;
-    let folders = new_empty_folders(&root, &differences, (&project, &studio))?;
     plan.changed_paths.extend(folders);
     extend_replaced_service_references(
         (&project, &studio),

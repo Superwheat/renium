@@ -1541,7 +1541,10 @@ pub(crate) fn named_source_path_spec(
     let file_name = source_path.file_name()?.to_string_lossy();
     let (class_name, leaf_name, run_context) = infer_source_script(&file_name, naming)?;
     let is_init = leaf_name.is_none();
-    let run_context = run_context.map(str::to_string);
+    // Where the project gives the script another one, its file's name does not
+    // tell the context.
+    let run_context = (run_context.map(str::to_string))
+        .filter(|_| !config::lent::is_named_by_its_row(service_dir, source_path));
     let relative = source_path.strip_prefix(service_dir).ok()?;
     let mut components = relative
         .components()
