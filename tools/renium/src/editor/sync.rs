@@ -1196,6 +1196,46 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn a_script_sent_by_its_id_brings_everything_below_it() {
+        use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let root = crate::tests::support::temp_dir("script-with-folder");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let store = root.join("instances/ServerScriptService.renium");
+        settings_document(vec![
+            settings_instance("root", "ServerScriptService", "ServerScriptService", None),
+            settings_instance("runner", "Runner", "Script", Some(0)),
+            settings_instance("child", "Child", "Folder", Some(1)),
+            settings_instance("deep", "Deep", "StringValue", Some(2)),
+            settings_instance("other", "Other", "Folder", Some(0)),
+        ])
+        .write_file(&store)
+        .unwrap();
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: root.join("src"),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        args.changed_paths = vec![store];
+        args.target_settings_ids = vec!["runner".to_string()];
+        let (changes, _) = collect_project_editor_changes(&args).unwrap();
+        let sent = (changes.instance_changes.iter())
+            .flat_map(|change| &change.instances)
+            .filter_map(|instance| instance.path_segments.last().map(String::as_str))
+            .collect::<HashSet<_>>();
+        assert!(
+            sent.is_superset(&["Runner", "Child", "Deep"].into()),
+            "{sent:?}"
+        );
+        assert!(!sent.contains("Other"), "{sent:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_reviewed_push_asks_for_nothing_in_a_root_that_studio_lacks() {
         let generations = json!({"ok": true, "result": {
             "generations": {"Workspace": 7},
@@ -9513,7 +9553,17 @@ fn validate_read_only_service_changes(
     scopes: &PushScopes,
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     src_root: &Path,
+    held_files: Option<&crate::editor::types::VirtualStageFiles>,
 ) -> Result<()> {
+    // A push holds the scripts it sends in memory.
+    let read = |path: &Path| {
+        let held = held_files.and_then(|files| files.read_to_string(path));
+        let found = held.or_else(|| {
+            let text = path.is_file().then(|| fs::read_to_string(path))?;
+            Some(text.with_context(|| format!("Failed to read {}", path.display())))
+        });
+        found.transpose()
+    };
     let targets = link_enforcement
         .read_only_packages
         .iter()
@@ -9553,12 +9603,9 @@ fn validate_read_only_service_changes(
         let current = match canonical.get(Path::new(&target.service)) {
             Some(document) => crate::project::package_links::read_only_target_current(
                 document,
-                &target.service,
+                target,
                 &src_root.join(&target.service),
-                &target.target_segments,
-                &target.target_ordinals,
-                target.package.as_deref(),
-                &target.expected_fingerprint,
+                &read,
             )?,
             None => false,
         };
@@ -9614,6 +9661,7 @@ fn finish_editor_change_collection(
             &scopes,
             documents,
             src_root,
+            changes.virtual_files.as_deref(),
         )?;
     }
     log_editor_collection_timing("package validation", phase_started);
@@ -11228,10 +11276,9 @@ fn services_sent_in_part(
     in_part.map(|(service, _)| service.clone()).collect()
 }
 
-/// A targeted id names one instance. A script keeps that meaning (its child
-/// scripts arrive through the source scopes), but a model or folder carries
-/// its whole subtree, so a newly added model is pushed complete rather than
-/// as an empty root. One an edit gave values goes alone.
+/// A targeted id takes its whole subtree along, so a new model or script is
+/// pushed complete rather than as an empty root. One an edit gave values goes
+/// alone.
 fn widen_target_ids_to_subtrees(
     filter: &mut EditorPropertyFilter,
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
@@ -11250,9 +11297,7 @@ fn widen_target_ids_to_subtrees(
         ids.retain(|id| !edited.contains_key(id.as_str()));
         let targets = (document.instances.par_iter().enumerate())
             .filter(|(_, instance)| {
-                instance.parent_index.is_some()
-                    && !is_lua_source_class(&instance.class_name)
-                    && ids.contains(&instance.settings_id)
+                instance.parent_index.is_some() && ids.contains(&instance.settings_id)
             })
             .map(|(index, _)| index)
             .collect::<HashSet<_>>();

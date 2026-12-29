@@ -8095,7 +8095,13 @@ mod tests {
             "{}",
             serde_json::to_string(&stopped).unwrap()
         );
-        assert!(!mark.exists());
+        // The watcher of the project may look at the file just then: Wine keeps
+        // its name until that is done.
+        let removed = Instant::now();
+        while mark.exists() {
+            assert!(removed.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         studios
             .state

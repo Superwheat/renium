@@ -57,9 +57,9 @@ pub(crate) use adapter_format::{
 use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
-    DescribedFiles, ProjectParts, is_described_json, note_project_file, note_some_services,
-    only_gives_values, project_part, remembered_files, services_given_values, syncs_parts,
-    without_values, write_project_parts,
+    DescribedFiles, ProjectParts, identity_of, is_described_json, note_project_file,
+    note_some_services, only_gives_values, project_part, remembered_files, services_given_values,
+    syncs_parts, without_values, write_project_parts,
 };
 pub(crate) use write_back::{
     Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,
@@ -5787,6 +5787,69 @@ mod tests {
     /// A service nobody wrote into since it was staged is left alone, and with
     /// it what its files hold by now; a write of as many bytes right after the
     /// staging goes back into them.
+    #[test]
+    fn what_a_data_file_makes_stays_in_the_store_that_has_it() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let root = temp_dir("stored-adapters");
+        fs::create_dir_all(root.join("instances"))?;
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(
+            root.join(PROJECT_FILE_NAME),
+            r#"{"schemaVersion":1,"sourceRoot":"src","adapters":[
+                {"source":"one.txt","target":"ReplicatedStorage.One","format":"txt"},
+                {"source":"two.txt","target":"ReplicatedStorage.Two","format":"txt","direction":"two-way"}]}"#,
+        )?;
+        for file in ["one.txt", "two.txt"] {
+            fs::write(root.join(file), "file")?;
+        }
+        let store = root.join("instances/ReplicatedStorage.renium");
+        settings_document(vec![settings_instance(
+            "rs",
+            "ReplicatedStorage",
+            "ReplicatedStorage",
+            None,
+        )])
+        .write_file(&store)?;
+        let loaded = load_project(None, Some(&root))?;
+        let values = |store: &Path| -> Result<Vec<(String, Value)>> {
+            let held = SettingsBytecode::read_file(store)?.instances.into_iter();
+            let mut values = held
+                .filter_map(|mut it| Some((it.name, it.properties.remove("Value")?)))
+                .collect::<Vec<_>>();
+            values.sort_by(|left, right| left.0.cmp(&right.0));
+            Ok(values)
+        };
+        // Has Studio hold both with another text, and brings that back.
+        let changed_in_studio = || -> Result<()> {
+            let stage = stage_project(&loaded)?.dated();
+            let staged = service_settings_path(&stage.root().join("ReplicatedStorage"));
+            let mut document = SettingsBytecode::read_file(&staged)?;
+            for instance in &mut document.instances[1..] {
+                (instance.properties).insert("Value".to_string(), json!("Studio"));
+            }
+            assert_eq!(document.instances.len(), 3);
+            document.write_file(&staged)?;
+            syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+            syncback_project_adapters_from_root(&loaded, stage.root(), false)?;
+            Ok(())
+        };
+
+        changed_in_studio()?;
+        assert!(values(&store)?.is_empty());
+
+        fs::write(root.join("two.txt"), "file")?;
+        fs::remove_file(root.join(".renium/adapter-baseline.json"))?;
+        build_adapters(&loaded, false)?;
+        let both = |text: &str| ["One", "Two"].map(|name| (name.to_string(), json!(text)));
+        assert_eq!(values(&store)?, both("file"));
+        changed_in_studio()?;
+        assert_eq!(values(&store)?, both("Studio"));
+        assert_eq!(fs::read_to_string(root.join("one.txt"))?, "file");
+        assert_eq!(fs::read_to_string(root.join("two.txt"))?, "Studio");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn a_staged_service_goes_back_into_the_files_once_it_is_written_into() -> Result<()> {
         use crate::tests::support::{settings_document, settings_instance, temp_dir};

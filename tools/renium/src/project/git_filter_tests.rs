@@ -320,6 +320,33 @@ fn a_clone_is_set_up_and_its_stores_become_files_again() {
 }
 
 #[test]
+fn a_clone_of_a_project_from_0_7_8_is_set_up_and_its_stores_stay_binary() {
+    let root = temp_dir("git-filter-clone-078");
+    let git = |arguments: &[&str]| {
+        let owned = arguments.iter().map(|&text| text.to_string());
+        run_git_checked("git", &owned.collect::<Vec<_>>(), &root).unwrap()
+    };
+    git(&["init"]);
+    let file = root.join("instances").join("Workspace.renium");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bytes = encode_settings_bytecode(&store()).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    let attributes = "*.renium binary diff=renium merge=renium\n";
+    fs::write(root.join(".gitattributes"), attributes).unwrap();
+    git(&["add", "-A"]);
+    let held = git(&["ls-files", "-s", "instances"]);
+    keep_set_up(&root);
+    let config = fs::read_to_string(root.join(".git").join("config")).unwrap();
+    assert!(is_set_up(&config), "{config}");
+    assert!(config.contains("[merge \"renium\"]"), "{config}");
+    fs::write(&file, &bytes).unwrap();
+    git(&["add", "-A"]);
+    assert_eq!(git(&["ls-files", "-s", "instances"]), held);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_merge_of_texts_gives_text_and_one_of_files_a_file() {
     let root = temp_dir("git-filter-merge");
     let with = |name: &str, property: &str| {

@@ -4016,7 +4016,7 @@ fn edits_stand_beside_studios_own_changes_of_something_else() {
     let moved = [(path.clone(), Some(SnapshotEntry::file(was.clone())))].into();
     for (edits, is_changed) in [(&[bright, anew][..], true), (&[anew], false)] {
         let mut studio = side(&store(edits));
-        let left = LeftAlone::default().since(&moved, &mut studio, |_| true);
+        let left = LeftAlone::default().since(&moved, &mut studio, |_| true, |_, _| true);
         let left = left.unwrap().unwrap();
         assert_eq!(left.changed.contains(&path), is_changed);
         assert_eq!(left.new, left.changed);

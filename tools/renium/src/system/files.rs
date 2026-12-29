@@ -1065,14 +1065,21 @@ fn replace_with_parts<'a>(
     parts: impl IntoIterator<Item = &'a [u8]>,
     durable: bool,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-    }
+    let make_folder = || match path.parent() {
+        Some(parent) => fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display())),
+        None => Ok(()),
+    };
+    make_folder()?;
     let temp_path = temp_path_for(path);
     let result = (|| -> Result<()> {
-        let mut file = File::create(&temp_path)
-            .with_context(|| format!("Failed to create {}", temp_path.display()))?;
+        let mut file = File::create(&temp_path);
+        // The end of a stage takes an empty `.renium` along.
+        if (file.as_ref()).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            make_folder()?;
+            file = File::create(&temp_path);
+        }
+        let mut file = file.with_context(|| format!("Failed to create {}", temp_path.display()))?;
         for part in parts {
             file.write_all(part)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;

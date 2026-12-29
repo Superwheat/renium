@@ -539,14 +539,6 @@ impl Sides {
         })
     }
 
-    /// What a push of the instance `id` sends with it: a script goes alone.
-    fn sent_with(&self, id: &str) -> Vec<String> {
-        match self.files.nodes[id].source {
-            Some(_) => vec![id.to_string()],
-            None => self.files.subtree(id),
-        }
-    }
-
     /// Another program writes or removes a script file, which the running
     /// command takes into the `files` it writes.
     fn take_in(&self, files: &mut Tree, chosen: &[&str], rng: &mut Rng) -> Result<()> {
@@ -695,7 +687,7 @@ impl Sides {
         };
         if let Some(id) = whole {
             let parent = self.files.nodes[id].parent.as_ref().unwrap();
-            let sent = self.sent_with(id);
+            let sent = self.files.subtree(id);
             let new = |side: &Tree| !sent.iter().any(|id| side.nodes.contains_key(id));
             if !self.is_found(parent)
                 || !(sides.iter()).all(|side| side.nodes.contains_key(parent) && new(side))
@@ -784,7 +776,7 @@ impl Sides {
         for (id, op) in pushed {
             let sent = match op {
                 Some(_) => vec![id.clone()],
-                None => self.sent_with(id),
+                None => self.files.subtree(id),
             };
             for sent in sent {
                 let wanted = &self.files.nodes[&sent];
@@ -837,7 +829,7 @@ impl Sides {
     /// stands under it too.
     fn push_instance(&mut self, id: &str, below: bool) -> Result<bool> {
         let chosen = match below {
-            true => self.sent_with(id),
+            true => self.files.subtree(id),
             false => vec![id.to_string()],
         };
         let mut sides = [self.studio.clone(), self.common.clone()];

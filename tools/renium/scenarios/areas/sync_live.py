@@ -99,10 +99,10 @@ def _conflict_on_main(ctx: Context):
     ctx.write(MAIN, 'print("main")\nreturn 2\n')
     _studio_edit(ctx, 'game.ServerScriptService.Main.Source = "return 3"')
     started = ctx.rbx("lon", ok=False, timeout=200)
-    ctx.expect_in("changed on both sides", started.error, "lon reports the conflict")
+    ctx.expect_in("Sync needs review: 1 conflict", started.error, "lon reports the conflict")
     time.sleep(3)
     details = ctx.rbx("lst", "--details", ok=False, timeout=120)
-    ctx.expect_in("Main.server.luau changed on both sides", details.error, "status names the conflicting file")
+    ctx.expect_in("Main", f"{details.error} {details.json}", "status names the conflicting script")
     ctx.expect_in(
         "--prefer studio",
         f"{details.error}\n{details.get('next') or ''}",
@@ -517,7 +517,7 @@ def same_named_siblings_push_and_pull(ctx: Context):
         for _ in range(item):
             ops.append({"parent": f"#item{item}", "name": "Part", "class": "Part"})
     created = ctx.rbx("ba", "--batch", "-", stdin=json.dumps({"ops": ops}), timeout=120)
-    ctx.expect(len(created.get("ops") or []) == len(ops), f"batch created {len(created.get('ops') or [])} of {len(ops)}")
+    ctx.expect(created.get("applied") == len(ops), f"batch created {created.get('applied')} of {len(ops)}")
     ctx.rbx("ps", WORKSPACE, "--yes", timeout=180)
     counts = ctx.luau("local t = {} for _, item in ipairs(workspace.Set:GetChildren()) do table.insert(t, #item:GetChildren()) end table.sort(t) return table.concat(t, ',')")
     ctx.expect(counts == ",".join(str(n) for n in range(1, 13)), f"Part counts per Item in Studio: {counts}")
@@ -560,7 +560,9 @@ def revert_a_push_by_history_id(ctx: Context):
     ctx.open_studio()
     _studio_edit(ctx, 'workspace.Props.Sign.Value = "studio 122"')
     ctx.rbx("bs", "Workspace", "Props.Sign", "-p", "Value", "--str", "file 122")
-    pushed = ctx.rbx("ps", WORKSPACE, "--yes", timeout=120)
+    refused = ctx.rbx("ps", WORKSPACE, "--yes", ok=False, timeout=120)
+    ctx.expect_in("Studio changed the same thing", refused.error, "a push over a Studio edit is refused")
+    pushed = ctx.rbx("ps", WORKSPACE, "--yes", "--replace-studio", timeout=120)
     history_id = pushed.get("historyId")
     ctx.expect(history_id, f"no historyId: {pushed.json}")
     ctx.rbx("rev", "--sync", history_id, timeout=60)
@@ -600,7 +602,7 @@ def revert_apply_studio_without_live_sync(ctx: Context):
     ctx.open_studio()
     _studio_edit(ctx, 'workspace.Props.Sign.Value = "studio 125"')
     ctx.rbx("bs", "Workspace", "Props.Sign", "-p", "Value", "--str", "file 125")
-    ctx.rbx("ps", WORKSPACE, "--yes", timeout=120)
+    ctx.rbx("ps", WORKSPACE, "--yes", "--replace-studio", timeout=120)
     restored = ctx.rbx("rev", "--sync", "latest", "--apply-studio", ok=None, timeout=120)
     ctx.expect(restored.ok, f"--apply-studio refused (N3): {restored.error[:300]}")
     ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "studio 125", "Studio got the restored store value")
@@ -741,12 +743,12 @@ def first_pairing_same_file_difference_is_a_conflict(ctx: Context):
     ctx.write(MAIN, 'print("main")\nreturn 81\n')
     _studio_edit(ctx, 'game.ServerScriptService.Main.Source = "return 82"')
     started = ctx.rbx("lon", ok=False, timeout=200)
-    ctx.expect_in("both sides", started.error, "first pairing reports the conflict")
+    ctx.expect_in("Sync needs review: 1 conflict", started.error, "first pairing reports the conflict")
     ctx.expect("return 81" in ctx.read(MAIN) and _source(ctx, "game.ServerScriptService.Main") == "return 82", "neither side written")
 def first_lon_pulls_what_a_folder_lacks(ctx: Context):
     """SYNC-261: `lon` in a new project folder, and in one that holds a single pulled service, pulls the
-    services the folder lacks and changes nothing in Studio; when Studio changed the pulled service after
-    the pull, the difference waits as a conflict and nothing is written."""
+    services the folder lacks and changes nothing in Studio; what Studio changed in the pulled service after
+    the pull comes into the files as well."""
     ctx.open_studio()
     _studio_edit(ctx, 'local part = Instance.new("Part") part.Name = "OnlyInStudio" part.Parent = workspace')
     state = (
@@ -783,10 +785,9 @@ def first_lon_pulls_what_a_folder_lacks(ctx: Context):
     try:
         ctx.rbx("pl", "-s", "ReplicatedStorage", timeout=120, cwd=other)
         _studio_edit(ctx, 'game.ReplicatedStorage.Shared.Util.Source = "return 261"')
-        refused = ctx.rbx("lon", "--wait", "60", ok=False, timeout=200, cwd=other)
-        ctx.expect_in("Util", refused.error, "the conflict names the script")
-        ctx.expect(not (other / "instances" / "Workspace.renium").exists(), "a store was written beside a conflict")
-        ctx.expect("261" not in (other / UTIL).read_text(encoding="utf-8"), "the pulled file was overwritten")
+        ctx.rbx("lon", "--wait", "60", timeout=200, cwd=other)
+        ctx.expect((other / "instances" / "Workspace.renium").is_file(), "the services the folder lacks were pulled")
+        ctx.expect_in("return 261", (other / UTIL).read_text(encoding="utf-8"), "the file has the later Studio edit")
         ctx.expect_in("return 261", _source(ctx, "game.ReplicatedStorage.Shared.Util"), "Studio kept its edit")
     finally:
         ctx.rbx("lof", ok=None, timeout=60, cwd=other)
@@ -823,7 +824,7 @@ def large_batch_under_live_sync(ctx: Context):
         for _ in range(100):
             ops.append({"parent": f"#i{item}", "name": "Part", "class": "Part"})
     created = ctx.rbx("ba", "--batch", "-", stdin=json.dumps({"ops": ops}), timeout=300)
-    ctx.expect(len(created.get("ops") or []) == len(ops), f"batch created {len(created.get('ops') or [])}")
+    ctx.expect(created.get("applied") == len(ops), f"batch created {created.get('applied')} of {len(ops)}")
     status = ctx.rbx("lst", "--wait", "120", timeout=300)
     ctx.expect(status.pointer("/daemon/pendingCount", 0) == 0 and not _error_of(status), f"after the batch: {status.json}")
     ctx.expect(ctx.luau("local n = 0 for _, m in ipairs(workspace.Big:GetChildren()) do n += #m:GetChildren() end return n") == 6000, "6,000 parts in Studio")
@@ -870,7 +871,7 @@ def chunked_review_honors_the_project_threshold(ctx: Context):
     ops += [{"parent": "#bulk", "name": name, "class": "Part"} for name in names]
     with _review_threshold_zero(ctx):
         created = ctx.rbx("ba", "--batch", "-", stdin=json.dumps({"ops": ops}), timeout=600)
-        ctx.expect(len(created.get("ops") or []) == len(ops), f"batch created {len(created.get('ops') or [])} of {len(ops)}")
+        ctx.expect(created.get("applied") == len(ops), f"batch created {created.get('applied')} of {len(ops)}")
         ctx.rbx("cfg", "set", "liveSync.changesThreshold", "100000", timeout=60)
         started = time.monotonic()
         pushed = ctx.rbx("ps", WORKSPACE, "-u", ok=None, timeout=600)

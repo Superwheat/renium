@@ -137,18 +137,17 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
         args.check = true;
         capture_json_output(|| link_apply(args)).unwrap()
     };
-    let push = || {
-        collect_editor_changes(&PushEditorChangesArgs {
-            changed_paths: vec![store.clone()],
-            ..PushEditorChangesArgs::new(
-                ProjectSourceArgs {
-                    project_root: dir.clone(),
-                    src_root: "src".into(),
-                },
-                BridgeConnectionArgs::local(0.0),
-            )
-        })
+    let push_args = || PushEditorChangesArgs {
+        changed_paths: vec![store.clone()],
+        ..PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: dir.clone(),
+                src_root: "src".into(),
+            },
+            BridgeConnectionArgs::local(0.0),
+        )
     };
+    let push = || collect_editor_changes(&push_args());
     assert_eq!(check()["differenceCount"], json!(0));
     let status = test_link_status(&dir);
     assert_eq!(status["driftedTargets"], json!(0));
@@ -199,8 +198,25 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
     assert!(fs::metadata(&source).unwrap().permissions().readonly());
     assert_eq!(check()["differenceCount"], json!(0));
     push().unwrap();
-    set_path_readonly(&source, false).unwrap();
-    set_path_readonly(&service_dir.join("Second/Code.luau"), false).unwrap();
+    let mut held = crate::editor::types::VirtualStageFiles::new(&dir);
+    for copy in ["First", "Second"] {
+        let file = format!("src/ReplicatedStorage/{copy}/Code.luau");
+        set_path_readonly(&dir.join(&file), false).unwrap();
+        fs::remove_file(dir.join(&file)).unwrap();
+        held.insert_file(Path::new(&file), b"return 1".to_vec().into());
+    }
+    assert!(push().is_err());
+    crate::editor::sync::collect_editor_changes_with_link_enforcement_and_documents(
+        &push_args(),
+        &dir,
+        &src_root,
+        &build_link_enforcement(&dir, &src_root, None).unwrap(),
+        &mut crate::editor::types::PreparedEditorDocuments {
+            virtual_files: Some(std::sync::Arc::new(held)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -303,13 +319,21 @@ fn link_apply_writable_package_target_preserves_local_edits() {
     let package_dir = dir.join("links");
     fs::create_dir_all(&package_dir).unwrap();
     let package_path = package_dir.join("pkg.renium");
-    settings_document(vec![settings_instance("pkg:0", "Pkg", "Folder", None)])
-        .write_file(&package_path)
-        .unwrap();
+    let mut script = settings_instance("pkg:1", "Code", "ModuleScript", Some(0));
+    script.properties.insert("Source".into(), json!("return 1"));
+    settings_document(vec![
+        settings_instance("pkg:0", "Pkg", "Folder", None),
+        script,
+    ])
+    .write_file(&package_path)
+    .unwrap();
 
     write_package_link_manifest(&dir, "ReplicatedStorage", false, &["Pkg"]);
 
     link_apply(test_link_apply_args(&dir)).unwrap();
+    let code = service_dir.join("Pkg/Code.luau");
+    assert_eq!(fs::read_to_string(&code).unwrap(), "return 1");
+    fs::write(&code, "return 2").unwrap();
 
     let mut document = read_editor_service_settings(&src_root, "ReplicatedStorage")
         .unwrap()
@@ -339,6 +363,7 @@ fn link_apply_writable_package_target_preserves_local_edits() {
         .is_some(),
         "local edit inside writable package target must survive link-apply"
     );
+    assert_eq!(fs::read_to_string(&code).unwrap(), "return 2");
 
     fs::remove_dir_all(dir).unwrap();
 }
@@ -412,6 +437,7 @@ fn restoring_a_link_never_writes_an_empty_script_over_a_consumer_file() {
             &selector,
             &service_dir,
             Some(&package),
+            true,
             &mut filled_changes
         )
         .unwrap()
@@ -430,6 +456,7 @@ fn restoring_a_link_never_writes_an_empty_script_over_a_consumer_file() {
             &selector,
             &service_dir,
             None,
+            true,
             &mut changes
         )
         .unwrap()
