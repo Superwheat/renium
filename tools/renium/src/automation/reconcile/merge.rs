@@ -2,6 +2,7 @@ use super::common_state::with_ids_since;
 use super::file_edits::is_lost_text;
 use super::kept_scripts::{with_kept_scripts, with_moved_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
+use super::lost_stores::are_script_and_folder;
 use super::moves_across::{MovedAcross, studio_moved_what_the_files_removed};
 use super::unlike_rows::unlike_rows;
 use super::*;
@@ -2188,6 +2189,27 @@ fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Ha
         .collect::<HashMap<_, _>>();
     let editor_persistent = persistent_identity_index(editor);
     let studio_persistent = persistent_identity_index(studio);
+    let rows = (editor.instances.iter())
+        .map(|instance| (instance.settings_id.as_str(), instance))
+        .collect::<HashMap<_, _>>();
+    // The same place, but for a folder that stands for the script there.
+    let is_in_place = |row: usize| {
+        let mut above = Some(&studio.instances[row]);
+        let mut stands_for_other = false;
+        while let Some(instance) = above {
+            let Some(other) = rows.get(instance.settings_id.as_str()) else {
+                return false;
+            };
+            let as_folder = are_script_and_folder(instance, other);
+            if instance.name != other.name || !as_folder && instance.class_name != other.class_name
+            {
+                return false;
+            }
+            stands_for_other |= as_folder;
+            above = (instance.parent_index).map(|parent| &studio.instances[parent]);
+        }
+        stands_for_other
+    };
     studio
         .instances
         .iter()
@@ -2205,6 +2227,7 @@ fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Ha
                             },
                         )
                 })
+                || is_in_place(*index)
         })
         .map(|(_, (instance, _))| instance.settings_id.clone())
         .collect()

@@ -3865,6 +3865,59 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
     Ok(())
 }
 
+/// An undo gives Studio a folder back that Git gives the files as the script it
+/// was before. The last sync knows neither.
+#[test]
+fn a_script_that_studio_has_as_a_folder_keeps_its_file() -> Result<()> {
+    let mut wrong = Vec::new();
+    for command in ["pl", "pl ReplicatedStorage", "lon editor", "lon studio"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "box"),
+                ("kit", "Kit", "StringValue", "tool"),
+            ],
+        )?;
+        let [store, scripts] = day.scopes["ReplicatedStorage"].clone();
+        let store = day.root.join(store);
+        let folder = day.root.join(scripts).join("Box");
+        let file = folder.join("Tool/init.luau");
+        let (before, text) = (fs::read(&store)?, fs::read(&file)?);
+        let mut studio = day.studio.borrow_mut();
+        let taken = ["tool", "kit"].map(|id| (id.to_string(), studio.nodes.remove(id).unwrap()));
+        drop(studio);
+        day.run("pl")?;
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.extend(taken);
+        let tool = studio.nodes.get_mut("tool").unwrap();
+        (tool.class, tool.source) = ("Folder".into(), None);
+        drop(studio);
+        fs::write(&store, &before)?;
+        fs::create_dir_all(folder.join("Tool"))?;
+        crate::system::files::atomic_write_file(&file, &text)?;
+        let answer = match command {
+            "lon editor" => (day.start_deciding(ConflictSide::Editor))
+                .map_or_else(|error| format!("{error:#}"), |()| String::new()),
+            "lon studio" => (day.start_deciding(ConflictSide::Studio))
+                .map_or_else(|error| format!("{error:#}"), |()| String::new()),
+            _ => day.run(command)?,
+        };
+        let rows = SettingsBytecode::read_structure_file(&store)?.instances;
+        let tools = (rows.iter().filter(|row| row.name == "Tool"))
+            .map(|row| (row.settings_id.clone(), row.class_name.clone()))
+            .collect::<Vec<_>>();
+        let kits = rows.iter().filter(|row| row.name == "Kit").count();
+        let has_file = file.is_file();
+        if has_file != (command != "lon studio") || tools.len() != 1 || kits != 1 {
+            wrong.push(format!("{command}: {has_file} {tools:?} {kits} {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// Git goes back to where a script held an instance, and a push sends its text
 /// while the store is away.
 #[test]
@@ -5512,9 +5565,9 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 11] = [
+    const FAILED: [u64; 12] = [
         8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153,
-        8900000087, 8900000282, 8900000303, 8900000914,
+        8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
