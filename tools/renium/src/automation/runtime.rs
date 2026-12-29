@@ -2262,7 +2262,6 @@ fn reuse_or_launch(
         starting["target"] = json!(target);
         return Ok(starting);
     }
-    crate::daemon::shortage::before_studio();
     let result = launch_target(&target, bridge, kind)?;
     if own {
         state.remember_studio_launch(context, target, result.clone());

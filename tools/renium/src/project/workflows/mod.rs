@@ -1797,6 +1797,7 @@ pub(crate) fn open_with(
     (executable, studio): (PathBuf, Kind),
     target: &StudioReopenTarget,
 ) -> Result<Value> {
+    crate::daemon::shortage::before_studio();
     let mut result = json!({ "ok": true, "executable": executable, "studio": studio });
     let pid = if matches!(studio, Kind::Headless | Kind::Renium) {
         refuse_test_launch()?;

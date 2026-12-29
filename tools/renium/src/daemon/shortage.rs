@@ -189,35 +189,42 @@ pub(crate) fn tell(pid: u32) {
     super::emit_last_notice(&text.unwrap_or_default());
 }
 
-/// Tells before something starts that takes `more`: a Play in `windows` of
-/// its own, or a Studio.
+/// Tells before a Play starts in `windows` of its own.
 pub(crate) fn before_play(pid: Option<u32>, windows: Option<u64>) {
-    before(pid, A_PLAY * windows.unwrap_or(1), "this Play");
+    before(
+        pid,
+        A_PLAY * windows.unwrap_or(1),
+        "for this Play, so it or Studio",
+    );
 }
 
+/// Tells before a Studio starts, which a command also does without the daemon.
 pub(crate) fn before_studio() {
-    before(None, A_STUDIO, "another Studio");
+    before(None, A_STUDIO, "for a Studio, so it");
 }
 
 fn before(pid: Option<u32>, more: u64, what: &str) {
     let memory = memory();
-    if memory.free >= short(memory.total) + more || with(|_| ()).is_none() {
+    if memory.free >= short(memory.total) + more {
         return;
     }
-    list(Instant::now(), memory);
     let own = pid.map(own).unwrap_or_default();
     let agent = super::request_caller().unwrap_or_default().agent;
-    let text = with(|watch| {
+    let (now, programs) = (Instant::now(), holders(memory.promised));
+    let held = {
+        let mut watch = WATCH.lock_recover();
+        let mut unwatched = Watch::default();
+        let watch = watch.as_mut().unwrap_or(&mut unwatched);
+        watch.list(now, memory.free, programs);
         if is_short(&memory) {
             watch.told.insert(agent, memory.free);
         }
-        let held = watch.held(&own, true);
-        format!(
-            "{MARK}Only {} are free for {what}, so it or Studio can end at any moment. {held}",
-            free(&memory)
-        )
-    });
-    super::emit_request_notice(&text.unwrap_or_default());
+        watch.held(&own, true)
+    };
+    super::tell(&format!(
+        "{MARK}Only {} are free {what} can end at any moment. {held}",
+        free(&memory)
+    ));
 }
 
 /// How much memory is free, and what the Studio `pid` holds of it.
@@ -227,11 +234,20 @@ pub(crate) fn summary(pid: u32) -> Option<String> {
     known(&own(pid))
 }
 
-/// The same for these windows, by a list of the programs that is seconds old.
+/// The same for these windows, by a list of the programs that is seconds old
+/// and has them all.
 pub(crate) fn known(own: &[u32]) -> Option<String> {
     let memory = memory();
-    let last = with(|watch| watch.lists.back().map(|list| list.at.elapsed()))?;
-    if last.is_none_or(|passed| passed >= LIST_SOON) {
+    let is_old = with(|watch| {
+        for pid in own {
+            watch.studios.entry(*pid).or_insert_with(Studio::new);
+        }
+        watch.lists.back().is_none_or(|last| {
+            let lacks = own.iter().any(|pid| !last.studios.contains_key(pid));
+            last.at.elapsed() >= if lacks { LOOK } else { LIST_SOON }
+        })
+    })?;
+    if is_old {
         list(Instant::now(), memory);
     }
     let held = with(|watch| watch.held(own, is_short(&memory)))?;
