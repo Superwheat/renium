@@ -1411,6 +1411,10 @@ fn a_package_keeps_the_run_context_of_its_scripts() {
         let told = format!("<token name=\"RunContext\">{token}</token>");
         assert_eq!(text.matches(&told).count(), 2, "{token}: {text}");
     }
+    // Only a script with children has a folder, as after a push or a pull.
+    let one = "src/ReplicatedStorage/Packages/_Index/a_One@1.0.0/b";
+    let stands = |file: &str| Path::new(&fx.path(&format!("{one}/{file}"))).exists();
+    assert!(stands("init.luau") && stands("Work.run-client.luau") && !stands("In"));
 }
 
 /// Copies of one file give the same id, and Rojo takes both.
