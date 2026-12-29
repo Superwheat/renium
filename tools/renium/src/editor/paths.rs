@@ -725,7 +725,14 @@ fn merge_source_files(
     let source_paths = build_editor_source_path_map(document, service, service_dir, &files.listed);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
-    let of_rows = config::lent::scripts_of_rows(service_dir).into_iter();
+    let mut of_rows = config::lent::scripts_of_rows(service_dir);
+    if !of_rows.is_empty() {
+        // Studio's rows have taken the place of those that these are of.
+        let rows = document.instances.iter();
+        let rows = rows.map(|row| &*row.settings_id).collect::<HashSet<_>>();
+        of_rows.retain(|row, _| rows.contains(&**row));
+    }
+    let of_rows = of_rows.into_iter();
     let of_rows =
         (of_rows.map(|(row, script)| (path_key(&script), row))).collect::<HashMap<_, _>>();
     for (path, spec) in &files.scripts {

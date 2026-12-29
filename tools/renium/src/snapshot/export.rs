@@ -6050,6 +6050,157 @@ mod publication_tests {
         assert_eq!(told, [true, false]);
     }
 
+    /// Studio's copy of a nested project is its files', wherever an import puts
+    /// the script that stands for its folder.
+    #[test]
+    fn a_nested_project_comes_back_as_it_is() -> Result<()> {
+        let root = crate::tests::support::temp_dir("nested-project-back");
+        let write = |path: &str, text: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write(
+            "default.project.json",
+            r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        );
+        write("src/shared/A.luau", "return 1");
+        write(
+            "src/shared/lib/default.project.json",
+            r#"{"name":"lib","tree":{"$path":"src"}}"#,
+        );
+        write("src/shared/lib/src/init.luau", "return 2");
+        let services = ["ReplicatedStorage".to_string()];
+        let script = Path::new("src/shared/lib/src/init.luau");
+        let mut wrong = Vec::new();
+        for imported in [None, Some("lib.luau"), Some("lib/init.luau")] {
+            let mut stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+            stage.last_sync = Some(SyncedFiles::default());
+            let folder = stage.import_project_root.join("ReplicatedStorage/Shared");
+            if let Some(imported) = imported {
+                fs::remove_dir_all(folder.join("lib"))?;
+                let at = folder.join(imported);
+                fs::create_dir_all(at.parent().unwrap())?;
+                fs::write(at, "return 3")?;
+                // Studio's rows have ids of their own.
+                let store = stage.import_project_root.join("ReplicatedStorage");
+                let store = crate::system::files::service_settings_path(&store);
+                let mut rows = SettingsBytecode::read_file(&store)?;
+                for (index, row) in rows.instances.iter_mut().enumerate() {
+                    row.settings_id = format!("studio-{index}");
+                }
+                rows.write_file(&store)?;
+            }
+            stage.finish_projection(false)?;
+            let held = fs::read_to_string(stage.project_root.join(script)).ok();
+            let wanted = if imported.is_some() {
+                "return 3"
+            } else {
+                "return 2"
+            };
+            if held.as_deref() != Some(wanted) {
+                wrong.push((
+                    imported,
+                    held,
+                    crate::project::config::lent::scripts_of_rows(
+                        &stage.import_project_root.join("ReplicatedStorage"),
+                    ),
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A script whose context a metadata file gives keeps its file when Studio
+    /// has it in that context.
+    #[test]
+    fn a_context_of_metadata_comes_back_as_it_is() -> Result<()> {
+        use crate::snapshot::import::import_service_state_with_sourcemap_virtual;
+        use crate::snapshot::types::SnapshotInstance;
+        let root = crate::tests::support::temp_dir("context-back");
+        let write = |path: &str, text: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write(
+            "default.project.json",
+            r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        );
+        write("src/shared/Told.server.luau", "--1");
+        let metadata = r#"{"properties":{"RunContext":"Client"}}"#;
+        write("src/shared/Told.meta.json", metadata);
+        write("src/shared/Plain.server.luau", "--2");
+        let service = "ReplicatedStorage";
+        let stage = ExportProjectStage::create(&root, Path::new("src"), &[service.to_string()])?;
+        let row = |id: usize, name: &str, class: &str, values: Value| SnapshotInstance {
+            name: name.into(),
+            class_name: class.into(),
+            instance_index: Some(id),
+            parent_index: id
+                .checked_sub(1)
+                .filter(|parent| *parent > 0)
+                .map(|parent| parent.min(2)),
+            properties: values.as_object().cloned().unwrap_or_default(),
+            ..Default::default()
+        };
+        let context = crate::editor::paths::editor_run_context_value;
+        let state = build_service_state_from_instances(
+            service,
+            None,
+            vec![
+                row(1, service, service, json!({})),
+                row(2, "Shared", "Folder", json!({})),
+                row(
+                    3,
+                    "Told",
+                    "Script",
+                    json!({"Source": "--3", "RunContext": context("Client")}),
+                ),
+                row(
+                    4,
+                    "Plain",
+                    "Script",
+                    json!({"Source": "--4", "RunContext": context("Legacy")}),
+                ),
+            ],
+            HashMap::new(),
+            true,
+        )?;
+        import_service_state_with_sourcemap_virtual(
+            state,
+            &stage.import_project_root,
+            &stage.import_project_root.join(&stage.import_src_dir),
+            None,
+            service,
+            (&Mutex::new(())).into(),
+            None,
+        )?;
+        stage.finish_projection(false)?;
+        let shared = stage.project_root.join("src/shared");
+        let mut there = fs::read_dir(&shared)?
+            .map(|file| {
+                let path = file?.path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                Ok((name, fs::read_to_string(path)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        there.sort();
+        let wanted = [
+            ("Plain.server.luau", "--4"),
+            ("Told.meta.json", metadata),
+            ("Told.server.luau", "--3"),
+        ];
+        assert_eq!(
+            there,
+            wanted.map(|(name, text)| (name.to_string(), text.to_string()))
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// The stage that a push left is for the next one what a new stage is.
     #[test]
     fn a_push_finds_the_stage_of_the_last_one_as_the_project_is_now() {
