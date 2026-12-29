@@ -686,12 +686,14 @@ fn settled(
         round = play_round(steps, true, exec, owned)?;
     }
     let mut facts = round.facts(steps.len());
+    let mut runs = vec![facts.clone()];
     let mut errors = round.errors();
     if round.failed.is_none() && differs(steps, &facts) {
         let first = facts;
         round = play_round(steps, true, exec, owned)?;
         errors.extend(round.errors());
         facts = round.facts(steps.len());
+        runs.push(facts.clone());
         if round.failed.is_none() {
             for (fact, first) in facts.iter_mut().zip(first) {
                 if let (Some(fact), Some(first)) = (fact, first) {
@@ -714,7 +716,14 @@ fn settled(
         let (Some(seen), kept) = (seen, &steps[index].answer) else {
             continue;
         };
-        let found = compare(kept.as_ref().unwrap_or(&seen), &seen);
+        let kept = kept.as_ref().unwrap_or(&seen);
+        let mut found = compare(kept, &seen);
+        // What only one run said stands behind nothing in the kept answer.
+        for varied in found.varied.iter_mut().filter(|varied| varied.is_empty()) {
+            let mut runs = runs.iter().filter_map(|run| run[index].as_deref());
+            let more = runs.find_map(|run| compare(kept, run).differences.into_iter().next());
+            *varied = more.unwrap_or_default();
+        }
         let differences = found.differences.into_iter();
         settled
             .differences
@@ -1368,6 +1377,8 @@ mod tests {
         broken: bool,
         separate: bool,
         raises: bool,
+        /// What the next answer of the game ends with, once.
+        once: &'static str,
         /// How many changes in Edit Studio can undo.
         changes: usize,
         log: Vec<String>,
@@ -1418,7 +1429,10 @@ mod tests {
                     "0".into()
                 }
                 "l" if command.contains("GetCanUndo") => format!("[{}]", self.changes),
-                "l" => format!(r#"{{"Coins":{},"at":{}}}"#, self.coins, self.clock),
+                "l" => {
+                    let once = std::mem::take(&mut self.once);
+                    format!(r#"{{"Coins":{},"at":{}}}{once}"#, self.coins, self.clock)
+                }
                 _ => String::new(),
             };
             let failed = args[0] == "inp" && self.broken;
@@ -1474,6 +1488,11 @@ mod tests {
         assert!(same.differences.is_empty() && same.varied.is_empty());
         assert_eq!(same.kept, kept.seen);
         assert_eq!(game.starts(), 1);
+
+        game.once = "\nlate";
+        let once = game.settled(&kept.seen, false).unwrap();
+        assert!(once.differences.is_empty(), "{:?}", once.differences);
+        assert_eq!(once.varied, ["+ late"]);
 
         game.price = 100;
         let changed = game.settled(&kept.seen, false).unwrap();
