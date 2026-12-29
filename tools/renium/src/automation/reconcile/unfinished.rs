@@ -2,11 +2,16 @@
 //! killed, or the computer went off, between two of them. While a command puts
 //! the files of an edit in their places, a note names its entry in the
 //! history, held locked. A note nobody holds is of an edit that stopped, and
-//! the next command takes back what that one had written.
+//! the next command takes back what that one had written. Only a note this
+//! user's Renium signed for this very folder counts: a downloaded project can
+//! bring any other, and what a note names is moved and deleted.
 use super::*;
+use crate::automation::authorization::{is_own_note, sign_note};
 use crate::system::files::{exchange, retry_denied, write_bytes_if_changed};
 
 const UNFINISHED: &str = ".renium/unfinished";
+/// The length of the signature a note begins with.
+const SIGNED: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 enum Note {
@@ -94,8 +99,14 @@ pub(crate) struct Unfinished {
 }
 
 impl Unfinished {
-    fn begin(root: &Path, name: &str, note: &Note) -> Result<Self> {
-        let bytes = rmp_serde::to_vec_named(note)?;
+    /// None where this user can keep no key, in a sandbox for one: the edit
+    /// then goes without a note.
+    fn begin(root: &Path, name: &str, note: &Note) -> Result<Option<Self>> {
+        let note = rmp_serde::to_vec_named(note)?;
+        let Ok(signature) = sign_note(&fs::canonicalize(root)?, &note) else {
+            return Ok(None);
+        };
+        let bytes = [signature.as_slice(), &note].concat();
         let folder = root.join(UNFINISHED);
         fs::create_dir_all(&folder)?;
         let mut number = 0;
@@ -114,7 +125,7 @@ impl Unfinished {
         let written = file.lock().and_then(|()| file.write_all(&bytes));
         let note = Self { path, file };
         match written {
-            Ok(()) => Ok(note),
+            Ok(()) => Ok(Some(note)),
             Err(error) => {
                 note.done();
                 Err(error.into())
@@ -122,22 +133,29 @@ impl Unfinished {
         }
     }
 
-    /// Its note, where the process that wrote it is gone.
-    fn left(path: PathBuf) -> Option<(Self, Note)> {
+    /// Its note, where the process that wrote it is gone. `root` is the
+    /// project's folder by its real path.
+    fn left(root: &Path, path: PathBuf) -> Option<(Self, Note)> {
+        if !fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
         let mut file = File::options().read(true).write(true).open(&path).ok()?;
         file.try_lock().ok()?;
         // Through this handle, as Windows keeps every other from what is locked.
         let mut bytes = Vec::new();
-        let read = file.read_to_end(&mut bytes);
+        file.read_to_end(&mut bytes).ok()?;
         let left = Self { path, file };
-        match read.ok().and_then(|_| rmp_serde::from_slice(&bytes).ok()) {
-            Some(note) => Some((left, note)),
-            // One that was not written to its end is of an edit that had not begun.
-            None => {
-                left.done();
-                None
-            }
+        let (signature, note) = bytes.split_at(SIGNED.min(bytes.len()));
+        let read = rmp_serde::from_slice(note);
+        if let Ok(note_read) = read {
+            return is_own_note(root, note, signature).then_some((left, note_read));
         }
+        // One that was not written to its end is of an edit that had not begun.
+        let folder = fs::canonicalize(left.path.parent()?).ok()?;
+        if folder == root.join(".renium").join("unfinished") {
+            left.done();
+        }
+        None
     }
 
     pub(crate) fn done(self) {
@@ -184,7 +202,8 @@ pub(crate) fn begin_writes(
         };
         Unfinished::begin(&kept.root, &entry, &Note::Edit(note))
     };
-    let begun: Result<Vec<_>> = kept.iter().map(begin).collect();
+    let begun = kept.iter().map(begin);
+    let begun: Result<Vec<_>> = begun.filter_map(Result::transpose).collect();
     begun.context("No file was changed: the edit could not be noted")
 }
 
@@ -207,9 +226,7 @@ pub(crate) fn begin_swaps(root: &Path, swaps: Swaps) -> Result<Option<Unfinished
     }
     let name = swaps.container.file_name().unwrap_or_default();
     let name = name.to_string_lossy().into_owned();
-    let begun = Unfinished::begin(root, &name, &Note::Swaps(swaps));
-    begun
-        .map(Some)
+    Unfinished::begin(root, &name, &Note::Swaps(swaps))
         .context("No file was changed: the new files could not be noted")
 }
 
@@ -253,11 +270,12 @@ pub(crate) fn take_back_unfinished(root: &Path) -> Result<Vec<String>> {
     let Ok(notes) = fs::read_dir(root.join(UNFINISHED)) else {
         return Ok(Vec::new());
     };
+    let place = fs::canonicalize(root)?;
     let mut edits = BTreeMap::<String, (EditNote, Vec<Unfinished>)>::new();
     let mut swapped = Vec::new();
     for (held, note) in notes
         .flatten()
-        .filter_map(|note| Unfinished::left(note.path()))
+        .filter_map(|note| Unfinished::left(&place, note.path()))
     {
         match note {
             Note::Swaps(swaps) => swapped.push((held, swaps)),
@@ -585,6 +603,45 @@ mod tests {
             .iter()
             .find(|entry| entry_id(&entry.directory) == undone);
         assert!(marked.unwrap().record.undone);
+        Ok(())
+    }
+
+    /// What a note names is moved and deleted, so one that came with a
+    /// downloaded project counts for nothing, wherever it points.
+    #[test]
+    fn a_note_that_this_renium_did_not_write_here_moves_and_deletes_nothing() -> Result<()> {
+        let (root, _cleanup) = project("unfinished-foreign")?;
+        let (elsewhere, _cleanup_elsewhere) = project("unfinished-elsewhere")?;
+        let (mine, _cleanup_mine) = project("unfinished-mine")?;
+        let taken = mine.join(FILES[2].0);
+        let folder = mine.join("folder");
+        put(&folder.join("other.txt"), Some("kept"))?;
+        let swaps = || {
+            let moved = [(PathBuf::from("other.txt"), taken.clone())];
+            Swaps::of(&folder, [&root, &folder], moved.into_iter())
+        };
+        let note = rmp_serde::to_vec_named(&Note::Swaps(swaps()))?;
+        let notes = root.join(UNFINISHED);
+        fs::create_dir_all(&notes)?;
+        // Signed by another key, signed for another folder, not signed.
+        let foreign = <ed25519_dalek::SigningKey as From<[u8; 32]>>::from([7; 32]);
+        let foreign = ed25519_dalek::Signer::sign(&foreign, &note).to_bytes();
+        fs::write(notes.join("a.0"), [foreign.as_slice(), &note].concat())?;
+        let own = begin_swaps(&elsewhere, swaps())?.unwrap();
+        let path = own.path.clone();
+        drop(own);
+        fs::rename(path, notes.join("b.0"))?;
+        fs::write(notes.join("c.0"), &note)?;
+        assert!(take_back_unfinished(&root)?.is_empty());
+        crate::system::files::wait_for_discards();
+        assert_eq!(fs::read_to_string(&taken)?, "old");
+        assert_eq!(fs::read_to_string(folder.join("other.txt"))?, "kept");
+        // Where it was written it does count.
+        let own = begin_swaps(&mine, swaps())?.unwrap();
+        drop(own);
+        assert_eq!(take_back_unfinished(&mine)?.len(), 1);
+        assert_eq!(fs::read_to_string(&taken)?, "kept");
+        assert!(!folder.exists());
         Ok(())
     }
 
