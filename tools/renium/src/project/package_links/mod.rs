@@ -826,10 +826,11 @@ fn ensure_git_source(
     let fetched = |args: &[&str], cwd: &Path| {
         git(args, cwd).map_err(|error| {
             let error = format!("{error:#}");
-            let mut lines = error.lines().rev().map(str::trim);
+            let mut lines = error.lines().map(str::trim);
             let told = lines.clone().find_map(|line| line.strip_prefix("fatal: "));
-            let told = told.or_else(|| lines.find(|line| !line.is_empty()));
-            anyhow::anyhow!("{url} could not be fetched: {}", told.unwrap_or_default())
+            let told = told.or_else(|| lines.rfind(|line| !line.is_empty()));
+            let told = told.unwrap_or_default().trim_end_matches('.');
+            anyhow::anyhow!("{url} could not be fetched: {told}")
         })
     };
 
