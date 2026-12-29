@@ -236,6 +236,15 @@ pub(super) fn stands_for_script(
     now.class_name == "Folder" && is_lua_source_class(&was.class_name)
 }
 
+/// Whether one of the two is the folder that stands for the script the other
+/// is.
+pub(super) fn are_script_and_folder(
+    one: &SettingsBytecodeInstance,
+    other: &SettingsBytecodeInstance,
+) -> bool {
+    stands_for_script(one, other) || stands_for_script(other, one)
+}
+
 /// Takes out of the `lost` stores, which `files` hold as the `last` sync left
 /// them, what another store of the files took since: the files say that it is
 /// there now. The script files it had go with it where they are `given` back
