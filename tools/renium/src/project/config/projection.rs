@@ -1109,6 +1109,10 @@ impl CachedProjection {
                 fs::create_dir_all(staged)?;
                 continue;
             }
+            if self.lends && is_script_file(&staged) && source.is_file() {
+                lent::lend([(source.clone(), staged)]);
+                continue;
+            }
             let bytes = unless_gone(fs::read(source))
                 .with_context(|| format!("Failed to read {}", source.display()))?;
             match bytes {
