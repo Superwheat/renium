@@ -2580,19 +2580,19 @@ fn studio_status_result(
     }
     let mut clients = result["clients"].as_array().cloned().unwrap_or_default();
     let has_edit = has_edit_client(&clients);
-    let studio_state = if let Some(runtime_id) = context.runtime_id.as_deref().filter(|_| has_edit)
-    {
-        match studio_state_within(bridge, runtime_id, bridge_wait_seconds) {
-            Ok(state) => Some(state),
-            Err(error) => {
-                result["stateError"] = json!(format!("{error:#}"));
-                None
+    let mut studio_state =
+        if let Some(runtime_id) = context.runtime_id.as_deref().filter(|_| has_edit) {
+            match studio_state_within(bridge, runtime_id, bridge_wait_seconds) {
+                Ok(state) => Some(state),
+                Err(error) => {
+                    result["stateError"] = json!(format!("{error:#}"));
+                    None
+                }
             }
-        }
-    } else {
-        None
-    };
-    let controller_play_running = studio_state
+        } else {
+            None
+        };
+    let mut controller_play_running = studio_state
         .as_ref()
         .and_then(|state| state.get("playRunning"))
         .and_then(Value::as_bool);
@@ -2600,6 +2600,19 @@ fn studio_status_result(
         .as_ref()
         .and_then(|state| state.get("playStarting"))
         .and_then(Value::as_bool);
+    let has_test_window = clients.iter().any(|client| {
+        client["role"] == "play-server" && client["launchEditRuntimeId"] == result["selected"]
+    });
+    if controller_play_running == Some(false)
+        && has_test_window
+        && let Some(runtime_id) = context.runtime_id.as_deref()
+        && crate::studio::automation::test_goes_on(bridge, runtime_id)
+    {
+        controller_play_running = Some(true);
+        if let Some(state) = &mut studio_state {
+            state["playRunning"] = json!(true);
+        }
+    }
     // The observation can identify a newer session than the initial inventory.
     bridge.retain_current_clients(&mut clients);
     if controller_play_running == Some(false) && controller_play_starting == Some(false) {

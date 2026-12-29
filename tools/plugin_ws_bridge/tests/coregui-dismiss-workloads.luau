@@ -545,7 +545,11 @@ function virtualInput:SendTextInput(text)
 end
 
 local players = new("Players", nil, { Name = "Players" })
-local localPlayer = new("Player", players, { Name = "Player1" })
+local localPlayer = new("Player", players, {
+	Name = "Player1",
+	DevComputerCameraMode = roblox.Enum.DevComputerCameraMovementMode.Classic,
+	DevTouchCameraMode = roblox.Enum.DevTouchCameraMovementMode.Classic,
+})
 function localPlayer:GetNetworkPing()
 	return 0.03
 end
@@ -659,6 +663,9 @@ local runtimeGame = {
 	SetAttribute = function() end,
 }
 local codec = {}
+local Gaze = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeGaze.module.luau"), {
+	environment = { game = runtimeGame, workspace = services.Workspace, Enum = Enum, Vector2 = Vector2, Vector3 = Vector3, CFrame = CFrame },
+})()
 local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeApi.module.luau"), {
 	environment = {
 		game = runtimeGame,
@@ -684,7 +691,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		os = virtualOs,
 		task = virtualTask,
 		script = { Parent = { BridgePace = { unixMillis = function() return math.round(virtualClock * 1000) end },
-			BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+			BridgeGaze = Gaze, BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
 		require = function(module) return module end,
 	},
 })()

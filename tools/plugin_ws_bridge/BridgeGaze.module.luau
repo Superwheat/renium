@@ -1,6 +1,8 @@
 -- Turns a player's view as a hand on the mouse does: it sets off gently, goes
 -- on evenly and comes to rest on what it looks at.
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local BridgeGaze = {}
 
@@ -37,6 +39,46 @@ local function eased(gap: number, speed: number, smooth: number, seconds: number
 	return (back + drive) * decay - back, (speed - rate * drive) * decay
 end
 
+-- Roblox's Follow camera, which phones have, looks again in the next frame where
+-- it looked before, unless a finger turned it. The Classic one keeps a turn, so
+-- it is that until the function this returns is called.
+function BridgeGaze.keepTurns(): () -> ()
+	local player = Players.LocalPlayer
+	local touch = UserInputService.TouchEnabled
+	local key = if touch then "DevTouchCameraMode" else "DevComputerCameraMode"
+	local modes = if touch then Enum.DevTouchCameraMovementMode else Enum.DevComputerCameraMovementMode
+	local mode = player[key]
+	local follows = mode == modes.Follow
+	if mode == modes.UserChoice then
+		local settings = UserSettings():GetService("UserGameSettings")
+		if touch then
+			local chosen = settings.TouchCameraMovementMode
+			follows = chosen == Enum.TouchCameraMovementMode.Default or chosen == Enum.TouchCameraMovementMode.Follow
+		else
+			follows = settings.ComputerCameraMovementMode == Enum.ComputerCameraMovementMode.Follow
+		end
+	end
+	if not follows then
+		return function() end
+	end
+	player[key] = modes.Classic
+	return function()
+		if player[key] == modes.Classic then
+			player[key] = mode
+		end
+	end
+end
+
+-- Turns the view at once.
+function BridgeGaze.turn(camera, look: Vector3)
+	local giveBack = BridgeGaze.keepTurns()
+	camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + look)
+	for _ = 1, 2 do
+		RunService.RenderStepped:Wait()
+	end
+	giveBack()
+end
+
 -- Where the view turns around: the head of who is watched from behind, or the
 -- eye itself.
 function BridgeGaze.pivot(camera): Vector3
@@ -63,7 +105,7 @@ end
 -- whether it holds it, `turnBy(way)` moves it and `letGo()` gives it back.
 function BridgeGaze.create(hand)
 	local gaze = {}
-	local mode, aim, running = nil, nil, false
+	local mode, aim, giveBack = nil, nil, nil
 	local smooth = 0.2
 	local yawSpeed, pitchSpeed, gap = 0, 0, 0
 	local told, refused = nil, 0
@@ -143,8 +185,8 @@ function BridgeGaze.create(hand)
 	-- `calm` seconds or so it does most of what is left.
 	function gaze.follow(toward, calm: number)
 		aim, smooth = toward, calm
-		if not running then
-			running = true
+		if giveBack == nil then
+			giveBack = BridgeGaze.keepTurns()
 			mode = mode or choose()
 			RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Camera.Value - 1, step)
 		end
@@ -177,9 +219,10 @@ function BridgeGaze.create(hand)
 
 	function gaze.stop()
 		aim = nil
-		if running then
-			running = false
+		if giveBack then
 			RunService:UnbindFromRenderStep(STEP_NAME)
+			giveBack()
+			giveBack = nil
 			yawSpeed, pitchSpeed, told, refused = 0, 0, nil, 0
 			if mode == "mouse" or mode == "none" then
 				hand.letGo()

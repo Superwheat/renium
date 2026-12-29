@@ -628,6 +628,12 @@ pub(crate) fn blocked_launch() -> Option<String> {
     studio_permission_prompts().launch_block
 }
 
+/// Whether macOS shows a question that may hold a window until it is answered.
+pub(crate) fn a_question_waits() -> bool {
+    let prompts = studio_permission_prompts();
+    prompts.unread > 0 || !prompts.named.is_empty()
+}
+
 /// How long a Studio's request to open its place must have stayed pending
 /// before a permission prompt on screen counts as what holds it. A launch
 /// that proceeds logs the start of the open within a second of asking.
