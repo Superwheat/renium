@@ -136,6 +136,7 @@ end
 function BridgeCreatorApi.create(runtimeContext)
 	local api = {}
 	local withoutUndo = runtimeContext.withoutUndo
+	local scriptDocuments = runtimeContext.scriptDocuments
 	local HttpService = game:GetService("HttpService")
 	local jobs = {}
 	local jobOrder = {}
@@ -300,7 +301,6 @@ function BridgeCreatorApi.create(runtimeContext)
 			return { ok = false, error = path .. " is not a script" }
 		end
 		local originalSource = nil
-		local updateApplied = false
 		local function applyEdits(source)
 			local output = source
 			for index, edit in ipairs(edits) do
@@ -333,14 +333,16 @@ function BridgeCreatorApi.create(runtimeContext)
 					script.Parent = createdParent
 				end)
 			else
-				game:GetService("ScriptEditorService"):UpdateSourceAsync(script, function(source)
-					assertRequestLeaseActive()
-					originalSource = source
-					local output = applyEdits(source)
-					assertRequestLeaseActive()
-					return output
-				end)
-				updateApplied = true
+				local readable, source = scriptDocuments.readSource(script)
+				if not readable then
+					error(source)
+				end
+				local output = applyEdits(source)
+				originalSource = source
+				local written, problem = scriptDocuments.setSource(script, output, nil, assertRequestLeaseActive)
+				if not written then
+					error(problem)
+				end
 			end
 			assertRequestLeaseActive()
 			return instanceResult(script)
@@ -350,13 +352,9 @@ function BridgeCreatorApi.create(runtimeContext)
 				withoutUndo(function()
 					script:Destroy()
 				end)
-			elseif updateApplied and originalSource ~= nil then
-				local okRestore, restoreError = pcall(function()
-					game:GetService("ScriptEditorService"):UpdateSourceAsync(script, function()
-						return originalSource
-					end)
-				end)
-				if not okRestore then
+			elseif originalSource ~= nil then
+				local restored, restoreError = scriptDocuments.setSource(script, originalSource)
+				if not restored then
 					result = tostring(result) .. "; script rollback failed: " .. tostring(restoreError)
 				end
 			end

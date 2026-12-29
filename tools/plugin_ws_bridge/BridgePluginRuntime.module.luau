@@ -700,6 +700,7 @@ function BridgePluginRuntime.start(context)
 	})
 	Config.creatorApi = whenNeeded("BridgeCreatorApi", {
 		assertRequestLeaseActive = leases.assertCurrentActive,
+		scriptDocuments = requireChildModule("BridgeScriptDocuments"),
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
 	-- Roblox's version() global is available in Studio but absent from Selene's stdlib.
