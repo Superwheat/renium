@@ -1894,12 +1894,13 @@ impl Coordinator {
     }
 
     /// Makes Studio as the files have it in the services with something the
-    /// project no longer maps, where Studio holds the last sync alone.
-    fn remove_unmapped(
+    /// project no longer maps or maps `anew`, where Studio holds the last sync
+    /// alone.
+    fn follow_mappings(
         context: &BoundContext,
         bridge: &BridgeServer,
         setup: &PairSetup,
-        unmapped: &Mapped,
+        (unmapped, anew): (&Mapped, &Mapped),
     ) -> Result<()> {
         let (guard, now) = current_studio_change_guard_with_state(context, bridge, |_| Ok(()))?;
         let is_synced = setup
@@ -1909,14 +1910,21 @@ impl Coordinator {
         log_global(
             5,
             format_args!(
-                "[renium] no longer mapped: {} places, Studio as last synced: {is_synced}",
-                unmapped.len()
+                "[renium] no longer mapped: {} places, mapped anew: {}, Studio as last synced: {is_synced}",
+                unmapped.len(),
+                anew.len()
             ),
         );
         if !is_synced || !setup.mode.writes() {
+            if unmapped.is_empty() {
+                return Ok(());
+            }
             bail!(unmapped_message(Path::new(&context.root), unmapped)?);
         }
-        let services = unmapped.keys().map(|target| target[0].clone());
+        let services = unmapped
+            .keys()
+            .chain(anew.keys())
+            .map(|target| target[0].clone());
         let services = Vec::from_iter(services.collect::<BTreeSet<_>>());
         let args = json!({ "verifySources": true, "yes": true });
         let args = automation_push_args(context, &args, false)?;
@@ -1936,8 +1944,9 @@ impl Coordinator {
         let root = Path::new(&context.root);
         let state = pull_state_path(root, &setup.key);
         let unmapped = unmapped_in_studio(bridge, (root, &state), &sync_services())?;
-        if !unmapped.is_empty() {
-            Self::remove_unmapped(context, bridge, setup, &unmapped)?;
+        let anew = mapped_anew(root, &state)?;
+        if !unmapped.is_empty() || !anew.is_empty() {
+            Self::follow_mappings(context, bridge, setup, (&unmapped, &anew))?;
         }
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);

@@ -125,7 +125,7 @@ pub(crate) use identity::*;
 pub(crate) use left_stores::LeftStores;
 pub(crate) use lost_stores::*;
 pub(crate) use mapped::{
-    Mapped, refuse_unmapped, remember_mapped, unmapped_in_studio, unmapped_message,
+    Mapped, mapped_anew, refuse_unmapped, remember_mapped, unmapped_in_studio, unmapped_message,
 };
 pub(crate) use merge::*;
 pub(crate) use moved_files::{

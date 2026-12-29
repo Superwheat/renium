@@ -260,23 +260,29 @@ fn append_described_changes(
     Ok(())
 }
 
-/// Those of `paths` that are empty folders which the project at `root` makes
-/// instances of and Studio has nothing of. No other file says so.
+/// Those of `paths` that are folders without a file that makes an instance,
+/// which the project at `root` makes instances of and Studio has nothing of.
 pub(crate) fn new_empty_folders(
     root: &Path,
     paths: &HashSet<PathBuf>,
     (files, studio): (&ProjectSnapshot, &ProjectSnapshot),
 ) -> Result<Vec<PathBuf>> {
+    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
     let is_new = |path: &&PathBuf| {
-        let mut held = files.entries.at_and_below(path).peekable();
-        held.peek().is_some()
-            && held.all(|(_, entry)| *entry == SnapshotEntry::Directory)
-            && studio.entries.at_and_below(path).next().is_none()
+        files.entries.get(*path).is_some_and(is_folder) && !studio.entries.contains_key(*path)
     };
     let mut folders = paths.iter().filter(is_new).cloned().collect::<Vec<_>>();
     if folders.is_empty() {
         return Ok(folders);
     }
+    let described = config::DescribedFiles::of(root)?;
+    let is_empty = |snapshot: &ProjectSnapshot, folder: &PathBuf| {
+        (snapshot.entries.at_and_below(folder)).all(|(path, entry)| {
+            is_folder(entry)
+                || !crate::snapshot::export::holds_instances(path) && !described.holds(path)
+        })
+    };
+    folders.retain(|folder| is_empty(files, folder) && is_empty(studio, folder));
     let loaded = config::load_project(None, Some(root))?;
     let mapped = config::projection_source_owner_paths(&loaded);
     folders.retain(|folder| {
@@ -2175,10 +2181,17 @@ mod review_threshold_tests {
         let _cleanup = crate::system::files::OnDrop::new(|| {
             let _ = fs::remove_dir_all(&root);
         });
-        for folder in ["box", "shared/Sub/Deep", "shared/Kit", "docs"] {
+        for folder in [
+            "box",
+            "shared/Sub/Deep",
+            "shared/Kit",
+            "shared/Kept",
+            "docs",
+        ] {
             fs::create_dir_all(root.join(folder))?;
         }
         fs::write(root.join("shared/Kit/A.luau"), "return 1")?;
+        fs::write(root.join("shared/Kept/.gitkeep"), "")?;
         fs::write(
             root.join("default.project.json"),
             r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Box":{"$path":"box"},"Shared":{"$path":"shared"}}}}"#,
@@ -2191,7 +2204,7 @@ mod review_threshold_tests {
             new.sort();
             Ok(new)
         };
-        let sent = ["box", "shared/Sub", "shared/Sub/Deep"].map(PathBuf::from);
+        let sent = ["box", "shared/Kept", "shared/Sub", "shared/Sub/Deep"].map(PathBuf::from);
         assert_eq!(new(&ProjectSnapshot::default())?, sent);
         assert!(new(&files)?.is_empty());
         Ok(())

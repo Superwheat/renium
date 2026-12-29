@@ -995,7 +995,14 @@ impl ExportProjectStage {
             SnapshotEntry::File(_) => Kind::File,
             SnapshotEntry::Symlink { .. } => Kind::Link,
         };
+        let unsent = self.not_sent_yet();
         for (path, entry) in own_entries(&files.entries, kind, described) {
+            // Studio lacks the instance of such a folder.
+            if matches!(entry, SnapshotEntry::Directory)
+                && unsent.iter().any(|folder| path.starts_with(folder))
+            {
+                continue;
+            }
             captured.entries.or_insert_with(path, || entry.clone());
         }
         known.into_inner().transpose()?;
@@ -7713,6 +7720,13 @@ mod publication_tests {
     ) -> Result<()> {
         assert_kit_is(&capture(files)?, root, services, false)?;
         assert_kit_is(&capture(&SyncedFiles::default())?, root, services, true)?;
+        // Mapped with nothing in it, it is no less new.
+        let [kit, aside] = ["src/kit", "kit-aside"].map(|path| root.join(path));
+        fs::rename(&kit, &aside)?;
+        fs::create_dir(&kit)?;
+        assert_kit_is(&capture(&SyncedFiles::default())?, root, services, true)?;
+        fs::remove_dir_all(&kit)?;
+        fs::rename(aside, kit)?;
         let edited = [
             ("src/kit/Main.luau", Some("return 9\n")),
             ("src/kit/New.luau", Some("return 10\n")),
