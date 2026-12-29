@@ -46,7 +46,6 @@
 - **`rbx go` at an edge.** On a computer that draws few pictures a second, the character ran over the edge at a gap it cannot jump and fell. It now stops there and says that there is no way on.
 - **What `--setup` starts goes on.** Connections and loops of a `--setup` or a fixture's `setup` ended as soon as the setup was through. They now run as long as the test does.
 - **Clicks on something that is just appearing.** A click on an element that its window has not drawn yet waits for it, and says so when it never shows. It used to name another element that covers it.
-- **Companion files of macOS.** On exFAT and network drives, and in archives made on a Mac, a file such as `._Main.server.luau` can stand beside each script. Renium took it for a script of its own and sent it to Studio, and a Rojo project with a `._default.project.json` did not build at all. Both are left alone now.
 - **Companion files of macOS.** On exFAT and network drives, and in archives made on a Mac, a file such as `._Main.server.luau` can stand beside each script. Renium took it for a script of its own and sent it to Studio, and a Rojo project with a `._default.project.json` did not build at all. Both are left alone now, by Live Sync, too.
 - **First setup on a Mac.** Where macOS keeps `rbx setup` from changing Roblox Studio, it now names the App Management permission that is missing, and no failed rollback of a Studio that was never changed.
 - **Names that a disk takes for the same one.** A pull that stops because two scripts would be one file says so and what to do.
