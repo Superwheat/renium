@@ -2816,12 +2816,21 @@ fn take_record_properties(
     }
 }
 
-/// A part of a Rojo project whose fields Rojo writes in an order of its own.
+/// A part of a Rojo project that Rojo writes in a form of its own.
 #[derive(Clone, Copy, PartialEq)]
 enum RojoPart {
     Project,
     Node,
     SyncRules,
+    /// The properties or attributes of a node.
+    Values,
+    /// One of them, which names its type or is a number, a text or a list.
+    Told,
+    /// What has fractions in all its numbers, with half or full precision.
+    Singles,
+    Doubles,
+    /// A scale and an offset, or two such pairs.
+    Scales,
     Other,
 }
 
@@ -2855,7 +2864,17 @@ impl RojoPart {
                 "$path",
             ],
             Self::SyncRules => &["pattern", "exclude", "use", "suffix"],
-            Self::Other => &[],
+            Self::Singles => &[
+                "position",
+                "orientation",
+                "origin",
+                "direction",
+                "time",
+                "value",
+                "color",
+                "envelope",
+            ],
+            _ => &[],
         };
         let field = match self {
             Self::Node if !field.starts_with('$') => "",
@@ -2869,8 +2888,29 @@ impl RojoPart {
         match (self, field) {
             (Self::Project, "tree") => Self::Node,
             (Self::Project, "syncRules") => Self::SyncRules,
+            (Self::Node, "$properties" | "$attributes") | (Self::Told, "Attributes") => {
+                Self::Values
+            }
             (Self::Node, name) if !name.starts_with('$') => Self::Node,
+            (Self::Values, _) => Self::Told,
+            (Self::Told, "Float64") => Self::Doubles,
+            (Self::Told, "UDim" | "UDim2") => Self::Scales,
+            (
+                Self::Told,
+                "Float32" | "Vector2" | "Vector3" | "CFrame" | "OptionalCFrame" | "Color3"
+                | "NumberRange" | "Rect" | "Ray" | "NumberSequence" | "ColorSequence",
+            )
+            | (Self::Singles, _) => Self::Singles,
             _ => Self::Other,
+        }
+    }
+
+    fn of_item(self, index: usize, item: &Value) -> Self {
+        match self {
+            Self::Told => Self::Doubles,
+            Self::Scales if index == 0 && item.is_number() => Self::Singles,
+            Self::Scales if item.is_number() => Self::Other,
+            part => part,
         }
     }
 }
@@ -2883,15 +2923,24 @@ impl Serialize for AsRojoWritesIt<'_> {
         match value {
             Value::Object(fields) if part != RojoPart::Other => {
                 let mut fields = fields.iter().collect::<Vec<_>>();
+                fields.retain(|(_, value)| part != RojoPart::Project || !value.is_null());
                 fields.sort_by_key(|(name, _)| part.place_of(name));
                 let fields = fields.into_iter();
                 serializer.collect_map(
                     fields.map(|(name, value)| (name, Self(value, part.of_field(name)))),
                 )
             }
-            Value::Array(rules) if part == RojoPart::SyncRules => {
-                serializer.collect_seq(rules.iter().map(|rule| Self(rule, part)))
+            Value::Array(items) if part != RojoPart::Other => {
+                let items = items.iter().enumerate();
+                serializer.collect_seq(items.map(|(at, item)| Self(item, part.of_item(at, item))))
             }
+            Value::Number(number) => match (part, number.as_f64()) {
+                (RojoPart::Told | RojoPart::Doubles, Some(number)) => {
+                    serializer.serialize_f64(number)
+                }
+                (RojoPart::Singles, Some(number)) => serializer.serialize_f32(number as f32),
+                _ => number.serialize(serializer),
+            },
             _ => value.serialize(serializer),
         }
     }

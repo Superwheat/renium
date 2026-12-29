@@ -1681,7 +1681,7 @@ fn stage_tree_node(
         } else {
             bail!("Project tree source does not exist: {}", source.display());
         }
-    } else if !target_path.is_file() && !stage_script_without_text(stage, target, node)? {
+    } else if !target_path.is_file() && !stage_script_without_text(loaded, stage, target, node)? {
         fs::create_dir_all(&target_path)?;
     }
     let container_class = if node.class_name.is_none() {
@@ -1759,8 +1759,13 @@ fn stage_tree_node(
 }
 
 /// In a build, a script that the tree makes and no file gives a text has an
-/// empty one. Tells whether that is so.
-fn stage_script_without_text(stage: &Path, target: &[String], node: &ProjectNode) -> Result<bool> {
+/// empty one, and comes from the project file. Tells whether that is so.
+fn stage_script_without_text(
+    loaded: &LoadedProject,
+    stage: &Path,
+    target: &[String],
+    node: &ProjectNode,
+) -> Result<bool> {
     let ending = match node.class_name.as_deref() {
         Some("Script") => ".server.luau",
         Some("LocalScript") => ".client.luau",
@@ -1782,6 +1787,15 @@ fn stage_script_without_text(stage: &Path, target: &[String], node: &ProjectNode
     }
     fs::write(&script, "")?;
     note_script_alone(&path, &script);
+    note_stage(|record| {
+        record.transforms.push(ProjectionTransform {
+            target: target.to_vec(),
+            source: loaded.tree_file().into_owned(),
+            script_class_name: node.class_name.clone().map(Cow::Owned),
+            format: None,
+            is_named: true,
+        });
+    });
     Ok(true)
 }
 

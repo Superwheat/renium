@@ -53,7 +53,7 @@
   - Paths in the sourcemap have no `./` in the middle.
   - Fields that Rojo passes over in `.meta.json`, `.model.json` and `syncRules` no longer stop the build, and folders in `src` that the tree does not name stay out of it.
 - **`rbx syncback` leaves the project file alone where nothing changed.** From a place that Rojo had written as `.rbxlx`, it took the `Position` of parts out of `default.project.json`, and it wrote colors given as `[64, 64, 74]` in a form that Rojo cannot read. New instances below a node with `$ignoreUnknownInstances` are now written too, as Rojo does; they were left out without a word.
-- **`rbx fmt-project` formats Rojo's project files exactly as `rojo fmt-project` does**, with the fields in the same order.
+- **`rbx fmt-project` formats Rojo's project files exactly as `rojo fmt-project` does**, with the fields in the same order and the numbers written alike.
 
 ## 0.7.9 - 2026-12-29
 
