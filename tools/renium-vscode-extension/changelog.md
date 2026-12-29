@@ -11,6 +11,14 @@
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 - **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
+- **Rojo projects come out of `rbx build` and `rbx sourcemap` as Rojo makes them.** Compared on 1757 project files of 959 public repositories:
+  - Two files of one name, such as `Shop.lua` beside `Shop.client.lua` or `Shop.lua` beside a folder `Shop`, are an instance each. One of them was lost, or the build refused them.
+  - A script whose project or `.meta.json` gives it a `RunContext` runs there. The value was lost.
+  - Names with a dot in the tree, such as `"Shop.story"`, get their script. It was left out silently.
+  - The tree can give a service a model file as its `$path`, tags as a property, and more instances below a library or a script.
+  - Fields that Rojo passes over in `.meta.json`, `.model.json` and `syncRules` no longer stop the build, and folders in `src` that the tree does not name stay out of it.
+- **`rbx syncback` leaves the project file alone where nothing changed.** From a place that Rojo had written as `.rbxlx`, it took the `Position` of parts out of `default.project.json`, and it wrote colors given as `[64, 64, 74]` in a form that Rojo cannot read.
+- **`rbx fmt-project` formats Rojo's project files exactly as `rojo fmt-project` does**, with the fields in the same order.
 
 ## 0.7.9 - 2026-12-29
 

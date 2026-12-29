@@ -52,7 +52,7 @@ pub(crate) fn validate_project_header(loaded: &LoadedProject) -> Result<()> {
 
 fn validate_project_contents(loaded: &LoadedProject) -> Result<()> {
     let (mount_targets, writable_tree_targets) = validate_project_targets(loaded)?;
-    validate_owner_target_overlaps(&writable_tree_targets, &mount_targets)?;
+    validate_owner_target_overlaps(loaded, &writable_tree_targets, &mount_targets)?;
     validate_adapters(loaded, &writable_tree_targets, &mount_targets)?;
     validate_sync_rules_and_filters(loaded)?;
     validate_explicit_source_owners(loaded, &writable_tree_targets, &mount_targets)?;
@@ -219,12 +219,17 @@ fn validate_tree_targets(loaded: &LoadedProject) -> Result<Vec<ProjectTarget>> {
 }
 
 fn validate_owner_target_overlaps(
+    loaded: &LoadedProject,
     writable_tree_targets: &[ProjectTarget],
     mount_targets: &[MountTarget<'_>],
 ) -> Result<()> {
     for tree_target in writable_tree_targets {
         for (mount_target, mount_source, _) in mount_targets {
-            if target_is_within(tree_target, mount_target) {
+            // Rojo puts the nodes below a library beside what is in it.
+            let is_library = loaded.shares_with_rojo()
+                && super::is_nested_project_path(mount_source)
+                && tree_target.segments().len() > mount_target.segments().len();
+            if !is_library && target_is_within(tree_target, mount_target) {
                 bail!(
                     "Writable tree target '{}' overlaps mount {} at '{}'",
                     tree_target,

@@ -182,6 +182,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
             })?,
             None => Map::new(),
         };
+        super::take_record_properties(&mut properties, &mut attributes);
         stabilize_model_json_reference_indices(&mut properties, &input_ids)?;
         stabilize_model_json_reference_indices(&mut attributes, &input_ids)?;
         let mut properties = normalize_property_map(Some(class_name), &properties)

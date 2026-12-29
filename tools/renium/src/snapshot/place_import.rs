@@ -359,12 +359,8 @@ fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
     let (bytes, xml_hulls) = match format {
         RbxPlaceFormat::Binary => (raw, None),
         RbxPlaceFormat::Xml => {
-            let dom = rbx_xml::from_reader(
-                Cursor::new(&raw),
-                rbx_xml::DecodeOptions::new()
-                    .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown),
-            )
-            .with_context(|| format!("Failed to read {}", path.display()))?;
+            let dom = crate::rbx::model::read_xml(Cursor::new(&raw))
+                .with_context(|| format!("Failed to read {}", path.display()))?;
             // The binary intermediate fills absent hulls with BLOCK defaults.
             // Keep only values the XML actually carried, without discarding
             // the computed hulls present on other instances of the same class.
