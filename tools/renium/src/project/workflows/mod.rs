@@ -3621,6 +3621,14 @@ pub(crate) fn agent_instruction_version(contents: &str) -> Option<&str> {
         .strip_suffix(AGENT_VERSION_SUFFIX)
 }
 
+/// The name and text of every guide.
+#[cfg(test)]
+pub(crate) fn guide_texts() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let main = [("RENIUM.md", EMBEDDED_AGENT_INSTRUCTIONS)];
+    main.into_iter()
+        .chain(EMBEDDED_AGENT_GUIDES.iter().copied())
+}
+
 pub(crate) fn embedded_guide_names() -> Vec<&'static str> {
     EMBEDDED_AGENT_GUIDES
         .iter()
@@ -4557,7 +4565,8 @@ fn tool_install_action(tool: &str) -> String {
     match tool {
         "git" => "Install Git and restart the terminal".to_string(),
         "node" => "Install Node.js when TypeScript is used".to_string(),
-        "wally" | "lune" => format!("Install {tool} through Aftman or add it to PATH"),
+        "wally" => "Not needed: `rbx wally` downloads it".to_string(),
+        "lune" => "Install lune through Rokit or add it to PATH".to_string(),
         "rbxtsc" => "Install roblox-ts in the project when TypeScript is used".to_string(),
         _ => format!("Install {tool} or add it to PATH"),
     }

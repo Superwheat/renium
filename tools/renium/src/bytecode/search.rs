@@ -1803,12 +1803,18 @@ impl Parser<'_> {
         if self.0.is_empty() || self.at("or") || self.at("and") {
             bail!("The query ends where a condition should follow: {FORMS}");
         }
-        for (prefix, name) in [("is:", "a class"), ("tag:", "a tag")] {
+        for (prefix, name) in [
+            ("is:", "a class"),
+            ("class:", "a class"),
+            ("tag:", "a tag"),
+            ("name:", "a name"),
+        ] {
             if self.take(prefix) {
                 let wanted = self.value(|| format!("{prefix} needs {name}"))?;
                 return Ok(match prefix {
-                    "is:" => Test::kind(&wanted.text),
-                    _ => Test::with_tag(wanted)?,
+                    "tag:" => Test::with_tag(wanted)?,
+                    "name:" => Test::Word(Word::new(wanted.text, wanted.quoted)),
+                    _ => Test::kind(&wanted.text),
                 });
             }
         }
