@@ -87,6 +87,7 @@ import {
   type RobloxPlaceFormat,
 } from "./utils";
 import { SettingsStoreEditorProvider } from "./settingsStoreViewer";
+import { registerStoreDiff } from "./storeDiff";
 import { isRobloxModel } from "./pluginDistribution";
 import {
   LinkDecorationProvider,
@@ -5137,6 +5138,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       void controller.followEditor(editor);
     }),
+    registerStoreDiff(resolveViewerCli),
     vscode.window.registerCustomEditorProvider(
       SettingsStoreEditorProvider.viewType,
       new SettingsStoreEditorProvider(

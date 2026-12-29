@@ -30,6 +30,7 @@ use crate::project::config::{self, LoadedProject, PROJECT_FILE_NAME};
 use crate::project::experience::{
     EXPERIENCE_FILE, find_experience_root, load_experience, no_place_chosen,
 };
+use crate::project::git_filter;
 use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
@@ -449,6 +450,33 @@ fn default_daemon_name() -> String {
     "default".to_string()
 }
 
+/// Whether init has Git show the stores, which goes into its plan.
+fn plans_attributes(
+    args: &InitArgs,
+    root: &Path,
+    create: &mut Vec<String>,
+    update: &mut Vec<String>,
+) -> bool {
+    let shows = !args.with.contains(&InitFeature::Git) && git_filter::to_be_shown(root);
+    if shows {
+        let changed = root.join(".gitattributes").exists();
+        let files = if changed { update } else { create };
+        files.push(".gitattributes".to_string());
+    }
+    shows
+}
+
+fn leave_guides_out(files: &mut Vec<(PathBuf, Vec<u8>)>, root: &Path) {
+    let guides = [
+        PROJECT_INSTRUCTIONS_FILE,
+        PROJECT_GUIDES_DIRECTORY,
+        "AGENTS.md",
+        "CLAUDE.md",
+    ];
+    let guides = guides.map(|name| root.join(name));
+    files.retain(|(path, _)| !guides.iter().any(|guide| path.starts_with(guide)));
+}
+
 pub fn run_init(mut args: InitArgs) -> Result<()> {
     let root = absolute_path(&args.path);
     let is_new = args.kind.is_none() && args.rojo.is_none() && !args.preview;
@@ -487,14 +515,7 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
     }
     let mut files = init_files(&root, &source_root, &args, rojo_project.as_deref())?;
     if !guided {
-        let guides = [
-            PROJECT_INSTRUCTIONS_FILE,
-            PROJECT_GUIDES_DIRECTORY,
-            "AGENTS.md",
-            "CLAUDE.md",
-        ];
-        let guides = guides.map(|name| root.join(name));
-        files.retain(|(path, _)| !guides.iter().any(|guide| path.starts_with(guide)));
+        leave_guides_out(&mut files, &root);
     }
     let source_directory = root.join(&source_root);
     validate_init_output_types(&files, &source_directory)?;
@@ -520,6 +541,7 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
             create.push(relative_display(&root, path));
         }
     }
+    let shows_in_git = plans_attributes(&args, &root, &mut create, &mut update);
     let mut plan = InitPlan {
         root: root.clone(),
         create,
@@ -652,6 +674,9 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
             let _ = fs::remove_dir(path);
         }
         return Err(error);
+    }
+    if shows_in_git {
+        git_filter::show_stores(&root);
     }
     if baseplate {
         plan.create.push("instances/".to_string());
@@ -4981,6 +5006,49 @@ mod tests {
         let config = fs::read_to_string(root.join(".git/config"))?;
         // Git puts the path in quotes itself.
         assert!(config.contains("--path %P\n"), "{config}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_begun_in_a_repository_shows_its_stores_there() -> Result<()> {
+        let root = crate::tests::support::temp_dir("init-in-git");
+        crate::system::tools::run_git_checked("git", &["init".to_string()], &root)?;
+        let own = "* text=auto\n*.rbxm binary";
+        fs::write(root.join(".gitattributes"), own)?;
+        let project = root.join("game");
+        let begin = || {
+            run_init(InitArgs {
+                kind: None,
+                skip_git: false,
+                path: project.clone(),
+                with: Vec::new(),
+                rojo: None,
+                guides: Guides::Auto,
+                preview: false,
+            })
+        };
+        begin()?;
+        begin()?;
+        let written = fs::read_to_string(project.join(".gitattributes"))?;
+        assert_eq!(
+            written,
+            format!(
+                "{}\n{}\n",
+                git_filter::ATTRIBUTES[0],
+                git_filter::ATTRIBUTES[1]
+            )
+        );
+        assert_eq!(fs::read_to_string(root.join(".gitattributes"))?, own);
+        let config = fs::read_to_string(root.join(".git/config"))?;
+        assert!(config.contains("[filter \"renium\"]"), "{config}");
+        // What a team says of its stores already stays.
+        for said in ["*.renium binary diff=renium", "instances/** filter=lfs"] {
+            fs::write(project.join(".gitattributes"), said)?;
+            begin()?;
+            let kept = fs::read_to_string(project.join(".gitattributes"))?;
+            assert_eq!(kept, said);
+        }
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

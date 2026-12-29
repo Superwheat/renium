@@ -22,6 +22,7 @@ import {
 import { emptyGitViewState, type GitViewActions, type GitViewState } from "./gitView";
 import { projectProcessOwner } from "./processSupervisor";
 import { loadProjectSourceGraph } from "./sharedConfig";
+import { isBinaryProjectFile, storeTextUri } from "./storeDiff";
 import { filesystemPathKey, isPathInside } from "./utils";
 
 export type GitSyncConfig = {
@@ -114,7 +115,7 @@ export class GitController<TConfig extends GitControllerConfig> {
           if (!repoRoot || !relPath) {
             return "";
           }
-          return await this.gitOutput(this.host.getConfig(), repoRoot, ["show", `HEAD:${relPath}`], "read HEAD version");
+          return await this.gitOutput(this.host.getConfig(), repoRoot, ["show", "--textconv", `HEAD:${relPath}`], "read HEAD version");
         } catch {
           return "";
         }
@@ -154,7 +155,13 @@ export class GitController<TConfig extends GitControllerConfig> {
       await vscode.window.showTextDocument(headUri, { preview: true });
       return;
     }
-    await vscode.commands.executeCommand("vscode.diff", headUri, vscode.Uri.file(absFile), title);
+    const file = vscode.Uri.file(absFile);
+    await vscode.commands.executeCommand(
+      "vscode.diff",
+      headUri,
+      isBinaryProjectFile(file) ? storeTextUri(file) : file,
+      title,
+    );
   }
 
   public async openGitSync(): Promise<void> {

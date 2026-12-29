@@ -29,6 +29,7 @@ import {
   ReadonlyExplorerScriptContentProvider,
   configureExplorerExtensionRoot,
   getExplorerConfig,
+  historyOf,
   linkPathKey,
   logPackageDragDebug,
   nodeLinkPathKey,
@@ -89,6 +90,7 @@ export class FileExplorerController implements vscode.Disposable {
       deleteInstance: (node) => this.deleteInstance(node),
       desyncPackageLink: (node) => this.desyncPackageLink(node),
       copyPath: (node) => this.copyPath(node),
+      showHistory: (node) => this.showHistory(node),
       importModel: (node, modelPaths) => this.importModel(node, modelPaths),
       exportModel: (node) => this.exportModel(node),
       createLink: (node) => this.createLink(node),
@@ -132,6 +134,7 @@ export class FileExplorerController implements vscode.Disposable {
       vscode.commands.registerCommand("renium.fileExplorer.desyncPackageLink", (node?: FileExplorerNode) =>
         this.runMutationCommand(() => this.desyncPackageLink(node))),
       vscode.commands.registerCommand("renium.fileExplorer.copyPath", (node?: FileExplorerNode) => this.copyPath(node)),
+      vscode.commands.registerCommand("renium.fileExplorer.showHistory", (node?: FileExplorerNode) => this.showHistory(node)),
       vscode.commands.registerCommand("renium.fileExplorer.importModel", (node?: FileExplorerNode) =>
         this.runMutationCommand(() => this.importModel(node))),
       vscode.commands.registerCommand("renium.fileExplorer.exportModel", (node?: FileExplorerNode) => this.exportModel(node)),
@@ -742,6 +745,25 @@ export class FileExplorerController implements vscode.Disposable {
     }
     const loaded = await this.model.ensureLoaded(node);
     await vscode.env.clipboard.writeText(loaded.pathSegments.join("."));
+  }
+
+  /** Who changed an instance, or what is below it, when and how, by the commits of the project. */
+  private async showHistory(node?: FileExplorerNode): Promise<void> {
+    if (!node) {
+      return;
+    }
+    const instance = nodeTargetPath(await this.model.ensureLoaded(node)).join(".");
+    const config = getExplorerConfig();
+    try {
+      const history = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: `Reading the history of ${instance}` },
+        () => historyOf(config, instance),
+      );
+      const document = await vscode.workspace.openTextDocument(this.readonlyScriptProvider.uriForText(`${instance} (History)`, history));
+      await vscode.window.showTextDocument(document, { preview: true });
+    } catch (error) {
+      vscode.window.showErrorMessage(`Could not read the history of ${instance}. ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private async importModel(node?: FileExplorerNode, providedModelPaths?: string[]): Promise<void> {

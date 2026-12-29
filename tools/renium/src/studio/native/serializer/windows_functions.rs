@@ -88,7 +88,7 @@ pub(super) fn qualify_yield(
         "yield-callback-construction: this Studio build hands callbacks over as std::function"
     );
     let methods = properties::vtable_methods(memory, studio, layout, table)?;
-    let file = ImageView::open(&studio.path)?;
+    let file = memory.image(&studio.path)?;
     let image = PeImage::parse(file.bytes())?;
     let (mut cache, mut answers) = (HashMap::new(), HashMap::new());
     yield_abi::qualify(

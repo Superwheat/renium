@@ -208,15 +208,16 @@ pub(crate) fn is_block_store(bytes: &[u8]) -> bool {
         .is_some_and(|version| (12..=SETTINGS_BINARY_VERSION).contains(version))
 }
 
-/// Whether a file is a store from before stores were cut in blocks, which a
-/// project keeps until something in it changes.
+/// Whether a file is a store from before stores were cut in blocks, or one as
+/// text, which a project keeps until something in it changes.
 fn is_older_store(bytes: &[u8]) -> bool {
-    bytes
-        .strip_prefix(SETTINGS_BINARY_MAGIC)
-        .and_then(<[u8]>::first)
-        .is_some_and(|version| {
-            (SETTINGS_BINARY_MIN_VERSION..=SETTINGS_COLUMN_VERSION).contains(version)
-        })
+    crate::settings::text::is_text_store(bytes)
+        || bytes
+            .strip_prefix(SETTINGS_BINARY_MAGIC)
+            .and_then(<[u8]>::first)
+            .is_some_and(|version| {
+                (SETTINGS_BINARY_MIN_VERSION..=SETTINGS_COLUMN_VERSION).contains(version)
+            })
 }
 
 /// Whether a file is a store `BlockStore::open` gives the rows of.
@@ -245,7 +246,12 @@ fn older_in_blocks(bytes: &[u8]) -> Result<Vec<u8>> {
     if let Some(store) = held {
         return Ok(store.to_vec());
     }
-    let store = encode_document(&super::decode_settings_bytecode(bytes)?, true, None)?;
+    let store = match crate::settings::text::as_store(bytes)? {
+        Cow::Owned(store) => store,
+        Cow::Borrowed(bytes) => {
+            encode_document(&super::decode_settings_bytecode(bytes)?, true, None)?
+        }
+    };
     let mut held = OLDER_STORES.lock_recover();
     if find(&held).is_none() {
         held.push_back((id, store.as_slice().into()));
@@ -1541,6 +1547,12 @@ impl<'a> BlockStore<'a> {
             held - end
         );
         Ok(store)
+    }
+
+    /// How many instances a store of today's form says it holds.
+    pub(crate) fn instance_count(bytes: &[u8]) -> Option<usize> {
+        let held = is_block_store(bytes).then(|| BlockStore::open_head(bytes));
+        Some(held?.ok()?.0.rows)
     }
 
     /// The store of the head `bytes` start with, whatever follows it, and

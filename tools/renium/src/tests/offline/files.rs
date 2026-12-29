@@ -776,7 +776,17 @@ fn a_store_from_elsewhere_cannot_write_to_the_terminal_or_name_a_folder_outside_
     hostile.attributes.insert("At\ttr".to_string(), json!(true));
     document.instances.push(hostile);
     fx.write_store("Workspace", &document);
-    for command in ["v", "vct"] {
+    let shown = concat!(
+        "= Workspace/a\\u{1b}]0;title\\u{7}\\u{a}b [Folder\\u{d}] id=id\\u{1b}[0m\n",
+        "  Key\\u{8} = \"\\u001b\\u{9b}2J\\u{202e}\"\n",
+        "  @At\\u{9}tr = true\n",
+    );
+    let kept = concat!(
+        "Workspace/a\\u{1b}]0;title\\u{7}\\u{a}b [\"Folder\\r\"] \"id\\u001b[0m\" in ws\n",
+        "  \"Key\\b\" = \"\\u001b\\u009b2J\\u202e\"\n",
+        "  @\"At\\ttr\" = true\n",
+    );
+    for (command, lines) in [("v", shown), ("vct", kept)] {
         let text = fx.text(&[command, &fx.store_arg("Workspace")]);
         assert_eq!(text.error, None);
         assert!(
@@ -787,15 +797,7 @@ fn a_store_from_elsewhere_cannot_write_to_the_terminal_or_name_a_folder_outside_
             "{command} printed a control character: {:?}",
             text.stdout
         );
-        assert!(
-            text.stdout.contains(concat!(
-                "= Workspace/a\\u{1b}]0;title\\u{7}\\u{a}b [Folder\\u{d}] id=id\\u{1b}[0m\n",
-                "  Key\\u{8} = \"\\u001b\\u{9b}2J\\u{202e}\"\n",
-                "  @At\\u{9}tr = true\n",
-            )),
-            "{}",
-            text.stdout
-        );
+        assert!(text.stdout.contains(lines), "{}", text.stdout);
     }
 
     let mut instances = vec![
@@ -1364,16 +1366,21 @@ fn the_history_of_an_instance_and_a_clean_clone(fx: &Fixture, project: &str) {
         [&commit["added"], &listed["commits"][1]],
         [&json!(1), &Value::Null]
     );
-    assert_eq!(log(&["feature", "Lighting"]).ok()["commits"], json!([]));
+    let begun = &log(&["feature", "StarterPlayer"]).ok()["commits"];
+    let first = [&begun[0]["subject"], &begun[0]["added"], &begun[1]];
+    assert_eq!(first, [&json!("all"), &json!(1), &Value::Null]);
+    let whole = ["cmp", "HEAD~2...HEAD", "Workspace", "--project", project];
+    let whole = fx.text(&whole).ok();
+    assert!(whole["added"].as_u64() > Some(0), "{whole}");
+    assert_eq!([&whole["removed"], &whole["changed"]], [0, 0], "{whole}");
     assert!(git(&fx.root, &["checkout", "-q", "-f", "feature"]));
     let checked = fx.text(&["ck", "--project", project]).value;
     let note = "nothing changed since the last commit: checked every script of the project";
     assert_eq!(checked["note"], note, "{checked}");
-    assert!(
-        log(&["feature", "Workspace.Nope"])
-            .err()
-            .contains("was not found")
-    );
+    for nowhere in ["Workspace.Nope", "StarterPlayer.Nope"] {
+        let refused = log(&["feature", nowhere]).err();
+        assert!(refused.contains("was not found"), "{refused}");
+    }
 }
 
 /// The service it leads into is the same on both sides, so it is not read.
@@ -1489,6 +1496,8 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
 
     for args in [
         &["init", "-q"][..],
+        // The repository is older than the project.
+        &["commit", "-q", "--allow-empty", "-m", "readme"],
         &["add", "-A"],
         &["commit", "-qm", "all"],
     ] {

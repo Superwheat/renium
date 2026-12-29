@@ -3,6 +3,7 @@ import * as vscode from "vscode";
 import { loadAssetIconNames } from "./fileExplorer";
 import { decodeSettingsStoreToTree } from "./settingsStoreDecode";
 import { settingsStoreTreeRuntime } from "./settingsStoreTreeWebview";
+import { storeTextUri } from "./storeDiff";
 
 type ReniumCliResolver = () => { cliPath: string; cwd: string } | undefined;
 
@@ -31,6 +32,13 @@ export class SettingsStoreEditorProvider implements vscode.CustomReadonlyEditorP
   }
 
   public resolveCustomEditor(document: vscode.CustomDocument, panel: vscode.WebviewPanel): void {
+    if (document.uri.scheme !== "file") {
+      // A version from Git, which no file on the disk holds.
+      const { viewColumn } = panel;
+      panel.dispose();
+      void vscode.window.showTextDocument(storeTextUri(document.uri), { preview: true, viewColumn });
+      return;
+    }
     const webview = panel.webview;
     webview.options = {
       enableScripts: true,

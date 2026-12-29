@@ -163,7 +163,8 @@ impl SimRng {
 /// Runs a simulation once per seed and fails with every seed that did not
 /// hold. `RENIUM_SIM_SEEDS=N` runs N seeds instead of `default_seeds`,
 /// `RENIUM_SIM_FIRST=S` starts at seed S, and `RENIUM_SIM_SEED=S` replays one
-/// seed and prints its steps. Gives the number of seeds it ran.
+/// seed and prints its steps; `RENIUM_SIM_SEED=S,T` runs those without them.
+/// Gives the number of seeds it ran.
 pub(crate) fn run_seeds(
     default_seeds: u64,
     run: impl Fn(u64, &mut Vec<String>) -> Result<(), String> + Sync,
@@ -183,17 +184,21 @@ pub(crate) fn run_seeds_and(
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
     };
-    let replay = number("RENIUM_SIM_SEED");
     let asked = number("RENIUM_SIM_SEEDS");
-    let first = replay.or(number("RENIUM_SIM_FIRST")).unwrap_or(0);
-    let count = replay.map_or(asked.unwrap_or(default_seeds), |_| 1);
-    let named = match replay.or(asked) {
-        Some(_) => &[],
-        None => named,
+    let seeds = match std::env::var("RENIUM_SIM_SEED") {
+        Ok(chosen) => chosen
+            .split(',')
+            .map(|seed| seed.parse().expect("RENIUM_SIM_SEED names seeds"))
+            .collect::<Vec<u64>>(),
+        Err(_) => {
+            let first = number("RENIUM_SIM_FIRST").unwrap_or(0);
+            let named = if asked.is_some() { &[] } else { named };
+            (first..first + asked.unwrap_or(default_seeds))
+                .chain(named.iter().copied())
+                .collect()
+        }
     };
-    let seeds = (first..first + count)
-        .chain(named.iter().copied())
-        .collect::<Vec<_>>();
+    let steps_asked = std::env::var_os("RENIUM_SIM_SEED").is_some() && seeds.len() == 1;
     let count = seeds.len();
     // The code under simulation runs its own work on the shared thread pool,
     // so the seeds are spread over a few plain threads instead of that pool.
@@ -222,9 +227,10 @@ pub(crate) fn run_seeds_and(
                             // has told what it found.
                             let _ = writeln!(std::io::stderr(), "seed {seed}: {failure}");
                         }
-                        let steps = match replay {
-                            Some(_) => format!("{}\n", log.join("\n")),
-                            None => String::new(),
+                        let steps = if steps_asked {
+                            format!("{}\n", log.join("\n"))
+                        } else {
+                            String::new()
                         };
                         failures
                             .lock()

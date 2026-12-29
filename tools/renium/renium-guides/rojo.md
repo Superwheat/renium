@@ -62,7 +62,7 @@ Nothing changes in a workflow that installs its tools from `rokit.toml` or `aftm
 - run: rojo build -o game.rbxl
 ```
 
-`rbx vci --github` adds a workflow that tells on each pull request what it changes in the game.
+`rbx vci --github` adds a workflow that tells on each pull request what it changes in the game. Folders of the tree that are not in Git, such as `Packages` or the `out` of roblox-ts, are not compared, and the comment says so.
 
 ## Packages, sourcemap and editor
 

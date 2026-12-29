@@ -1,0 +1,358 @@
+use base64_fast::Engine as _;
+use base64_fast::engine::general_purpose::STANDARD;
+use serde_json::json;
+
+use super::*;
+use crate::settings::bytecode::{
+    SettingsBytecode, decode_settings_bytecode, encode_settings_bytecode,
+};
+use crate::settings::text::as_store;
+use crate::system::files::fnv1a_hex;
+use crate::tests::support::{settings_document, settings_instance, temp_dir};
+
+fn asked(requests: &[(&str, &[u8])]) -> Vec<Vec<u8>> {
+    let mut sent = Vec::new();
+    write_packets(&mut sent, [&b"git-filter-client\n"[..], b"version=2\n"]).unwrap();
+    write_packets(
+        &mut sent,
+        [&b"capability=clean\n"[..], b"capability=smudge\n"],
+    )
+    .unwrap();
+    for (command, content) in requests {
+        let command = format!("command={command}\n");
+        write_packets(&mut sent, [command.as_bytes(), b"pathname=a.renium\n"]).unwrap();
+        write_packets(&mut sent, content.chunks(1_000)).unwrap();
+    }
+    let mut told = Vec::new();
+    serve_on(&mut sent.as_slice(), &mut told).unwrap();
+    let mut told = told.as_slice();
+    let mut packets = std::iter::from_fn(|| read_packets(&mut told).unwrap());
+    assert_eq!(packets.next().unwrap(), b"git-filter-server\nversion=2\n");
+    assert_eq!(
+        packets.next().unwrap(),
+        b"capability=clean\ncapability=smudge\n"
+    );
+    let mut contents = Vec::new();
+    while let Some(status) = packets.next() {
+        assert_eq!(status, b"status=success\n");
+        contents.push(packets.next().unwrap());
+        assert_eq!(packets.next().unwrap(), b"");
+    }
+    contents
+}
+
+fn store() -> SettingsBytecode {
+    let mut door = settings_instance("2", "Door", "Part", Some(0));
+    door.properties
+        .insert("Transparency".to_string(), json!(f64::from(0.1f32)));
+    settings_document(vec![
+        settings_instance("1", "Workspace", "Workspace", None),
+        door,
+    ])
+}
+
+#[test]
+fn git_gets_the_text_of_a_store_and_gives_the_store_back() {
+    let bytes = encode_settings_bytecode(&store()).unwrap();
+    let text = asked(&[("clean", &bytes)]).remove(0);
+    assert_eq!(
+        String::from_utf8(text.clone()).unwrap(),
+        "# Renium store\nWorkspace [Workspace] 1\nWorkspace/Door [Part] 2 in 1\n  Transparency = 0.1\n"
+    );
+    // A file in another form goes through as it is, also a broken one.
+    let conflict = [&text[..], b"<<<<<<< HEAD\n"].concat();
+    let answers = asked(&[
+        ("smudge", &text),
+        ("smudge", &bytes),
+        ("smudge", &conflict),
+        ("clean", b"no store"),
+        ("clean", &text),
+    ]);
+    assert_eq!(answers, [&bytes[..], &bytes, &conflict, b"no store", &text]);
+}
+
+#[test]
+fn a_store_too_large_for_text_stays_as_it_is() {
+    let mut document = store();
+    let part = |row: usize| settings_instance(format!("p{row}"), "Part", "Part", Some(0));
+    document.instances.extend((2..MOST_INSTANCES).map(part));
+    let most = encode_settings_bytecode(&document).unwrap();
+    document.instances.push(part(MOST_INSTANCES));
+    let more = encode_settings_bytecode(&document).unwrap();
+    let answers = asked(&[("clean", &most), ("clean", &more), ("smudge", &more)]);
+    assert!(is_text_store(&answers[0]));
+    assert_eq!(answers[1..], [&more[..], &more]);
+}
+
+/// A repository in a folder of its own, and what runs Git there.
+fn repository_at(name: &str) -> (PathBuf, impl Fn(&[&str]) -> String) {
+    let root = temp_dir(name);
+    let folder = root.clone();
+    let git = move |arguments: &[&str]| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let owned = who.iter().chain(arguments).map(|&text| text.to_string());
+        run_git_checked("git", &owned.collect::<Vec<_>>(), &folder).unwrap()
+    };
+    git(&["init", "-q"]);
+    (root, git)
+}
+
+fn with_payload(payload: Option<&str>) -> SettingsBytecode {
+    let mut document = store();
+    let door = &mut document.instances[1].properties;
+    if let Some(payload) = payload {
+        let value = json!({ "_type": "SharedString", "base64": payload });
+        door.insert("PhysicalConfigData".to_string(), value);
+    }
+    document
+}
+
+#[test]
+fn what_git_holds_stays_while_the_store_says_the_same() {
+    let (root, git) = repository_at("git-filter-kept");
+    let bytes = encode_settings_bytecode(&store()).unwrap();
+    // One branch renamed the folder another one added a part to.
+    let merged = "# Renium store\nWorkspace [Workspace] 1\nWorkspace/World [Folder] 3\n\
+        Workspace/Map/Lamp [Part] 4\n";
+    for held in [&bytes[..], merged.as_bytes()] {
+        fs::write(root.join("a.renium"), held).unwrap();
+        git(&["add", "a.renium"]);
+        let file = checked_out(held.to_vec(), "a.renium", "HEAD");
+        assert!(!is_text_store(&file));
+        assert_eq!(cleaned(file.clone(), "a.renium", &root), held);
+        let mut changed = decode_settings_bytecode(&file).unwrap();
+        changed.instances[0].name = "Other".to_string();
+        let changed = encode_settings_bytecode(&changed).unwrap();
+        let text = cleaned(changed, "a.renium", &root);
+        assert!(text.starts_with(b"# Renium store\nOther [Workspace] 1\n"));
+        assert!(!text.windows(4).any(|part| part == b"/Map"));
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_payload_a_merge_of_lines_lost_comes_from_an_older_commit() {
+    let (root, git) = repository_at("git-filter-payload");
+    let game = root.join("game");
+    fs::create_dir_all(&game).unwrap();
+    let file = game.join("a.renium");
+    let commit = |text: &str| {
+        fs::write(&file, text).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "store"]);
+    };
+    let payload = (0..1_500u32).flat_map(|number| (number * number).to_le_bytes());
+    let payload = STANDARD.encode(payload.collect::<Vec<_>>());
+    let bytes = encode_settings_bytecode(&with_payload(Some(&payload))).unwrap();
+    let text = text_of_store(&bytes).unwrap();
+    commit(&text);
+    // Other lines for the same payload, as from another zstd, would show it as
+    // changed in every repository.
+    assert_eq!(fnv1a_hex(text.as_bytes()), "4fe8196fe3acd7f8", "{text}");
+    // More commits than somebody would look through one by one.
+    let without = encode_settings_bytecode(&with_payload(None)).unwrap();
+    let without = text_of_store(&without).unwrap();
+    for count in 0..45 {
+        commit(&format!("{without}Workspace/P{count} [Part] p{count}\n"));
+    }
+    let lost = crate::settings::text::without_data(&text);
+    assert!(lost.len() < text.len());
+    fs::write(&file, lost).unwrap();
+    write_stores(&game).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn stores_git_holds_as_files_turn_to_text_without_what_is_not_committed() {
+    let (root, git) = repository_at("git-filter-turn");
+    let game = root.join("game");
+    fs::create_dir_all(&game).unwrap();
+    let file = game.join("a.renium");
+    let bytes = encode_settings_bytecode(&store()).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "store"]);
+    let edited = encode_settings_bytecode(&with_payload(Some("QUJD"))).unwrap();
+    fs::write(&file, &edited).unwrap();
+    assert!(!to_be_shown(&game));
+    assert_eq!(turn_to_text("git", &game).unwrap(), (1, Vec::new()));
+    assert_eq!(turn_to_text("git", &game).unwrap(), (0, Vec::new()));
+    let held = git(&["cat-file", "blob", ":game/a.renium"]);
+    assert_eq!(held, text_of_store(&bytes).unwrap().trim());
+    assert_eq!(fs::read(&file).unwrap(), edited);
+    assert_eq!(other_filter("git", &game), None);
+    fs::write(root.join(".gitattributes"), "*.renium filter=lfs\n").unwrap();
+    assert_eq!(other_filter("git", &game).as_deref(), Some("lfs"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Two sessions of Studio gave their new parts one id, and each part has a
+/// weld that leads to it.
+#[test]
+fn a_reference_finds_its_target_among_two_with_one_id() {
+    let half = |unique: &str, weld: &str| {
+        format!(
+            "Workspace/Part [Part] debug:0_9 {unique}\nWorkspace/Part/{weld} [Weld] {weld}\n  \
+             Part0 = Ref({unique}, \"Part\")\n"
+        )
+    };
+    let [one, other] = ["1", "2"].map(|end| format!("{:0>32}", end));
+    let begin = "# Renium store\nWorkspace [Workspace] 1\n";
+    let text = format!("{begin}{}{}", half(&one, "A"), half(&other, "B"));
+    let read = |text: &str| {
+        let mut notes = Vec::new();
+        let bytes = store_of_text(text.as_bytes(), &|_| Vec::new(), &mut notes).unwrap();
+        (decode_settings_bytecode(&bytes).unwrap(), notes, bytes)
+    };
+    let (document, notes, bytes) = read(&text);
+    let leads_to = |row: usize| &document.instances[row].properties["Part0"]["instanceIndex"];
+    assert_eq!([leads_to(2), leads_to(4)], [&json!(2), &json!(4)]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let written = text_of_store(&bytes).unwrap();
+    assert!(written.contains(&format!("Part0 = Ref({other}, \"Part\")")));
+    // One instance two branches moved to different places.
+    let twice = format!("{begin}{}{}", half(&one, "A"), half(&one, "A"));
+    let (document, notes, _) = read(&twice);
+    let uniques = |row: usize| document.instances[row].properties.get("UniqueId");
+    assert!(uniques(1).is_some() && uniques(3).is_none());
+    assert!(
+        notes.len() == 2 && notes[0].contains("two places"),
+        "{notes:?}"
+    );
+}
+
+/// GitHub merges lines: what one branch added below an instance may come to
+/// stand below another one.
+#[test]
+fn an_instance_goes_where_its_branch_put_it_whatever_a_merge_of_lines_did() {
+    let tree = |lines: &str| {
+        let text = format!(
+            "# Renium store\nWorkspace [Workspace] 1\nWorkspace/Map [Folder] 2 in 1\n{lines}"
+        );
+        let mut notes = Vec::new();
+        let bytes = store_of_text(text.as_bytes(), &|_| Vec::new(), &mut notes).unwrap();
+        let instances = decode_settings_bytecode(&bytes).unwrap().instances;
+        let named = instances.iter().map(|instance| {
+            let parent = instance
+                .parent_index
+                .map_or("", |parent| &instances[parent].name);
+            format!("{parent}/{}", instance.name)
+        });
+        (named.skip(2).collect::<Vec<_>>().join(" "), notes)
+    };
+    let quiet =
+        |lines: &str, wanted: &str| assert_eq!(tree(lines), (wanted.to_string(), Vec::new()));
+    // The house moved into the town, and its chimney is from the other branch.
+    quiet(
+        "Workspace/Map/Town [Folder] 3 in 2\nWorkspace/Map/Town/House [Model] 4 in 3\n\
+         Workspace/Map/Town/House/Floor [Part] 5 in 4\nWorkspace/Map/House/Chimney [Part] 6 in 4\n",
+        "Map/Town Town/House House/Floor House/Chimney",
+    );
+    // The floor went into a new house, and got a light where it was.
+    quiet(
+        "Workspace/Map/House [Model] 4 in 2\nWorkspace/Map/House/Floor [Part] 5 in 4\n\
+         Workspace/Map/Floor/Light [PointLight] 6 in 5\n",
+        "Map/House House/Floor Floor/Light",
+    );
+    // It left the house, which is gone.
+    quiet(
+        "Workspace/Map/Floor [Part] 5 in 2\nWorkspace/Map/House/Floor/Light [PointLight] 6 in 5\n",
+        "Map/Floor Floor/Light",
+    );
+    let (found, notes) = tree(
+        "Workspace/Map/Floor [Part] 5 in 2\nWorkspace/Map/House/Chimney [Part] 6 in 4\n\
+         Workspace/Map/House/Chimney/Smoke [Smoke] 7 in 6\n",
+    );
+    assert_eq!(found, "Map/Floor Map/Chimney Chimney/Smoke");
+    assert!(
+        notes.len() == 1 && notes[0].contains("Workspace.Map.House, which is gone: it is in Map"),
+        "{notes:?}"
+    );
+    // Each branch moved one folder into the other.
+    let (found, notes) = tree(
+        "Workspace/Map/B/A [Folder] 3 in 4\nWorkspace/Map/A/B [Folder] 4 in 3\nWorkspace/Map/A/B/C [Part] 5 in 4\n",
+    );
+    assert_eq!(
+        (found.as_str(), notes.len()),
+        ("Map/A A/B B/C", 1),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_clone_is_set_up_and_its_stores_become_files_again() {
+    let root = temp_dir("git-filter-clone");
+    let git = |arguments: &[&str]| {
+        let owned = arguments
+            .iter()
+            .map(|&text| text.to_string())
+            .collect::<Vec<_>>();
+        run_git_checked("git", &owned, &root).unwrap()
+    };
+    git(&["init"]);
+    let file = root.join("instances").join("Workspace.renium");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bytes = encode_settings_bytecode(&store()).unwrap();
+    fs::write(&file, text_of_store(&bytes).unwrap()).unwrap();
+    fs::write(root.join(".gitattributes"), ATTRIBUTES.join("\n")).unwrap();
+    git(&["add", "-A"]);
+    // Text is a store to every reader, before the clone is set up too.
+    let read = SettingsBytecode::read_file(&file).unwrap();
+    assert_eq!(read, decode_settings_bytecode(&bytes).unwrap());
+    keep_set_up(&root);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    let config = fs::read_to_string(root.join(".git").join("config")).unwrap();
+    assert!(is_set_up(&config), "{config}");
+    assert!(!is_set_up(&config.replace(" vc-filter", "-gone vc-filter")));
+    // Git reads the file again instead of going by its size.
+    let entry = git(&["ls-files", "--debug", "instances/Workspace.renium"]);
+    assert!(entry.contains("size: 0"), "{entry}");
+    // A pull may bring text again while a background process runs.
+    git(&["config", "--unset", "filter.renium.process"]);
+    fs::write(&file, text_of_store(&bytes).unwrap()).unwrap();
+    keep_set_up(&root);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_merge_of_texts_gives_text_and_one_of_files_a_file() {
+    let root = temp_dir("git-filter-merge");
+    let with = |name: &str, property: &str| {
+        let mut document = store();
+        let door = &mut document.instances[1].properties;
+        door.insert(property.to_string(), json!(true));
+        let bytes = encode_settings_bytecode(&document).unwrap();
+        let [file, text] = ["file", "text"].map(|kind| root.join(format!("{name}.{kind}")));
+        fs::write(&text, text_of_store(&bytes).unwrap()).unwrap();
+        fs::write(&file, bytes).unwrap();
+        [file, text]
+    };
+    let versions = [
+        with("base", "Anchored"),
+        with("ours", "Locked"),
+        with("theirs", "CanTouch"),
+    ];
+    for kind in [0, 1] {
+        let [base, ours, theirs] = [0, 1, 2].map(|side| Some(versions[side][kind].clone()));
+        super::super::version_control::vc_merge(crate::cli::args::VcMergeArgs {
+            base,
+            ours: ours.clone(),
+            theirs,
+            staged: None,
+            path: Some("a.renium".to_string()),
+            output: None,
+            prefer: None,
+            resolve: Vec::new(),
+            pretty: false,
+        })
+        .unwrap();
+        let merged = fs::read(ours.unwrap()).unwrap();
+        assert_eq!(is_text_store(&merged), kind == 1);
+        let merged = decode_settings_bytecode(&as_store(&merged).unwrap()).unwrap();
+        let names = merged.instances[1].properties.keys().collect::<Vec<_>>();
+        assert_eq!(names, ["CanTouch", "Locked", "Transparency"]);
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

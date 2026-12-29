@@ -2,21 +2,26 @@
 
 ## Version control with Git
 
-Run `rbx vci` once in every clone. It teaches Git to show and merge the `.renium` stores and writes the ignore rules; worktrees of one clone share it.
+Run `rbx vci` once in a project. Git then holds the `.renium` stores as text, one line for each property, while the files of the project stay the small, fast ones: `git diff`, `git blame`, a pull request on GitHub and its comments all show the values that changed and who changed them. It also writes the ignore rules. Other clones and worktrees set themselves up with their first `rbx` command; before it, their stores lie there as text, which every command reads too.
 
 ```powershell
 rbx vci
 git add -A; git commit -m "Add the shop"
+git diff; git log -p instances/Lighting.renium       # the lines of the stores, by commit and author
+rbx cmp HEAD                                        # what is not committed yet, in words
 rbx cmp main...feature                              # review a branch in words
 rbx cmp HEAD Workspace.Map.Door --log               # who changed it; then git revert COMMIT takes that change back
 rbx vcm --staged instances/Lighting.renium --prefer theirs
 ```
 
-- GitHub's own pages show a store only as a binary file. `rbx vci --github` writes a workflow (`.github/workflows/renium-game-changes.yml`) that tells on each pull request what it changes in the game, as `rbx cmp main...feature` does, in one comment that follows the branch. For a pull request from a fork it stands in the summary of the run. Commit the file. Run the command again after an update of Renium.
+- `rbx vci --github` writes a workflow (`.github/workflows/renium-game-changes.yml`) that sums up on each pull request what it changes in the game, in words, as `rbx cmp main...feature` does, in one comment that follows the branch. It looks at every project and every place of the repository. It also does so for models and for stores too large to be text. For a pull request from a fork it stands in the summary of the run. GitHub runs no workflow while a pull request has a conflict, so the comment then tells of the push before. Commit the file. Run the command again after an update of Renium.
 - After `rbx vci`, `git add -A` takes what belongs into Git: `src`, `instances`, the project files, the guides, kept checks and `renium-link.json` with `.renium/link.lock.json`. Ignored are the local state in `.renium`, place files in the project root, `sourcemap.json` and `RENIUM/map.md`. If a repository already tracks the map, run `git rm --cached RENIUM/map.md` once.
 - Work done in Studio is in Git only once it is in the files: `rbx lst --wait` with Live Sync, else `rbx pl` first.
 - A checkout, merge, rebase or stash changes files only. Live Sync sends the changes by itself; without it run `rbx ps`. Nothing of this publishes the place.
-- Stores merge per instance and per property, so two branches that add instances or change different properties do not conflict.
+- Stores merge per instance and per property, so two branches that add instances or change different properties do not conflict. The merge button of GitHub merges them by lines, as it does scripts, so it reports a conflict where two branches added something at the same place, such as the end of one folder. `git merge main` in the branch on your machine settles that, then push. What such a merge leaves in doubt, such as an instance two branches moved to different places, the next `git pull` prints with the instance it is about.
+- A project whose `.gitattributes` still says `*.renium binary` keeps its stores in Git as binary files. `rbx vci` again stages them as text, without your uncommitted changes in them; commit that by itself, so that later diffs show only what changed. Everyone on the project needs Renium 0.7.9 by then. In a branch from before that commit, `git merge main` works as always; `git rebase main` may stop at its first commit and name local changes that are none, and `git rebase --continue` goes on. `rbx init` leaves such a project as it is.
+- Stores that Git LFS keeps stay there (`storesKeptBy` in the reply of `rbx vci`). Take their line out of `.gitattributes` first to have them as text.
+- A store with more than 50,000 instances or a file larger than 8 MB stays binary in Git, for its text would slow down every `git add` and checkout (`storesKeptBinary` in the reply of `rbx vci`). `git diff`, `git blame`, `rbx cmp`, VS Code and the comment of `rbx vci --github` show its changes all the same; the page of the pull request lists the file without its lines.
 - A store conflict is printed as `Lighting: [1f0c9a3e] property Brightness: ours=7 theirs=5 (base=3)`. `rbx vcm --staged FILE --prefer ours|theirs` takes that side for the conflicts, `--resolve ID=ours|theirs` (repeatable) for single ones, and all other changes of both stay. Then `git add FILE`. Live Sync waits until the merge, rebase, cherry-pick or revert has ended. `git checkout --ours FILE` would lose everything the other side changed in that store.
 - CI needs only `rbx`: `rbx build -o game.rbxl`, `rbx ck src --types` and `rbx test --offline` end with a failing exit code when something is wrong.
 
