@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Try scripts in one test without touching the project.** `rbx play -s --with Shop=../try/Shop.luau` runs that file in place of the project's script, and `--with ../old` a whole folder or an older copy of the project, with new scripts and without those it lacks. The project's files, the Edit window and everybody who works in them keep theirs, and the next start has the project's again. `--random 7` gives the game's scripts the same random numbers in every such start, so that an old and a new version can be compared, and names the lines it cannot reach. Both work with `rbx test` and with several players. Such a test has a server of its own, also with one player.
 ### New
 
 - **Broken kept checks are reported right away.** `rbx ps`, `rbx se`, and `rbx ck` list kept checks that use a function or module no script has any more (`brokenChecks`), including the script files outside `src` that checks run. `rbx ck --types` also finds calls whose arguments no longer fit, and `rbx sg` searches these files as well.
