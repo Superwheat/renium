@@ -135,6 +135,21 @@ impl Tree {
         names
     }
 
+    /// Which of its name each of these is below the one above it.
+    fn number_path(&self, id: &str) -> Vec<usize> {
+        let mut path = self.ancestors(id);
+        path.reverse();
+        path.push(id.to_string());
+        let number = |id: &String| {
+            let node = &self.nodes[id];
+            let Some(above) = &node.parent else { return 1 };
+            let beside = self.children(above).into_iter();
+            let named = beside.filter(|other| self.nodes[other].name == node.name);
+            1 + named.take_while(|other| other != id).count()
+        };
+        path.iter().map(number).collect()
+    }
+
     /// The id a store gives `id`: an instance two services hold goes by
     /// `id~SERVICE` in the second, and by its own id in the store there.
     fn stored<'a>(&self, id: &'a str) -> &'a str {
@@ -157,7 +172,7 @@ impl Tree {
             json!({
                 "_type": "Ref",
                 "debugId": format!("{}{}", self.stored(target), self.session),
-                "pathOrdinals": vec![1; segments.len()],
+                "pathOrdinals": self.number_path(target),
                 "pathSegments": segments,
             })
         } else {

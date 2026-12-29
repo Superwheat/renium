@@ -25,6 +25,10 @@ local SERVER_TIME_READS = 100
 local CHECKED_FRAMES = 60
 local TOLERANCE = 0.1
 
+-- Since when the server has each player whose first character has not come yet.
+-- Roblox sends what it looks like, which takes real time.
+local newPlayers = setmetatable({}, { __mode = "k" })
+
 local BridgePace = {}
 
 local function ask(kind: number, argument: number, id: number)
@@ -40,6 +44,10 @@ end
 
 function BridgePace.unixMillis(): number
 	return DateTime.now().UnixTimestampMillis - BridgePace.aheadMs()
+end
+
+function BridgePace.isNew(player): boolean
+	return newPlayers[player] ~= nil
 end
 
 -- Has the date that a test is ahead with wait for the real one once no test
@@ -151,7 +159,6 @@ function BridgePace.create()
 	local commands, realTime = 0, 0
 	local state, isPlaying = nil, nil
 	local queued, queuedAt = 0, 0
-	local noCharacterSince = setmetatable({}, { __mode = "k" })
 	local frames, counted, began = 0, 0, 0
 	local disagrees = false
 	local facts, factsKnown = 0, RunService:IsClient()
@@ -164,19 +171,13 @@ function BridgePace.create()
 		return size > 0 and now - queuedAt < LOADING_SECONDS
 	end
 
-	-- Whether the first character of a player still comes. Roblox sends what it
-	-- looks like, which takes real time.
 	local function spawns(now: number): boolean
-		if RunService:IsClient() or not Players.CharacterAutoLoads then
-			return false
+		for _, player in if Players.CharacterAutoLoads then Players:GetPlayers() else {} do
+			if now - (newPlayers[player] or -math.huge) < SPAWN_SECONDS then
+				return true
+			end
 		end
-		local any = false
-		for _, player in Players:GetPlayers() do
-			local since = if player.Character then -math.huge else noCharacterSince[player] or now
-			noCharacterSince[player] = since
-			any = any or now - since < SPAWN_SECONDS
-		end
-		return any
+		return false
 	end
 
 	local function wants(): number
@@ -269,6 +270,18 @@ function BridgePace.create()
 		return stop
 	end
 
+	if not RunService:IsClient() then
+		local function joined(player)
+			newPlayers[player] = if player.Character then nil else os.clock() - BridgePace.aheadMs() / 1000
+			player.CharacterAdded:Once(function()
+				newPlayers[player] = nil
+			end)
+		end
+		Players.PlayerAdded:Connect(joined)
+		for _, player in Players:GetPlayers() do
+			joined(player)
+		end
+	end
 	task.spawn(function()
 		state = ask(STATE, 0, id)
 		local isLate = state == nil

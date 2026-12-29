@@ -337,6 +337,7 @@ fn rewrite_leading_root_args(
             argument,
             "--daemon"
                 | "--place"
+                | "--turn"
                 | "--project"
                 | "--log-level"
                 | "--color"
@@ -347,6 +348,7 @@ fn rewrite_leading_root_args(
             start += 2;
         } else if argument.starts_with("--daemon=")
             || argument.starts_with("--place=")
+            || argument.starts_with("--turn=")
             || argument.starts_with("--project=")
             || argument.starts_with("--log-level=")
             || argument.starts_with("--color=")
@@ -1154,6 +1156,7 @@ fn run_cli_from_args(
         }
     }
     context::set_cli_project(cli.project.clone());
+    context::set_turn(cli.turn.take());
     context::set_headless(cli.headless);
     let given = |option: &str| {
         let given = matches.subcommand().map(|(_, given)| given);

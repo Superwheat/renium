@@ -24,6 +24,10 @@ const CAPTURES_AT_ONCE: usize = 4;
 /// Studio ends a recording by itself at 128 MiB.
 const FULL_CAPTURE_BYTES: usize = 120 * 1024 * 1024;
 
+/// How many entries a list may have: all there are of anything.
+pub(super) const LISTED: std::ops::RangeInclusive<usize> = 1..=100_000;
+pub(super) const TOP_TAKES: &str = "--top takes 1–100000";
+
 /// Whose work a whole answer is about.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Whose {
@@ -415,67 +419,6 @@ pub(super) fn overview(paths: &[PathBuf], question: Question) -> Result<Value> {
     Ok(json!({"captures": lines}))
 }
 
-/// Puts beside each thing of a scene what the frames took less without it,
-/// where they were recorded.
-pub(super) fn add_costs(path: Option<&Path>, drawing: &mut Value) -> Result<()> {
-    let ((turns, left_out), measured) = match path {
-        Some(path) => {
-            let (bytes, measured) = read_capture(path)?;
-            let views = study::views(&bytes, first(&measured));
-            if let Err(error) = &views {
-                drawing["times"] = json!(format!("left out: {error:#}"));
-            }
-            (views.unwrap_or_default(), measured)
-        }
-        None => Default::default(),
-    };
-    if let Some(left_out) = left_out {
-        drawing["leftOut"] = left_out;
-    }
-    for list in ["models", "looks", "kinds"] {
-        let lines = drawing[list].as_array().into_iter().flatten();
-        let mut lines: Vec<_> = lines
-            .map(|line| {
-                let view = line["view"].as_u64().unwrap_or(0) as usize;
-                let beside: Vec<_> = turns
-                    .iter()
-                    .filter(|_| view > 0)
-                    .filter_map(|turn| Some((turn.get(&0)?.clone(), turn.get(&view)?.clone())))
-                    .collect();
-                let (sure, cost) = match beside.len() {
-                    0 | 1 => (f64::MIN, String::new()),
-                    _ => compare::cost(beside),
-                };
-                let [name, counts] =
-                    ["name", "cost"].map(|key| line[key].as_str().unwrap_or_default());
-                let between = if cost.is_empty() { "" } else { ", " };
-                (sure, format!("{name}: {cost}{between}{counts}"))
-            })
-            .collect();
-        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
-        drawing[list] = lines.into_iter().map(|(_, line)| line).collect();
-    }
-    if turns.len() > 1 {
-        let whole: Vec<_> = (turns.iter())
-            .filter_map(|turn| turn.get(&0))
-            .flatten()
-            .cloned()
-            .collect();
-        let view = drawing["view"].as_str().unwrap_or_default();
-        drawing["view"] = json!(format!("{} a frame, {view}", compare::middle(&whole)));
-    }
-    if path.is_some() {
-        drawing["turns"] = json!(turns.len());
-        drawing["capture"] = json!(path);
-    }
-    for key in ["held", "others"] {
-        if measured[key].is_string() {
-            drawing[key] = measured[key].clone();
-        }
-    }
-    Ok(())
-}
-
 /// What a join waited for up to `ready`, in Unix milliseconds. `find` gives the
 /// paths of the scripts of these names that are the game's.
 pub(super) fn join(
@@ -546,7 +489,7 @@ fn limit_by_scripts(result: &Value, measured: &Value) -> String {
 
 /// What a question may ask.
 pub(super) fn validate(question: &Question) -> Result<()> {
-    ensure!((1..=1000).contains(&question.top), "--top takes 1–1000");
+    ensure!(LISTED.contains(&question.top), "{TOP_TAKES}");
     ensure!(
         (0.01..=60.0).contains(&question.step),
         "--step takes 0.01–60 seconds"

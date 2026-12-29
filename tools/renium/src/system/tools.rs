@@ -48,6 +48,24 @@ pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(program)
 }
 
+/// The program that a shell would run by this name.
+pub(crate) fn which(name: &str) -> Result<PathBuf> {
+    let path = std::env::var_os("PATH").context("PATH is not set")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        if cfg!(windows) {
+            let candidate = directory.join(format!("{name}.exe"));
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!("{name} is not on PATH")
+}
+
 pub(crate) fn request_failure(error: ureq::Error) -> anyhow::Error {
     match error {
         ureq::Error::Transport(error) => anyhow::Error::msg(unreachable(&error)),

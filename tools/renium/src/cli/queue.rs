@@ -81,6 +81,15 @@ pub(crate) fn asks_for_help(error: &anyhow::Error) -> bool {
         .is_some_and(|error| !error.use_stderr())
 }
 
+/// The turn in Studio that a step asks for, waits for or ends.
+pub(crate) fn turn_of(args: &[String]) -> Option<super::TurnArgs> {
+    crate::app::mcp::step_subcommand(args).filter(|(_, name)| *name == "turn")?;
+    match read(args) {
+        Ok(Commands::Turn(turn)) => Some(turn),
+        _ => None,
+    }
+}
+
 fn play_kind(play: &StartStopPlayArgs) -> StepKind {
     if play.push.is_some() {
         StepKind::Push
@@ -145,6 +154,7 @@ pub(crate) fn uses_files(args: &[String]) -> bool {
                     | "js"
                     | "lst"
                     | "status"
+                    | "turn"
                     | "ps"
                     | "save"
                     | "lon"
@@ -194,6 +204,7 @@ pub(crate) fn ground(args: &[String]) -> Ground {
             Ground::Lays
         }
         Ok(Commands::StartStopPlay(play)) if play.stop || play.leave => Ground::Ends,
+        Ok(Commands::Turn(turn)) if turn.end => Ground::Ends,
         Ok(Commands::ExecuteLuau(luau)) if !luau.edit => Ground::Asks,
         Ok(Commands::ExecuteClientLuau(_)) => Ground::Asks,
         Ok(Commands::Shot(shot)) if shot.run.is_some() && !shot.studio => Ground::Needs,
@@ -218,7 +229,7 @@ pub(crate) fn usual_kind(command: &str) -> StepKind {
         "ck" | "pv" => Check,
         "sc" | "rs" | "re" | "rf" | "co" | "perf" | "pf" => Look,
         "l" | "lc" | "wait" | "inp" | "pr" | "ty" | "go" | "dev" | "audio" | "fps" | "gfx"
-        | "net" | "so" | "sp" => Session,
+        | "net" | "so" | "sp" | "turn" => Session,
         "play" | "test" | "do" => Start,
         "ps" | "se" | "me" | "prop" | "del" | "rv" | "rp" | "lon" | "st" | "collab" | "publish"
         | "serve" | "upload" | "save" | "pd" | "pp" | "pu" | "oc" | "iu" | "access" => Push,
@@ -292,6 +303,7 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
         Commands::NetworkSimulation(args) => matches!(args.action.as_str(), "show" | "presets"),
         Commands::OpenCloud(cloud) => cloud.reads_only(),
         Commands::StudioReopen(args) => args.check,
+        Commands::Turn(turn) => turn.name.is_none() && !turn.end,
         Commands::Daemon(args) => {
             use crate::project::workflows::DaemonCommand;
             matches!(args.command, DaemonCommand::Status(_) | DaemonCommand::List)

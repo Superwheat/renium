@@ -49,7 +49,7 @@ use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     StorePaths, build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
-    name_without_file_ending, script_file_names,
+    has_own_text, name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{EditedValues, EditorInstancePath};
@@ -57,6 +57,7 @@ use crate::project::package_links::LinkEnforcement;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::model::canonicalize_settings_references_for_moves;
 use crate::roblox::services::{container_class, explorer_service_order, without_game};
+use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::property_edit::RetainedPropertyColumns;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
@@ -2792,6 +2793,14 @@ impl StoreState {
         let class_name = &self.document.instances[row].class_name;
         if script_file_names(class_name).is_none() {
             bail!("{class_name} is not a Lua source container");
+        }
+        if !self.before_file(row).is_some_and(Path::is_file) {
+            self.read_values(&[row])?;
+            let script = &mut self.document.instances[row];
+            if has_own_text(script) {
+                let marker = Value::String(EXTERNAL_SOURCE_MARKER.to_string());
+                script.properties.insert("Source".to_string(), marker);
+            }
         }
         self.sources.insert(self.id(row), source.into_bytes());
         self.note_edit(row, "Source");

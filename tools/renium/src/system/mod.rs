@@ -5,6 +5,7 @@ pub(crate) mod contents;
 #[cfg(target_os = "linux")]
 pub(crate) mod desktop;
 pub(crate) mod files;
+pub(crate) mod held;
 #[cfg(windows)]
 mod holders;
 pub(crate) mod listing;
@@ -43,33 +44,63 @@ pub(crate) fn give_way() {
     }
 }
 
-/// The memory programs can still take without the computer swapping, in bytes.
-#[cfg(target_os = "linux")]
+/// The memory of this computer, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Memory {
+    /// What programs can still take without the computer swapping.
+    pub(crate) free: u64,
+    pub(crate) total: u64,
+    /// Whether what Windows can promise to programs, with the page file, runs
+    /// out before the memory itself.
+    pub(crate) promised: bool,
+}
+
 pub(crate) fn free_memory() -> usize {
-    let memory = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let free = memory
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:")?.strip_suffix("kB"));
-    free.and_then(|free| free.trim().parse::<usize>().ok())
-        .map_or(0, |free| free << 10)
+    memory().free as usize
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn memory() -> Memory {
+    let told = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let of = |name: &str| {
+        let mut lines = told.lines();
+        let size = lines.find_map(|line| line.strip_prefix(name)?.strip_suffix("kB"));
+        size.and_then(|size| size.trim().parse::<u64>().ok())
+            .map_or(0, |size| size << 10)
+    };
+    Memory {
+        free: of("MemAvailable:"),
+        total: of("MemTotal:"),
+        promised: false,
+    }
 }
 
 #[cfg(windows)]
-pub(crate) fn free_memory() -> usize {
+pub(crate) fn memory() -> Memory {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: the structure is plain numbers and tells its own size.
-    unsafe {
-        let mut memory: MEMORYSTATUSEX = std::mem::zeroed();
-        memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        match GlobalMemoryStatusEx(&mut memory) {
-            0 => 0,
-            _ => memory.ullAvailPhys.min(memory.ullAvailPageFile) as usize,
+    let told = unsafe {
+        let mut told: MEMORYSTATUSEX = std::mem::zeroed();
+        told.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut told) == 0 {
+            return Memory::default();
         }
+        told
+    };
+    let promised = told.ullAvailPageFile < told.ullAvailPhys;
+    let (free, total) = match promised {
+        true => (told.ullAvailPageFile, told.ullTotalPageFile),
+        false => (told.ullAvailPhys, told.ullTotalPhys),
+    };
+    Memory {
+        free,
+        total,
+        promised,
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn free_memory() -> usize {
+pub(crate) fn memory() -> Memory {
     fn number<T: Default>(name: &std::ffi::CStr) -> T {
         let mut value = T::default();
         let mut size = size_of::<T>();
@@ -86,12 +117,19 @@ pub(crate) fn free_memory() -> usize {
         value
     }
     let percent = number::<u32>(c"kern.memorystatus_level");
-    (number::<u64>(c"hw.memsize") / 100 * u64::from(percent)) as usize
+    let total = number::<u64>(c"hw.memsize");
+    Memory {
+        free: total / 100 * u64::from(percent),
+        total,
+        promised: false,
+    }
 }
 
 #[test]
 fn the_free_memory_is_known() {
     assert!(free_memory() > 1 << 20);
+    let memory = memory();
+    assert!(memory.free > 1 << 20 && memory.free <= memory.total);
 }
 
 /// Whether what this process writes to its error stream reaches nobody.

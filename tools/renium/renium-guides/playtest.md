@@ -29,7 +29,7 @@ rbx play -s --until 'shared.Ready' --console 40 --shot --stop-after
 ```
 
 - The parts run in this order: `--at`, `--setup`, `--until`, `--client-until`, `--until-console`, then the results.
-- The start returns when every character stands in the game with its stats, tools and UI and the loading screen is gone, so add no wait for these. After 10 s, or 30 s for a loading screen, it returns anyway and `notReady` names what still changes, and at once when a player fell out of the map. Data the game loads later needs `--until`.
+- The start returns when every character stands in the game with its stats, tools and UI and the loading screen is gone, so add no wait for these. After 10 s, or 30 s for a loading screen or a first character that Roblox is slow to send, it returns anyway and `notReady` names what still changes, and at once when a player fell out of the map. Data the game loads later needs `--until`.
 - A game that spawns nobody by itself, such as one that begins in a menu, is not waited for. `--no-ready` waits for no player at all.
 - `--at PATH` or `--at X,Y,Z` stands the first player there as `stand(me, ...)` does, and fails the start when they do not get there.
 - After a failed wait or chunk the session stays open. Repeat the corrected chunk with `rbx l --server` or `rbx lc`, not with another start.
@@ -159,6 +159,6 @@ What only computes is tried this way in a second, also while Studio is busy: `re
 
 ## Shared sessions and leftover windows
 
-- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone.
+- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone. Agents that each need a Play of their own take turns with `rbx turn` ([links](links.md)).
 - When Studio closes, its Play is gone too. `play -r` starts the same session again.
 - The windows of a test you started close with their Edit window. Any that stayed (`orphans` in `status`) are closed by `rbx sx` or `rbx play -x` for this place, by `rbx play --kill-orphans` for every place.

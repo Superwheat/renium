@@ -15,6 +15,7 @@ pub(crate) mod fps;
 pub(crate) mod hang_box;
 pub(crate) mod headless;
 pub(crate) mod input;
+pub(crate) mod line;
 pub(crate) mod native;
 pub(crate) mod performance;
 pub(crate) mod renium;

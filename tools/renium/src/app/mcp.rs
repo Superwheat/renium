@@ -120,7 +120,7 @@ pub(crate) fn run_checks(args: DoArgs) -> Result<()> {
         &step,
         &mut Running {
             worker: &mut worker,
-            turn: &Turn::default(),
+            turn: &Turn::carrying(crate::app::context::turn()),
             owned: &mut OwnedSteps::default(),
             images: None,
         },
@@ -357,6 +357,8 @@ struct CallArguments {
     cwd: Option<PathBuf>,
     #[serde(default, deserialize_with = "given::optional_text")]
     place: Option<String>,
+    /// The turn in Studio that a stopped batch goes on in.
+    turn: Option<String>,
 }
 
 type Reply = Result<Value, (i64, String)>;
@@ -598,7 +600,12 @@ impl Server {
             let meant_to_write = call.is_err() && meant_to_write(&params["arguments"]);
             let steps = call.as_ref().map(|call| call.steps.as_slice());
             let writing = turns::begun(began, &params["arguments"]);
-            let arrival = server.turns.arrive(steps.unwrap_or_default(), writing);
+            let carried = call.as_ref().ok().and_then(|c| c.arguments.turn.as_deref());
+            let arrival = (server.turns).arrive(
+                steps.unwrap_or_default(),
+                carried.unwrap_or_default(),
+                writing,
+            );
             let turn = &arrival.turn;
             server.ask(turn, id, outlet);
             let mut leaving = turn.leaving();
@@ -816,7 +823,7 @@ impl Server {
     fn run_call(&self, call: Call, began: Instant, owned: &mut OwnedSteps, turn: &Turn) -> Value {
         let Call {
             batch,
-            options,
+            mut options,
             arguments,
             cwd,
             steps,
@@ -927,7 +934,7 @@ impl Server {
             let due_again = early || due_again(kind, answer.failed, &rest);
             if due_again {
                 rest.push(sent.clone());
-            } else if !answer.failed {
+            } else if !answer.failed && queue::turn_of(&args).is_none() {
                 sent.args.extend(started.taken);
                 let lines = match &mut again {
                     Some(again) => std::mem::take(&mut again.lines),
@@ -1007,6 +1014,7 @@ impl Server {
                 !owned.play.is_empty(),
             );
             if resumes {
+                options.insert("turn".to_string(), json!(turn.carried()));
                 message.push_str(&self.stopped.keep(
                     options,
                     rest,
@@ -1107,6 +1115,7 @@ impl Server {
         stop: Stop,
     ) -> Step {
         stop.turn.runs(args);
+        let args = &stop.turn.carry(args);
         let in_worker = if worker::is_update_command(args) {
             if let Some(active) = worker.take() {
                 active.shutdown();
@@ -1965,7 +1974,7 @@ impl OwnedSteps {
             if let Some(cleanup) = PlayCleanup::from_start(args, text, &place) {
                 self.play.insert(place, cleanup);
             }
-        } else if is_play_stop_step(args) {
+        } else if is_play_stop_step(args) || queue::turn_of(args).is_some_and(|turn| turn.end) {
             self.play.remove(&place);
         } else if is_record_start_step(args) {
             if let Some(value) = step_output(text)
@@ -2115,6 +2124,7 @@ pub(crate) fn step_subcommand(args: &[String]) -> Option<(usize, &str)> {
         if matches!(
             token,
             "--place"
+                | "--turn"
                 | "--project"
                 | "--daemon"
                 | "--fields"

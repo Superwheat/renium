@@ -50,11 +50,16 @@ pub(crate) fn wait_for_launched_studio(
     let deadline = started + Duration::from_secs_f64(wait);
     let mut delay = Duration::ZERO;
     let mut empty_probes = 0;
+    let mut lowest = crate::system::memory();
     let answers = (result["alreadyOpen"] == true).then_some(pid);
     let mut log = None;
     let session = crate::studio::headless::of(pid);
     loop {
         let asked = Instant::now();
+        let memory = crate::system::memory();
+        if memory.free < lowest.free {
+            lowest = memory;
+        }
         let wait_for = json!({
             "answers": answers, "connects": pid, "waitSeconds": delay.as_secs_f64(),
         });
@@ -99,7 +104,8 @@ pub(crate) fn wait_for_launched_studio(
                 let why = why.trim_end_matches('.');
                 let log = log.map(|log| format!(" Its log is {}.", log.display()));
                 bail!(
-                    "Studio (pid {pid}) ended before it had opened the place. {why}.{}",
+                    "Studio (pid {pid}) ended before it had opened the place. {why}.{}{}",
+                    crate::daemon::shortage::shortage(&lowest),
                     log.unwrap_or_default()
                 );
             }
