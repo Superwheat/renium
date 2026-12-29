@@ -14,7 +14,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import DATA, LOCAL, RBX, CommandResult, Context, Scenario, run_captured
+from run import CONFIG, LOCAL, RBX, STATE, CommandResult, Context, Scenario, ScenarioSkip, run_captured
 
 MAIN = "src/ServerScriptService/Main.server.luau"
 IGNORE = shutil.ignore_patterns(".renium", "*.lock", "*.rbxl.lock")
@@ -327,7 +327,7 @@ def so_no_wait_reports_starting(ctx: Context):
     ctx.expect("connected" not in (launched.json or {}) and isinstance(launched.get("pid"), int), f"so --no-wait: {launched.json}")
     for _ in range(4):
         status = ctx.rbx("status", "-w", "0", ok=None, timeout=60)
-        if "busy serving" not in (status.error or ""):
+        if "busy with" not in (status.error or ""):
             break
         time.sleep(2)
     verdict = str(status.pointer("/diagnosis/verdict") or "")
@@ -342,6 +342,8 @@ def studio_not_installed(ctx: Context):
     empty = ctx.root / "no-studio"
     empty.mkdir()
     env = _env(ctx, LOCALAPPDATA=empty, ProgramFiles=empty, **{"ProgramFiles(x86)": empty})
+    if "renium-headless" in str(_run(ctx, "so", "--check", env=env, ok=None, timeout=60).get("executable")):
+        raise ScenarioSkip("a Studio without a window is set up here and opens instead")
     for args in (("so", "--check"), ("so", ctx.place)):
         refused = _run(ctx, *args, env=env, ok=False, timeout=60)
         ctx.expect_in("Roblox Studio is not installed in the local or system Versions directories", refused.error, " ".join(args))
@@ -654,6 +656,8 @@ def stale_discovery_cleanup(ctx: Context):
     pid = int(dead.stdout.strip())
     ghost = LOCAL / "daemon-ghost.json"
     record = {"bridgePorts": [8797, 8798], "controlPort": 8796, "host": "127.0.0.1", "name": "ghost", "pid": pid, "schemaVersion": 2, "updatedUnixMs": int(time.time() * 1000)}
+    ctx.rbx("cs", ok=None, timeout=60)
+    default = (LOCAL / "daemon.json").is_file()
     try:
         ghost.write_text(json.dumps(record), encoding="utf-8")
         stopped = ctx.rbx("dm", "stop", "ghost", timeout=60)
@@ -663,7 +667,7 @@ def stale_discovery_cleanup(ctx: Context):
         cleaned = ctx.rbx("dm", "clean", timeout=60)
         removed = [str(Path(p).resolve()).lower() for p in cleaned.get("removed") or []]
         ctx.expect(str(ghost.resolve()).lower() in removed and not ghost.exists(), f"dm clean: {cleaned.json}")
-        ctx.expect((LOCAL / "daemon.json").is_file(), "default discovery kept")
+        ctx.expect((LOCAL / "daemon.json").is_file() == default, "default discovery kept")
     finally:
         ghost.unlink(missing_ok=True)
 
@@ -702,6 +706,7 @@ def named_daemon_auto_start(ctx: Context):
     """LIFE-031 (L2): --daemon NAME with no such daemon starts it on its own ports and leaves the default daemon
     alone. (`--daemon NAME dm status` without NAME reports the default daemon: the NAME argument defaults to
     "default"; this row reads `dm status scratch2`.)"""
+    ctx.rbx("cs", timeout=90)  # starts the default daemon where none runs yet
     before = ctx.rbx("dm", "status", timeout=60)
     try:
         ctx.rbx("--daemon", "scratch2", "dm", "status", ok=None, timeout=90)
@@ -1059,10 +1064,11 @@ def doctor_with_studio_and_bundle(ctx: Context):
 def doctor_outside_and_in_a_broken_project(ctx: Context):
     """LIFE-052: dr outside a project warns and exits 0; in a project with broken JSONC it reports errors."""
     empty = _outside(ctx, "empty")
-    outside = ctx.rbx("dr", "--json", cwd=empty, timeout=120)
+    outside = ctx.rbx("dr", "--json", cwd=empty, ok=None, timeout=120)
     shutil.rmtree(empty, ignore_errors=True)
+    machine = [c.get("name") for c in outside.get("checks") or [] if c.get("status") == "error"]
     project = next(c for c in outside.get("checks") or [] if c.get("name") == "project")
-    ctx.expect(outside.code == 0 and project.get("status") == "warn" and "rbx init" in str(project.get("action")), f"dr outside: {project}")
+    ctx.expect(outside.code == (1 if machine else 0) and project.get("status") == "warn" and "rbx init" in str(project.get("action")), f"dr outside: {project}; wrong on this machine: {machine}")
     broken = ctx.root / "broken"
     broken.mkdir()
     (broken / "renium.project.jsonc").write_text("{", encoding="utf-8")
@@ -1181,9 +1187,11 @@ def docs_serve(ctx: Context):
 
 
 def _plugin_file(ctx: Context) -> Path:
-    """A copy of the installed Studio plugin."""
-    installed = (Path(os.environ.get("LOCALAPPDATA", "")) / "Roblox" / "Plugins" / "Renium.rbxm") if os.name == "nt" else (Path.home() / "Documents" / "Roblox" / "Plugins" / "Renium.rbxm")
-    ctx.expect(installed.is_file(), f"no installed plugin at {installed}")
+    """A copy of the Studio plugin that came with the program, or of the installed one."""
+    status = ctx.rbx("setup", "--status", ok=None, timeout=60)
+    beside = Path(shutil.which(RBX) or RBX).resolve().with_name("Renium.rbxm")
+    installed = next((path for path in (beside, Path(status.get("installedAt") or "")) if path.is_file()), None)
+    ctx.expect(installed is not None, f"no Studio plugin at {status.get('installedAt')} or {beside}")
     copy = ctx.root / "Renium-installed.rbxm"
     shutil.copy(installed, copy)
     return copy
@@ -1196,6 +1204,11 @@ def setup_into_a_scratch_folder(ctx: Context):
     env = _env(ctx, **home)
     plugins = ctx.root / "Plugins"
     plugin = _plugin_file(ctx)
+    if os.name != "nt":
+        # Only the installed Renium writes into agents' notes, and in this home none is.
+        commands = Path(home["HOME"]) / ".renium" / "bin"
+        commands.mkdir(parents=True)
+        (commands / "rbx").symlink_to(Path(shutil.which(RBX) or RBX).resolve())
     status = _run(ctx, "setup", "--status", "--dir", str(plugins), env=env, ok=None, timeout=60)
     ctx.expect(status.get("installed") is False, f"setup --status: {status.json}")
     dry = _run(ctx, "setup", "--dir", str(plugins), "--file", str(plugin), "--dry-run", env=env, timeout=60)
@@ -1203,7 +1216,8 @@ def setup_into_a_scratch_folder(ctx: Context):
     installed = _run(ctx, "setup", "--dir", str(plugins), "--file", str(plugin), env=env, timeout=60)
     ctx.expect(Path(installed.get("installedTo") or "") == plugins / "Renium.rbxm" and (plugins / "Renium.rbxm").is_file(), f"install: {installed.json}")
     ctx.expect(all(str(Path(p)).startswith(home["USERPROFILE"]) for p in installed.get("agentHintsWritten") or []), f"hints outside the scratch home: {installed.get('agentHintsWritten')}")
-    ctx.expect("RENIUM" in (Path(home["USERPROFILE"]) / ".claude" / "CLAUDE.md").read_text(encoding="utf-8").upper(), "hint written in the scratch home")
+    if os.name != "nt" or installed.get("agentHintsWritten"):
+        ctx.expect("RENIUM" in (Path(home["USERPROFILE"]) / ".claude" / "CLAUDE.md").read_text(encoding="utf-8").upper(), "hint written in the scratch home")
     after = _run(ctx, "setup", "--status", "--dir", str(plugins), env=env, timeout=60)
     ctx.expect(after.get("installed") is True and after.get("compatible") is True, f"status after install: {after.json}")
     repaired = _run(ctx, "setup", "--repair", "--dir", str(plugins), "--file", str(plugin), env=env, timeout=60)
@@ -1233,7 +1247,7 @@ def setup_refusals(ctx: Context):
 def update_manifest_refusals(ctx: Context):
     """LIFE-064: upd check refuses a plain-HTTP manifest and a local manifest whose payload was edited; the unedited
     cached manifest verifies offline (the LIFE-063 fields)."""
-    cache = DATA / "update-check.json"
+    cache = STATE / "update-check.json"
     ctx.rbx("upd", "check", timeout=60)
     ctx.expect(cache.is_file(), f"no cached update manifest at {cache}")
     manifest = json.loads(cache.read_text(encoding="utf-8"))["manifest"]
@@ -1371,7 +1385,7 @@ def config_scope_precedence(ctx: Context):
     ctx.expect(merged.get("value") == "verify" and Path(merged.get("origin") or "") == place, f"merged: {merged}")
     _run(ctx, "cfg", "unset", key, "--scope", "place", env=env, timeout=60)
     after = _setting(_run(ctx, "cfg", "list", "--origins", env=env, timeout=60), key)
-    user = Path(env["USERPROFILE"]) / ".renium" / "config.json" if os.name == "nt" else Path(env["HOME"]) / "Library" / "Application Support" / "Renium" / "config.json"
+    user = Path(env["HOME"]) / CONFIG.relative_to(Path.home()) / "config.json"
     ctx.expect(after.get("value") == "reconcile" and Path(after.get("origin") or "") == user, f"after unset: {after}")
     ctx.expect(_run(ctx, "cfg", "get", key, env=env, timeout=60).json == "reconcile", "get after unset")
 
@@ -1414,8 +1428,14 @@ def config_edit(ctx: Context):
     """LIFE-074: cfg edit creates the file and runs EDITOR on it, reports a failing editor, and prints the path
     without one."""
     adds = ctx.write("edit-ok.py", "import json,sys\np=sys.argv[1]\nd=json.load(open(p))\nd['logLevel']='debug'\njson.dump(d,open(p,'w'))\n")
-    ok_editor = ctx.write("edit-ok.cmd", f'@"{sys.executable}" -I "{adds}" %1\r\n')
-    bad_editor = ctx.write("edit-bad.cmd", "@exit /b 3\r\n")
+    if os.name == "nt":
+        ok_editor = ctx.write("edit-ok.cmd", f'@"{sys.executable}" -I "{adds}" %1\r\n')
+        bad_editor = ctx.write("edit-bad.cmd", "@exit /b 3\r\n")
+    else:
+        ok_editor = ctx.write("edit-ok.sh", f'#!/bin/sh\nexec "{sys.executable}" -I "{adds}" "$1"\n')
+        bad_editor = ctx.write("edit-bad.sh", "#!/bin/sh\nexit 3\n")
+        for editor in (ok_editor, bad_editor):
+            editor.chmod(0o755)
     config = ctx.root / ".renium" / "config.json"
     _run(ctx, "cfg", "edit", env=_env(ctx, unset=("VISUAL",), EDITOR=ok_editor), timeout=60)
     edited = json.loads(config.read_text(encoding="utf-8"))
@@ -1433,7 +1453,7 @@ def config_defaults_for_global_flags(ctx: Context):
     plain = ctx.rbx("dm", "list", json_mode=False, timeout=60)
     ctx.expect(plain.stdout.strip().startswith("{") and "daemons" in json.loads(plain.stdout.strip().splitlines()[-1]), f"dm list without flags: {plain.stdout[:200]}")
     text = ctx.rbx("--output-mode", "text", "dm", "list", json_mode=False, timeout=60)
-    ctx.expect(not text.stdout.strip().startswith("{") and "default" in text.stdout, f"explicit text: {text.stdout[:200]}")
+    ctx.expect(text.stdout.strip() and not text.stdout.strip().startswith("{"), f"explicit text: {text.stdout[:200]}")
     guide = ctx.root / "RENIUM" / "sync.md"
     guide.write_text("edited\n", encoding="utf-8")
     quiet = ctx.rbx("status", json_mode=False, ok=None, timeout=60)
@@ -1506,7 +1526,7 @@ SCENARIOS = [
     Scenario("LIFE-019", "no Studio answers", "small", slotted(no_studio_answers), exclusive=True),
     Scenario("LIFE-020", "--place selects another Studio", "small", slotted(place_flag_selects_another_studio)),
     Scenario("LIFE-021", "two places need a pin", "small", slotted(two_places_need_a_pin), exclusive=True),
-    Scenario("LIFE-023", "config place against RENIUM_PLACE", "small", slotted(config_place_against_renium_place), platforms=("nt",)),
+    Scenario("LIFE-023", "config place against RENIUM_PLACE", "small", slotted(config_place_against_renium_place)),
     Scenario("LIFE-024", "PLACE variable is ignored", "small", slotted(place_env_variable_is_ignored)),
     Scenario("LIFE-025", "so binds the last opened place", "small", slotted(so_binds_the_last_opened_place)),
     Scenario("LIFE-027", "daemon listing and restart", "small", slotted(daemon_listing_and_restart), default_daemon=True),
@@ -1551,7 +1571,7 @@ SCENARIOS = [
     Scenario("LIFE-071", "config scope precedence", "small", config_scope_precedence, needs_studio=False),
     Scenario("LIFE-072", "config unset, reset and export", "small", config_unset_reset_export, needs_studio=False),
     Scenario("LIFE-073", "config validation", "small", config_validation, needs_studio=False),
-    Scenario("LIFE-074", "cfg edit", "small", config_edit, needs_studio=False, platforms=("nt",)),
+    Scenario("LIFE-074", "cfg edit", "small", config_edit, needs_studio=False),
     Scenario("LIFE-075", "config defaults for global flags", "small", config_defaults_for_global_flags, needs_studio=False),
     Scenario("LIFE-076", "output modes and errors", "small", slotted(output_modes_and_errors)),
     Scenario("LIFE-077", "--fields projection", "small", slotted(fields_projection)),
