@@ -5758,6 +5758,51 @@ fn a_moved_script_keeps_its_attributes_that_the_open_place_lacks() -> Result<()>
     Ok(())
 }
 
+/// A store another tool wrote can hold the text of a script itself.
+#[test]
+fn a_script_whose_text_is_in_the_store_alone_reaches_studio_and_gets_its_file() -> Result<()> {
+    for steps in [
+        &["ps"][..],
+        &["lon"],
+        &["ps", "pl"],
+        &["pl", "ps"],
+        &["ps", "lon", "pl"],
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("box", "Box", "Folder", "root")])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let above = document.instances.iter().position(|row| row.name == "Box");
+        let [id, name, class] = ["text1", "Text", "ModuleScript"].map(String::from);
+        let mut row = SettingsBytecodeInstance::new(id, name, class, above);
+        row.properties
+            .insert("Source".into(), json!("return 'text'\n"));
+        document.instances.push(row);
+        fs::write(&store, encode_settings_bytecode(&document)?)?;
+        let texts = |day: &Day| {
+            let studio = day.studio.borrow();
+            let named = studio.nodes.values().filter(|node| node.name == "Text");
+            named.map(|node| node.source.clone()).collect::<Vec<_>>()
+        };
+        for step in steps {
+            day.run(step)
+                .with_context(|| format!("{steps:?}: {step}"))?;
+        }
+        assert_eq!(texts(&day), [Some("return 'text'\n".into())], "{steps:?}");
+        let file = day.root.join("src/ReplicatedStorage/Box/Text.luau");
+        assert_eq!(fs::read_to_string(&file)?, "return 'text'\n", "{steps:?}");
+        let rows = SettingsBytecode::read_file(&store)?.instances;
+        let row = rows.iter().find(|row| row.name == "Text");
+        let row = row.context("The script lost its row")?;
+        assert!(!crate::editor::paths::has_own_text(row), "{steps:?}");
+        fs::remove_file(&file)?;
+        day.run("ps")?;
+        assert_eq!(texts(&day), [], "{steps:?}");
+        assert!(!file.exists(), "{steps:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [

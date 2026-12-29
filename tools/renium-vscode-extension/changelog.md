@@ -102,6 +102,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 
 **Sync, scripts, references, and crash safety**
 
+- **Scripts whose text is only in `instances/`.** When another tool or a merge had put the text of a new script into an `instances/` store instead of a file, `rbx ps` and `rbx lon` removed the script from the project without a word, and Studio never got it. It gets its file now and reaches Studio.
 - **Moving a script that an unsaved place lacks.** When Studio opened a place again that was not saved after the last sync, and the file of a script missing there was then moved or renamed, the script came to Studio without its attributes and other properties, which were gone from the project, too. It keeps them now.
 - **Interrupted commands leave no half edits.** If `rbx` is killed, the terminal closes, or power cuts out during a move, rename, copy, or remove, the next command rolls back what the stopped one wrote (keeping edits you made in between) instead of creating duplicates like `Box_2` on retry. Covers `rbx pl`, `rbx pi` (no leftover hidden folders), `rbx rev`, and `rbx init --with baseplate`.
 - **A full disk leaves the project unchanged.** All files are written before replacing the first project file, so running out of space cannot leave a partial edit.
