@@ -13,6 +13,7 @@ pub(crate) mod args;
 pub(crate) mod config;
 pub(crate) mod dispatch;
 mod examples;
+pub(crate) mod guides;
 pub(crate) mod jobs;
 pub(crate) mod performance;
 pub(crate) mod queue;
@@ -534,6 +535,18 @@ pub(super) struct SearchArgs {
     pub(super) all: bool,
     #[arg(help = "Maximum matches", short, long, default_value_t = 20)]
     pub(super) limit: usize,
+}
+
+impl SearchArgs {
+    /// Where nothing matched: how to search below a service that was given as
+    /// a class.
+    pub(super) fn service_hint(&self) -> Option<String> {
+        let mut classes = self.class_name.iter();
+        let service = classes.find(|class| crate::rbx::model::is_service_class(class))?;
+        Some(format!(
+            "`-c {service}` asks for the service itself; `{service} --where QUERY` searches below it"
+        ))
+    }
 }
 
 #[derive(Clone, Parser)]
@@ -1855,7 +1868,7 @@ pub(super) struct ExecuteLuauArgs {
     )]
     pub(super) timeout: Option<f64>,
     #[arg(
-        help = "A value the code reads from `...`: JSON, or any other text as a string (repeat for more)",
+        help = "A value the code reads from `...`: JSON, so 5 is a number, or any other text as a string (repeat for more)",
         short,
         long,
         value_name = "VALUE",
@@ -1917,7 +1930,7 @@ pub(super) struct ExecuteClientLuauArgs {
     )]
     pub(super) timeout: Option<f64>,
     #[arg(
-        help = "A value the code reads from `...`: JSON, or any other text as a string (repeat for more)",
+        help = "A value the code reads from `...`: JSON, so 5 is a number, or any other text as a string (repeat for more)",
         short,
         long,
         value_name = "VALUE",
@@ -2866,7 +2879,7 @@ pub(super) struct TestPlayArgs {
         num_args = 0..,
         value_name = "PATH",
         conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
-        help = "Run test scripts without Studio, as CI does: these files or folders, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), read the project's instances and wait in no time; what a running game makes needs Studio"
+        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read its instances and wait in no time; scripts asked for by name also tell what they print and return. What a running game makes needs Studio"
     )]
     pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]

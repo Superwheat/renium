@@ -5,18 +5,18 @@ These commands read and write the project files, not Studio: instances live in `
 ## Name a target
 
 - A target is `SERVICE PATH`, `SERVICE.PATH`, a file, or only a name or the end of a path (`Shop.Buy`), with dots or slashes and in any letter case. Of several that match, a read takes the one nearest its service; an edit refuses and lists them.
-- `Border[4]` is the fourth sibling of that name. Dots and slashes inside a name are written as they are (`Map.Meshes/Tyre.001`).
+- `Border[4]` is the fourth sibling of that name. Dots, slashes and spaces inside a name are written as they are, in quotes for the shell (`Map.Meshes/Tyre.001`, `"Workspace.Mr. Smith.Head"`).
 - A service without a path is the service itself. `-i ID` picks an instance by the ID that `--output-mode json` prints.
 - `tr`, `in`, `bs`, `br` and `mv` take several targets, also in several services.
 - Files that Git, an editor or another tool made, renamed or deleted count at once.
 
-## Find instances
+## Find, list and count instances
 
 ```powershell
 rbx f 'is:BasePart Size.Y>50'                      # in every service
 rbx f Workspace Door                               # names with Door in one service, or A,B
-rbx f Workspace.Map --where is:Light -F Brightness # below a path, with values
-rbx f Workspace --count-by Material,Parent.Name    # how many of each
+rbx f Workspace.Map --where is:Light -F Brightness # all lights below a path, with values
+rbx f Workspace --count-by Material,Parent.Name    # how many parts of each material
 ```
 
 The same query language serves `f`, `q`, `bb` and every `--where`. Conditions side by side must all hold; `or`, `not` and parentheses combine them.
@@ -46,7 +46,7 @@ rbx ui StarterGui.Shop                             # a UI with every value that 
 ```
 
 - In a tree `+4` counts children not shown and `Crate[1-4]` or `Wall1-8` stands for alike siblings.
-- Numbers are rounded to three decimals. `--output-mode json` prints exact values and IDs.
+- Numbers are rounded to three decimals. `--output-mode json` prints exact values and IDs, with `-F path,props` also each path.
 - `tr` and `f` with `-F props` leave out values that a new instance has (not for `Lighting`), `in -F props` what the engine computes. Name the property (`-F props,CanCollide`, `-F MeshSize`) or add `-o full`.
 - `bg ... -S attribute` lists the attributes; `--partial` returns what exists and names the rest.
 - `ui` stops at 200 instances (`--limit N`, `--depth N`) and also reads `ReplicatedStorage.Card` or `Workspace.Board`.
@@ -110,7 +110,7 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 
 A script that holds text other than Luau goes to Studio with `rbx ps FILE --no-check`.
 
-## Change instances
+## Change instances: set properties, add, copy, move, rename, delete
 
 ```powershell
 rbx bs Workspace Lobby.Door Lobby.Gate -p CanCollide=false -p @Price=250 --push
