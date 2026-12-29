@@ -58,6 +58,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 
 **Live collaboration (`rbx collab`) and Wally**
 
+- **`rbx me` on a script open in Studio.** When a script open in a Studio tab had previously been given shorter text by code, replacing text with `rbx me` left the end of the older, longer text in place without an error (for example `print(1) a a` became `print(2) b b)`). Edits now update the open tab too, and Renium checks the resulting script text afterward.
 - **Deleting a participant's folder no longer empties everyone's.** Deleting or moving the project folder during `rbx collab` previously deleted all files for the host and other guests too; the session now pauses and says so.
 - **Work lost in `rbx collab`.** Fixed cases that kept only one version or applied both back to back silently: multiple saves while offline, two people creating a new file with the same name, one deleting a file while another edited it, and simultaneous saves.
 - **Large projects in `rbx collab`.** Projects over 16 MB no longer leave joining guests waiting forever, and relays no longer drop rooms over 2 MB when Cloudflare puts them away. Run `rbx collab relay deploy` once to update an existing relay; rooms and invites stay.
@@ -184,6 +185,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 
 - **Faster Windows installer.** `Install-Renium.cmd` downloads Renium in 1 s (was about 100 s on the same connection) by skipping Windows PowerShell's progress bar.
 - **Install without an editor or with a broken one.** Installers offer to skip the editor extension; editors that fail to start or are too old warn and continue instead of aborting installation; VSCodium is now detected on Windows too.
+- **`rbx upd apply` finding VSCodium on Windows.** When VSCodium was installed without `codium` on `PATH`, updates left its Renium extension on the old version. `rbx upd apply` now finds VSCodium on its own, matching the installer.
 - **Windows PATH entries preserved.** Keeps unexpanded entries like `%USERPROFILE%\tools` instead of expanding them.
 - **Uninstalling on Windows and with broken editors.** No longer rolls back on Windows when an editor lacks the Renium extension, and broken editors no longer block uninstall on any system.
 - **`rbx setup` before Studio has run.** On Linux, coding agents receive both MCP registration and Renium notes even before Studio runs or if one agent's notes file cannot be written; the plugin arrives on first `rbx so`, and `rbx setup --status` lists which agents know Renium. On macOS without Studio, setup installs the plugin and tells you to run it again once Studio is installed.
