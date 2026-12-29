@@ -5,6 +5,7 @@
 ### Improvements
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+- **The first pull or push takes half the time in small places.** With a background process that has just started, `rbx pl` and `rbx ps` take about 0.45 seconds on a Mac (was 0.9). Renium asks Studio for the values of all small services in one request. Before, it sent one for each of the 18 services.
 - **Pictures on a Mac without the Screen Recording permission.** `rbx sc` and the pictures of `rbx inp` take what Studio draws straight from Studio, as recordings do. They no longer need the permission, show every client of a test with several players, and have Roblox's own menu, chat and player list in them. A picture takes about a quarter of a second instead of 0.7 to 1.0.
 - **Shorter listings.** `rbx tr` and `rbx f` with `-F props` leave out every value that a new instance of the class has, so a row shows what somebody chose. Name a property (`-F props,CanCollide`) or add `-o full` to see it anyway. `Lighting` is still listed whole, and JSON output is unchanged.
 - **Shorter answers to edits.** An edit that Studio confirmed no longer repeats the values it wrote. A shortened list ends in `+12 more`, where it only said `"truncated":true` before, and a long batch names what went differently first.
