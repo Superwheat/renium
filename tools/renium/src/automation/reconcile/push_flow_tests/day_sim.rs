@@ -5920,6 +5920,76 @@ fn a_replacing_push_finds_the_scripts_of_a_lost_store_where_studio_moved_them() 
     Ok(())
 }
 
+/// Two scripts of one name, the first with an instance inside: once Studio
+/// takes that away, the second has the file the first had, in its other form.
+#[test]
+fn a_script_keeps_its_text_when_studio_takes_the_first_of_its_name_away() -> Result<()> {
+    let texts = ["return 'one'\n", "return 'two'\n"];
+    for (child, what) in [
+        (true, "move"),
+        (true, "rename"),
+        (true, "delete"),
+        (false, "move"),
+    ] {
+        for edited in [[false; 2], [true, false], [false, true], [true; 2]] {
+            for last in ["lon", "ps", "pl"] {
+                let fixture = day_fixture()?;
+                let mut all = vec![
+                    ("first", "Tool", "ModuleScript", "root"),
+                    ("second", "Tool", "ModuleScript", "root"),
+                    ("box", "Box", "Folder", "root"),
+                ];
+                all.extend(child.then_some(("level", "Level", "StringValue", "first")));
+                let mut day = day_of(&fixture, &all)?;
+                for (id, text) in ["first", "second"].into_iter().zip(texts) {
+                    let mut studio = day.studio.borrow_mut();
+                    studio.nodes.get_mut(id).unwrap().source = Some(text.into());
+                }
+                day.run("pl")?;
+                let mut kept = Vec::new();
+                for path in day.scripts()? {
+                    let path = day.root.join(path);
+                    let text = fs::read_to_string(&path)?;
+                    if edited[usize::from(text == texts[1])] {
+                        kept.push(format!("{text}-- edited\n"));
+                        fs::write(path, kept.last().unwrap())?;
+                    } else if text == texts[1] {
+                        kept.push(text);
+                    }
+                }
+                {
+                    let mut studio = day.studio.borrow_mut();
+                    let first = studio.nodes.get_mut("first").unwrap();
+                    match what {
+                        "move" => first.parent = Some("box".into()),
+                        "rename" => first.name = "Other".into(),
+                        _ => {
+                            studio.nodes.remove("first");
+                            studio.nodes.remove("level");
+                        }
+                    }
+                }
+                let answer = day.run(last);
+                let case = format!("{what}, child {child}, edited {edited:?}, {last}: {answer:?}");
+                let files = (day.scripts()?.iter())
+                    .map(|path| fs::read_to_string(day.root.join(path)))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                for text in kept {
+                    assert!(files.contains(&text), "{text:?} left the files, {case}");
+                }
+                let studio = day.studio.borrow();
+                for (id, text) in ["first", "second"].into_iter().zip(texts) {
+                    if let Some(node) = studio.nodes.get(id) {
+                        let source = node.source.as_deref().unwrap_or_default();
+                        assert!(source.starts_with(text), "{id} holds {source:?}, {case}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -5974,7 +6044,7 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 4] = [8600000457, 8600002152, 1540000567, 1540000163];
+    const FAILED: [u64; 5] = [8600000457, 8600002152, 1540000567, 1540000163, 1550000351];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
     });
