@@ -179,12 +179,28 @@ pub(crate) fn install_in(home: &Path, executable: &Path) -> Registration {
     })
 }
 
-pub(crate) fn remove_in(home: &Path) -> Registration {
-    apply(home, |text, kind| match kind {
+fn without(text: &str, kind: Kind) -> Result<Option<String>> {
+    match kind {
         Kind::Codex => toml_remove(text),
         Kind::McpServers => json_remove(text, "mcpServers"),
         Kind::OpenCode => json_remove(text, "mcp"),
-    })
+    }
+}
+
+pub(crate) fn remove_in(home: &Path) -> Registration {
+    apply(home, without)
+}
+
+/// Whether each agent that is installed knows the server.
+pub(crate) fn status() -> Value {
+    let files = home_directory().map(|home| target_files(&home));
+    let known = |path: &Path, kind| {
+        fs::read_to_string(path).is_ok_and(|text| matches!(without(&text, kind), Ok(Some(_))))
+    };
+    let files = files.into_iter().flatten();
+    files
+        .map(|(path, kind)| json!({ "path": path, "present": known(&path, kind) }))
+        .collect()
 }
 
 fn target_files(home: &Path) -> Vec<(PathBuf, Kind)> {
