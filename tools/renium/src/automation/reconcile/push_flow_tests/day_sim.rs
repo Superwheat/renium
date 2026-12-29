@@ -3958,6 +3958,71 @@ fn a_pull_takes_a_studio_edit_of_a_script_whose_file_has_its_other_form() -> Res
     Ok(())
 }
 
+#[test]
+fn a_folder_that_became_a_script_comes_back_with_its_store_gone_and_an_older_studio() -> Result<()>
+{
+    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
+    for kit in [false, true] {
+        for edited in [false, true] {
+            for again in [false, true] {
+                for last in ["lon editor", "lon studio", "ps"] {
+                    cases.push((kit, edited, again, last));
+                }
+            }
+        }
+    }
+    for case in cases {
+        let (kit, edited, again, last) = case;
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("part", "Part", "ModuleScript", "box"),
+            ],
+        )?;
+        day.save()?;
+        let [store, scripts] = day.scopes["ReplicatedStorage"].clone();
+        let folder = day.root.join(scripts).join("Box");
+        fs::write(folder.join("init.luau"), "return 'box'\n")?;
+        if edited {
+            fs::write(folder.join("Part.luau"), "return 'new'\n")?;
+        }
+        day.run("ps")?;
+        if kit {
+            let kit = Node {
+                name: "Kit".into(),
+                class: "StringValue".into(),
+                parent: Some("part".into()),
+                value: None,
+                attributes: BTreeMap::new(),
+                source: None,
+            };
+            day.studio.borrow_mut().nodes.insert("kit".into(), kit);
+        }
+        day.run("pl")?;
+        fs::remove_file(day.root.join(store))?;
+        day.reopen()?;
+        let mut answers = vec![day.run("pl")?];
+        if again {
+            day.reopen()?;
+        }
+        let failed = match last {
+            "lon editor" => day.start_deciding(ConflictSide::Editor).err(),
+            "lon studio" => day.start_deciding(ConflictSide::Studio).err(),
+            _ => day.run(last).map(|answer| answers.push(answer)).err(),
+        };
+        let files = day.scripts()?;
+        if failed.is_some() || files.len() != 2 {
+            wrong.push(format!("{case:?}: {files:?} {failed:?} {answers:?}"));
+        }
+    }
+    let all = wrong.len();
+    assert!(wrong.is_empty(), "{all}: {}", wrong.join("\n"));
+    Ok(())
+}
+
 /// As Git has it that goes back to where a script was new, without a sync yet.
 #[test]
 fn an_older_script_that_studio_renamed_since_stays_in_the_files() -> Result<()> {
@@ -5582,9 +5647,9 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
-    const FAILED: [u64; 8] = [
+    const FAILED: [u64; 9] = [
         1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976, 1054000995,
-        1054001033,
+        1054001033, 8800000509,
     ];
     run_seeds_and(6, &FAILED, |seed, log| {
         run_day(seed, [false, true, false, false], log).map_err(|error| told(&error))
