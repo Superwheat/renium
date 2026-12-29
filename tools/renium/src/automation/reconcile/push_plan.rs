@@ -243,11 +243,12 @@ fn append_described_changes(
     if described.is_empty() {
         return Ok(());
     }
+    let changed = plan.changed_paths.iter().cloned().collect();
     plan.add(described_changes(
         context,
         (stage, source),
         studio,
-        &described,
+        (&described, &changed),
     )?);
     plan.changed_paths.retain(|path| {
         !described.contains(path) || root.join(path).is_file() && !config::only_gives_values(path)
@@ -257,6 +258,32 @@ fn append_described_changes(
     plan.target_settings_ids.sort();
     plan.target_settings_ids.dedup();
     Ok(())
+}
+
+/// Those of `paths` that are empty folders which the project at `root` makes
+/// instances of and Studio has nothing of. No other file says so.
+pub(crate) fn new_empty_folders(
+    root: &Path,
+    paths: &HashSet<PathBuf>,
+    (files, studio): (&ProjectSnapshot, &ProjectSnapshot),
+) -> Result<Vec<PathBuf>> {
+    let is_new = |path: &&PathBuf| {
+        let mut held = files.entries.at_and_below(path).peekable();
+        held.peek().is_some()
+            && held.all(|(_, entry)| *entry == SnapshotEntry::Directory)
+            && studio.entries.at_and_below(path).next().is_none()
+    };
+    let mut folders = paths.iter().filter(is_new).cloned().collect::<Vec<_>>();
+    if folders.is_empty() {
+        return Ok(folders);
+    }
+    let loaded = config::load_project(None, Some(root))?;
+    let mapped = config::projection_source_owner_paths(&loaded);
+    folders.retain(|folder| {
+        let folder = loaded.root.join(folder);
+        mapped.iter().any(|source| folder.starts_with(source))
+    });
+    Ok(folders)
 }
 
 /// Removes the folders `studio` had scripts in that hold nothing in the stage
@@ -296,12 +323,12 @@ pub(super) fn described_paths<'a>(
     Ok(described)
 }
 
-/// The folders of the stage around new `described` files that `held` has
-/// nothing in, the ones below them left out.
-fn new_folders(
+/// The folders and scripts of the stage that are new since `held`, which has
+/// of the `changed` files what they were, the ones in a new folder left out.
+fn new_since(
     stage: &ExportProjectStage,
     held: &ProjectSnapshot,
-    (described, services): (&HashSet<PathBuf>, &[String]),
+    (changed, services): (&HashSet<PathBuf>, &[String]),
 ) -> BTreeSet<PathBuf> {
     let Some(loaded) = &stage.loaded else {
         return BTreeSet::new();
@@ -309,31 +336,58 @@ fn new_folders(
     let source = loaded.root.join(&loaded.project.source_root);
     let mut mapped = config::projection_source_owner_paths(loaded);
     mapped.extend(services.iter().map(|service| source.join(service)));
-    let is_new = |folder: &&Path| {
+    // One that holds a file which did not change was there before.
+    let is_new = |folder: &Path| {
         let path = loaded.root.join(folder);
+        let was_there = |file: &Path| {
+            let below = file.strip_prefix(&loaded.root);
+            !below.is_ok_and(|below| changed.contains(below))
+        };
         path.is_dir()
             && held.entries.at_and_below(folder).next().is_none()
             && !mapped.iter().any(|source| source.starts_with(&path))
+            && !(walkdir::WalkDir::new(&path).into_iter())
+                .any(|entry| entry.is_ok_and(|it| it.file_type().is_file() && was_there(it.path())))
     };
-    (described.iter())
-        .filter(|path| !held.entries.contains_key(*path))
-        .filter_map(|path| path.ancestors().skip(1).take_while(is_new).last())
-        .map(|folder| loaded.root.join(folder))
-        .collect()
+    let mut folders = HashMap::new();
+    let mut new = BTreeSet::new();
+    for path in changed {
+        if held.entries.contains_key(path) {
+            continue;
+        }
+        let above = path.ancestors().skip(1);
+        let above = above.take_while(|folder| {
+            *(folders.entry(folder.to_path_buf())).or_insert_with(|| is_new(folder))
+        });
+        let script = || {
+            let is_there = is_source_path(path) && loaded.root.join(path).is_file();
+            is_there.then_some(path.as_path())
+        };
+        new.extend(
+            above
+                .last()
+                .or_else(script)
+                .map(|new| loaded.root.join(new)),
+        );
+    }
+    new
 }
 
 /// The services as the last push sent them, where the stage has nothing else
-/// than that and `held` but the `described` files.
+/// than that and `held` but the `described` files and scripts.
 fn last_sent(
     stage: &ExportProjectStage,
     folders: (&Path, &Path),
     held: &ProjectSnapshot,
-    (described, services): (&HashSet<PathBuf>, &[String]),
+    (described, changed): (&HashSet<PathBuf>, &HashSet<PathBuf>),
+    services: &[String],
 ) -> Result<Option<HashMap<String, SettingsBytecode>>> {
     if !stage.lacked_by(held).is_empty() {
         return Ok(None);
     }
-    let before = (described.iter()).map(|path| match held.entries.get(path) {
+    let scripts = (changed.iter())
+        .filter(|path| is_source_path(path) && stage.project_root.join(path).is_file());
+    let before = (described.iter().chain(scripts)).map(|path| match held.entries.get(path) {
         Some(SnapshotEntry::File(bytes)) => Some((path.as_path(), Some(bytes.as_slice()))),
         Some(_) => None,
         None => Some((path.as_path(), None)),
@@ -345,12 +399,13 @@ fn last_sent(
 }
 
 /// The services as the files of the stage make them where the `described` ones
-/// are as in `held`, which they are for so long.
+/// are as in `held`, which they are for so long, and without its new scripts.
 fn services_as_held(
     stage: &ExportProjectStage,
     folders: (&Path, &Path),
     held: &ProjectSnapshot,
-    (described, services): (&HashSet<PathBuf>, &[String]),
+    (described, changed): (&HashSet<PathBuf>, &HashSet<PathBuf>),
+    services: &[String],
 ) -> Result<HashMap<String, SettingsBytecode>> {
     let root = folders.0;
     let paths = described.iter().cloned().collect::<Vec<_>>();
@@ -359,7 +414,8 @@ fn services_as_held(
     let absent = config::absent_folders(files.iter().map(PathBuf::as_path));
     apply_snapshot_paths(root, described, held)?;
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
-    let new = new_folders(stage, held, (described, services));
+    let changed = changed.union(described).cloned().collect();
+    let new = new_since(stage, held, (&changed, services));
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
     }
@@ -376,20 +432,20 @@ fn services_as_held(
 }
 
 /// What the `described` files of the stage change of the instances that the
-/// same files made in `held`.
+/// same files made in `held`, which has them and others that `changed` too.
 pub(super) fn described_changes(
     context: &BoundContext,
     (stage, source): (&ExportProjectStage, &Path),
     held: &ProjectSnapshot,
-    described: &HashSet<PathBuf>,
+    (described, changed): (&HashSet<PathBuf>, &HashSet<PathBuf>),
 ) -> Result<ReconcilePushPlan> {
     let root = &stage.project_root;
     let mut plan = ReconcilePushPlan::default();
     let services = services_for_snapshot_paths(context, described);
     let folders = (root.as_path(), Path::new(&context.root));
-    let mut held = match last_sent(stage, folders, held, (described, &services))? {
+    let mut held = match last_sent(stage, folders, held, (described, changed), &services)? {
         Some(documents) => documents,
-        None => services_as_held(stage, folders, held, (described, &services))?,
+        None => services_as_held(stage, folders, held, (described, changed), &services)?,
     };
     let mut given = config::services_to_send(folders, &services, &[])?;
     let source = root.join(source);
@@ -2053,16 +2109,17 @@ mod review_threshold_tests {
             let stage = ExportProjectStage::create(&root, source, &services)?;
             let before = Some(before).filter(|before| !before.is_empty());
             let held = with(before);
-            let plan = described_changes(&context, (&stage, source), &held, &described)?;
+            let files = (&described, &described);
+            let plan = described_changes(&context, (&stage, source), &held, files)?;
             // The same once the last push sent the files as they were.
             apply_snapshot_paths(&root, &described, &held)?;
             let _ = fs::remove_dir(root.join("src/shared/New"));
             let sent = ExportProjectStage::create(&root, source, &services)?;
             config::services_to_send((&sent.project_root, &root), &services, &[])?;
             let folders = (stage.project_root.as_path(), root.as_path());
-            let known = last_sent(&stage, folders, &held, (&described, &services))?;
+            let known = last_sent(&stage, folders, &held, files, &services)?;
             let left = known.with_context(|| format!("{path} composes its service again"))?;
-            let again = services_as_held(&stage, folders, &held, (&described, &services))?;
+            let again = services_as_held(&stage, folders, &held, files, &services)?;
             for service in &services {
                 let rows = |documents: &HashMap<String, SettingsBytecode>| {
                     (documents.get(service)).map(|it| format!("{:?}", it.instances))
@@ -2107,6 +2164,126 @@ mod review_threshold_tests {
             };
             created.add(plan);
             assert!(created.previous_paths.is_empty(), "{path}");
+        }
+        Ok(())
+    }
+
+    /// A folder without files is an instance where the project maps it alone.
+    #[test]
+    fn an_empty_folder_that_is_mapped_is_sent() -> Result<()> {
+        let root = crate::tests::support::temp_dir("mapped-empty-folders");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        for folder in ["box", "shared/Sub/Deep", "shared/Kit", "docs"] {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        fs::write(root.join("shared/Kit/A.luau"), "return 1")?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Box":{"$path":"box"},"Shared":{"$path":"shared"}}}}"#,
+        )?;
+        let paths = ["box", "shared", "docs"].map(PathBuf::from);
+        let files = capture_snapshot(&root, &paths)?;
+        let paths = files.entries.keys().cloned().collect::<HashSet<_>>();
+        let new = |studio: &ProjectSnapshot| -> Result<Vec<PathBuf>> {
+            let mut new = new_empty_folders(&root, &paths, (&files, studio))?;
+            new.sort();
+            Ok(new)
+        };
+        let sent = ["box", "shared/Sub", "shared/Sub/Deep"].map(PathBuf::from);
+        assert_eq!(new(&ProjectSnapshot::default())?, sent);
+        assert!(new(&files)?.is_empty());
+        Ok(())
+    }
+
+    /// What a push of new files says of the instances around them, each row
+    /// with the files, and with those that this makes and that were there.
+    #[test]
+    fn new_files_make_their_instances_alone() -> Result<()> {
+        let meta = r#"{"properties":{"RunContext":"Client"},"attributes":{"A":1}}"#;
+        let rows: [(&[(&str, &str)], &[&str], &[&str]); 4] = [
+            (
+                &[("Fresh.server.luau", "--1"), ("Fresh.meta.json", meta)],
+                &["Fresh"],
+                &[],
+            ),
+            (&[("Kit/Data.json", "[1]")], &["Data"], &["Kit", "Sub"]),
+            (
+                &[
+                    ("Kit/Fresh.luau", "return 1"),
+                    ("Kit/Fresh.meta.json", meta),
+                ],
+                &["Fresh"],
+                &["Kit", "Sub"],
+            ),
+            (
+                &[("New/A.luau", "return 1"), ("New/Deep/Data.json", "[1]")],
+                &["New", "A", "Deep", "Data"],
+                &["Kit"],
+            ),
+        ];
+        for (files, made, there) in rows {
+            let root = crate::tests::support::temp_dir("new-files-described");
+            let _cleanup = crate::system::files::OnDrop::new(|| {
+                let _ = fs::remove_dir_all(&root);
+            });
+            let put = |path: &str, text: &str| -> Result<()> {
+                let path = root.join("src/shared").join(path);
+                fs::create_dir_all(path.parent().context("A file has a folder")?)?;
+                Ok(fs::write(path, text)?)
+            };
+            fs::create_dir_all(config::remembered_files(&root))?;
+            put("Kit/init.luau", "return 1")?;
+            put("Kit/Sub.luau", "return 1")?;
+            fs::write(
+                root.join("default.project.json"),
+                r#"{"name":"x","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+            )?;
+            let context = context(&root);
+            let services = vec!["ReplicatedStorage".to_string()];
+            let source = Path::new("src");
+            for sent_before in [false, true] {
+                if sent_before {
+                    for (path, _) in files {
+                        fs::remove_file(root.join("src/shared").join(path))?;
+                    }
+                    let _ = fs::remove_dir_all(root.join("src/shared/New"));
+                    let sent = ExportProjectStage::create(&root, source, &services)?;
+                    config::services_to_send((&sent.project_root, &root), &services, &[])?;
+                }
+                files.iter().try_for_each(|(path, text)| put(path, text))?;
+                let changed = files
+                    .iter()
+                    .map(|(path, _)| Path::new("src/shared").join(path));
+                let changed = changed.collect::<HashSet<_>>();
+                let described = described_paths(&root, &changed)?;
+                let stage = ExportProjectStage::create(&root, source, &services)?;
+                let held = ProjectSnapshot::default();
+                let folders = (stage.project_root.as_path(), root.as_path());
+                let known = last_sent(&stage, folders, &held, (&described, &changed), &services)?;
+                assert!(known.is_some() || !sent_before, "{made:?}");
+                let files = (&described, &changed);
+                let plan = described_changes(&context, (&stage, source), &held, files)?;
+                let rows = config::services_to_send(folders, &services, &[])?;
+                let rows = &rows["ReplicatedStorage"].instances;
+                let is_made = |name: &str| {
+                    let row = rows.iter().find(|row| row.name == name);
+                    row.map(|row| plan.recreates("ReplicatedStorage", &row.settings_id))
+                };
+                for name in made {
+                    assert_eq!(is_made(name), Some(true), "{name}, {sent_before}");
+                }
+                let before = plan.previous_paths.values();
+                let mut before = before.filter_map(|place| place.path_segments.last());
+                assert!(
+                    !before.any(|name| made.contains(&name.as_str())),
+                    "{made:?}"
+                );
+                for name in there {
+                    assert_eq!(is_made(name), Some(false), "{name}, {sent_before}");
+                }
+            }
         }
         Ok(())
     }

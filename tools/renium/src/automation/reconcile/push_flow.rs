@@ -3072,6 +3072,8 @@ fn push_compared_project(
         &mut prepared_settings,
         bulk_patches,
     )?;
+    let folders = new_empty_folders(root, &differences, (&project, &studio))?;
+    plan.changed_paths.extend(folders);
     extend_replaced_service_references(
         (&project, &studio),
         &mut prepared_settings,
@@ -4277,8 +4279,8 @@ fn dropped_since_last_sync(
     let source = project_relative_source_root(root, &args.project.src_root)?;
     let services = services_for_snapshot_paths(context, &described);
     let stage = ExportProjectStage::create_to_send(root, &source, &services)?;
-    let changes =
-        super::push_plan::described_changes(context, (&stage, &source), &held, &described)?;
+    let files = (&described, &HashSet::new());
+    let changes = super::push_plan::described_changes(context, (&stage, &source), &held, files)?;
     Ok(Some(ReconcilePushPlan {
         instance_deletes: changes.instance_deletes,
         property_removals: changes.property_removals,

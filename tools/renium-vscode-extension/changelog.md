@@ -19,9 +19,13 @@
 - **Projects from other people.** When a project that is new on your computer maps, links, or caches a hidden or system folder, or all of `Documents`, Renium asks you to allow it once: `rbx cfg set trustedProjects PATH`. Folders beside the project, such as `"$path": "../shared"`, workflows, and projects you already had work as before.
 - **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 - **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
+- **Quicker edits in Rojo projects.** With Live Sync or `rbx serve`, changes to values in `default.project.json`, `.model.json` and `.meta.json` files reach Studio sooner, as do new scripts and edits that alternate between scripts.
 
 ### Bug fixes
 
+- **A new script with its `.meta.json`.** In Rojo projects, saving both at once, as a branch switch does, stopped Live Sync and `rbx serve` with `Could not identify the previous instance`. Now both arrive together. The same goes for a data file or model that is new in a folder with other files.
+- **Empty folders in Rojo projects.** A mapped folder without files, or a new empty folder in a mapped one, now appears in Studio at once. It only came with the next change to its service.
+- **What holds up `rbx serve`.** When something in the project keeps it from syncing, such as two files for one instance, `rbx serve` says so and names your files. It used to say `Waiting for Studio` and name copies in Renium's own folder.
 - **A project file that is just being saved.** When `rbx serve` or Live Sync read a project file while the editor was still writing it, syncing paused for about 2.6 seconds, now and then. It now waits the few milliseconds the save takes. If the file really cannot be read, `rbx serve` says so and names the mistake; before, it said `Waiting for Studio`.
 - **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.

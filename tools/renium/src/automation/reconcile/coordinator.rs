@@ -2911,6 +2911,8 @@ impl Coordinator {
             &mut prepared_settings,
             (!promoted_services.is_empty(), &kept),
         )?;
+        let folders = new_empty_folders(root, &in_rows, (&current, &previous))?;
+        plan.changed_paths.extend(folders);
         plan.unread.retain(|path| root.join(path).is_file());
         if !plan.unread.is_empty() {
             let unread = baseline_scopes(context, &plan.unread)?;
