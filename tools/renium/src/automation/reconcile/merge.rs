@@ -581,7 +581,12 @@ fn merge_each_path(
             conflicts,
             &mut changes,
         )?;
-        reference_settlement::refer_to_where_it_stands(&mut merged, otherwise, &mut changes)
+        reference_settlement::refer_to_where_it_stands(
+            &editor.entries,
+            &mut merged,
+            otherwise,
+            &mut changes,
+        )
     })?;
     keep_directories_implied_by_files(&mut merged, sides, &mut changes);
     pass("merge: script paths settled", || {
@@ -1889,12 +1894,24 @@ pub(crate) fn merge_settings_entry(
         });
         pass("store merge: equivalent values aligned", || {
             otherwise = named_otherwise(&editor_doc, &[&base_doc, &studio_doc]);
-            follow_moved_targets(&mut base_doc, [&mut editor_doc, &mut studio_doc]);
+            let there = sides.aligned.unwrap_or(sides.studio);
+            let (mut files_trees, mut studio_trees) = (HashMap::new(), HashMap::new());
+            let standing_at = reference_settlement::standing_at;
+            follow_moved_targets(
+                &mut base_doc,
+                [&mut editor_doc, &mut studio_doc],
+                |[files, studio]| {
+                    let files = standing_at(files, &sides.editor.entries, &mut files_trees)?;
+                    let studio = standing_at(studio, &there.entries, &mut studio_trees)?;
+                    Ok(files.is_some() && files == studio)
+                },
+            )?;
             super::silence::say_what_studio_held(&mut base_doc, [&editor_doc, &studio_doc]);
             align_equivalent_values(&base_doc, &mut editor_doc);
             align_equivalent_values(&base_doc, &mut studio_doc);
             align_equivalent_values(&editor_doc, &mut studio_doc);
-        });
+            Ok::<_, anyhow::Error>(())
+        })?;
         pass("store merge: package links", || {
             protect_package_links(
                 path,

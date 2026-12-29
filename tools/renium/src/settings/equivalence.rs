@@ -10841,11 +10841,13 @@ pub(crate) fn named_otherwise(
 
 /// Has the last sync name the target of a reference by the path of the side
 /// that moved the target since, the files' before Studio's, and with it each
-/// side that still names the target as the last sync did.
+/// side that still names the target as the last sync did, or whose reference
+/// leads `to_one` target with the files' though both moved it.
 pub(crate) fn follow_moved_targets(
     synced: &mut SettingsBytecode,
     sides: [&mut SettingsBytecode; 2],
-) {
+    mut to_one: impl FnMut([&Value; 2]) -> Result<bool>,
+) -> Result<()> {
     let mut moves = Vec::new();
     {
         let rows = sides.each_ref().map(|side| {
@@ -10860,14 +10862,27 @@ pub(crate) fn follow_moved_targets(
                 let Some(synced) = reference_path(value) else {
                     continue;
                 };
-                let same = [0, 1].map(|side| {
+                let held = [0, 1].map(|side| {
                     let held = &sides[side].instances[*rows[side]?].properties;
-                    held.get(name).filter(|held| {
-                        reconciliation_store_values_equal(service, value, held, false)
-                    })
+                    held.get(name)
                 });
-                let is_moved =
-                    |held: &&&Value| reference_path(held).is_some_and(|path| path != synced);
+                let moved_there =
+                    |held: &Value| reference_path(held).is_some_and(|path| path != synced);
+                let same = match held {
+                    [Some(files), Some(studio)]
+                        if moved_there(files)
+                            && moved_there(studio)
+                            && to_one([files, studio])? =>
+                    {
+                        held
+                    }
+                    _ => held.map(|held| {
+                        held.filter(|held| {
+                            reconciliation_store_values_equal(service, value, held, false)
+                        })
+                    }),
+                };
+                let is_moved = |held: &&&Value| moved_there(held);
                 if let Some(moved) = same.iter().flatten().find(is_moved) {
                     let sides = [0, 1].map(|side| same[side].and(rows[side].copied()));
                     moves.push((row, sides, name.clone(), (*moved).clone()));
@@ -10884,6 +10899,7 @@ pub(crate) fn follow_moved_targets(
         }
         synced.instances[row].properties.insert(name, moved);
     }
+    Ok(())
 }
 
 /// `align_equivalent_values` of one instance of a store of `service`.

@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
 use super::probes::NativeOperation;
 use super::windows::{
@@ -74,6 +75,11 @@ fn serve(library: &str) -> Result<()> {
         let [input, output] = streams.map(|stream| File::from_raw_handle(stream));
         (input, Mutex::new(output))
     };
+    // Wine sets up its window classes at a process's first window call and
+    // loads a library for it. When that call comes from one thread while
+    // another loads the launch guard, whose own libraries ask for the classes,
+    // the two wait for each other for ever: so it comes before all others.
+    let classes = thread::spawn(|| unsafe { GetDesktopWindow() } as usize);
     let studio = studio_with(library).and_then(|pid| end_with(pid).map(|()| pid));
     let greeting = studio.as_ref().map(|_| ()).map_err(Problem::from);
     wire::send(
@@ -82,6 +88,7 @@ fn serve(library: &str) -> Result<()> {
         &[&wire::encode(&greeting)?],
     )?;
     let Ok(pid) = studio else { return Ok(()) };
+    let _ = classes.join();
     crate::studio::input::watch_studio_windows();
     crate::daemon::release_freed_memory_when_idle();
     crate::start_worker_threads();

@@ -336,7 +336,13 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
             let since = [&params["scopeFrom"], verify].into_iter().find_map(version);
             let since = since.and_then(|version| tracker.studio.get(version - 1));
             return match since {
-                Some(since) => json!({"services": since.services_unlike(now), "touched": {}}),
+                Some(since) => {
+                    let services = since.services_unlike(now);
+                    let values_only = (services.iter())
+                        .map(|service| (*service, since.places_as(now, service)))
+                        .collect::<BTreeMap<_, _>>();
+                    json!({"services": services, "touched": {}, "valuesOnly": values_only})
+                }
                 None => json!({"unknown": "no such proof"}),
             };
         }

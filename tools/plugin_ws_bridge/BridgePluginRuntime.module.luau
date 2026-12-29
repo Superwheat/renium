@@ -533,6 +533,7 @@ function BridgePluginRuntime.start(context)
 	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		changedAt = Config.studioChanges.changedAt,
+		undoStep = Config.studioChanges.undoStep,
 		networkSimulation = networkSimulation,
 		renderQuality = renderQuality,
 		watchDrawing = watchDrawing,
