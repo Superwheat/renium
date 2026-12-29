@@ -24,6 +24,7 @@
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
 - **Open Cloud calls wait out Roblox's rate limits.** A call that comes too early waits as long as Roblox says and then goes on, where it used to give up after 15 seconds. Refusals give Roblox's own sentence.
 - **`rbx docs` knows more jobs.** `rbx docs ban a player`, `restart servers` or `make a game pass` now names the `rbx oc` command that does it. Before, it only showed Roblox's instructions for its website. It also knows more everyday questions, such as `undo my last push` or `simulate slow internet`.
+- **Every command and option says what it does.** `--help` had empty lines at about 80 of them, among others `rbx cfg`, `rbx dm`, `rbx upd` and `rbx oc request`. `rbx oc batch --help` shows the JSON that it takes, which stood nowhere.
 - **Data files as instances, explained.** The configuration guide shows how prices in a JSON file or texts in a CSV file become instances of the game (`adapters`), and `rbx ad --help` says what each of its commands does.
 
 ### Bug fixes
@@ -33,6 +34,7 @@
 - **Damaged files after a power cut.** A command that cannot read a store in `instances/` names the damaged file and how to get it back. A damaged note of Renium's own no longer stops `rbx pi` and `rbx bep`.
 - **A background process that ends while it starts.** The command says so after a second instead of waiting 12 seconds and advising to stop a process that is not there.
 - **Uploads under the Studio login while a test runs.** `rbx iu --login` failed with "Live DataModel reference is unavailable" when Studio had a test open, and the next try was refused because the file "may exist". It now works during a test, and an upload that never left the computer can simply be repeated.
+- **A save put in with `--seed`** is in what `saved(me)` returns from the start. Until the game had read it, the answer was that there is no such key.
 - **Public Roblox addresses need no key.** `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`, which our own guide shows, was refused without a key and because of the `?`.
 - **Downloads of a place that break off.** `rbx oc fetch` tries again when Roblox's file server is busy, leaves no half file behind, and no longer prints the signed address or blames the key.
 - **Saved data in a test with `--saves copy` on a busy computer.** The first save could hang or fail when Studio did not say in time what the save replaced. Renium now waits 5 seconds for that and keeps the save.

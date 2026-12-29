@@ -38,10 +38,16 @@ impl PluginArgs {
 #[derive(Subcommand)]
 enum PluginCommand {
     /// Create a standalone Rust starter, with its SDK included. Does not build it.
-    New { name: String, path: Option<PathBuf> },
+    New {
+        /// Name of the plugin, which its commands go by.
+        name: String,
+        /// Folder to create (default: the name, here).
+        path: Option<PathBuf>,
+    },
     /// Register a trusted local plugin. Never builds or runs it during installation.
     /// Without PATH, install Renium's own plugin in Studio.
     Install {
+        /// Folder of the plugin.
         path: Option<PathBuf>,
         /// Allow edits/rebuilds without reinstalling. Only use for code you develop.
         #[arg(long, requires = "path")]
@@ -52,13 +58,23 @@ enum PluginCommand {
     /// List installed plugins without running them.
     List,
     /// Show commands, permissions and agent guidance without running plugin code.
-    Info { name: String },
+    Info {
+        /// Installed plugin.
+        name: String,
+    },
     /// Validate source metadata without requiring an executable.
-    Check { path: PathBuf },
+    Check {
+        /// Folder of the plugin.
+        path: PathBuf,
+    },
     /// Export the selected project's complete projection into a new isolated project.
-    Snapshot { destination: PathBuf },
+    Snapshot {
+        /// Folder for the new project.
+        destination: PathBuf,
+    },
     /// Inspect process liveness without depending on a Studio bridge connection.
     Process {
+        /// Process id.
         pid: std::num::NonZeroU32,
         /// Terminate this Studio process, which must have started at --started-unix
         #[arg(long, requires = "started_unix")]
@@ -70,7 +86,10 @@ enum PluginCommand {
     /// Verify that the active daemon can enforce plugin resource ownership.
     RuntimeCheck,
     /// Unregister a plugin; preserve its source, state and resource leases.
-    Remove { name: String },
+    Remove {
+        /// Installed plugin.
+        name: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]

@@ -337,9 +337,13 @@ pub struct DaemonArgs {
 
 #[derive(Subcommand)]
 pub enum DaemonCommand {
+    /// List the daemons of this computer.
     List,
+    /// Show one daemon and what it is doing.
     Status(DaemonTargetArgs),
+    /// End a daemon; the next command that needs one starts it again.
     Stop(DaemonTargetArgs),
+    /// Remove the notes of daemons that no longer run.
     Clean,
 }
 
@@ -347,9 +351,9 @@ pub enum DaemonCommand {
 pub struct DaemonTargetArgs {
     #[arg(help = "Daemon name (default: the --daemon NAME in effect, else default)")]
     pub name: Option<String>,
-    #[arg(long)]
+    #[arg(help = "Every daemon", long)]
     pub all: bool,
-    #[arg(long)]
+    #[arg(help = "With stop: end it without asking what it is doing", long)]
     pub force: bool,
 }
 
@@ -4721,6 +4725,10 @@ mod tests {
             ("work with a friend on one project", "rbx collab: ", ""),
             ("move the character", "rbx go: ", "Roblox: "),
             ("find where a function is used", "rbx sg: ", ""),
+            ("publish the game", "rbx publish: ", "## Publish from"),
+            ("run code on the server", "rbx l: ", ""),
+            ("turn off automatic updates", "rbx upd auto: ", ""),
+            ("read a datastore in the test", "rbx play --saves: ", ""),
             // What `rbx oc` does with the published game.
             ("download a game", "rbx oc fetch: ", "rbx docs "),
             ("ban a player", "rbx oc restriction ban: ", "## Bans"),
@@ -4798,6 +4806,7 @@ mod tests {
             "point light",
             "award a badge",
             "kick a player",
+            "a private server",
         ] {
             let text = docs(topic);
             if text != format!("Roblox: {topic}") {
