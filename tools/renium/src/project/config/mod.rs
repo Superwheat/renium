@@ -54,8 +54,9 @@ pub(crate) use adapter_format::{
 use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
-    DescribedFiles, ProjectParts, is_described_json, note_some_services, only_gives_values,
-    project_part, remembered_files, services_given_values, syncs_parts, write_project_parts,
+    DescribedFiles, ProjectParts, is_described_json, note_project_file, note_some_services,
+    only_gives_values, project_part, remembered_files, services_given_values, syncs_parts,
+    write_project_parts,
 };
 pub(crate) use write_back::{
     Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,
@@ -4010,7 +4011,8 @@ pub(crate) fn rojo_project_named(directory: &Path, file: &Path) -> Result<PathBu
 /// only one there is.
 pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
     let directory = absolute_path(directory);
-    if let Some(default) = default_project_in(&directory) {
+    let noted = parts::noted_project_file(&directory);
+    if let Some(default) = noted.or_else(|| default_project_in(&directory)) {
         return Ok(Some(default));
     }
     let mut projects = rojo_project_files(&directory)?;

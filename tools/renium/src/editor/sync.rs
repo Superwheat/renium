@@ -11928,6 +11928,80 @@ pub(crate) mod sync_tests {
     }
 
     #[test]
+    fn a_script_beside_a_library_in_the_projects_own_folder_is_pushed() -> Result<()> {
+        use crate::cli::ProjectSourceArgs;
+        use crate::snapshot::export::ExportProjectStage;
+        use crate::system::files::OnDrop;
+
+        for (beside, script) in [
+            ("", "Trove.lua"),
+            ("", "Trove.luau"),
+            (r#","Window":{"$path":"default.project.json"}"#, "Trove.lua"),
+            (
+                r#","Window":{"$path":"default.project.json"}"#,
+                "Trove.luau",
+            ),
+        ] {
+            let root = crate::tests::support::temp_dir("library-beside-a-script");
+            let _clean = OnDrop::new(|| {
+                let _ = fs::remove_dir_all(&root);
+            });
+            let put = |path: &str, text: &str| -> Result<()> {
+                let path = root.join(path);
+                fs::create_dir_all(path.parent().unwrap())?;
+                Ok(fs::write(path, text)?)
+            };
+            put(
+                "renium.project.jsonc",
+                r#"{"schemaVersion":1,"rojoProject":"demo.project.json"}"#,
+            )?;
+            put(
+                "default.project.json",
+                r#"{"name":"window","tree":{"$path":"src"}}"#,
+            )?;
+            put(
+                "demo.project.json",
+                &format!(
+                    r#"{{"name":"window","tree":{{"$className":"DataModel","ReplicatedStorage":{{"$className":"ReplicatedStorage","Packages":{{"$path":"Packages"{beside}}}}}}}}}"#
+                ),
+            )?;
+            put("src/init.luau", "return 1\n")?;
+            put(&format!("Packages/{script}"), "return 1\n")?;
+            put(
+                "Packages/_Index/a_trove@1.0.0/trove/init.luau",
+                "return 1\n",
+            )?;
+            let loaded = config::load_project(None, Some(&root))?;
+            let source = PathBuf::from(&loaded.project.source_root);
+            let services = ["ReplicatedStorage".to_owned()];
+            let stage = ExportProjectStage::create(&root, &source, &services)?;
+            let edited = Path::new("Packages").join(script);
+            fs::write(stage.project_root.join(&edited), "return 2\n")?;
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: stage.project_root.clone(),
+                    src_root: stage.project_root.join(&source),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            args.changed_paths.push(edited);
+            args.link_project_root = Some(root.clone());
+            args.exact_target_ids = true;
+            args.targets_extend_paths = true;
+            let (changes, _) = collect_project_editor_changes(&args)?;
+            let sent = (changes.source_changes.iter())
+                .map(|change| change.path_segments.join("."))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                sent,
+                ["ReplicatedStorage.Packages.Trove"],
+                "{script} {beside}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_new_init_module_and_its_child_are_created_in_one_push() {
         for [init, child, class, name] in [
             ["init.luau", "Child.luau", "ModuleScript", "Child"],

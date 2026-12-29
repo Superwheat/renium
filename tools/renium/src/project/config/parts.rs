@@ -54,9 +54,32 @@ fn some_services(root: &Path) -> PathBuf {
 
 /// Notes that the copy of a project at `root` has only some of its services.
 pub(crate) fn note_some_services(root: &Path) -> Result<()> {
-    let note = some_services(root);
+    write_note(&some_services(root), "")
+}
+
+fn write_note(note: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(note.parent().context("The note has no folder")?)?;
-    fs::write(&note, []).with_context(|| format!("Failed to write {}", note.display()))
+    fs::write(note, text).with_context(|| format!("Failed to write {}", note.display()))
+}
+
+fn own_file(root: &Path) -> PathBuf {
+    root.join(".renium").join("project-file")
+}
+
+/// Notes that a copy of a project goes by `file`: a library that the project
+/// maps can lie beside it as the folder's default.project.json.
+pub(crate) fn note_project_file(file: &Path) -> Result<()> {
+    let root = file.parent().context("The project file has no folder")?;
+    let name = file.file_name().and_then(|name| name.to_str());
+    write_note(
+        &own_file(root),
+        name.context("The project file has no name")?,
+    )
+}
+
+pub(super) fn noted_project_file(root: &Path) -> Option<PathBuf> {
+    let name = fs::read_to_string(own_file(root)).ok()?;
+    Some(root.join(name)).filter(|file| file.is_file())
 }
 
 pub(super) fn has_some_services(root: &Path) -> bool {

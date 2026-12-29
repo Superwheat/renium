@@ -5657,6 +5657,9 @@ fn staged_project(
     let mut project = loaded.project.clone();
     project.rojo_project = None;
     write_bytes_if_changed(&staged, &serde_json::to_vec(&project)?)?;
+    if loaded.shares_with_rojo() {
+        config::note_project_file(&staged)?;
+    }
     // A copy of this copy syncs the same parts of it.
     if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {
         fs::create_dir_all(config::remembered_files(staged_root))?;
