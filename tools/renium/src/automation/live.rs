@@ -1325,13 +1325,13 @@ impl Manager {
 
     /// A session of this context that writes.
     #[cfg(test)]
-    pub(crate) fn fixture_writing(&self, context_id: u64, root: &Path) {
+    pub(crate) fn fixture_writing(&self, context_id: u64, root: &Path, runtime: Option<&str>) {
         let (key, session_id) = ("place".to_string(), 1);
         let control = Control::new(root.into(), true, false, PairMode::Reconcile, false);
         let session = Session {
             id: session_id,
             control: Arc::new(control),
-            runtime_id: None,
+            runtime_id: runtime.map(str::to_string),
         };
         self.sessions.lock_recover().insert(key.clone(), session);
         let alias = SessionAlias { key, session_id };
@@ -1389,6 +1389,11 @@ impl Manager {
             }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn runs(&self, context: &BoundContext) -> bool {
+        self.running(Path::new(&context.root), context.runtime_id.as_deref())
+            .is_some()
     }
 
     pub(crate) fn attach(&self, context: &BoundContext) -> Result<bool> {
@@ -1500,6 +1505,13 @@ impl Manager {
             }
             drop(sessions);
             control.stop_and_wait();
+            if begun.is_some()
+                && let Some(runtime) = &context.runtime_id
+            {
+                // The comparison takes all that Studio changed until here.
+                let taken = json!({ "start": false, "reset": true });
+                super::reconcile::studio_change_state(&bridge, runtime, taken)?;
+            }
             sessions = self.sessions.lock_recover();
             if sessions.get(&setup.key).is_some_and(|current| {
                 current.id == session_id && Arc::ptr_eq(&current.control, &control)
