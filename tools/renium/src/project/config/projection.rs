@@ -562,9 +562,11 @@ fn without_unnamed_sources(loaded: &LoadedProject) -> Result<Cow<'_, LoadedProje
         return Ok(Cow::Borrowed(loaded));
     }
     let nodes = project_tree_nodes(&loaded.project.tree).into_iter();
-    let named = nodes
-        .filter_map(|(_, node)| Some(absolute_path(&loaded.root.join(node.path?))))
-        .collect::<HashSet<_>>();
+    let named = nodes.filter_map(|(_, node)| Some(absolute_path(&loaded.root.join(node.path?))));
+    let at_their_place = &loaded.project.at_their_place;
+    let there = at_their_place.iter();
+    let there = there.map(|target| target_fs_path(&folder, target));
+    let named = named.chain(there).collect::<HashSet<_>>();
     let mut is_unnamed = services.iter().any(|service| !named.contains(service));
     for entry in fs::read_dir(&folder)? {
         let path = entry?.path();
@@ -575,6 +577,26 @@ fn without_unnamed_sources(loaded: &LoadedProject) -> Result<Cow<'_, LoadedProje
         return Ok(Cow::Borrowed(loaded));
     }
     let mut alone = loaded.clone();
+    for target in at_their_place {
+        let source = target_fs_path(&loaded.project.source_root, target);
+        let Some((service, below)) = target.split_first() else {
+            continue;
+        };
+        let Some(node) = alone.project.tree.get_mut(service) else {
+            continue;
+        };
+        let Some((first, below)) = below.split_first() else {
+            node.path = Some(source);
+            continue;
+        };
+        let mut node = node.children.get_mut(first);
+        for name in below {
+            node = node.and_then(|node| node.get_mut(name));
+        }
+        if let Some(node) = node {
+            node["$path"] = json!(source);
+        }
+    }
     alone.project.source_root = PathBuf::from(super::SOURCES_APART);
     Ok(Cow::Owned(alone))
 }
@@ -1459,8 +1481,11 @@ pub(super) fn projection_input_roots(
         .map(|adapter| adapter.source.clone());
     for source in tree_sources.chain(mount_sources).chain(adapter_sources) {
         let path = loaded.root.join(source);
-        if path.is_file() && is_nested_project_path(&path) {
-            projection_input_roots(&load_nested_project(&path)?, roots, store_roots, visited)?;
+        if path.is_file() {
+            if is_nested_project_path(&path) {
+                projection_input_roots(&load_nested_project(&path)?, roots, store_roots, visited)?;
+            }
+            roots.extend(metadata_beside(loaded, &path));
         }
         roots.insert(path);
     }
@@ -1632,6 +1657,7 @@ fn stage_tree_node(
     node: &ProjectNode,
 ) -> Result<()> {
     let target_path = target_fs_path(stage, target);
+    let mut script = None;
     if let Some(source) = node.path.as_deref() {
         let source = loaded.root.join(source);
         if crate::project::storage::source_directory_exists(&source) {
@@ -1642,11 +1668,20 @@ fn stage_tree_node(
                 stage_nested_project_at_target(&nested, stage, target)?;
             } else {
                 copy_file_to_target(loaded, &source, &target_path)?;
+                let name = source.file_name().and_then(OsStr::to_str);
+                let naming = project_script_naming(&loaded.project);
+                script = name.and_then(|name| infer_source_script(name, &naming));
+                if let Some((class_name, _, run_context)) = &mut script {
+                    let made = (target, *class_name, *run_context);
+                    if stage_metadata_beside(loaded, stage, &source, made)? {
+                        *run_context = None;
+                    }
+                }
             }
         } else {
             bail!("Project tree source does not exist: {}", source.display());
         }
-    } else {
+    } else if !target_path.is_file() && !stage_script_without_text(stage, target, node)? {
         fs::create_dir_all(&target_path)?;
     }
     let container_class = if node.class_name.is_none() {
@@ -1669,11 +1704,20 @@ fn stage_tree_node(
         } else if target.len() == 1 {
             target[0].as_str()
         } else {
-            inferred_class = implied_stage_class(stage, target)?;
+            inferred_class = match &script {
+                Some((class_name, ..)) => (*class_name).to_string(),
+                None => implied_stage_class(stage, target)?,
+            };
             inferred_class.as_str()
         };
         let mut properties = normalize_property_map(Some(class_name), &node.properties)
             .with_context(|| format!("Invalid properties on '{}'", target.join(".")))?;
+        if let Some((script_class, _, Some(run_context))) = script
+            && script_class == class_name
+        {
+            let context = || crate::editor::paths::editor_run_context_value(run_context);
+            properties.entry("RunContext").or_insert_with(context);
+        }
         let attributes = normalize_property_map(None, &node.attributes)
             .with_context(|| format!("Invalid attributes on '{}'", target.join(".")))?;
         add_rojo_references(&mut properties, &attributes);
@@ -1712,6 +1756,33 @@ fn stage_tree_node(
         stage_tree_node(loaded, stage, &child_target, &child)?;
     }
     Ok(())
+}
+
+/// In a build, a script that the tree makes and no file gives a text has an
+/// empty one. Tells whether that is so.
+fn stage_script_without_text(stage: &Path, target: &[String], node: &ProjectNode) -> Result<bool> {
+    let ending = match node.class_name.as_deref() {
+        Some("Script") => ".server.luau",
+        Some("LocalScript") => ".client.luau",
+        Some("ModuleScript") => ".luau",
+        _ => return Ok(false),
+    };
+    let path = target_fs_path(stage, target);
+    if note_stage(|record| record.apart) != Some(true)
+        || path.exists()
+        || crate::editor::sync::is_lua_source_class(&implied_stage_class(stage, target)?)
+    {
+        return Ok(false);
+    }
+    let mut script = path.clone().into_os_string();
+    script.push(ending);
+    let script = PathBuf::from(script);
+    if let Some(parent) = script.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&script, "")?;
+    note_script_alone(&path, &script);
+    Ok(true)
 }
 
 pub(super) fn stage_mount(
@@ -1805,7 +1876,17 @@ fn stage_adapter_target(
             });
         });
     }
-    stage_adapter_format(loaded, stage, target, &source, format)
+    stage_adapter_format(loaded, stage, target, &source, format)?;
+    let class_name = match format {
+        AdapterFormat::ModelJson
+        | AdapterFormat::Rbxm
+        | AdapterFormat::Rbxmx
+        | AdapterFormat::NestedProject => return Ok(()),
+        AdapterFormat::Text => "StringValue",
+        AdapterFormat::Csv => "LocalizationTable",
+        _ => "ModuleScript",
+    };
+    stage_metadata_beside(loaded, stage, &source, (target, class_name, None)).map(drop)
 }
 
 fn stage_adapter_format(
@@ -2093,6 +2174,7 @@ pub(super) fn take_service_document(stage: &Path, service: &str) -> Result<Setti
     if let Some(document) = take_stage_document(&service_settings_path(&service_dir))? {
         return Ok(document);
     }
+    join_scripts_with_their_folders()?;
     let document = crate::rbx::model::source_rows_document(&service_dir, service)?;
     note_adopted(&document.instances);
     Ok(document)
@@ -2135,7 +2217,7 @@ fn ensure_stage_parent<'a>(stage: &Path, target: &'a [String]) -> Result<&'a [St
     let parent_class = if parent.len() == 1 {
         parent[0].clone()
     } else {
-        staged_directory_class(stage, parent)?
+        implied_stage_class(stage, parent)?
     };
     update_stage_instance(
         stage,
@@ -2198,10 +2280,30 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         let service = &mut document.instances[parent_index];
         service.properties.extend(properties);
         service.attributes.extend(attributes);
-        for instance in &mut document.instances[first + 1..] {
+        let (root_id, service_id) = (
+            document.instances[first].settings_id.clone(),
+            document.instances[parent_index].settings_id.clone(),
+        );
+        // The paths of the model go through its root. The ids do without.
+        let by_id = |reference: &mut Map<String, Value>| {
+            let Some(id) = reference.get_mut("settingsId") else {
+                return;
+            };
+            if id.as_str() == Some(&root_id) {
+                *id = Value::String(service_id.clone());
+            }
+            for name in ["pathSegments", "pathOrdinals", "instanceIndex"] {
+                reference.remove(name);
+            }
+        };
+        for (index, instance) in document.instances.iter_mut().enumerate() {
+            if index != parent_index && index <= first {
+                continue;
+            }
             if instance.parent_index == Some(first) {
                 instance.parent_index = Some(parent_index);
             }
+            crate::settings::bytecode::visit_reference_objects_mut(&mut instance.properties, by_id);
         }
         crate::settings::instance::remove_instances_at_indices(&mut document, &[first], true)?;
     } else if several {
@@ -3979,7 +4081,11 @@ fn apply_metadata_sidecar(
     source: &Path,
     staged_path: &Path,
 ) -> Result<()> {
-    let metadata = read_metadata_sidecar(source)?;
+    let mut metadata = read_metadata_sidecar(source)?;
+    // Rojo lets such a file tell the class of a folder alone.
+    if note_stage(|record| record.apart) == Some(true) && !names_its_folder(source) {
+        metadata.class_name = None;
+    }
     if metadata.schema_version.is_some_and(|version| version != 1) {
         bail!(
             "{} uses unsupported metadata schema version {}",
@@ -4007,6 +4113,43 @@ fn apply_metadata_sidecar(
         }
         stage_metadata_of(stage, source, target, &metadata)
     })
+}
+
+/// The metadata file that Rojo reads beside a file which a project maps by
+/// itself.
+fn metadata_beside(loaded: &LoadedProject, source: &Path) -> Option<PathBuf> {
+    if !loaded.shares_with_rojo() {
+        return None;
+    }
+    let name = source.file_name()?.to_str()?;
+    let stem = match infer_source_script(name, &project_script_naming(&loaded.project)) {
+        Some((_, stem, _)) => stem?,
+        None => source.file_stem()?.to_str()?.to_string(),
+    };
+    Some(source.with_file_name(format!("{stem}.meta.json")))
+}
+
+/// `class_name` is what the file makes, and `run_context` where its name has
+/// it run. Says whether there is such a file.
+fn stage_metadata_beside(
+    loaded: &LoadedProject,
+    stage: &Path,
+    source: &Path,
+    (target, class_name, run_context): (&[String], &str, Option<&str>),
+) -> Result<bool> {
+    let Some(file) = metadata_beside(loaded, source).filter(|file| file.is_file()) else {
+        return Ok(false);
+    };
+    let mut metadata = read_metadata_sidecar(&file)?;
+    metadata.class_name = None;
+    let named = run_context.map(|name| {
+        let context = crate::editor::paths::editor_run_context_value(name);
+        ("RunContext".to_string(), context)
+    });
+    let (named, none) = (Map::from_iter(named), Map::new());
+    update_stage_instance(stage, target, class_name, None, &named, &none, None)?;
+    stage_metadata_of(stage, &file, target, &metadata)?;
+    Ok(true)
 }
 
 fn stage_metadata_of(

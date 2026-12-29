@@ -25,10 +25,13 @@
 - **Rojo projects come out of `rbx build` and `rbx sourcemap` as Rojo makes them.** Compared on 1757 project files of 959 public repositories:
   - Two files of one name, such as `Shop.lua` beside `Shop.client.lua` or `Shop.lua` beside a folder `Shop`, are an instance each. One of them was lost, or the build refused them.
   - A script whose project or `.meta.json` gives it a `RunContext` runs there. The value was lost.
-  - Names with a dot in the tree, such as `"Shop.story"`, get their script. It was left out silently.
-  - The tree can give a service a model file as its `$path`, tags as a property, and more instances below a library or a script.
+  - Names with a dot in the tree, such as `"Shop.story"`, get their script. It was left out silently, and so was a script that the tree makes by `$className` alone.
+  - An instance in a `.model.json` whose name stands in its `properties` has that name.
+  - The tree can give a service a model file as its `$path`, tags as a property, and more instances below a library, a script or a text.
+  - A `.meta.json` beside a file that the tree maps by itself is read. Before, only those in mapped folders were.
+  - Paths in the sourcemap have no `./` in the middle.
   - Fields that Rojo passes over in `.meta.json`, `.model.json` and `syncRules` no longer stop the build, and folders in `src` that the tree does not name stay out of it.
-- **`rbx syncback` leaves the project file alone where nothing changed.** From a place that Rojo had written as `.rbxlx`, it took the `Position` of parts out of `default.project.json`, and it wrote colors given as `[64, 64, 74]` in a form that Rojo cannot read.
+- **`rbx syncback` leaves the project file alone where nothing changed.** From a place that Rojo had written as `.rbxlx`, it took the `Position` of parts out of `default.project.json`, and it wrote colors given as `[64, 64, 74]` in a form that Rojo cannot read. New instances below a node with `$ignoreUnknownInstances` are now written too, as Rojo does; they were left out without a word.
 - **`rbx fmt-project` formats Rojo's project files exactly as `rojo fmt-project` does**, with the fields in the same order.
 
 ## 0.7.9 - 2026-12-29

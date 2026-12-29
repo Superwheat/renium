@@ -1915,6 +1915,20 @@ fn a_build_takes_what_the_rojo_tree_names_and_no_more() {
     let (lines, mapped) = built_place("rojo-unnamed", tree, &files);
     assert_eq!(lines, ["Folder A", "ModuleScript A/In: in"]);
     assert_eq!(mapped, ["src/ReplicatedStorage/lib/In.luau"]);
+    let tree = r#"{"$className": "DataModel",
+        "ReplicatedStorage": {"$path": "src/ReplicatedStorage"},
+        "StarterPlayer": {"StarterPlayerScripts": {"$path": "src/StarterPlayer/StarterPlayerScripts"}}}"#;
+    let files = [
+        ("src/ReplicatedStorage/In.luau", "in"),
+        (
+            "src/StarterPlayer/StarterPlayerScripts/Run.client.luau",
+            "run",
+        ),
+        ("src/ServerStorage/Out.luau", "out"),
+    ];
+    let (lines, mapped) = built_place("rojo-named", tree, &files);
+    assert_eq!(lines, ["ModuleScript In: in"]);
+    assert_eq!(mapped, [files[0].0, files[1].0]);
     let (lines, mapped) = built_place("rojo-empty", r#"{"$className": "DataModel"}"#, &[]);
     assert_eq!((lines.len(), mapped.len()), (0, 0));
 }
@@ -1943,18 +1957,71 @@ fn a_rojo_tree_names_instances_with_dots_in_their_names() {
 }
 
 #[test]
+fn a_script_of_the_tree_takes_what_its_node_says() {
+    let tree = r#"{"$className": "DataModel", "ReplicatedStorage": {
+        "$className": "ReplicatedStorage",
+        "Client": {"$path": "src/Run.client.lua", "$properties": {"Disabled": false}},
+        "Lib": {"$path": "main.lua", "$attributes": {"Kept": true},
+            "Packages": {"$path": "Packages", "Own": {"$path": "src"}}}}}"#;
+    let files = [
+        ("src/Run.client.lua", "client"),
+        ("main.lua", "main"),
+        (
+            "Packages/_Index/kit/default.project.json",
+            r#"{"name": "kit", "tree": {"$path": "lib"}}"#,
+        ),
+        ("Packages/_Index/kit/lib/init.lua", "kit"),
+        ("Packages/Kit.lua", "link"),
+    ];
+    let (lines, mapped) = built_place("rojo-node", tree, &files);
+    assert_eq!(
+        lines,
+        [
+            "Folder Lib/Packages",
+            "Folder Lib/Packages/Own",
+            "Folder Lib/Packages/_Index",
+            "LocalScript Client: client",
+            "LocalScript Lib/Packages/Own/Run: client",
+            "ModuleScript Lib/Packages/Kit: link",
+            "ModuleScript Lib/Packages/_Index/kit: kit",
+            "ModuleScript Lib: main",
+        ]
+    );
+    assert_eq!(mapped.len(), 5, "{mapped:?}");
+    let tree = r#"{"$className": "DataModel", "ReplicatedStorage": {
+        "Run": {"$path": "src/Run.server.lua"}, "Note": {"$path": "Note.txt"}}}"#;
+    let context = r#"{"className": "Folder", "properties": {"RunContext": "Client"}}"#;
+    let files = [
+        ("src/Run.server.lua", "run"),
+        ("src/Run.meta.json", context),
+        ("Note.txt", "note"),
+        ("Note.meta.json", r#"{"attributes": {"Kept": true}}"#),
+    ];
+    let (lines, _) = built_place("rojo-beside", tree, &files);
+    assert_eq!(lines, ["Script Run (2): run", "StringValue Note"]);
+}
+
+#[test]
 fn a_file_of_the_tree_holds_what_the_tree_has_below_it() {
     let tree = r#"{"$className": "DataModel", "ReplicatedStorage": {
         "Main": {"$path": "main.server.lua",
             "Data": {"$path": "data.json"}, "Sub": {"$path": "sub"}},
-        "Lib": {"$path": "lib/default.project.json", "Extra": {"$path": "extra.lua"}}}}"#;
+        "Lib": {"$path": "lib/default.project.json", "Extra": {"$path": "extra.lua"}},
+        "Bare": {"$className": "Script", "$properties": {"RunContext": "Server"},
+            "In": {"$className": "ModuleScript"}},
+        "Links": {"$path": "links.model.json"}}}"#;
     let files = [
+        (
+            "links.model.json",
+            r#"{"className": "Folder", "children": [
+                {"className": "Wire", "properties": {"Name": "1 - Wire"}}]}"#,
+        ),
         ("main.server.lua", "main"),
         ("data.json", "[]"),
         ("sub/A.lua", "a"),
         (
             "lib/default.project.json",
-            r#"{"name": "Lib", "tree": {"$path": "src"}}"#,
+            r#"{"name": "Lib", "tree": {"$path": "./src"}}"#,
         ),
         ("lib/src/init.lua", "lib"),
         (
@@ -1968,11 +2035,15 @@ fn a_file_of_the_tree_holds_what_the_tree_has_below_it() {
     assert_eq!(
         lines,
         [
+            "Folder Links",
             "Folder Main/Sub",
+            "ModuleScript Bare/In: ",
             "ModuleScript Lib/Extra: extra",
             "ModuleScript Lib: lib",
             "ModuleScript Main/Sub/A: a",
+            "Script Bare (1): ",
             "Script Main: main",
+            "Wire Links/1 - Wire",
         ]
     );
     let scripts = [
@@ -1989,16 +2060,21 @@ fn a_rojo_project_is_built_past_what_rojo_passes_over() {
     let tree = r#"{"$className": "DataModel",
         "Lighting": {"$path": "Lighting.rbxmx"},
         "ReplicatedStorage": {
+            "Hammer": {"$className": "Tool", "Look": {"$path": "Lighting.rbxmx"}},
             "Rules": {"$className": "StringValue", "$path": ".luaurc"},
             "Door": {"$className": "Part", "$properties": {"Tags": ["Door"]}},
+            "Note": {"$path": "note.txt", "More": {"$path": "more.txt"}},
             "A": {"$path": "src"}}}"#;
     let model = r#"<roblox version="4"><Item class="Lighting" referent="0"><Properties>
         <string name="Name">Lighting</string><float name="ClockTime">9</float></Properties>
         <Item class="Sky" referent="1"><Properties><string name="Name">Sky</string></Properties>
-        </Item></Item></roblox>"#;
+        </Item><Item class="ObjectValue" referent="2"><Properties><string name="Name">Of</string>
+        <Ref name="Value">1</Ref></Properties></Item></Item></roblox>"#;
     let files = [
         ("Lighting.rbxmx", model),
         (".luaurc", "{}"),
+        ("note.txt", "note"),
+        ("more.txt", "more"),
         ("src/B.lua", "b"),
         ("src/B.meta.json", r#"{"keepUnknowns": true}"#),
         (
@@ -2013,9 +2089,15 @@ fn a_rojo_project_is_built_past_what_rojo_passes_over() {
         [
             "Folder A",
             "Folder A/C",
+            "Lighting Hammer/Look",
             "ModuleScript A/B: b",
+            "ObjectValue Hammer/Look/Of",
             "Part Door",
+            "Sky Hammer/Look/Sky",
+            "StringValue Note",
+            "StringValue Note/More",
             "StringValue Rules",
+            "Tool Hammer",
         ]
     );
 }
@@ -2077,7 +2159,10 @@ fn a_syncback_leaves_alone_what_a_rojo_tree_says_already() {
       }
     },
     "ReplicatedStorage": {
-      "Shared": {"$path": "src"}
+      "Shared": {
+        "$path": "src",
+        "$ignoreUnknownInstances": true
+      }
     }
   }
 }
@@ -2092,7 +2177,9 @@ fn a_syncback_leaves_alone_what_a_rojo_tree_says_already() {
 <Item class="ReplicatedStorage" referent="4"><Properties><string name="Name">ReplicatedStorage</string></Properties>
 <Item class="Folder" referent="5"><Properties><string name="Name">Shared</string></Properties>
 <Item class="ModuleScript" referent="6"><Properties><string name="Name">A</string>
-<ProtectedString name="Source">return 2</ProtectedString></Properties></Item></Item></Item>
+<ProtectedString name="Source">return 2</ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="7"><Properties><string name="Name">New</string>
+<ProtectedString name="Source">return 3</ProtectedString></Properties></Item></Item></Item>
 </roblox>"#;
     write_files(
         &fx,
@@ -2106,6 +2193,7 @@ fn a_syncback_leaves_alone_what_a_rojo_tree_says_already() {
     fx.text(&["syncback", &file, "-i", &input, "-y"]).ok();
     let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
     assert_eq!(read("src/A.luau"), "return 2");
+    assert_eq!(read("src/New.luau"), "return 3");
     assert_eq!(read("default.project.json"), project);
 }
 

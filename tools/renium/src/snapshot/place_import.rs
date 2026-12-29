@@ -209,8 +209,11 @@ fn import_services(
     started: Instant,
 ) -> Result<(usize, Vec<String>, PublishedProjectChanges)> {
     let project = (project_root, src_dir);
-    let (imported, services, stage) =
+    let (imported, services, mut stage) =
         stage_services(project, flat, services, (guard, false), started)?;
+    if let Some(loaded) = &mut stage.loaded {
+        loaded.project.take_unknown_instances();
+    }
     let published =
         finish_export_publication(Some(stage), project_root, false, Some(src_dir), || Ok(()))?;
     Ok((imported, services, published))

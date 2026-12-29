@@ -360,6 +360,10 @@ pub struct ReniumProject {
     /// A Rojo tree without a `$path` of its own, which names every source.
     #[serde(skip)]
     pub names_its_sources: bool,
+    /// The nodes of that tree whose `$path` is their place in the source root,
+    /// which goes without saying otherwise.
+    #[serde(skip)]
+    pub at_their_place: Vec<Vec<String>>,
     #[serde(skip_serializing_if = "is_default")]
     pub root: ProjectNode,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -568,6 +572,24 @@ impl ReniumProject {
     }
 }
 
+impl ReniumProject {
+    /// Takes what a place holds beside the files as well, wherever the tree
+    /// says to leave it alone.
+    pub(crate) fn take_unknown_instances(&mut self) {
+        fn take(node: &mut Value) {
+            if let Value::Object(fields) = node {
+                fields.remove("$ignoreUnknownInstances");
+                fields.values_mut().for_each(take);
+            }
+        }
+        self.root.ignore_unknown_instances = None;
+        for node in self.tree.values_mut() {
+            node.ignore_unknown_instances = None;
+            node.children.values_mut().for_each(take);
+        }
+    }
+}
+
 impl Default for ReniumProject {
     fn default() -> Self {
         Self {
@@ -579,6 +601,7 @@ impl Default for ReniumProject {
             build_target: None,
             optional_root: false,
             names_its_sources: false,
+            at_their_place: Vec::new(),
             root: ProjectNode::default(),
             tree: BTreeMap::new(),
             mounts: Vec::new(),
@@ -4968,7 +4991,7 @@ fn convert_rojo_node(
             {
                 converted.path = Some(source);
             }
-            None => {}
+            None => project.at_their_place.push(segments.to_vec()),
         }
         if missing && !is_told {
             return Ok(None);

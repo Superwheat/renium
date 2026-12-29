@@ -50,9 +50,26 @@ pub(crate) struct SourcemapNode {
     pub(crate) children: Vec<SourcemapNode>,
 }
 
+/// `path` without the steps a project's own `$path` takes to the same folder
+/// or out of it, as `./src` does.
+fn without_steps(path: PathBuf) -> PathBuf {
+    let text = path.as_os_str().as_encoded_bytes();
+    if !(text.windows(2)).any(|pair| matches!(pair, b"./" | b".\\")) {
+        return path;
+    }
+    let mut way = PathBuf::new();
+    for part in path.components() {
+        let is_step_out = part == std::path::Component::ParentDir;
+        if !(is_step_out && way.file_name().is_some() && way.pop()) {
+            way.push(part);
+        }
+    }
+    way
+}
+
 pub(crate) fn path_to_sourcemap_relative(project_root: &Path, path: &Path) -> String {
     let root = strip_extended_prefix(project_root.to_path_buf());
-    let path = strip_extended_prefix(path.to_path_buf());
+    let path = without_steps(strip_extended_prefix(path.to_path_buf()));
     if let Ok(stripped) = path.strip_prefix(&root) {
         return stripped.to_string_lossy().replace('\\', "/");
     }

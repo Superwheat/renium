@@ -247,6 +247,14 @@ fn validate_adapters(
     writable_tree_targets: &[ProjectTarget],
     mount_targets: &[MountTarget<'_>],
 ) -> Result<()> {
+    // Rojo has what the tree gives below the instance of a file beside what
+    // that file makes, unless a pull would write it into the file.
+    let holds_more = |outer: &ProjectTarget, inner: &ProjectTarget, source: &Path| {
+        loaded.shares_with_rojo()
+            && inner.segments().len() > outer.segments().len()
+            && !crate::system::files::path_extension_is(source, &["rbxm", "rbxmx"])
+            && !source.to_string_lossy().ends_with(".model.json")
+    };
     let mut outputs = BTreeSet::new();
     let mut adapter_targets = Vec::<(&ProjectTarget, &Path)>::new();
     let mut reverse_adapter_sources = BTreeMap::<PathBuf, ProjectTarget>::new();
@@ -259,7 +267,10 @@ fn validate_adapters(
         validate_instance_target(&adapter.target, &format!("adapters[{index}].target"))?;
         validate_filesystem_target(&adapter.target, &format!("adapters[{index}].target"))?;
         for (target, source) in &adapter_targets {
-            if instance_target_overlaps(target, &adapter.target) {
+            if instance_target_overlaps(target, &adapter.target)
+                && !holds_more(target, &adapter.target, source)
+                && !holds_more(&adapter.target, target, &adapter.source)
+            {
                 bail!(
                     "Adapters {} and {} have overlapping Studio targets '{}' and '{}'",
                     source.display(),
@@ -269,13 +280,14 @@ fn validate_adapters(
                 );
             }
         }
-        if writable_tree_targets
-            .iter()
-            .any(|target| target_is_within(target, &adapter.target))
-            || mount_targets
-                .iter()
-                .any(|(target, _, _)| instance_target_overlaps(target, &adapter.target))
-        {
+        if writable_tree_targets.iter().any(|target| {
+            target_is_within(target, &adapter.target)
+                && !holds_more(&adapter.target, target, &adapter.source)
+        }) || mount_targets.iter().any(|(target, source, _)| {
+            instance_target_overlaps(target, &adapter.target)
+                && !holds_more(target, &adapter.target, source)
+                && !holds_more(&adapter.target, target, &adapter.source)
+        }) {
             bail!(
                 "Adapter {} overlaps a tree or mount owner at '{}'",
                 adapter.source.display(),
