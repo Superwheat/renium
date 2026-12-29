@@ -270,7 +270,8 @@ def me_replaces_text(ctx: Context):
     edited = ctx.rbx("me", "ServerScriptService.Main", "print(1)", "print(2)", timeout=60)
     ctx.expect(edited.get("edits") == 1 and edited.get("path") == "ServerScriptService.Main" and edited.get("persistence") == "unsaved", f"me: {edited.json}")
     ctx.rbx("me", "ServerScriptService.Main", "a", "b", "-a", timeout=60)
-    ctx.expect(ctx.luau("return game.ServerScriptService.Main.Source") == "print(2) b b", "Source after me -a")
+    source = ctx.luau("return game.ServerScriptService.Main.Source")
+    ctx.expect(source == "print(2) b b", f"Source after me -a: {source}")
     ctx.expect(ctx.read(MAIN) == file, "file unchanged")
 
 
@@ -304,6 +305,8 @@ def me_creates_scripts(ctx: Context):
     ctx.expect(ctx.luau("return game.ServerScriptService.Lib.Source") == "return 1", "Lib source")
     plain = ctx.rbx("me", "ServerScriptService.Lib2", "", "return 2", ok=False, timeout=60)
     ctx.expect_in("className must be Script, LocalScript, or ModuleScript", plain.error, "no -c")
+    misnamed = ctx.rbx("me", "ServerScriptService.Mian", "a", "b", ok=False, timeout=60)
+    ctx.expect_in("'Mian' wasn't found in ServerScriptService", misnamed.error, "an edit of a script that is not there")
     ambiguous = ctx.rbx("me", "Workspace.Props.Crate.X", "", "return 1", "-c", "Script", ok=False, timeout=60)
     ctx.expect_in("Path segment 'Crate' matched 2 children", ambiguous.error, "ambiguous segment")
     ctx.expect_in("[n]", ambiguous.error, "ordinal hint")

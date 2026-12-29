@@ -2103,6 +2103,15 @@ mod tests {
         put(&container, "accepted")?;
         put(&container.join("previous"), "original")?;
         fs::create_dir_all(around.join("shared"))?;
+        // Git's files are none that a publication moves.
+        let hooks = Path::new(name).join("shared/.git/hooks");
+        for folder in [&container, &container.join("previous")] {
+            fs::create_dir_all(folder.join(&hooks))?;
+            fs::write(folder.join(&hooks).join("post-checkout"), "")?;
+        }
+        assert!(restore_moved_aside(&root, &journal.record).is_err());
+        assert!(!around.join("shared/.git").exists());
+        fs::remove_dir_all(container.join("previous").join(name).join("shared/.git"))?;
         restore_moved_aside(&root, &journal.record)?;
         let shared = around.join("shared").join("A.luau");
         assert_eq!(fs::read_to_string(shared)?, "original");
