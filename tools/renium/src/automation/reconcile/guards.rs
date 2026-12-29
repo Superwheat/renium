@@ -400,18 +400,20 @@ pub(crate) fn current_studio_change_guard_verifying(
         context,
         bridge,
         native_attribute_services,
-        native_attribute_services.is_some(),
+        (native_attribute_services.is_some(), true),
         (verify_push_proof, None),
         false,
         arm_native,
     )
 }
 
+/// Where it `proves`, the state of a lease that starts with the native
+/// observer has Studio's proof too.
 pub(crate) fn current_studio_change_guard_verifying_continuing(
     context: &BoundContext,
     bridge: &BridgeServer,
     native_attribute_services: Option<&[String]>,
-    capture_local_push_proof: bool,
+    (capture_local_push_proof, proves): (bool, bool),
     (verify_push_proof, pulled_push_proof): (Option<&Value>, Option<&Value>),
     continue_native_relay: bool,
     arm_native: impl FnOnce(&Value) -> Result<()>,
@@ -470,19 +472,25 @@ pub(crate) fn current_studio_change_guard_verifying_continuing(
         // The native handshake starts tracking with attribute observation already
         // armed. If discovery failed, this call starts ordinary local listeners.
         // In either case this is the initial, fully observed generation fence.
+        let mut fence = json!({
+            "start": true,
+            "trackingGuardId": guard_id,
+            "includeGenerations": true,
+            "lazyTracking": native_attribute_services.is_some(),
+        });
+        if proves {
+            fence["capturePushProof"] = json!(true);
+            fence["attachTerrainRelay"] = json!(true);
+        }
         state = bridge.call_for_runtime_with_timeout(
             "getStudioChangeState",
-            json!({
-                "start": true,
-                "trackingGuardId": guard_id,
-                "includeGenerations": true,
-                "lazyTracking": native_attribute_services.is_some(),
-            }),
+            fence,
             BridgeTarget::Edit,
             runtime_id,
             Some(Duration::from_secs(10)),
         )?;
         ensure_plugin_api_ok(&state)?;
+        observe_offered_terrain(bridge, runtime_id, &state);
         // Nothing tracked Studio between the two calls, so a proof checked in
         // the first one says nothing of the fence the second one starts.
         if verify_push_proof.is_some() {

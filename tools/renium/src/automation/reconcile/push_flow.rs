@@ -2699,7 +2699,7 @@ fn push_compared_project(
             context,
             bridge,
             Some(services),
-            whole_project_push,
+            (whole_project_push, false),
             (
                 candidate_proof.as_ref(),
                 pulled.as_ref().map(|pulled| &pulled.proof),

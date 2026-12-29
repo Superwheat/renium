@@ -1463,10 +1463,14 @@ pub(crate) fn capture_push_proof(
         &guard.runtime_id,
         json!({ "start": false, "capturePushProof": true }),
     )?;
-    Ok(state
-        .get("verifiedPushProof")
-        .filter(|value| !value.is_null())
-        .cloned())
+    Ok(told_proof(&state))
+}
+
+/// The proof that Studio's `state` was asked for with it, where it has one.
+pub(super) fn told_proof(state: &Value) -> Option<Value> {
+    (state.get("verifiedPushProof"))
+        .filter(|proof| !proof.is_null())
+        .cloned()
 }
 
 pub(crate) fn capture_push_proof_for_settlement(
@@ -1478,10 +1482,7 @@ pub(crate) fn capture_push_proof_for_settlement(
         &guard.runtime_id,
         json!({ "start": false, "capturePushProof": true, "keepForSettlement": true }),
     )?;
-    Ok(state
-        .get("verifiedPushProof")
-        .filter(|value| !value.is_null())
-        .cloned())
+    Ok(told_proof(&state))
 }
 
 /// Has the plugin keep Studio's proof of now for what was just `pulled`, where
@@ -1933,7 +1934,13 @@ pub(crate) fn pull_baseline<'a>(
     }
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    release.proof = capture_push_proof(bridge, &guard)?;
+    release.proof = told_proof(&state);
+    if release.proof.is_some() {
+        pending.told(state);
+    } else {
+        let asked = json!({ "start": false, "capturePushProof": true });
+        release.proof = told_proof(&pending.beside(bridge, &guard.runtime_id, asked)?);
+    }
     Ok(Some(PullBaseline::Capture(Box::new(PullLease {
         guard,
         release,

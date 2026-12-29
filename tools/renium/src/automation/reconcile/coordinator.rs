@@ -527,7 +527,7 @@ fn studio_lease(
         context,
         bridge,
         None,
-        false,
+        (false, false),
         (
             proofs.map(|(held, _)| held),
             proofs.and_then(|(_, pulled)| pulled),

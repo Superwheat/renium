@@ -666,6 +666,11 @@ impl PendingChanges<'_> {
         Ok(answer)
     }
 
+    /// Takes them from `state`, Studio's of every synced service.
+    pub(crate) fn told(&mut self, state: Value) {
+        self.state.get_or_insert(state);
+    }
+
     fn seen(&mut self, bridge: &BridgeServer) -> Result<()> {
         if self.state.is_none() {
             let pending = json!({ "services": self.services, "start": false });
