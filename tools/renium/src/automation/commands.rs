@@ -14,7 +14,7 @@ use crate::app;
 use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
 use crate::daemon::{daemon_control_request, daemon_project_root};
-use crate::project::config;
+use crate::project::{config, workflows};
 use crate::studio::automation::recording_review::{Tell, review};
 use crate::studio::headless::Session;
 use crate::studio::renium::Kind;
@@ -52,6 +52,7 @@ pub(crate) fn wait_for_launched_studio(
     let mut empty_probes = 0;
     let mut lowest = crate::system::memory();
     let answers = (result["alreadyOpen"] == true).then_some(pid);
+    let mut untold = answers;
     let mut log = None;
     let session = crate::studio::headless::of(pid);
     loop {
@@ -80,6 +81,10 @@ pub(crate) fn wait_for_launched_studio(
                 json!((started.elapsed().as_secs_f64() * 10.0).round() / 10.0),
             );
             return Ok(());
+        }
+        // The command that opened it may have been ended before it said so.
+        if let Some(pid) = untold.take() {
+            workflows::expect_launched_studio(pid);
         }
         thread::sleep(delay.saturating_sub(asked.elapsed()));
         let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);
@@ -2296,16 +2301,25 @@ mod open_check_tests {
 
     #[test]
     fn the_wait_for_a_launched_studio_leaves_the_looking_to_the_daemon() {
+        thread_local!(static TOLD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
         crate::daemon::TEST_DAEMON.set(Some(|_, params| {
+            if params["launched"] == u32::MAX {
+                TOLD.set(TOLD.get() + 1);
+            }
             let connected = params["waitSeconds"].as_f64() > Some(0.0);
             let studio = json!([{ "pid": params["connects"], "role": "edit" }]);
             json!({ "clients": if connected { studio } else { json!([]) } })
         }));
-        let mut launched = json!({ "pid": u32::MAX });
-        let outcome = wait_for_launched_studio(None, &mut launched, 1.0);
+        let told = [false, true].map(|already_open| {
+            let mut launched = json!({ "pid": u32::MAX, "alreadyOpen": already_open });
+            let outcome = wait_for_launched_studio(None, &mut launched, 1.0);
+            (
+                outcome.is_ok() && launched["connected"] == true,
+                TOLD.take(),
+            )
+        });
         crate::daemon::TEST_DAEMON.set(None);
-        outcome.unwrap();
-        assert_eq!(launched["connected"], true);
+        assert_eq!(told, [(true, 0), (true, 1)]);
     }
 
     #[test]
