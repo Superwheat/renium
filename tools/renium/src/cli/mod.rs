@@ -4237,7 +4237,8 @@ pub(crate) struct NativeProbeArgs {
     #[arg(
         long,
         required_unless_present_any = ["launch", "studio"],
-        conflicts_with = "launch"
+        conflicts_with = "launch",
+        help = "Studio process to probe"
     )]
     pub(crate) pid: Option<u32>,
     #[arg(
@@ -4255,7 +4256,10 @@ pub(crate) struct NativeProbeArgs {
     pub(crate) launch: Option<PathBuf>,
     #[arg(long, requires = "launch", help = "Scratch place for --launch")]
     pub(crate) file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "On a Mac, its window title where Renium does not find it"
+    )]
     pub(crate) title: Option<String>,
     #[arg(long, help = "Exit with failure if any operation is degraded")]
     pub(crate) require_native: bool,

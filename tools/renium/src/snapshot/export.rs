@@ -593,7 +593,7 @@ impl ExportProjectStage {
         } else {
             PathMap::new()
         };
-        let mut deferred = Vec::new();
+        let (mut copies, mut deferred) = (Vec::new(), Vec::new());
         for relative in &clone_paths {
             let source = project_root.join(relative);
             let destination = staged_root.join(relative);
@@ -611,22 +611,20 @@ impl ExportProjectStage {
                         .with_context(|| format!("Failed to create {}", destination.display()))?;
                     let store = source.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME);
                     if store.is_file() {
-                        copy_isolated_path(
-                            &store,
-                            &destination.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME),
-                        )?;
+                        let staged = crate::system::files::SERVICE_SETTINGS_FILE_NAME;
+                        copies.push((store, destination.join(staged)));
                     }
                     for (path, state) in own.at_and_below(relative) {
                         let staged = staged_root.join(path);
                         if matches!(state, PublishEntryState::Directory) {
                             fs::create_dir_all(staged)?;
                         } else {
-                            copy_isolated_path(&project_root.join(path), &staged)?;
+                            copies.push((project_root.join(path), staged));
                         }
                     }
                 }
                 Ok(_) if background_copy && captured_store_set.contains(relative) => {
-                    copy_isolated_path(&source, &destination)?;
+                    copies.push((source, destination));
                 }
                 Ok(metadata)
                     if use_virtual_scripts
@@ -650,10 +648,11 @@ impl ExportProjectStage {
                 Ok(metadata) if background_copy && (metadata.is_dir() || is_store) => {
                     deferred.push((source, destination));
                 }
-                Ok(_) => copy_isolated_path(&source, &destination)?,
+                Ok(_) => copies.push((source, destination)),
                 Err(_) => {}
             }
         }
+        (copies.par_iter()).try_for_each(|(from, to)| copy_isolated_path(from, to))?;
 
         let staged_loaded = (loaded.as_ref())
             .map(|loaded| {
@@ -935,14 +934,53 @@ impl ExportProjectStage {
         unsent.map(|unheld| unheld.path.clone()).collect()
     }
 
-    /// The files mapped to where Studio has nothing, as `held` has them.
-    pub(crate) fn lacked_by(&self, held: &ProjectSnapshot) -> Vec<PathBuf> {
+    /// The files mapped to where Studio has nothing, as `held` has them. What
+    /// only the files can hold says nothing of one that was never sent.
+    pub(crate) fn lacked_by(&self, held: &ProjectSnapshot) -> Result<Vec<PathBuf>> {
         use config::UnheldKind::{Gone, Unsent};
-        let unheld = self.unheld.lock_recover();
-        let lacked = (unheld.iter())
-            .filter(|it| matches!(it.kind, Gone | Unsent))
-            .filter(|it| held.entries.at_and_below(&it.path).next().is_none());
-        lacked.map(|unheld| unheld.path.clone()).collect()
+        let mut lacked = Vec::new();
+        for unheld in self.unheld.lock_recover().iter() {
+            let is_lacked = match unheld.kind {
+                Gone => held.entries.at_and_below(&unheld.path).next().is_none(),
+                Unsent => !self.makes_instances(held, &unheld.path)?,
+                _ => false,
+            };
+            if is_lacked {
+                lacked.push(unheld.path.clone());
+            }
+        }
+        Ok(lacked)
+    }
+
+    /// The mapped folders of `files` that `held` lacks and that no file in them
+    /// tells of.
+    pub(crate) fn lacked_folders(
+        &self,
+        held: &ProjectSnapshot,
+        files: &ProjectSnapshot,
+    ) -> Result<HashSet<PathBuf>> {
+        let mut folders = HashSet::new();
+        for path in self.lacked_by(held)? {
+            if matches!(files.entries.get(&path), Some(SnapshotEntry::Directory))
+                && !self.makes_instances(files, &path)?
+            {
+                folders.insert(path);
+            }
+        }
+        Ok(folders)
+    }
+
+    /// Whether a file of `files` at or below `path` makes an instance.
+    fn makes_instances(&self, files: &ProjectSnapshot, path: &Path) -> Result<bool> {
+        let below = (files.entries.at_and_below(path))
+            .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        if below.is_empty() || below.iter().any(|path| holds_instances(path)) {
+            return Ok(!below.is_empty());
+        }
+        let described = config::DescribedFiles::of(&self.project_root)?;
+        Ok(below.iter().any(|path| described.holds(path)))
     }
 
     /// Gives a capture of this stage those of `files` for the files that
@@ -1783,7 +1821,16 @@ impl ExportProjectStage {
         {
             lost.clear();
         }
-        let mut merges = !conflicts.is_empty() || !lost.is_empty();
+        // Beside a store that stays, Studio's text is no file of its own where
+        // the script goes by the other form of it.
+        let edits_other_form = || {
+            let forms = scripts_in_another_form(current.keys(), current, staged, &naming);
+            kept.iter().any(|path| is_store_path(path))
+                && forms.iter().any(|(local, studio)| {
+                    publish_digest(current.get(local)) != publish_digest(staged.get(studio))
+                })
+        };
+        let mut merges = !conflicts.is_empty() || !lost.is_empty() || edits_other_form();
         let mut moved = Vec::new();
         if !merges {
             moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
@@ -2479,8 +2526,8 @@ fn instance_key(folder: &Path, name: &str) -> (String, String) {
     (folder.to_string_lossy().to_lowercase(), name.to_lowercase())
 }
 
-fn scripts_in_another_form(
-    unsynced: &[PathBuf],
+fn scripts_in_another_form<'a>(
+    unsynced: impl IntoIterator<Item = &'a PathBuf>,
     current: &PathMap<PublishEntryState>,
     staged: &PathMap<PublishEntryState>,
     naming: &config::ProjectScriptNaming,
@@ -2492,8 +2539,10 @@ fn scripts_in_another_form(
         })
         .filter_map(|(path, _)| Some((script_instance(path, naming)?, path)))
         .collect::<HashMap<_, _>>();
-    unsynced
-        .iter()
+    if studio_scripts.is_empty() {
+        return Vec::new();
+    }
+    (unsynced.into_iter())
         .filter(|path| !staged.contains_key(*path))
         .filter_map(|path| {
             let studio = studio_scripts.get(&script_instance(path, naming)?)?;
@@ -5882,6 +5931,69 @@ mod publication_tests {
         assert_eq!(told, [true, false]);
     }
 
+    /// Studio's copy of a nested project is its files', wherever an import puts
+    /// the script that stands for its folder.
+    #[test]
+    fn a_nested_project_comes_back_as_it_is() -> Result<()> {
+        let root = crate::tests::support::temp_dir("nested-project-back");
+        let write = |path: &str, text: &str| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write(
+            "default.project.json",
+            r#"{"name":"P","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"src/shared"}}}}"#,
+        );
+        write("src/shared/A.luau", "return 1");
+        write(
+            "src/shared/lib/default.project.json",
+            r#"{"name":"lib","tree":{"$path":"src"}}"#,
+        );
+        write("src/shared/lib/src/init.luau", "return 2");
+        let services = ["ReplicatedStorage".to_string()];
+        let script = Path::new("src/shared/lib/src/init.luau");
+        let mut wrong = Vec::new();
+        for imported in [None, Some("lib.luau"), Some("lib/init.luau")] {
+            let mut stage = ExportProjectStage::create(&root, Path::new("src"), &services)?;
+            stage.last_sync = Some(SyncedFiles::default());
+            let folder = stage.import_project_root.join("ReplicatedStorage/Shared");
+            if let Some(imported) = imported {
+                fs::remove_dir_all(folder.join("lib"))?;
+                let at = folder.join(imported);
+                fs::create_dir_all(at.parent().unwrap())?;
+                fs::write(at, "return 3")?;
+                // Studio's rows have ids of their own.
+                let store = stage.import_project_root.join("ReplicatedStorage");
+                let store = crate::system::files::service_settings_path(&store);
+                let mut rows = SettingsBytecode::read_file(&store)?;
+                for (index, row) in rows.instances.iter_mut().enumerate() {
+                    row.settings_id = format!("studio-{index}");
+                }
+                rows.write_file(&store)?;
+            }
+            stage.finish_projection(false)?;
+            let held = fs::read_to_string(stage.project_root.join(script)).ok();
+            let wanted = if imported.is_some() {
+                "return 3"
+            } else {
+                "return 2"
+            };
+            if held.as_deref() != Some(wanted) {
+                wrong.push((
+                    imported,
+                    held,
+                    crate::project::config::lent::scripts_of_rows(
+                        &stage.import_project_root.join("ReplicatedStorage"),
+                    ),
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     impl Fixture {
         fn new() -> Self {
             let container = crate::tests::support::temp_dir("export-publication");
@@ -7523,7 +7635,7 @@ mod publication_tests {
         stage.settle_unheld(&mut held, None)?;
         let kit = |path: &&PathBuf| path.starts_with("src/kit") || *path == store;
         assert_eq!(held.entries.keys().find(kit), None);
-        let lacked = stage.lacked_by(&held);
+        let lacked = stage.lacked_by(&held)?;
         assert_eq!(lacked, [Path::new("src/kit"), store]);
         let given = config::composed_services(root, services, &lacked)?;
         let mut given = given[&services[0]].instances.iter();

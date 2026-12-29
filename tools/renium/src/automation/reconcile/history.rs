@@ -975,31 +975,58 @@ pub(crate) fn removed_scripts(root: &Path) -> Result<BTreeSet<PathBuf>> {
 /// What the entries keep, taken together to whole files.
 pub(super) struct KeptPieces<'a> {
     entries: &'a [SyncHistory],
-    packs: RefCell<HashMap<&'a Path, File>>,
+    /// Those of other commands that kept a piece the `entries` lack.
+    others: RefCell<Vec<SyncHistory>>,
+    packs: RefCell<HashMap<PathBuf, File>>,
 }
 
 impl<'a> KeptPieces<'a> {
     pub(super) fn of(entries: &'a [SyncHistory]) -> Self {
         Self {
             entries,
+            others: RefCell::default(),
             packs: RefCell::default(),
         }
     }
 
     fn piece(&self, id: PieceId) -> Option<Vec<u8>> {
+        let mut others = self.others.borrow_mut();
+        let mut known = self.entries.iter().chain(others.iter());
+        let known = known.find_map(|entry| self.piece_of(entry, id));
+        known.or_else(|| {
+            let (entry, bytes) = self.piece_elsewhere(id)?;
+            others.push(entry);
+            Some(bytes)
+        })
+    }
+
+    fn piece_of(&self, entry: &SyncHistory, id: PieceId) -> Option<Vec<u8>> {
+        let (at, len) = *entry.record.pieces.get(&id)?;
         let mut packs = self.packs.borrow_mut();
-        self.entries.iter().find_map(|entry| {
-            let (at, len) = *entry.record.pieces.get(&id)?;
-            let pack = match packs.entry(&entry.directory) {
-                std::collections::hash_map::Entry::Occupied(pack) => pack.into_mut(),
-                std::collections::hash_map::Entry::Vacant(pack) => {
-                    pack.insert(File::open(entry.directory.join(PIECES)).ok()?)
-                }
-            };
-            let mut bytes = Vec::new();
-            pack.seek(SeekFrom::Start(at)).ok()?;
-            pack.take(len).read_to_end(&mut bytes).ok()?;
-            (piece_id(&bytes) == id).then_some(bytes)
+        let pack = match packs.entry(entry.directory.clone()) {
+            std::collections::hash_map::Entry::Occupied(pack) => pack.into_mut(),
+            std::collections::hash_map::Entry::Vacant(pack) => {
+                pack.insert(File::open(entry.directory.join(PIECES)).ok()?)
+            }
+        };
+        let mut bytes = Vec::new();
+        pack.seek(SeekFrom::Start(at)).ok()?;
+        pack.take(len).read_to_end(&mut bytes).ok()?;
+        (piece_id(&bytes) == id).then_some(bytes)
+    }
+
+    /// The piece from the newest other entry with it: a command that changed
+    /// the file since has kept what it replaced there.
+    fn piece_elsewhere(&self, id: PieceId) -> Option<(SyncHistory, Vec<u8>)> {
+        let folder = self.entries.first()?.directory.parent()?;
+        let entries = fs::read_dir(folder).ok()?.flatten();
+        let mut directories = entries.map(|entry| entry.path()).collect::<Vec<_>>();
+        directories.retain(|path| self.entries.iter().all(|entry| entry.directory != *path));
+        directories.sort_unstable_by(|left, right| right.cmp(left));
+        directories.into_iter().find_map(|directory| {
+            let entry = SyncHistory::open(directory).ok()?;
+            let bytes = self.piece_of(&entry, id)?;
+            Some((entry, bytes))
         })
     }
 
@@ -2726,6 +2753,50 @@ mod tests {
                 assert!(fs::read(&store)? == pushed);
             }
         }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The push of an edit finds what its store held before also where
+    /// somebody else edited another part of it since.
+    #[test]
+    fn a_store_from_before_an_edit_is_whole_after_the_edit_of_another() -> Result<()> {
+        let held = |moved: f64, others: f64| {
+            let service = settings_instance("root", "Workspace", "Workspace", None);
+            let parts = (0..600).map(|at| {
+                let name = format!("P{at}");
+                let mut part = settings_instance(&name, &name, "Part", Some(0));
+                let x = match at {
+                    0 => moved,
+                    599 => others,
+                    _ => f64::from(at),
+                };
+                let at = json!({"_type": "Vector3", "x": x, "y": 0, "z": 0});
+                part.properties.insert("Position".into(), at);
+                part
+            });
+            let rows = std::iter::once(service).chain(parts).collect();
+            encode_settings_bytecode(&settings_document(rows)).unwrap()
+        };
+        let root = crate::tests::support::project_dir("before-another-edit");
+        let store = root.join("instances/Workspace.renium");
+        fs::create_dir_all(store.parent().unwrap())?;
+        let path = Path::new("instances/Workspace.renium");
+        let steps = [held(0., 0.), held(5., 0.), held(5., 9.)];
+        let mut ids = Vec::new();
+        for step in steps.windows(2) {
+            fs::write(&store, &step[1])?;
+            let replaced = [(store.clone(), Some(step[0].clone()))].into();
+            ids.extend(keep_pushed(&root, Path::new("src"), None, &replaced)?);
+        }
+        let entry = [SyncHistory::of_id(&root, &ids[0])?];
+        let [before, after] = &entry[0].record.files[path];
+        let kept = KeptPieces::of(&entry);
+        for (side, step) in [before, after].into_iter().zip(&steps) {
+            let whole = kept.whole(side.as_ref().unwrap(), Some(steps[2].as_slice()));
+            assert!(whole.as_ref() == Some(step));
+        }
+        assert_eq!(kept.others.borrow().len(), 1);
         fs::remove_dir_all(root)?;
         Ok(())
     }

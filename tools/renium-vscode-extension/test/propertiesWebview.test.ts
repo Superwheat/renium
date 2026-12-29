@@ -76,6 +76,16 @@ test("A change of the shown instance waits until what is being typed is stored",
   assert.equal(shown(), 3);
 });
 
+test("The filter shows the properties whose name, category or type has the text", () => {
+  const view = webview();
+  const source = fs.readFileSync(path.resolve(__dirname, "../../resources/properties.html"), "utf8");
+  view.run(`let filterText = ""; ${/function matchesFilter\(prop\) \{[^]*?\n {8}\}/.exec(source)![0]}`);
+  const shown = (text: string) => view.run(`filterText = ${JSON.stringify(text)}; [
+    { name: "Transparency", category: "Appearance", type: "number" }, { name: "Size", type: "Vector3" },
+  ].filter(matchesFilter).map((prop) => prop.name).join()`);
+  assert.deepEqual(["", "trans", "vector", "other", "zzz"].map(shown), ["Transparency,Size", "Transparency", "Size", "Size", ""]);
+});
+
 test("Sound rows do not retain document listeners; drag handlers end on release, blur and rerender", () => {
   const view = webview();
   for (let i = 0; i < 50; i++) { view.run("createAudioPreviewRow({})"); }

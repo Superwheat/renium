@@ -90,7 +90,12 @@ pub(crate) struct PublishArgs {
         help = "Universe of the destination place, when Roblox does not tell it"
     )]
     universe: Option<i64>,
-    #[arg(long, requires = "open_cloud", value_parser = clap::value_parser!(i64).range(1..))]
+    #[arg(
+        long,
+        requires = "open_cloud",
+        value_parser = clap::value_parser!(i64).range(1..),
+        help = "With --open-cloud, the place to publish to"
+    )]
     place_id: Option<i64>,
     #[arg(
         long,

@@ -376,6 +376,7 @@ class RobloxSyncController {
   private consoleFollowSeq = 0;
   private consoleFollowEpoch: string | undefined;
   private consoleFollowFromOldest = false;
+  private consoleFollowError: string | undefined;
   private consoleFollowOwnsServe = false;
   private displayedLiveSyncPrompt = false;
   private endConflictQuestion?: () => void;
@@ -2214,6 +2215,7 @@ class RobloxSyncController {
     }
     const generation = ++this.consoleFollowGeneration;
     this.consoleFollowRunning = true;
+    this.consoleFollowError = undefined;
     this.consoleOutput.appendLine("[Renium console resumed]");
     this.consoleOutput.show(false);
     void this.pollStudioConsole(generation);
@@ -2243,7 +2245,7 @@ class RobloxSyncController {
           sinceSeq: this.consoleFollowSeq,
           fromOldest: this.consoleFollowFromOldest,
         },
-        { quietWait: true, timeoutMs: 5000 },
+        { quietWait: true, timeoutMs: 5000, poll: true },
       );
       if (
         !this.consoleFollowRunning
@@ -2284,9 +2286,14 @@ class RobloxSyncController {
         }
       }
       this.consoleFollowEpoch = epoch;
+      this.consoleFollowError = undefined;
     } catch (error) {
-      if (this.consoleFollowRunning && generation === this.consoleFollowGeneration) {
-        this.consoleOutput.appendLine(`[Renium console error] ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.consoleFollowRunning && generation === this.consoleFollowGeneration && message !== this.consoleFollowError) {
+        this.consoleFollowError = message;
+        this.consoleOutput.appendLine(error instanceof NoStudioError
+          ? "[Waiting for Studio: open the place of this project]"
+          : `[Renium console error] ${message}`);
       }
     } finally {
       if (this.consoleFollowInFlightGeneration === generation) {
@@ -2300,7 +2307,7 @@ class RobloxSyncController {
         this.consoleFollowTimer = setTimeout(() => {
           this.consoleFollowTimer = undefined;
           void this.pollStudioConsole(generation);
-        }, drainImmediately ? 0 : 250);
+        }, drainImmediately ? 0 : this.consoleFollowError ? 1_000 : 250);
       }
     }
   }
@@ -2428,29 +2435,18 @@ class RobloxSyncController {
   }
 
   private async connectedLocalStudioCount(): Promise<number | undefined> {
-    if (!this.isBridgeDaemonRunning()) {
+    const cfg = this.tryGetConfig();
+    if (!cfg || !this.isBridgeDaemonRunning()) {
       return 0;
     }
-    const result = await this.runCommand(
-      this.updateCli(),
-      ["a", "studios"],
-      this.context.extensionPath,
-      "update-studios",
-      2,
-      { quietLog: true, timeoutMs: 2_000 },
-    );
-    if (result.code !== 0) {
-      return undefined;
-    }
-    const response = parseCliJsonObject<{
-      ok?: number;
-      r?: { clients?: BridgeClientInfo[] };
-    }>(result.output);
-    const clients = response?.r?.clients;
+    const result = await this.runAutomationOperation(
+      cfg.cliPath, cfg, "update-studios", AUTOMATION_OP.studios, {}, { quietWait: true, timeoutMs: 5_000 },
+    ).catch(() => undefined);
+    const clients = recordValue(result?.result)?.clients;
     if (!Array.isArray(clients)) {
       return undefined;
     }
-    return clients.filter((client) =>
+    return (clients as BridgeClientInfo[]).filter((client) =>
       client.role === "edit"
       && (Boolean(client.localFile) || !(Number(client.gameId) > 0 && Number(client.placeId) > 0))
     ).length;
@@ -3006,6 +3002,7 @@ class RobloxSyncController {
       ackActionIds?: string[];
       runtimeId?: string;
       start?: boolean;
+      poll?: boolean;
     } = {},
   ): Promise<StudioChangeState> {
     const command = cfg.cliPath;
@@ -3042,7 +3039,7 @@ class RobloxSyncController {
         manageFiles: false,
         contextBound: true,
       },
-      { quietWait: true },
+      { quietWait: true, poll: options.poll },
     );
     if (result.code !== 0) {
       throw commandFailure(result, "Studio change state");
@@ -3616,7 +3613,7 @@ class RobloxSyncController {
     }
     this.studioActionPollInFlight = true;
     try {
-      await this.getStudioChangeState(cfg, cfg.services, { start: false });
+      await this.getStudioChangeState(cfg, cfg.services, { start: false, poll: true });
       if (this.liveSyncAwaitsStudio && cfg.editorLiveSyncEnabled) {
         void this.startLiveSync({ silent: true, bestEffort: true });
       }
@@ -4547,7 +4544,7 @@ class RobloxSyncController {
     label: string,
     op: number,
     parameters: Record<string, unknown>,
-    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean } = {},
+    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean; poll?: boolean } = {},
   ): Promise<CommandRunResult> {
     return this.automationClient.runOperation(command, cfg, label, op, parameters, options);
   }
@@ -4964,6 +4961,10 @@ class RobloxSyncController {
 
   public async discardPendingEditorChanges(): Promise<void> {
     const count = this.daemonPendingCount;
+    if (count === 0) {
+      vscode.window.showInformationMessage("No editor changes are pending.");
+      return;
+    }
     await this.runDaemonPendingOperation(AUTOMATION_OP.discardPending);
     vscode.window.showInformationMessage(
       count === 1

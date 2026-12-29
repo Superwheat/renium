@@ -22,11 +22,14 @@ export function isBinaryProjectFile(uri: vscode.Uri): boolean {
   return /\.(renium|rbxm)$/i.test(uri.path);
 }
 
-/** The document that shows the file of `source` as lines of text. */
+/**
+ * The document that shows the file of `source` as lines of text. Its name does
+ * not end as a store's does: VS Code would open the store viewer on it.
+ */
 export function storeTextUri(source: vscode.Uri): vscode.Uri {
   return vscode.Uri.from({
     scheme: STORE_TEXT_SCHEME,
-    path: source.path,
+    path: `${source.path}.txt`,
     query: new URLSearchParams({ of: source.toString() }).toString(),
   });
 }
@@ -73,7 +76,7 @@ class StoreTextProvider implements vscode.TextDocumentContentProvider {
     const source = sourceOf(uri);
     const cli = this.resolveCli();
     if (!cli) {
-      throw new Error("Could not locate renium.exe. Set renium.cliPath or build the CLI.");
+      throw new Error("Renium was not found. Set renium.cliPath to it.");
     }
     if (source.scheme === "file") {
       return fs.existsSync(source.fsPath) ? textOfFile(cli.cliPath, cli.cwd, source.fsPath) : "";

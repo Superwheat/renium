@@ -171,13 +171,19 @@ pub(crate) fn run_git_checked(git_path: &str, args: &[String], cwd: &Path) -> Re
 
 /// What `run` gives, asked again while Git did nothing because another one
 /// writes the same file: `config` ends with 255 then, others name the lock of
-/// the index.
+/// the index. On Windows none can read a config that is just being replaced.
 pub(crate) fn after_other_gits(mut run: impl FnMut() -> io::Result<Output>) -> io::Result<Output> {
     let asked = Instant::now();
     loop {
         let output = run()?;
         let is_held = output.status.code() == Some(255)
-            || String::from_utf8_lossy(&output.stderr).contains("index.lock");
+            || [
+                "index.lock",
+                "/config': Permission denied",
+                "/config: Permission denied",
+            ]
+            .iter()
+            .any(|sign| String::from_utf8_lossy(&output.stderr).contains(sign));
         if !is_held || asked.elapsed() > Duration::from_secs(5) {
             return Ok(output);
         }

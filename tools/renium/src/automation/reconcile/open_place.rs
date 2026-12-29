@@ -237,6 +237,14 @@ impl PlaceState {
                 _ => None,
             }
         };
+        // The files may have a script in the other form of its file since. It
+        // goes by theirs, or they would seem to have another one.
+        let is_file = |path: &Path| Path::new(&context.root).join(path).is_file();
+        let as_filed = |script: &Path| {
+            let other = other_file_form(script);
+            let other = other.filter(|other| !is_file(script) && is_file(other));
+            other.unwrap_or_else(|| script.to_path_buf())
+        };
         let (mut read, mut renamed) = (PathMap::new(), HashSet::new());
         let (mut stores, mut named) = (PathMap::new(), HashSet::new());
         for (path, how) in assumed {
@@ -244,11 +252,15 @@ impl PlaceState {
                 continue;
             };
             if !is_store_path(path) {
-                let digest = match is_source_path(path) {
-                    true => crate::system::files::sha256_hex(bytes),
-                    false => held.keep(path, bytes.clone())?,
-                };
-                read.insert(path.clone(), digest);
+                if is_source_path(path) {
+                    let script = as_filed(path);
+                    if script != *path {
+                        renamed.insert(path.clone());
+                    }
+                    read.insert(script, crate::system::files::sha256_hex(bytes));
+                } else {
+                    read.insert(path.clone(), held.keep(path, bytes.clone())?);
+                }
                 continue;
             }
             let Some(known) = held.kept(path).map(SnapshotEntry::file) else {
@@ -292,7 +304,7 @@ impl PlaceState {
             renamed.extend(there.filter_map(|(_, script)| script.clone()));
             read.extend(scripts.into_iter().flatten().filter_map(|script| {
                 let digest = crate::system::files::sha256_hex(file(&script)?);
-                Some((script, digest))
+                Some((as_filed(&script), digest))
             }));
             let digest = held.keep(&path, &encode_settings_bytecode(&opened)?)?;
             read.insert(path, digest);

@@ -1696,7 +1696,7 @@ function steps.saved(who, change)
 	elseif #empty > 0 then
 		return `nothing is saved for {name} yet; the game read {table.concat(empty, ", ")}`
 	elseif inPlay then
-		return `the game has read and written no key with {name} or {id} in it`
+		return `before this chunk the game read and wrote no key with {name} or {id} in it`
 			.. (if #others > 0 then `; its keys: {table.concat(others, ", ", 1, math.min(#others, 10))}` else ", nor any other key")
 	end
 	return `no key with {name} or {id} in {table.concat(others, ", ")}`

@@ -361,7 +361,31 @@ fn read_link_manifest(path: &Path) -> Result<LinkManifest> {
     }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("Failed to read link manifest {}", path.display()))?;
+    check_merged(path, &raw)?;
     parse_link_manifest(&raw).with_context(|| format!("Invalid link manifest {}", path.display()))
+}
+
+/// A merge of a file of links or places as Renium writes that file.
+pub(super) fn link_file_text(name: &str, merged: &Value) -> Result<String> {
+    let text = merged.to_string();
+    Ok(match Path::new(name).file_name().and_then(OsStr::to_str) {
+        Some("renium-link.json") => serialize_link_manifest(&parse_link_manifest(&text)?)?,
+        Some("link.lock.json") => {
+            String::from_utf8(serialize_link_lock(&serde_json::from_str(&text)?)?)?
+        }
+        _ => serde_json::to_string_pretty(merged)?,
+    })
+}
+
+/// Refuses a file that Git left a conflict in.
+fn check_merged(path: &Path, raw: &str) -> Result<()> {
+    if raw.lines().any(|line| line.starts_with("<<<<<<< ")) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        bail!(
+            "{name} holds a merge conflict; `rbx vcm --staged {name}` merges the links of both sides, `--prefer ours|theirs` decides one that both changed, then `git add {name}`"
+        );
+    }
+    Ok(())
 }
 
 fn parse_link_manifest(raw: &str) -> Result<LinkManifest> {
@@ -562,6 +586,7 @@ fn read_link_lock(project_root: &Path) -> Result<LinkLock> {
     }
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("Failed to read Renium link lock {}", path.display()))?;
+    check_merged(&path, &raw)?;
     let mut lock: LinkLock = serde_json::from_str(&raw)
         .with_context(|| format!("Invalid Renium link lock {}", path.display()))?;
     if lock.version != 0 && lock.version != LINK_MANIFEST_VERSION {
@@ -798,6 +823,17 @@ fn ensure_git_source(
         run_git_checked(git_path, &owned, cwd)
     };
 
+    let fetched = |args: &[&str], cwd: &Path| {
+        git(args, cwd).map_err(|error| {
+            let error = format!("{error:#}");
+            let mut lines = error.lines().map(str::trim);
+            let told = lines.clone().find_map(|line| line.strip_prefix("fatal: "));
+            let told = told.or_else(|| lines.rfind(|line| !line.is_empty()));
+            let told = told.unwrap_or_default().trim_end_matches('.');
+            anyhow::anyhow!("{url} could not be fetched: {told}")
+        })
+    };
+
     let is_there = dir.symlink_metadata().is_ok();
     let is_foreign = is_there && !is_plain_clone(&dir) && config::distrust(project_root).is_some();
     if is_foreign || !dir.join(".git").exists() {
@@ -812,7 +848,7 @@ fn ensure_git_source(
             remove_path(&dir)?;
         }
         let dir_str = dir.to_string_lossy().into_owned();
-        git(
+        fetched(
             &["-c", "core.longpaths=true", "clone", url, &dir_str],
             cache_root,
         )?;
@@ -843,7 +879,7 @@ fn ensure_git_source(
             let requested = if offline {
                 cached_commit()?
             } else {
-                git(
+                fetched(
                     &[
                         "-C", &dir_str, "fetch", "origin", git_ref, "--tags", "--force",
                     ],
@@ -875,7 +911,7 @@ fn ensure_git_source(
             git(&["-C", &dir_str, "reset", "--hard", &requested], &dir)?;
         }
     } else if !offline && !read_only {
-        git(
+        fetched(
             &[
                 "-C", &dir_str, "fetch", "--all", "--tags", "--force", "--prune",
             ],
@@ -1480,6 +1516,30 @@ fn link_script_file_names(
     ))
 }
 
+/// The files a script or folder source has at a target.
+fn mirror_files(
+    project_root: &Path,
+    target: &LinkTargetRef,
+    storage: &LinkTargetStorage,
+    source: &Path,
+    source_is_dir: bool,
+) -> Result<Vec<LinkFilePair>> {
+    let containment_root = if storage.source_root.is_file() {
+        storage.source_root.parent().unwrap_or(project_root)
+    } else {
+        &storage.source_root
+    };
+    link_target_file_pairs_at(
+        target,
+        source,
+        source_is_dir,
+        &storage.naming,
+        &storage.target_path,
+        containment_root,
+        storage.source_is_file,
+    )
+}
+
 fn resolve_link_targets(
     project_root: &Path,
     src_root: &Path,
@@ -1555,20 +1615,8 @@ fn resolve_link_targets(
                                 link_target_segments(target).join(".")
                             ));
                         } else {
-                            let containment_root = if storage.source_root.is_file() {
-                                storage.source_root.parent().unwrap_or(project_root)
-                            } else {
-                                &storage.source_root
-                            };
-                            match link_target_file_pairs_at(
-                                target,
-                                source_root,
-                                *is_dir,
-                                &storage.naming,
-                                &storage.target_path,
-                                containment_root,
-                                storage.source_is_file,
-                            ) {
+                            match mirror_files(project_root, target, &storage, source_root, *is_dir)
+                            {
                                 Ok(files) => {
                                     entry.resolved = true;
                                     entry.files = files;

@@ -135,7 +135,7 @@ export class AutomationClient {
     label: string,
     op: number,
     parameters: Record<string, unknown>,
-    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean } = {},
+    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean; poll?: boolean } = {},
   ): Promise<CommandRunResult> {
     await this.ensure(command, config);
     if (op === AUTOMATION_OP.studios || UNBOUND_OPS.has(op)
@@ -144,11 +144,11 @@ export class AutomationClient {
     }
     const requireRuntime = operationRequiresRuntime(op, parameters);
     const waitFrom = options.edit ? this.startedAt : Date.now();
-    let contextId = await this.ensureContext(config, requireRuntime, waitFrom);
+    let contextId = await this.ensureContext(config, requireRuntime, waitFrom, options.poll);
     let result = await this.send(config, label, op, contextId, parameters, options);
     if (result.automationError?.c === "stale_cx") {
       this.context = undefined;
-      contextId = await this.ensureContext(config, requireRuntime, waitFrom);
+      contextId = await this.ensureContext(config, requireRuntime, waitFrom, options.poll);
       result = await this.send(config, label, op, contextId, parameters, options);
     }
     return result;
@@ -309,6 +309,7 @@ export class AutomationClient {
     config: AutomationClientConfig,
     requireRuntime: boolean,
     waitFrom = Date.now(),
+    poll = false,
   ): Promise<number> {
     const key = JSON.stringify({
       projectRoot: path.resolve(config.projectRoot),
@@ -318,7 +319,8 @@ export class AutomationClient {
     if (this.context?.key === key) {
       return this.context.id;
     }
-    const deadline = waitFrom + editorBridgeWaitSeconds(config) * 1_000 + 2_000;
+    const waitMs = editorBridgeWaitSeconds(config) * 1_000 + 2_000;
+    let deadline = waitFrom + waitMs;
     let observedConnection = false;
     let offeredInit = false;
     while (true) {
@@ -340,6 +342,7 @@ export class AutomationClient {
           && await this.onMissingProject(config.projectRoot)
         ) {
           offeredInit = true;
+          deadline = Date.now() + waitMs;
           continue;
         }
         throw commandFailure(bound, "Opening this project");
@@ -356,29 +359,37 @@ export class AutomationClient {
       if (!requireRuntime) {
         return id;
       }
+      if (poll) {
+        throw new NoStudioError();
+      }
       if (observedConnection) {
         throw new Error("Connected Studio windows do not match this project's target. Open the paired place or select the intended place, then retry.");
       }
       let runtimeConnected = false;
       do {
+        // Renium answers once a Studio connects or this time is over.
+        const waitSeconds = Math.max(0, deadline - Date.now()) / 1_000;
         const status = await this.send(
           config,
           "studios",
           AUTOMATION_OP.studios,
           id,
-          {},
-          { quietWait: true, timeoutMs: 1_000 },
+          { waitSeconds },
+          { quietWait: true, timeoutMs: waitSeconds * 1_000 + 2_000 },
         );
         if (status.code !== 0) {
           break;
         }
-        const clients = (status.result as Record<string, unknown> | undefined)?.clients;
+        const studios = status.result as Record<string, unknown> | undefined;
+        if (studios?.mayConnect === false) {
+          break;
+        }
+        const clients = studios?.clients;
         if (Array.isArray(clients) && clients.length > 0) {
           runtimeConnected = true;
           observedConnection = true;
           break;
         }
-        await delay(50);
       } while (Date.now() < deadline);
       if (!runtimeConnected) {
         throw new NoStudioError();

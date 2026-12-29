@@ -39,12 +39,9 @@ body * {
 }
 `;
 
-interface PropertiesHtmlOptions {
-    showToggleButton?: boolean;
-    showFilterInput?: boolean;
-}
+const TOPBAR = '<div class="topbar"><input id="filter" class="filter" type="text" placeholder="Filter Properties" spellcheck="false" /></div>';
 
-export function getPropertiesHtml(extensionUri: vscode.Uri, options: PropertiesHtmlOptions = {}): string {
+export function getPropertiesHtml(extensionUri: vscode.Uri): string {
     const htmlPath = path.join(extensionUri.fsPath, "resources", "properties.html");
     const cssPath = path.join(extensionUri.fsPath, "resources", "properties.css");
     const sortersPath = path.join(extensionUri.fsPath, "resources", "robloxPropertySorters.js");
@@ -73,9 +70,7 @@ export function getPropertiesHtml(extensionUri: vscode.Uri, options: PropertiesH
         htmlContent = htmlContent.replace('[[themeStyle]]', '');
         htmlContent = htmlContent.replace('<link href="[[styleUri]]" rel="stylesheet">', styleTag);
         htmlContent = htmlContent.replace('<script>', `${sortersScriptTag}\n<script>`);
-        htmlContent = htmlContent.replace('[[topbarHtml]]', getTopbarHtml(options));
-        htmlContent = htmlContent.replace('[[scriptElements]]', getScriptElements(options));
-        htmlContent = htmlContent.replace('[[filterLogic]]', getFilterLogic(options));
+        htmlContent = htmlContent.replace('[[topbarHtml]]', TOPBAR);
 
         return htmlContent;
     } catch (error) {
@@ -90,7 +85,7 @@ export function getPropertiesHtml(extensionUri: vscode.Uri, options: PropertiesH
 </head>
 <body>
 	<div class="root">
-		${getTopbarHtml(options)}
+		${TOPBAR}
 		<div id="scroller" class="scroller">
 			<div id="properties-container">Failed to load properties interface</div>
 		</div>
@@ -98,78 +93,4 @@ export function getPropertiesHtml(extensionUri: vscode.Uri, options: PropertiesH
 </body>
 </html>`;
     }
-}
-
-function getTopbarHtml(options: PropertiesHtmlOptions): string {
-    const { showToggleButton = false, showFilterInput = false } = options;
-
-    if (!showToggleButton && !showFilterInput) {
-        return '';
-    }
-
-    let topbarContent = '';
-
-    if (showToggleButton) {
-        topbarContent += '<button id="toggle-mode" class="toggle-button" title="Toggle Panel Mode">&harr;</button>';
-    }
-
-    if (!showFilterInput) {
-        topbarContent += '<span id="properties-title" class="properties-title">Properties</span>';
-    }
-
-    if (showFilterInput) {
-        topbarContent += '<input id="filter" class="filter" type="text" placeholder="Filter Properties" spellcheck="false" />';
-    }
-
-    return `<div class="topbar">${topbarContent}</div>`;
-}
-
-function getScriptElements(options: PropertiesHtmlOptions): string {
-    const { showToggleButton = false, showFilterInput = false } = options;
-
-    let scriptElements = '';
-
-    if (showToggleButton) {
-        scriptElements += `
-		const toggleButton = document.getElementById("toggle-mode");
-		toggleButton.addEventListener("click", () => {
-			vscode.postMessage({
-				type: "togglePanelMode"
-			});
-		});`;
-    }
-
-    if (showFilterInput) {
-        scriptElements += `
-		const filterInput = document.getElementById("filter");
-		filterInput.addEventListener("input", () => {
-			filterText = (filterInput.value || "").trim().toLowerCase();
-			render();
-		});
-
-		filterInput.addEventListener("keydown", (e) => {
-			if (e.key === "Escape") {
-				filterInput.value = "";
-				filterText = "";
-				render();
-			}
-		});`;
-    }
-
-    return scriptElements;
-}
-
-function getFilterLogic(options: PropertiesHtmlOptions): string {
-    const { showFilterInput = false } = options;
-
-    if (showFilterInput) {
-        return `
-		let filterText = "";
-		if (!filterText) return true;
-		const name = (prop.name || "").toString().toLowerCase();
-		const category = (prop.category || "Other").toString().toLowerCase();
-		const type = (prop.type || "").toString().toLowerCase();
-		return name.includes(filterText) || category.includes(filterText) || type.includes(filterText);`;
-    }
-    return `return true;`;
 }
