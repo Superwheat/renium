@@ -36,10 +36,13 @@ use crate::settings::bytecode::{
 };
 use crate::system::files::{exact_path_key, path_extension_is, service_settings_path};
 use crate::system::listing::Listing;
-use crate::tests::support::{SimRng, run_seeds};
+use crate::tests::support::{SimRng, run_seeds_and};
 
 const DEFAULT_SEEDS: u64 = 8;
 const STEPS: usize = 10;
+/// Others write a store during a push that sends new scripts of it, before a
+/// file that makes instances comes to the service or goes.
+const OTHER_STORES: [u64; 2] = [1883, 1919];
 const PROJECT: &str = r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/Shared"}},"ServerScriptService":{"Server":{"$path":"src/Server"}}}}"#;
 /// Of every second seed, whose folders also hold files that make instances.
 const RULES: &str = r#""syncRules":[{"pattern":"**/*.json","use":"json","suffix":".json"},{"pattern":"**/*.txt","use":"txt","suffix":".txt"}],"tree""#;
@@ -279,7 +282,7 @@ impl Project {
 
     /// Writes the stores of a push as it ends.
     fn finish(&mut self, mut changes: EditorChangeSet) -> Result<(), String> {
-        EditorSettingsTransaction::apply(&mut changes)
+        EditorSettingsTransaction::apply(&mut changes, (&self.root, &self.root))
             .map_err(text)?
             .commit();
         for script in (changes.source_changes.iter()).filter(|change| !change.deleted) {
@@ -584,5 +587,5 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn a_kept_staged_copy_pushes_what_a_fresh_one_does_after_seeded_edits() {
-    run_seeds(DEFAULT_SEEDS, run_seed);
+    run_seeds_and(DEFAULT_SEEDS, &OTHER_STORES, run_seed);
 }

@@ -63,8 +63,8 @@ use rbx_reflection::ReflectionDatabase;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-fn apply_editor_settings_writes(changes: &mut EditorChangeSet) -> Result<()> {
-    let transaction = EditorSettingsTransaction::apply(changes)?;
+fn apply_editor_settings_writes(changes: &mut EditorChangeSet, root: &Path) -> Result<()> {
+    let transaction = EditorSettingsTransaction::apply(changes, (root, root))?;
     transaction.commit();
     Ok(())
 }
@@ -85,7 +85,7 @@ fn collect_and_apply_editor_changes(
         )
     })
     .unwrap();
-    apply_editor_settings_writes(&mut changes).unwrap();
+    apply_editor_settings_writes(&mut changes, project_root).unwrap();
     changes
 }
 
