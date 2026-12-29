@@ -1679,9 +1679,6 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     if result["alreadyRunning"] == true {
         // The scripts it runs are older than this push.
         args.push = None;
-        if !args.stop_after {
-            result["note"] = json!(RAN_BEFORE);
-        }
     } else if let Some(place) = place.as_deref()
         && !args.stop_after
     {
@@ -4696,8 +4693,7 @@ fn start_play_with_retries(
     }
 }
 
-const ALREADY_RUNNING_NOTE: &str =
-    "nothing was started: state from earlier calls remains; rbx play -r starts fresh";
+const ALREADY_RUNNING_NOTE: &str = "nothing was started: state from earlier calls remains; rbx play -r starts fresh. When it is another agent's, `-w 300` waits for its end";
 
 /// The answer of a start that found a session running: the controller's
 /// status, marked so the caller does not take what follows for a fresh
@@ -5242,8 +5238,6 @@ fn started_result(
     }
     result
 }
-
-const RAN_BEFORE: &str = "this Play ran before, with all that earlier calls changed in it. Yours: `rbx play -r` starts afresh. Another agent's: `-w 300` waits for its end, `rbx turn NAME MINUTES WHY` gets in line for Studio";
 
 fn multi_client_note(players: u32) -> String {
     format!(
