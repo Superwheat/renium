@@ -1063,6 +1063,16 @@ fn load_classes_for(command: &str) {
     }
 }
 
+/// What Git starts for its own commands. They have to work whatever state the
+/// project is in, and may change nothing in it.
+fn is_asked_by_git(command: &Commands) -> bool {
+    match command {
+        Commands::VcFilter | Commands::VcTextconv(_) => true,
+        Commands::VcMerge(merge) => merge.staged.is_none(),
+        _ => false,
+    }
+}
+
 fn run_cli_from_args(
     raw_arguments: Vec<std::ffi::OsString>,
     mut session: Option<&mut WorkerSession>,
@@ -1083,6 +1093,9 @@ fn run_cli_from_args(
         cli.command,
         Commands::BridgeDaemon(_) | Commands::ExplorerDaemon(_) | Commands::Mcp(_)
     ));
+    if is_asked_by_git(&cli.command) {
+        return cli::dispatch::dispatch(cli.command, None);
+    }
     if let Some(root) = &root {
         enter_leading_root(root, &cli.command)?;
     } else if std::env::current_dir().is_err() {

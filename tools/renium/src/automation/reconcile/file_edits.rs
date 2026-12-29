@@ -3,7 +3,10 @@ use std::borrow::Cow;
 use super::common_state::{ChosenPart, part_of_change, scripts_placed_by, studio_store_after};
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
-use super::merge::{hold_same_scripts, paths_as_held, script_paths_of, scripts_document};
+use super::merge::{
+    hold_same_scripts, paths_as_held, script_paths_by_settings_id, script_paths_of,
+    scripts_document,
+};
 use super::unlike_rows::held_structure;
 use super::*;
 use crate::project::package_links::LinkEnforcement;
@@ -1120,8 +1123,38 @@ impl MergedEdits {
         }
         let paths = (stage.publish_paths(), &*unsent);
         remember_sent(context, bridge, paths, &held, (&settled, scripts))?;
+        if reopened.is_some() || !stores_tell_scripts(root, project, &merged, &sent)? {
+            return Ok((summary, None));
+        }
         studio_order::stand_in_order(&mut merged, &order)?;
         let left = LeftAlone::of(&held, &merged, changes.editor);
-        Ok((summary, reopened.is_none().then_some((left, merged))))
+        Ok((summary, Some((left, merged))))
     }
+}
+
+/// Whether Studio's stores that the `files` lack, which `held` has as they were
+/// before a push, tell of the scripts there as it `sent` them.
+fn stores_tell_scripts(
+    root: &Path,
+    files: &ProjectSnapshot,
+    held: &ProjectSnapshot,
+    sent: &HashSet<PathBuf>,
+) -> Result<bool> {
+    let lost = (held.entries.keys())
+        .filter(|path| is_store_path(path) && !files.entries.contains_key(*path));
+    for (store, folder) in super::common_state::script_folders(root, lost) {
+        let scripts = (sent.iter())
+            .filter(|path| is_source_path(path) && path.starts_with(&folder))
+            .collect::<Vec<_>>();
+        if scripts.is_empty() {
+            continue;
+        }
+        let named = script_paths_by_settings_id(&held.entries, store)?;
+        let named = named.into_values().collect::<HashSet<_>>();
+        let tells = |path: &&PathBuf| named.contains(*path) == held.entries.contains_key(*path);
+        if !scripts.iter().all(tells) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

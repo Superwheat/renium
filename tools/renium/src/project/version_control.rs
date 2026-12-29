@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -19,6 +19,8 @@ use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
 use crate::editor::document::keep_fields_of;
 use crate::editor::paths::{TreePaths, build_editor_source_paths_by_index};
 use crate::editor::sync::is_lua_source_class;
+use crate::project::config::PROJECT_FILE_NAME;
+use crate::project::git_filter;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 pub(crate) use crate::project::place_diff_words::conflict_lines;
 use crate::rbx::model::read_settings_model_document;
@@ -27,8 +29,9 @@ use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode,
-    SettingsBytecodeInstance, decode_settings_bytecode, for_each_reference, for_each_reference_mut,
-    reference_leads_out_of, reindex_store_reference_indices,
+    SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
+    for_each_reference, for_each_reference_mut, reference_leads_out_of,
+    reindex_store_reference_indices,
 };
 use crate::settings::equivalence::{
     reconciliation_property_values_equal, reconciliation_store_property_values_equal,
@@ -38,8 +41,8 @@ use crate::snapshot::refs::{
     InstanceNames, remap_store_reference_ids, stabilize_record_references, store_service,
 };
 use crate::system::files::{
-    atomic_write_file, fnv1a_hex, read_if_there, resolve_link_project_root, strip_extended_prefix,
-    write_bytes_if_changed, write_shared_file,
+    atomic_write_file, fnv1a_hex, read_if_there, resolve_link_project_root, write_bytes_if_changed,
+    write_shared_file,
 };
 use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
 
@@ -57,9 +60,9 @@ const VC_GITATTRIBUTES_TEMPLATE: &str = "\
 *.md text eol=lf
 *.rbxmx text eol=lf
 *.rbxlx text eol=lf
-*.renium binary diff=renium merge=renium
-*.rbxm binary
-*.rbxl binary
+*.renium -text filter=renium diff=renium merge=renium
+*.rbxm binary diff=renium
+*.rbxl binary diff=renium
 *.png binary
 *.jpg binary
 *.jpeg binary
@@ -101,7 +104,7 @@ fn vc_run_git(git_path: &str, args: &[&str], cwd: &Path) -> Result<String> {
     run_git_checked(git_path, &owned, cwd)
 }
 
-fn append_missing_lines<'a>(
+pub(super) fn append_missing_lines<'a>(
     path: &Path,
     heading: Option<&str>,
     required: impl IntoIterator<Item = &'a str>,
@@ -215,10 +218,12 @@ pub(crate) fn vc_init(args: VcInitArgs) -> Result<()> {
 pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
     let project_root = resolve_link_project_root(&args.project_root)?;
 
+    // Stores that Git LFS keeps stay there.
+    let other_filter = git_filter::other_filter(&args.git_path, &project_root);
+    let attributes = (VC_GITATTRIBUTES_TEMPLATE.lines())
+        .filter(|line| other_filter.is_none() || *line != git_filter::STORES);
     let attributes_path = project_root.join(".gitattributes");
-    let wrote_gitattributes =
-        !append_missing_lines(&attributes_path, None, VC_GITATTRIBUTES_TEMPLATE.lines())?
-            .is_empty();
+    let wrote_gitattributes = !append_missing_lines(&attributes_path, None, attributes)?.is_empty();
 
     let ignore_path = project_root.join(".gitignore");
     let added_ignore_lines = append_missing_lines(
@@ -241,6 +246,8 @@ pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
 
     let mut git_initialized = false;
     let mut git_configured = false;
+    let mut turned_to_text = 0;
+    let mut kept_binary = Vec::new();
     let mut git_root = Value::Null;
     let mut remote = Value::Null;
     if !args.skip_git {
@@ -261,47 +268,18 @@ pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
         ) {
             git_root = json!(top.trim());
         }
-        let exe = std::env::current_exe()
-            .ok()
-            .map(strip_extended_prefix)
-            .and_then(|path| path.to_str().map(str::to_string))
-            .unwrap_or_else(|| "renium".to_string())
-            .replace('\\', "/");
-        let exe = if exe.contains(' ') {
-            format!("\"{exe}\"")
-        } else {
-            exe
-        };
-        vc_run_git(
-            &args.git_path,
-            &[
-                "config",
-                "diff.renium.textconv",
-                &format!("{exe} vc-textconv"),
-            ],
-            &project_root,
-        )?;
-        vc_run_git(
-            &args.git_path,
-            &["config", "merge.renium.name", "Renium settings store merge"],
-            &project_root,
-        )?;
-        // The head of each hunk names the instance its lines belong to.
-        vc_run_git(
-            &args.git_path,
-            &["config", "diff.renium.xfuncname", "^= (.*)$"],
-            &project_root,
-        )?;
-        vc_run_git(
-            &args.git_path,
-            &[
-                "config",
-                "merge.renium.driver",
-                &format!("{exe} vc-merge \"%O\" \"%A\" \"%B\" --path %P"),
-            ],
-            &project_root,
-        )?;
+        git_filter::configure(&args.git_path, &project_root)?;
         git_configured = true;
+        if other_filter.is_none() {
+            git_filter::write_stores(&project_root)?;
+            (turned_to_text, kept_binary) =
+                git_filter::turn_to_text(&args.git_path, &project_root)?;
+        }
+        if turned_to_text > 0 {
+            // The commit of the texts has to name their filter.
+            let add = ["add", "--", ".gitattributes"];
+            vc_run_git(&args.git_path, &add, &project_root)?;
+        }
         if let Some(url) = &args.remote {
             let has_origin = vc_run_git(
                 &args.git_path,
@@ -334,6 +312,9 @@ pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
         "reniumIgnoreUpdated": renium_ignore_updated,
         "gitInitialized": git_initialized,
         "gitConfigured": git_configured,
+        "storesStagedAsText": turned_to_text,
+        "storesKeptBinary": kept_binary,
+        "storesKeptBy": other_filter,
         "gitRoot": git_root,
         "remote": remote,
         "workflow": workflow,
@@ -349,15 +330,15 @@ fn tell_changes_on_github(git_path: &str, project_root: &Path) -> Result<PathBuf
         |top| PathBuf::from(top.trim()),
     );
     let folder = asked("--show-prefix").unwrap_or_default();
-    let folder = match folder.trim().trim_end_matches('/') {
-        "" => ".",
-        folder => folder,
-    };
+    let file = crate::project::config::own_project_file(project_root)?;
+    let file = file.as_deref().and_then(Path::file_name);
+    let file = file.map_or(PROJECT_FILE_NAME.into(), |file| file.to_string_lossy());
+    let project = format!("{}{file}", folder.trim());
     let workflow = repository.join(".github/workflows/renium-game-changes.yml");
     let text = GAME_CHANGES
         .replace("\r\n", "\n")
         .replace("{version}", env!("CARGO_PKG_VERSION"))
-        .replace("\"{folder}\"", &serde_json::to_string(folder)?);
+        .replace("\"{project}\"", &serde_json::to_string(&project)?);
     fs::create_dir_all(workflow.parent().unwrap_or(&repository))?;
     atomic_write_file(&workflow, text.as_bytes())?;
     Ok(workflow)
@@ -764,20 +745,45 @@ fn text_record<'a>(
     }
 }
 
+/// The text of a file for `git diff`: a store as the repository holds it, but
+/// for its binary payloads, which their keys stand for, and a model or place
+/// as `rbx v` prints it. Git ends the whole diff where this fails, so a file
+/// that is none of these is shown as it is, or told of in one line.
 pub(crate) fn vc_textconv(args: VcTextconvArgs) -> Result<()> {
-    let metadata = fs::metadata(&args.file)
-        .with_context(|| format!("Failed to stat {}", args.file.display()))?;
-    if metadata.len() == 0 {
+    let bytes =
+        fs::read(&args.file).with_context(|| format!("Failed to read {}", args.file.display()))?;
+    if bytes.is_empty() {
         println!("# renium store: empty file");
         return Ok(());
     }
+    if bytes.starts_with(b"<roblox") {
+        let shown =
+            print_pieces(|out| place_text(&args.file, ViewPart::WHOLE, VIEW_ROWS_AT_ONCE, out));
+        if let Err(error) = shown {
+            println!("{}", cannot_be_read(&bytes, &error));
+        }
+        return Ok(());
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(bytes) => {
+            let bytes = bytes.into_bytes();
+            let shown = crate::settings::text::text_to_show(&bytes);
+            shown.unwrap_or_else(|error| cannot_be_read(&bytes, &error) + "\n")
+        }
+    };
     print_pieces(|out| {
-        store_text(
-            SettingsBytecode::read_whole_by_rows(&args.file)?,
-            ViewPart::WHOLE,
-            out,
-        )
+        out(crate::settings::text::without_data(&text).to_string());
+        Ok(())
     })
+}
+
+fn cannot_be_read(bytes: &[u8], error: &anyhow::Error) -> String {
+    format!(
+        "# {} bytes that cannot be read, {}: {error:#}",
+        bytes.len(),
+        fnv1a_hex(bytes)
+    )
 }
 
 /// What `settings_doc_to_json_tree` reads of a document beside the values of
@@ -2948,6 +2954,16 @@ pub(crate) struct Repository {
     inside: String,
 }
 
+/// Whether a file is a store as text.
+fn is_text(file: &Path) -> bool {
+    fs::read(file).is_ok_and(|bytes| crate::settings::text::is_text_store(&bytes))
+}
+
+const HOLDS_NO_PROJECT: &str = "does not hold this project";
+/// The project file of an empty project, told from every written one by its
+/// comment.
+const NO_PROJECT: &str = "{\"schemaVersion\": 1} // the commit holds no project\n";
+
 impl Repository {
     pub(crate) fn of(root: &Path) -> Result<Self> {
         let asked = ["rev-parse", "--show-toplevel", "--show-prefix"].map(str::to_string);
@@ -2965,27 +2981,91 @@ impl Repository {
     pub(crate) fn checkout(&self, commit: &str, folder: &Path) -> Result<()> {
         let index = folder.join(".renium").join("index");
         fs::create_dir_all(index.with_file_name(""))?;
-        let git = |arguments: &[&str]| -> Result<()> {
-            let output = hidden_command("git")
+        let project = self.top.join(&self.inside);
+        let git = |arguments: &[&str]| {
+            let mut command = hidden_command("git");
+            command
                 .args(arguments)
                 .current_dir(&self.top)
                 .env("GIT_INDEX_FILE", &index)
-                .output()
-                .context("Could not run git")?;
-            if !output.status.success() {
-                bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-            }
-            Ok(())
+                .env(git_filter::PROJECT_FOLDER, &project);
+            git_filter::ended(command.output())
         };
         let tree = format!("{commit}:{}", self.inside);
         let to = format!("--work-tree={}", folder.display());
+        // The first time Git writes the stores as their texts.
+        let raw = !index.exists() && git_filter::is_filtered(&project, &self.top);
+        let filter = match raw {
+            true => &["-c", "filter.renium.process="][..],
+            false => &[],
+        };
         let whole = ["-c", "core.sparseCheckout=false", "read-tree"];
-        let written = git(&[&[to.as_str()], &whole[..], &["--reset", "-u", &tree]].concat());
+        let whole = [&[&*to], filter, &whole, &["--reset", "-u", &tree]].concat();
+        let (written, changed) = rayon::join(
+            || git(&whole),
+            || raw.then(|| self.changed_stores(commit)).flatten(),
+        );
         if written.is_err() {
             git(&["rev-parse", "--verify", &tree])
-                .with_context(|| format!("{commit} does not hold this project"))?;
+                .with_context(|| format!("{commit} {HOLDS_NO_PROJECT}"))?;
         }
-        written
+        written?;
+        match raw {
+            true => self.write_stores(folder, changed.as_ref()),
+            false => Ok(()),
+        }
+    }
+
+    /// The stores that differ between a commit and the working tree.
+    fn changed_stores(&self, commit: &str) -> Option<HashSet<String>> {
+        let asked = ["diff-index", "--name-only", "--relative", "-z", commit];
+        let asked = [&asked[..], &["--", "*.renium"]].concat();
+        let asked = asked.into_iter().map(str::to_string).collect::<Vec<_>>();
+        let listed = run_git_bytes("git", &asked, &self.top.join(&self.inside)).ok()?;
+        let listed = String::from_utf8(listed).ok()?;
+        let stores = listed.split_terminator('\0').map(str::to_string);
+        Some(stores.collect())
+    }
+
+    /// Gives the stores Git wrote as texts to `folder` their own form. Those
+    /// that did not change stand in the working tree in it.
+    fn write_stores(&self, folder: &Path, changed: Option<&HashSet<String>>) -> Result<()> {
+        let files = walkdir::WalkDir::new(folder).into_iter().flatten();
+        let stores = files.filter(|file| file.path().extension() == Some("renium".as_ref()));
+        stores.par_bridge().try_for_each(|store| {
+            let store = store.path();
+            if !is_text(store) {
+                return Ok(());
+            }
+            let inside = store.strip_prefix(folder)?;
+            let own = self.top.join(&self.inside).join(inside);
+            let name = inside.to_string_lossy().replace('\\', "/");
+            let same = changed.is_some_and(|changed| !changed.contains(&name));
+            if same && fs::copy(&own, store).is_ok() {
+                return Ok(());
+            }
+            git_filter::write_store(store, &own.to_string_lossy())
+        })
+    }
+
+    /// `checkout` for a comparison, where a commit from before the project
+    /// began, such as that of a README, stands for an empty project.
+    pub(crate) fn checkout_or_empty(&self, commit: &str, folder: &Path) -> Result<()> {
+        let file = folder.join(PROJECT_FILE_NAME);
+        if fs::read(&file).is_ok_and(|text| text == NO_PROJECT.as_bytes()) {
+            fs::remove_file(&file)?;
+        }
+        match self.checkout(commit, folder) {
+            Err(error) if error.to_string().ends_with(HOLDS_NO_PROJECT) => {
+                fs::remove_dir_all(folder)?;
+                fs::create_dir_all(folder)?;
+            }
+            written => written?,
+        }
+        if crate::project::config::own_project_file(folder)?.is_none() {
+            fs::write(file, NO_PROJECT)?;
+        }
+        Ok(())
     }
 }
 
@@ -2997,11 +3077,7 @@ pub(super) fn checkout_revision(
 ) -> Result<()> {
     let root = crate::project::config::load_project(project, None)?.root;
     let commit = commit_id(&root, revision)?;
-    let checkout = Repository::of(&root)?.checkout(&commit, folder);
-    checkout.map_err(|error| match error.to_string().starts_with(&commit) {
-        true => anyhow!("{revision} does not hold this project"),
-        false => error,
-    })
+    Repository::of(&root)?.checkout_or_empty(&commit, folder)
 }
 
 /// A commit as a list names it.
@@ -3169,6 +3245,14 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
         .path
         .clone()
         .unwrap_or_else(|| ours.display().to_string());
+    // Git keeps what its merge driver writes as it is, and holds the stores
+    // of a project as text.
+    let as_text = args.output.is_none() && [&ours, &theirs].iter().any(|side| is_text(side));
+    if let Some(path) = args.path.as_ref().filter(|_| from_git) {
+        for side in [&base, &ours, &theirs] {
+            git_filter::write_store(side, path)?;
+        }
+    }
     // Whatever keeps the stores from being merged by their rows is said by
     // the merge of the whole documents. The merge by rows writes over ours,
     // in its blocks.
@@ -3215,6 +3299,13 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
     }
 
     let out_path = args.output.clone().unwrap_or_else(|| ours.clone());
+    let merged = match merged {
+        MergedStore::Document(merged) if as_text => {
+            let instances = merged.instances.len();
+            MergedStore::File(encode_settings_bytecode(&merged)?, instances)
+        }
+        merged => merged,
+    };
     let instances = match merged {
         MergedStore::Document(merged) => {
             merged.write_file(&out_path)?;
@@ -3225,6 +3316,10 @@ pub(crate) fn vc_merge(mut args: VcMergeArgs) -> Result<()> {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("Failed to create {}", parent.display()))?;
             }
+            let file = match as_text {
+                true => git_filter::stored(file),
+                false => file,
+            };
             write_bytes_if_changed(&out_path, &file)?;
             instances
         }
