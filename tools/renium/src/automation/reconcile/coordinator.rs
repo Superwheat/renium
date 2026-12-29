@@ -2115,9 +2115,11 @@ impl Coordinator {
                     guard: Some(&studio_guard),
                     args,
                     expected_project: Some(&editor),
-                    kept_stores: (merged.entries.keys().filter(|path| is_left_out(path)))
-                        .chain(&changes.editor)
-                        .cloned()
+                    kept_stores: (changes.editor.iter().cloned())
+                        .chain(left_out.iter().flat_map(|_| {
+                            let source = Path::new(&context.source);
+                            super::lost_stores::stores_not_there(root, source, &sync_services())
+                        }))
                         .collect(),
                     merged: None,
                 },

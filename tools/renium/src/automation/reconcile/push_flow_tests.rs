@@ -4458,6 +4458,60 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     Ok(())
 }
 
+/// At a commit from before Renium a start sends the scripts Git changed and
+/// writes no store, also not the ids that a push gives one.
+#[test]
+fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let script = PathBuf::from("src/ReplicatedStorage/Main.luau");
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    let main = settings_instance("Main", "Main", "ModuleScript", Some(0));
+    document.instances.push(main);
+    document.write_file(&root.join(&store))?;
+    fs::write(root.join(&script), "return 1")?;
+    let tree = r#""tree":{"ReplicatedStorage":{"$path":"src/ReplicatedStorage"}}"#;
+    let rojo = format!(r#"{{"name":"g",{tree}}}"#);
+    fs::write(root.join("default.project.json"), rojo)?;
+    let shared = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
+    fs::write(&context.project, shared)?;
+    let synced = capture_snapshot(root, &[script.clone(), store.clone()])?;
+    replace_capture(synced.clone());
+    let coordinator = Coordinator::default();
+    let mut setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+    fs::remove_file(root.join(&store))?;
+    fs::write(root.join(&script), "return 2")?;
+    let written = store.clone();
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            assert!(input.kept_stores.contains(&written));
+            assert_eq!(input.plan.changed_paths, [script]);
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(true),
+            })
+        }));
+    });
+    coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
+    assert!(MUTATION.with(|slot| slot.borrow().is_none()));
+    assert!(setup.conflicts.is_empty() && setup.error.is_none());
+    assert!(!root.join(&store).exists());
+    let baseline = load_record(context, &setup.key)?.unwrap().baseline.unwrap();
+    let baseline = baseline.load(root, &setup.key)?;
+    assert!(baseline.entries.contains_key(&store));
+    Ok(())
+}
+
 /// Git takes a store away together with the script below another, whose file
 /// is `Main.luau` then.
 #[test]
