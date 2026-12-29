@@ -68,6 +68,10 @@ struct Session {
     network: BTreeMap<String, Value>,
     outdated: bool,
     changed: Vec<String>,
+    /// The scripts it tries in place of the project's.
+    trial: Option<(String, String)>,
+    /// The agents that know of them.
+    told_trial: HashSet<String>,
     /// The agents in it, each with how many of `changed` it was told of.
     agents: HashMap<String, usize>,
     /// The agents that were not told yet that the session they worked in, the
@@ -115,9 +119,27 @@ pub(super) fn began(
             network: BTreeMap::new(),
             outdated: false,
             changed: Vec::new(),
+            trial: None,
+            told_trial: HashSet::new(),
             lost,
         },
     );
+}
+
+/// Notes what the session that began last tries: what was `asked` for and the
+/// scripts it is.
+pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.trial = Some((asked.to_string(), said.to_string()));
+        session.told_trial.insert(session.began.by.agent.clone());
+    }
+}
+
+/// What the last session was asked to try.
+pub(super) fn tried(edit_runtime_id: &str) -> Option<String> {
+    let sessions = SESSIONS.lock_recover();
+    let (asked, _) = sessions.get(edit_runtime_id)?.trial.as_ref()?;
+    Some(asked.clone())
 }
 
 /// Notes the play servers of the session that began last.
@@ -409,6 +431,14 @@ pub(crate) fn news(edit_runtime_id: &str, tests: bool) -> Vec<String> {
     if caller.process != session.began.by.process && session.lost.remove(&caller.agent) {
         news.push(format!(
             "This is a new Play, started {}; what was set up in the last one is gone",
+            session.began.told()
+        ));
+    }
+    if let Some((asked, said)) = &session.trial
+        && (session.told_trial.insert(caller.agent.clone()) || tests)
+    {
+        news.push(format!(
+            "This Play, started {}, does not run the project's scripts but tries others, with {asked}: {said}. `rbx play -r` starts the project's",
             session.began.told()
         ));
     }

@@ -76,6 +76,7 @@ pub(crate) mod sessions;
 mod start_memory;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
+pub(crate) mod trial;
 mod wait_parts;
 mod watched_value;
 
@@ -92,6 +93,7 @@ use start_memory::LastStart;
 pub(crate) use start_memory::{
     DEFAULT_UNTIL_SECONDS, START_CONDITION_FILE, one_line, start_condition,
 };
+use trial::Trial;
 pub(crate) use wait_parts::{condition_client, screen_condition};
 
 fn console_entry_level(entry: &Value) -> &str {
@@ -1561,7 +1563,16 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     } else {
         op::PLAY_START
     };
+    if starts {
+        args.trial = Trial::of(
+            &args.with,
+            args.random,
+            place.as_deref(),
+            &std::env::current_dir()?,
+        )?;
+    }
     let mut parameters = json!({
+        "trial": args.trial,
         "players": args.players,
         "addPlayers": args.add_players,
         "leave": args.leave,
@@ -1675,6 +1686,12 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         push_summary = push_before_play(&args)?;
         launch(parameters)?
     };
+    if args.trial.is_some() && result["trial"].is_null() {
+        stop_play(stop_parameters)?;
+        bail!(
+            "The session was ended: the running Renium daemon is older than this rbx and started the project's scripts. Run rbx dm stop, then repeat this"
+        );
+    }
     if let Some(push) = push_summary {
         result["push"] = push;
     }
@@ -1691,9 +1708,12 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         // The scripts it runs are older than this push.
         args.push = None;
     } else if let Some(place) = place.as_deref()
-        && !args.stop_after
+        && !args.stop
     {
-        let _ = LastStart::of(&args).save(place);
+        if !args.stop_after {
+            let _ = LastStart::of(&args).save(place);
+        }
+        let _ = Trial::note_files(args.trial.as_ref(), place);
     }
     check_play_start(args, result, fixture, stop_parameters, place.as_deref())
 }
@@ -1847,6 +1867,7 @@ fn rejoin(
         "restart": true,
         "blockHttp": args.block_http,
         "net": args.net,
+        "trial": args.trial,
         "coverSeconds": args.cover_seconds,
         "sessionDevice": stopped["sessionDevice"],
         "bridgeWaitSeconds": args.bridge.wait_seconds,
@@ -3503,6 +3524,16 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
             );
         }
     }
+    if (!args.with.is_empty() || args.random.is_some())
+        && !args.start
+        && !args.restart
+        && args.players.is_none()
+    {
+        bail!("--with and --random go with a start: rbx play -r --with ../old");
+    }
+    if (!args.with.is_empty() || args.random.is_some()) && args.mode.as_deref() == Some("run") {
+        bail!("--with and --random need a player: leave --mode run out");
+    }
     if args.join {
         if !args.start && !args.restart && args.players.is_none() {
             bail!("--join goes with a start: rbx play -s --join");
@@ -4583,6 +4614,7 @@ fn start_play_with_retries(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
+    ensure_can_try(bridge, &edit_runtime_id, args)?;
     if plan.players().is_none() {
         let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
         if let Some(engine) = edit.ok().and_then(crate::studio::headless::of) {
@@ -4751,6 +4783,30 @@ fn ensure_same_session(running: &Value, args: &StartStopPlayArgs) -> Result<()> 
             net.name()
         );
     }
+    if let Some(trial) = &args.trial {
+        bail!(
+            "{0} goes with a start, and a session is running: `rbx play -r {0}` restarts it with those scripts",
+            trial.asked
+        );
+    }
+    Ok(())
+}
+
+/// A Studio without a window starts the server of a test in its own way.
+fn ensure_can_try(
+    bridge: &BridgeServer,
+    edit_runtime_id: &str,
+    args: &StartStopPlayArgs,
+) -> Result<()> {
+    let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    if let Some(trial) = &args.trial
+        && (studio.ok().and_then(crate::studio::headless::of)).is_some()
+    {
+        bail!(
+            "{} needs a Studio with a window: this one runs headless and starts its tests from the place as it is",
+            trial.asked
+        );
+    }
     Ok(())
 }
 
@@ -4795,11 +4851,21 @@ fn start_attempt(
         waited.elapsed().as_millis() - waited_ms,
     );
     let applied_device = device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
+    let studio = (bridge)
+        .studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id)
+        .ok();
+    if let Some(trial) = &args.trial {
+        let studio = studio.context("The process of this Studio is not known yet")?;
+        crate::studio::native::serializer::try_scripts(studio, &trial.swaps)?;
+    }
     let requested = Instant::now();
     let launched = launch_play_session(bridge, launch, plan, wait);
     let launched = hold.confirm().and(launched);
+    let tried = match (studio, &args.trial) {
+        (Some(studio), Some(_)) => crate::studio::native::serializer::scripts_tried(studio),
+        _ => Ok(()),
+    };
     let note = || {
-        let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
         sessions::began(
             requested,
             studio.unwrap_or_default(),
@@ -4813,6 +4879,24 @@ fn start_attempt(
         Ok(LaunchOutcome::Started(mut result)) => {
             note();
             let edit = &launch.edit_runtime_id;
+            if let Some(trial) = &args.trial {
+                sessions::tries(edit, &trial.asked, &trial.said);
+                if let Err(error) = tried {
+                    cancel_test_launch_best_effort(bridge, launch, wait);
+                    sessions::failed(edit);
+                    return Err(error.context(format!(
+                        "The session was ended, for the scripts of {} are not in it",
+                        trial.asked
+                    )));
+                }
+                result["trial"] = json!(trial.said);
+                result["note"] = json!(
+                    "it has a server of its own; the project and Studio's Edit window keep their scripts, and the next start runs those"
+                );
+                if !trial.varies.is_empty() {
+                    result["stillRandom"] = json!(trial.varies);
+                }
+            }
             let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
             sessions::runs_in(edit, servers.into_iter().map(|server| server.id).collect());
             if preparing >= 500 {
@@ -5445,6 +5529,11 @@ const RESTART_NOTHING_KNOWN: &str = "No session was running and none started by 
 /// play` beside it asks for a server of its own.
 fn asked_plan(args: &StartStopPlayArgs) -> Option<PlayLaunchPlan> {
     match (args.players, args.mode.as_deref()) {
+        // Only a server of its own opens a copy of the place that can hold
+        // other scripts.
+        (None | Some(1), None | Some("play")) if args.trial.is_some() => {
+            Some(PlayLaunchPlan::Multi(1))
+        }
         (Some(1), None) | (None, Some("play")) => Some(PlayLaunchPlan::Play),
         (Some(players), _) => Some(PlayLaunchPlan::Multi(players)),
         (None, mode) => mode.map(|_| PlayLaunchPlan::Run),
@@ -5484,6 +5573,7 @@ fn restart_play_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
+    ensure_can_try(bridge, &edit_runtime_id, &args)?;
     let state = PlayState::read(bridge, &edit_runtime_id, None)?;
     let running = state.is_running();
     let remembered = sessions::launched_as(&edit_runtime_id);
@@ -5506,6 +5596,12 @@ fn restart_play_result(
             .unwrap_or(SavesMode::Real),
         block_http: args.block_http || kept.is_some_and(|saves| saves.block_http),
     };
+    let tried = sessions::tried(&edit_runtime_id).filter(|_| args.trial.is_none());
+    let previous = match previous {
+        // The one player had a server of its own only for those scripts.
+        Some(PlayLaunchPlan::Multi(1)) if tried.is_some() => Some(PlayLaunchPlan::Play),
+        previous => previous,
+    };
     let (plan, note) = restart_plan(&args, previous, running);
     let _stopping = running.then(|| sessions::stopping(&edit_runtime_id, true));
     let stopped = if running {
@@ -5525,6 +5621,11 @@ fn restart_play_result(
     take_closing(&mut result, &stopped);
     if let Some(note) = note {
         result["restartNote"] = json!(note);
+    }
+    if let Some(asked) = tried {
+        result["trial"] = json!(format!(
+            "none: this start has the project's scripts, the last one was with {asked}"
+        ));
     }
     Ok(result)
 }

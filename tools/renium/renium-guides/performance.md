@@ -53,7 +53,7 @@ rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx
 - A variant either sets everything that the others change, or returns a function that undoes it before the next one begins. What it connects ends then by itself.
 - Each variant has a line with its CPU and GPU time in the middle and what its slow frames need (`p95`), each beside the first variant with the noise (±), and its draw calls and triangles. Below it stand the scopes and scripts that took more or less. Draw calls that differ where they should not mean that something else was in view.
 - `--a` and `--b` do the same for two and have more numbers. `answer` names the winner by its slow frames (p95) and frames over budget, then CPU and GPU apart, or says that no difference can be measured. `changed` names the scopes.
-- Two builds that cannot be switched are recorded in turns, A B A B, each with `--out`, and compared in that order. One of each cannot tell a change from noise.
+- Two builds that cannot be switched are recorded in turns, A B A B, each with `--out`, and compared in that order. `rbx play -r --random 7` starts the project and `rbx play -r --random 7 --with ../old` the other build, both with the same random numbers and neither put into the project ([Play](playtest.md)). One of each cannot tell a change from noise.
 
 ## What something costs after it began: `--since`
 
