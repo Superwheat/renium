@@ -16,7 +16,9 @@ use crate::system::files::fnv1a;
 
 const FOLDER: &str = "collab";
 const LOCK_WAIT: Duration = Duration::from_secs(3);
-const MOST_STEPS: usize = 128;
+/// How many versions of a file are remembered. Who was away for longer than
+/// this finds nothing in common with the others any more.
+const MOST_STEPS: usize = 512;
 /// A log is written anew once it holds this much beside twice what counts.
 const SLACK: u64 = 48 << 20;
 
@@ -153,12 +155,14 @@ impl Lineage {
                     ..*step
                 };
             };
-            // Who only sees a content does not know where it is from.
-            let known = if step.from == [None; 2] { own } else { step };
+            // Who only sees a content does not know where it is from. Of one
+            // that two made alike the lower age is below all made from it.
+            let known = [own, step]
+                .into_iter()
+                .min_by_key(|step| (step.from == [None; 2], step.age));
             Step {
                 mine: own.mine,
-                age: own.age.max(step.age),
-                ..*known
+                ..*known.unwrap_or(own)
             }
         };
         let own = self.steps.iter().filter(|step| !other.knows(step.id));
@@ -470,9 +474,11 @@ impl Versions {
             other.insert(head);
             let shared = common.iter().copied();
             let shared = shared.filter(|id| within.contains(id) && other.contains(id));
-            let base = self.origin_among(key, shared.collect(), lines, merge);
+            let Some(base) = self.origin_among(key, shared.collect(), lines, merge) else {
+                continue;
+            };
             let content = self.content(key, head)?;
-            origin = merge(base.as_ref(), origin.as_ref(), content.as_ref());
+            origin = merge(Some(&base), origin.as_ref(), content.as_ref());
             within.extend(other);
         }
         Some(origin)
@@ -613,10 +619,11 @@ impl Versions {
         write(&record(HEAD, "", &Lineage::default(), &shared))?;
         let lines = std::mem::take(&mut self.lines);
         for (key, line) in &lines {
+            let theirs = line.steps.iter().rev().position(|step| !step.mine);
             let ids = line.steps.iter().rev().map(|step| step.id);
             let mut kept = Vec::new();
             for (back, id) in ids.enumerate() {
-                if back == 0 || back.is_power_of_two() {
+                if back == 0 || back.is_power_of_two() || Some(back) == theirs {
                     kept.extend(self.content(key, id).flatten().map(|held| (id, held)));
                 }
             }

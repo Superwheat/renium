@@ -186,7 +186,7 @@ impl Synced {
     }
 }
 
-/// Somebody saved a file between a look at it and the write over it.
+/// Somebody saved a file, here or elsewhere, after the look at it.
 #[derive(Debug)]
 struct SavedMeanwhile;
 
@@ -842,13 +842,25 @@ impl Mirror {
             }
         }
         document::publish_line(txn, &self.lines, client, key, line);
-        if let Some(before) = before
-            && !line.has_made(hash_of(Some(before)))
-        {
-            document::keep_content(txn, &self.contents, key, before);
+        // Of two published at one moment only one is ever seen by the others,
+        // who may still have to merge from the other one.
+        let replaced = before.filter(|before| !line.has_made(hash_of(Some(before))));
+        for held in [replaced, content].into_iter().flatten() {
+            document::keep_content(txn, &self.contents, key, held);
         }
         if let Some(Content::Text(before)) = before {
             document::record_base(txn, &self.bases, client, key, fnv1a(before.as_bytes()));
+        }
+    }
+
+    /// Whether `writers` still are all who changed the file in the document,
+    /// which stands locked. What somebody unknown wrote would be taken for a
+    /// change that knows of the work done here.
+    fn is_settled(&self, key: &str, writers: &Writers<'_>) -> Result<()> {
+        let is_known = matches!(writers, Writers::Known(_));
+        match is_known && self.dirty.lock_recover().contains_key(key) {
+            true => Err(SavedMeanwhile.into()),
+            false => Ok(()),
         }
     }
 
@@ -862,6 +874,7 @@ impl Mirror {
     ) -> Result<bool> {
         let awareness = self.awareness.clone();
         let guard = awareness.lock_recover();
+        self.is_settled(key, writers)?;
         let mut txn = document::transact_local(guard.doc());
         let shared = document::read_entry(&txn, &self.files, key);
         let mut line = self.versions.line(key).cloned().unwrap_or_default();
@@ -953,6 +966,7 @@ impl Mirror {
     fn take_remote(&mut self, key: &str, writers: &Writers<'_>) -> Result<bool> {
         let awareness = self.awareness.clone();
         let guard = awareness.lock_recover();
+        self.is_settled(key, writers)?;
         let mut txn = document::transact_local(guard.doc());
         let shared = document::read_entry(&txn, &self.files, key);
         let line = self.versions.line(key).cloned().unwrap_or_default();

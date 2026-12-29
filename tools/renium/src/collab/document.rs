@@ -262,38 +262,47 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
     };
-    diff.ops()
-        .iter()
-        .filter_map(|op| match *op {
-            DiffOp::Equal { .. } => None,
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => Some(Hunk {
-                old_index,
-                old_len,
-                lines: Vec::new(),
-            }),
-            DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
-            } => Some(Hunk {
-                old_index,
-                old_len: 0,
-                lines: replacement(new_index, new_len),
-            }),
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => Some(Hunk {
-                old_index,
-                old_len,
-                lines: replacement(new_index, new_len),
-            }),
-        })
-        .collect()
+    let hunks = diff.ops().iter().filter_map(|op| match *op {
+        DiffOp::Equal { .. } => None,
+        DiffOp::Delete {
+            old_index, old_len, ..
+        } => Some(Hunk {
+            old_index,
+            old_len,
+            lines: Vec::new(),
+        }),
+        DiffOp::Insert {
+            old_index,
+            new_index,
+            new_len,
+        } => Some(Hunk {
+            old_index,
+            old_len: 0,
+            lines: replacement(new_index, new_len),
+        }),
+        DiffOp::Replace {
+            old_index,
+            old_len,
+            new_index,
+            new_len,
+        } => Some(Hunk {
+            old_index,
+            old_len,
+            lines: replacement(new_index, new_len),
+        }),
+    });
+    // A changed line can come as one added and one taken away.
+    let mut joined = Vec::<Hunk>::new();
+    for hunk in hunks {
+        match joined.last_mut() {
+            Some(last) if last.old_index + last.old_len == hunk.old_index => {
+                last.old_len += hunk.old_len;
+                last.lines.extend(hunk.lines);
+            }
+            _ => joined.push(hunk),
+        }
+    }
+    joined
 }
 
 impl Hunk {
