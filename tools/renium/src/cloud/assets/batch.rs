@@ -153,6 +153,7 @@ pub(crate) fn prepare_batch(
         "Choose files with `rbx iu --manifest FILE`"
     );
     let mut seen = std::collections::HashSet::new();
+    let count = files.len();
     for file in &mut files {
         ensure!(
             seen.insert(file.source.clone()),
@@ -160,18 +161,22 @@ pub(crate) fn prepare_batch(
             file.source
         );
         if file.asset_type.is_empty() {
-            file.asset_type = "Image".into();
+            file.asset_type = kind_of(&file.source).into();
         }
-        ensure!(
-            file.asset_id.is_none() || options.verify,
-            "Existing asset IDs require `rbx iu --verify --manifest FILE`"
-        );
+        if let Some(id) = &file.asset_id {
+            let number = id.parse::<u64>().is_ok();
+            ensure!(number, "The assetId of {} is no number: {id}", file.source);
+        }
         if file.name.is_empty() {
-            file.name = parameters["name"]
-                .as_str()
-                .or_else(|| Path::new(&file.source).file_stem()?.to_str())
-                .context("Supply an asset name")?
-                .into();
+            file.name = match (parameters["name"].as_str(), count) {
+                (Some(name), 1) => name.into(),
+                (Some(name), _) => format!("{name} {}", seen.len()),
+                (None, _) => Path::new(&file.source)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .context("Supply an asset name")?
+                    .into(),
+            };
         }
         if file.description.is_empty() {
             file.description = parameters["description"]
@@ -183,11 +188,12 @@ pub(crate) fn prepare_batch(
             file.user_id = parameters["userId"].as_u64();
             file.group_id = parameters["groupId"].as_u64();
         }
+        let creators = [file.user_id, file.group_id];
+        let mut creators = creators.into_iter().flatten();
         ensure!(
-            options.stage
-                || (file.user_id.is_some() ^ file.group_id.is_some())
-                    && file.user_id.or(file.group_id).is_some_and(|id| id > 0),
-            "Specify one creator with `rbx iu --manifest FILE --group ID` or --user ID"
+            options.stage || creators.clone().count() < 2 && creators.all(|id| id > 0),
+            "{} has both a userId and a groupId, or one that is 0; give it one creator",
+            file.source
         );
         if !options.verify || file.sha256.is_empty() && file.asset_id.is_none() {
             let bytes = fs::read(root.join(&file.source))?;
@@ -215,6 +221,17 @@ pub(crate) fn prepare_batch(
     Ok(None)
 }
 
+/// The asset a file becomes where nothing else is said.
+pub(crate) fn kind_of(source: &str) -> &'static str {
+    let extension = Path::new(source).extension().and_then(|text| text.to_str());
+    let extension = extension.unwrap_or_default().to_ascii_lowercase();
+    match extension.as_str() {
+        "ogg" | "mp3" | "wav" | "flac" => "Audio",
+        "rbxm" | "rbxmx" | "glb" | "gltf" | "fbx" => "Model",
+        _ => "Image",
+    }
+}
+
 pub(super) fn media(file: &Item, bytes: &[u8]) -> Result<(&'static str, &'static str)> {
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= MAX_UPLOAD_BYTES,
@@ -235,11 +252,13 @@ pub(super) fn media(file: &Item, bytes: &[u8]) -> Result<(&'static str, &'static
         ("Audio", "ogg") => ("audio/ogg", "ogg"),
         ("Audio", "mp3") => ("audio/mpeg", "mp3"),
         ("Audio", "wav") => ("audio/wav", "wav"),
+        ("Audio", "flac") => ("audio/flac", "flac"),
         ("Image", _) => image_type(bytes, &file.source)
             .context("Use a supported image with `rbx iu --manifest FILE`")?,
         _ => bail!(
-            "Check type and extension of {} with `rbx iu --help`",
-            file.source
+            "{} cannot go up as {}: an Image is .png, .jpg, .bmp or .tga, an Audio .ogg, .mp3, .wav or .flac, a Model .rbxm, .rbxmx, .glb, .gltf or .fbx",
+            file.source,
+            file.asset_type
         ),
     })
 }
@@ -296,6 +315,20 @@ impl UploadRoute<'_> {
 }
 
 impl Batch {
+    /// Gives the files that name no creator to who is `signed_in`.
+    pub(super) fn name_creators(
+        &mut self,
+        signed_in: impl FnOnce() -> Result<u64, Failure>,
+    ) -> Result<(), Failure> {
+        let nameless = |file: &&mut Item| file.user_id.or(file.group_id).is_none();
+        let mut files = self.files.iter_mut().filter(nameless).peekable();
+        if files.peek().is_some() {
+            let user = signed_in()?;
+            files.for_each(|file| file.user_id = Some(user));
+        }
+        Ok(())
+    }
+
     /// Sends a file that was not sent before, and gives what a player will hear
     /// as wrong in a sound.
     fn submit(
@@ -305,6 +338,13 @@ impl Batch {
         file: &Item,
         records: &mut Map<String, Value>,
     ) -> Result<Vec<String>> {
+        if let Some(id) = &file.asset_id {
+            // Found in the creator's inventory after an upload without an answer.
+            let row = json!({"item":file,"state":"submitted","assetId":id});
+            records.insert(file.source.clone(), row);
+            write_json_file(&self.journal, records, true)?;
+            return Ok(Vec::new());
+        }
         if let Some(row) = records.get(&file.source)
             && same_upload(row, file)
             && !(self.resubmit && row["state"] == "submitting")
@@ -342,10 +382,16 @@ impl Batch {
         let created = match created {
             Ok(created) => created,
             Err(refusal) => {
-                if refusal.0.m.contains("HTTP 4") {
+                // Nothing of it is at Roblox, so the next try may send it.
+                if refusal.0.c == UNSENT || refusal.0.m.contains("HTTP 4") {
                     records.remove(&file.source);
                     write_json_file(&self.journal, records, true)?;
                 }
+                let creator = match (file.group_id, file.user_id) {
+                    (Some(group), _) => format!("group {group}"),
+                    (None, user) => format!("user {}", user.unwrap_or_default()),
+                };
+                let refusal = route.refusal(refusal, &creator);
                 return Err(crate::cloud::command::cloud_error(refusal));
             }
         };
@@ -595,6 +641,50 @@ fn resume_does_not_resubmit_an_operation_or_an_uncertain_upload() {
 }
 
 #[test]
+fn an_upload_that_never_left_can_be_sent_again() {
+    let root = crate::tests::support::temp_dir("upload-unsent");
+    fs::write(root.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut batch = Batch {
+        files: vec![Item {
+            source: "a.png".into(),
+            asset_type: "Image".into(),
+            sha256: sha256_hex(b"\x89PNG\r\n\x1a\n"),
+            ..Default::default()
+        }],
+        journal: root.join("journal.json"),
+        resubmit: false,
+        verify: false,
+        moderation_wait: None,
+        details: false,
+    };
+    assert!(batch.name_creators(|| Ok(7)).is_ok());
+    assert!(batch.name_creators(|| panic!("it has a creator")).is_ok());
+    // A key that no header can carry fails before anything is sent.
+    let route = UploadRoute::OpenCloud(CloudAuth::ApiKey {
+        secret: "\u{feff}key".into(),
+        name: "the stored key test".into(),
+    });
+    let mut records = Map::new();
+    for _ in 0..2 {
+        let error = batch
+            .submit(&root, &route, &batch.files[0], &mut records)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("for user 7 with the stored key test"),
+            "{error}"
+        );
+        assert!(records.is_empty() && read_map(&batch.journal).unwrap().is_empty());
+    }
+    // An id from the inventory stands for the upload and is remembered.
+    batch.files[0].asset_id = Some("42".into());
+    batch
+        .submit(&root, &route, &batch.files[0], &mut records)
+        .unwrap();
+    assert_eq!(read_map(&batch.journal).unwrap()["a.png"]["assetId"], "42");
+}
+
+#[test]
 fn model_files_of_other_programs_go_up_as_models() {
     for (source, expected) in [
         ("Chair.glb", Some("model/gltf-binary")),
@@ -609,6 +699,7 @@ fn model_files_of_other_programs_go_up_as_models() {
         };
         let kind = media(&file, b"glTF").ok().map(|(kind, _)| kind);
         assert_eq!(kind, expected, "{source}");
+        assert_eq!(kind_of(source) == "Model", expected.is_some(), "{source}");
     }
 }
 

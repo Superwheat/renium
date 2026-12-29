@@ -13,8 +13,16 @@
 - **Go on working right after an update.** `rbx upd apply` ends once the new version is in place, on Windows too, where it used to finish in the background while every command failed with "Another Renium install, update, or uninstall is running". Renium keeps working while the new version is downloaded and prepared, stops for a few moves of files, and updates the editors after that. A command given in between waits and goes on by itself, and so do the installers and a second update.
 - **An editor that refuses its extension no longer takes the whole update back.** The new version stays, and the reply names the editor and the command that tries it again.
 
+- **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
+- **Open Cloud calls wait out Roblox's rate limits.** A call that comes too early waits as long as Roblox says and then goes on, where it used to give up after 15 seconds. Refusals give Roblox's own sentence.
+
 ### Bug fixes
 
+- **Uploads under the Studio login while a test runs.** `rbx iu --login` failed with "Live DataModel reference is unavailable" when Studio had a test open, and the next try was refused because the file "may exist". It now works during a test, and an upload that never left the computer can simply be repeated.
+- **Public Roblox addresses need no key.** `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`, which our own guide shows, was refused without a key and because of the `?`.
+- **Downloads of a place that break off.** `rbx oc fetch` tries again when Roblox's file server is busy, leaves no half file behind, and no longer prints the signed address or blames the key.
+- **Saved data in a test with `--saves copy` on a busy computer.** The first save could hang or fail when Studio did not say in time what the save replaced. Renium now waits 5 seconds for that and keeps the save.
+- **The hour of a place that Rojo built.** Projects imported from one before 0.7.9 hold only `ClockTime`. Every push said that Studio had changes of its own in `Lighting`, `rbx cmp` showed a difference, and `--replace-studio` left Studio's hour as it was.
 - **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.
 - **Slow stops.** Renium no longer blames a slow end of a test on the game's `BindToClose` when Studio itself or a loaded computer took the time.

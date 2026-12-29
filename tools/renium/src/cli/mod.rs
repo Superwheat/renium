@@ -1018,7 +1018,11 @@ pub(super) enum Commands {
     GenerateModel(GenerateModelArgs),
     #[command(name = "js", alias = "job-status", about = "Read a creator job")]
     JobStatus(JobStatusArgs),
-    #[command(name = "iu", alias = "image-upload", about = "Upload images to Roblox")]
+    #[command(
+        name = "iu",
+        alias = "image-upload",
+        about = "Upload pictures, sounds and models to Roblox"
+    )]
     ImageUpload(ImageUploadArgs),
     #[command(
         name = "ss",
