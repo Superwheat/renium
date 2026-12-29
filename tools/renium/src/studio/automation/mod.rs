@@ -5262,7 +5262,9 @@ fn started_result(
     });
     if let Some(players) = plan.players() {
         result["players"] = json!(players);
-        result["note"] = json!(multi_client_note(players));
+        if launch.net.is_none_or(|net| net.rates().is_none()) {
+            result["note"] = json!(multi_client_note(players));
+        }
     }
     result
 }

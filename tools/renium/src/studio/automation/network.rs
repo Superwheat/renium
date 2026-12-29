@@ -313,9 +313,9 @@ pub(crate) fn command(args: NetworkArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
-/// A second of a player: the KB it got and, once its game runs, ping,
-/// instances, frames and the longest of these in ms.
-type Second = (f64, Option<[f64; 4]>);
+/// A second of a player: the KB it got, whether the line counted them, and once
+/// its game runs, ping, instances, frames and the longest of these in ms.
+type Second = (f64, bool, Option<[f64; 4]>);
 
 /// The seconds since the first packet of the line, or since the game began
 /// where that came first or no line counts.
@@ -329,11 +329,12 @@ fn seconds(result: &Value) -> BTreeMap<i64, Second> {
     for row in rows.filter_map(|row| serde_json::from_value::<[f64; 6]>(row.clone()).ok()) {
         let [at, received, rest @ ..] = row;
         let second = (at + game_begins - zero).round() as i64;
-        seconds.insert(second, (received, Some(rest)));
+        seconds.insert(second, (received, false, Some(rest)));
     }
     for (at, received) in line.into_iter().flatten().enumerate() {
         let second = at as i64 + (line_begins - zero).round() as i64;
-        seconds.entry(second).or_default().0 = received.as_f64().unwrap_or(0.0);
+        let second = seconds.entry(second).or_default();
+        (second.0, second.1) = (received.as_f64().unwrap_or(0.0), true);
     }
     seconds
 }
@@ -345,7 +346,7 @@ fn received(result: &Value) -> Value {
     let mut spans = Vec::<Vec<(i64, Second)>>::new();
     for (at, second) in seconds(result) {
         let last = spans.last().and_then(|span| span.last());
-        let goes_on = last.is_some_and(|(_, last)| match (last.1, second.1) {
+        let goes_on = last.is_some_and(|(_, last)| match (last.2, second.2) {
             (Some(before), Some(now)) => {
                 last.0 < QUIET_KB
                     && second.0 < QUIET_KB
@@ -367,7 +368,9 @@ fn received(result: &Value) -> Value {
         } else {
             format!("{first}-{last} s")
         };
-        let rows = span.iter().filter_map(|(_, second)| second.1);
+        // Studio's own figure is rough, and far too high in a burst.
+        let about = if span[0].1.1 { "" } else { "about " };
+        let rows = span.iter().filter_map(|(_, second)| second.2);
         let rows = rows.collect::<Vec<_>>();
         let Some([_, instances, ..]) = rows.last() else {
             return format!("{time}: {received:.0} KB/s, the game does not run there yet");
@@ -375,7 +378,7 @@ fn received(result: &Value) -> Value {
         let most = |at: usize| rows.iter().map(|row| row[at]).fold(0.0, f64::max);
         let frames = rows.iter().map(|row| row[2]).sum::<f64>() / count;
         format!(
-            "{time}: {received:.0} KB/s, ping {:.0} ms, {instances} instances, {frames:.0} frames/s, longest {:.0} ms",
+            "{time}: {about}{received:.0} KB/s, ping {:.0} ms, {instances} instances, {frames:.0} frames/s, longest {:.0} ms",
             most(0),
             most(3)
         )
@@ -813,10 +816,10 @@ mod tests {
         assert_eq!(
             received(&json!({"rows": rows, "age": 6.3, "line": null})),
             json!({"received": [
-                "0 s: 90 KB/s, ping 40 ms, 500 instances, 60 frames/s, longest 17 ms",
-                "1 s: 80 KB/s, ping 41 ms, 900 instances, 60 frames/s, longest 17 ms",
-                "2-4 s: 1 KB/s, ping 44 ms, 1000 instances, 60 frames/s, longest 17 ms",
-                "5 s: 1 KB/s, ping 45 ms, 2000 instances, 60 frames/s, longest 17 ms",
+                "0 s: about 90 KB/s, ping 40 ms, 500 instances, 60 frames/s, longest 17 ms",
+                "1 s: about 80 KB/s, ping 41 ms, 900 instances, 60 frames/s, longest 17 ms",
+                "2-4 s: about 1 KB/s, ping 44 ms, 1000 instances, 60 frames/s, longest 17 ms",
+                "5 s: about 1 KB/s, ping 45 ms, 2000 instances, 60 frames/s, longest 17 ms",
             ]})
         );
         // The line counts from the join on, and more exactly.
