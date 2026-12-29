@@ -16,7 +16,7 @@ use crate::app::output::{
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
 use crate::automation::reconcile::{NamesakesNotPlaced, holds_digest, note_not_taken};
-use crate::automation::requires::{astray_files, note_astray};
+use crate::automation::requires::{astray_checks, astray_files, note_astray};
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::{
     SettingsFileLock, acquire_settings_file_locks, parse_path_and_ordinals, place_editor_target,
@@ -3535,7 +3535,11 @@ pub(crate) fn push_checked_result(mut args: PushEditorChangesArgs) -> Result<Val
     let scripts = args.paths.clone();
     let (project, ids) = (args.project.clone(), args.target_settings_ids.clone());
     std::thread::scope(|scope| {
-        let astray = scope.spawn(|| astray_files(&scripts));
+        let root = project.project_root.clone();
+        let astray = scope.spawn(move || match scripts.is_empty() {
+            true => astray_checks(&root),
+            false => astray_files(&scripts),
+        });
         let send = |operation, project: Option<&Path>, mut parameters: Value, approved| {
             parameters[OPENS_STUDIO] = json!(true);
             daemon_control_request(operation, project, parameters, approved)

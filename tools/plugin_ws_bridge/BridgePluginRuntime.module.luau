@@ -5379,6 +5379,9 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
 		Config.studioChanges.noteCollisionGroups()
+		if params.serverChunks and Config.bridgeRole == "play-client" then
+			RuntimeApi.awaitServer(params.serverChunks)
+		end
 		local function run()
 			return leases.with(
 				leaseId,

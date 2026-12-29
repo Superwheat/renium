@@ -28,6 +28,7 @@ pub(crate) fn fixture() -> BridgeServer {
         team_create: Mutex::new(HashMap::new()),
         projects: Mutex::new(HashMap::new()),
         published_versions: Mutex::new(HashMap::new()),
+        server_chunks: Mutex::default(),
         silent_since: Mutex::new(HashMap::new()),
         edited_since: Mutex::new(HashMap::new()),
     }

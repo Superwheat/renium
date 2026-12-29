@@ -699,13 +699,8 @@ fn runs_on_server(bridge: &BridgeServer, target: BridgeTarget) -> bool {
 }
 
 fn runner_name(name: &str) -> Result<&str> {
-    let valid = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-    if !valid {
-        bail!("Runner names use up to 64 letters, digits, '_' or '-'");
+    if name.trim().is_empty() || name.chars().count() > 64 || name.contains(char::is_control) {
+        bail!("A runner's name is one line of up to 64 characters");
     }
     Ok(name)
 }
