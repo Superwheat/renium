@@ -1966,6 +1966,14 @@ pub(crate) fn expect_launched_studio(pid: u32) {
     }
 }
 
+/// Tells the daemon of an open Studio that a command of its own started without
+/// a window: that command may have been ended before it said so.
+pub(crate) fn expect_cut_off_studio(pid: u32) {
+    if headless::of(pid).is_some_and(|session| session.is_own()) {
+        expect_launched_studio(pid);
+    }
+}
+
 /// Where the turns that Studios take at their launch are.
 fn launch_dir() -> Result<PathBuf> {
     Ok(crate::app::update::user_data_dir()?.join("launches"))
