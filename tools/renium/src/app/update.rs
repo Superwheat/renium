@@ -428,8 +428,10 @@ fn renium_processes() -> Vec<(u32, String)> {
     processes
 }
 
+/// The new daemon starts its own. Everything else that runs from `root` goes on:
+/// a command somebody has given, an agent's server.
 #[cfg(windows)]
-fn stop_renium_processes_under(root: &Path) {
+fn stop_audio_and_fps_workers_under(root: &Path) {
     use windows_sys::Win32::System::Threading::{
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
     };
@@ -441,10 +443,8 @@ fn stop_renium_processes_under(root: &Path) {
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
         |pid, image, handle| {
             if image.to_ascii_lowercase().starts_with(&prefix) {
-                // The client owns this stdio connection. Its next worker
-                // starts from the replacement executable at the same path.
                 let line = crate::studio::performance::process_command_line(pid);
-                if line.as_deref().and_then(auto::subcommand) == Some("mcp") {
+                if !line.as_deref().is_some_and(auto::is_worker) {
                     return;
                 }
                 // SAFETY: the handle is the one whose image was read, opened with PROCESS_TERMINATE.
@@ -2065,7 +2065,7 @@ fn install(plan: &UpdatePlan, swap: &mut swap::Swap, lock: &LifecycleLock) -> Re
             .and_then(|_| managed_core_root(&plan.target));
         #[cfg(windows)]
         if let Some(core) = &core {
-            stop_renium_processes_under(core);
+            stop_audio_and_fps_workers_under(core);
         }
         swap.put()?;
         #[cfg(windows)]
