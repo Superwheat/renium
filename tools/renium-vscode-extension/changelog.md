@@ -1,14 +1,16 @@
 # Changelog
 
-## Unreleased
-
-### Bug fixes
-
-- **Pictures and input while many agents work.** `rbx sc` and others could say "No connected Studio found" about an open Studio when another command looked at the connections at the same moment.
-
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.
+
+### New
+
+- **Several agents take turns in one Studio.** `rbx turn doors 10 "fit the new doors"` gets in line and returns when it is your turn. Until `rbx turn doors -x` gives Studio back, only commands with `--turn doors` (or `RENIUM_TURN=doors` in a script) work there; those of other agents wait or say at once whose turn it is and for how long. `rbx turn doors 5 "test the locks" -- bash locks.sh` waits, runs the script, and gives Studio back by itself.
+  - The order is that in which they asked, and `rbx turn` shows who has Studio, for how long, and who is next. `-w` on `play -s`, `test`, and edits takes a place in the same line; before, whoever asked at the right moment came first.
+  - Nobody is cut off in the middle: a turn goes on past its time while its agent works or nobody else waits. An agent that is gone does not block the line, and closing Studio does not end it.
+  - Editing, searching, checking, and building files goes on in everybody's turn, and what you do in Studio yourself never waits.
+  - Agents of one chat share an MCP server. With `turn doors` as the first line of a call, their calls run side by side and no longer end each other.
 
 ### Improvements
 
@@ -162,6 +164,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 
 **Playtests, input, captures, and Open Cloud**
 
+- **Pictures and input while many agents work.** `rbx sc` and others could say "No connected Studio found" about an open Studio when another command looked at the connections at the same moment.
 - **Opening the same place several times at once.** When several `rbx so` or `rbx ro` calls target one place simultaneously, the first starts Studio and the others attach to it instead of launching duplicates.
 - **Windows that never finish opening.** When a test server or player window stalls while opening, `rbx play` and `rbx test` close it after 20 s and retry once automatically, instead of failing after about 95 s with `Timed out waiting`.
 - **Studio crashes reported immediately.** `rbx play -x` now reports a crash at once instead of waiting 40 s for the test to end.

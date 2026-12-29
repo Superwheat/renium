@@ -14,7 +14,7 @@ use super::{
     Outlet, OwnedSteps, Reply, checks, is_play_start_step, option_value, shown, text_content,
     tool_result,
 };
-use crate::cli::queue::{StepKind, step_kind};
+use crate::cli::queue::{self, StepKind, step_kind};
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::resolve_experience_place;
 use crate::system::LockRecover;
@@ -132,6 +132,11 @@ fn told(text: &str) -> Reply {
 #[derive(Default)]
 pub(super) struct Turn {
     places: Vec<Place>,
+    /// The turn in Studio it belongs to. Agents of one client share a server,
+    /// and their calls run beside each other where each is in a turn.
+    of: String,
+    /// The turn of the step that runs.
+    carried: Mutex<String>,
     /// Whether it only looks, beside a call that still runs.
     beside: bool,
     settled: OnceLock<Instant>,
@@ -172,6 +177,38 @@ impl Stop<'_> {
 }
 
 impl Turn {
+    /// That of a command which belongs to a turn in Studio.
+    pub(super) fn carrying(name: String) -> Self {
+        Self {
+            carried: Mutex::new(name),
+            ..Self::default()
+        }
+    }
+
+    /// The turn in Studio that the next step belongs to.
+    pub(super) fn carried(&self) -> String {
+        self.carried.lock_recover().clone()
+    }
+
+    /// The step with the name of its turn, which a `turn` step gives those
+    /// after it.
+    pub(super) fn carry(&self, args: &[String]) -> Vec<String> {
+        let mut carried = self.carried.lock_recover();
+        let mut named = Vec::with_capacity(args.len() + 2);
+        if !carried.is_empty() && option_value(args, &["--turn"]).is_empty() {
+            named.extend(["--turn".to_string(), carried.clone()]);
+        }
+        named.extend(args.iter().cloned());
+        if let Some(turn) = queue::turn_of(args) {
+            match turn.name {
+                _ if turn.end => carried.clear(),
+                Some(name) => *carried = name,
+                None => {}
+            }
+        }
+        named
+    }
+
     pub(super) fn leaving(&self) -> Leaving<'_> {
         Leaving {
             turn: self,
@@ -304,8 +341,12 @@ impl Turn {
         if let Some(line) = said.lines().rfind(|line| !line.trim().is_empty()) {
             told.push_str(&format!(". It says: {}", checks::cut(line, 300)));
         }
+        let other = match self.of.as_str() {
+            "" => "any other call".to_string(),
+            name => format!("any other call of `turn {name}`"),
+        };
         format!(
-            "{told}. Continue with {} to wait for it. Calls that only look run beside it, any other call ends it first",
+            "{told}. Continue with {} to wait for it. Calls that only look run beside it, {other} ends it first",
             json!({ "more": state.token })
         )
     }
@@ -349,12 +390,13 @@ impl Turn {
     }
 
     fn shares_place_with(&self, other: &Self) -> bool {
-        self.places.is_empty()
-            || other.places.is_empty()
-            || self
-                .places
-                .iter()
-                .any(|place| other.places.iter().any(|other| place.is(other)))
+        self.of == other.of
+            && (self.places.is_empty()
+                || other.places.is_empty()
+                || self
+                    .places
+                    .iter()
+                    .any(|place| other.places.iter().any(|other| place.is(other))))
     }
 }
 
@@ -392,7 +434,14 @@ impl Turns {
         turns.iter().find(known).cloned()
     }
 
-    pub(super) fn arrive(&self, steps: &[Queued], began: Instant) -> Arrival {
+    /// `carried` is the turn in Studio that a batch which goes on was in.
+    pub(super) fn arrive(&self, steps: &[Queued], carried: &str, began: Instant) -> Arrival {
+        let names = steps.iter().flat_map(|step| {
+            let given = option_value(&step.args, &["--turn"]);
+            let asked = queue::turn_of(&step.args).and_then(|turn| turn.name);
+            std::iter::once(given).chain(asked)
+        });
+        let mut names = std::iter::once(carried.to_string()).chain(names);
         let mut named = steps
             .iter()
             .map(|step| (option_value(&step.args, &["--place"]), &step.cwd))
@@ -404,7 +453,8 @@ impl Turns {
                 .iter()
                 .map(|(name, cwd)| Place::of(name, cwd))
                 .collect(),
-            ..Turn::default()
+            of: names.find(|name| !name.is_empty()).unwrap_or_default(),
+            ..Turn::carrying(carried.to_string())
         };
         let mut turns = self.0.lock_recover();
         let mut unread = 0;
@@ -489,7 +539,7 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
                 cwd: root.join(folder),
             })
             .collect::<Vec<_>>();
-        let Arrival { turn, latest, .. } = turns.arrive(&steps, now);
+        let Arrival { turn, latest, .. } = turns.arrive(&steps, "", now);
         let latest = latest
             .iter()
             .filter_map(|latest| arrived.iter().position(|turn| Arc::ptr_eq(turn, latest)))
@@ -500,7 +550,7 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
 
     let turns = Turns::default();
     let later = now + Duration::from_secs(60);
-    let stopping = turns.arrive(&[], now).turn;
+    let stopping = turns.arrive(&[], "", now).turn;
     stopping.cancel();
     assert!(stopping.unread_at(now) && !stopping.unread_at(later));
     let came = Instant::now() + Duration::from_secs(1);
@@ -508,9 +558,61 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
         let call = serde_json::json!({"run": "x".repeat(length)});
         assert_eq!(stopping.unread_at(begun(came, &call)), unread, "{length}");
     }
-    let next = turns.arrive(&[], later);
+    let next = turns.arrive(&[], "", later);
     assert!(Arc::ptr_eq(&next.latest[0], &stopping));
     next.turn.settle();
     drop((stopping, next));
-    assert!(turns.arrive(&[], later).latest.is_empty());
+    assert!(turns.arrive(&[], "", later).latest.is_empty());
+}
+
+#[test]
+fn the_calls_of_another_turn_neither_wait_for_a_call_nor_end_it() {
+    let turns = Turns::default();
+    let arrive = |lines: &[&str], carried: &str, began: Instant| {
+        let steps = lines.iter().map(|line| Queued {
+            number: 1,
+            args: line.split(' ').map(str::to_string).collect(),
+            stdin: None,
+            cwd: PathBuf::new(),
+        });
+        turns.arrive(&steps.collect::<Vec<_>>(), carried, began)
+    };
+    let now = Instant::now();
+    let lamps = arrive(&["sg Lamp", "turn lamps 5 measure", "play -s"], "", now).turn;
+    let long_ago = now.checked_sub(PATIENCE).unwrap_or(now);
+    lamps.state.lock_recover().let_go = Some(long_ago);
+    for (lines, carried) in [
+        (&["ps"][..], ""),
+        (&["turn world 5", "ps"], ""),
+        (&["ps"], "world"),
+    ] {
+        let other = arrive(lines, carried, now);
+        assert!(other.ended.is_empty() && !lamps.is_ended(), "{lines:?}");
+        assert!(!other.latest.iter().any(|turn| Arc::ptr_eq(turn, &lamps)));
+    }
+    let steps = [
+        "sg Lamp",
+        "turn lamps 5 measure",
+        "play -s",
+        "turn lamps -x",
+        "ps",
+    ];
+    let run = steps.map(|line| {
+        let args = line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        lamps.carry(&args).join(" ")
+    });
+    assert_eq!(
+        run,
+        [
+            "sg Lamp",
+            "turn lamps 5 measure",
+            "--turn lamps play -s",
+            "--turn lamps turn lamps -x",
+            "ps"
+        ]
+    );
+    for lines in ["--turn lamps ps", "turn lamps -x"] {
+        assert_eq!(arrive(&[lines], "", now).turn.of, "lamps");
+    }
+    assert!(lamps.is_ended());
 }

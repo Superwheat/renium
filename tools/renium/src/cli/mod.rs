@@ -345,7 +345,7 @@ fn names() -> clap::Command {
     command.term_width(0).before_help(
         "New here? Run `rbx init` once in a folder for your game, open the place in Studio, and `rbx lon` keeps the two in sync. `rbx docs` lists the guides; an agent reads the RENIUM.md that init writes for it.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --turn <NAME>                 Run as part of your turn in a shared Studio (env: RENIUM_TURN)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -360,6 +360,14 @@ pub(super) struct Line<C: Subcommand> {
         value_name = "NAME|ID|GAME:PLACE"
     )]
     pub(super) place: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        value_name = "NAME",
+        help = "Run as part of the turn of this name in a shared Studio (env: RENIUM_TURN)"
+    )]
+    pub(super) turn: Option<String>,
     #[arg(
         long,
         global = true,
@@ -1098,6 +1106,11 @@ pub(super) enum Commands {
         about = "Walk and jump the character to parts or positions in order; without Play, plan that way in Edit"
     )]
     Goto(GotoArgs),
+    #[command(
+        name = "turn",
+        about = "Take turns in one Studio with other agents: get in line, see who has it, give it back"
+    )]
+    Turn(TurnArgs),
     #[command(
         name = "sc",
         alias = "shot",
@@ -3545,6 +3558,38 @@ pub(crate) struct ScreenReadArgs {
         long
     )]
     pub(crate) no_settle: bool,
+}
+
+#[derive(Parser)]
+pub(crate) struct TurnArgs {
+    #[arg(
+        help = "A name of your own, which your commands carry as --turn; alone it waits at the place you have. Without it: who has Studio and who waits"
+    )]
+    pub(crate) name: Option<String>,
+    #[arg(help = "How long you need Studio")]
+    pub(crate) minutes: Option<f64>,
+    #[arg(help = "What for, which the others see")]
+    pub(crate) why: Vec<String>,
+    #[arg(
+        help = "Give Studio back, or leave the line; ends the Play you started in the turn",
+        short = 'x',
+        long,
+        conflicts_with_all = ["minutes", "command"]
+    )]
+    pub(crate) end: bool,
+    #[arg(
+        help = "Stop waiting after this long; the place in line stays yours for 5 minutes",
+        short,
+        long,
+        value_name = "SECONDS"
+    )]
+    pub(crate) wait: Option<f64>,
+    #[arg(
+        help = "Run this once it is your turn: its rbx commands belong to the turn, which ends with it",
+        last = true,
+        value_name = "COMMAND"
+    )]
+    pub(crate) command: Vec<std::ffi::OsString>,
 }
 
 #[derive(Parser)]

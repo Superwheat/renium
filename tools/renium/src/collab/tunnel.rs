@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::system::LockRecover;
-use crate::system::tools::{child_command, download_to_file};
+use crate::system::tools::{child_command, download_to_file, which};
 
 const RELEASES: &str = "https://github.com/cloudflare/cloudflared/releases/latest/download";
 
@@ -113,23 +113,6 @@ pub(crate) fn ensure_binary() -> Result<PathBuf> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(path)
-}
-
-fn which(name: &str) -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").context("PATH is not set")?;
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        if cfg!(windows) {
-            let candidate = directory.join(format!("{name}.exe"));
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    bail!("{name} is not on PATH")
 }
 
 pub(crate) fn open(port: u16, timeout: Duration) -> Result<Arc<Tunnel>> {

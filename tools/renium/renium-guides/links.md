@@ -27,13 +27,29 @@ rbx vcm --staged instances/Lighting.renium --prefer theirs
 
 ## Several agents on one project
 
-Nothing reserves a script, an instance or a Play for one agent. Choose by what the agents do:
+Nothing reserves a script or an instance for one agent. Choose by what the agents do:
 
 - Files only: any number, each in its own Git worktree and branch (`git worktree add ../game-shop -b shop`).
 - Studio too: one Studio per agent. In the worktree run `rbx bep -o place.rbxl`, then `rbx so place.rbxl`, before the first command that writes to Studio. Until then `ps`, `l` and `lon` act on the window the other agent uses and overwrite its work. `rbx cs` lists each window with its file. `--base ORIGINAL.rbxl` on `bep` keeps what the files do not hold.
-- One Studio and one folder: edits of all agents go through one Live Sync, never started from a second folder. They share one Play, so restart or stop only the one you started. Of two edits of one value the later stays.
+- One Studio and one folder, where there is no Git or no memory for a Studio each: take turns, as below. File edits need no turn. They all go through one Live Sync, never started from a second folder, and of two edits of one value the later stays.
 
 A window does one thing at a time. Requests wait up to 20 seconds, then name the operation that holds it; `-w 60` waits longer.
+
+### Taking turns in one Studio
+
+```powershell
+rbx turn doors 5 "test the locks" -- bash locks.sh   # waits, runs it with Studio to itself, gives Studio back
+rbx turn doors 10 "fit the new doors"                # gets in line and returns when it is your turn
+rbx play -s --turn doors                             # a command of the turn; RENIUM_TURN=doors does it for a script
+rbx turn doors -x                                    # gives Studio back and ends the Play you started in the turn
+rbx turn                                             # who has Studio, for how long, who is next
+```
+
+- Take a name of your own: Renium cannot tell the agents of one chat apart. In an MCP call `turn doors` stands first, and the lines below it are the turn's.
+- Agents get Studio in the order in which they asked. Ask for the minutes the work needs, prepare the files before, and give Studio back as soon as you are done. Beside an answer you hear when others wait and when your time is over.
+- In another agent's turn, a command that needs Studio waits 20 s (`-w 600`: longer) or says at once whose turn it is and for how long. Editing, searching, checking and building files goes on. Run `rbx turn doors 10 WHY` in the background: it ends when it is your turn.
+- Nobody is cut off. A turn begins when the running command and the Play of the one before have ended. It goes on past its time while something runs in it, and as long as nobody else wants Studio; after that, 60 s without a command end it. A turn nobody uses for 2 minutes goes to the next one, and its place in line stays for 5 minutes.
+- For a single `play -s`, `test` or edit of an instance, `-w 300` takes a place in the same line.
 
 When done, commit in each worktree and merge with Git. The result reaches the main Studio through Live Sync or `rbx ps`.
 
