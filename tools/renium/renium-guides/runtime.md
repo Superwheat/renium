@@ -11,21 +11,21 @@ rbx l --edit "return workspace.Name"                   # Edit, also during Play
 rbx lc "return hum(me).Health" 2                       # client 2 (a number or name; client 1 without it)
 rbx lc --server 'DataService.get(me).Coins' 'ReplicatedStorage.Buy:FireServer("Sword")'   # server: 500 -> 400
 rbx lc --times 3 "return ReplicatedStorage.Buy:InvokeServer('Dog')"                       # three at once, equal answers counted
-rbx l -f probe.luau -a "Car 2" -a 5                    # a file; it reads `local name, n = ...`
+rbx l -f probe.luau -a "Car 2" -a 5                    # a file and its arguments, which it reads with `local name, n = ...`; 5 is a number
 ```
 
-- A run ends after 10 s, longer when the code itself sleeps or waits in a loop. `-t SECONDS` sets it, 3600 at most. What it printed until then comes back with the error.
+- A run has a timeout of 10 s, more when the code itself sleeps or waits in a loop. `-t SECONDS` sets it, 3600 at most. What it printed until then comes back with the error.
 - Long code goes in a file (`-f`) or below the command (`rbx l --server - <<'EOF'`, `rbx lc - 2 <<'EOF'`).
 - Windows PowerShell 5.1 drops double quotes inside an argument. Write Luau strings there as `[[text]]` or pipe the code.
 - During Play a chunk shares the game's `require` cache. In Edit each run loads modules fresh from their source, so keep nothing in them between runs, and clone no module to reload it.
 - What Luau changes in Edit is one undo step in Studio and not yet in the files: `rbx pl -s SERVICE` brings it there.
 
-## Return the answer
+## Return the answer, also a long one
 
 Return values and tables as they are (one expression needs no `return`), without `print`, `tostring`, `string.format` or `JSONEncode`. Return the answer, such as a count or the three worst, not the data to find it in.
 
 - Numbers print with 3 decimals. `--output-mode json` gives them exactly, with types.
-- Past 12,000 characters the start and the end print, with the file that has all of it. `rbx l --read-output FILE --grep TEXT` (or `--offset N`) reads that file, `-o FILE` writes any result to a file.
+- An answer that is too long is cut: past 12,000 characters the start and the end print, with the file that has all of it. `rbx l --read-output FILE --grep TEXT` (or `--offset N`) reads that file, `-o FILE` writes the whole result to a file of yours.
 - When one of several returned values raises an error the others still come back, and the run counts as failed.
 
 ## Names every chunk has
@@ -127,9 +127,9 @@ rbx co --all --level error
 
 Filters search the whole kept console before `-n` (50) cuts it. `--grep` is a regex, `-F` makes it plain text, and `--since-seq N` goes on from the `nextSeq` of an earlier reply. You need it seldom: new errors of both sides follow the answer of every command that touches the Play, once with stack and line of source, and in short when they have come ten times as often. Each agent in a shared Play hears all of them, and `your FILE` or `of another agent` tells whose chunk raised one. A stack that names `cloud_ID` or `user_NAME` comes from a Studio plugin, not from the game.
 
-## Listeners and long samples
+## Listeners, background loops and long samples
 
-What a chunk connects or schedules in Play goes on for 120 s after it returns, so one call can count into `_G` and a later one read it. An `[ended]` line after your next command says when that time is over. What it prints after the return is in the console (`rbx co`). In Edit, and after an error, it ends with the chunk. For longer:
+What a chunk connects or schedules in Play goes on for 120 s after it returns and then stops, connections too, so one call can count into `_G` and a later one read it. An `[ended]` line after your next command says when that time is over. What it prints after the return is in the console (`rbx co`). In Edit, and after an error, it ends with the chunk. For longer:
 
 ```powershell
 rbx lc --detach probe "state.n = 0 while true do state.n += 1 task.wait(1) end" 1    # --lifetime SECONDS, 600 by default
