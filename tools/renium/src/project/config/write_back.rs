@@ -41,6 +41,7 @@ use super::{
     LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
     jsonc_holding, load_project, mapped_places, parse_jsonc_value, project_script_naming,
     project_source_to_staged_relatives, stage_pushed, staged_path_to_project_source,
+    take_attributes_among,
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
@@ -1214,10 +1215,24 @@ fn give_fields(
     }
     for (section, attribute) in [("properties", false), ("attributes", true)] {
         let key = key_for(node, section);
-        let given = match node.get(&key) {
+        let mut given = match node.get(&key) {
             None => Map::new(),
             Some(value) => (value.as_object().cloned()).context("Values are an object")?,
         };
+        let among = key_for(node, "properties");
+        if attribute
+            && let Some(Value::Object(mut properties)) = node.get(&among).cloned()
+            && properties.contains_key("Attributes")
+        {
+            // Rojo reads these or those among the properties, not both.
+            take_attributes_among(&mut properties, &mut given);
+            let values = values_as_held(&given, None, made, held, whole)?;
+            if values != given {
+                node.insert(among, Value::Object(properties));
+                node.insert(key, Value::Object(values));
+            }
+            continue;
+        }
         let class = (!attribute).then_some(class_name);
         let values = values_as_held(&given, class, made, held, whole)?;
         if values != given {

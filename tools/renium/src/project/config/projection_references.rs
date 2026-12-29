@@ -17,6 +17,17 @@ use super::{StageRecord, note_stage, service_settings_path};
 const ROJO_ID: &str = "Rojo_Id";
 const ROJO_TARGET: &str = "Rojo_Target_";
 const BY_ROJO_ID: &str = "Rojo_Id:";
+const AGAIN: &str = "#again";
+
+/// What an instance goes by whose file gives an id that others have already.
+pub(super) fn given_again(id: &str, time: usize) -> String {
+    format!("{id}{AGAIN}{time}")
+}
+
+/// The id as the file gives it.
+pub(super) fn id_in_file(id: &str) -> &str {
+    id.split_once(AGAIN).map_or(id, |(given, _)| given)
+}
 
 /// The properties that `attributes` give as references, as Rojo reads them.
 pub(super) fn rojo_references(
@@ -67,8 +78,12 @@ impl<'a> ReferenceIndex<'a> {
         self.by_settings_id.get(id).cloned().unwrap_or_default()
     }
 
+    /// An id that several files give names none of them, as in Rojo.
     fn with_rojo_id(&self, id: &str) -> Option<usize> {
-        let given = || self.by_settings_id.get(id)?.first().copied();
+        let given = || match self.by_settings_id.contains_key(&*given_again(id, 1)) {
+            true => None,
+            false => self.by_settings_id.get(id)?.first().copied(),
+        };
         self.by_rojo_id.get(id).copied().or_else(given)
     }
 

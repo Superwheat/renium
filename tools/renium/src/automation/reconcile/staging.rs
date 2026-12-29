@@ -588,30 +588,35 @@ pub(crate) fn validate_package_link_documents(
         .filter(|(_, instance)| instance.class_name == "PackageLink")
         .map(|(index, instance)| (instance.settings_id.as_str(), index))
         .collect::<HashMap<_, _>>();
-    let mismatch = before_links
+    let made = after_links
         .iter()
-        .find_map(|(id, before_index)| match after_links.get(id).copied() {
-            Some(after_index)
-                if package_link_instances_equal(before, *before_index, after, after_index) =>
-            {
-                None
-            }
-            Some(after_index) => Some(package_link_mismatch_detail(
-                id,
-                before,
-                *before_index,
-                after,
-                after_index,
-            )),
-            None if package_parent_is_missing(before, *before_index, after) => None,
-            None => Some(format!("PackageLink identity {id} is missing")),
-        })
-        .or_else(|| {
-            after_links
-                .keys()
-                .find(|id| !before_links.contains_key(*id))
-                .map(|id| format!("PackageLink identity {id} was created"))
-        });
+        .find(|(id, _)| !before_links.contains_key(*id));
+    if let Some((_, link)) = made {
+        let linked = after.instances[*link].parent_index.unwrap_or_default();
+        bail!(
+            "{}",
+            unmade_package_link(&crate::bytecode::target::place_text(after, path, linked))
+        );
+    }
+    let mismatch =
+        before_links
+            .iter()
+            .find_map(|(id, before_index)| match after_links.get(id).copied() {
+                Some(after_index)
+                    if package_link_instances_equal(before, *before_index, after, after_index) =>
+                {
+                    None
+                }
+                Some(after_index) => Some(package_link_mismatch_detail(
+                    id,
+                    before,
+                    *before_index,
+                    after,
+                    after_index,
+                )),
+                None if package_parent_is_missing(before, *before_index, after) => None,
+                None => Some(format!("PackageLink identity {id} is missing")),
+            });
     if let Some(mismatch) = mismatch {
         bail!(
             "{} changes a PackageLink directly; use the package workflow instead ({mismatch})",
@@ -619,6 +624,13 @@ pub(crate) fn validate_package_link_documents(
         );
     }
     Ok(())
+}
+
+/// Why a linked package that only the files hold does not go to Studio.
+pub(crate) fn unmade_package_link(package: &str) -> String {
+    format!(
+        "{package} is a linked Roblox package that Studio does not have, and only Studio makes the link. Insert the package in Studio, or take the link out of the files: with `rbx upl {package}`, or in the model file that holds it"
+    )
 }
 
 pub(crate) fn package_link_mismatch_detail(

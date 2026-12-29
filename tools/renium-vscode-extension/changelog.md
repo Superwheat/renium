@@ -26,6 +26,8 @@
 - **Joining a session again keeps your work.** In a folder that was in the session before, `rbx collab join` merges what you changed since. It also takes the host's new invite while the old session is still waiting, without `rbx collab stop` first.
 - **Two people in one store.** Changes to different instances or properties of a service are both kept in `rbx collab`. Before, the whole file of one of them won. Where both gave one property a value, the one in the room stands, `rbx collab status` names it, and `rbx rev` has the other.
 - **`rbx collab status` says what is going on.** It lists the files that still hold two versions between markers, the changes that gave way, and which file cannot be written and why. It tells guests that the host ended the session, and `join` refuses a wrong invite at once. The VS Code panel shows the same and opens those files.
+- **Update Wally packages.** `rbx wally --update` takes the newest versions that `wally.toml` allows, and `rbx wally --update sleitnick/signal` those of one package. Wally's own `wally update` does not work in its current version.
+- **`rbx wally` names the packages.** The answer lists what was added, removed and updated (`evaera/promise 3.2.1 -> 4.0.0`), where it only gave counts before.
 - **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
 - **Quicker edits in Rojo projects.** With Live Sync or `rbx serve`, changes to values in `default.project.json`, `.model.json` and `.meta.json` files reach Studio sooner, as do new scripts and edits that alternate between scripts.
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
@@ -40,6 +42,18 @@
 
 ### Bug fixes
 
+- **Whole Wally packages.** `rbx wally` took only the scripts of a package. JSON and text modules, models, sounds, interfaces and the properties beside them were left out without a word, and a package that needs them failed in the game. Everything now arrives as Rojo builds it. Run `rbx wally` once to add what is missing.
+- **One Wally package no longer stops all others.** Packages whose project file names a model, a license or tags, ended the import with an error.
+- **Attributes in the way Satchel gives them.** A `meta.json` or `model.json` that sets `Attributes` among its `properties`, as some Wally packages do, ended every build and push with an error. It is now read as in Rojo.
+- **`RunContext` in Wally packages.** A script of a package whose `meta.json` has it run on clients, on the server or as a plugin came in as a Legacy one. It keeps its context now. In Rojo projects, a pull also leaves such a script in the folder of its own that it has.
+- **Copied `.model.json` files.** Two files that give the same `id`, as a copy of one does, ended every build and push with an error. Both are now taken, as in Rojo.
+- **Several `rbx wally` at once.** Wally fails while another install uses its package index. Renium now waits for it.
+- **React in roblox-ts projects.** With npm and yarn, `rbx build` left out `ReactLua`, on which `@rbxts/react` stands, because its project file names a model.
+- **`rbx init --with roblox-ts` and `--with wally` make projects that work.** The first could not be compiled, and the `wally.toml` of the second lacked the registry that Wally asks for.
+- **Wally packages in VS Code.** `Sync Wally Packages` always put the packages into `ReplicatedStorage.Packages`, also where the project maps its `Packages` folder elsewhere or `rbx wally` had put them under another name. It now goes by the project and the last sync, unless you set a target in the settings.
+- **Errors of the TypeScript compiler are shown.** A failed compile always said "Install roblox-ts or add it to PATH". It now shows what the compiler said.
+- **Models with a linked Roblox package in them.** `rbx mip` and the import in VS Code refused such a model. It now comes in whole, without the link, and the answer says so.
+- **Another folder for the packages.** `rbx wally --target-name NAME` left the packages of the last run in the game as a second copy. They are now moved. Renium also tells when `[place]` in `wally.toml` names a folder where the packages are not.
 - **A new script with its `.meta.json`.** In Rojo projects, saving both at once, as a branch switch does, stopped Live Sync and `rbx serve` with `Could not identify the previous instance`. Now both arrive together. The same goes for a data file or model that is new in a folder with other files.
 - **Changed folder mappings in Rojo projects.** Renaming, moving or removing a folder's entry in `default.project.json` could turn Live Sync off, with a message that Studio still has the old folder. Studio now follows the change, unless something there was edited since the last sync.
 - **What holds up `rbx serve`.** When something in the project keeps it from syncing, such as two files for one instance, `rbx serve` says so and names your files. It used to say `Waiting for Studio` and name copies in Renium's own folder.
