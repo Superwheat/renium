@@ -1475,7 +1475,7 @@ fn apply_update(manifest: SignedUpdateManifest, args: &UpdateApplyArgs) -> Resul
         let folder = target
             .parent()
             .context("The running Renium CLI has no installation directory")?;
-        let probe = folder.join(format!(".renium.{}.new", std::process::id()));
+        let probe = swap::beside(&target, swap::NEXT);
         fs::File::create(&probe)
             .and_then(|_| fs::remove_file(&probe))
             .with_context(|| {

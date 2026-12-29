@@ -1201,10 +1201,14 @@ pub(crate) fn settle_script_paths(
             }
             let base = baseline_path
                 .and_then(|path| baseline.and_then(|side| script_entry(&side.entries, path)));
-            // The files moved it to where Studio did, and lost its store.
+            // The files moved it to where Studio did, and lost its store. What
+            // stands there in either form may still be another script's file.
             let moved = || {
-                let file = script_entry(&editor.entries, desired);
-                file.filter(|_| !editor_by_merged_id.values().any(|path| path == desired))
+                let forms = [Some(desired.clone()), other_file_form(desired)];
+                let at = (forms.into_iter().flatten())
+                    .find(|path| editor.entries.contains_key(path))
+                    .filter(|at| !editor_by_merged_id.values().any(|path| path == at))?;
+                editor.entries.get(&at)
             };
             let sources = (
                 moved().or_else(|| editor.entries.get(editor_path)),
