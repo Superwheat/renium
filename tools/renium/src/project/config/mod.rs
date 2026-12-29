@@ -4895,10 +4895,10 @@ fn merged_layers(root: &Path) -> Result<(Vec<ConfigLayer>, Option<LoadedProject>
     let Ok(project) = try_resolve_project_path(None, Some(root)) else {
         return Ok((layers, None));
     };
-    layers.push((
-        ConfigScope::Place,
-        place_config_path(root, project.as_deref()),
-    ));
+    let place = place_config_path(root, project.as_deref());
+    if !is_user_file(&layers[0].1, &place) {
+        layers.push((ConfigScope::Place, place));
+    }
     let project = project
         .filter(|path| !is_rojo_project(path))
         .map(|path| load_project(Some(&path), None))
@@ -5041,6 +5041,14 @@ fn config_scope_path(scope: ConfigScope, root: &Path) -> Result<PathBuf> {
         }
         ConfigScope::Merged => bail!("Merged configuration has no writable path"),
     }
+}
+
+/// Whether a folder's own settings are the `user`'s: in the profile folder on
+/// Windows both have the same path.
+fn is_user_file(user: &Path, place: &Path) -> bool {
+    let folder = user.parent().filter(|folder| folder.ends_with(".renium"));
+    let profile = folder.and_then(Path::parent);
+    profile.is_some_and(|profile| place_config_path(profile, None) == place)
 }
 
 fn place_config_path(root: &Path, project: Option<&Path>) -> PathBuf {
@@ -6125,6 +6133,15 @@ mod tests {
             }
         }
         assert!(scope_of(None, "studioHeadless") == ConfigScope::Place);
+        let home = crate::tests::support::temp_dir("profile-config");
+        let own = home.join(".renium").join("config.json");
+        assert!(is_user_file(&own, &place_config_path(&home, None)));
+        assert!(!is_user_file(
+            &own,
+            &place_config_path(&home.join("game"), None)
+        ));
+        let own = home.join("renium").join("config.json");
+        assert!(!is_user_file(&own, &place_config_path(&home, None)));
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
     }
