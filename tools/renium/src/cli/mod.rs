@@ -3781,6 +3781,17 @@ pub(super) struct ShotArgs {
         conflicts_with_all = ["frames_ms", "same_as", "like", "level"]
     )]
     pub(super) levels: Vec<u8>,
+    #[arg(
+        help = "Show the thing that --look-at names from eight sides in one picture, from below too, and name what is wrong with its shape: holes, faces drawn on the wrong side, faces in one plane, loose pieces. Of a folder all things are judged and six shown, from the one with this number on",
+        long,
+        value_name = "NUMBER",
+        num_args = 0..=1,
+        default_missing_value = "1",
+        value_parser = clap::value_parser!(u32).range(1..),
+        requires = "look_at",
+        conflicts_with_all = ["from", "fov", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
+    )]
+    pub(super) around: Option<u32>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
@@ -3842,6 +3853,10 @@ pub(super) struct CameraArgs {
     #[arg(skip)]
     #[serde(skip)]
     pub(super) aspect: Option<f64>,
+    /// The number of the first thing to show from all sides.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub(super) around: Option<u32>,
 }
 
 #[derive(Parser)]

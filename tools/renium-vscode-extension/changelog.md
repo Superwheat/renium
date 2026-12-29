@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **See a thing from every side in one picture.** `rbx sc --look-at PATH --around` shows a prop, a model or each thing of a folder from eight sides, four around it, two from above and two from below, in even light. `looksWrong` then also names what is wrong with the shapes: places where one looks through a mesh because faces are missing or turned inward, faces in one plane that flicker, on meshes and unions too, and parts or pieces of a mesh that touch nothing else. What stands against a wall or on the floor is not named for the side nobody can see.
+- **Notes about pictures that were not true are gone.** Faces that flicker are named only where the camera of the picture sees them, not behind a wall. A character of its own build whose shoes stand on the floor is no longer called sunk into it.
+- **Posters that face the wall are named.** `looksWrong` said so of a SurfaceGui before, and now of a Decal and a Texture too.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.
