@@ -1,5 +1,7 @@
 mod repeat;
+mod scene;
 
+use super::microprofiler::{LISTED, TOP_TAKES};
 use super::*;
 use crate::daemon::shortage;
 use crate::studio::native::serializer::with_texture_memory;
@@ -16,13 +18,25 @@ use crate::studio::{fps, headless};
 
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
-    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "assets", "network", "heap", "analyze", "compare", "means"])]
+    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "changing", "assets", "network", "heap", "analyze", "compare", "means"])]
     action: String,
     #[arg(
         value_name = "FILE",
-        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze, or several for a line each; for compare two or more, in turns of A and B. For means names of scopes"
+        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze, or several for a line each; for compare two or more, in turns of A and B. For scene the paths to measure, - reads them from stdin: one with everything in it, several each as one. For means names of scopes"
     )]
     files: Vec<PathBuf>,
+    #[arg(
+        id = "every_thing",
+        long = "all",
+        help = "scene: measure every single thing, however long it takes, not only the largest"
+    )]
+    every_thing: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "scene: go on with the list that an earlier run saved, after it was interrupted or for surer numbers"
+    )]
+    resume: Option<PathBuf>,
     #[arg(
         long,
         help = "Measure for 0.1–120 seconds and answer; `start` returns at once instead (10 seconds by default)"
@@ -200,10 +214,6 @@ const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
 const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Finding the users of every asset takes as long as the place is large.
 const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long `scene` hides one thing after the other, and how long all of it may
-/// take: a little more than the chunk gives itself.
-const SCENE_SECONDS: f64 = 15.0;
-const SCENE_LONGEST_SECONDS: f64 = 115.0;
 pub(super) const NO_CARD: &str = "this computer has no graphics card, and how long the processor takes to draw says nothing about a player's computer";
 const PAGE_BYTES: u64 = 3 * 1024 * 1024;
 const PAGES_AT_ONCE: usize = 4;
@@ -241,9 +251,10 @@ impl Parameters {
         {
             bail!("--capture takes the ID that start returned, and goes with stop");
         }
-        if self.top.is_some_and(|top| !(1..=50).contains(&top)) {
-            bail!("--top takes 1–50");
-        }
+        ensure!(
+            self.top.is_none_or(|top| LISTED.contains(&top)),
+            "{TOP_TAKES}"
+        );
         if self.player.is_some() && self.server
             || self
                 .player
@@ -328,12 +339,17 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         let names = Vec::from_iter(names.map(|name| name.into_owned()));
         return print_tables(&super::microprofiler::meanings(&names, question.top));
     }
-    if !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
+    let scene = args.action == "scene";
+    ensure!(
+        scene || !args.every_thing && args.resume.is_none(),
+        "--all and --resume go with `rbx perf scene -p 1`"
+    );
+    if !scene && !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
         bail!(
             "FILE, --frame, --during, --each, --worst, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`"
         );
     }
-    let looks = matches!(args.action.as_str(), "scene" | "network");
+    let looks = matches!(args.action.as_str(), "scene" | "changing" | "network");
     let variants = match (&args.a, &args.b) {
         (Some(a), Some(b)) => vec![("A", a.as_str()), ("B", b)],
         _ => {
@@ -364,7 +380,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     let heap = args.action == "heap";
     let assets = args.action == "assets";
     let repeats = !args.repeat.is_empty();
-    if args.out.is_some() && !(stops || heap)
+    if args.out.is_some() && !(stops || heap || scene)
         || args.top.is_some() && !(stops || heap || looks || assets || repeats)
     {
         bail!(
@@ -627,7 +643,6 @@ fn since_code(code: &str, before: f64, every: Option<f64>, measured: Option<f64>
     )
 }
 
-const SCENE: &str = include_str!("monitor/scene.luau");
 const BODIES: &str = include_str!("monitor/bodies.luau");
 const TRAFFIC: &str = include_str!("monitor/traffic.luau");
 const SCRIPTS: &str = include_str!("monitor/scripts.luau");
@@ -644,10 +659,17 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
     }
     let code = |code: &str| format!("local TOP = {top} {code}");
     match args.action.as_str() {
+        "changing" => {
+            ensure!(
+                client,
+                "changing looks at what a player sees: `rbx perf changing -p 1`"
+            );
+            scene::command(args)
+        }
         "scene" => {
             let mut result = json!({});
             if client {
-                result["drawing"] = scene(args, top)?;
+                result["drawing"] = scene::command(args)?;
             }
             let physics = run(args, !client, &code(BODIES), 10.0)?;
             put_returned(&mut result, "physics", &physics);
@@ -688,42 +710,6 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
             })
         }
     }
-}
-
-/// What each thing in view takes the CPU and the GPU: the chunk hides one at a
-/// time while a recording runs, which knows the frames by what they are without.
-fn scene(args: &MonitorArgs, top: usize) -> Result<Value> {
-    let seconds = args.seconds.unwrap_or(SCENE_SECONDS);
-    ensure!(
-        (1.0..=60.0).contains(&seconds),
-        "scene takes --seconds 1 to 60, the time for its measured frames"
-    );
-    let ask = |action: &str, seconds, output_path| {
-        let parameters = Parameters {
-            action: action.into(),
-            seconds,
-            player: args.player.clone(),
-            output_path,
-            draw: Some(true),
-            stopped_by: Some(std::process::id()),
-            ..Default::default()
-        };
-        ask(&args.bridge, &parameters)
-    };
-    let timed = ask("start", Some(120.0), None)?["undrawn"].is_null();
-    let code = format!("local TOP, SECONDS, TIMED = {top}, {seconds}, {timed} {SCENE}");
-    let seen = run(args, false, &code, SCENE_LONGEST_SECONDS);
-    let recorded = ask("stop", None, Some(captures::file("scene.gprx")?))?;
-    let mut drawing = returned_value(&seen?);
-    let recording = match timed {
-        true => recorded_path(&recorded),
-        false => Err(anyhow!(NO_CARD)),
-    };
-    super::microprofiler::add_costs(recording.as_deref().ok(), &mut drawing)?;
-    if let Err(why) = recording {
-        drawing["times"] = json!(format!("left out: {why:#}"));
-    }
-    Ok(drawing)
 }
 
 // Edit diagnostics use an explicit bound runtime and never change place data or
@@ -1124,11 +1110,11 @@ mod tests {
     #[test]
     fn the_scripts_a_look_runs_are_whole() {
         let lua = mlua::Lua::new();
-        for code in [SCENE, BODIES, TRAFFIC, SCRIPTS, repeat::INSTANCES] {
+        for code in [scene::SCENE, BODIES, TRAFFIC, SCRIPTS, repeat::INSTANCES] {
             lua.load(code).into_function().unwrap();
         }
         // What a held window draws cannot be told from what is hidden there.
-        assert!(super::super::frames::times_frames(SCENE));
+        assert!(super::super::frames::times_frames(scene::SCENE));
     }
 
     #[test]
