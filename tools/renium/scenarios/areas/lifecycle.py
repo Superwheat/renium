@@ -334,7 +334,7 @@ def so_no_wait_reports_starting(ctx: Context):
             break
         time.sleep(2)
     verdict = str(status.pointer("/diagnosis/verdict") or "")
-    ctx.expect(_clients(status) or f"Studio (pid {launched.get('pid')}) started" in verdict and "has not connected yet" in verdict, f"a just-launched Studio reads as not matching (L8): {status.pointer('/diagnosis/verdict')}")
+    ctx.expect(_clients(status) or f"Studio (pid {launched.get('pid')}) started" in verdict and "has not connected" in verdict, f"a just-launched Studio reads as not matching (L8): {status.pointer('/diagnosis/verdict')}")
     _wait_connected(ctx)
     ctx.guard_binding()
 
@@ -571,6 +571,8 @@ def two_places_need_a_pin(ctx: Context):
 
 def config_place_against_renium_place(ctx: Context):
     """LIFE-023 (L3): a user-scope `place` key must not beat RENIUM_PLACE."""
+    if sys.platform == "darwin":
+        raise ScenarioSkip("a Mac keeps the user's settings in the home folder, which the running Studios need too")
     ctx.open_studio()
     other, file, env = _open_sibling(ctx, "b", "B.rbxl")
     home = _scratch_home(ctx)

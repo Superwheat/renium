@@ -1,6 +1,20 @@
 # Performance: frame rate, memory, traffic
 
-## What limits the frame rate: `rbx perf --seconds`
+These commands answer by name and path, let variants take turns so that noise falls out, and keep Studio drawing at full speed behind other windows. Look here before you write a script that measures:
+
+| Question | Command |
+|---|---|
+| What limits the frame rate, which script is slow, what makes the spikes | `rbx perf -p 1 --seconds 5`, the server with `--server` |
+| What does every model, look, light, shadow and effect in view cost | `rbx perf scene -p 1` |
+| Which of these things costs most, is it faster without them | `rbx perf -p 1 --variant all '' --variant 'no rain' LUAU` |
+| What does an explosion or an opened menu cost | `rbx perf -p 1 --seconds 20 --since LUAU --every 5` |
+| Which textures, meshes and sounds fill the memory | `rbx perf assets -p 1` |
+| What leaks | `rbx perf -p 1 --repeat 300 LUAU`, `rbx perf heap --server`, `rbx sg --unkept` |
+| What fills the connection | `rbx perf network -p 1` |
+| What is in one frame or one scope of a recording | `rbx perf analyze FILE` ([profiler](performance-profiler.md)) |
+| Which of two builds is faster | `rbx perf compare A B A B` |
+
+## What is slow and limits the frame rate: `rbx perf --seconds`
 
 ```powershell
 rbx perf -p 1 --seconds 5              # a client
@@ -63,7 +77,7 @@ rbx perf stop -p 1
 - `since` has a line for the frames before, and one for each half second after it (`--step`, `--top` of them): the middle, slow and longest frame, CPU, GPU, draw calls and triangles, with what took longer than before below it. An average over the whole time hides a peak of 0.2 s.
 - The time begins when the Luau is done, or each time the event fires that it returns. Several times are put together, which tells a peak of the effect from a chance one. `sinceEvent` in `slowestFrames` is the time of each.
 
-## Captures from a phone or a live server
+## MicroProfiler captures from a phone or a live server
 
 Only a capture from the device itself proves its frame rate. `analyze` and `compare` read the `.x.html` it saves. The user has to take it:
 
