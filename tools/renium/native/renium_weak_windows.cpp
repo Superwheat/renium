@@ -166,7 +166,25 @@ bool Holds(ULONG family, std::uint16_t port) {
     });
 }
 
-HANDLE threads[2048];
+// One that does nothing is left alone, as each of these would work a moment to
+// stop. It shows in its cycles as soon as it works, which Wine knows only
+// roughly: there all are stopped.
+struct Thread {
+    HANDLE handle;
+    ULONG64 cycles;
+    int busy;
+    bool stopped;
+    bool Works() {
+        static const bool exact = !GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");
+        constexpr ULONG64 kOfStopping = 100'000;
+        ULONG64 now = 0;
+        if (!exact || !QueryThreadCycleTime(handle, &now)) return true;
+        busy = now - cycles > kOfStopping ? 20 : busy - 1;
+        cycles = now;
+        return busy > 0;
+    }
+};
+Thread threads[2048];
 std::size_t threadCount = 0;
 }
 
@@ -182,21 +200,29 @@ void Deliver(const Packet& packet) {
 
 void Others::Find() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    while (threadCount) CloseHandle(threads[--threadCount]);
+    while (threadCount) CloseHandle(threads[--threadCount].handle);
     HANDLE last = nullptr, next = nullptr;
     while (threadCount < std::size(threads) && !NtGetNextThread(GetCurrentProcess(), last, THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next)) {
-        if (last && (!threadCount || last != threads[threadCount - 1])) CloseHandle(last);
+        if (last && (!threadCount || last != threads[threadCount - 1].handle)) CloseHandle(last);
         last = next;
-        if (GetThreadId(next) != GetCurrentThreadId()) threads[threadCount++] = next;
+        if (GetThreadId(next) == GetCurrentThreadId()) continue;
+        auto& thread = threads[threadCount++] = {next, 0, 3, false};
+        QueryThreadCycleTime(next, &thread.cycles);
     }
-    if (last && (!threadCount || last != threads[threadCount - 1])) CloseHandle(last);
+    if (last && (!threadCount || last != threads[threadCount - 1].handle)) CloseHandle(last);
 }
 
-void Others::Stop() {
-    for (std::size_t at = 0; at < threadCount; ++at) SuspendThread(threads[at]);
+void Others::Stop(std::size_t turn) {
+    const auto first = First(turn, threadCount);
+    for (std::size_t at = 0; at < threadCount; ++at) {
+        auto& thread = threads[(first + at) % threadCount];
+        thread.stopped = thread.Works() && SuspendThread(thread.handle) != static_cast<DWORD>(-1);
+    }
 }
-void Others::Go() {
-    for (std::size_t at = 0; at < threadCount; ++at) ResumeThread(threads[at]);
+void Others::Go(std::size_t turn) {
+    const auto first = First(turn, threadCount);
+    for (std::size_t at = 0; at < threadCount; ++at)
+        if (const auto& thread = threads[(first + at) % threadCount]; thread.stopped) ResumeThread(thread.handle);
 }
 
 void Others::Sleep(double seconds) {

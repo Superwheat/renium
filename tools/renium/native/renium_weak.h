@@ -221,11 +221,13 @@ inline void Awake() {
 
 /// Stops and goes on with all threads of this process but the one that calls.
 /// Between the two that one may not wait for any of them, so it neither takes
-/// memory nor writes anything.
+/// memory nor writes anything. Each turn begins with another thread: the first
+/// ones run longer, as it takes a while to come to the last.
 struct Others {
     void Find();
-    void Stop();
-    void Go();
+    void Stop(std::size_t turn);
+    void Go(std::size_t turn);
+    static std::size_t First(std::size_t turn, std::size_t count) { return count ? turn * 7919 % count : 0; }
     void Sleep(double seconds);
 };
 
@@ -245,8 +247,8 @@ public:
     double Times() const { return std::max(1.0, times_.load()); }
 
 private:
-    static constexpr double kWorks = 0.0015, kLongest = 0.006, kMostOwed = 0.1;
-    static constexpr int kFindsAgain = 40;
+    static constexpr double kWorks = 0.0015, kLongest = 0.006, kAtOnce = 0.0002, kMostOwed = 0.1;
+    static constexpr std::size_t kFindsAgain = 40;
 
     /// Stops and goes on like every other thread, and counts how long it really
     /// ran: stopping many takes a while, and none runs at once when it may. It
@@ -256,7 +258,8 @@ private:
         for (int turn = turns_; runs_; Awake()) {
             const int now = turns_;
             const auto at = Clock::now();
-            if (now == turn && turns_ == now) worked_ = worked_ + Seconds(at - last).count();
+            const double ran = Seconds(at - last).count();
+            if (now == turn && turns_ == now && ran < kAtOnce) worked_ = worked_ + ran;
             turn = now;
             last = at;
         }
@@ -268,7 +271,7 @@ private:
         double owed = 0, worked = worked_, works = kWorks;
         auto last = Clock::now();
         gauges_ = true;
-        for (int at = 0;; ++at) {
+        for (std::size_t at = 0;; ++at) {
             const double times = times_;
             if (times <= 1) {
                 const std::lock_guard lock(mutex_);
@@ -281,7 +284,7 @@ private:
             others.Sleep(works);
             const double could = Seconds(Clock::now() - last).count();
             ++turns_;
-            others.Stop();
+            others.Stop(at);
             // Where they are slow to go on, that is a smaller part of a longer turn.
             works = std::clamp(works * (worked_ - worked < 0.8 * could ? 1.2 : 0.95), kWorks, kLongest);
             // A processor that sleeps meanwhile is much slower at first.
@@ -295,7 +298,7 @@ private:
             }
             owed = std::max(owed, -kMostOwed);
             ++turns_;
-            others.Go();
+            others.Go(at);
         }
     }
 

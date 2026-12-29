@@ -91,13 +91,13 @@ void Others::Find() {
     if (task_threads(mach_task_self(), &threads, &threadCount) != KERN_SUCCESS) threadCount = 0;
 }
 
-static void EachOther(kern_return_t (*act)(thread_act_t)) {
+static void EachOther(std::size_t first, kern_return_t (*act)(thread_act_t)) {
     const auto own = pthread_mach_thread_np(pthread_self());
-    for (mach_msg_type_number_t at = 0; at < threadCount; ++at)
-        if (threads[at] != own) act(threads[at]);
+    for (std::size_t at = 0; at < threadCount; ++at)
+        if (const auto thread = threads[(first + at) % threadCount]; thread != own) act(thread);
 }
-void Others::Stop() { EachOther(&thread_suspend); }
-void Others::Go() { EachOther(&thread_resume); }
+void Others::Stop(std::size_t turn) { EachOther(First(turn, threadCount), &thread_suspend); }
+void Others::Go(std::size_t turn) { EachOther(First(turn, threadCount), &thread_resume); }
 
 void Others::Sleep(double seconds) {
     static const double ticks = [] {
