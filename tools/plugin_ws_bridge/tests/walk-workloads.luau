@@ -879,6 +879,9 @@ world.onFrame = function()
 		spawnCharacter()
 		character.feet = Vector3.new(0, 0, 0)
 		character.pose()
+	elseif diedAt and clock - diedAt > 4.5 and players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid") then
+		players.LocalPlayer.Character:Destroy()
+		players.LocalPlayer.Character = new("Model", Workspace, { Name = "Player" })
 	end
 end
 survey()
@@ -902,6 +905,16 @@ part(garage, "Roof", Vector3.new(0, 14.5, 16), Vector3.new(8, 1, 8))
 survey()
 local toModel = walker.planCourse({ targets = { "Garage", "Spawn" }, near = 0, speedMultiplier = 1 })
 assert(toModel.ok and toModel.planned[2] == "Workspace.Garage to Workspace.Spawn: a jump of 6.8 studs across, 78% of what a jump reaches there", toModel.error or table.concat(toModel.planned, "\n"))
+for index, z in { -400, -412 } do
+	part(Workspace, `Far{index}`, Vector3.new(0, -0.5, z), Vector3.new(8, 1, 8))
+end
+survey()
+local fromSpawn = walker.planCourse({ targets = { "Spawn", "Pad1" }, near = 0, speedMultiplier = 1 })
+assert(#fromSpawn.planned == 1 and string.find(fromSpawn.planned[1], "Workspace.Spawn to Workspace.Pad1: a jump of ", 1, true) == 1, table.concat(fromSpawn.planned, "\n"))
+local stretch = walker.planCourse({ targets = { "Far1", "Far2" }, near = 0, speedMultiplier = 1 })
+assert(stretch.ok and stretch.problems == 0, stretch.error or table.concat(stretch.planned, "\n"))
+assert(stretch.planned[1] == "Workspace.Spawn to Workspace.Far1: not looked at, 400 studs apart", stretch.planned[1])
+assert(string.find(stretch.planned[2], "Workspace.Far1 to Workspace.Far2: a jump of ", 1, true) == 1, stretch.planned[2])
 Workspace:FindFirstChild("Spawn"):Destroy()
 local alone = walker.planCourse({ targets = { "Pad1" }, near = 0, speedMultiplier = 1 })
 says(alone, "There is no SpawnLocation to start from; name the part before Workspace.Pad1 too", "nowhere to start")

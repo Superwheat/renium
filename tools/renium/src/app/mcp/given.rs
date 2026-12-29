@@ -57,6 +57,8 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
     let mut commands: Vec<Command> = vec![Command::default()];
     let mut heredocs = Vec::<(usize, Option<usize>, String)>::new();
     let mut in_pipe = false;
+    // Whether the last word is a bare `-`, which stands for the text below.
+    let mut dash = false;
     let mut rest = text.as_str();
     while !rest.is_empty() {
         rest = rest.trim_start_matches([' ', '\t']);
@@ -71,7 +73,13 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
             for (at, value, mark) in heredocs.drain(..) {
                 let (input, after) = heredoc(rest, mark)?;
                 match value {
-                    Some(value) => commands[at].0[value] = input.to_owned(),
+                    Some(value) => {
+                        let words = &mut commands[at].0;
+                        // The NEW for a `-` ends as its OLD does.
+                        let is_short = words[value] == "-" && !words[value - 1].ends_with('\n');
+                        let whole = input.strip_suffix('\n').filter(|_| is_short);
+                        words[value] = whole.unwrap_or(input).to_owned();
+                    }
                     None => commands[at].1 = Some(input.to_owned()),
                 }
                 rest = after;
@@ -87,13 +95,18 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
             let (mark, after) = checks::next_word(after.strip_prefix('-').unwrap_or(after))?;
             let args = &mut commands[at].0;
             let value = (awaits_value(args) || takes_pairs(args, after)).then(|| {
-                args.push(String::new());
+                if dash {
+                    args.pop();
+                    args.pop_if(|word| matches!(word.as_str(), "-f" | "--file"));
+                }
+                args.push(if dash { "-" } else { "" }.to_owned());
                 args.len() - 1
             });
             let mark = mark.ok_or("<< needs the word that ends its text")?;
             heredocs.push((at, value, mark));
             rest = after;
             ends = false;
+            dash = false;
         } else {
             let line = rest.lines().next().unwrap_or_default();
             let (word, after) = checks::next_word(rest)
@@ -110,6 +123,7 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
                 word.pop();
             }
             commands[at].0.extend(word);
+            dash = typed == "-";
             rest = after;
         }
         if ends {
@@ -328,6 +342,10 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
             "se|A|\ta\n|\tb\n\tc\n; ps; se|B|--all|a\n|; co",
         ),
         (
+            json!({"run": "se A 'old' - <<'EOF'\nnew\nEOF\nse A $'old\\n' - <<X\nnew\nX\nse A -f - <<X\na\nX\nse A - <<X\na\nX\nse A + '-' <<X\na\nX"}),
+            "se|A|old|new; se|A|old\n|new\n; se|A|a; se|A|a; se|A|+|-|a\n",
+        ),
+        (
             json!({"run": "se A <<EOF --new\na\nEOF\nse A $'a\\n\\tb' $'it\\'s \\\\ \\d' \"$'\""}),
             "se|A|--new < a\n; se|A|a\n\tb|it's \\ \\d|$'",
         ),
@@ -399,5 +417,72 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
             error.starts_with(wrong) && error.ends_with(FORMS),
             "{given}: {error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::queue::{asks_for_help, read};
+
+    /// The commands a guide shows, each with the number of its line and
+    /// whether it is one of a code block, not one that a sentence names.
+    fn examples(guide: &str) -> Vec<(usize, String, bool)> {
+        let mut found = Vec::new();
+        let mut in_block = false;
+        for (at, line) in guide.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                in_block = !in_block;
+            } else if in_block {
+                let line = line.trim();
+                let command = line.starts_with("rbx ").then(|| line.to_string());
+                found.extend(command.map(|command| (at + 1, command, true)));
+            } else {
+                let quoted = line.split('`').skip(1).step_by(2);
+                let commands = quoted.filter(|text| text.starts_with("rbx "));
+                found.extend(commands.map(|text| (at + 1, text.to_string(), false)));
+            }
+        }
+        found
+    }
+
+    /// Why Renium does not take a command, with a value for each `PLACE_ID`.
+    fn refusal(args: &[String]) -> Option<String> {
+        let refused = |args: &[String]| read(args).err().filter(|error| !asks_for_help(error));
+        let error = refused(args)?;
+        let is_name = |word: &str| word.bytes().all(|byte| matches!(byte, b'A'..=b'Z' | b'_'));
+        let filled = args.iter().map(|word| match word.as_str() {
+            "METHOD" => "get".to_string(),
+            "CATEGORY" => "games".to_string(),
+            name if is_name(name) => "1".to_string(),
+            word => word.to_string(),
+        });
+        refused(&filled.collect::<Vec<_>>())?;
+        Some(format!("{error:#}"))
+    }
+
+    #[test]
+    fn every_command_in_the_guides_is_one_renium_takes() {
+        let mut refused = Vec::new();
+        for (guide, text) in crate::project::workflows::guide_texts() {
+            for (line, command, in_block) in examples(text) {
+                let whole = match command.contains("<<'EOF'") {
+                    true => format!("{command}\nx\nEOF"),
+                    false => command.clone(),
+                };
+                let wrong = match lines(&whole) {
+                    Err(wrong) => Some(wrong),
+                    Ok(commands) => commands.iter().find_map(|(args, _)| refusal(args)),
+                };
+                // A sentence may name a command or an option alone.
+                let is_part = |wrong: &String| {
+                    let of_command = wrong.starts_with("Add ") || wrong.contains("also needs one");
+                    !in_block && (of_command || wrong.ends_with("needs a value"))
+                };
+                let wrong = wrong.filter(|wrong| !is_part(wrong));
+                refused.extend(wrong.map(|wrong| format!("{guide}:{line} `{command}`: {wrong}")));
+            }
+        }
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
     }
 }

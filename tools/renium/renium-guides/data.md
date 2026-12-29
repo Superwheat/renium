@@ -23,7 +23,7 @@ The same query language serves `f`, `q`, `bb` and every `--where`. Conditions si
 
 | Query | Finds |
 |---|---|
-| `Door`, `SM_*`, `"Wood Crate"` | names that hold the text; `*` is any text |
+| `Door`, `SM_*`, `"Wood Crate"` | names that hold the text (also `name:Door`); `*` is any text |
 | `Lobby.Door[2]`, `Map.**` | the end of a path; everything below |
 | `is:GuiObject`, `is:Deprecated` | a class and what inherits from it; classes Roblox gave up |
 | `tag:Lava` | instances with the tag |
@@ -47,7 +47,7 @@ rbx ui StarterGui.Shop                             # a UI with every value that 
 
 - In a tree `+4` counts children not shown and `Crate[1-4]` or `Wall1-8` stands for alike siblings.
 - Numbers are rounded to three decimals. `--output-mode json` prints exact values and IDs.
-- `in -F props` leaves out what the engine computes. Name such a property (`-F MeshSize`) or add `-o full`.
+- `tr` and `f` with `-F props` leave out values that a new instance has (not for `Lighting`), `in -F props` what the engine computes. Name the property (`-F props,CanCollide`, `-F MeshSize`) or add `-o full`.
 - `bg ... -S attribute` lists the attributes; `--partial` returns what exists and names the rest.
 - `ui` stops at 200 instances (`--limit N`, `--depth N`) and also reads `ReplicatedStorage.Card` or `Workspace.Board`.
 - To read many instances in one call see [data-properties](data-properties.md).
@@ -185,6 +185,7 @@ EOF
 - A line without indent is a path. Alone it says where the lines below it go, with values it changes the instance, with a class it makes one.
 - Each line below holds a name, a class and values, and stands in the instance above it. With a class it makes the instance, or changes the child of that name and class. Without one it changes a child that exists.
 - A name with spaces stands in quotes, and so does a value that holds ` Name=`. `@Price=250` is an attribute, `#Night` a tag. Values are those of `bs -p`.
+- Name nothing like a member of its parent (`Remove`, `Position`): in code `slot.Remove` is the method.
 - Siblings of one name are separate instances, in their order; `Rung[2]` is the second of those that exist.
 - An error names the line. Either all is written or nothing.
 

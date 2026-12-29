@@ -57,7 +57,7 @@ fn projected_row_fields(projection: &BytecodeNodeProjection<'_>, indices: &[usiz
         .iter()
         .filter_map(|index| {
             let fields = field_texts(
-                projection.properties(*index).as_ref(),
+                projection.row_properties(*index).as_ref(),
                 projection.attributes(*index).as_ref(),
                 Place::Row,
             );
@@ -534,6 +534,53 @@ mod tests {
             "ServerStorage.Item Card Frame\n+1 below: rbx ui \"ServerStorage.Item Card\"\n\nServerStorage.Item Card.Buy TextButton\n\nServerStorage.Pets Folder\n+1 below: rbx tr ServerStorage.Pets -F tree,props"
         );
         assert!(!shown("size").contains("below"));
+    }
+
+    #[test]
+    fn a_row_leaves_out_what_a_new_instance_has() {
+        let mut part = SettingsBytecodeInstance::new(
+            "door".to_string(),
+            "Door".to_string(),
+            "Part".to_string(),
+            None,
+        );
+        part.properties = json!({
+            "Anchored": true, "Archivable": true, "CanCollide": true, "ExplorerIconContent": "",
+            "BottomSurface": "Smooth", "TopSurface": "Studs", "Transparency": 0,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![part],
+        };
+        let shown = |fields: &[&str], mode: OutputMode| {
+            let fields = fields.iter().map(|field| field.to_string()).collect();
+            let projection = BytecodeNodeProjection {
+                document: &document,
+                children_by_parent: &[vec![]],
+                paths: None,
+                canonical_settings_ids_by_index: &[],
+                source_paths_by_index: &[],
+                mode,
+                fields: Some(&fields),
+            };
+            projected_row_fields(&projection, &[0]).remove(&0).unwrap()
+        };
+        assert_eq!(
+            shown(&["props"], OutputMode::Compact),
+            "Anchored=true TopSurface=Studs"
+        );
+        assert_eq!(
+            shown(&["props", "CanCollide"], OutputMode::Compact),
+            "Anchored=true CanCollide=true TopSurface=Studs"
+        );
+        assert_eq!(
+            shown(&["Transparency"], OutputMode::Compact),
+            "Transparency=0"
+        );
+        assert!(shown(&["props"], OutputMode::Full).contains("Archivable=true"));
     }
 
     #[test]

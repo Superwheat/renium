@@ -126,7 +126,7 @@ Platform: virtual input on Windows and macOS, no focus or visible window; macOS 
 
 ## I. Capture: `sc`, `rs`, `re`, `rf`
 
-Platform: `sc`/`rs` Windows and macOS only (mod.rs:2229, rec.rs:134); the captured window must be restored, never minimized; macOS needs Screen Recording permission. `rf` is offline. Rows check files and counts, not pixels.
+Platform: `sc`/`rs` Windows and macOS only (mod.rs:2229, rec.rs:134); the captured window must be restored, never minimized. `rf` is offline. Rows check files and counts, not pixels.
 
 | id | feature | precondition | action | must-hold | how proven | covered by | size |
 |---|---|---|---|---|---|---|---|
