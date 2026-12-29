@@ -2692,6 +2692,22 @@ impl Day<'_> {
         }
     }
 
+    /// Starts Live Sync, with `side` for all there is to decide.
+    fn start_deciding(&mut self, side: ConflictSide) -> Result<()> {
+        self.bridge.verified_full_pushes.lock_recover().clear();
+        self.arm();
+        let mut setup = self.start(writing_pair())?;
+        if setup.error.is_some() {
+            let mut configuration = writing_pair();
+            let ids = setup.conflicts.iter().map(|conflict| conflict.id.clone());
+            configuration.decisions = ids.map(|id| (id, side)).collect();
+            self.arm();
+            setup = self.start(configuration)?;
+        }
+        assert_eq!(setup.error, None);
+        Ok(())
+    }
+
     /// Moves an instance in the files as `rbx mv` does.
     fn move_row(&self, id: &str, [from, into]: [&str; 2], parent: &str) -> Result<()> {
         self.edit_row(json!({
@@ -2884,6 +2900,45 @@ fn a_script_that_a_decision_keeps_keeps_its_references() -> Result<()> {
         let value = &near.context("no Near")?.properties["Value"];
         assert!(value.get("instanceIndex").is_some(), "{edited}: {value}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_script_with_another_name_on_each_side_keeps_its_references_by_a_decision() -> Result<()> {
+    let mut lost = Vec::new();
+    for [again, renames] in [[false, false], [false, true], [true, false], [true, true]] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        let scripts = day.root.join("src/ReplicatedStorage");
+        fs::rename(scripts.join("Tool.luau"), scripts.join("Other.luau"))?;
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("tool").unwrap().name = "Named".into();
+        studio.nodes.get_mut("early").unwrap().value = Some("tool".into());
+        drop(studio);
+        let mut answers = vec![day.run("pl")?];
+        fs::remove_file(scripts.join("Other.luau"))?;
+        if renames {
+            day.edit_row(json!({
+                "op": "rename", "service": "ServerStorage", "path": "early", "name": "Late",
+            }))?;
+        }
+        if again {
+            answers.push(day.run("pl")?);
+        }
+        day.start_deciding(ConflictSide::Studio)?;
+        let held = day.studio.borrow().nodes["early"].value.clone();
+        let refers = day.references()?;
+        if held.as_deref() != Some("tool") {
+            lost.push(format!("{again} {renames}: {refers:?} {answers:?}"));
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
     Ok(())
 }
 
