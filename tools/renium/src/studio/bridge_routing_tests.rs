@@ -615,6 +615,29 @@ fn a_studio_connects_while_many_others_only_begin_to() {
 }
 
 #[test]
+fn a_studio_is_found_while_another_command_reads_the_connections() {
+    let bridge = fixture();
+    let _window = connect(&bridge, 0, edit_info("own", 1));
+    let find = || {
+        let _own = bind_request_edit_runtime("own");
+        (
+            bridge
+                .studio_pid_for_selector(BridgeTarget::Edit, None)
+                .ok(),
+            bridge.channel_count_for_target(BridgeTarget::Edit),
+            bridge.max_runtime_channel_coverage(BridgeTarget::Edit),
+        )
+    };
+    let read = bridge.channels[0].sockets.lock().unwrap();
+    thread::scope(|threads| {
+        let found = threads.spawn(find);
+        thread::sleep(Duration::from_millis(50));
+        drop(read);
+        assert_eq!(found.join().unwrap(), (Some(std::process::id()), 1, 1));
+    });
+}
+
+#[test]
 fn a_look_at_one_studio_finds_its_test_and_leaves_the_others_alone() {
     let bridge = fixture();
     let _window = connect(&bridge, 0, edit_info("own", 1));

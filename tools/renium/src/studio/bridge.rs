@@ -3641,11 +3641,7 @@ impl BridgeServer {
     ) -> Result<u32> {
         let runtime_pin = self.runtime_pin_for_selector(target, player)?;
         for channel in &self.channels {
-            let guard = match channel.sockets.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            };
+            let guard = channel.sockets.lock_recover();
             if let Some(role) = self.select_role(&guard, target, Some(&runtime_pin))
                 && let Some(socket) = guard.get(&role)
             {
@@ -3749,11 +3745,7 @@ impl BridgeServer {
             return;
         };
         for channel in &self.channels {
-            let mut guard = match channel.sockets.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            };
+            let mut guard = channel.sockets.lock_recover();
             for (role_key, socket) in guard.iter_mut() {
                 if self.socket_matches_selector(role_key, socket, target)
                     && Self::socket_matches_runtime_pin(socket, &runtime_pin)
@@ -3773,11 +3765,7 @@ impl BridgeServer {
         self.channels
             .iter()
             .filter_map(|channel| {
-                let guard = match channel.sockets.try_lock() {
-                    Ok(guard) => guard,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => return None,
-                };
+                let guard = channel.sockets.lock_recover();
                 if self.select_role(&guard, target, None).is_some() {
                     None
                 } else {
@@ -4315,11 +4303,7 @@ impl BridgeServer {
     pub(crate) fn max_runtime_channel_coverage(&self, target: BridgeTarget) -> usize {
         let mut ports_by_runtime: HashMap<String, HashSet<u16>> = HashMap::new();
         for channel in &self.channels {
-            let guard = match channel.sockets.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            };
+            let guard = channel.sockets.lock_recover();
             for (role_key, socket) in guard.iter() {
                 if !self.socket_matches_selector(role_key, socket, target) {
                     continue;
@@ -4351,11 +4335,7 @@ impl BridgeServer {
         self.channels
             .iter()
             .filter(|channel| {
-                let guard = match channel.sockets.try_lock() {
-                    Ok(guard) => guard,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => return false,
-                };
+                let guard = channel.sockets.lock_recover();
                 self.select_role(&guard, target, Some(&pin)).is_some()
             })
             .count()
