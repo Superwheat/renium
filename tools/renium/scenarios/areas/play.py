@@ -1940,7 +1940,10 @@ def performance_profile(ctx: Context):
     try:
         tiers = ctx.rbx("pf", "ls", timeout=60)
         ctx.expect("iphone-11" in json.dumps(tiers.json), f"pf ls: {str(tiers.json)[:400]}")
-        ctx.rbx("pf", "use", "iphone-11", timeout=120)
+        # The first use measures the machine, which other work on it can disturb.
+        steady = lambda r: r if r.ok or "retry when the machine is steadier" not in r.error else None
+        used = _poll(ctx, lambda: steady(ctx.rbx("pf", "use", "iphone-11", ok=None, timeout=120)), 90, 3)
+        ctx.expect(used and used.ok, f"pf use: {used.error if used else 'the machine was never steady'}")
         shown = ctx.rbx("pf", "show", timeout=60)
         pid = ctx.rbx("cs", timeout=60).pointer("/clients/0/pid")
         ctx.expect(str(pid) in json.dumps(shown.json) and "iphone-11" in json.dumps(shown.json), f"pf show on pid {pid}: {shown.json}")
