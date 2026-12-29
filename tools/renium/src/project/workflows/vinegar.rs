@@ -477,16 +477,14 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
         .collect()
 }
 
-/// The arguments of a process, or None for the copy of a Studio from which Wine
-/// starts a program: it has those of that Studio until the program begins.
+/// The arguments of a process, or None for one with a single thread. It is a
+/// Studio that has not begun yet, or the copy of one from which Wine starts a
+/// program, with the arguments of that Studio until the program begins.
 fn own_arguments(pid: u32) -> Option<String> {
-    /// `PF_FORKNOEXEC` of the kernel.
-    const BEGAN_NO_PROGRAM: u32 = 0x40;
-    let flags = crate::daemon::linux_stat(pid)?[6].parse::<u32>().ok()?;
-    if flags & BEGAN_NO_PROGRAM != 0 {
+    if crate::daemon::linux_stat(pid)?[17] == "1" {
         return None;
     }
-    // The arguments change before the flag does, so they are read after it.
+    // A copy may begin its program between the two, so they are read last.
     arguments_in(&Path::new("/proc").join(pid.to_string()))
 }
 
@@ -770,6 +768,7 @@ fn roblox_directory_in(vinegars: &[PathBuf], renium: Option<PathBuf>) -> Option<
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     pub(crate) struct StandIn(pub(crate) PathBuf);
@@ -796,7 +795,7 @@ pub(crate) mod tests {
         }
     }
 
-    const STUDIO: &str = r#"[ -e "${0%/*}/ending" ] && exit 1; [ -e "${0%/*}/setup" ] && rm "${0%/*}/setup" && echo "WRN Bootstrapper currently in setup, ignoring run request" >> "${0%/*}/a.log" && exit 0; "${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
+    const STUDIO: &str = r#"[ -e "${0%/*}/ending" ] && exit 1; [ -e "${0%/*}/setup" ] && rm "${0%/*}/setup" && echo "WRN Bootstrapper currently in setup, ignoring run request" >> "${0%/*}/a.log" && exit 0; "${0%/*}/RobloxStudioBeta.exe" -c 'import threading, time; threading.Thread(target=time.sleep, args=(60,)).start()' "$@" &"#;
 
     #[test]
     fn vinegars_configuration_gets_the_flags_and_keeps_the_rest() {
@@ -844,6 +843,9 @@ pub(crate) mod tests {
             ),
         ] {
             let home = StandIn::new(name, program, &script);
+            let studio = home.0.join("RobloxStudioBeta.exe");
+            fs::remove_file(&studio).unwrap();
+            symlink("/usr/bin/python3", studio).unwrap();
             let file = home.0.join("My Game.rbxl");
             let launcher = launcher(home.0.as_os_str()).unwrap();
             assert_eq!(launcher, home.0.join(program));
@@ -997,28 +999,34 @@ pub(crate) mod tests {
 
     #[test]
     fn the_copy_a_studio_starts_programs_from_is_no_studio() {
-        for copies in [
-            "(echo copied; read end); :",
-            // The process between the Studio and the copy has ended.
-            "exec 3<&0; ( (read end <&3; :) & ); echo copied; read end",
-        ] {
-            let mut studio = Command::new("/bin/sh")
-                .arg0("RobloxStudioBeta.exe")
-                .args(["-c", copies])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut said = [0; 7];
-            let copied = studio.stdout.as_mut().unwrap();
-            copied.read_exact(&mut said).unwrap();
-            let found = studios().into_iter();
-            let found = found.filter(|(_, line)| line.contains("echo copied"));
-            let found = found.map(|(pid, _)| pid).collect::<Vec<_>>();
-            assert_eq!(found, [studio.id()], "{copies}");
-            drop(studio.stdin.take());
-            studio.wait().unwrap();
-        }
+        // The Studio is itself a copy, of the program that Wine started for it.
+        // Of its own two copies one has outlived the process that made it.
+        let script = "import os, sys, threading
+wait = lambda: os.read(0, 1)
+if os.fork(): os._exit(0)
+if not os.fork(): wait(); os._exit(0)
+if not os.fork():
+    if not os.fork(): wait()
+    os._exit(0)
+os.wait()
+threading.Thread(target=wait).start()
+print(os.getpid(), flush=True)";
+        let mut first = Command::new("python3")
+            .arg0("RobloxStudioBeta.exe")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let mut told = BufReader::new(first.stdout.as_mut().unwrap());
+        told.read_line(&mut said).unwrap();
+        let found = studios().into_iter();
+        let found = found.filter(|(_, line)| line.contains("os.getpid()"));
+        let found = found.map(|(pid, _)| pid).collect::<Vec<_>>();
+        assert_eq!(found, [said.trim().parse::<u32>().unwrap()]);
+        drop(first.stdin.take());
+        first.wait().unwrap();
     }
 
     #[test]
