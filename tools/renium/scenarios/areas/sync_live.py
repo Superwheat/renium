@@ -878,6 +878,8 @@ def chunked_review_honors_the_project_threshold(ctx: Context):
     with _review_threshold_zero(ctx):
         created = ctx.rbx("ba", "--batch", "-", stdin=json.dumps({"ops": ops}), timeout=600)
         ctx.expect(created.get("applied") == len(ops), f"batch created {created.get('applied')} of {len(ops)}")
+        ids = {row["n"]: row["id"] for row in ctx.rbx("f", "Workspace", "--path", "Bulk", "--all", timeout=60).json}
+        ctx.expect(set(ids) == {"Bulk", *names}, f"the store holds {len(ids)} of the {len(ops)} instances")
         ctx.rbx("cfg", "set", "liveSync.changesThreshold", "0", timeout=60)
         held = ctx.rbx("ps", WORKSPACE, "-u", ok=False, timeout=600)
         ctx.expect(held.get("heldForReview") is True and held.get("reviewInstances", 0) >= count,
@@ -899,8 +901,8 @@ def chunked_review_honors_the_project_threshold(ctx: Context):
         renamed = count // 2
         ctx.luau(f'workspace.Bulk[{json.dumps(names[renamed])}].Name = "RenamedPart" return true')
         ctx.rbx("pl", "-s", "Workspace", timeout=600)
-        expected_ids = {op["id"]: op["path"].rsplit(".", 1)[-1] for op in created["ops"]}
-        expected_ids[created["ops"][renamed + 1]["id"]] = "RenamedPart"
+        expected_ids = {id: name for name, id in ids.items()}
+        expected_ids[ids[names[renamed]]] = "RenamedPart"
         pulled = ctx.rbx("f", "Workspace", "--path", "Bulk", "--all", timeout=60).json
         ctx.expect(len(pulled) == len(expected_ids) and {row["id"]: row["n"] for row in pulled} == expected_ids,
                    "every imported instance keeps its store id after a Studio rename and pull")

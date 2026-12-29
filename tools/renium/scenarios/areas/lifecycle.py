@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -573,6 +574,9 @@ def config_place_against_renium_place(ctx: Context):
     ctx.open_studio()
     other, file, env = _open_sibling(ctx, "b", "B.rbxl")
     home = _scratch_home(ctx)
+    if os.name != "nt":
+        # A Renium of another home folder would not reach these Studios.
+        home = {"XDG_CONFIG_HOME": home["XDG_CONFIG_HOME"]}
     try:
         _run(ctx, "cfg", "set", "place", str(file), "--scope", "user", env=_env(ctx, **home), timeout=60)
         answered = _run(ctx, "l", "return game.Name", env=_env(ctx, **home), timeout=60)
@@ -674,6 +678,17 @@ def stale_discovery_cleanup(ctx: Context):
         ghost.unlink(missing_ok=True)
 
 
+def _free_ports(count: int) -> list[int]:
+    probes = [socket.socket() for _ in range(count)]
+    try:
+        for probe in probes:
+            probe.bind(("127.0.0.1", 0))
+        return [probe.getsockname()[1] for probe in probes]
+    finally:
+        for probe in probes:
+            probe.close()
+
+
 def _named_daemon(ctx: Context, name: str, control: int, ports: str, extra: list[str] | None = None) -> subprocess.Popen:
     process = _spawn(ctx, ["bd", "--name", name, "--control-port", str(control), "--ports", ports] + (extra or []), ctx.root / f"daemon-{name}.log")
     deadline = time.monotonic() + 20
@@ -758,7 +773,8 @@ def daemon_exits_with_its_parent(ctx: Context):
     parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], creationflags=NO_WINDOW)
     process = None
     try:
-        process = _named_daemon(ctx, "scratch34", 9800, "9801,9802", ["--parent-pid", str(parent.pid)])
+        control, *ports = _free_ports(3)
+        process = _named_daemon(ctx, "scratch34", control, ",".join(map(str, ports)), ["--parent-pid", str(parent.pid)])
         parent.kill()
         parent.wait(timeout=15)
         deadline = time.monotonic() + 6
