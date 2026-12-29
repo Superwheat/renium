@@ -30,9 +30,9 @@ use crate::editor::types::{
 };
 use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::decode::{
-    NativeOverlayRequest, conditional_ref_overlay_request, fetch_native_overlay_batches,
+    NativeOverlayRequest, conditional_ref_overlay_request, fetch_native_overlay,
     merge_native_overlay_items, native_overlay_property_schemas, native_property_filter,
-    overlay_property_names_value, rbx_properties_to_native_settings_records,
+    overlay_property_names_value, overlays_together, rbx_properties_to_native_settings_records,
 };
 use crate::rbx::encode::collect_rbx_subtree_preorder;
 use crate::rbx::encode::json_i64;
@@ -3641,22 +3641,15 @@ fn editor_binary_export_parts_once<'a>(
     #[cfg(not(target_os = "macos"))]
     let capture_attempts = std::sync::atomic::AtomicUsize::new(0);
     let native_capture = export.native_capture;
-    let fetch_overlay = |group: &EditorBinaryExportGroup| {
-        let _profile = crate::app::profile::span(&format!(
-            "{}: fetch and decode native overlay",
-            group.service
-        ));
-        let selective_refs = group.instance_count >= NATIVE_SERIALIZATION_SERVICE_LIMIT
-            && group
-                .class_names
-                .iter()
-                .any(|class_name| conditional_ref_schema.contains_key(class_name));
-        fetch_native_overlay_batches(
-            bridge,
+    let overlay_requests = (requested_groups.iter())
+        .map(|group| {
+            let selective_refs = group.instance_count >= NATIVE_SERIALIZATION_SERVICE_LIMIT
+                && group
+                    .class_names
+                    .iter()
+                    .any(|class_name| conditional_ref_schema.contains_key(class_name));
             NativeOverlayRequest {
                 service: &group.service,
-                start_index: 1,
-                take_count: group.instance_count,
                 instance_count: group.instance_count,
                 overlay_id: export_id,
                 overlay_variant: if selective_refs { "direct" } else { "combined" },
@@ -3673,8 +3666,37 @@ fn editor_binary_export_parts_once<'a>(
                 },
                 enum_value_names_by_type: &export.enum_value_names_by_type,
                 class_names: &group.class_names,
-            },
-        )
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut asked_together = overlay_requests.clone();
+    asked_together.retain(|request| {
+        request.instance_count < NATIVE_SERIALIZATION_SERVICE_LIMIT
+            && bridge.gives_overlays_together()
+    });
+    let given_together =
+        OnceLock::<Result<Mutex<HashMap<String, BridgeChunk>>, Arc<anyhow::Error>>>::new();
+    let fetch_overlay = |group: &EditorBinaryExportGroup| {
+        let _profile = crate::app::profile::span(&format!(
+            "{}: fetch and decode native overlay",
+            group.service
+        ));
+        let of_group = |request: &&NativeOverlayRequest<'_>| request.service == group.service;
+        let mut given = None;
+        if asked_together.iter().any(|request| of_group(&request)) {
+            let overlays = given_together.get_or_init(|| {
+                overlays_together(bridge, &asked_together)
+                    .map(Mutex::new)
+                    .map_err(Arc::new)
+            });
+            let overlays = overlays
+                .as_ref()
+                .map_err(|error| shared_capture_error(error))?;
+            given = overlays.lock_recover().remove(&group.service);
+        }
+        let request = (overlay_requests.iter().find(of_group))
+            .context("A native overlay was asked for a service outside the export")?;
+        fetch_native_overlay(bridge, *request, given)
     };
     // The whole capture has no per-service transport to overlap. Keep the
     // existing bounded overlay workers busy instead of waiting for that capture
@@ -3755,6 +3777,29 @@ fn editor_binary_export_parts_once<'a>(
     )| {
         let _ = sender.send(fetch_overlay(group));
     };
+    let read_batch = |batch: &EditorBinarySerializationBatch| {
+        let doms = (native_serialization_batches.get(batch.id.as_str()))
+            .context("Native serialization batch state is missing")?;
+        Ok::<_, anyhow::Error>(doms.get_or_init(|| {
+            receive_editor_binary_export_bytes(
+                bridge,
+                export_id,
+                Some(&batch.id),
+                Some(&serialization_complete_signal),
+            )
+            .and_then(|bytes| {
+                decode_native_serialization_batch(
+                    bytes,
+                    batch,
+                    &export.groups,
+                    Arc::clone(&native_decode_filter),
+                    None,
+                )
+            })
+            .map(Mutex::new)
+            .map_err(|error| format!("{error:#}"))
+        }))
+    };
     thread::scope(|overlay_scope| {
         #[cfg_attr(target_os = "macos", allow(clippy::let_unit_value))]
         let _capture_signal_guard = begin_capture_overlay_workers(
@@ -3788,6 +3833,11 @@ fn editor_binary_export_parts_once<'a>(
             }
             _ => Ok(None),
         }));
+        let read_batch = &read_batch;
+        for batch in &export.serialization_batches {
+            // The worker that needs it tells of its error.
+            overlay_scope.spawn(for_request(move || drop(read_batch(batch))));
+        }
         let fetch_overlay = &fetch_overlay;
         let overlay_receivers = &overlay_receivers;
         let conditional_ref_schema = &conditional_ref_schema;
@@ -3800,7 +3850,6 @@ fn editor_binary_export_parts_once<'a>(
         let batched_service_set = &batched_service_set;
         let native_binary_batches = &native_binary_batches;
         let serialization_batch_by_service = &serialization_batch_by_service;
-        let native_serialization_batches = &native_serialization_batches;
         #[cfg(not(target_os = "macos"))]
         let captured_native_services = &captured_native_services;
         #[cfg(not(target_os = "macos"))]
@@ -3898,29 +3947,7 @@ fn editor_binary_export_parts_once<'a>(
                                 } else if let Some(batch) =
                                     serialization_batch_by_service.get(group.service.as_str())
                                 {
-                                    let batch_doms = native_serialization_batches
-                                        .get(batch.id.as_str())
-                                        .context("Native serialization batch state is missing")?
-                                        .get_or_init(|| {
-                                            (|| -> Result<_> {
-                                                let bytes = receive_editor_binary_export_bytes(
-                                                    bridge,
-                                                    export_id,
-                                                    Some(&batch.id),
-                                                    Some(serialization_complete_signal),
-                                                )?;
-                                                decode_native_serialization_batch(
-                                                    bytes,
-                                                    batch,
-                                                    service_groups,
-                                                    Arc::clone(native_decode_filter),
-                                                    None,
-                                                )
-                                                .map(Mutex::new)
-                                            })()
-                                            .map_err(|error| format!("{error:#}"))
-                                        });
-                                    let batch_doms = match batch_doms {
+                                    let batch_doms = match read_batch(batch)? {
                                         Ok(batch_doms) => batch_doms,
                                         Err(error) => bail!("{error}"),
                                     };
@@ -4531,12 +4558,10 @@ fn fetch_native_conditional_overlay(
     if candidate_count == 0 {
         return Ok(None);
     }
-    let overlay = fetch_native_overlay_batches(
+    let overlay = fetch_native_overlay(
         bridge,
         NativeOverlayRequest {
             service: &group.service,
-            start_index: 1,
-            take_count: group.instance_count,
             instance_count: group.instance_count,
             overlay_id: export_id,
             overlay_variant: "conditional-references",
@@ -4546,6 +4571,7 @@ fn fetch_native_conditional_overlay(
             enum_value_names_by_type,
             class_names: &group.class_names,
         },
+        None,
     )?;
     Ok(Some(NativeConditionalOverlayFetch {
         candidate_count,

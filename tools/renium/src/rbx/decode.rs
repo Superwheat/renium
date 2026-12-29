@@ -31,12 +31,15 @@ use crate::snapshot::codec::{
     bitmask_names, decode_batch_settings_ids, decode_native_overlay_debug_ids,
     parse_native_overlay_class_groups,
 };
-use crate::snapshot::export::{fetch_typed_payload_with_size_cached, is_supported_bridge_codec};
+use crate::snapshot::export::{
+    bridge_text_payload_known, fetch_typed_payload_with_size_cached, is_supported_bridge_codec,
+    parse_bridge_chunk,
+};
 use crate::snapshot::types::{
     NativeOverlayFetch, NativeOverlayItem, NativeOverlayPayload, NativeSettingsProperty,
     NativeSettingsValue, PropertyName, SnapshotInstance,
 };
-use crate::studio::bridge::{BridgeServer, DEFAULT_EXPORT_CHUNK_SIZE};
+use crate::studio::bridge::{BridgeChunk, BridgeServer, DEFAULT_EXPORT_CHUNK_SIZE};
 use crate::studio::native::editor::rbx_variant_referent;
 
 const NATIVE_OVERLAY_PROTOCOL_VERSION: &str = "native-overlay-v3";
@@ -627,6 +630,87 @@ pub(crate) fn native_overlay_property_schemas(
 mod tests {
 
     use super::*;
+    use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+    use tungstenite::{Message, WebSocket, protocol::Role};
+
+    #[test]
+    fn overlays_come_together_and_only_what_is_missing_is_asked_alone() {
+        let bridge = fixture();
+        let stream = connect(&bridge, 0, edit_info("overlays", 31));
+        let studio = std::thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            let payload = |service: &str| {
+                let string = service.repeat(20);
+                json!({"format": NATIVE_OVERLAY_PROTOCOL_VERSION, "codecVersion": "compact-v5-schema-9", "total": 2, "strings": [string], "items": []}).to_string()
+            };
+            let chunk = |asked: &Value| {
+                let service = asked["service"].as_str().unwrap();
+                let text = payload(service);
+                json!({"start": 1, "nextStart": text.len() + 1, "total": text.len(), "chunk": text, "payloadHash": format!("overlay-of-{service}")})
+            };
+            let mut seen = Vec::new();
+            while let Ok(Message::Text(text)) = socket.read() {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(request["method"], OVERLAY_METHOD);
+                let params = &request["params"];
+                let known = |asked: &Value| {
+                    let hash = asked["knownPayloadHash"].as_str().unwrap_or("-");
+                    format!("{} {hash}", asked["service"].as_str().unwrap())
+                };
+                let result = if let Some(services) = params["services"].as_array() {
+                    seen.push(services.iter().map(known).collect::<Vec<_>>().join(", "));
+                    let chunks = services.iter().map(|asked| match asked["service"].as_str() {
+                        Some("OverlayLarge") => json!(false),
+                        Some("OverlayOther") => {
+                            json!({"start": 1, "nextStart": 1, "total": 9, "chunk": "", "payloadHash": "of-another", "payloadCacheHit": true})
+                        }
+                        _ => chunk(asked),
+                    });
+                    json!({"ok": true, "overlays": chunks.collect::<Vec<_>>()})
+                } else {
+                    seen.push(known(params));
+                    chunk(params)
+                };
+                let answer = json!({"id": request["id"], "ok": true, "result": result});
+                socket
+                    .send(Message::Text(answer.to_string().into()))
+                    .unwrap();
+            }
+            seen
+        });
+        let (names, schema, enums) = (json!({}), HashMap::new(), HashMap::new());
+        let requests =
+            ["OverlayWhole", "OverlayLarge", "OverlayOther"].map(|service| NativeOverlayRequest {
+                service,
+                instance_count: 2,
+                overlay_id: "export",
+                overlay_variant: "combined",
+                include_debug_ids: false,
+                overlay_names: &names,
+                overlay_schema: &schema,
+                enum_value_names_by_type: &enums,
+                class_names: &[],
+            });
+        for _ in 0..2 {
+            let mut given = overlays_together(&bridge, &requests).unwrap();
+            for request in requests {
+                let given = given.remove(request.service);
+                fetch_native_overlay(&bridge, request, given).unwrap();
+            }
+        }
+        drop(bridge);
+        assert_eq!(
+            studio.join().unwrap(),
+            [
+                "OverlayWhole -, OverlayLarge -, OverlayOther -",
+                "OverlayLarge -",
+                "OverlayOther -",
+                "OverlayWhole overlay-of-OverlayWhole, OverlayLarge overlay-of-OverlayLarge, OverlayOther overlay-of-OverlayOther",
+                "OverlayLarge overlay-of-OverlayLarge",
+                "OverlayOther overlay-of-OverlayOther",
+            ]
+        );
+    }
 
     #[test]
     fn native_capture_keeps_file_identities_without_json_objects() {
@@ -814,8 +898,6 @@ pub(crate) fn conditional_ref_overlay_request(
 #[derive(Clone, Copy)]
 pub(crate) struct NativeOverlayRequest<'a> {
     pub service: &'a str,
-    pub start_index: usize,
-    pub take_count: usize,
     pub instance_count: usize,
     pub overlay_id: &'a str,
     pub overlay_variant: &'a str,
@@ -826,49 +908,104 @@ pub(crate) struct NativeOverlayRequest<'a> {
     pub class_names: &'a [String],
 }
 
-pub(crate) fn fetch_native_overlay_batches(
-    bridge: &BridgeServer,
-    request: NativeOverlayRequest<'_>,
-) -> Result<NativeOverlayFetch> {
-    fetch_native_overlay_batch_once(bridge, &request, request.start_index, request.take_count)
+impl NativeOverlayRequest<'_> {
+    /// What each request for these properties holds, whatever the service.
+    fn question(&self, max_len: usize) -> Result<Value> {
+        let names = serde_json::to_vec(self.overlay_names)?;
+        Ok(json!({
+            "maxLen": max_len,
+            "overlayId": self.overlay_id,
+            "overlayVariant": self.overlay_variant,
+            "overlayCacheKey": crate::system::files::sha256_hex(&names),
+            "overlayPropertiesByClass": self.overlay_names,
+            "supportsStableInstanceIds": self.include_debug_ids,
+            "supportsCompressedPayload": true,
+            "supportsPayloadCache": true,
+        }))
+    }
+
+    fn of_service(&self, chunk_start: usize, known_payload_hash: Option<&str>) -> Value {
+        json!({
+            "service": self.service,
+            "startIndex": 1,
+            "maxCount": self.instance_count,
+            "chunkStart": chunk_start,
+            "knownPayloadHash": known_payload_hash,
+        })
+    }
+
+    fn cache_slot(&self, question: &Value) -> String {
+        format!(
+            "native-overlay:{}:{}:{}:{}:{}",
+            self.service,
+            self.instance_count,
+            self.overlay_variant,
+            self.include_debug_ids,
+            question["overlayCacheKey"].as_str().unwrap_or_default(),
+        )
+    }
 }
 
-fn fetch_native_overlay_batch_once(
+const OVERLAY_METHOD: &str = "getEditorBinaryOverlayChunk";
+
+/// A service with more than this is asked for by itself.
+const OVERLAY_BESIDE_OTHERS: usize = 256 * 1024;
+
+/// The overlays of `requests` by their services, in one request, for each is a
+/// frame of Studio. They ask for the same properties. One that is too large to
+/// come beside others is missing.
+pub(crate) fn overlays_together(
     bridge: &BridgeServer,
-    request: &NativeOverlayRequest<'_>,
-    start_index: usize,
-    take_count: usize,
+    requests: &[NativeOverlayRequest<'_>],
+) -> Result<HashMap<String, BridgeChunk>> {
+    let Some(first) = requests.first() else {
+        return Ok(HashMap::new());
+    };
+    let mut question = first.question(OVERLAY_BESIDE_OTHERS)?;
+    let services = requests.iter().map(|request| {
+        let known = bridge_text_payload_known(&request.cache_slot(&question));
+        request.of_service(1, known.as_ref().map(|(hash, _)| hash.as_str()))
+    });
+    question["services"] = services.collect();
+    let mut answer = bridge.call(OVERLAY_METHOD, question)?;
+    let chunks = serde_json::from_value::<Vec<Value>>(answer["overlays"].take())
+        .context("Studio returned invalid native overlays")?;
+    if chunks.len() != requests.len() {
+        bail!("Studio returned native overlays of other services than asked");
+    }
+    (requests.iter().zip(chunks))
+        .filter(|(_, chunk)| chunk.is_object())
+        .map(|(request, chunk)| Ok((request.service.to_string(), parse_bridge_chunk(chunk)?)))
+        .collect()
+}
+
+/// `given` is the overlay where Studio has given it already.
+pub(crate) fn fetch_native_overlay(
+    bridge: &BridgeServer,
+    request: NativeOverlayRequest<'_>,
+    mut given: Option<BridgeChunk>,
 ) -> Result<NativeOverlayFetch> {
     let service = request.service;
     let started = Instant::now();
-    let overlay_cache_key =
-        crate::system::files::sha256_hex(&serde_json::to_vec(request.overlay_names)?);
-    let cache_slot = format!(
-        "native-overlay:{service}:{start_index}:{take_count}:{}:{}:{overlay_cache_key}",
-        request.overlay_variant, request.include_debug_ids,
-    );
+    let question = request.question(DEFAULT_EXPORT_CHUNK_SIZE)?;
     let (batch, metrics) = fetch_typed_payload_with_size_cached::<NativeOverlayPayload, _>(
         DEFAULT_EXPORT_CHUNK_SIZE,
-        &cache_slot,
-        |chunk_start, max_len, known_payload_hash| {
-            bridge.call_chunk(
-                "getEditorBinaryOverlayChunk",
-                json!({
-                    "service": service,
-                    "startIndex": start_index,
-                    "maxCount": take_count,
-                    "chunkStart": chunk_start,
-                    "maxLen": max_len,
-                    "overlayId": request.overlay_id,
-                    "overlayVariant": request.overlay_variant,
-                    "overlayCacheKey": overlay_cache_key,
-                    "overlayPropertiesByClass": request.overlay_names,
-                    "supportsStableInstanceIds": request.include_debug_ids,
-                    "supportsCompressedPayload": true,
-                    "supportsPayloadCache": true,
-                    "knownPayloadHash": known_payload_hash,
-                }),
-            )
+        &request.cache_slot(&question),
+        |chunk_start, _, known_payload_hash| {
+            let held = |chunk: &BridgeChunk| {
+                !chunk.payload_cache_hit || chunk.payload_hash.as_deref() == known_payload_hash
+            };
+            if let Some(chunk) = given.take().filter(held) {
+                return Ok(chunk);
+            }
+            let mut params = question.clone();
+            if let (Some(params), Value::Object(of_service)) = (
+                params.as_object_mut(),
+                request.of_service(chunk_start, known_payload_hash),
+            ) {
+                params.extend(of_service);
+            }
+            bridge.call_chunk(OVERLAY_METHOD, params)
         },
     )?;
     if batch.format != NATIVE_OVERLAY_PROTOCOL_VERSION
@@ -895,7 +1032,7 @@ fn fetch_native_overlay_batch_once(
             &batch.debug_id_buffer,
             &batch.debug_id_encoding,
             batch.debug_id_buffer_bytes,
-            take_count,
+            request.instance_count,
         )
         .with_context(|| format!("Invalid native debug ids for {service}"))?
     } else {
@@ -903,9 +1040,12 @@ fn fetch_native_overlay_batch_once(
     };
     drop(batch.debug_id_buffer);
     let settings_ids = if request.include_debug_ids {
-        let mut ids =
-            decode_batch_settings_ids(batch.settings_ids, take_count, "Native overlay settings id")
-                .with_context(|| format!("Invalid native settings ids for {service}"))?;
+        let mut ids = decode_batch_settings_ids(
+            batch.settings_ids,
+            request.instance_count,
+            "Native overlay settings id",
+        )
+        .with_context(|| format!("Invalid native settings ids for {service}"))?;
         // A repeated id would make the store undecodable; the later object
         // keeps its positional id instead.
         let mut seen = HashSet::new();
@@ -917,8 +1057,8 @@ fn fetch_native_overlay_batch_once(
     let items = parse_native_overlay_class_groups(
         Value::Array(batch.items),
         &batch.strings,
-        start_index,
-        take_count,
+        1,
+        request.instance_count,
         request.overlay_schema,
         request.enum_value_names_by_type,
         request.class_names,
@@ -926,7 +1066,7 @@ fn fetch_native_overlay_batch_once(
     .with_context(|| format!("Invalid native overlay items for {service}"))?;
     if batch.total != request.instance_count {
         bail!(
-            "Native overlay range for {service} returned total={}; expected total={} at start={start_index}",
+            "Native overlay range for {service} returned total={}; expected total={}",
             batch.total,
             request.instance_count,
         );

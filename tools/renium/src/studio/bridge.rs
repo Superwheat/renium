@@ -613,6 +613,9 @@ pub(crate) struct BridgeInfoPayload {
     /// Whether a review takes the number of instances that come in a new one,
     /// which the plugin of Renium 0.7.7 does not.
     pub(crate) counts_created: bool,
+    /// Whether it gives the native overlays of several services at once, which
+    /// the plugin of Renium 0.7.9 does not.
+    pub(crate) overlays_together: bool,
 }
 
 impl BridgeInfoPayload {
@@ -3685,6 +3688,11 @@ impl BridgeServer {
     pub(crate) fn counts_created(&self) -> bool {
         let info = self.cached_bridge_info_for_target(BridgeTarget::Edit);
         info.is_ok_and(|info| info.counts_created)
+    }
+
+    pub(crate) fn gives_overlays_together(&self) -> bool {
+        let info = self.cached_bridge_info_for_target(BridgeTarget::Edit);
+        info.is_ok_and(|info| info.overlays_together)
     }
 
     pub(crate) fn cached_bridge_info_for_runtime(

@@ -274,6 +274,9 @@ function BridgeCreatorApi.create(runtimeContext)
 		local created = false
 		local createdParent = nil
 		if not found then
+			if type(edits[1]) == "table" and edits[1].oldString ~= "" then
+				return { ok = false, error = tostring(script) }
+			end
 			local className = tostring(params.className or "")
 			if className ~= "Script" and className ~= "LocalScript" and className ~= "ModuleScript" then
 				return { ok = false, error = "className must be Script, LocalScript, or ModuleScript for a new script" }

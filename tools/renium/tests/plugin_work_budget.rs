@@ -169,3 +169,46 @@ fn fallback_serialization_yields_and_rejects_interleaved_edits() -> mlua::Result
         assert(not acquired and next(state.batchCacheByKey) == nil, "mixed exports must never be cached")
     "#).exec()
 }
+
+#[test]
+fn overlays_of_several_services_come_in_one_answer() -> mlua::Result<()> {
+    let lua = mlua::Lua::new();
+    lua.load(r#"
+        Config = {bridgeMethodHandlers = {}}
+        editorSync = {
+            getBinaryExportState = function(_, service) return service end,
+            validateBinaryExportState = function() end,
+        }
+        Config.getInstanceBatchCompactChunk = function(service, _, count, chunkStart, maxLen, _, _, _, _, state, _, known)
+            assert(state == service)
+            if known == service then
+                return {start = 1, nextStart = 1, total = count, chunk = "", payloadCacheHit = true}
+            end
+            local text = string.sub(string.rep("x", count), chunkStart, chunkStart + maxLen - 1)
+            return {start = chunkStart, nextStart = chunkStart + #text, total = count, chunk = text, payloadCacheHit = false}
+        end
+    "#).exec()?;
+    let source = include_str!("../../plugin_ws_bridge/BridgePluginRuntime.module.luau");
+    let handler = "Config.bridgeMethodHandlers.getEditorBinaryOverlayChunk = function(p)";
+    let body = (source.split(handler).nth(1).unwrap())
+        .split("Config.bridgeMethodHandlers.")
+        .next()
+        .unwrap();
+    lua.load(format!("{handler}{body}")).exec()?;
+    lua.load(r#"
+        local overlay = Config.bridgeMethodHandlers.getEditorBinaryOverlayChunk
+        local function of(service, count, known)
+            return {service = service, startIndex = 1, maxCount = count, chunkStart = 1, knownPayloadHash = known}
+        end
+        local answer = overlay({overlayId = "export", maxLen = 10, services = {
+            of("Teams", 10), of("Lighting", 11), of("StarterGui", 11, "StarterGui"),
+        }})
+        assert(answer.chunk == nil and #answer.overlays == 3)
+        assert(answer.overlays[1].chunk == string.rep("x", 10))
+        assert(answer.overlays[2] == false, "one that does not fit is asked for by itself")
+        assert(answer.overlays[3].payloadCacheHit)
+        local alone = of("Lighting", 11)
+        alone.overlayId, alone.maxLen, alone.chunkStart = "export", 10, 11
+        assert(overlay(alone).chunk == "x")
+    "#).exec()
+}
