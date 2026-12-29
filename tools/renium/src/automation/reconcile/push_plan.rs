@@ -2176,6 +2176,8 @@ mod review_threshold_tests {
                     replace,
                 )?;
                 (plan.changed_paths).extend(stage.lacked_folders(&studio, &project)?);
+                let sent = (differences, &*plan.changed_paths);
+                super::super::push_flow::stage_sent_paths(&stage, sent, &project, true)?;
                 append_described_changes(&context(&root), (&stage, source), &studio, &mut plan)?;
                 let mut given = config::composed_services(&stage.project_root, &services, &[])?;
                 let given = given.remove(SERVICE).context("The service is not given")?;
