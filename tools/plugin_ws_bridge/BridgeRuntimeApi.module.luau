@@ -212,7 +212,8 @@ local function setRunnerSource(runner, code)
 end
 
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
--- What Renium's own changes stays out of it, as its pushes do. Studio also
+-- What Renium's own changes stays out of it, as its pushes do, and its own
+-- reads make no step: the first to ask for a service adds it. Studio also
 -- records changes of its own, as after its first save or picture of a place.
 -- They go into a step before the chunk, named after the one below it, unless
 -- the chunk undoes: Studio then takes them back with that step. Studio drops a
@@ -6291,7 +6292,7 @@ updateMouse()
 			chunk = function()
 				return BridgeRun.withoutUndo(ownEdit)
 			end
-		else
+		elseif params.ownRead ~= true then
 			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"), runtimeContext.undoStep(), code)
 		end
 		local endLongRun = BridgeParallel.beginLongRun(timeoutSeconds)
