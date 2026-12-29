@@ -2297,14 +2297,19 @@ pub fn project_source_to_staged_paths(
             .and_then(OsStr::to_str)
             .and_then(|name| infer_source_script(name, &project_script_naming(&loaded.project)))
             .is_some();
+    // A file in a mapped folder has its own name in the copy already.
+    let copy_at = |mapped: &Path| match mapped.file_name() == source.file_name() {
+        true => mapped.to_path_buf(),
+        false => file_target_destination(loaded, source, mapped),
+    };
     for relative in project_source_to_staged_relatives(loaded, source)? {
         let mapped = stage_root.join(&relative);
         if mapped.is_file() {
             paths.push(mapped);
         } else if deleted_script {
-            paths.push(file_target_destination(loaded, source, &mapped));
+            paths.push(copy_at(&mapped));
         } else if source.is_file() {
-            let copied = file_target_destination(loaded, source, &mapped);
+            let copied = copy_at(&mapped);
             if copied.is_file() {
                 paths.push(copied);
             }
