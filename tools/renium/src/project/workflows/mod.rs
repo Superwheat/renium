@@ -4729,6 +4729,11 @@ mod tests {
             ),
             ("make a game pass", "rbx oc pass create: ", "Roblox: "),
             (
+                "sell a pass in the shop",
+                "rbx docs best-practices/ui: ",
+                "Roblox: ",
+            ),
+            (
                 "restore an old version of a player's save",
                 "rbx oc data revisions: ",
                 "Roblox: ",
@@ -4769,7 +4774,6 @@ mod tests {
             "touch a part to give coins",
             "walk speed",
             "point light",
-            "sell a pass in the shop",
             "award a badge",
             "kick a player",
         ] {
