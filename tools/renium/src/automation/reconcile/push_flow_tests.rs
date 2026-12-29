@@ -1026,6 +1026,46 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
     Ok(())
 }
 
+/// A saved place has UniqueIds that the Studio it came from does not show.
+/// Without a sync before, a push that removes nothing holds each instance once.
+#[test]
+fn a_first_push_from_a_saved_place_doubles_nothing() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let place = |of_files: bool| {
+        let side = ["studio", "file"][usize::from(of_files)];
+        let root = settings_instance(side, "Workspace", "Workspace", None);
+        let names = ["Crate", "Crate", "New"];
+        let parts = names.iter().enumerate().take(2 + usize::from(of_files));
+        let parts = parts.map(|(at, name)| {
+            let mut part = settings_instance(format!("{side}-{at}"), *name, "Part", Some(0));
+            part.properties.insert("Transparency".into(), json!(at));
+            if of_files {
+                let id = json!({"_type": "UniqueId", "value": format!("{:032x}", at + 1)});
+                part.properties.insert("UniqueId".into(), id);
+            }
+            part
+        });
+        encode_settings_bytecode(&settings_document(
+            std::iter::once(root).chain(parts).collect(),
+        ))
+    };
+    let store = PathBuf::from("instances/Workspace.renium");
+    let [files, studio] = [place(true)?, place(false)?].map(|held| ProjectSnapshot {
+        entries: [(store.clone(), SnapshotEntry::file(held))].into(),
+    });
+    let own = |path: &Path| match &files.entries[path] {
+        SnapshotEntry::File(held) => Some(held.clone()),
+        _ => None,
+    };
+    let ids = (|_: &Path| None, own);
+    let aligned = super::unlike_rows::with_the_files_ids(&files, &studio, ids);
+    let mut args = Fixture::new()?.push_args();
+    args.upsert_instances_only = true;
+    let sides = [&aligned, &files].map(|side| &side.entries[&store]);
+    assert!(common_state::part_of_change(sides, &args)?.is_none());
+    Ok(())
+}
+
 #[test]
 fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
     use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};

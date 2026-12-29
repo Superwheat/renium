@@ -1023,7 +1023,7 @@ def detach_refusals(ctx: Context):
     """PLAY-062: --detach needs Play and a short name; --stop and --lifetime need --collect / --detach."""
     ctx.open_studio()
     ctx.expect_in("Detached runners need Play", ctx.rbx("l", "--detach", "x", "return 1", ok=False, timeout=60).error, "detach in Edit")
-    ctx.expect_in("Runner names use up to 64", ctx.rbx("l", "--detach", "a b", "return 1", ok=False, timeout=60).error, "runner name with a space")
+    ctx.expect_in("A runner's name is one line of up to 64", ctx.rbx("l", "--detach", "a\nb", "return 1", ok=False, timeout=60).error, "runner name of two lines")
     stop = ctx.rbx("l", "--stop", "return 1", ok=False, timeout=60)
     ctx.expect(stop.code == 1 and "--collect" in stop.error, f"--stop without --collect: {stop.code} {stop.error[:300]}")
     lifetime = ctx.rbx("l", "--lifetime", "5", "return 1", ok=False, timeout=60)
@@ -2007,6 +2007,10 @@ def audio_mute_and_unmute(ctx: Context):
     if HEADLESS:
         ctx.expect("never heard" in str(ctx.rbx("audio", "mute", timeout=60).get("note")), "audio mute without a window")
         return
+    if sys.platform == "win32":
+        asked = ["powershell", "-NoProfile", "-Command", "@(Get-CimInstance Win32_SoundDevice).Count"]
+        if subprocess.run(asked, capture_output=True, text=True, timeout=60).stdout.strip() == "0":
+            raise ScenarioSkip("this computer has no sound output")
     ctx.rbx("audio", "off", "--global", ok=None, timeout=60)
     try:
         status = ctx.rbx("audio", timeout=60)

@@ -28,6 +28,7 @@ pub(crate) fn fixture() -> BridgeServer {
         team_create: Mutex::new(HashMap::new()),
         projects: Mutex::new(HashMap::new()),
         published_versions: Mutex::new(HashMap::new()),
+        server_chunks: Mutex::default(),
         silent_since: Mutex::new(HashMap::new()),
         edited_since: Mutex::new(HashMap::new()),
     }
@@ -615,36 +616,6 @@ fn a_studio_connects_while_many_others_only_begin_to() {
 }
 
 #[test]
-fn a_studio_is_found_while_another_command_reads_the_connections() {
-    let bridge = fixture();
-    let _window = connect(&bridge, 0, edit_info("own", 1));
-    let find = || {
-        let _own = bind_request_edit_runtime("own");
-        (
-            bridge
-                .studio_pid_for_selector(BridgeTarget::Edit, None)
-                .ok(),
-            bridge.channel_count_for_target(BridgeTarget::Edit),
-            bridge.max_runtime_channel_coverage(BridgeTarget::Edit),
-        )
-    };
-    let read = bridge.channels[0].sockets.lock().unwrap();
-    thread::scope(|threads| {
-        let found = threads.spawn(find);
-        thread::sleep(Duration::from_millis(50));
-        drop(read);
-        assert_eq!(found.join().unwrap(), (Some(std::process::id()), 1, 1));
-    });
-    let read = bridge.channels[0].sockets.lock().unwrap();
-    thread::scope(|threads| {
-        threads.spawn(|| bridge.retire_runtime("own"));
-        thread::sleep(Duration::from_millis(50));
-        drop(read);
-    });
-    assert!(bridge.channels[0].sockets.lock().unwrap().is_empty());
-}
-
-#[test]
 fn a_look_at_one_studio_finds_its_test_and_leaves_the_others_alone() {
     let bridge = fixture();
     let _window = connect(&bridge, 0, edit_info("own", 1));
@@ -674,6 +645,29 @@ fn the_look_whether_a_pushed_studio_is_still_there_does_not_wake_it() {
         !stands()
     });
     assert!(left);
+}
+
+#[test]
+fn a_studio_is_found_while_its_connections_are_held() {
+    let bridge = fixture();
+    let _studio = connect(&bridge, 0, edit_info("own", 1));
+    bridge.pin_runtime(BridgeTarget::Edit, "own");
+    let held = [0, 1].map(|channel| bridge.channels[channel].sockets.lock().unwrap());
+    thread::scope(|scope| {
+        let pid = scope.spawn(|| bridge.studio_pid_for_selector(BridgeTarget::Edit, None));
+        let channels = scope.spawn(|| bridge.channel_count_for_target(BridgeTarget::Edit));
+        thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert_eq!(pid.join().unwrap().unwrap(), std::process::id());
+        assert_eq!(channels.join().unwrap(), 1);
+    });
+    let read = bridge.channels[0].sockets.lock().unwrap();
+    thread::scope(|threads| {
+        threads.spawn(|| bridge.retire_runtime("own"));
+        thread::sleep(Duration::from_millis(50));
+        drop(read);
+    });
+    assert!(bridge.channels[0].sockets.lock().unwrap().is_empty());
 }
 
 #[test]
