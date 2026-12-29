@@ -664,6 +664,9 @@ local runtimeGame = {
 	SetAttribute = function() end,
 }
 local codec = {}
+local Which = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeWhich.module.luau"), {
+	environment = { game = runtimeGame, workspace = services.Workspace },
+})()
 local Gaze = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeGaze.module.luau"), {
 	environment = { game = runtimeGame, workspace = services.Workspace, Enum = Enum, Vector2 = Vector2, Vector3 = Vector3, CFrame = CFrame },
 })()
@@ -692,7 +695,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		os = virtualOs,
 		task = virtualTask,
 		script = { Parent = { BridgePace = { unixMillis = function() return math.round(virtualClock * 1000) end },
-			BridgeGaze = Gaze, BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+			BridgeGaze = Gaze, BridgeWhich = Which, BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
 		require = function(module) return module end,
 	},
 })()
@@ -3158,6 +3161,10 @@ assert(first == coins:GetChildren()[1] and several == 3)
 assert(api.resolveWorldInstance("Coins.Coin", near, { [first] = true }) == coins:GetChildren()[2])
 assert(api.resolveWorldInstance("Coins.Coin[3]", near) == coins:GetChildren()[3])
 assert(api.resolveWorldInstance("Coins.Coin.Star") == coins:GetChildren()[2]:GetChildren()[1])
+local star, _, stars = api.resolveWorldInstance("Coins name:Star")
+assert(star == coins:GetChildren()[2] and stars == nil, "what has no place of its own is where its part is")
+first, _, several = api.resolveWorldInstance("Coins name:c*n", near)
+assert(first == coins:GetChildren()[1] and several == 3, "by what it is the nearest is meant too")
 for x = 600, 700, 50 do
 	part("Coin", workspace, x, 300, 20, 20)
 end

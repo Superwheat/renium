@@ -55,6 +55,9 @@ int main() {
     for (const HANDLE event : left) SetEvent(event);
     for (int tries = 0; tries < 500 && !wakes; ++tries) realSleep(10);
     CHECK(wakes);
+    CHECK(IsFront());
+    for (int tries = 0; tries < 500 && IsFront(); ++tries) realSleep(10);
+    CHECK(!IsFront());
     TestThePace({
         &Clock, &GameTime, &ServerTime, &FirstServerTime, &PacketTime, &StudioTime,
         [](std::tm& date, std::int64_t time) { return _gmtime64_s(&date, &time) == 0; },

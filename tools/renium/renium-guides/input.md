@@ -82,12 +82,14 @@ While the game holds the mouse (first person, or a camera turned with the right 
 rbx go Workspace.Shop.Door -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
 rbx go Coins.Coin Coins.Coin Coins.Coin -p 1     # of several with one name the nearest, each once
+rbx go '@Kind=lab' tag:Shop -p 1                  # the nearest with this attribute, then with this tag
 rbx go 745,40,510 -p 1                            # X,Y,Z; 1500,900 is X,Z on the ground there
 rbx go Obby.Stage1 Obby.Finish                    # without Play: the way as planned in Edit
 ```
 
 - It moves the player there: it walks and jumps at the character's own speed and jump height, so what it reaches a player can reach. The view turns along the way as a player's does and rests on the last target. `view` says what the middle of the screen shows then.
-- It stops in front of a character (4 studs) and of something with a prompt (2 studs), and touches everything else. `--near STUDS` changes that. `--tp` teleports, to the same place in front of the target and with the view on it. When the game puts the player back after that, a `[player]` line says so.
+- To look at places, not to walk, take `rbx sc -p 1 --visit PLACE...`: it brings the player to each, waits until it is loaded and puts them back ([pictures](capture-device.md), which also tells how to name a place by what it is).
+- It stops in front of a character (4 studs) and of something with a prompt (2 studs), and touches everything else. `--near STUDS` changes that. `--tp` teleports, to the same place in front of the target and with the view on it, or into a room. When the game puts the player back after that, a `[player]` line says so.
 - It walks around people and lets those pass who come towards it. `stoodStill` names what it waited for, where and how long. Somebody who stays in the only way is jumped over. Where there is no room for that, it names them after a few seconds. `--through Workspace.Guard` walks through that one, `--through characters` through all.
 - When no way leads to a target, it names what closes it: the wall or the closed door, and the key that opens the door, or how wide the gap is and how wide the character. Do not turn or push the character by hand then: open the door, or name a place in between.
 - `rbx inp -p 1 go PATH hold E 700 look OTHER --shot` does the same in a list of actions.

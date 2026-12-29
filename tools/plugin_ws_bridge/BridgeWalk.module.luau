@@ -1,5 +1,7 @@
 local BridgeCrowd = require(script.Parent.BridgeCrowd)
 local BridgeGaze = require(script.Parent.BridgeGaze)
+local BridgeVisit = require(script.Parent.BridgeVisit)
+local BridgeWhich = require(script.Parent.BridgeWhich)
 
 local BridgeWalk = {}
 
@@ -68,6 +70,8 @@ local MOVE_TO_STOP = 1
 local TALKING_STUDS = 4
 -- And before something to use it.
 local REACHING_STUDS = 2
+-- Of how many alike things the server tells the places.
+local MOST_PLACES = 500
 -- How much further than its edge one walks for the prompt in its middle.
 local CLOSING_STUDS = 8
 local LONGEST_LINE = 48
@@ -994,17 +998,38 @@ function BridgeWalk.create(context)
 		return { ok = true, planned = lines, problems = failed }
 	end
 
-	-- Where the server has things that a client has not got.
+	-- Where the server has the things at each path, with the number of parts of
+	-- each, and why it has none.
 	function api.whereIs(params)
-		local places = {}
+		local places, lacks = {}, {}
 		for _, path in params.paths do
-			local instance = context.resolve(path)
-			if instance and instance:IsA("PVInstance") then
-				local at = instance:GetPivot().Position
-				places[path] = { at.X, at.Y, at.Z }
+			local found, problem = context.all(path)
+			local spots = {}
+			for index = 1, math.min(if found then #found else 0, MOST_PLACES) do
+				local at = BridgeWhich.placeOf(found[index])
+				if at then
+					local parts = #found[index]:QueryDescendants("BasePart") + (if found[index]:IsA("BasePart") then 1 else 0)
+					table.insert(spots, { at.X, at.Y, at.Z, parts })
+				end
+			end
+			if #spots > 0 then
+				places[path] = spots
+			else
+				lacks[path] = problem
 			end
 		end
-		return { ok = true, places = if next(places) then places else nil }
+		return { ok = true, places = if next(places) then places else nil, lacks = if next(lacks) then lacks else nil }
+	end
+
+	-- The nearest of these places to the player.
+	local function nearestOf(spots): Vector3
+		local character = Players.LocalPlayer.Character
+		local from, nearest = if character then character:GetPivot().Position else Vector3.zero, nil
+		for _, spot in spots do
+			local at = Vector3.new(spot[1], spot[2], spot[3])
+			nearest = if nearest and (nearest - from).Magnitude <= (at - from).Magnitude then nearest else at
+		end
+		return nearest
 	end
 
 	-- Walks the player's character, by the same orders a thumbstick gives, and
@@ -1020,7 +1045,7 @@ function BridgeWalk.create(context)
 			local found, problem, several = find(target)
 			local at = params.whereabouts and params.whereabouts[target]
 			if found == nil and at then
-				targets[index] = { path = target, at = Vector3.new(at[1], at[2], at[3]) }
+				targets[index] = { path = target, at = nearestOf(at) }
 			elseif found == nil and not several and params.whereabouts == nil then
 				table.insert(absent, target)
 				absence = problem
@@ -1824,15 +1849,20 @@ function BridgeWalk.create(context)
 			end
 		end
 
-		-- Where a player would stand for a target, and which way the face is: on
-		-- what is flat, else right in front, on the side that has a floor, room and
-		-- sight of it, first of all the one it faces or the player comes from.
+		-- Where a player would stand for a target, and which way the face is: in a
+		-- room, on what is flat, else right in front, on the side that has a floor,
+		-- room and sight of it, first of all the one it faces or the player comes
+		-- from.
 		local function standBy(target): (Vector3, Vector3?)
 			local pose, size = boxOf(target)
 			local half, middle = halves(pose, size), pose.Position
 			local near = nearOf(target, params.near)
 			local world = surroundings(body, root, { model }, {}, crowd)
 			local isSomebody = near == TALKING_STUDS
+			local inside = if near == 0 and pose.UpVector.Y > 0.99 then BridgeVisit.inside(pose, size, { model }, nil, 1) else nil
+			if inside and inside.isRoom then
+				return pose * inside.feet, flat(pose:VectorToWorldSpace(inside.at - inside.feet)).Unit
+			end
 			if near == 0 and 2 * half.Y <= math.min(half.X, half.Z) then
 				local top = middle + up(half.Y)
 				if world.ceiling(top - up(body.top - body.step), body.top - body.step) == nil then
@@ -1943,17 +1973,27 @@ function BridgeWalk.create(context)
 		-- What only the server has comes once this client asks for its place, or
 		-- once the character is near it.
 		local function reachStreamedOut(target)
-			local asked = os.clock()
+			local asked, from, spot = os.clock(), root.Position, nil
 			pcall(player.RequestStreamAroundAsync, player, target.at, PATIENCE_SECONDS)
-			local found
-			repeat
+			local found = find(target.path, target.at)
+			if params.tp and found == nil then
+				put(target.at)
+				watchStay(from)
+				asked, spot = os.clock(), model:GetPivot()
+			end
+			while found == nil and os.clock() - asked < STILL_SECONDS do
 				frame()
-				found = find(target.path)
-			until found or os.clock() - asked > STILL_SECONDS
-			if found == nil then
+				-- Its floor comes with it.
+				if spot and undone == nil then
+					model:PivotTo(spot)
+					root.AssemblyLinearVelocity = Vector3.zero
+				end
+				found = find(target.path, target.at)
+			end
+			if found == nil and not params.tp then
 				walkTo(target.at, target.path, false, SIGHT_STUDS)
 				table.remove(reached)
-				found = find(target.path)
+				found = find(target.path, target.at)
 			end
 			return found or error({ `the server has it at {place(target.at)}, and this client does not get it: the game removes or hides it here` })
 		end

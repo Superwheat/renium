@@ -516,6 +516,8 @@ readsShapes = load("BridgeShape").create({
 	box = looks.box,
 	pathOf = pathOf,
 })
+environment.script, environment.require = { Parent = { BridgeWhich = "BridgeWhich" } }, load
+local visits = load("BridgeVisit")
 local watched = true
 local motion = load("BridgeMotion").create({ pathOf = pathOf })
 function motion.watch(target)
@@ -542,6 +544,11 @@ view = View.create({
 	unixMs = function()
 		return 5000
 	end,
+	visit = visits.create({ all = function(path)
+		return { (looks.find(path)) }
+	end }),
+	sight = visits.sight,
+	inside = visits.inside,
 	keepReal = function()
 		watchedViews += 1
 		return function()
@@ -1083,6 +1090,30 @@ for note, from in {
 	assert(seen.ok and (seen.note or "") == note, seen.error or seen.note)
 	view.release()
 end
+-- A room, and the house around it.
+local function shell(parent, wide: number, high: number, deep: number)
+	for _, side in { { 0, -1, 0 }, { 0, 1, 0 }, { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 } } do
+		local out = Vector3.new(side[1], side[2], side[3])
+		local size = Vector3.new(wide, high, deep)
+		part(parent, "Side", Vector3.new(5000, 20, 0) + out * (size - Vector3.one) / 2, size + (Vector3.one - size) * out:Abs())
+	end
+end
+local hallway = new("Model", Workspace, { Name = "Hallway" })
+shell(hallway, 40, 12, 24)
+local outdoors = view.cameraCapture({ action = "prepare", path = "Workspace.Hallway" }, nil, "lease")
+assert(outdoors.ok and outdoors.note == nil and math.abs(outdoors.from[3]) > 12, outdoors.note)
+view.release()
+local indoors = view.cameraCapture({ action = "prepare", path = "Workspace.Hallway", visit = 1 }, nil, "lease")
+assert(indoors.note == "from inside it" and math.abs(indoors.from[1] - 5000) < 20 and math.abs(indoors.from[2] - 20) < 1, indoors.note)
+view.release()
+local around = new("Model", Workspace, { Name = "House" })
+shell(around, 44, 16, 28)
+indoors = view.cameraCapture({ action = "prepare", path = "Workspace.Hallway" }, nil, "lease")
+assert(indoors.note == "from inside it, as Workspace.House.Side hides it from outside" and math.abs(indoors.from[3]) < 12, indoors.note)
+view.release()
+around:Destroy()
+hallway:Destroy()
+
 local close = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, 10 }, position = { -200, 5, 2 } }, nil, "lease")
 assert(close.note == nil, close.note)
 view.release()
