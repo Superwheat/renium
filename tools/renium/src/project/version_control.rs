@@ -44,7 +44,7 @@ use crate::system::files::{
     atomic_write_file, fnv1a_hex, read_if_there, resolve_link_project_root, write_bytes_if_changed,
     write_shared_file,
 };
-use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
+use crate::system::tools::{git_command, run_git_bytes, run_git_checked};
 
 const VC_GITATTRIBUTES_TEMPLATE: &str = "\
 # Renium project version-control policy (written by `renium vc-init`).
@@ -2911,7 +2911,7 @@ fn read_settings_doc_or_empty(path: &Path, label: &str) -> Result<SettingsByteco
 }
 
 pub(super) fn is_revision(folder: &Path, name: &str) -> bool {
-    hidden_command("git")
+    git_command("git")
         .args([
             "rev-parse",
             "--quiet",
@@ -2926,7 +2926,7 @@ pub(super) fn is_revision(folder: &Path, name: &str) -> bool {
 /// The commit two revisions of the project parted at.
 pub(super) fn merge_base(project: Option<&Path>, one: &str, other: &str) -> Result<String> {
     let root = crate::project::config::load_project(project, None)?.root;
-    let output = hidden_command("git")
+    let output = git_command("git")
         .args(["merge-base", one, other])
         .current_dir(root)
         .output()
@@ -2987,7 +2987,7 @@ impl Repository {
         fs::create_dir_all(index.with_file_name(""))?;
         let project = self.top.join(&self.inside);
         let git = |arguments: &[&str]| {
-            let mut command = hidden_command("git");
+            let mut command = git_command("git");
             command
                 .args(arguments)
                 .current_dir(&self.top)
