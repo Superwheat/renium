@@ -5606,15 +5606,97 @@ fn run_day(
     Ok(())
 }
 
+/// Studio deleted what the files changed since.
+#[test]
+fn a_pull_keeps_what_the_files_changed_in_an_instance_that_studio_deleted() -> Result<()> {
+    let mut wrong = Vec::new();
+    for flags in 0..64 {
+        let [gone, edited, moved, child, script, left] =
+            [1, 2, 4, 8, 16, 32].map(|flag| flags & flag != 0);
+        if left && !script {
+            continue;
+        }
+        for pull in ["pl", "pl ReplicatedStorage"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("top", "Top", "ModuleScript", "root"),
+                    (
+                        "part",
+                        "Part",
+                        if script { "ModuleScript" } else { "Folder" },
+                        "top",
+                    ),
+                    ("deep", "Deep", "Folder", "part"),
+                    ("other", "Other", "ModuleScript", "root"),
+                ],
+            )?;
+            let [store, scripts] = day.scopes["ReplicatedStorage"].clone();
+            day.edit_row(json!({
+                "op": "set", "service": "ReplicatedStorage", "path": "part", "attrs": {"K": "v"},
+            }))?;
+            if gone {
+                fs::remove_file(day.root.join(&scripts).join("Top/init.luau"))?;
+            }
+            if left {
+                fs::remove_file(day.root.join(&scripts).join("Top/Part/init.luau"))?;
+            }
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.remove("part");
+            if moved {
+                studio.nodes.get_mut("deep").unwrap().parent = Some("top".into());
+            } else {
+                studio.nodes.remove("deep");
+            }
+            if edited {
+                studio.nodes.get_mut("top").unwrap().source = Some("return 'studio'\n".into());
+            }
+            if child {
+                let link = Node {
+                    name: "Link".into(),
+                    class: "ObjectValue".into(),
+                    parent: Some("top".into()),
+                    value: Some("other".into()),
+                    attributes: BTreeMap::new(),
+                    source: None,
+                };
+                studio.nodes.insert("link".into(), link);
+            }
+            drop(studio);
+            let answer = day.run(pull)?;
+            let rows = SettingsBytecode::read_file(&day.root.join(store))?.instances;
+            let keeps = (rows.iter()).any(|row| row.name == "Part" && !row.attributes.is_empty());
+            if !keeps {
+                let flags = (gone, edited, moved, child, script, left);
+                wrong.push(format!(
+                    "(gone, edited, moved, child, script, left) {flags:?} {pull}: {answer}"
+                ));
+            }
+            for side in [ConflictSide::Editor, ConflictSide::Studio] {
+                day.start_deciding(side)?;
+                let flags = (gone, edited, moved, child, script, left);
+                let ends = day.run("lon").and_then(|_| day.run("lon"));
+                if let Err(error) = ends {
+                    wrong.push(format!("{flags:?} {pull} deciding {side:?}: {error:#}"));
+                }
+            }
+        }
+    }
+    let all = wrong.len();
+    assert!(wrong.is_empty(), "{all}: {}", wrong.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 53] = [
+    const FAILED: [u64; 54] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
         6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
         1006014513, 1203000072, 8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217,
-        8313425,
+        8313425, 1540000549,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
