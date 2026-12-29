@@ -171,7 +171,8 @@ try {
   expect(reordered.ok === 1, "place-reorder failed for the complete place ID set");
   const finalManifest = JSON.parse(fs.readFileSync(path.join(experienceRoot, "renium.experience.json"), "utf8"));
   expect(finalManifest.placeOrder.join(",") === "700002,700001" && finalManifest.places.match.placeId === 700002, "place management wrote the wrong manifest");
-  fs.appendFileSync(project, "\n");
+  const mapped = { Workspace: { Map: { $className: "Folder" } } };
+  fs.writeFileSync(project, JSON.stringify({ schemaVersion: 1, sourceRoot: "src", tree: mapped }));
   const stale = await send({ v: 1, id: 13, op: 2, cx, p: {} });
   expect(stale.ok === 0 && stale.e.c === "stale_cx", "project changes did not invalidate the context");
   expect([cap, bound, context, studios, scriptSearch, scriptRead, scriptGrep].every((response) => response.ms < 2000), "safe operations waited for Studio");
