@@ -2,6 +2,7 @@ use super::common_state::with_ids_since;
 use super::file_edits::is_lost_text;
 use super::kept_scripts::{with_kept_scripts, with_moved_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
+use super::lost_stores::are_script_and_folder;
 use super::moves_across::{MovedAcross, studio_moved_what_the_files_removed};
 use super::unlike_rows::unlike_rows;
 use super::*;
@@ -1166,6 +1167,7 @@ pub(crate) fn settle_script_paths(
         );
         let no_text = SnapshotEntry::file(Vec::new());
         let mut one_sided = Vec::new();
+        let mut without_text = HashSet::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
         for (id, desired) in &merged_paths {
@@ -1179,6 +1181,7 @@ pub(crate) fn settle_script_paths(
                 (Some(path), None) => {
                     // Where its text went with the store, Studio gets it empty.
                     let text = editor.entries.get(path).or(lost.then_some(&no_text));
+                    without_text.extend(text.is_none().then_some(id.as_str()));
                     one_sided.push((desired, text));
                     continue;
                 }
@@ -1262,6 +1265,7 @@ pub(crate) fn settle_script_paths(
             touched.insert(desired.clone());
             placed.push(desired.clone());
         }
+        leave_out_scripts(merged, &settings_path, &without_text, &mut touched)?;
         let desired_paths = merged_paths.values().collect::<HashSet<_>>();
         let stale = baseline_paths
             .values()
@@ -1326,6 +1330,35 @@ pub(crate) fn settle_script_paths(
         }
     }
     settle_placed_scripts(sides, merged, changes, &placed, &vacated, touched);
+    Ok(())
+}
+
+/// Takes the `scripts` that neither side has a text of out of a merged store,
+/// as a push does: their files went before any sync knew them.
+fn leave_out_scripts(
+    merged: &mut PathMap<SnapshotEntry>,
+    store: &Path,
+    scripts: &HashSet<&str>,
+    touched: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let mut document = settings_document(merged.get(store))?;
+    let gone = (document.instances.iter().enumerate())
+        .filter(|(_, row)| scripts.contains(row.settings_id.as_str()))
+        .filter(|(_, row)| !crate::editor::paths::has_own_text(row))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let service = service_of(store).context("The store of a script names no service")?;
+    let (folder, _) = folder_of_scripts(store)?;
+    crate::editor::paths::remove_scripts_without_files(&mut document, &service, &folder, gone)?;
+    let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+    merged.insert(store.to_path_buf(), held);
+    touched.insert(store.to_path_buf());
     Ok(())
 }
 
@@ -2188,6 +2221,27 @@ fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Ha
         .collect::<HashMap<_, _>>();
     let editor_persistent = persistent_identity_index(editor);
     let studio_persistent = persistent_identity_index(studio);
+    let rows = (editor.instances.iter())
+        .map(|instance| (instance.settings_id.as_str(), instance))
+        .collect::<HashMap<_, _>>();
+    // The same place, but for a folder that stands for the script there.
+    let is_in_place = |row: usize| {
+        let mut above = Some(&studio.instances[row]);
+        let mut stands_for_other = false;
+        while let Some(instance) = above {
+            let Some(other) = rows.get(instance.settings_id.as_str()) else {
+                return false;
+            };
+            let as_folder = are_script_and_folder(instance, other);
+            if instance.name != other.name || !as_folder && instance.class_name != other.class_name
+            {
+                return false;
+            }
+            stands_for_other |= as_folder;
+            above = (instance.parent_index).map(|parent| &studio.instances[parent]);
+        }
+        stands_for_other
+    };
     studio
         .instances
         .iter()
@@ -2205,6 +2259,7 @@ fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Ha
                             },
                         )
                 })
+                || is_in_place(*index)
         })
         .map(|(_, (instance, _))| instance.settings_id.clone())
         .collect()

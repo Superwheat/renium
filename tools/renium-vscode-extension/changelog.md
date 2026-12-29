@@ -26,6 +26,7 @@
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
 - **Open Cloud calls wait out Roblox's rate limits.** A call that comes too early waits as long as Roblox says and then goes on, where it used to give up after 15 seconds. Refusals give Roblox's own sentence.
 - **`rbx docs` knows more jobs.** `rbx docs ban a player`, `restart servers` or `make a game pass` now names the `rbx oc` command that does it. Before, it only showed Roblox's instructions for its website. It also knows more everyday questions, such as `undo my last push` or `simulate slow internet`.
+- **Every command and option says what it does.** `--help` had empty lines at about 80 of them, among others `rbx cfg`, `rbx dm`, `rbx upd` and `rbx oc request`. `rbx oc batch --help` shows the JSON that it takes, which stood nowhere.
 - **Data files as instances, explained.** The configuration guide shows how prices in a JSON file or texts in a CSV file become instances of the game (`adapters`), and `rbx ad --help` says what each of its commands does.
 
 ### Bug fixes
@@ -40,6 +41,7 @@
 - **Damaged files after a power cut.** A command that cannot read a store in `instances/` names the damaged file and how to get it back. A damaged note of Renium's own no longer stops `rbx pi` and `rbx bep`.
 - **A background process that ends while it starts.** The command says so after a second instead of waiting 12 seconds and advising to stop a process that is not there.
 - **Uploads under the Studio login while a test runs.** `rbx iu --login` failed with "Live DataModel reference is unavailable" when Studio had a test open, and the next try was refused because the file "may exist". It now works during a test, and an upload that never left the computer can simply be repeated.
+- **A save put in with `--seed`** is in what `saved(me)` returns from the start. Until the game had read it, the answer was that there is no such key.
 - **Public Roblox addresses need no key.** `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`, which our own guide shows, was refused without a key and because of the `?`.
 - **Downloads of a place that break off.** `rbx oc fetch` tries again when Roblox's file server is busy, leaves no half file behind, and no longer prints the signed address or blames the key.
 - **Saved data in a test with `--saves copy` on a busy computer.** The first save could hang or fail when Studio did not say in time what the save replaced. Renium now waits 5 seconds for that and keeps the save.
@@ -73,6 +75,7 @@
 - **What `--setup` starts goes on.** Connections and loops of a `--setup` or a fixture's `setup` ended as soon as the setup was through. They now run as long as the test does.
 - **Clicks on something that is just appearing.** A click on an element that its window has not drawn yet waits for it, and says so when it never shows. It used to name another element that covers it.
 - **Companion files of macOS.** On exFAT and network drives, and in archives made on a Mac, a file such as `._Main.server.luau` can stand beside each script. Renium took it for a script of its own and sent it to Studio, and a Rojo project with a `._default.project.json` did not build at all. Both are left alone now, by Live Sync, too.
+- **First sync of a project with a deleted script file.** `rbx lon` and `rbx status` refused to start with "Failed to read external source" when a project that was never synced with this place, such as a clone, a copy or a fresh `rbx pi`, still listed a script whose file was gone. They take such a script as deleted now, as `rbx ps` and `rbx build` do.
 - **First setup on a Mac.** Where macOS keeps `rbx setup` from changing Roblox Studio, it now names the App Management permission that is missing, and no failed rollback of a Studio that was never changed.
 - **Names that a disk takes for the same one.** A pull that stops because two scripts would be one file says so and what to do.
 - **Several agents in Git worktrees of one project.** `rbx vci`, and the first command in a new clone or worktree, set up Git for the project's stores. When several did that at the same moment, most failed with "could not lock config file". Each now waits for its turn.
@@ -100,6 +103,9 @@
 - **`rbx pl -s SERVICE` and references.** A pull of one service no longer writes a reference to something in another service under a name the files do not have yet, after which it led nowhere. References whose stored path is out of date no longer stop a pull with `Ref selectors mix local and nonlocal targets`.
 - **References to a renamed script.** When both sides had renamed a script, the files then deleted it, and you decided for Studio, the script stayed but references to it were cleared. They stay now.
 - **Syncs that stopped with `Settings bytecode must contain exactly one root`.** This happened after the files moved something into an instance that was then removed in Studio, and it came back with every sync.
+- **`rbx ps -s SERVICE` and references.** When the files had renamed or moved something in a service the push did not send, references to it from the sent service were cleared in Studio. They now keep leading to it.
+- **Scripts that change between `Name.luau` and `Name/init.luau`.** A script's file moves into a folder when something stands below it. When Git switched to a commit with the other form, `rbx pl` could delete the older script file, or leave out an edit made in Studio without naming it, and the next push replaced that edit.
+- **A script that Studio has as a folder.** When Git brought a script back and Studio had a folder in its place, `rbx pl` kept both and deleted the script's file, and `rbx lon` asked about the parent of what stood below. The script now keeps its file, and Renium asks which of the two you want.
 
 ## 0.7.9 - 2026-12-29
 

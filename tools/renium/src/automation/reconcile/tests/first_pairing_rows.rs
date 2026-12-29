@@ -133,8 +133,8 @@ fn instances(store: &SettingsBytecode) -> Vec<String> {
     }))
 }
 
-/// What a merge says of the two copies, and the instances it gives where it
-/// changes one of them.
+/// What a merge says of the two copies with the files of their scripts, and the
+/// instances it gives where it changes one of them.
 fn merged(
     encode: impl Fn(&SettingsBytecode) -> Result<Vec<u8>>,
     sides: [&SettingsBytecode; 2],
@@ -143,7 +143,9 @@ fn merged(
     let path = Path::new("src/Workspace/__roblox_sync_settings.renium");
     let [files, studio] = sides.map(|side| {
         let entry = SnapshotEntry::file(encode(side)?);
-        let entries = PathMap::from([(path.to_path_buf(), entry)]);
+        let mut entries = PathMap::from([(path.to_path_buf(), entry)]);
+        let scripts = source_paths_by_settings_index(side, path)?.into_iter();
+        entries.extend((scripts.flatten()).map(|file| (file, SnapshotEntry::file(b"return 1"))));
         Ok::<_, anyhow::Error>(ProjectSnapshot { entries })
     });
     let (merged, conflicts, changes) =

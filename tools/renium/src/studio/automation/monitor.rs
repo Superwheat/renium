@@ -34,7 +34,12 @@ pub(crate) struct MonitorArgs {
         help = "Compare two variants while measuring: this Luau switches to A, --b to B; they take turns and A stays"
     )]
     a: Option<String>,
-    #[arg(long, value_name = "LUAU", requires = "a")]
+    #[arg(
+        long,
+        value_name = "LUAU",
+        requires = "a",
+        help = "Luau that switches to B, for --a"
+    )]
     b: Option<String>,
     #[arg(
         long,

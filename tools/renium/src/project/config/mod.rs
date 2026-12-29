@@ -852,17 +852,19 @@ impl Default for ProjectScriptNaming {
 
 #[derive(Args)]
 pub struct FmtProjectArgs {
+    #[arg(help = "Project file (default: the one of this folder)")]
     pub project: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help = "Change nothing and fail where it is not formatted")]
     pub check: bool,
 }
 
 #[derive(Args)]
 pub struct ExplainPathArgs {
+    #[arg(help = "File or folder of the project")]
     pub path: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "Project file (default: the one of this folder)")]
     pub project: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help = "Print the JSON over several lines")]
     pub pretty: bool,
 }
 
@@ -874,24 +876,35 @@ pub struct ConfigArgs {
 
 #[derive(Subcommand)]
 pub enum ConfigCommand {
+    /// Print one setting, or all of them.
     Get(ConfigGetArgs),
+    /// Change a setting.
     Set(ConfigSetArgs),
+    /// Go back to the default of a setting.
     Unset(ConfigUnsetArgs),
+    /// Go back to the defaults of a whole settings file.
     Reset(ConfigScopeArgs),
+    /// List every setting with its value.
     List(ConfigListArgs),
+    /// Open a settings file in the editor.
     Edit(ConfigScopeArgs),
+    /// Print where a settings file is.
     Path(ConfigScopeArgs),
+    /// Print the settings that were changed as JSON.
     Export(ConfigExportArgs),
 }
 
 #[derive(Args)]
 pub struct ConfigGetArgs {
+    #[arg(help = "Setting to print; all of them when left out")]
     pub key: Option<String>,
-    #[arg(long, value_enum, default_value_t = ConfigScope::Merged)]
+    #[arg(long, value_enum, default_value_t = ConfigScope::Merged, help = READ_HELP)]
     pub scope: ConfigScope,
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", help = "Project folder")]
     pub root: PathBuf,
 }
+
+const READ_HELP: &str = "Whose settings; merged is what holds here";
 
 const SCOPE_HELP: &str =
     "How far the setting reaches: the place, or every place for the ones of Studio itself";
@@ -904,42 +917,43 @@ pub struct ConfigSetArgs {
     pub value: Option<String>,
     #[arg(long, value_enum, help = SCOPE_HELP)]
     pub scope: Option<ConfigScope>,
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", help = "Project folder")]
     pub root: PathBuf,
 }
 
 #[derive(Args)]
 pub struct ConfigUnsetArgs {
+    #[arg(help = "Setting")]
     pub key: String,
     #[arg(long, value_enum, help = SCOPE_HELP)]
     pub scope: Option<ConfigScope>,
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", help = "Project folder")]
     pub root: PathBuf,
 }
 
 #[derive(Args)]
 pub struct ConfigScopeArgs {
-    #[arg(long, value_enum, default_value_t = ConfigScope::Place)]
+    #[arg(long, value_enum, default_value_t = ConfigScope::Place, help = "Whose settings file")]
     pub scope: ConfigScope,
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", help = "Project folder")]
     pub root: PathBuf,
 }
 
 #[derive(Args)]
 pub struct ConfigListArgs {
-    #[arg(long, value_enum, default_value_t = ConfigScope::Merged)]
+    #[arg(long, value_enum, default_value_t = ConfigScope::Merged, help = READ_HELP)]
     pub scope: ConfigScope,
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", help = "Project folder")]
     pub root: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "Name the file that each value comes from")]
     pub origins: bool,
 }
 
 #[derive(Args)]
 pub struct ConfigExportArgs {
-    #[arg(short, long)]
+    #[arg(short, long, help = "File to write instead of printing")]
     pub output: Option<PathBuf>,
-    #[arg(long, default_value = ".")]
+    #[arg(long, default_value = ".", help = "Project folder")]
     pub root: PathBuf,
 }
 

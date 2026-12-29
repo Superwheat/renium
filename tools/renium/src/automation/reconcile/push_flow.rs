@@ -3855,7 +3855,9 @@ fn push_named(
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
-    args.pair_state = Some(LastSync::with(synced.path.clone(), bridge));
+    let last = LastSync::with(synced.path.clone(), bridge);
+    _ = last.files.set(Some(synced.clone()));
+    args.pair_state = Some(last);
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     drop(reading);
     let edit = args.sent_edit.clone();
