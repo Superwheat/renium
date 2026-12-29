@@ -1724,6 +1724,12 @@ impl Coordinator {
                 setup.resolution_required = false;
                 return Ok(Some(false));
             }
+            // No push takes a store that is gone; the comparison knows it.
+            if (differences.iter())
+                .any(|path| is_store_path(path) && !editor.entries.contains_key(path))
+            {
+                return Ok(None);
+            }
             let confirmed = read_studio_change_state(context, bridge)?;
             if checkpoint.matches_state(context, &confirmed) && setup.mode.writes() {
                 let mut paths = differences.into_iter().collect::<Vec<_>>();

@@ -4497,7 +4497,7 @@ fn a_saved_place_keeps_the_files_that_describe_its_instances() -> Result<()> {
 fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
     use crate::tests::support::settings_instance;
 
-    for mapped in [false, true] {
+    for (mapped, studio_known) in [(false, false), (false, true), (true, false)] {
         let mut fixture = Fixture::new()?;
         fixture.context.experience.clone_from(&fixture.context.root);
         let context = &fixture.context;
@@ -4549,6 +4549,14 @@ fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
         let mut record = load_record(context, &setup.key)?.unwrap();
         record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
         write_record(context, &setup.key, &record)?;
+        if studio_known {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.checkpoint = true;
+            let state = tracker_reply(&tracker, &json!({}), "push-fixture");
+            drop(tracker);
+            coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
+            setup.requires_reconcile = false;
+        }
         fs::remove_dir_all(root.join("instances"))?;
         fs::write(root.join(&script), "return 2")?;
         let (written, sent) = (store.clone(), script.clone());

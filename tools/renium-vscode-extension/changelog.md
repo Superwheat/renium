@@ -96,6 +96,7 @@
 
 ### Bug fixes
 
+- **Data files deleted in a place closed without saving.** A `.json`, `.toml`, `.txt`, `.meta.json`, or `.model.json` file of a Rojo project that was deleted or changed after the place was last saved no longer comes back as a script, or as a conflict, when the place opens again.
 - **Settings changed in Renium's panel without VS Code open.** Live Sync worked on, but its wait for changes in Studio returned at once from then on, over and over, also after Studio was closed and opened again. `rbx lst --wait` always waited to the end and said that Studio changes were still being pulled into files.
 - **Attributes changed in Studio after a push.** Where the next `rbx pl` read a whole service, as it often does with folders from `mounts` or `$path`, it could take that service as it was before the change. The pull then said that nothing had changed or brought in an older value, and a later push of the folder set the attribute back in Studio.
 - **Values sent together with a move.** When an edit changed a value and also moved, added, or renamed something in the same service while Studio had a change of its own that no pull had taken yet, the push or `rbx rev --apply-studio` sent only the rest and still answered that all of it was verified. Studio gets the value too now.
