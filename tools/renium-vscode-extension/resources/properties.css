@@ -1172,8 +1172,7 @@ body {
 	height: 100%;
 	background: var(--vscode-editorWidget-background);
 	display: flex;
-	align-items: center;
-	justify-content: center;
+	overflow: auto;
 	z-index: 1000;
 }
 
@@ -1181,7 +1180,10 @@ body {
 	background: var(--vscode-sideBar-background);
 	border: 1px solid var(--vscode-sideBar-border);
 	border-radius: 4px;
+	box-sizing: border-box;
 	width: 320px;
+	max-width: 100%;
+	margin: auto;
 	display: flex;
 	flex-direction: column;
 }

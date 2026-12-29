@@ -314,6 +314,8 @@ export type ExplorerHistoryTarget = ExplorerHistoryEntry & {
   openId: string;
   restoreId: string;
   editCount: number;
+  /** Comes back only with everything its change did. */
+  wholeOnly?: boolean;
   firstCreatedUnixMs: number;
   lastCreatedUnixMs: number;
   timeLabel: string;
@@ -329,6 +331,7 @@ export type ExplorerHistoryGroup = {
   entryCount: number;
   targetCount: number;
   services: string[];
+  undone?: boolean;
   items: ExplorerHistoryTarget[];
 };
 
@@ -686,12 +689,12 @@ function runCli(command: string, args: string[], cwd: string): Promise<CommandRu
   });
 }
 
-async function runTextCli(config: ExplorerConfig, args: string[]): Promise<string> {
+export async function runTextCli(config: ExplorerConfig, args: string[]): Promise<string> {
   const result = await runCli(config.cliPath, ["--output-mode", "text", ...args], config.projectRoot);
   if (result.code !== 0) {
     throw commandFailure({ code: result.code, output: result.stderr || result.stdout }, "Renium");
   }
-  return result.stdout.trim();
+  return result.stdout;
 }
 
 /** What changed in an instance and below it: first what is not committed, then commit by commit. */
@@ -701,14 +704,14 @@ export async function historyOf(config: ExplorerConfig, instance: string): Promi
     runTextCli(config, ["cmp", "HEAD", "--path", instance, "--log"]),
   ]);
   const changes = now.status === "fulfilled"
-    ? now.value.split(/\r?\n/).slice(1).filter((line) => line !== "Everything else is the same")
+    ? now.value.trim().split(/\r?\n/).slice(1).filter((line) => line !== "Everything else is the same")
     : [];
   if (commits.status === "rejected" && changes.length === 0) {
     throw commits.reason;
   }
   return [
     ...(changes.length > 0 ? ["Not committed yet", ...changes.map((line) => `  ${line}`)] : []),
-    commits.status === "fulfilled" ? commits.value : "",
+    commits.status === "fulfilled" ? commits.value.trim() : "",
   ].filter(Boolean).join("\n") + "\n";
 }
 

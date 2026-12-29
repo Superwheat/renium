@@ -318,6 +318,7 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
 
   public async stop(): Promise<void> {
     if (!this.status.running) {
+      void vscode.window.showInformationMessage("No collaboration session is running.");
       return;
     }
     const result = await this.run(AUTOMATION_OP.collabStop, {}, false, 30_000);

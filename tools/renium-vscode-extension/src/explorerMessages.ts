@@ -20,7 +20,7 @@ const messages = {
   restoreHistory: { historyId: "text" }, restoreHistoryGroup: { historyIds: "texts", historyGroupId: "text" },
   searchLoad: { query: "text", revision: "number", count: "number" },
   clearSearch: { count: "number", revealId: "text" }, jumpMatch: { delta: "number", revision: "number" },
-  expandNode: { ...node, ...rows }, collapseNode: { ...node, ...rows }, selectNode: node,
+  expandNode: { ...node, ...rows }, collapseNode: { ...node, ...rows }, selectNode: { ...node, revision: "number" },
   openScript: node, addInstance: node, createInstance: { ...node, className: "text", name: "text" },
   renameInstance: { ...node, newName: "text" }, moveInstance: { ...node, targetId: "text" },
   deleteInstance: node, desyncPackageLink: node, copyInstance: node, pasteInstance: node, duplicateInstance: node,

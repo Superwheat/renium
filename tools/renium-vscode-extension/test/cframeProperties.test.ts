@@ -39,3 +39,16 @@ test("CFrame orientation edits use Roblox YXZ and preserve translation", () => {
   const rotated: Frame = { _type: "CFrame", components: [12, -3, 45, 0, 0, 1, 0, 1, 0, -1, 0, 0] };
   assert.equal(display(rotated).Rotation.Y, 90);
 });
+
+test("sequence and enum attributes keep their type and values", () => {
+  const shown = (value: unknown) => {
+    const node = { kind: "instance", service: "Workspace", name: "Part", className: "Part", properties: {}, attributes: { Value: value } } as never;
+    return properties.verdePropertyRowsForNode(node, "").attributes[0];
+  };
+  const curve = shown({ NumberSequence: { keypoints: [{ time: 0, value: 5, envelope: 1 }] } });
+  assert.deepEqual([curve.type, curve.value], ["NumberSequence", { Keypoints: [{ Time: 0, Value: 5, Envelope: 1 }] }]);
+  assert.deepEqual(properties.bytecodeValueFromVerde(curve.value, curve.type, undefined), { _type: "NumberSequence", keypoints: [{ time: 0, value: 5, envelope: 1 }] });
+  const colors = shown({ ColorSequence: { keypoints: [{ time: 0, color: [1, 0, 0.5] }] } });
+  assert.deepEqual([colors.type, colors.value], ["ColorSequence", { Keypoints: [{ Time: 0, Value: { R: 1, G: 0, B: 0.5 } }] }]);
+  assert.equal(shown({ _type: "EnumItem", enumType: "Material", name: "Wood" }).type, "Enum.Material");
+});

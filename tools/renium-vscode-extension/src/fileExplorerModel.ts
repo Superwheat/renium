@@ -12,7 +12,7 @@ import {
   refTargetFromObject,
   usesDisabledProperty,
 } from "./explorerProperties";
-import { delay, safeObject, type RobloxModelFormat } from "./utils";
+import { delay, isPathInside, safeObject, type RobloxModelFormat } from "./utils";
 import {
   type CliBatchOp,
   type CliChildrenDump,
@@ -40,6 +40,11 @@ import {
   settingsFileForService,
   srcRoot,
 } from "./fileExplorerCore";
+
+/** Names the parent of a command that has `--to-service` or the service: a service is its own. */
+function parentArgs(parent: FileExplorerNode): string[] {
+  return parent.kind === "service" ? [] : ["-I", parent.settingsId ?? ""];
+}
 
 export class FileExplorerModel {
   private readonly nodesById = new Map<string, FileExplorerNode>();
@@ -374,28 +379,32 @@ export class FileExplorerModel {
     }
   }
 
-  public async ensureLoaded(node: FileExplorerNode): Promise<FileExplorerNode> {
-    const current = this.nodesById.get(node.treeId);
-    if (!current) {
+  /** An instance as it is known now. Reading its service again forgets it for a moment. */
+  private current(node: FileExplorerNode): FileExplorerNode {
+    const known = this.nodesById.get(node.treeId);
+    if (!known && !isPathInside(node.settingsFile, getExplorerConfig().projectRoot)) {
       throw new Error("The selected instance no longer belongs to the active Renium project.");
     }
+    return known ?? node;
+  }
+
+  public async ensureLoaded(node: FileExplorerNode): Promise<FileExplorerNode> {
+    const current = this.current(node);
     if (current.loaded) {
       return current;
     }
+    const generation = this.projectGeneration;
     await this.loadChildren(current);
-    const reloaded = this.nodesById.get(current.treeId);
-    if (!reloaded) {
-      throw new Error("The selected instance disappeared while it was loading.");
-    }
+    this.requireProjectGeneration(generation);
+    // Its service can be read again meanwhile, which forgets what is below it.
+    const reloaded = this.nodesById.get(current.treeId) ?? current;
+    this.nodesById.set(reloaded.treeId, reloaded);
     return reloaded;
   }
 
   public async loadDetails(node: FileExplorerNode): Promise<FileExplorerNode> {
     const generation = this.projectGeneration;
-    const loaded = this.nodesById.get(node.treeId);
-    if (!loaded) {
-      throw new Error("The selected instance no longer belongs to the active Renium project.");
-    }
+    const loaded = this.current(node);
     if (loaded.detailsLoaded) {
       return loaded;
     }
@@ -834,14 +843,14 @@ export class FileExplorerModel {
     if (isProtectedStarterPlayerContainer(loaded)) {
       throw new Error(`${loaded.name} is a fixed StarterPlayer container.`);
     }
-    if (!loaded.settingsId || !loadedParent.settingsId) {
+    if (!loaded.settingsId || (loadedParent.kind !== "service" && !loadedParent.settingsId)) {
       throw new Error("Move requires bytecode ids on both instances.");
     }
     if (loaded.treeId === loadedParent.treeId || this.isDescendantOf(loadedParent, loaded.treeId)) {
       throw new Error("Cannot move an instance into itself or one of its descendants.");
     }
     if (loaded.service === loadedParent.service) {
-      await this.setValue(loaded, "metadata", "Parent", loadedParent.settingsId);
+      await this.setValue(loaded, "metadata", "Parent", loadedParent.settingsId ?? "game");
       return this.nodesById.get(loaded.treeId);
     }
     const generation = this.projectGeneration;
@@ -850,7 +859,7 @@ export class FileExplorerModel {
     await this.withPausedProjectWrite(
       () => runJsonCli<{ changedPaths?: string[] }>(config, [
         "mv", loaded.service, "-r", config.projectRoot, "-i", loaded.settingsId!,
-        "-I", loadedParent.settingsId!, "--to-service", loadedParent.service,
+        ...parentArgs(loadedParent), "--to-service", loadedParent.service,
       ]),
       async (written) => {
         this.requireProjectGeneration(generation);
@@ -887,10 +896,7 @@ export class FileExplorerModel {
       "-r",
       config.projectRoot,
     ];
-    if (loadedParent.kind !== "service") {
-      args.push("-I", loadedParent.settingsId ?? "");
-    }
-    args.push("-c", className, "-n", name);
+    args.push(...parentArgs(loadedParent), "-c", className, "-n", name);
     appendRecordAssignments(args, "-p", properties);
     appendRecordAssignments(args, "-a", attributes);
     const result = await this.withPausedProjectWrite(
@@ -928,7 +934,7 @@ export class FileExplorerModel {
     if (!loadedSource.settingsId) {
       throw new Error("Selected instance has no bytecode id.");
     }
-    if (!loadedParent.settingsId) {
+    if (loadedParent.kind !== "service" && !loadedParent.settingsId) {
       throw new Error("Target parent has no bytecode id.");
     }
     const config = getExplorerConfig();
@@ -939,8 +945,7 @@ export class FileExplorerModel {
       config.projectRoot,
       "-i",
       loadedSource.settingsId,
-      "-I",
-      loadedParent.settingsId,
+      ...parentArgs(loadedParent),
       "--to-service",
       loadedParent.service,
     ];
@@ -988,7 +993,7 @@ export class FileExplorerModel {
     const generation = this.projectGeneration;
     const loadedParent = await this.ensureLoaded(parent);
     this.requireProjectGeneration(generation);
-    if (!loadedParent.settingsId) {
+    if (loadedParent.kind !== "service" && !loadedParent.settingsId) {
       throw new Error("Target parent has no bytecode id.");
     }
     const config = getExplorerConfig();
@@ -999,8 +1004,7 @@ export class FileExplorerModel {
       config.projectRoot,
       "-m",
       modelPath,
-      "-I",
-      loadedParent.settingsId ?? "",
+      ...parentArgs(loadedParent),
     ];
     await this.withPausedProjectWrite(
       () => runJsonCli<CliImportModelResult>(config, args),
