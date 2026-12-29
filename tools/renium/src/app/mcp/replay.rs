@@ -141,15 +141,15 @@ fn changes_edit(line: &Line) -> bool {
     luau.edit && code.is_none_or(|code| builds(&code))
 }
 
-/// The last step that Studio can undo. Two in a row that chunks made differ.
-const LAST_CHANGE: &str =
-    "local _, name = game:GetService('ChangeHistoryService'):GetCanUndo() return `[{name}]`";
+/// The last step that Studio can undo. Two in a row that chunks made differ,
+/// and one with changes of Studio itself is named after the one below it.
+const LAST_CHANGE: &str = "local _, name = game:GetService('ChangeHistoryService'):GetCanUndo() return `[{string.gsub(tostring(name), ' %(read%)$', '')}]`";
 
-/// Undoes so many steps as long as each is one that a chunk made, and gives how
-/// many it left.
+/// Undoes so many steps as long as each is one that a chunk made, with those of
+/// Studio on top of them, and gives how many it left.
 fn undo(steps: usize) -> String {
     format!(
-        "local history, left = game:GetService('ChangeHistoryService'), {steps} while left > 0 do local _, name = history:GetCanUndo() if name ~= 'rbx l' and name ~= 'rbx l ' then break end history:Undo() left -= 1 end return left"
+        "local history, left = game:GetService('ChangeHistoryService'), {steps} while left > 0 do local _, name = history:GetCanUndo() local step, own = string.gsub(name or '', ' %(read%)$', '') if step ~= 'rbx l' and step ~= 'rbx l ' then break end history:Undo() left += own - 1 end return left"
     )
 }
 
