@@ -222,6 +222,33 @@ def from_every_side(ctx: Context):
     ctx.expect(alone.is_file() and not single.get("looksWrong"), f"a thing that is right: {single.json}")
 
 
+def places_of_a_running_game(ctx: Context):
+    """LOOK-008: sc --visit takes a picture of each place, by path, attribute and tag, puts the player back and
+    names the one that is not in this game; go takes such a name too."""
+    ctx.open_studio()
+    ctx.luau(
+        "for i, name in { 'LabRoom', 'ShopRoom' } do local m = Instance.new('Model') m.Name = name for k, at in { Vector3.new(0, 0, 0), Vector3.new(0, 4, 6) } do "
+        "local p = Instance.new('Part') p.Anchored = true p.Size = if k == 1 then Vector3.new(24, 1, 24) else Vector3.new(6, 6, 1) p.Position = Vector3.new(i * 120, 20, 0) + at p.Parent = m end m.Parent = workspace end "
+        "workspace.LabRoom:SetAttribute('Kind', 'lab') game:GetService('CollectionService'):AddTag(workspace.ShopRoom, 'Shop') return true"
+    )
+    _played(ctx)
+    where = "local p = game.Players.LocalPlayer.Character:GetPivot().Position return { p.X, p.Z }"
+    try:
+        before = ctx.rbx("lc", where, "1", timeout=60).get("results")[0]
+        sheet = ctx.root / "places.png"
+        shown = ctx.rbx("sc", "-p", "1", "--visit", "@Kind=lab", "tag:Shop", "Workspace.Nowhere", "-o", str(sheet), ok=None, timeout=180)
+        ctx.expect(sheet.is_file() and _size(sheet)[0] > 400, f"one picture: {shown.json}")
+        told = str(shown.json)
+        ctx.expect("LabRoom" in told and "ShopRoom" in told and "Nowhere" in str(shown.get("missing")), f"both places, and the missing one: {told[:900]}")
+        after = ctx.rbx("lc", where, "1", timeout=60).get("results")[0]
+        ctx.expect(all(abs(one - other) < 3 for one, other in zip(before, after)), f"the player is back: {before} {after}")
+        ctx.rbx("go", "tag:Shop", "--tp", timeout=120)
+        there = ctx.rbx("lc", where, "1", timeout=60).get("results")[0]
+        ctx.expect(abs(there[0] - 240) < 20, f"go by a tag: {there}")
+    finally:
+        _stop(ctx)
+
+
 SCENARIOS = [
     Scenario("LOOK-001", "still looks the same", "small", still_looks_the_same),
     Scenario("LOOK-002", "levels side by side", "small", levels_side_by_side),
@@ -230,6 +257,7 @@ SCENARIOS = [
     Scenario("LOOK-005", "moments of an effect", "small", moments_of_an_effect),
     Scenario("LOOK-006", "film from an event on", "small", film_from_an_event_on),
     Scenario("LOOK-007", "from every side", "small", from_every_side),
+    Scenario("LOOK-008", "places of a running game", "small", places_of_a_running_game),
     Scenario("TOOL-009", "saves of a test are a copy", "small", saves_of_a_test_are_a_copy),
     Scenario("TOOL-010", "variants measured in turns", "small", variants_measured_in_turns),
     Scenario("TOOL-011", "way planned in Edit", "small", way_planned_in_edit),

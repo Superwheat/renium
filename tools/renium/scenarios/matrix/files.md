@@ -77,6 +77,7 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | LOOK-005 | moments | `sc --run --frames-ms` | one picture; the Luau ran |
 | LOOK-006 | films from an event on | `rs --when`, `re`, `rf A B --at-ms`, a condition that never holds | two seconds from the event on; both side by side; the last one told |
 | LOOK-007 | every side | `sc --look-at FOLDER --around` with a good thing, two faces in one plane, a loose part and a MeshPart without a mesh | one picture; the two faults by name, nothing of the good thing |
+| LOOK-008 | places of a running game | `sc -p 1 --visit` with an attribute, a tag and a path that is not there; `go tag:Shop --tp` | both places in one picture; the third in `missing`; the player where it was before; at the shop after `go` |
 
 ## F. Tests and what is read from them (areas/sessions.py)
 
