@@ -5,9 +5,16 @@
 ### Improvements
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+- **Shorter listings.** `rbx tr` and `rbx f` with `-F props` leave out every value that a new instance of the class has, so a row shows what somebody chose. Name a property (`-F props,CanCollide`) or add `-o full` to see it anyway. `Lighting` is still listed whole, and JSON output is unchanged.
+- **Shorter answers to edits.** An edit that Studio confirmed no longer repeats the values it wrote. A shortened list ends in `+12 more`, where it only said `"truncated":true` before, and a long batch names what went differently first.
+- **More spellings work.** Queries take `name:Door` and `class:Part` beside `Door` and `is:Part`. `rbx tr` and `rbx in` with `--where` run as the `rbx f` they mean, and `rbx se FILE -f -` reads its blocks from the text below it. In a `rbx ba` tree, a new name directly under `StarterGui` with only ScreenGui properties makes a `ScreenGui`; any other new line without a class is told how to name it.
+- **Clearer messages while something is not there yet.** A command for a player or server that has not connected says so in these words, and one for an object that is not on screen names both ways to it: look at it, or go there.
 
 ### Bug fixes
 
+- **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.
+- **Slow stops.** Renium no longer blames a slow end of a test on the game's `BindToClose` when Studio itself or a loaded computer took the time.
+- **Errors that are not the game's.** The error of Roblox's own chat (`CoreGuiChatConnections`) is no longer in the answer to a start, and the kick by which `rbx play --leave` takes a player out is no longer reported as an error.
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 - **Kept checks.** `rbx do NAME` no longer counts what Renium adds behind an answer, such as how long a Luau call held Studio or a `[sound]` line, as part of the game's answer, so a check no longer changes because another sound happened to play. What is wrong with a sound still stands under the check's result. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 
