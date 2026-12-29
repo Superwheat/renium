@@ -31,6 +31,7 @@
 - **Notes about pictures that were not true are gone.** Faces that flicker are named only where the camera of the picture sees them, not behind a wall. A character of its own build whose shoes stand on the floor is no longer called sunk into it.
 - **"No connected Studio found" with Studio connected.** `rbx lon` and other commands that need Studio's process could now and then say this while several commands ran at the same time.
 - **A single frame says what was unusual.** `--frame N` compares it with others from all over the recording. Before, it was compared with itself.
+- **Starts while Roblox is slow to send a character.** `rbx play -s` came back after 5 s with "has no character", and the interface and the tools a setup had given out were missing. A start now waits up to 30 s for a player's first character. Games that spawn nobody by themselves are still not waited for.
 
 ## 0.8.0 - 2026-12-29
 

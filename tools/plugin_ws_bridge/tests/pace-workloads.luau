@@ -15,7 +15,11 @@ end
 local function world(helper: boolean, players: number, scripts)
 	local self = { real = 100, skipped = 0, skipping = false, asked = {}, queue = 0, sounds = {}, players = {} }
 	for index = 1, players do
-		self.players[index] = { Character = {} }
+		local player = { Character = {} }
+		player.CharacterAdded = { Once = function(_, handler)
+			player.spawned = handler
+		end }
+		self.players[index] = player
 	end
 	local learning, reads = false, 0
 	local ready, sleeping, frames = {}, {}, {}
@@ -68,7 +72,7 @@ local function world(helper: boolean, players: number, scripts)
 		ContentProvider = setmetatable({}, { __index = function()
 			return self.queue
 		end }),
-		Players = { CharacterAutoLoads = true, GetPlayers = function()
+		Players = { CharacterAutoLoads = true, PlayerAdded = signal({}), GetPlayers = function()
 			return self.players
 		end },
 		RunService = { PreSimulation = signal(frames), IsClient = function()
@@ -259,20 +263,20 @@ for _, case in {
 	{ took = 30 },
 	{ comes = 0.8, took = 0, isClient = true },
 	{ comes = 0.8, took = 0, isOff = true },
-	{ comes = 0.8, took = 0, hadOne = true },
+	{ took = 0, hadOne = true },
 } do
 	local test = world(true, 1, if case.isClient then nil else {})
-	local pace = test.Pace.create()
+	local player = test.players[1]
 	if not case.hadOne then
-		test.players[1].Character = nil
+		player.Character = nil
 	end
+	local pace = test.Pace.create()
 	test.autoLoads(not case.isOff)
 	test.run(0.1)
-	test.players[1].Character = nil
-	if case.comes then
-		test.task.delay(case.comes, function()
-			test.players[1].Character = {}
-		end)
+	player.Character = nil
+	if case.comes and player.spawned then
+		-- A game may take it away in the same moment.
+		test.task.delay(case.comes, player.spawned)
 	end
 	test.command(pace, 40)
 	local took = test.run(40)
