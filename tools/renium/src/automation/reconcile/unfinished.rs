@@ -425,7 +425,13 @@ fn take_back(root: &Path, mut entry: SyncHistory, note: &EditNote) -> Result<boo
             }
         }
     }
+    let remove_folders = || {
+        for folder in note.folders.iter().rev() {
+            let _ = fs::remove_dir(root.join(folder));
+        }
+    };
     if !begun {
+        remove_folders();
         entry.withdraw();
         return Ok(false);
     }
@@ -447,9 +453,7 @@ fn take_back(root: &Path, mut entry: SyncHistory, note: &EditNote) -> Result<boo
         crate::system::files::set_path_readonly(path, false)?;
         fs::remove_file(path).with_context(|| format!("Failed to remove {}", path.display()))?;
     }
-    for folder in note.folders.iter().rev() {
-        let _ = fs::remove_dir(root.join(folder));
-    }
+    remove_folders();
     if !kept {
         entry.withdraw();
     }
