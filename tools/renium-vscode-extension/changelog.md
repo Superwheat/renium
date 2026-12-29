@@ -18,6 +18,7 @@
 - **Pictures from far away show everything.** `rbx sc --look-at` of something large, such as a whole obby from 600 studs away, left out what Studio does not draw at a low graphics level, and only said that `rbx gfx max` helps. Renium now draws that one picture at the highest level and leaves the setting as it is.
 - **Notes on pets and players.** `looksWrong` no longer says that players walk through a pet or something else that is held in the air or has `CanQuery` off on purpose, nor that a player's own character turns its back to the spawn. When several parts of a model flicker, it names each of them instead of the same one again.
 - **No shake where a player only looks around.** A film of a player who runs and drags the view one way and then the other said `the view stays turned by 70 degrees after the shake`. Turning the view is no longer taken for a shake of the camera. The steps of a character that lands as it spawns are no longer told as `plays twice at once`.
+- **Studio's device bar closes on every system.** After `rbx dev stop`, or a picture or film with `--size`, the bar of the device emulator stayed above the view on macOS and Linux and took part of its height. It closes there now, as on Windows.
 
 ## 0.7.9 - 2026-12-29
 

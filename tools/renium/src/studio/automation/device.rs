@@ -92,10 +92,7 @@ pub(super) fn close_toolbar(
     target: BridgeTarget,
     runtime: &str,
 ) -> Result<()> {
-    #[cfg(windows)]
     input_inject::close_device_emulator_toolbar(bridge.studio_pid_for_runtime(target, runtime)?)?;
-    #[cfg(not(windows))]
-    let _ = (bridge, target, runtime);
     Ok(())
 }
 
@@ -105,7 +102,7 @@ fn close_stopped_toolbar(
     runtime: &str,
     answer: &mut Value,
 ) -> Result<()> {
-    if cfg!(windows) && answer["action"] == "stop" && answer["alreadyStopped"] != true {
+    if answer["action"] == "stop" && answer["alreadyStopped"] != true {
         close_toolbar(bridge, target, runtime)?;
         let read = json!({ "action": "status", "includeSettle": true });
         answer["viewport"] = call(bridge, target, runtime, read)?["viewport"].take();

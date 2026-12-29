@@ -403,14 +403,12 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
 
 /// Whether Studio's own window shows the place. An engine of Renium Studio has
 /// neither its toolbars nor its dialogs.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn has_studio_window(pid: u32) -> bool {
     crate::studio::headless::of(pid).is_none()
 }
 
 /// Closes the toolbar that the device emulator shows above the view, where it
 /// is open.
-#[cfg(windows)]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
     use crate::studio::native::serializer;
     if !has_studio_window(pid) {
@@ -418,7 +416,8 @@ pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
     }
     let title = serializer::target_name(pid, "")?;
     let shown = |request: &str| -> Result<bool> {
-        Ok(serializer::studio_plugins(pid, &title, request)? == "true")
+        let said = serializer::studio_plugins(pid, &title, request);
+        Ok(serializer::optional_native(said)?.as_deref() == Some("true"))
     };
     if !shown("device-toolbar\nclose")? {
         return Ok(false);
@@ -434,7 +433,6 @@ pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
     Ok(true)
 }
 
-#[cfg(windows)]
 pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while std::time::Instant::now() < deadline {
