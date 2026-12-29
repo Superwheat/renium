@@ -40,7 +40,7 @@ use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, is_spelled_otherwise, read_file_if_present, sha256_hex, unless_gone,
 };
-use crate::system::listing::{Kind, ListedOnce, Listing, is_folder};
+use crate::system::listing::{Kind, ListedOnce, Listing, is_apple_double, is_folder};
 use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, Waker, watch_error};
 
@@ -2384,8 +2384,8 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         .with_context(|| format!("Failed to read {}", path.display()))?;
     // Reading a pipe would wait for its writer.
     match metadata.and_then(|metadata| Kind::at(path, metadata.file_type())) {
-        Some(kind) => stamp_of(path, kind),
-        None => Ok(None),
+        Some(kind) if !is_apple_double(path) => stamp_of(path, kind),
+        _ => Ok(None),
     }
 }
 
@@ -5252,8 +5252,12 @@ mod tests {
             fs::create_dir_all(&source).unwrap();
             for name in ["First", "Second"] {
                 let file = source.join(format!("{name}{round}.luau"));
+                let companion = source.join(format!("._{name}{round}.luau"));
+                fs::write(&companion, [0, 5, 22, 7]).unwrap();
                 fs::write(&file, "return 1\n").unwrap();
-                assert!(settle(&mut project).contains(&file), "{name}, {moved}");
+                let queued = settle(&mut project);
+                assert!(queued.contains(&file), "{name}, {moved}");
+                assert!(!queued.contains(&companion), "{name}, {moved}");
             }
         }
         fs::remove_dir_all(root).unwrap();
