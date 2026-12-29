@@ -329,14 +329,16 @@ rbx gm "small wooden crate" --parent Workspace --name Crate --wait-job
 ### Git and live collaboration
 
 ```powershell
-rbx vci                                                  # configure Git diff/merge for .renium stores (once per clone)
+rbx vci                                                  # hold the stores as text in Git, for diffs, blame and reviews (once per project)
 rbx vci --github                                         # add a PR workflow showing game changes (scripts, instances, values)
+rbx cmp HEAD                                             # what is not committed yet, in words
+rbx cmp HEAD Workspace.Map.Door --log                    # who changed it, when and how
 rbx vcm --staged instances/Lighting.renium --prefer theirs
 rbx collab start --relay                                 # share the project live with other editors
 rbx collab join wss://host.trycloudflare.com/?token=abc -r ./proj
 ```
 
-`vci` installs `.gitignore`, `.gitattributes`, and repo-local Git textconv (`vct`) and instance/property three-way merge (`vcm`) drivers so `.renium` stores appear as readable text diffs in Git. `--github` adds a workflow that summarizes changed scripts, instances, and values on each pull request. When a Git merge reports a store conflict, resolve it with `rbx vcm --staged FILE --prefer ours|theirs` and `git add FILE`. For real-time multi-editor file sync, `collab` supports `start`, `join`, `status`, `invite`, `stop`, and `relay deploy|set|clear|show`.
+`vci` installs `.gitignore` and `.gitattributes` and sets up the repository so that Git holds each `.renium` store as text, one line per property, while the file in the project stays the compact one. `git diff`, `git blame`, and pull requests on GitHub show the values that changed, and branches merge per instance and property (`vcm`). `rbx vci --github` adds a workflow that sums up on each pull request which scripts, instances, and values change in the game. Other clones set themselves up with their first `rbx` command. When a Git merge reports a store conflict, resolve it with `rbx vcm --staged FILE --prefer ours|theirs` and `git add FILE`. For real-time multi-editor file sync, `collab` supports `start`, `join`, `status`, `invite`, `stop`, and `relay deploy|set|clear|show`.
 
 ## Plugins
 

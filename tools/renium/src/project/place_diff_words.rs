@@ -862,9 +862,12 @@ fn left_out(result: &Value) -> String {
             *names.entry(name.as_str()).or_insert(0) += count.as_u64().unwrap_or_default();
         }
     }
-    let mut shown = names.keys().take(8).copied().collect::<Vec<_>>();
+    let absent = strings(result["notInGit"].as_array().map_or(&[][..], Vec::as_slice));
+    let absent = absent.iter().map(|name| format!("{name} (not in Git)"));
+    let names_shown = names.keys().take(8).map(|name| name.to_string());
+    let mut shown = absent.chain(names_shown).collect::<Vec<_>>();
     if names.len() > 8 {
-        shown.push("…");
+        shown.push("…".into());
     }
     shown.join(", ")
 }

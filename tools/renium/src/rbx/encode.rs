@@ -1121,11 +1121,8 @@ fn bytecode_export_script_source_raw(
         if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
             return result;
         }
-        if path.is_file() {
-            return fs::read_to_string(path).with_context(|| {
-                let file = crate::project::config::project_file_of(path);
-                format!("Failed to read source {}", file.display())
-            });
+        if let Some(source) = read_source_file(path)? {
+            return Ok(source);
         }
     }
     Ok(stored_source.unwrap_or("").to_string())
@@ -1439,14 +1436,22 @@ fn bytecode_export_script_source_values(
         if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
             return result;
         }
-        if path.is_file() {
-            return fs::read_to_string(path).with_context(|| {
-                let file = crate::project::config::project_file_of(path);
-                format!("Failed to read source {}", file.display())
-            });
+        if let Some(source) = read_source_file(path)? {
+            return Ok(source);
         }
     }
     Ok(stored_source.unwrap_or("").to_string())
+}
+
+/// The text of a script's file, where it has one.
+fn read_source_file(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Err(_) if !path.is_file() => Ok(None),
+        read => read.map(Some).with_context(|| {
+            let file = crate::project::config::project_file_of(path);
+            format!("Failed to read source {}", file.display())
+        }),
+    }
 }
 
 pub(crate) fn model_property_value_is_skipped(class_name: &str, name: &str) -> bool {

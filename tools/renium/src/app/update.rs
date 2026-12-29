@@ -1204,7 +1204,7 @@ fn apply_update(
     if *unattended {
         auto::refuse_when_busy()?;
     }
-    if tool_manager_of(&resolved_current_executable()?).is_some() {
+    if tool_manager().is_some() {
         bail!("{}", how_to_update());
     }
     let platform = platform_key();
@@ -3209,10 +3209,20 @@ fn runs_from_an_editor_extension() -> bool {
 /// The tool manager that installed the program at `path`, with the file in which
 /// a project names the version of its tools.
 fn tool_manager_of(path: &Path) -> Option<(&'static str, &'static str)> {
+    // `ROKIT_ROOT` and `AFTMAN_ROOT` put this folder anywhere; only Aftman
+    // lists in it what it installed.
+    let storage = path
+        .ancestors()
+        .find(|folder| folder.file_name() == Some(OsStr::new("tool-storage")));
+    if let Some(storage) = storage {
+        return Some(if storage.join("installed.txt").is_file() {
+            ("Aftman", "aftman.toml")
+        } else {
+            ("Rokit", "rokit.toml")
+        });
+    }
     let path = path.to_string_lossy().replace('\\', "/");
     [
-        ("/.rokit/tool-storage/", "Rokit", "rokit.toml"),
-        ("/.aftman/tool-storage/", "Aftman", "aftman.toml"),
         ("/.foreman/tools/", "Foreman", "foreman.toml"),
         ("/mise/installs/", "mise", "mise.toml"),
     ]
@@ -3221,12 +3231,15 @@ fn tool_manager_of(path: &Path) -> Option<(&'static str, &'static str)> {
     .map(|(_, manager, file)| (manager, file))
 }
 
+/// The tool manager that installed the running Renium, as `tool_manager_of`
+/// tells it.
+pub(crate) fn tool_manager() -> Option<(&'static str, &'static str)> {
+    tool_manager_of(&resolved_current_executable().ok()?)
+}
+
 /// How the running Renium is brought to another version.
 pub(crate) fn how_to_update() -> String {
-    let manager = resolved_current_executable()
-        .ok()
-        .and_then(|path| tool_manager_of(&path));
-    match manager {
+    match tool_manager() {
         Some((manager, file)) => {
             format!("{manager} installed this Renium: name the new version in {file}")
         }
@@ -3796,6 +3809,34 @@ fn group_editor_installs_by_platform(
 #[cfg(test)]
 mod result_tests {
     use super::*;
+
+    #[test]
+    fn a_tool_managers_program_is_known_wherever_its_folder_lies() {
+        let root = crate::tests::support::temp_dir("tool-managers");
+        let program = |home: &str, folder: &str| root.join(home).join(folder).join("renium");
+        let rokit = "tool-storage/superwheat/renium/0.7.9";
+        let aftman = "tool-storage/Superwheat/renium/0.7.9";
+        for home in [".aftman", "tools-a"] {
+            let folder = root.join(home).join("tool-storage");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("installed.txt"), "").unwrap();
+        }
+        for (path, file) in [
+            (program(".rokit", rokit), Some("rokit.toml")),
+            (program("tools-r", rokit), Some("rokit.toml")),
+            (program(".aftman", aftman), Some("aftman.toml")),
+            (program("tools-a", aftman), Some("aftman.toml")),
+            (
+                program(".local/share/mise/installs", "renium/0.7.9"),
+                Some("mise.toml"),
+            ),
+            (program(".local/share", "renium"), None),
+        ] {
+            let found = tool_manager_of(&path).map(|(_, file)| file);
+            assert_eq!(found, file, "{}", path.display());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn only_the_program_in_its_place_is_the_installed_one() {

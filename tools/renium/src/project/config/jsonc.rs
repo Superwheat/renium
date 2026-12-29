@@ -144,7 +144,8 @@ pub(crate) fn jsonc_holding(text: &str, value: &Value) -> Result<String> {
         true,
     )?;
     let mut edits = writer.edits;
-    edits.sort_by_key(|(range, _)| range.start);
+    // What is added goes before what is cut away at the same place.
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
     let mut output = bom.to_string();
     let mut copied = 0;
     for (range, written) in edits {

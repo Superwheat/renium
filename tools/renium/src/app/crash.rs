@@ -41,7 +41,7 @@ pub(crate) fn install_hook() {
             "message": message,
             "location": location,
             "backtrace": std::backtrace::Backtrace::force_capture().to_string(),
-            "arguments": std::env::args().collect::<Vec<_>>(),
+            "arguments": crate::app::report::without_secrets(std::env::args()),
             "currentDirectory": std::env::current_dir().ok(),
             "thread": std::thread::current().name(),
             "place": place_filter(),

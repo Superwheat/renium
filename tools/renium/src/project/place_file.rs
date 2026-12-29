@@ -40,7 +40,10 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
 use crate::system::LockRecover;
-use crate::system::files::{create_unique_directory, service_settings_path};
+use crate::system::files::{
+    create_unique_directory, ensure_existing_ancestor_inside, service_settings_path,
+};
+use crate::system::listing::Listing;
 use crate::system::text::normalized_source_bytes;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -1039,14 +1042,14 @@ pub(super) fn asked_service(path: &str) -> Option<&str> {
 /// Whether two folders, or two files, hold the same.
 fn same_files(one: &Path, other: &Path) -> Result<bool> {
     let files = |root: &Path| -> Result<Vec<PathBuf>> {
-        let files = walkdir::WalkDir::new(root).sort_by_file_name().into_iter();
-        (files.filter(|entry| {
-            entry
-                .as_ref()
-                .is_ok_and(|entry| !entry.file_type().is_dir())
-        }))
-        .map(|entry| Ok(entry?.path().strip_prefix(root)?.to_path_buf()))
-        .collect()
+        if !root.is_dir() {
+            return Ok(root.exists().then(PathBuf::new).into_iter().collect());
+        }
+        let listing = Listing::of(root);
+        let files = listing.all_under(root)?.iter();
+        files
+            .map(|file| Ok(file.strip_prefix(root)?.to_path_buf()))
+            .collect()
     };
     let (ours, theirs) = rayon::join(|| files(one), || files(other));
     let ours = ours?;
@@ -1203,22 +1206,8 @@ fn script_path(root: &Path, relative: &Path) -> Result<std::path::PathBuf> {
             && !relative.to_string_lossy().contains(':'),
         "Use project-relative .luau or .lua paths with `rbx cmp --scripts`"
     );
-    let mut path = root.to_path_buf();
-    for component in relative.components() {
-        path.push(component);
-        anyhow::ensure!(
-            !path.is_symlink(),
-            "Check linked script path {} with `rbx cmp --scripts`",
-            relative.display()
-        );
-        if path.try_exists()? {
-            anyhow::ensure!(
-                std::fs::canonicalize(&path)?.starts_with(root),
-                "Script path leaves its project: {}",
-                relative.display()
-            );
-        }
-    }
+    let path = root.join(relative);
+    ensure_existing_ancestor_inside(root, &path, "A compared script")?;
     Ok(path)
 }
 
@@ -1461,9 +1450,9 @@ fn compare_commits(
         if before == Some(&commit.id) {
             folders.reverse();
         } else {
-            repository.checkout(&commit.id, &folders[1])?;
+            repository.checkout_or_empty(&commit.id, &folders[1])?;
         }
-        repository.checkout(parent, &folders[0])?;
+        repository.checkout_or_empty(parent, &folders[0])?;
         before = Some(parent);
         let names = [format!("{}~1", commit.short), commit.short.clone()];
         let copies = folders.iter().cloned().zip(names).collect::<Vec<_>>();
@@ -1512,10 +1501,21 @@ fn compare_commits(
             return Err(nowhere);
         }
         words = match commits.iter().find(|commit| commit.parent.is_none()) {
-            Some(first) => format!(
-                "No commit of {range} changed it since the first, {} {} {}: {}",
-                first.short, first.date, first.author, first.subject
-            ),
+            Some(first) => {
+                // Says so where that commit has no such path either.
+                if !args.path.is_empty() {
+                    repository.checkout_or_empty(&first.id, &folders[0])?;
+                    let mut args = args.clone();
+                    args.input = folders[0].clone();
+                    args.against = Some(folders[0].clone());
+                    let copies = [(folders[0].clone(), first.short.clone())];
+                    compare_places(args, project, &copies, None)?;
+                }
+                format!(
+                    "No commit of {range} changed it since the first, {} {} {}: {}",
+                    first.short, first.date, first.author, first.subject
+                )
+            }
             None => format!("No commit of {range} changed it"),
         };
     }
@@ -1601,6 +1601,15 @@ fn compare_places(
         let result = selected_scripts(sides, copies, &args.scripts, args.copy)?;
         return Ok((result, None));
     }
+    let mut not_in_git = BTreeMap::new();
+    for (copy, name) in copies {
+        if name != STUDIO && copy.is_dir() {
+            for (folder, missing) in config::make_missing_folders(copy)? {
+                *not_in_git.entry(folder).or_insert(true) &= missing;
+            }
+        }
+    }
+    not_in_git.retain(|_, missing| *missing && copies.len() == 2);
     let database = rbx_reflection_database::get()?;
     for name in &mut args.props {
         let known = super::place_diff::property_names(database);
@@ -1844,6 +1853,9 @@ fn compare_places(
     }
     if !internal.is_empty() {
         result["engineManagedServices"] = json!(internal);
+    }
+    if !not_in_git.is_empty() {
+        result["notInGit"] = json!(not_in_git.keys().collect::<Vec<_>>());
     }
     if args.words {
         let words = compared_in_words(&result, &args, &project_path, copies);

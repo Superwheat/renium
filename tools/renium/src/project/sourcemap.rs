@@ -13,7 +13,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value};
-use walkdir::WalkDir;
 
 use crate::app::output::log_global;
 use crate::app::timing::quiet_timings;
@@ -36,7 +35,7 @@ use crate::system::files::{
     service_settings_path, strip_extended_prefix, unique_child_stem, write_json_file,
     write_staged_json_streaming, write_utf8_file,
 };
-use crate::system::listing::{ListedOnce, Listing};
+use crate::system::listing::{ListedFiles, ListedOnce, Listing};
 use crate::system::watch::FileWatcher;
 use crate::system::{LockRecover, project_access};
 
@@ -343,7 +342,7 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
     project_root: &Path,
     parent_dir: &Path,
     scripts_below: &[bool],
-    known_files: Option<&std::collections::HashSet<PathBuf>>,
+    is_file: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Vec<SourcemapNode> {
     if child_indices.is_empty() {
         return Vec::new();
@@ -389,12 +388,7 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
             !child_indices.is_empty(),
             instance.class_name(),
             instance.properties(),
-            |path| match known_files {
-                Some(files) => {
-                    (path.strip_prefix(project_root)).is_ok_and(|relative| files.contains(relative))
-                }
-                None => path.is_file(),
-            },
+            is_file,
         );
         SourcemapNode {
             name: instance.name().to_string(),
@@ -413,12 +407,13 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
                     project_root,
                     &parent_dir.join(fs_stem),
                     scripts_below,
-                    known_files,
+                    is_file,
                 )
             },
         }
     };
-    if named_children.len() >= 8 && rayon::current_num_threads() > 1 {
+    let is_much = instances.len() >= 128 && named_children.len() >= 8;
+    if is_much && rayon::current_num_threads() > 1 {
         named_children.par_iter().map(build).collect()
     } else {
         named_children.iter().map(build).collect()
@@ -431,7 +426,7 @@ fn build_full_service_sourcemap<I: SourcemapInstance + Sync>(
     service_root_index: usize,
     project_root: &Path,
     service_dir: &Path,
-    known_files: Option<&std::collections::HashSet<PathBuf>>,
+    is_file: &(dyn Fn(&Path) -> bool + Sync),
 ) -> SourcemapNode {
     let root = &instances[service_root_index];
     let child_indices = children_by_parent
@@ -448,7 +443,7 @@ fn build_full_service_sourcemap<I: SourcemapInstance + Sync>(
             project_root,
             service_dir,
             &scripts_at_or_below(instances, children_by_parent, service_root_index),
-            known_files,
+            is_file,
         ),
     }
 }
@@ -464,7 +459,7 @@ pub(crate) fn build_service_sourcemap_from_state(
         state.service_root_index,
         project_root,
         service_dir,
-        None,
+        &|path| path.is_file(),
     )
 }
 
@@ -480,7 +475,10 @@ pub(crate) fn build_service_sourcemap_from_state_with_files(
         state.service_root_index,
         project_root,
         service_dir,
-        Some(known_files),
+        &|path| {
+            path.strip_prefix(project_root)
+                .is_ok_and(|path| known_files.contains(path))
+        },
     )
 }
 
@@ -622,13 +620,14 @@ fn build_service_sourcemap_from_settings(
     let root_index = editor_service_root_index(document, service)
         .with_context(|| format!("{service} settings have no service root"))?;
     let children_by_parent = settings_children_by_parent(document);
+    let listed = ListedFiles::of(&Listing::of(service_dir), service_dir);
     Ok(build_full_service_sourcemap(
         &document.instances,
         &children_by_parent,
         root_index,
         project_root,
         service_dir,
-        None,
+        &|path| listed.has(path),
     ))
 }
 
@@ -695,12 +694,8 @@ fn build_service_sourcemap_node_from_paths(
 ) -> Result<Option<SourcemapNode>> {
     let mut root = SourcemapBuildNode::new(service_name.to_string(), service_name.to_string());
 
-    for entry in WalkDir::new(service_path) {
-        let entry = entry.with_context(|| format!("Failed to walk {}", service_path.display()))?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        insert_script_path_into_service_tree(&mut root, service_path, entry.path(), project_root)?;
+    for file in Listing::of(service_path).all_under(service_path)? {
+        insert_script_path_into_service_tree(&mut root, service_path, file, project_root)?;
     }
 
     if root.file_paths.is_empty() && root.children.is_empty() {
@@ -1610,7 +1605,7 @@ mod tests {
                 0,
                 &project_root,
                 &service_dir,
-                None,
+                &|path| path.is_file(),
             );
             let expected = expected(&project_root);
             let _ = std::fs::remove_dir_all(&project_root);

@@ -216,6 +216,17 @@ export class ReadonlyExplorerScriptContentProvider implements vscode.TextDocumen
     return uri;
   }
 
+  public uriForText(title: string, content: string): vscode.Uri {
+    const uri = vscode.Uri.from({
+      scheme: "renium-readonly-script",
+      authority: "text",
+      path: `/${title.replace(/[/\\]/g, "_")}`,
+    });
+    this.contents.set(uri.toString(), content);
+    this.changeEmitter.fire(uri);
+    return uri;
+  }
+
   public dispose(): void {
     this.contents.clear();
     this.closeSubscription.dispose();
@@ -674,6 +685,32 @@ function runCli(command: string, args: string[], cwd: string): Promise<CommandRu
       }
     });
   });
+}
+
+async function runTextCli(config: ExplorerConfig, args: string[]): Promise<string> {
+  const result = await runCli(config.cliPath, ["--output-mode", "text", ...args], config.projectRoot);
+  if (result.code !== 0) {
+    throw commandFailure({ code: result.code, output: result.stderr || result.stdout }, "Renium");
+  }
+  return result.stdout.trim();
+}
+
+/** What changed in an instance and below it: first what is not committed, then commit by commit. */
+export async function historyOf(config: ExplorerConfig, instance: string): Promise<string> {
+  const [now, commits] = await Promise.allSettled([
+    runTextCli(config, ["cmp", "HEAD", "--path", instance]),
+    runTextCli(config, ["cmp", "HEAD", "--path", instance, "--log"]),
+  ]);
+  const changes = now.status === "fulfilled"
+    ? now.value.split(/\r?\n/).slice(1).filter((line) => line !== "Everything else is the same")
+    : [];
+  if (commits.status === "rejected" && changes.length === 0) {
+    throw commits.reason;
+  }
+  return [
+    ...(changes.length > 0 ? ["Not committed yet", ...changes.map((line) => `  ${line}`)] : []),
+    commits.status === "fulfilled" ? commits.value : "",
+  ].filter(Boolean).join("\n") + "\n";
 }
 
 export async function runJsonCli<T>(config: ExplorerConfig, args: string[]): Promise<T> {

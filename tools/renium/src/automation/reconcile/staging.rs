@@ -391,7 +391,7 @@ pub(crate) fn baseline_scopes(context: &BoundContext, paths: &[PathBuf]) -> Resu
     let source = Path::new(&context.source);
     let loaded = config::load_project(Some(Path::new(&context.project)), None)?;
     let inputs = project_watch_inputs(&loaded)?;
-    let project = Path::new(&context.project);
+    let own = loaded.own_files();
     let mut scopes = Vec::new();
     for path in paths {
         let absolute = if path.is_absolute() {
@@ -414,11 +414,13 @@ pub(crate) fn baseline_scopes(context: &BoundContext, paths: &[PathBuf]) -> Resu
                 )
             })
             || derived_project_path(relative)
-            || absolute == project
+            || own.contains(&absolute)
         {
             continue;
         }
-        let represented = absolute.starts_with(source)
+        let represented = config::project_part(&absolute)
+            .is_some_and(|(file, _)| own.contains(file))
+            || absolute.starts_with(source)
             || inputs.files.contains(&absolute)
             || inputs
                 .directories

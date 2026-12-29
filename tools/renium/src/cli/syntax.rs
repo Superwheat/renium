@@ -17,6 +17,7 @@ use crate::automation::requires::{astray_sources, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
 use crate::system::files::canonical_path;
+use crate::system::listing::{Kind, is_folder};
 use crate::system::tools::child_command;
 
 #[derive(Args)]
@@ -170,12 +171,16 @@ fn scripts_below<T: Send>(
 ) -> Vec<T> {
     let entries = fs::read_dir(folder).into_iter().flatten().flatten();
     let entries = entries.filter(|entry| is_of_the_project(&entry.file_name()));
-    let entries = entries.filter_map(|entry| Some((entry.path(), entry.file_type().ok()?)));
+    let entries = entries.filter_map(|entry| {
+        let path = entry.path();
+        let kind = Kind::at(&path, entry.file_type().ok()?)?;
+        Some((path, kind))
+    });
     let entries = entries.collect::<Vec<_>>().into_par_iter();
     let found = entries.map(|(path, kind)| match kind {
         _ if left.load(Ordering::Relaxed) => Vec::new(),
-        kind if kind.is_dir() => scripts_below(&path, left, of),
-        kind if kind.is_file() && is_luau_source(&path) => vec![of(path)],
+        Kind::Folder => scripts_below(&path, left, of),
+        Kind::File if is_luau_source(&path) => vec![of(path)],
         _ => Vec::new(),
     });
     found.flatten_iter().collect()
@@ -280,12 +285,11 @@ fn project_scripts<T: Send>(
         );
     };
     let source_root = loaded.root.join(&loaded.project.source_root);
-    // The source folder has the scripts of a folder in it, but behind a link.
     let is_among = |root: &Path| {
         let below = root.strip_prefix(&source_root);
         let mut above = root.ancestors().take_while(|at| *at != source_root);
         below.is_ok_and(|below| below.iter().all(is_of_the_project))
-            && above.all(|at| !at.is_symlink())
+            && above.all(|at| !at.is_symlink() || is_folder(at))
     };
     let nodes = config::project_tree_nodes(&loaded.project.tree);
     let nodes = nodes.into_iter().filter_map(|(_, node)| node.path);
