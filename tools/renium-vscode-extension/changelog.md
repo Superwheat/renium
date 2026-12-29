@@ -15,6 +15,7 @@
 - **Kept checks.** `rbx do NAME` no longer counts what Renium adds behind an answer, such as how long a Luau call held Studio or a `[sound]` line, as part of the game's answer, so a check no longer changes because another sound happened to play. What is wrong with a sound still stands under the check's result. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 - **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
+- **`rbx me` with a misspelled script.** It answered `Creating a script takes its className`. Now it says that the script was not found, or which scripts share the name.
 
 ## 0.7.9 - 2026-12-29
 
