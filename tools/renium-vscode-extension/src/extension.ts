@@ -376,6 +376,7 @@ class RobloxSyncController {
   private consoleFollowSeq = 0;
   private consoleFollowEpoch: string | undefined;
   private consoleFollowFromOldest = false;
+  private consoleFollowError: string | undefined;
   private consoleFollowOwnsServe = false;
   private displayedLiveSyncPrompt = false;
   private endConflictQuestion?: () => void;
@@ -2214,6 +2215,7 @@ class RobloxSyncController {
     }
     const generation = ++this.consoleFollowGeneration;
     this.consoleFollowRunning = true;
+    this.consoleFollowError = undefined;
     this.consoleOutput.appendLine("[Renium console resumed]");
     this.consoleOutput.show(false);
     void this.pollStudioConsole(generation);
@@ -2243,7 +2245,7 @@ class RobloxSyncController {
           sinceSeq: this.consoleFollowSeq,
           fromOldest: this.consoleFollowFromOldest,
         },
-        { quietWait: true, timeoutMs: 5000 },
+        { quietWait: true, timeoutMs: 5000, poll: true },
       );
       if (
         !this.consoleFollowRunning
@@ -2284,9 +2286,14 @@ class RobloxSyncController {
         }
       }
       this.consoleFollowEpoch = epoch;
+      this.consoleFollowError = undefined;
     } catch (error) {
-      if (this.consoleFollowRunning && generation === this.consoleFollowGeneration) {
-        this.consoleOutput.appendLine(`[Renium console error] ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.consoleFollowRunning && generation === this.consoleFollowGeneration && message !== this.consoleFollowError) {
+        this.consoleFollowError = message;
+        this.consoleOutput.appendLine(error instanceof NoStudioError
+          ? "[Waiting for Studio: open the place of this project]"
+          : `[Renium console error] ${message}`);
       }
     } finally {
       if (this.consoleFollowInFlightGeneration === generation) {
@@ -2300,7 +2307,7 @@ class RobloxSyncController {
         this.consoleFollowTimer = setTimeout(() => {
           this.consoleFollowTimer = undefined;
           void this.pollStudioConsole(generation);
-        }, drainImmediately ? 0 : 250);
+        }, drainImmediately ? 0 : this.consoleFollowError ? 1_000 : 250);
       }
     }
   }
