@@ -1719,7 +1719,7 @@ fn prefixed_nested_filter_project(loaded: &LoadedProject, prefix: &[String]) -> 
 
 pub(super) type ProjectedPart<'a> = (SettingsBytecode, &'a HashMap<String, ReverseSource>);
 
-fn extract_projection_subtree(
+pub(super) fn extract_projection_subtree(
     document: &SettingsBytecode,
     root: usize,
 ) -> Result<SettingsBytecode> {

@@ -3769,7 +3769,15 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         &build_editor_source_paths_by_index(&document, &service, &service_dir),
     );
     let target_parent_index = find_parent(&args.parent, &document, &settings_file)?;
-    let dom = read_model_to_import(&args.model)?;
+    let mut dom = read_model_to_import(&args.model)?;
+    // Only Studio makes a PackageLink.
+    let links = (dom.descendants())
+        .filter(|instance| instance.class == "PackageLink")
+        .map(|link| link.referent())
+        .collect::<Vec<_>>();
+    for link in &links {
+        dom.destroy(*link);
+    }
     let held = stored.unique_ids(&document)?;
     let (rows, mut outcome) = ModelRows::add(
         &mut document,
@@ -3778,15 +3786,6 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         target_parent_index,
         held,
     )?;
-    if document.instances[instances_before..]
-        .iter()
-        .any(|instance| instance.class_name == "PackageLink")
-    {
-        bail!(
-            "Models containing PackageLink instances cannot be imported; remove the link from the model first"
-        );
-    }
-
     let mut writes = outcome.source_files.clone();
     for (path, bytes) in &writes {
         crate::bytecode::check_new_source_file(path, bytes)?;
@@ -3836,6 +3835,12 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         "sourceWrites": outcome.source_writes,
         "changedPaths": changed_paths,
     });
+    if !links.is_empty() {
+        result["warning"] = json!(format!(
+            "{} of its instances were linked to a Roblox package. They are here without the link, so they get no updates of it",
+            links.len()
+        ));
+    }
     if let Some(push) = push {
         drop(document);
         result["push"] = push_stored_instances(push, false)?;

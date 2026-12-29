@@ -292,6 +292,7 @@ rbx upl ReplicatedStorage.SharedPackage  # unlink PackageLink while keeping cont
 rbx lkp --share --path ReplicatedStorage.Public
 rbx lk --experience                      # sync local, Git, and cross-place shared links
 rbx wally                                # install Wally packages from wally.toml
+rbx wally --update                       # the newest versions wally.toml allows
 ```
 
 Edits inside an owned Roblox package automatically mark it Changed while keeping its `PackageLink`. Local, Git, and cross-place shared links are managed with `lka`, `lk`, `lks`, `lkb`, `lkp`, and `lkd`.

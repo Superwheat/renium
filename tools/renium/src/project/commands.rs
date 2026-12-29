@@ -1055,7 +1055,7 @@ pub(crate) fn desync_package_link_command(
         projected_unlink_store(project, &target, args.override_packages)?;
     let store_path = stored_service_path(&settings_file, &target.service, settings_id.as_deref())?;
     let linked_in_store = store_has_package_link(&settings_file, settings_id.as_deref())?;
-    let studio = match unlink_package_in_studio(project, &store_path) {
+    let studio = match unlink_package_in_studio(project, &store_path, linked_in_store) {
         Ok(studio) => studio,
         Err(error) => {
             if let Some(refusal) = read_only_refusal
@@ -1213,10 +1213,12 @@ fn stored_service_path(
 
 /// Destroys the PackageLink under the target in the connected edit Studio;
 /// Studio does not let a plugin reparent a PackageLink, but destroying it is
-/// how Unlink from Package works. None when no Studio holds the place.
+/// how Unlink from Package works. None when no Studio holds the place, or the
+/// package is in the files alone.
 fn unlink_package_in_studio(
     project: Option<&Path>,
     store_path: &EditorInstancePath,
+    linked_in_store: bool,
 ) -> Result<Option<String>> {
     let code = format!(
         "local placed {LUAU_AT}local target = {target} local inst = at(target) if not inst then return {{ found = false, missing = label(target) }} end local link = inst:FindFirstChildOfClass('PackageLink') if not link then return {{ found = true, link = false }} end link:Destroy() return {{ found = true, link = true, removed = inst:FindFirstChildOfClass('PackageLink') == nil, path = inst:GetFullName() }}",
@@ -1250,6 +1252,9 @@ fn unlink_package_in_studio(
         .cloned()
         .unwrap_or(Value::Null);
     if outcome.get("found") == Some(&Value::Bool(false)) {
+        if linked_in_store {
+            return Ok(None);
+        }
         bail!(
             "{} is missing in Studio; the files and Studio differ, run `rbx lst --details`",
             outcome

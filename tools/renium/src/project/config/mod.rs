@@ -69,8 +69,9 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, ToldPlace, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
-    own_files, projection_source_owner_paths, rewrite_staged_stores, services_of_source,
-    services_of_sources, stage_pushed, stage_some, stage_to_build, stage_to_read,
+    own_files, projection_source_owner_paths, read_folder, rewrite_staged_stores,
+    services_of_source, services_of_sources, stage_pushed, stage_some, stage_to_build,
+    stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -4719,6 +4720,10 @@ fn normalize_rojo_node_value(
         if attribute { None } else { Some(name) },
         value,
     );
+    // Of an instance that a file makes, the class tells what the value is.
+    if class_name.is_none() && !attribute {
+        return Ok(normalized.unwrap_or_else(|_| value.clone()));
+    }
     if let Some(target) = target {
         normalized.with_context(|| {
             format!(

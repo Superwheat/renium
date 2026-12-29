@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use super::adapter_format::adapter_format;
 use super::projection::{
     find_document_target_optional, ignore_glob_pattern, normalize_property_map,
-    projection_source_owner_paths, target_segments, validate_sync_middleware,
+    projection_source_owner_paths, rule_of_named_file, target_segments, validate_sync_middleware,
 };
 use crate::bytecode::target::check_service;
 
@@ -197,11 +197,11 @@ fn validate_mount_targets(loaded: &LoadedProject) -> Result<Vec<MountTarget<'_>>
 fn validate_tree_targets(loaded: &LoadedProject) -> Result<Vec<ProjectTarget>> {
     let tree_nodes = project_tree_nodes(&loaded.project.tree);
     for (target, node) in &tree_nodes {
-        if let Some(source) = node.path.as_deref() {
-            validate_direct_owner_source(
-                &loaded.root.join(source),
-                &format!("tree target {}", target.join(".")),
-            )?;
+        let source = node.path.as_deref().map(|source| loaded.root.join(source));
+        if let Some(source) = source
+            && !(source.is_file() && rule_of_named_file(loaded, &source)?.is_some())
+        {
+            validate_direct_owner_source(&source, &format!("tree target {}", target.join(".")))?;
         }
     }
     let writable_tree_targets = tree_nodes

@@ -212,11 +212,11 @@ fn run_checked_external_tool_strings(
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let status = output.status.code();
     if !output.status.success() {
+        let told = [&stdout, &stderr].map(|text| tail_text(&plain_text(text), 4000));
         bail!(
-            "{label} failed with exit code {}.\nstdout:\n{}\nstderr:\n{}",
+            "{label} failed with exit code {}:\n{}",
             status.map_or_else(|| "unknown".to_string(), |value| value.to_string()),
-            tail_text(&stdout, 4000),
-            tail_text(&stderr, 4000)
+            told.join("\n").trim(),
         );
     }
     let mut result = json!({
@@ -306,7 +306,18 @@ fn batch_script(command: &str, cwd: &Path) -> Option<PathBuf> {
         .find(|script| script.is_file())
 }
 
-fn tail_text(text: &str, max_chars: usize) -> String {
+/// What a tool printed, without its colors.
+pub(crate) fn plain_text(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let mut plain = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let end = part.find(|letter: char| letter.is_ascii_alphabetic());
+        plain.push_str(end.map_or("", |end| &part[end + 1..]));
+    }
+    plain
+}
+
+pub(crate) fn tail_text(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     let count = trimmed.chars().count();
     if count <= max_chars {

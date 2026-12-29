@@ -319,12 +319,13 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
     let model = dom.root().children()[0];
     dom.insert(model, rbx_dom_weak::InstanceBuilder::new("PackageLink"));
     write_model_file(&linked, &dom);
-    let before = fs::read(fx.store("Workspace")).unwrap();
-    assert_eq!(
-        err(&[&linked.to_string_lossy()]),
-        "Models containing PackageLink instances cannot be imported; remove the link from the model first"
-    );
-    assert_eq!(fs::read(fx.store("Workspace")).unwrap(), before);
+    let imported = fx
+        .text(&["bim", "-f", &store, "--model", &linked.to_string_lossy()])
+        .ok();
+    let told = imported["warning"].as_str().unwrap();
+    assert!(told.starts_with("1 of its instances"), "{told}");
+    let is_link = |instance: &SettingsBytecodeInstance| instance.class_name == "PackageLink";
+    assert!(!fx.read_store("Workspace").instances.iter().any(is_link));
 }
 
 fn built(format: &str, output: &str) -> Value {

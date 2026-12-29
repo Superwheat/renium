@@ -43,7 +43,7 @@ use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
     path_extension_is, path_word, place_file_path, write_bytes_if_changed,
 };
-use crate::system::tools::child_command;
+use crate::system::tools::{child_command, plain_text, tail_text};
 
 mod build_watch;
 mod place_facts;
@@ -500,10 +500,16 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
         (None, Some(file)) => Some(config::rojo_project_named(&root, file)?),
         (None, None) => config::rojo_project_in(&root)?,
     };
+    // roblox-ts compiles for the Rojo project beside it, and not without one.
+    let starts_roblox_ts = args.with.contains(&InitFeature::RobloxTs)
+        && rojo_project.is_none()
+        && config::renium_project_file(&root)?.is_none();
+    let written_project = starts_roblox_ts.then(|| root.join("default.project.json"));
     let guided =
         root.join(PROJECT_INSTRUCTIONS_FILE).is_file() || args.guides.adds(an_agent_is_here());
     let source_root = match &rojo_project {
         Some(path) => config::convert_rojo_project(path)?.source_root,
+        None if starts_roblox_ts => PathBuf::from("src"),
         None => detect_init_source_root(&root)?,
     };
     let baseplate = args.with.contains(&InitFeature::Baseplate);
@@ -513,7 +519,15 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
             root.display()
         );
     }
-    let mut files = init_files(&root, &source_root, &args, rojo_project.as_deref())?;
+    let mut files = init_files(
+        &root,
+        &source_root,
+        &args,
+        rojo_project.as_deref().or(written_project.as_deref()),
+    )?;
+    if let Some(project) = written_project {
+        files.extend(roblox_ts_files(&root, project)?);
+    }
     if !guided {
         leave_guides_out(&mut files, &root);
     }
@@ -524,7 +538,8 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
     if holds_places {
         files.retain(|(path, _)| !path.ends_with(PROJECT_FILE_NAME));
     }
-    let creates_source = rojo_project.is_none() && !holds_places && !source_directory.exists();
+    let creates_source =
+        rojo_project.is_none() && !starts_roblox_ts && !holds_places && !source_directory.exists();
     let mut create = Vec::new();
     let mut update = Vec::new();
     let mut update_paths = Vec::new();
@@ -677,6 +692,14 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
     }
     if shows_in_git {
         git_filter::show_stores(&root);
+    }
+    if starts_roblox_ts {
+        // Where it fails, the check of the project below names the way on.
+        let compiled =
+            config::load_project(Some(&root), None).and_then(|loaded| compile_roblox_ts(&loaded));
+        if let Err(error) = compiled {
+            crate::log_global(2, format_args!("{error:#}"));
+        }
     }
     if baseplate {
         plan.create.push("instances/".to_string());
@@ -2607,13 +2630,20 @@ fn init_files(
     );
     let features = args.with.iter().copied().collect::<BTreeSet<_>>();
     if features.contains(&InitFeature::Git) {
-        files.push((root.join(".gitignore"), b"build/\nnode_modules/\n".to_vec()));
+        let mut ignored = "build/\nnode_modules/\n".to_string();
+        if features.contains(&InitFeature::RobloxTs) {
+            ignored.push_str("/out/\n/include/\n");
+        }
+        if features.contains(&InitFeature::Wally) {
+            ignored.push_str("/Packages/\n/ServerPackages/\n/DevPackages/\n");
+        }
+        files.push((root.join(".gitignore"), ignored.into()));
     }
     if features.contains(&InitFeature::Wally) {
         files.push((
             root.join("wally.toml"),
             format!(
-                "[package]\nname = \"local/{}\"\nversion = \"0.1.0\"\nrealm = \"shared\"\n\n[dependencies]\n",
+                "[package]\nname = \"local/{}\"\nversion = \"0.1.0\"\nregistry = \"https://github.com/UpliftGames/wally-index\"\nrealm = \"shared\"\n\n[place]\nshared-packages = \"game.ReplicatedStorage.Packages\"\nserver-packages = \"game.ServerStorage.ServerPackages\"\n\n[dependencies]\n",
                 safe_file_stem(name)
             )
             .into_bytes(),
@@ -2633,6 +2663,28 @@ fn init_files(
         ));
     }
     if features.contains(&InitFeature::RobloxTs) {
+        let tsconfig = json!({ "compilerOptions": {
+            "allowSyntheticDefaultImports": true,
+            "downlevelIteration": true,
+            "jsx": "react",
+            "jsxFactory": "React.createElement",
+            "jsxFragmentFactory": "React.Fragment",
+            "module": "commonjs",
+            "moduleResolution": "Node",
+            "noLib": true,
+            "resolveJsonModule": true,
+            "experimentalDecorators": true,
+            "forceConsistentCasingInFileNames": true,
+            "moduleDetection": "force",
+            "strict": true,
+            "target": "ESNext",
+            "typeRoots": ["node_modules/@rbxts"],
+            "rootDir": "src",
+            "outDir": "out",
+            "baseUrl": "src",
+            "incremental": true,
+            "tsBuildInfoFile": "out/tsconfig.tsbuildinfo"
+        } });
         files.push((
             root.join("package.json"),
             format!(
@@ -2643,8 +2695,58 @@ fn init_files(
         ));
         files.push((
             root.join("tsconfig.json"),
-            b"{\n  \"compilerOptions\": {\n    \"allowSyntheticDefaultImports\": true,\n    \"downlevelIteration\": true,\n    \"module\": \"commonjs\",\n    \"moduleResolution\": \"node\",\n    \"noLib\": true,\n    \"strict\": true,\n    \"target\": \"es6\",\n    \"typeRoots\": [\"node_modules/@rbxts\"]\n  }\n}\n".to_vec(),
+            (serde_json::to_string_pretty(&tsconfig)? + "\n").into_bytes(),
         ));
+    }
+    Ok(files)
+}
+
+/// The project of a new roblox-ts game, and a first script on each side where
+/// there is no source yet.
+fn roblox_ts_files(root: &Path, project: PathBuf) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    let tree = json!({
+        "name": name,
+        "globIgnorePaths": ["**/package.json", "**/tsconfig.json"],
+        "tree": {
+            "$className": "DataModel",
+            "ReplicatedStorage": {
+                "rbxts_include": {
+                    "$path": "include",
+                    "node_modules": {
+                        "$className": "Folder",
+                        "@rbxts": { "$path": "node_modules/@rbxts" }
+                    }
+                },
+                "TS": { "$path": "out/shared" }
+            },
+            "ServerScriptService": { "TS": { "$path": "out/server" } },
+            "StarterPlayer": { "StarterPlayerScripts": { "TS": { "$path": "out/client" } } }
+        }
+    });
+    let mut files = vec![(
+        project,
+        (serde_json::to_string_pretty(&tree)? + "\n").into_bytes(),
+    )];
+    if !root.join("src").exists() {
+        let hello = |side: &str| {
+            format!(
+                "import {{ makeHello }} from \"shared/module\";\n\nprint(makeHello(\"main.{side}.ts\"));\n"
+            )
+        };
+        let module =
+            "export function makeHello(name: string) {\n\treturn `Hello from ${name}!`;\n}\n";
+        files.extend([
+            (root.join("src/shared/module.ts"), module.into()),
+            (
+                root.join("src/server/main.server.ts"),
+                hello("server").into(),
+            ),
+            (
+                root.join("src/client/main.client.ts"),
+                hello("client").into(),
+            ),
+        ]);
     }
     Ok(files)
 }
@@ -3872,6 +3974,7 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
             dev_target_name: None,
             force: false,
             skip_install: false,
+            update: None,
             details: false,
             pretty: false,
         });
@@ -3904,15 +4007,19 @@ fn run_optional_toolchains(loaded: &LoadedProject, args: &BuildArgs) -> Result<(
         if !package.is_file() {
             bail!("--ts always requires {}", package.display());
         }
-        let (executable, command_args) = roblox_ts_command(loaded, false)?;
-        run_checked(
-            child_command(executable)
-                .args(command_args)
-                .current_dir(&loaded.root),
-            "roblox-ts build",
-        )?;
+        compile_roblox_ts(loaded)?;
     }
     Ok(())
+}
+
+fn compile_roblox_ts(loaded: &LoadedProject) -> Result<()> {
+    let (executable, command_args) = roblox_ts_command(loaded, false)?;
+    run_checked(
+        child_command(executable)
+            .args(command_args)
+            .current_dir(&loaded.root),
+        "roblox-ts build",
+    )
 }
 
 /// The files of a diagnostics bundle: a `.zip` path gets one archive, any
@@ -4513,16 +4620,14 @@ fn run_checked(command: &mut Command, label: &str) -> Result<()> {
         )
     })?;
     if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let told = [&output.stdout, &output.stderr].map(|bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            tail_text(plain_text(&text).trim(), 4000)
+        });
         bail!(
-            "{label} exited with {}. {}{}",
+            "{label} failed ({}):\n{}",
             output.status,
-            tool_install_action(if tool == "npm" { "node" } else { tool }),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
+            told.join("\n").trim()
         );
     }
     for bytes in [&output.stdout, &output.stderr] {

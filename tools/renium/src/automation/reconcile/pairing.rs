@@ -1212,7 +1212,13 @@ pub(crate) fn protect_package_links(
                 refuse(
                     &id,
                     names[1].path(editor, editor_index),
-                    format!("{shown} cannot create a PackageLink from project files"),
+                    super::staging::unmade_package_link(&crate::bytecode::target::place_text(
+                        editor,
+                        path,
+                        editor.instances[editor_index]
+                            .parent_index
+                            .unwrap_or_default(),
+                    )),
                 );
             }
             continue;

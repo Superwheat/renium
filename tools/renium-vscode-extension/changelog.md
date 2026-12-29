@@ -18,9 +18,19 @@
 - **A word added in many scripts** is told with the word beside it: `door -> door here: 7 times in 7 scripts`, not `, ->  here,`.
 - **Projects from other people.** When a project that is new on your computer maps, links, or caches a hidden or system folder, or all of `Documents`, Renium asks you to allow it once: `rbx cfg set trustedProjects PATH`. Folders beside the project, such as `"$path": "../shared"`, workflows, and projects you already had work as before.
 - **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
+- **Update Wally packages.** `rbx wally --update` takes the newest versions that `wally.toml` allows, and `rbx wally --update sleitnick/signal` those of one package. Wally's own `wally update` does not work in its current version.
+- **`rbx wally` names the packages.** The answer lists what was added, removed and updated (`evaera/promise 3.2.1 -> 4.0.0`), where it only gave counts before.
 
 ### Bug fixes
 
+- **Whole Wally packages.** `rbx wally` took only the scripts of a package. JSON and text modules, models, sounds, interfaces and the properties beside them were left out without a word, and a package that needs them failed in the game. Everything now arrives as Rojo builds it. Run `rbx wally` once to add what is missing.
+- **One Wally package no longer stops all others.** Packages with a model file under some names, or with tags in their project file, ended the import with an error.
+- **React in roblox-ts projects.** With npm and yarn, `rbx build` left out `ReactLua`, on which `@rbxts/react` stands, because its project file names a model.
+- **`rbx init --with roblox-ts` and `--with wally` make projects that work.** The first could not be compiled, and the `wally.toml` of the second lacked the registry that Wally asks for.
+- **Wally packages in VS Code.** `Sync Wally Packages` always put the packages into `ReplicatedStorage.Packages`, also where the project maps its `Packages` folder elsewhere or `rbx wally` had put them under another name. It now goes by the project and the last sync, unless you set a target in the settings.
+- **Errors of the TypeScript compiler are shown.** A failed compile always said "Install roblox-ts or add it to PATH". It now shows what the compiler said.
+- **Models with a linked Roblox package in them.** `rbx mip` and the import in VS Code refused such a model. It now comes in whole, without the link, and the answer says so.
+- **Another folder for the packages.** `rbx wally --target-name NAME` left the packages of the last run in the game as a second copy. They are now moved. Renium also tells when `[place]` in `wally.toml` names a folder where the packages are not.
 - **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.
 - **Slow stops.** Renium no longer blames a slow end of a test on the game's `BindToClose` when Studio itself or a loaded computer took the time.

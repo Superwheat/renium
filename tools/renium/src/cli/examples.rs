@@ -368,7 +368,10 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "bim",
         "Examples:\n  rbx bim ReplicatedStorage Models --model model.rbxm",
     ),
-    ("wally", "Examples:\n  rbx wally"),
+    (
+        "wally",
+        "Examples:\n  rbx wally\n  rbx wally --update\n  rbx wally --update sleitnick/signal",
+    ),
     ("lk", "Examples:\n  rbx lk\n  rbx lk --experience"),
     ("lkb", "Examples:\n  rbx lkb --link shared-module"),
     ("lks", "Examples:\n  rbx lks\n  rbx lks --experience"),

@@ -15,9 +15,10 @@ use globset::escape as escape_glob;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use walkdir::WalkDir;
 
 use crate::bytecode::fold_derived_property;
-use crate::editor::paths::infer_source_script;
+use crate::editor::paths::{build_editor_source_paths_by_index, infer_source_script};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::encode::{normalize_project_typed_value, saved_property};
@@ -38,7 +39,7 @@ use crate::system::listing::{Listing, held_once, is_folder, link_refusal, list_a
 use crate::system::text::few;
 
 use super::adapter_format::{
-    AdapterFormat, adapter_format, localization_csv_to_json, render_adapter,
+    AdapterFormat, adapter_format, format_of_file, localization_csv_to_json, render_adapter,
     validate_adapter_source,
 };
 use super::model_json::{contains_reference_value, stage_model_json};
@@ -48,8 +49,9 @@ use super::projection_references::{
     rojo_references,
 };
 use super::syncback::{
-    is_nested_project_path, projection_copy, projection_instance_path_parts, reverse_owners,
-    stabilize_reference_indices_with_paths, write_file_transaction,
+    extract_projection_subtree, is_nested_project_path, projection_copy,
+    projection_instance_path_parts, reverse_owners, stabilize_reference_indices_with_paths,
+    write_file_transaction,
 };
 use super::validation::{validate_nested_project, validate_project};
 use super::{
@@ -499,6 +501,79 @@ pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
     let whole = !has_some_services(&loaded.root);
     complete_outward_references(&services, (&copy.0, &copy.0), whole)?;
     Ok(ProjectionStage::of_copy(copy, services))
+}
+
+/// A folder read the way Rojo reads one that a project maps.
+pub(crate) struct FolderInstances {
+    pub(crate) instances: SettingsBytecode,
+    pub(crate) scripts: Vec<FolderScript>,
+    _copy: StageRoot,
+}
+
+pub(crate) struct FolderScript {
+    /// Where it belongs below the folder, under its name in Rojo.
+    pub(crate) place: PathBuf,
+    pub(crate) file: PathBuf,
+    pub(crate) class_name: &'static str,
+    pub(crate) leaf_name: Option<String>,
+    pub(crate) run_context: Option<&'static str>,
+}
+
+/// What `folder` holds as the instance `name` of `service`.
+pub(crate) fn read_folder(
+    project_root: &Path,
+    folder: &Path,
+    service: &str,
+    name: &str,
+) -> Result<FolderInstances> {
+    let path = project_root.join("default.project.json");
+    let tree = json!({ "tree": { service: { name: { "$path": folder } } } });
+    let mut project = super::convert_rojo_value(&path, &tree)?;
+    project.source_root = Path::new(".renium").join("no-services");
+    let loaded = LoadedProject::new(path, project_root.to_path_buf(), project);
+    let copy = projection_copy(&loaded)?;
+    let of_service = vec![(service.to_string(), HashSet::new())];
+    stage_services_over(&loaded, &copy.0, of_service, true)?;
+
+    let service_dir = copy.0.join(service);
+    let mut document = SettingsBytecode::read_file(&service_settings_path(&service_dir))?;
+    let source_paths = build_editor_source_paths_by_index(&document, service, &service_dir);
+    for (instance, path) in document.instances.iter_mut().zip(source_paths) {
+        if is_lua_source_class(&instance.class_name)
+            && let Some(Value::String(text)) = instance.properties.remove("Source")
+            && let Some(path) = path.filter(|path| !lent::stands(path))
+        {
+            fs::create_dir_all(path.parent().unwrap_or(&service_dir))?;
+            fs::write(path, text)?;
+        }
+    }
+    let root = find_document_target(&document, &[service.to_string(), name.to_string()])?;
+    let staged = service_dir.join(name);
+    let mut files = lent::below(&staged);
+    for entry in WalkDir::new(&staged) {
+        let entry = entry?;
+        if entry.file_type().is_file() && is_script_file(entry.path()) {
+            let place = entry.path().strip_prefix(&staged)?.to_path_buf();
+            files.push((entry.into_path(), place));
+        }
+    }
+    let scripts = files.into_iter().filter_map(|(file, place)| {
+        let naming = super::cached_script_naming(staged.join(&place).parent()?);
+        let (class_name, leaf_name, run_context) =
+            infer_source_script(place.file_name()?.to_str()?, &naming)?;
+        Some(FolderScript {
+            place,
+            file,
+            class_name,
+            leaf_name,
+            run_context,
+        })
+    });
+    Ok(FolderInstances {
+        instances: extract_projection_subtree(&document, root)?,
+        scripts: scripts.collect(),
+        _copy: copy,
+    })
 }
 
 /// Which services of the project have their instances in their own folder and
@@ -1558,6 +1633,8 @@ fn stage_tree_node(
             if is_nested_project_path(&source) {
                 let nested = load_nested_project(&source)?;
                 stage_nested_project_at_target(&nested, stage, target)?;
+            } else if let Some(rule) = rule_of_named_file(loaded, &source)? {
+                stage_ruled_file(loaded, stage, target, &source, rule, true)?;
             } else {
                 copy_file_to_target(loaded, &source, &target_path)?;
             }
@@ -2111,8 +2188,7 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         }
         document.instances[first].settings_id = settings_id;
     }
-    let source_paths =
-        crate::editor::paths::build_editor_source_paths_by_index(&document, service, &service_dir);
+    let source_paths = build_editor_source_paths_by_index(&document, service, &service_dir);
     let mut writes = Vec::with_capacity(outcome.source_by_settings_id.len() + 1);
     for (settings_id, bytes) in outcome.source_by_settings_id {
         let index = document
@@ -2562,7 +2638,7 @@ fn stage_nested_project_at_target(
     if !inserted {
         bail!("Nested project cycle includes {}", nested.path.display());
     }
-    let result = (|| {
+    let result = (|| -> Result<()> {
         validate_nested_project(nested)?;
         let source = nested.root.join(&nested.project.source_root);
         if nested.project.optional_root
@@ -2592,7 +2668,18 @@ fn stage_nested_project_at_target(
         } else {
             left_class.as_deref().unwrap_or(root_class)
         };
-        if source.is_file() {
+        if let Some(format) = format_of_file(&source).filter(|_| source.is_file()) {
+            note_stage(|record| {
+                record.transforms.push(ProjectionTransform {
+                    target: target.to_vec(),
+                    source: source.clone(),
+                    script_class_name: None,
+                    format: Some(format),
+                    is_named: true,
+                });
+            });
+            stage_adapter_format(nested, stage, target, &source, format)?;
+        } else if source.is_file() {
             copy_file_to_target(nested, &source, &target_fs_path(stage, target))?;
             refresh_stage_service_settings(&stage.join(&target[0]))?;
         } else {
@@ -2681,7 +2768,7 @@ fn stage_nested_project_at_target(
     NESTED_STAGE_STACK.with(|stack| {
         stack.borrow_mut().remove(&path);
     });
-    result
+    result.with_context(|| format!("Failed to read {}", nested.path.display()))
 }
 
 pub(super) fn find_document_target_optional(
@@ -2959,6 +3046,16 @@ pub(super) fn matching_sync_rule<'a>(
         }
     }
     Ok(None)
+}
+
+/// The rule by which a file that the tree names becomes an instance.
+pub(super) fn rule_of_named_file<'a>(
+    loaded: &'a LoadedProject,
+    file: &Path,
+) -> Result<Option<&'a SyncRule>> {
+    let relative = file.strip_prefix(&loaded.root).unwrap_or(file);
+    let rule = matching_sync_rule(loaded, relative, file)?;
+    Ok(rule.filter(|rule| makes_an_instance(rule)))
 }
 
 /// Whether the files of a rule become instances.
@@ -3791,8 +3888,7 @@ fn stage_sync_rule(
     target_file: &Path,
     rule: &SyncRule,
 ) -> Result<()> {
-    let middleware = normalize_sync_middleware(&rule.middleware);
-    if middleware == "ignore" {
+    if !makes_an_instance(rule) {
         return Ok(());
     }
     let mut target = stage_target(stage, target_file.parent().unwrap_or(stage))?;
@@ -3807,6 +3903,18 @@ fn stage_sync_rule(
             source.display()
         );
     }
+    stage_ruled_file(loaded, stage, &target, source, rule, false)
+}
+
+fn stage_ruled_file(
+    loaded: &LoadedProject,
+    stage: &Path,
+    target: &[String],
+    source: &Path,
+    rule: &SyncRule,
+    is_named: bool,
+) -> Result<()> {
+    let middleware = normalize_sync_middleware(&rule.middleware);
     let script_class_name = match middleware.as_str() {
         "modulescript" => Some("ModuleScript"),
         "serverscript" | "pluginscript" => Some("Script"),
@@ -3823,11 +3931,11 @@ fn stage_sync_rule(
             );
         }
         record.transforms.push(ProjectionTransform {
-            target: target.clone(),
+            target: target.to_vec(),
             source: source.to_path_buf(),
             script_class_name: script_class_name.map(Cow::Borrowed),
             format: AdapterFormat::parse(&middleware),
-            is_named: false,
+            is_named,
         });
         Ok(())
     })
@@ -3851,7 +3959,7 @@ fn stage_sync_rule(
             }
             update_stage_instance(
                 stage,
-                &target,
+                target,
                 class_name,
                 None,
                 &properties,
@@ -3862,7 +3970,7 @@ fn stage_sync_rule(
         format => stage_adapter_format(
             loaded,
             stage,
-            &target,
+            target,
             source,
             AdapterFormat::parse(format)
                 .with_context(|| format!("Unsupported sync middleware '{format}'"))?,

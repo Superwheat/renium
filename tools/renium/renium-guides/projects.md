@@ -37,6 +37,7 @@ rbx mip Workspace Lobby.Props --model car.rbxm --push
 
 - `imported` names what `mip` made; it is `NAME Copy` where the parent already had that name. `bem` and `bim` do the same.
 - A model leaves references to things outside it empty and lists them in `warning`.
+- What a model holds of a linked Roblox package comes in without the link, and `warning` says so.
 - An import does not overwrite another script file of the same name.
 - For many imports while Live Sync runs: `rbx lof`, the imports, `rbx ps -s SERVICE`, `rbx lon`.
 
@@ -53,8 +54,10 @@ An edit inside a linked package marks it Changed and keeps the link. Tell the us
 
 ## Wally and roblox-ts
 
-`rbx wally` installs the packages of `wally.toml` into `ReplicatedStorage.Packages`, `ServerStorage.ServerPackages` and `ReplicatedStorage.DevPackages`. `--realms shared` takes one realm, `--skip-install` imports a `Packages` folder that is filled already, `--force` installs again. Wally is downloaded when it is missing.
+`rbx wally` installs the packages of `wally.toml` into `ReplicatedStorage.Packages`, `ServerStorage.ServerPackages` and `ReplicatedStorage.DevPackages`. `--realms shared` takes one realm, `--skip-install` imports a `Packages` folder that is filled already, `--force` installs again. Wally is downloaded when it is missing. Everything Rojo would read of a package arrives: scripts, JSON and text modules, models and the properties beside them. The answer names the packages that came, changed their version or went.
 
-If such a folder holds instances Wally did not put there, `wally` refuses: name another with `--target-name WallyPackages` (`--server-target-name`, `--dev-target-name`, `--target-service`), which later runs keep. Where the project maps `Packages` itself, nothing is imported.
+`rbx wally --update` takes the newest versions that `wally.toml` allows, `--update sleitnick/signal` those of one package. For a version beyond that, change `wally.toml` and run `rbx wally`.
 
-roblox-ts needs `npm install` first, because `build` runs the project's own `rbxtsc`.
+If such a folder holds instances Wally did not put there, `wally` refuses: name another with `--target-name WallyPackages` (`--server-target-name`, `--dev-target-name`, `--target-service`), which later runs keep. The packages leave the place they had before. Packages of one realm find those of another by the paths under `[place]` in `wally.toml`, so a renamed folder is named there too, and `wally` says so where it matters. Where the project maps `Packages` itself, nothing is imported.
+
+`rbx init --with roblox-ts` sets up a roblox-ts project that compiles. An existing one needs its `npm install`, `pnpm install` or `yarn` first, because `build` runs the project's own `rbxtsc`.

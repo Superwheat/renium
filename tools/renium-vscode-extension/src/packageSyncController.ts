@@ -105,6 +105,10 @@ type CliSyncWallyPackagesResult = {
   removedTarget?: CliWallyRemovedTarget | null;
   removedTargets?: CliWallyRemovedTarget[];
   realms?: CliWallyRealmResult[];
+  added?: string[];
+  updated?: string[];
+  removed?: string[];
+  warning?: string;
 };
 
 type CliLinkApplyResult = {
@@ -339,26 +343,28 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
             runCfg.wallySync.wallyPath,
             "--packages-dir",
             runCfg.wallySync.packagesDir,
-            "--target-service",
-            runCfg.wallySync.targetService,
-            "--target-name",
-            runCfg.wallySync.targetName,
             "--server-packages-dir",
             runCfg.wallySync.serverPackagesDir,
-            "--server-target-service",
-            runCfg.wallySync.serverTargetService,
-            "--server-target-name",
-            runCfg.wallySync.serverTargetName,
             "--dev-packages-dir",
             runCfg.wallySync.devPackagesDir,
-            "--dev-target-service",
-            runCfg.wallySync.devTargetService,
-            "--dev-target-name",
-            runCfg.wallySync.devTargetName,
             "--realms",
             runCfg.wallySync.realms,
             "--details",
           ];
+          // A name nobody set leaves the place to the project and the last sync.
+          const wally = runCfg.wallySync;
+          for (const [flag, value] of [
+            ["--target-service", wally.targetService],
+            ["--target-name", wally.targetName],
+            ["--server-target-service", wally.serverTargetService],
+            ["--server-target-name", wally.serverTargetName],
+            ["--dev-target-service", wally.devTargetService],
+            ["--dev-target-name", wally.devTargetName],
+          ]) {
+            if (value) {
+              args.push(flag, value);
+            }
+          }
           if (!runCfg.wallySync.runInstall) {
             args.push("--skip-install");
           }
@@ -390,8 +396,14 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
             const importedCount = Array.isArray(importedIds) ? importedIds.length : 0;
             progress.report({ message: `Imported ${importedCount} package instance(s).` });
             this.host.output.appendLine(
-              `[renium] Wally packages: imported ${importedCount} instance(s) into ${parsed.service ?? runCfg.wallySync.targetService}.${parsed.targetName ?? runCfg.wallySync.targetName}`,
+              `[renium] Wally packages: imported ${importedCount} instance(s) into ${parsed.service}.${parsed.targetName}`,
             );
+            for (const kind of ["added", "updated", "removed", "warning"] as const) {
+              const told = parsed[kind];
+              if (told) {
+                this.host.output.appendLine(`[renium] Wally packages: ${kind} ${Array.isArray(told) ? told.join(", ") : told}`);
+              }
+            }
             return this.applyWallyPackagesToStudio(parsed, runCfg);
           });
         });
@@ -411,7 +423,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
     if (lower.includes("failed to launch wally") || lower.includes("could not find command wally") || lower.includes("program not found")) {
       return "Wally was not found. Install Wally or set renium.wallySync.wallyPath.";
     }
-    if (lower.includes("no wally manifest") || lower.includes("wally.toml")) {
+    if (lower.includes("no wally manifest")) {
       return "Check that wally.toml exists at renium.projectRoot.";
     }
     if (lower.includes("no renium bytecode settings file") || lower.includes("run full sync once")) {
@@ -504,7 +516,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
       summaryTarget = realms.map((realm) => `${realm.service}/${realm.targetName}`).join(", ");
     } else {
       collect(result.settingsFile, result.sourceWrites, result.removedTarget);
-      summaryTarget = `${result.service ?? cfg.wallySync.targetService}/${result.targetName ?? cfg.wallySync.targetName}`;
+      summaryTarget = `${result.service}/${result.targetName}`;
     }
 
     const extraChanged = (Array.isArray(result.changedPaths) ? result.changedPaths : [])

@@ -1802,8 +1802,15 @@ fn a_model_file_the_tree_names_goes_both_ways() {
             (
                 "default.project.json",
                 r#"{"name": "game", "tree": {"$className": "DataModel", "ReplicatedStorage": {
-                    "One": {"$path": "one.rbxmx"}, "Two": {"$path": "two.rbxmx"}}}}"#,
+                    "One": {"$path": "one.rbxmx"}, "Two": {"$path": "two.rbxmx"},
+                    "npm": {"$path": "npm"}}}}"#,
             ),
+            // A package whose project is a model file, as React of roblox-ts.
+            (
+                "npm/vendor/default.project.json",
+                r#"{"name": "Three", "tree": {"$path": "lib.rbxmx"}}"#,
+            ),
+            ("npm/vendor/lib.rbxmx", &model(&one)),
             ("one.rbxmx", &model(&one)),
             ("two.rbxmx", &model(&two)),
         ],
@@ -1821,10 +1828,14 @@ fn a_model_file_the_tree_names_goes_both_ways() {
     assert_eq!(read("two.rbxmx"), model(&two));
 
     let built = fs::read_to_string(&place).unwrap();
-    assert_eq!(built.matches(">Twin<").count(), 4, "{built}");
+    assert_eq!(built.matches(">Twin<").count(), 6, "{built}");
+    assert_eq!(built.matches(">Three<").count(), 1, "{built}");
     fs::write(&place, built.replace(">Beside<", ">Renamed<")).unwrap();
     pull();
     assert_eq!(read("one.rbxmx"), model(&one));
+    assert_eq!(read("npm/vendor/lib.rbxmx"), model(&one));
+    let files = fs::read_dir(fx.path("npm/vendor")).unwrap();
+    assert_eq!(files.count(), 2);
     let two = read("two.rbxmx");
     assert!(
         two.contains(">Renamed<") && two.contains(">Inside<") && !two.contains(">Two<"),
@@ -1832,7 +1843,7 @@ fn a_model_file_the_tree_names_goes_both_ways() {
     );
     fx.json(&["bep", "-r", &root, "-o", &place]).ok();
     let again = fs::read_to_string(&place).unwrap();
-    assert_eq!(again.matches("<Ref name=\"Value\">").count(), 7, "{again}");
+    assert_eq!(again.matches("<Ref name=\"Value\">").count(), 10, "{again}");
 }
 
 #[test]
