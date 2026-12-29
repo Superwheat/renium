@@ -1769,7 +1769,16 @@ impl ExportProjectStage {
         {
             lost.clear();
         }
-        let mut merges = !conflicts.is_empty() || !lost.is_empty();
+        // Beside a store that stays, Studio's text is no file of its own where
+        // the script goes by the other form of it.
+        let edits_other_form = || {
+            let forms = scripts_in_another_form(current.keys(), current, staged, &naming);
+            kept.iter().any(|path| is_store_path(path))
+                && forms.iter().any(|(local, studio)| {
+                    publish_digest(current.get(local)) != publish_digest(staged.get(studio))
+                })
+        };
+        let mut merges = !conflicts.is_empty() || !lost.is_empty() || edits_other_form();
         let mut moved = Vec::new();
         if !merges {
             moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
@@ -2465,8 +2474,8 @@ fn instance_key(folder: &Path, name: &str) -> (String, String) {
     (folder.to_string_lossy().to_lowercase(), name.to_lowercase())
 }
 
-fn scripts_in_another_form(
-    unsynced: &[PathBuf],
+fn scripts_in_another_form<'a>(
+    unsynced: impl IntoIterator<Item = &'a PathBuf>,
     current: &PathMap<PublishEntryState>,
     staged: &PathMap<PublishEntryState>,
     naming: &config::ProjectScriptNaming,
@@ -2478,8 +2487,10 @@ fn scripts_in_another_form(
         })
         .filter_map(|(path, _)| Some((script_instance(path, naming)?, path)))
         .collect::<HashMap<_, _>>();
-    unsynced
-        .iter()
+    if studio_scripts.is_empty() {
+        return Vec::new();
+    }
+    (unsynced.into_iter())
         .filter(|path| !staged.contains_key(*path))
         .filter_map(|path| {
             let studio = studio_scripts.get(&script_instance(path, naming)?)?;

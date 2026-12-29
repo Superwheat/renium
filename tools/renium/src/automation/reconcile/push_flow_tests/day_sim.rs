@@ -3865,6 +3865,46 @@ fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_
     Ok(())
 }
 
+/// Git goes back to where a script held an instance, and a push sends its text
+/// while the store is away.
+#[test]
+fn a_pull_takes_a_studio_edit_of_a_script_whose_file_has_its_other_form() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("kit", "Kit", "StringValue", "tool"),
+        ],
+    )?;
+    let [store, scripts] = day.scopes["ReplicatedStorage"].clone();
+    let store = day.root.join(store);
+    let folder = day.root.join(scripts).join("Box");
+    let (before, file) = (fs::read(&store)?, folder.join("Tool/init.luau"));
+    let text = fs::read(&file)?;
+    let edit = |day: &Day, text: &str| {
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("tool").unwrap().source = Some(text.into());
+    };
+    day.studio.borrow_mut().nodes.remove("kit");
+    edit(&day, "return 'between'\n");
+    day.run("pl")?;
+    fs::remove_file(folder.join("Tool.luau"))?;
+    crate::system::files::atomic_write_file(&file, &text)?;
+    fs::remove_file(&store)?;
+    day.run("ps -s ReplicatedStorage")?;
+    fs::write(&store, &before)?;
+    day.run("pl")?;
+    edit(&day, "return 'studio'\n");
+    let answer = day.run("pl")?;
+    let texts = (day.scripts()?.iter())
+        .map(|path| Ok(fs::read_to_string(day.root.join(path))?))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(texts, ["return 'studio'\n"], "{answer}");
+    Ok(())
+}
+
 /// As Git has it that goes back to where a script was new, without a sync yet.
 #[test]
 fn an_older_script_that_studio_renamed_since_stays_in_the_files() -> Result<()> {
@@ -5472,9 +5512,9 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 10] = [
+    const FAILED: [u64; 11] = [
         8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153,
-        8900000282, 8900000303, 8900000914,
+        8900000087, 8900000282, 8900000303, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

@@ -18,6 +18,7 @@
 - **References to a renamed script.** When both sides had renamed a script, the files then deleted it, and you decided for Studio, the script stayed but references to it were cleared. They stay now.
 - **Syncs that stopped with `Settings bytecode must contain exactly one root`.** This happened after the files moved something into an instance that was then removed in Studio, and it came back with every sync.
 - **`rbx ps -s SERVICE` and references.** When the files had renamed or moved something in a service the push did not send, references to it from the sent service were cleared in Studio. They now keep leading to it.
+- **Scripts that change between `Name.luau` and `Name/init.luau`.** A script's file moves into a folder when something stands below it. When Git switched to a commit with the other form, `rbx pl` could delete the older script file, or leave out an edit made in Studio without naming it, and the next push replaced that edit.
 
 ## 0.7.9 - 2026-12-29
 
