@@ -8974,8 +8974,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				and session.nativeServiceImport == nil
 				and #session.placements.order == 0
 				and next(session.nativeRootWrites or {}) == nil
-			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx,
-				BridgeParallel.newWorkBudget(0.1, nil, BridgeEditorSync._undoHistory.withUnpaused))
+			local budget = BridgeParallel.newRequestBudget(BridgeEditorSync._undoHistory.withUnpaused)
+			local function noteWait(started: number)
+				BridgeConnection.profileStep("native commit: scheduler yield", started)
+			end
+			withSuppressed(suppressUndo, ReferenceOverlay.commitNative, session.nativeUndo, ctx, function()
+				budget(noteWait)
+			end)
 			assertCommitActive()
 			-- Live native insertion already bound every validated identity in
 			-- complete. Commit reparents staged imports; live insertion's objects
@@ -11134,6 +11139,15 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					payloadVerifiedServices[#payloadVerifiedServices + 1] = group.serviceName
 				end
 				local groupRoots = groupPayloadRoot:GetChildren()
+				if #groupRoots < group.count then
+					local missing = {}
+					for index, descriptor in group.rootPaths do
+						if groupPayloadRoot:FindFirstChild(`__ReniumImportRoot_{index}`) == nil then
+							missing[#missing + 1] = table.concat(descriptor.pathSegments, ".")
+						end
+					end
+					error(`Studio cannot create {table.concat(missing, ", ", 1, math.min(#missing, 3))}{if #missing > 3 then ` and {#missing - 3} more` else ""}: it does not know the class`)
+				end
 				if #groupRoots ~= group.count then
 					error("Native import payload group has the wrong root count")
 				end

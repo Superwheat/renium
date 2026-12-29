@@ -192,7 +192,11 @@ fn run_on_clients(
     let stops = request["action"] == "stop";
     let switches = stops || request["action"] == "set";
     let session = |current: Value| {
-        let request = compact_json(json!({ "action": "session", "current": current }));
+        let request = compact_json(json!({
+            "action": "session",
+            "current": current,
+            "launchNonce": clients.first().map(|client| &client["launchNonce"]),
+        }));
         call(bridge, BridgeTarget::Edit, edit, request)
     };
     if switches {
@@ -760,7 +764,10 @@ pub(super) mod tests {
         assert_eq!(calls.len(), 3);
         assert_eq!(
             calls[0],
-            ("edit".to_string(), json!({ "action": "session" }))
+            (
+                "edit".to_string(),
+                json!({ "action": "session", "launchNonce": "launch-edit" })
+            )
         );
         assert_eq!(calls[1].0, "ann");
         assert_eq!(calls[1].1["device"], "iPhone 16 Pro");

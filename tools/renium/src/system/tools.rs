@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::files::{atomic_write_file, sha256_hex};
 
 const MOST_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const ONLY_REPOSITORIES: [&str; 2] = ["-c", "safe.bareRepository=explicit"];
 
 pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     // A program keeps the choice of the process that starts it.
@@ -23,6 +24,14 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         command.creation_flags(0x0800_0000);
         command
     };
+    command
+}
+
+/// Git, which takes no folder for a repository that only looks like one: the
+/// files of another repository can hold such a folder, with commands in its config.
+pub(crate) fn git_command(git: &str) -> Command {
+    let mut command = hidden_command(git);
+    command.args(ONLY_REPOSITORIES);
     command
 }
 
@@ -161,7 +170,8 @@ pub(crate) fn run_git_checked(git_path: &str, args: &[String], cwd: &Path) -> Re
 }
 
 pub(crate) fn run_git_bytes(git_path: &str, args: &[String], cwd: &Path) -> Result<Vec<u8>> {
-    let (_, output) = run_external_tool_output(git_path, args, cwd)
+    let told = ONLY_REPOSITORIES.map(str::to_string);
+    let (_, output) = run_external_tool_output(git_path, &[&told, args].concat(), cwd)
         .with_context(|| format!("Failed to launch git using command {git_path:?}"))?;
     if !output.status.success() {
         bail!(
@@ -273,39 +283,27 @@ fn run_external_tool_candidate(command: &str, args: &[String], cwd: &Path) -> io
     {
         let lower = command.to_ascii_lowercase();
         if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            if !batch_script_exists(command, cwd) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Could not find {command}"),
-                ));
-            }
-            return hidden_command("cmd")
-                .arg("/C")
-                .arg(command)
-                .args(args)
-                .current_dir(cwd)
-                .output();
+            let script = batch_script(command, cwd).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("Could not find {command}"))
+            })?;
+            return hidden_command(script).args(args).current_dir(cwd).output();
         }
     }
     hidden_command(command).args(args).current_dir(cwd).output()
 }
 
-/// Whether cmd would find the script: a path as given (relative to `cwd`),
-/// or a bare name on PATH, and in `cwd` unless
-/// `NoDefaultCurrentDirectoryInExePath` is set. `cmd /C` itself always
-/// starts, so a missing script would otherwise surface as a failed run.
+/// Where the script is: a path as given (relative to `cwd`), or a bare name on
+/// PATH. One that only lies in `cwd` came with the project.
 #[cfg(windows)]
-fn batch_script_exists(command: &str, cwd: &Path) -> bool {
+fn batch_script(command: &str, cwd: &Path) -> Option<PathBuf> {
     if command.contains(['/', '\\', ':']) {
-        return cwd.join(command).is_file();
+        return Some(cwd.join(command)).filter(|script| script.is_file());
     }
-    let search_cwd = std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    search_cwd
-        .then(|| cwd.to_path_buf())
-        .into_iter()
-        .chain(std::env::split_paths(&path))
-        .any(|directory| directory.join(command).is_file())
+    std::env::split_paths(&path)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(command))
+        .find(|script| script.is_file())
 }
 
 fn tail_text(text: &str, max_chars: usize) -> String {
@@ -372,6 +370,27 @@ mod tests {
         assert!(
             error.starts_with("127.0.0.1 cannot be reached: ") && !error.contains(nowhere),
             "{error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_script_in_the_project_is_no_tool() {
+        let folder = crate::tests::support::temp_dir("tool-in-project");
+        fs::write(
+            folder.join("renium-no-tool.cmd"),
+            "@echo off\r\necho ran %1",
+        )
+        .unwrap();
+        let run = |tool: &str| run_external_tool_output(tool, &["a b".to_string()], &folder);
+        assert_eq!(
+            run("renium-no-tool").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let (_, output) = run(folder.join("renium-no-tool.cmd").to_str().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "ran \"a b\""
         );
     }
 }

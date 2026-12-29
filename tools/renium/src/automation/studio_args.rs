@@ -179,7 +179,7 @@ pub(super) fn luau(root: &Path, parameters: &Value) -> Result<ExecuteLuauArgs> {
             collect: string(object, "collect"),
             stop: boolean(object, "stop")?,
             lifetime: run_limit(number(object, "lifetime", 600.0)?)?,
-            keep_alive: boolean(object, "keepAlive")?,
+            keep_alive: optional_number(object, "keepAliveSeconds")?,
         },
     })
 }

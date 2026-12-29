@@ -302,7 +302,7 @@ impl UploadRoute<'_> {
     fn metadata(&self, id: &str) -> Result<Value, Failure> {
         match self {
             Self::OpenCloud(auth) => checked_response(
-                auth.apply(agent().get(&format!("{API_ROOT}/assets/v1/assets/{id}")))
+                auth.request("GET", &format!("{API_ROOT}/assets/v1/assets/{id}"))
                     .call(),
                 auth,
                 "iu --verify",

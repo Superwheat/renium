@@ -319,7 +319,7 @@ pub(crate) fn search(
                 url.query_pairs_mut().append_pair("filter", &filter);
             }
             let body = checked_response(
-                auth.apply(agent().get(url.as_str())).call(),
+                auth.request("GET", url.as_str()).call(),
                 &auth,
                 "asset-search",
             )?;
@@ -510,7 +510,7 @@ fn operation_path(body: &Value) -> Option<&str> {
 
 /// Reads an address of Open Cloud's for an upload.
 fn read_with(auth: &CloudAuth, url: &str) -> Result<Value, Failure> {
-    let read = || auth.apply(agent().get(url)).call().map_err(Box::new);
+    let read = || auth.request("GET", url).call().map_err(Box::new);
     let answer = super::transport::patiently(true, read);
     checked_response(answer.map_err(|error| *error), auth, "image-upload")
 }
@@ -577,7 +577,7 @@ impl<'a> UploadRoute<'a> {
         match self {
             Self::OpenCloud(auth) => {
                 let created = super::transport::patiently(false, || {
-                    auth.apply(agent().post(&format!("{API_ROOT}/assets/v1/assets")))
+                    auth.request("POST", &format!("{API_ROOT}/assets/v1/assets"))
                         .set("Content-Type", &content_type)
                         .send_bytes(body)
                         .map_err(Box::new)

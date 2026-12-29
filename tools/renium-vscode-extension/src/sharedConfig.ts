@@ -35,7 +35,7 @@ const NUMBER_CONFIG_KEYS = new Set([
   "bridgeWaitSeconds", "progressHeartbeatSeconds",
   "gitSync.timeoutSeconds",
 ]);
-const STRING_ARRAY_CONFIG_KEYS = new Set(["services", "gitSync.stagePaths"]);
+const STRING_ARRAY_CONFIG_KEYS = new Set(["services", "gitSync.stagePaths", "trustedProjects"]);
 const ENUM_CONFIG_KEYS = new Map<string, readonly string[]>([
   ["studioAudioMode", ["off", "auto", "mute"]],
   ["studioFpsMode", ["default", "unlock"]],
@@ -54,7 +54,9 @@ const ENUM_CONFIG_KEYS = new Map<string, readonly string[]>([
   ["gitSync.stageMode", ["tracked", "configuredPaths"]],
   ["gitSync.outputBehavior", ["onStart", "onError", "silent"]],
 ]);
-const USER_CONFIG_KEYS = ["studioAudioMode", "studioFpsMode", "studioProgram", "studioHeadlessProgram"];
+const USER_CONFIG_KEYS = ["studioAudioMode", "studioFpsMode", "studioProgram", "studioHeadlessProgram", "trustedProjects"];
+/** Programs that are started, which files of a project do not choose. */
+const PROGRAM_CONFIG_KEYS = [["cliPath"], ["gitSync", "gitPath"], ["wallySync", "wallyPath"], ["link", "gitPath"]];
 const CONFIG_GROUP_KEYS = new Set(["gitSync", "wallySync", "liveSync", "link"]);
 
 function fileContentFingerprint(filePath: string): string {
@@ -700,10 +702,16 @@ export function userStudioFpsMode(): string | undefined {
   return value;
 }
 
-function refuseUserKeys(config: SharedConfig): void {
+function keepProjectKeys(config: SharedConfig): void {
   for (const key of USER_CONFIG_KEYS) {
     if (config[key] !== undefined) {
       throw new Error(`${key} is global; set it in User settings, not the project`);
+    }
+  }
+  for (const [group, key] of PROGRAM_CONFIG_KEYS) {
+    const holder = key ? config[group] : config;
+    if (holder && typeof holder === "object") {
+      delete (holder as SharedConfig)[key ?? group];
     }
   }
 }
@@ -732,13 +740,13 @@ export function loadSharedConfig(workspaceRoot: string, projectRoot: string): Sh
   const merged: SharedConfig = { schemaVersion: 1 };
   for (const filePath of files.slice(0, -1)) {
     const config = readObject(filePath);
-    if (filePath !== files[0]) { refuseUserKeys(config); }
+    if (filePath !== files[0]) { keepProjectKeys(config); }
     merge(merged, config);
   }
   const project = readObject(files[files.length - 1]);
   const settings = project.settings;
   if (settings && typeof settings === "object" && !Array.isArray(settings)) {
-    refuseUserKeys(settings as SharedConfig);
+    keepProjectKeys(settings as SharedConfig);
     merge(merged, settings as SharedConfig);
   }
   validateSharedConfig(merged);

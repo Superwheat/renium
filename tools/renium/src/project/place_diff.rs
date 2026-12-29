@@ -320,6 +320,8 @@ use crate::system::text::normalized_source_bytes;
 
 #[path = "place_diff_alike.rs"]
 mod alike;
+#[path = "place_diff_moves.rs"]
+mod moves;
 #[cfg(test)]
 #[path = "place_diff_tests.rs"]
 mod tests;
@@ -3106,6 +3108,7 @@ fn report(
     let database = rbx_reflection_database::get()?;
     let mut not_captured = BTreeMap::new();
     let started = Instant::now();
+    moves::pair_moved(&before, &mut after);
     pair_moved_scripts(&before, &mut after);
     let rows = || before.instances.iter().chain(&after.instances);
     let [before_selected, after_selected] = &asked.selected;

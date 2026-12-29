@@ -17,9 +17,9 @@ import time
 import urllib.request
 from pathlib import Path
 
-from run import FIXTURES, Context, Scenario
+from run import FIXTURES, STATE, Context, Scenario, ScenarioSkip
 
-RELAY = Path(__file__).resolve().parents[3] / "renium-relay"
+RELAY = Path(os.environ.get("RENIUM_SCENARIO_RELAY", Path(__file__).resolve().parents[3] / "renium-relay"))
 MAIN = "src/ServerScriptService/Main.server.luau"
 UTIL = "src/ReplicatedStorage/Shared/Util.luau"
 
@@ -43,6 +43,8 @@ def _scaffold(ctx: Context, name: str = "demo"):
 
 
 def _build(ctx: Context, folder):
+    if not shutil.which("cargo"):
+        raise ScenarioSkip("building a plugin needs cargo, which is not here")
     completed = subprocess.run(["cargo", "build", "--release", "-j", "4"], cwd=folder, capture_output=True, text=True, timeout=600)
     ctx.expect(completed.returncode == 0, f"plugin build failed: {completed.stderr[-400:]}")
 
@@ -319,7 +321,7 @@ def plugin_protocol_and_limits(ctx: Context):
     whole process tree stopped; malformed responses are reported."""
     _p1(ctx)
     state = ctx.root / "plugin-home" / "state" / "demo"
-    for args, needle in ((("sleep", "--seconds", "abc"), "invalid value 'abc'"), (("hello", "--nope"), "unexpected argument '--nope'"), ((), "requires a subcommand"), (("--project", "X", "hello"), "unexpected argument '--project'")):
+    for args, needle in ((("sleep", "--seconds", "abc"), "takes a whole number, not abc"), (("hello", "--nope"), "`demo hello` has no --nope"), ((), "requires a subcommand"), (("--project", "X", "hello"), "`demo hello` has no --project")):
         refused = ctx.rbx("demo", *args, ok=False, timeout=60)
         ctx.expect(refused.code != 0 and needle in refused.error, f"demo {' '.join(args)}: exit {refused.code} {refused.error[:200]}")
     ctx.expect(not state.exists(), "argument errors never launched the plugin")
@@ -533,7 +535,7 @@ def collab_local_host_and_guest(ctx: Context):
         ctx.expect(joined.get("role") == "guest" and joined.get("connected") is True, f"guest: {joined.json}")
         ctx.expect(_project_files(guest) == _project_files(ctx.root), "guest files equal the host's")
         state = {p.name for p in (guest / ".renium").iterdir()}
-        ctx.expect("collab.json" in state and state <= {".gitignore", "collab.json", "map-cache.json", "project-access.lock"}, f"guest .renium: {sorted(state)}")
+        ctx.expect("collab.json" in state and state <= {".gitignore", "collab.json", "editor-history", "map-cache.json", "project-access.lock"}, f"guest .renium: {sorted(state)}")
         users = lambda root: sorted(p.get("user") for p in _collab(ctx, root, "status").get("participants") or [])
         _until(ctx, lambda: users(ctx.root) == ["guest", "host"] and users(guest) == ["guest", "host"], 30, lambda: f"participants: host {users(ctx.root)} guest {users(guest)}")
         printed = _collab(ctx, ctx.root, "invite", json_mode=False)
@@ -594,28 +596,32 @@ def collab_edits_travel(ctx: Context):
 
 def collab_relay_preferences(ctx: Context):
     """PLUG-050: relay set/show/clear validate and store the preference (kept inside the scratch copy
-    through LOCALAPPDATA); start --relay without one configured is refused."""
+    through the variable its folder follows); start --relay without one configured is refused."""
     _home(ctx)
     real = _collab(ctx, ctx.root, "relay", "show")
     appdata = ctx.root / "appdata"
-    (appdata / "Renium").mkdir(parents=True)
+    variable = "LOCALAPPDATA" if os.name == "nt" else "HOME" if sys.platform == "darwin" else "XDG_STATE_HOME"
+    state = appdata / (STATE.relative_to(Path.home()) if variable == "HOME" else STATE.name)
+    state.mkdir(parents=True)
     for name in ("update-check.json", "update-refresh.pending"):
-        source = Path(os.environ.get("LOCALAPPDATA", "")) / "Renium" / name
-        if source.is_file():
-            shutil.copy2(source, appdata / "Renium" / name)
-    saved = os.environ.get("LOCALAPPDATA")
-    os.environ["LOCALAPPDATA"] = str(appdata)
+        if (STATE / name).is_file():
+            shutil.copy2(STATE / name, state / name)
+    saved = os.environ.get(variable)
+    os.environ[variable] = str(appdata)
     try:
         ctx.expect(_collab(ctx, ctx.root, "relay", "show").get("relay") is None, "no relay at first")
         bad = _collab(ctx, ctx.root, "relay", "set", "ftp://x", ok=False)
         ctx.expect_in("Relay URLs start with https://", bad.error, "bad scheme")
         ctx.expect(_collab(ctx, ctx.root, "relay", "set", "http://127.0.0.1:8787/").get("relay") == "http://127.0.0.1:8787", "set trims the slash")
         ctx.expect(_collab(ctx, ctx.root, "relay", "show").get("relay") == "http://127.0.0.1:8787", "show")
-        ctx.expect((appdata / "Renium" / "collab.json").is_file(), "preference stored in the redirected data folder")
+        ctx.expect((state / "collab.json").is_file(), "preference stored in the redirected data folder")
         ctx.expect(_collab(ctx, ctx.root, "relay", "clear").get("relay") is None, "clear")
         ctx.expect(_collab(ctx, ctx.root, "relay", "show").get("relay") is None, "cleared")
     finally:
-        os.environ["LOCALAPPDATA"] = saved or ""
+        if saved is None:
+            del os.environ[variable]
+        else:
+            os.environ[variable] = saved
     if real.get("relay") is None:
         try:
             refused = _collab(ctx, ctx.root, "start", "--relay", "-r", str(ctx.root), ok=False)
@@ -632,6 +638,8 @@ def _free_port() -> int:
 
 
 def _start_relay(ctx: Context):
+    if not shutil.which("node") or not (RELAY / "node_modules" / "wrangler").is_dir():
+        raise ScenarioSkip("the relay needs Node and its packages (npm ci in tools/renium-relay)")
     """C2: the relay Worker under wrangler dev, from a copy inside the scratch copy (its runtime packages
     copied, wrangler run from the repository's node_modules)."""
     relay = ctx.root / "relay"
@@ -807,7 +815,7 @@ SCENARIOS = [
     Scenario("PLUG-040", "collab local host and guest", "small", collab_local_host_and_guest, needs_studio=False),
     Scenario("PLUG-043", "collab join overwrites", "small", collab_join_overwrites, needs_studio=False),
     Scenario("PLUG-045", "collab edits travel", "small", collab_edits_travel, needs_studio=False),
-    Scenario("PLUG-050", "collab relay preferences", "small", collab_relay_preferences, needs_studio=False, platforms=("nt",)),
+    Scenario("PLUG-050", "collab relay preferences", "small", collab_relay_preferences, needs_studio=False),
     Scenario("PLUG-051", "collab local relay", "small", collab_local_relay, needs_studio=False),
     Scenario("PLUG-054", "collab shares link files", "small", collab_shares_link_files, needs_studio=False),
     Scenario("PLUG-055", "collab restore after a remote edit", "small", collab_restore_after_remote_edit, needs_studio=False),

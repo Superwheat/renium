@@ -41,7 +41,7 @@ use crate::studio::renium::{self, Kind};
 use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
-    path_extension_is, path_word, place_file_path, write_bytes_if_changed,
+    path_extension_is, path_word, place_file_path, unless_gone, write_bytes_if_changed,
 };
 use crate::system::tools::child_command;
 
@@ -2726,7 +2726,7 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
                 && path.extension().and_then(OsStr::to_str) == Some("md")
                 && !expected.contains(&path)
             {
-                fs::remove_file(path)?;
+                unless_gone(fs::remove_file(path))?;
             }
         }
     }

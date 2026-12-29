@@ -2091,10 +2091,10 @@ pub(super) struct LuauRunnerArgs {
         help = "Seconds a detached runner stays alive, up to 3600"
     )]
     pub(super) lifetime: f64,
-    /// Set for a run the user issued: during Play its connections and
-    /// scheduled threads stay alive for a while after the chunk returns.
+    /// Set for a run the user issued: how many seconds its connections and
+    /// scheduled threads stay alive during Play after the chunk returns.
     #[arg(skip)]
-    pub(super) keep_alive: bool,
+    pub(super) keep_alive: Option<f64>,
 }
 
 #[derive(Parser)]

@@ -77,6 +77,15 @@ test("shared config accepts a global setting in user config and rejects it in pr
     assert.equal(sharedConfigValue(config, "studioFpsMode"), "unlock");
     fs.writeFileSync(
       path.join(projectRoot, "renium.project.jsonc"),
+      '{"settings":{"cliPath":"tool.exe","gitSync":{"gitPath":"git.exe","remote":"own"}}}\n',
+      "utf8",
+    );
+    const withPrograms = loadSharedConfig(projectRoot, projectRoot);
+    assert.equal(sharedConfigValue(withPrograms, "cliPath"), undefined);
+    assert.equal(sharedConfigValue(withPrograms, "gitSync.gitPath"), undefined);
+    assert.equal(sharedConfigValue(withPrograms, "gitSync.remote"), "own");
+    fs.writeFileSync(
+      path.join(projectRoot, "renium.project.jsonc"),
       '{"settings":{"studioFpsMode":"unlock"}}\n',
       "utf8",
     );

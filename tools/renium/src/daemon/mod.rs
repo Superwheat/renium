@@ -184,6 +184,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     )?;
     let record = |pid| write_daemon_record(pid, &name, &bridge_host, args.control_port, &ports);
     record(std::process::id())?;
+    crate::project::config::note_since();
     drop(turn);
 
     println!(
@@ -1149,6 +1150,57 @@ pub(crate) fn is_suspended(pid: u32) -> bool {
 #[cfg(windows)]
 pub(crate) const fn is_suspended(_pid: u32) -> bool {
     false
+}
+
+/// How long the processors have worked for a process so far.
+pub(crate) fn worked(pid: u32) -> Option<Duration> {
+    #[cfg(windows)]
+    // SAFETY: the handle is checked and closed, and every time is writable.
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let [creation, exit, kernel, user] = &mut times;
+        let told = GetProcessTimes(handle, creation, exit, kernel, user) != 0;
+        CloseHandle(handle);
+        let length =
+            |time: &FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+        told.then(|| Duration::from_nanos((length(&times[2]) + length(&times[3])) * 100))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, told) = stat.rsplit_once(')')?;
+        let ticks = told.split_whitespace().skip(11).take(2);
+        let ticks = ticks.map_while(|ticks| ticks.parse::<u64>().ok()).sum();
+        // SAFETY: it only reads a constant of the system.
+        let a_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        Some(Duration::from_secs(ticks) / u32::try_from(a_second).ok()?.max(1))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the structure is plain numbers, of the version that is asked for.
+        let usage = unsafe {
+            let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
+            let pid = libc::c_int::try_from(pid).ok()?;
+            let out = (&raw mut usage).cast();
+            (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, out) == 0).then_some(usage)?
+        };
+        // Apple's processors count in steps of 125/3 ns, those of Intel in ns.
+        let steps = usage.ri_user_time + usage.ri_system_time;
+        let apple = cfg!(target_arch = "aarch64");
+        Some(Duration::from_nanos(if apple {
+            steps * 125 / 3
+        } else {
+            steps
+        }))
+    }
 }
 
 /// What macOS knows of a process of this user that has not ended.

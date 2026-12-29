@@ -53,16 +53,17 @@ def _wait_file(ctx: Context, relative: str, needle: str, seconds: int = 60):
 
 BAD_CLASS = "NoSuchStudioClass"
 BAD = "Props.Bad"
+BAD_MODEL = f'<roblox version="4"><Item class="{BAD_CLASS}" referent="A"><Properties><string name="Name">Bad</string></Properties></Item></roblox>'
 
 
 def _blocked_push(ctx: Context):
-    """H4: a stored instance of a class Studio does not have makes the push of that store fail for good.
-    ba takes a class name its reflection database does not know, because the database can lag behind
-    Studio (a non-creatable class such as Player is refused at ba since D11, an unknown enum item at bs),
-    and the plugin refuses an upsert whose class Instance.new cannot create before it applies anything.
+    """H4: a stored instance of a class Studio does not have makes the push of that store fail for good:
+    the plugin refuses an upsert whose class Instance.new cannot create before it applies anything. `ba`
+    refuses such a class itself, but a model file can bring one, as one saved by a newer Studio does.
     The instance sits under Props: a new instance directly under the service root would travel as a
     binary import instead of an upsert."""
-    ctx.rbx("ba", "Workspace", "-n", "Bad", "-c", BAD_CLASS, "-I", "Props")
+    model = ctx.write("newer.rbxmx", BAD_MODEL)
+    ctx.rbx("bim", "Workspace", "Props", "--model", str(model), timeout=60)
     deadline = time.monotonic() + 40
     status = None
     while time.monotonic() < deadline:
@@ -301,10 +302,14 @@ def prefer_studio_writes_the_file_with_undo(ctx: Context):
 
 
 def scoped_push_resolves_a_recorded_conflict(ctx: Context):
-    """SYNC-087 (9912d13): a push of the conflicting path clears that conflict."""
+    """SYNC-087 (9912d13): --yes alone does not decide a conflict; a push of the conflicting path that does
+    clears it."""
     _conflict_on_main(ctx)
-    pushed = ctx.rbx("ps", MAIN, "--yes", timeout=120)
-    ctx.expect(pushed.ok, f"scoped push: {pushed.error[:200]}")
+    refused = ctx.rbx("ps", MAIN, "--yes", ok=False, timeout=120)
+    ctx.expect("--replace-studio" in refused.stdout + refused.stderr, f"the refusal names the way to decide: {refused.json} {refused.error}")
+    ctx.expect(_source(ctx, "game.ServerScriptService.Main") == "return 3", "Studio's version is there until somebody decides")
+    ctx.rbx("ps", MAIN, "--yes", "--replace-studio", timeout=120)
+    ctx.expect_in("return 2", _source(ctx, "game.ServerScriptService.Main"), "the file's version won")
     details = ctx.rbx("lst", "--details", ok=None, timeout=60)
     ctx.expect("both sides" not in details.error and "unresolved" not in details.error.lower(), f"conflict still listed: {details.error[:400]}")
 
@@ -412,7 +417,7 @@ def blocked_path_keeps_other_pushes_flowing(ctx: Context):
     """SYNC-103: a non-retryable failure blocks its path and reports it while other files still push."""
     _live(ctx)
     status = _blocked_push(ctx)
-    ctx.expect_in(BAD_CLASS, _error_of(status), "error names the rejected class")
+    ctx.expect(BAD_CLASS in _error_of(status) or BAD in _error_of(status), f"the error names what Studio cannot create: {_error_of(status)}")
     ctx.write(MAIN, 'print("main")\nreturn 103\n')
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline and "return 103" not in _source(ctx, "game.ServerScriptService.Main"):
@@ -821,8 +826,9 @@ def large_batch_under_live_sync(ctx: Context):
     ops = [{"parent": "Workspace", "name": "Big", "class": "Folder", "ref": "big"}]
     for item in range(1, 61):
         ops.append({"parent": "#big", "name": "Item", "class": "Model", "ref": f"i{item}"})
-        for _ in range(100):
-            ops.append({"parent": f"#i{item}", "name": "Part", "class": "Part"})
+        for at in range(100):
+            # Studio itself stands still over thousands of parts on one spot.
+            ops.append({"parent": f"#i{item}", "name": "Part", "class": "Part", "props": {"Position": [at * 8, 20, item * 8], "Anchored": True}})
     created = ctx.rbx("ba", "--batch", "-", stdin=json.dumps({"ops": ops}), timeout=300)
     ctx.expect(created.get("applied") == len(ops), f"batch created {created.get('applied')} of {len(ops)}")
     status = ctx.rbx("lst", "--wait", "120", timeout=300)
@@ -868,7 +874,7 @@ def chunked_review_honors_the_project_threshold(ctx: Context):
     # that limit so the identity receipt can verify the actual imported tree.
     names = [f"Part{index:05d}".ljust(100, "x") for index in range(count)]
     ops = [{"parent": "Workspace", "name": "Bulk", "class": "Folder", "ref": "bulk"}]
-    ops += [{"parent": "#bulk", "name": name, "class": "Part"} for name in names]
+    ops += [{"parent": "#bulk", "name": name, "class": "Part", "props": {"Position": [at % 80 * 8, 20, at // 80 * 8], "Anchored": True}} for at, name in enumerate(names)]
     with _review_threshold_zero(ctx):
         created = ctx.rbx("ba", "--batch", "-", stdin=json.dumps({"ops": ops}), timeout=600)
         ctx.expect(created.get("applied") == len(ops), f"batch created {created.get('applied')} of {len(ops)}")

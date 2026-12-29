@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
+use crate::automation::reconcile::remove_path;
 use crate::bytecode::edit::{
     BytecodeCloneRefMap, CloneRefMapInput, build_clone_ref_map, collect_settings_subtree_preorder,
     fresh_id_start, instance_path_parts_key, next_editor_settings_id_fast, path_at,
@@ -343,13 +344,15 @@ fn resolve_link_cache_dir(
     project_root: &Path,
     manifest: &LinkManifest,
     override_dir: Option<&Path>,
-) -> PathBuf {
+) -> Result<PathBuf> {
     if let Some(dir) = override_dir
         && !dir.as_os_str().is_empty()
     {
-        return absolutize_under(project_root, dir);
+        return Ok(absolutize_under(project_root, dir));
     }
-    link_cache_dir(project_root, manifest)
+    let dir = link_cache_dir(project_root, manifest);
+    config::ensure_reachable(project_root, &dir, "The cacheDir of the links")?;
+    Ok(dir)
 }
 
 fn read_link_manifest(path: &Path) -> Result<LinkManifest> {
@@ -476,6 +479,7 @@ fn validate_link_manifest(manifest: &LinkManifest) -> Result<()> {
                 link.id
             );
         }
+        validate_link_source(&link.source).with_context(|| format!("invalid link {}", link.id))?;
         for target in &link.targets {
             validate_link_target_ref(target)
                 .with_context(|| format!("invalid target for link {}", link.id))?;
@@ -514,6 +518,18 @@ fn validate_link_manifest(manifest: &LinkManifest) -> Result<()> {
                 }
             }
             active_targets.push((link.id.as_str(), target, segments, ordinals));
+        }
+    }
+    Ok(())
+}
+
+/// Git takes a value that begins with a dash for one of its options.
+fn validate_link_source(source: &LinkSource) -> Result<()> {
+    if let LinkSource::Git { url, git_ref, .. } = source {
+        for value in git_ref.iter().chain([url]) {
+            if value.trim_start().starts_with('-') {
+                bail!("{value:?} is no Git address or ref");
+            }
         }
     }
     Ok(())
@@ -718,7 +734,55 @@ fn write_mirror_file(path: &Path, content: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether `dir` is a clone as Git makes it. One that came with the project
+/// could hold commands that Git runs, or lead to another repository.
+fn is_plain_clone(dir: &Path) -> bool {
+    let inside = dir.join(".git");
+    if dir.is_symlink() || inside.is_symlink() || inside.join("commondir").exists() {
+        return false;
+    }
+    let Ok(config) = fs::read_to_string(inside.join("config")) else {
+        return false;
+    };
+    let mut section = "";
+    let mut lines = config
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    lines.all(|line| {
+        if let Some(name) = line.strip_prefix('[') {
+            section = name.split([' ', ']']).next().unwrap_or_default();
+            return line.ends_with(']') && line.matches(']').count() == 1;
+        }
+        let key = line
+            .split('=')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let known: &[&str] = match section {
+            "core" => &[
+                "bare",
+                "filemode",
+                "ignorecase",
+                "logallrefupdates",
+                "longpaths",
+                "precomposeunicode",
+                "repositoryformatversion",
+                "symlinks",
+            ],
+            "extensions" => &["objectformat", "refstorage"],
+            "remote" => &["fetch", "url"],
+            "branch" => &["merge", "rebase", "remote"],
+            "lfs" => &["access", "repositoryformatversion"],
+            _ => &[],
+        };
+        known.contains(&key.as_str()) && !line.ends_with('\\')
+    })
+}
+
 fn ensure_git_source(
+    project_root: &Path,
     cache_root: &Path,
     url: &str,
     git_ref: Option<&str>,
@@ -729,14 +793,14 @@ fn ensure_git_source(
     let key = fnv1a_hex(format!("{url}\u{1}{}", git_ref.unwrap_or("")).as_bytes());
     let dir = cache_root.join(key);
     let git = |args: &[&str], cwd: &Path| -> Result<String> {
-        let owned = args
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect::<Vec<_>>();
+        let args = ["-c", "core.hooksPath=/dev/null"].iter().chain(args);
+        let owned = args.map(ToString::to_string).collect::<Vec<_>>();
         run_git_checked(git_path, &owned, cwd)
     };
 
-    if !dir.join(".git").exists() {
+    let is_there = dir.symlink_metadata().is_ok();
+    let is_foreign = is_there && !is_plain_clone(&dir) && config::distrust(project_root).is_some();
+    if is_foreign || !dir.join(".git").exists() {
         if offline || read_only {
             bail!(
                 "git source {url} is not cached yet; run `rbx lk` online once before --offline or --check"
@@ -744,6 +808,9 @@ fn ensure_git_source(
         }
         fs::create_dir_all(cache_root)
             .with_context(|| format!("Failed to create {}", cache_root.display()))?;
+        if is_foreign {
+            remove_path(&dir)?;
+        }
         let dir_str = dir.to_string_lossy().into_owned();
         git(
             &["-c", "core.longpaths=true", "clone", url, &dir_str],
@@ -961,6 +1028,10 @@ fn resolve_link_source(
             if !resolved.exists() {
                 bail!("local link source not found: {}", resolved.display());
             }
+            if !is_global_link_path(path) || path.contains("..") {
+                let what = format!("Link source {path}");
+                config::ensure_reachable(project_root, &resolved, &what)?;
+            }
             let is_dir = resolved.is_dir();
             Ok((resolved, is_dir, None))
         }
@@ -971,6 +1042,7 @@ fn resolve_link_source(
         } => {
             let cache_root = options.cache_dir.clone();
             let (dir, head) = ensure_git_source(
+                project_root,
                 &cache_root,
                 url,
                 git_ref.as_deref(),
@@ -4444,7 +4516,7 @@ pub(crate) fn read_only_link_inputs(
     }
     let src_root = absolutize_under(project_root, src_root);
     let options = LinkResolveOptions {
-        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override),
+        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override)?,
         ..LinkResolveOptions::default()
     };
     let mut packages = BTreeMap::<String, Option<String>>::new();
@@ -4625,7 +4697,7 @@ fn enforcement_of(
     }
     let src_root = absolutize_under(project_root, src_root);
     let options = LinkResolveOptions {
-        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override),
+        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override)?,
         ..LinkResolveOptions::default()
     };
     let targets = resolve_link_targets(project_root, &src_root, &manifest, &options);
