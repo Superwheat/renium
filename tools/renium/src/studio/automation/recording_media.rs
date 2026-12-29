@@ -369,7 +369,8 @@ impl MediaFile {
         self.writer.as_ref().context("The video file is not open")
     }
 
-    fn write(&mut self, until: Duration) -> Result<()> {
+    /// Writes the picture that was added last, shown until then.
+    pub(super) fn write(&mut self, until: Duration) -> Result<()> {
         let Some((sample, from)) = self.pending.take() else {
             return Ok(());
         };
@@ -404,8 +405,7 @@ impl MediaFile {
         Ok(())
     }
 
-    pub(super) fn end(mut self, duration: Duration) -> Result<()> {
-        self.write(duration)?;
+    pub(super) fn end(self) -> Result<()> {
         unsafe { self.writer()?.Finalize()? };
         Ok(())
     }
@@ -453,7 +453,8 @@ mod tests {
             film.add(&picture, Duration::from_millis(at * 100))?;
         }
         film.add_audio(&vec![0; (AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 3) as usize])?;
-        film.end(Duration::from_secs(3))?;
+        film.write(Duration::from_secs(3))?;
+        film.end()?;
         let took = started.elapsed();
         assert!(took < Duration::from_secs(10), "{took:?}");
         Ok(())
