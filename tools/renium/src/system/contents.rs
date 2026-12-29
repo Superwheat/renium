@@ -207,6 +207,12 @@ impl Seen {
         }
     }
 
+    /// When this computer last changed the entry, which no program that unpacks
+    /// or copies files can set.
+    pub(crate) fn changed(&self) -> Option<SystemTime> {
+        self.stamp?.changed
+    }
+
     /// Its length and its last write.
     pub(crate) fn written(&self) -> Option<(u64, SystemTime)> {
         self.stamp.map(|stamp| (stamp.length, stamp.modified))

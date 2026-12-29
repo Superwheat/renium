@@ -20,6 +20,7 @@ const MAX_MULTIPART_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_RAW_FILE_BYTES: u64 = 200 * 1024 * 1024;
 const RETRIES: u32 = 3;
 static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static KEYED_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CloudIdentity {
@@ -107,11 +108,33 @@ impl CloudAuth {
         }
     }
 
-    pub(crate) fn apply(&self, request: ureq::Request) -> ureq::Request {
+    /// A request with the credential, for the address it names and no other:
+    /// where that one points elsewhere, `follow` goes.
+    pub(crate) fn request(&self, method: &str, url: &str) -> ureq::Request {
+        let keyed = KEYED_AGENT.get_or_init(|| agent_builder().redirects(0).build());
+        let request = keyed.request(method, url);
         match self {
             Self::Anonymous => request,
             Self::ApiKey { secret, .. } => request.set("x-api-key", secret),
             Self::OAuth { token, .. } => request.set("Authorization", &format!("Bearer {token}")),
+        }
+    }
+
+    /// What is where a read was sent on to, asked for without the credential.
+    pub(crate) fn follow(
+        method: &str,
+        answer: Result<ureq::Response, ureq::Error>,
+    ) -> Result<ureq::Response, Box<ureq::Error>> {
+        let answer = answer.map_err(Box::new)?;
+        let moved = matches!(answer.status(), 301 | 302 | 303 | 307 | 308);
+        let to = answer.header("location").filter(|_| moved);
+        let from = url::Url::parse(answer.get_url()).ok();
+        match to.and_then(|to| from?.join(to).ok()) {
+            Some(to) => agent()
+                .request(method, to.as_str())
+                .call()
+                .map_err(Box::new),
+            None => Ok(answer),
         }
     }
 
@@ -168,14 +191,15 @@ fn default_key_env() -> String {
     DEFAULT_KEY_ENV.to_string()
 }
 
+fn agent_builder() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(30))
+}
+
 pub(crate) fn agent() -> &'static ureq::Agent {
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(30))
-            .build()
-    })
+    AGENT.get_or_init(|| agent_builder().build())
 }
 
 /// An API key's secret and the name it goes by. `--key NAME` wins, then the
@@ -648,7 +672,7 @@ fn execute_request(
         })
         .transpose()?;
     let send = || {
-        let mut outgoing = auth.apply(agent().request(&method, &url));
+        let mut outgoing = auth.request(&method, &url);
         if let Some(timeout) = timeout {
             outgoing = outgoing.timeout(timeout);
         }
@@ -661,7 +685,7 @@ fn execute_request(
         for (name, value) in &headers {
             outgoing = outgoing.set(name, value);
         }
-        match (
+        let answer = match (
             &request.body,
             &multipart,
             &url_encoded,
@@ -685,8 +709,11 @@ fn execute_request(
                 outgoing.set("Content-Type", content_type).send_bytes(body)
             }
             (None, None, None, None, _) => outgoing.call(),
+        };
+        match method.as_str() {
+            reads @ ("GET" | "HEAD") => CloudAuth::follow(reads, answer),
+            _ => answer.map_err(Box::new),
         }
-        .map_err(Box::new)
     };
     let mut result = send();
     // A rate-limited request was not carried out, so any method is sent
@@ -1529,5 +1556,36 @@ mod tests {
             .unwrap(),
             "/cloud/v2/universes/123/data-stores/Player%20Data/entries/user%2F1"
         );
+    }
+
+    #[test]
+    fn a_redirect_is_followed_without_the_key() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/asset", listener.local_addr().unwrap());
+        let moved = format!("HTTP/1.1 302 Found\r\nLocation: {at}\r\nContent-Length: 0\r\n\r\n");
+        let answers = [
+            moved,
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string(),
+        ];
+        let server = std::thread::spawn(move || {
+            answers.map(|answer| {
+                let mut stream = listener.accept().unwrap().0;
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let lines = lines
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty());
+                let has_key = lines.filter(|line| line.contains("the-key")).count() > 0;
+                stream.write_all(answer.as_bytes()).unwrap();
+                has_key
+            })
+        });
+        let auth = CloudAuth::ApiKey {
+            secret: "the-key".into(),
+            name: "a key".into(),
+        };
+        let answer = CloudAuth::follow("GET", auth.request("GET", &at).call());
+        assert_eq!(answer.unwrap().status(), 200);
+        assert_eq!(server.join().unwrap(), [true, false]);
     }
 }

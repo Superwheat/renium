@@ -21,7 +21,7 @@ use crate::bytecode::search::{
     ClassProperty, FieldScope, Search, StoreInstance, Test, entry, folded, part_at,
 };
 use crate::bytecode::target::{Shared, Target, check_service, place_read_target, split_number};
-use crate::bytecode::value_text::shown_payload;
+use crate::bytecode::value_text::{Place, shown_payload, value_text};
 use crate::bytecode::{
     bytecode_input_looks_like_settings_file, fill_rows, read_store, resolve_bytecode_read_input,
     search_rows,
@@ -570,6 +570,13 @@ fn hidden_by_default(name: &str, value: &Value) -> bool {
             && crate::settings::held::resolve(value)
                 .get("base64")
                 .is_some_and(Value::is_string)
+}
+
+/// Whether a value tells a reader nothing: a new instance of the class has it,
+/// or it is a smooth surface, which every part but an old one has.
+fn is_as_made(class_name: &str, name: &str, value: &Value) -> bool {
+    matches!(name, "TopSurface" | "BottomSurface") && value_text(value, Place::Row) == "Smooth"
+        || reconciliation_property_value_is_default(class_name, name, value)
 }
 
 /// Compact output prints a path as one dotted string with `[n]` after any
@@ -1579,6 +1586,27 @@ impl BytecodeNodeProjection<'_> {
                     *value = shown;
                 }
             }
+        }
+        properties
+    }
+
+    /// `properties` for a row of a listing: without the values a new instance
+    /// has, unless they are named or everything is asked for.
+    pub(super) fn row_properties(&self, index: usize) -> Option<Value> {
+        let mut properties = self.properties(index);
+        if self.shows_all_properties()
+            && !matches!(self.mode, OutputMode::Full)
+            && let Some(Value::Object(properties)) = properties.as_mut()
+        {
+            let instance = &self.document.instances[index];
+            // The light of a place is read as a whole.
+            let is_whole = instance.class_name == "Lighting";
+            properties.retain(|name, value| {
+                let value = instance.properties.get(name).unwrap_or(value);
+                is_whole
+                    || !is_as_made(&instance.class_name, name, value)
+                    || requested_property_field(self.fields, name)
+            });
         }
         properties
     }

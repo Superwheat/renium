@@ -184,6 +184,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     )?;
     let record = |pid| write_daemon_record(pid, &name, &bridge_host, args.control_port, &ports);
     record(std::process::id())?;
+    crate::project::config::note_since();
     drop(turn);
 
     println!(
@@ -195,6 +196,9 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     );
     if let Ok(dir) = crate::app::update::user_data_dir() {
         let _ = std::fs::remove_dir_all(dir.join("cache").join("play-teleport"));
+    }
+    if update::is_installed() {
+        update::discard_replaced_programs();
     }
     let mut studio_control_check = Instant::now();
     let mut update_check = Instant::now();
@@ -1358,7 +1362,18 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<u3
     )
 }
 
+/// A command given during an install goes on after it.
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {
+    loop {
+        update::wait_for_install()?;
+        match start_shared_daemon(ports, wait_seconds) {
+            Err(error) if update::says_install_runs(&error) => {}
+            started => return started,
+        }
+    }
+}
+
+fn start_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {
     // A killed daemon holds its ports until the system has taken it down. One
     // that starts on others meanwhile is not found by the Studios of the old.
     let deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
@@ -1556,6 +1571,9 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
             report.set_read_timeout(Some(Duration::from_secs(1)))?;
             failure.clear();
             let _ = report.read_to_string(&mut failure);
+            if failure.contains(update::INSTALL_RUNS) {
+                bail!(failure);
+            }
             // The one another command starts at this moment can still come.
             deadline = Instant::now() + Duration::from_secs(1);
         }

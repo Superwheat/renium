@@ -39,6 +39,8 @@ REPORTS = (Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "Library" / "Ap
 LOCAL = Path(os.environ.get("LOCALAPPDATA", "")) / "Renium" if os.name == "nt" else Path.home() / ".renium"
 DATA = LOCAL if os.name == "nt" else Path.home() / "Library" / "Application Support" / "Renium"
 RBX = os.environ.get("RENIUM_SCENARIO_RBX", "rbx")
+# Every Studio a row opens is Renium Studio without a window.
+HEADLESS = os.environ.get("RENIUM_SCENARIO_HEADLESS") == "1"
 
 
 class ScenarioSkip(Exception):
@@ -122,6 +124,8 @@ class Context:
         if json_mode:
             argv += ["--output-mode", "json"]
         argv += list(args)
+        if HEADLESS and args[0] == "so" and "--headless" not in args:
+            argv.append("--headless")
         env = dict(os.environ, RENIUM_PLACE=str(self.root / self.place))
         started = time.monotonic()
         try:

@@ -414,11 +414,10 @@ export function isSettingsLockTimeout(error: unknown): boolean {
   return /timed out waiting for settings file lock/i.test(message);
 }
 
-export function resolveExplorerCliPath(root: string, configuredPath: string): string {
+export function resolveExplorerCliPath(configuredPath: string): string {
   return resolveReniumCliPath({
     configuredPath,
     extensionRoot: explorerExtensionRoot,
-    roots: [root],
   });
 }
 
@@ -442,7 +441,7 @@ export function getExplorerConfig(): ExplorerConfig {
   const configuredCliPath = configuredCliPathRaw.length > 0
     ? resolveConfigPath(configuredCliPathRaw, root)
     : "";
-  const cliPath = resolveExplorerCliPath(root, configuredCliPath);
+  const cliPath = resolveExplorerCliPath(configuredCliPath);
   const servicesRaw = read<string[]>(shared, "services", [...DEFAULT_SYNC_SERVICES]);
   const services = Array.isArray(servicesRaw)
     ? distinctExplorerServices(servicesRaw.map((value) => canonicalExplorerServiceName(String(value))))

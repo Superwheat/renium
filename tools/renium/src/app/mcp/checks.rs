@@ -443,7 +443,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
     let label = |line: &str| line.ends_with(" console:") || line == "while the game closed:";
     let lines = rest.iter().enumerate().filter(|(index, line)| {
         let empty = || rest.get(index + 1).is_none_or(|next| label(next));
-        let own = ["hint:", "[renium]", "[player]", "[ended]"];
+        let own = ["hint:", "[renium]", "[player]", "[ended]", SOUND];
         let same = [" console: empty", " console: the same as the server's"];
         let left_out = own.iter().any(|own| line.starts_with(own))
             || same.iter().any(|same| line.ends_with(same))
@@ -515,12 +515,22 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
     }
 }
 
-/// A text without the `note:` lines Renium closes it with, such as how long
-/// this run held Studio.
+/// Begins what Renium says is wrong with a sound. Which one plays is often up
+/// to chance, and it is told only once in a while.
+const SOUND: &str = "[sound] ";
+
+/// What an answer says is wrong with sounds.
+pub(super) fn sounds(text: &str) -> impl Iterator<Item = String> {
+    let lines = text.lines().filter(|line| line.starts_with(SOUND));
+    lines.map(|line| line.trim_end().to_owned())
+}
+
+/// A text without the lines Renium closes it with, such as how long this run
+/// held Studio.
 fn without_notes(text: &str) -> &str {
     let mut text = text.trim_end();
     while let Some((before, last)) = text.rsplit_once('\n')
-        && last.starts_with("note: ")
+        && (last.starts_with("note: ") || last.starts_with(SOUND))
     {
         text = before;
     }
@@ -917,7 +927,7 @@ mod tests {
             ),
             (
                 "play -s --until X",
-                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console:\n[error] no\n  at Shop:3\nclient console:\n[print] hi\n[player] Ann died",
+                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console:\n[error] no\n  at Shop:3\nclient console:\n[print] hi\n[player] Ann died\n[sound] Horn: cut off",
                 "{\"until\":\"true\"}\nclient console:\n[print] hi",
             ),
             (

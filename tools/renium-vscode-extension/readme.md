@@ -11,12 +11,13 @@ computer that holds the folder.
 
 ## Start
 
-Open the place in Studio and a folder for the project in your editor. For a new
-project, run **Renium: Pull from Studio**, then **Renium: Start Live Sync**. For a
-project that already has files, start Live Sync without pulling, so your files are
-not replaced. Edits made during Play reach the Edit place at once, and a conflict asks which
-version to keep. **Renium: Open Menu** has sync, places, packages, Git, settings
-and diagnostics.
+Open the place in Studio and a folder for the project in your editor. Then run
+**Renium: Start Live Sync**. In a folder without a project it offers to make one
+and takes the whole place from Studio; files that are there already are kept.
+**Renium: Pull from Studio** instead replaces the files with the place. Edits made
+during Play reach the Edit place at once, and a conflict asks which version to
+keep. **Renium: Open Menu** has sync, places, packages, Git, settings and
+diagnostics.
 
 ## Explorer and Inspector
 
@@ -38,7 +39,7 @@ Search **Renium** in the editor's Settings to see every option. The extension
 checks for signed updates when the editor opens, unless
 `renium.automaticUpdateChecks` is off; after an update, reload the editor and
 restart Studio. On macOS, protected properties and Terrain need the Studio patch
-described in the [main README](../../README.md#the-native-helper).
+described in the [main README](../../README.md#install).
 
 Questions go to the [Discord server](https://discord.gg/wwTFHSSNn3). Report bugs as
 [GitHub issues](https://github.com/Superwheat/renium/issues) with the Renium

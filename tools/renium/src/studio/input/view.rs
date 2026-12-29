@@ -214,9 +214,9 @@ impl View {
 /// One picture of the view, as its window has it.
 pub(super) fn picture(view: &Mutex<View>, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
     const LIMIT: Duration = Duration::from_secs(3);
-    let taken = view
-        .lock_recover()
-        .picture(drawn_size, LIMIT, platform::rendered)?;
+    let mut view = view.lock_recover();
+    let pid = view.pid;
+    let taken = view.picture(drawn_size, LIMIT, |place| platform::rendered(pid, place))?;
     taken.context("Studio's panels kept moving or lay over the viewport while it was captured")
 }
 
@@ -244,9 +244,10 @@ pub(crate) type Moment = (Instant, Result<Option<Pixels>>);
 
 impl Capture {
     pub(crate) fn new(window: &StudioWindow) -> Result<Self> {
+        let view = window.handle()?.view.lock_recover().clone();
         Ok(Self {
-            view: window.handle()?.view.lock_recover().clone(),
-            paper: platform::Paper::new()?,
+            paper: platform::Paper::new(view.pid)?,
+            view,
             #[cfg(not(windows))]
             ahead: Ahead::default(),
         })
@@ -266,7 +267,10 @@ impl Capture {
     /// The window's own rendering, which is always right and takes longer.
     #[cfg(windows)]
     pub(crate) fn rendered(&mut self) -> Result<Option<Pixels>> {
-        (self.view).picture(&|| None, Duration::ZERO, platform::rendered)
+        let pid = self.view.pid;
+        (self.view).picture(&|| None, Duration::ZERO, |place| {
+            platform::rendered(pid, place)
+        })
     }
 
     /// Takes one more picture and returns those that are known to be right.
@@ -504,7 +508,7 @@ mod tests {
         let below = platform::place_of(pid, id).unwrap().unwrap();
         assert_eq!(below.size, (400, 300));
         assert_eq!(below.shown, (shown.0, shown.1 + 3, 400, 297));
-        let (_, rows, pixels) = platform::rendered(&below).unwrap();
+        let (_, rows, pixels) = platform::rendered(pid, &below).unwrap();
         assert_eq!((rows, pixels.len()), (297, 400 * 297 * 4));
         unsafe { ShowWindow(buttons, SW_HIDE) };
 
