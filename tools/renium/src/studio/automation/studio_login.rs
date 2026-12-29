@@ -33,16 +33,13 @@ impl<'a> StudioLogin<'a> {
     pub(crate) fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<String> {
         use crate::studio::native::serializer;
         let title = self.window_title().map_err(serializer::not_sent)?;
-        let answer = serializer::studio_post(
+        answered(&serializer::studio_post(
             self.scope.pid,
             &title,
             (url, content_type),
             body,
             &self.declared,
-        )?;
-        let engine = crate::studio::headless::of(self.scope.pid);
-        let is_windowless = engine.is_some_and(|engine| engine.is_windowless());
-        answered(&answer).map_err(|error| told_of_window(error, is_windowless))
+        )?)
     }
 
     /// Gets a Roblox address and returns the answer's text.
@@ -83,41 +80,9 @@ impl<'a> StudioLogin<'a> {
     }
 }
 
-/// An engine without a window may refuse to post to any address. The post has
-/// then not left the computer.
-fn told_of_window(error: anyhow::Error, is_windowless: bool) -> anyhow::Error {
-    if !is_windowless || !error.to_string().ends_with("HttpError: InvalidUrl") {
-        return error;
-    }
-    anyhow::anyhow!(
-        "Studio without a window could not send this under its login, and nothing reached Roblox. Close it with `rbx sx --save`, open the place in a window with `rbx ro --headless=false` and run this again. `rbx iu` with an Open Cloud key needs no Studio (`rbx docs opencloud`)"
-    )
-}
-
 /// The text of a yielding call's answer, or what Roblox refused it with.
 fn answered(answer: &Value) -> Result<String> {
     let text = answer["text"].as_str().unwrap_or_default();
     anyhow::ensure!(answer["httpError"] != true, "Roblox answered {text}");
     Ok(text.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_post_that_an_engine_without_a_window_refuses_names_the_way_out() {
-        let told = |text: &str, is_windowless| {
-            let error = answered(&json!({ "text": text, "httpError": true })).unwrap_err();
-            told_of_window(error, is_windowless).to_string()
-        };
-        let refused = "HttpError: InvalidUrl";
-        assert!(told(refused, true).contains("`rbx ro --headless=false`"));
-        assert_eq!(told(refused, false), format!("Roblox answered {refused}"));
-        let moderated = "HTTP 403 (User is moderated)";
-        assert_eq!(
-            told(moderated, true),
-            format!("Roblox answered {moderated}")
-        );
-    }
 }
