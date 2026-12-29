@@ -149,7 +149,6 @@ impl Frames {
 }
 
 type Time = fn(&Row) -> Option<f64>;
-const TIMES: [(&str, Time); 2] = [("GPU", |row| row.gpu), ("CPU", |row| Some(row.cpu()))];
 
 /// The frames of all turns together.
 fn whole(turns: &[Pair]) -> Pair {
@@ -158,39 +157,6 @@ fn whole(turns: &[Pair]) -> Pair {
         all.1.extend_from_slice(b);
         all
     })
-}
-
-/// What the frames take less without a thing, by turns of all and without it:
-/// the milliseconds it surely takes, and the words for it.
-pub(super) fn cost(turns: Vec<Pair>) -> (f64, String) {
-    let rounded = |ms: f64| (ms * 100.0).round() / 100.0;
-    let all = whole(&turns);
-    let frames = Frames {
-        all,
-        turns,
-        certain: CERTAIN,
-    };
-    let [gpu, cpu] =
-        TIMES.map(
-            |(name, value)| match frames.difference(value, |times| quantile(times, 0.5)) {
-                Some(by) => {
-                    let less = -by.difference;
-                    let told = format!("{name} {} ±{} ms", rounded(less), rounded(by.noise));
-                    (less - by.noise, told)
-                }
-                None => (f64::MIN, format!("{name} not timed")),
-            },
-        );
-    (gpu.0.max(cpu.0), format!("{}, {}", gpu.1, cpu.1))
-}
-
-/// The middle of what these frames took the GPU and the CPU.
-pub(super) fn middle(rows: &[Row]) -> String {
-    let [gpu, cpu] = TIMES.map(|(name, value)| match known(rows, value) {
-        Some(times) => format!("{name} {} ms", rounded(quantile(times, 0.5))),
-        None => format!("{name} not timed"),
-    });
-    format!("{gpu}, {cpu}")
 }
 
 /// What each variant takes beside the first, in a line each, and who takes less.

@@ -300,6 +300,7 @@ local function dataModel(role)
 				return {}
 			end,
 		},
+		TestService = {},
 		StudioTestService = setmetatable({
 			ExecutePlayModeAsync = function()
 				if startError then

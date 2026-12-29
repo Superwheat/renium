@@ -255,7 +255,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		end
 		local quiet = played - latestAt
 		local character = present()
-		local waiting
+		local waiting, isLate = nil, false
 		if character then
 			waiting = unready(character)
 			local position = character:GetPivot().Position
@@ -267,6 +267,9 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 			end
 		elseif quiet < (if spawns then SPAWN_SECONDS else QUIET_SECONDS) then
 			waiting = NO_CHARACTER
+		else
+			-- Only the server knows whether his first one still comes.
+			isLate = spawns and not seen["the character"]
 		end
 		if waiting == nil and quiet < QUIET_SECONDS then
 			waiting = `is still being set up ({latest} just appeared)`
@@ -281,6 +284,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 			ok = true,
 			waiting = waiting,
 			isFinal = isFinal,
+			isLate = isLate,
 			joined = if params.joined then joined else nil,
 			died = if died
 				then {

@@ -1885,6 +1885,9 @@ def perf_refusals(ctx: Context):
     for words, problem in (
         (["heap"], "running Play session"),
         (["scene"], "looks at a running Play"),
+        (["changing"], "looks at a running Play"),
+        (["snapshot", "--all"], "go with `rbx perf scene"),
+        (["assets", "-p", "1", "--top", "200000"], "--top takes 1"),
         (["assets", "--server"], "No play server is connected"),
         (["snapshot", "--out", str(ctx.root / "s.json")], "--out goes with"),
         (["start", "--seconds", "5", "--a", "return", "--b", "return"], "--a, --b and --variant measure and answer"),
@@ -1947,6 +1950,13 @@ def microprofiler_capture(ctx: Context):
         ctx.expect("no difference that can be measured" in str(turns.get("answer")) or "this computer has no graphics card" in str(turns.get("answer")), f"A against A: {turns.json}")
         scene = ctx.rbx("perf", "scene", "--player", "1", timeout=120)
         ctx.expect(scene.pointer("/drawing/models") and scene.get("physics"), f"perf scene: {str(scene.json)[:600]}")
+        ctx.rbx("lc", "--detach", "mover", "local p = Instance.new('Part') p.Name = 'ReniumMover' p.Anchored = true p.Parent = workspace while true do task.wait() p.Position = Vector3.new(math.sin(os.clock()), 8, 0) end", timeout=60)
+        kept = ctx.root / "scene.json"
+        named = ctx.rbx("perf", "scene", "--player", "1", "Workspace.ReniumMover", "--out", str(kept), timeout=120)
+        ctx.expect("Workspace.ReniumMover" in str(named.pointer("/drawing/models")) and kept.is_file(), f"perf scene PATH: {str(named.json)[:600]}")
+        ctx.expect_in("is not on this client", ctx.rbx("perf", "scene", "--player", "1", "Workspace.NoSuchThing", ok=False, timeout=60).error, "perf scene of a path that is not there")
+        changing = ctx.rbx("perf", "changing", "--player", "1", timeout=300)
+        ctx.expect("Workspace.ReniumMover" in str(changing.get("changing")), f"perf changing: {str(changing.json)[:600]}")
         network = ctx.rbx("perf", "network", "--player", "1", "--seconds", "1", timeout=60)
         ctx.expect("engine" in (network.json or {}) and "toServer" in network.json and network.get("pingMs"), f"perf network: {str(network.json)[:600]}")
         assets = ctx.rbx("perf", "assets", "--player", "1", timeout=60)

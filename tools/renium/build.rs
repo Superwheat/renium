@@ -1043,8 +1043,8 @@ fn generate_config_settings(out_dir: &Path) {
 fn load_system_libraries_when_used() {
     println!("cargo:rustc-link-arg-bins=delayimp.lib");
     for library in [
-        "advapi32", "bcrypt", "crypt32", "gdi32", "iphlpapi", "ole32", "oleaut32", "psapi",
-        "shell32", "user32", "version", "ws2_32",
+        "advapi32", "bcrypt", "crypt32", "gdi32", "iphlpapi", "ole32", "oleaut32", "pdh", "psapi",
+        "rstrtmgr", "shell32", "shlwapi", "user32", "version", "ws2_32",
     ] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
     }

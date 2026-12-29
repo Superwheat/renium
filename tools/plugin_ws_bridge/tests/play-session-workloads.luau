@@ -49,6 +49,8 @@ local function studio(role)
 			assert(self.endTestWorks, "EndTest: can only be called from the server DataModel")
 		end,
 	}
+	local character = { IsDescendantOf = function() return true end }
+	local players = { { Name = "Player1", Character = character } }
 	local services = {
 		StudioTestService = setmetatable({}, {
 			__index = function(_, key)
@@ -74,12 +76,13 @@ local function studio(role)
 		},
 		HttpService = { GenerateGUID = function() return "guid" end },
 		Players = {
-			GetPlayers = function() return { { Name = "Player1" } } end,
+			CharacterAutoLoads = true,
+			GetPlayers = function() return players end,
 			GetChildren = function() return {} end,
 			PlayerRemoving = { Connect = function(_, handler) self.leave = handler end },
 		},
 	}
-	self.runService = services.RunService
+	self.runService, self.players, self.playersService = services.RunService, players, services.Players
 	local anyMember = setmetatable({ Connect = function() return { Disconnect = function() end } end }, {
 		__call = function() return {} end,
 	})
@@ -97,7 +100,7 @@ local function studio(role)
 			workspace = {},
 			Enum = roblox.Enum,
 			os = setmetatable({ clock = function() return now end }, { __index = os }),
-			script = { Parent = { BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = { encode = function(value) return value end } } },
+			script = { Parent = { BridgePace = { isNew = function(player) return player.isNew end }, BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = { encode = function(value) return value end } } },
 			task = {
 				spawn = function(callback, ...) return resume(coroutine.create(callback), ...) end,
 				defer = function(callback, ...) return resume(coroutine.create(callback), ...) end,
@@ -143,7 +146,18 @@ do
 	assert(table.concat(server.calls, ",") == "EndTest", `a test is ended once, got {table.concat(server.calls, ",")}`)
 	local listed = server.play({ listPlayers = true })
 	assert(listed.running and listed.players[1] == "Player1" and #listed.left == 0)
-	server.leave({ Name = "Player2" })
+	local second = { Name = "Player2", isNew = true }
+	table.insert(server.players, second)
+	local function comes()
+		return table.concat(server.play({ listPlayers = true }).comes, ",")
+	end
+	assert(comes() == "Player1,Player2", "a start hears that Roblox still loads a character")
+	second.isNew = false
+	assert(comes() == "Player1", "the game took it away")
+	server.playersService.CharacterAutoLoads = false
+	assert(comes() == "", "a game that spawns nobody by itself")
+	table.remove(server.players)
+	server.leave(second)
 	assert(server.play({ listPlayers = true }).left[1] == "Player2", "a start hears of a player who was kicked")
 	assert(server.play({}).mode == nil)
 	server.runMode = true

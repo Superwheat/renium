@@ -30,8 +30,7 @@ const BESIDE: usize = 20;
 const LOGGED_BESIDE: usize = 800_000;
 /// The node that holds every script once, beside the threads they ran on.
 const SCRIPTS: u32 = 1;
-/// Begins the scope that numbers a frame: by the thing that its view of a scene
-/// is without, or by the turn of the variants.
+/// Begins the scope that numbers a frame by the turn of the variants.
 const MARK: &str = "renium:";
 /// Ends the scope of a frame in which the event came that others count from.
 const EVENT: &str = "since";
@@ -2489,29 +2488,6 @@ pub(super) fn overview(bytes: &[u8], question: &Question) -> Result<String> {
     Ok(line)
 }
 
-/// The frames of a turn of a scene by view, 0 with everything.
-pub(super) type Turn = HashMap<usize, Vec<Row>>;
-
-fn scene_turns(study: &Study) -> Vec<Turn> {
-    let mut turns: Vec<Turn> = Vec::new();
-    for (view, row) in &study.marks {
-        if *view == 0 && turns.last().is_none_or(|turn| turn.len() > 1) {
-            turns.push(Turn::default());
-        }
-        if let Some(turn) = turns.last_mut() {
-            let row = study.rows[*row].clone();
-            turn.entry(*view).or_default().push(row);
-        }
-    }
-    turns
-}
-
-/// The turns of a recorded scene, and the frames that none of them has.
-pub(super) fn views(bytes: &[u8], first: u32) -> Result<(Vec<Turn>, Option<Value>)> {
-    let study = frames(bytes, first, Whose::Process, false)?;
-    Ok((scene_turns(&study), study.left_out()))
-}
-
 /// Answers from a capture and what was measured beside it, which is all there is
 /// to tell when Studio saved no frame or in a form that Renium cannot read.
 pub(super) fn study(
@@ -2856,39 +2832,6 @@ mod tests {
             (&json!(1), &json!(null))
         );
         assert_eq!(much["leftOut"]["frames"], 3);
-    }
-
-    #[test]
-    fn a_scene_puts_each_view_beside_the_frames_with_everything() {
-        let timers = [
-            ("Render", "Perform"),
-            ("User", "renium:0"),
-            ("User", "renium:1"),
-        ];
-        let shown = |view: usize| {
-            use Did::{Enter, Leave};
-            let work = if view == 1 { 200 } else { 500 };
-            let main = vec![
-                Enter(0, 0),
-                Enter(10, view + 1),
-                Leave(11, view + 1),
-                Leave(work, 0),
-            ];
-            (1000, vec![main])
-        };
-        // A last turn that the recording ended in has no other view.
-        let frames: Vec<_> = [0, 0, 0, 1, 1, 0, 0, 1, 0, 0].map(shown).into();
-        let mut study = Study::new();
-        study.segment(sample(&timers, &["RBX Main"], &frames), &question(None));
-        let turns = scene_turns(&study);
-        assert_eq!(turns.len(), 3);
-        let beside: Vec<_> = turns
-            .iter()
-            .filter_map(|turn| Some((turn.get(&0)?.clone(), turn.get(&1)?.clone())))
-            .collect();
-        assert_eq!(beside.len(), 2);
-        let (sure, words) = super::super::compare::cost(beside);
-        assert_eq!((sure, words.as_str()), (3.0, "GPU not timed, CPU 3 ±0 ms"));
     }
 
     #[test]
