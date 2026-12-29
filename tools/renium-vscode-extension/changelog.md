@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-### Fixed
-
-- **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 ### Improvements
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+
+### Bug fixes
+
+- **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 
 ## 0.7.9 - 2026-12-29
 
