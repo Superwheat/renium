@@ -14,7 +14,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import CONFIG, LOCAL, RBX, STATE, CommandResult, Context, Scenario, ScenarioSkip, run_captured
+from run import CONFIG, HEADLESS, LOCAL, RBX, STATE, CommandResult, Context, Scenario, ScenarioSkip, run_captured
 
 MAIN = "src/ServerScriptService/Main.server.luau"
 IGNORE = shutil.ignore_patterns(".renium", "*.lock", "*.rbxl.lock")
@@ -49,7 +49,7 @@ def _env(ctx: Context, place: Path | str | None = None, unset: tuple = (), **ext
 
 def _run(ctx: Context, *args: str, env: dict, cwd: Path | None = None, timeout: float = 300, json_mode: bool = True, ok: bool | None = True, stdin: str | None = None) -> CommandResult:
     """ctx.rbx with a caller-chosen environment (another pin, no pin, a scratch home)."""
-    argv = [RBX] + (["--output-mode", "json"] if json_mode else []) + list(args)
+    argv = [RBX] + (["--output-mode", "json"] if json_mode else []) + list(args) + (["--headless"] if HEADLESS and args[0] == "so" else [])
     started = time.monotonic()
     try:
         completed = run_captured(argv, cwd=cwd or ctx.root, stdin=stdin, timeout=timeout, env=env)
@@ -537,8 +537,8 @@ def two_places_need_a_pin(ctx: Context):
     env = dict(os.environ, RENIUM_PLACE=str(other / ctx.place))
     _second_slot(ctx, str(other))
     try:
-        opened = subprocess.run([RBX, "--output-mode", "json", "so", ctx.place], cwd=other, env=env, capture_output=True, text=True, timeout=180)
-        ctx.expect('"connected":true' in opened.stdout, f"second Studio: {opened.stdout[-200:]} {opened.stderr[-200:]}")
+        opened = _run(ctx, "so", ctx.place, cwd=other, env=env, timeout=180)
+        ctx.expect(opened.get("connected") is True, f"second Studio: {opened.json}")
         unpinned_env = dict(os.environ)
         unpinned_env.pop("RENIUM_PLACE", None)
         own = subprocess.run([RBX, "--output-mode", "json", "l", "return 1"], cwd=ctx.root, env=unpinned_env, capture_output=True, text=True, timeout=60)
@@ -1210,7 +1210,9 @@ def setup_into_a_scratch_folder(ctx: Context):
         # Only the installed Renium writes into agents' notes, and in this home none is.
         commands = Path(home["HOME"]) / ".renium" / "bin"
         commands.mkdir(parents=True)
-        (commands / "rbx").symlink_to(Path(shutil.which(RBX) or RBX).resolve())
+        program = Path(shutil.which(RBX) or RBX).resolve()
+        beside = program.with_name("renium")  # where rbx is only the script that starts it
+        (commands / "rbx").symlink_to(beside if beside.is_file() else program)
     status = _run(ctx, "setup", "--status", "--dir", str(plugins), env=env, ok=None, timeout=60)
     ctx.expect(status.get("installed") is False, f"setup --status: {status.json}")
     dry = _run(ctx, "setup", "--dir", str(plugins), "--file", str(plugin), "--dry-run", env=env, timeout=60)
