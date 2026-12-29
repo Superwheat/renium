@@ -2895,9 +2895,8 @@ impl RojoPart {
         match (self, field) {
             (Self::Project, "tree") => Self::Node,
             (Self::Project, "syncRules") => Self::SyncRules,
-            (Self::Node, "$properties" | "$attributes") | (Self::Told, "Attributes") => {
-                Self::Values
-            }
+            (Self::Node, "$properties" | "$attributes")
+            | (Self::Values | Self::Told, "Attributes") => Self::Values,
             (Self::Node, name) if !name.starts_with('$') => Self::Node,
             (Self::Values, _) => Self::Told,
             (Self::Told, "Float64") => Self::Doubles,

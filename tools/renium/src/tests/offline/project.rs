@@ -2106,7 +2106,7 @@ fn a_rojo_project_is_built_past_what_rojo_passes_over() {
 fn a_rojo_project_is_formatted_as_rojo_does_it() {
     let fx = empty_folder("rojo-format");
     let given = r#"{"emitLegacyScripts": false, "tree": {"$path": "src", "b": {"$path": "b"},
-        "A": {"$properties": {"Z": 1, "A": 2, "D": {"Int32": 4}, "C": {"UDim": [1, 2]},
+        "A": {"$properties": {"Attributes": {"E": {"Float64": 5}}, "Z": 1, "A": 2, "D": {"Int32": 4}, "C": {"UDim": [1, 2]},
             "B": {"CFrame": {"position": [1, 0.10000000149011612, 3]}}}, "$className": "Part"}},
         "servePlaceIds": null, "syncRules": [{"use": "json", "pattern": "*.a"}], "name": "Lib"}"#;
     let formatted = r#"{
@@ -2116,6 +2116,11 @@ fn a_rojo_project_is_formatted_as_rojo_does_it() {
       "$className": "Part",
       "$properties": {
         "A": 2.0,
+        "Attributes": {
+          "E": {
+            "Float64": 5.0
+          }
+        },
         "B": {
           "CFrame": {
             "position": [
