@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-- **Two agents in one project.** `rbx pl` starts over by itself when another agent edits a file of the project at the same moment. It used to fail with "Project files changed while Studio export was running". Under Live Sync, `rbx l --edit`, `wait`, and `sc` that had to wait for another command now find the files saved before them in Studio; right after a test had started they could still find the old script.
-- **A crash of Studio is told at once by `rbx play -x`.** It used to wait 40 s for the test to end.
 ### Fixed
 
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
+- **Two agents in one project.** `rbx pl` starts over by itself when another agent edits a file of the project at the same moment. It used to fail with "Project files changed while Studio export was running". Under Live Sync, `rbx l --edit`, `wait`, and `sc` that had to wait for another command now find the files saved before them in Studio; right after a test had started they could still find the old script.
+- **A crash of Studio is told at once by `rbx play -x`.** It used to wait 40 s for the test to end.
 
 ## 0.7.9 - 2026-12-29
 
