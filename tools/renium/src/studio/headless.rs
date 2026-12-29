@@ -420,6 +420,10 @@ fn open_with(
         Some(file) => json!({ "path": engine_path(file) }),
         None => json!({ "placeId": target.place_id, "universeId": target.game_id }),
     };
+    if let Some(engine) = left_half_open(sessions, &target) {
+        started(engine);
+        return Ok(engine);
+    }
     let session = Session::start(program, plugin, sessions, &target)?;
     let opening = thread::spawn({
         let session = session.clone();
@@ -452,6 +456,32 @@ fn open_with(
         let _ = session.close();
     }
     opened
+}
+
+/// The engine in which a command that was ended opened the place, where it ran
+/// too late for anybody to find it. A program that has none yet is closed, but
+/// not while it makes the copy of Roblox Studio that the next one needs too.
+fn left_half_open(sessions: &Path, target: &StudioReopenTarget) -> Option<u32> {
+    let opens = |left: &Session| {
+        let place = fs::read(left.place_file()).ok();
+        let place = place.and_then(|place| serde_json::from_slice(&place).ok());
+        place.is_some_and(|place| same_place(&place, target))
+    };
+    sessions_in(sessions).filter(opens).find_map(|left| {
+        let mut note = WaitNote::new();
+        loop {
+            let said = left.status().ok().filter(Value::is_object)?;
+            if let Some(engine) = engine_in(&said) {
+                return Some(engine);
+            }
+            let Some(preparing) = said["preparing"].as_str() else {
+                let _ = left.close();
+                return None;
+            };
+            note.tell(|| preparing.to_owned());
+            thread::sleep(Duration::from_millis(100));
+        }
+    })
 }
 
 /// Notes that a request goes to the Studio `pid`: only a session that nobody
@@ -1352,6 +1382,35 @@ mod tests {
         crate::studio::input::terminate_studio_process(pid).unwrap();
     }
 
+    fn one_that_was_left_half_open_is_not_opened_twice(
+        sessions: &Path,
+        place: &StudioReopenTarget,
+        open: impl Fn() -> u32,
+    ) -> u32 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let left = Session(sessions.join("1-9.json"));
+        let ready = json!({ "port": port, "token": "secret", "pid": 1 });
+        fs::write(&left.0, ready.to_string()).unwrap();
+        fs::write(left.place_file(), serde_json::to_vec(place).unwrap()).unwrap();
+        let asked = thread::spawn(move || {
+            let says = [json!({ "preparing": "fetches" }), json!({}), json!({})];
+            let asked = listener.incoming().flatten().zip(says);
+            let asked = asked.map(|(stream, says)| {
+                let request = BufReader::new(&stream).lines().nth(1).unwrap().unwrap();
+                writeln!(&stream, "{}", json!({ "result": says })).unwrap();
+                serde_json::from_str::<Value>(&request).unwrap()["method"].take()
+            });
+            asked.take(3).collect::<Vec<_>>()
+        });
+        let engine = open();
+        assert_eq!(asked.join().unwrap(), ["status", "status", "close"]);
+        assert!(!left.place_file().exists());
+        fs::remove_file(&left.0).unwrap();
+        assert_eq!(open(), engine, "a second one");
+        engine
+    }
+
     fn a_copy_is_told_once(copies: Vec<String>) {
         let idle = told_of(None, copies.clone()).unwrap();
         assert!(idle.starts_with("Nobody") && idle.contains("/copy.rbxl"));
@@ -1600,6 +1659,15 @@ mod tests {
         nobody_waits_for_one_that_closes(&session, pid, &target(&home, "My Game.rbxl"));
         crate::studio::input::terminate_studio_process(pid).unwrap();
         assert!(of(std::process::id()).is_none());
+
+        let engine = one_that_was_left_half_open_is_not_opened_twice(
+            &home.0.join("sessions"),
+            &target(&home, "My Game.rbxl"),
+            || start(&home, "My Game.rbxl", &mut |_| ()).unwrap(),
+        );
+        let opened = of(engine).unwrap();
+        crate::studio::input::terminate_studio_process(engine).unwrap();
+        opened.forget();
 
         one_too_busy_to_answer_is_named_by_its_opening(&home, |told| {
             start(&home, "My Game.rbxl", told).unwrap()
