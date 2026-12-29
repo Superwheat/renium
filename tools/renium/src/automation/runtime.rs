@@ -7828,6 +7828,12 @@ mod tests {
             let before = state.studio_target(&context);
             state.remember_studio(&context, unsaved);
             assert!(before.is_some() && state.studio_target(&context) == before);
+            let other = automation::OpenStudio {
+                target: published(10, 9),
+                ..open
+            };
+            automation::write_studio_target_for_root(&root, &other).unwrap();
+            assert_eq!(state.studio_target(&context), Some(other.target));
         }
         // As versions before noted a new place that was closed unsaved.
         std::fs::write(root.join(".renium/studio-target.json"), "{}").unwrap();
