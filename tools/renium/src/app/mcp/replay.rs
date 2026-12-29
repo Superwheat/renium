@@ -827,6 +827,18 @@ fn some(told: &[String]) -> String {
     }
 }
 
+/// What the kept answers were and are from now on.
+fn accepted(steps: &[Line], seen: &[Line]) -> String {
+    let pairs = steps.iter().zip(seen);
+    let pairs = pairs.filter_map(|(step, seen)| step.answer.as_ref().zip(seen.answer.as_ref()));
+    let changed = pairs.flat_map(|(kept, seen)| compare(kept, seen, seen).differences);
+    let changed = changed.collect::<Vec<_>>();
+    match changed.is_empty() {
+        true => String::new(),
+        false => format!("\n{}", some(&changed)),
+    }
+}
+
 fn varying_note(varied: &[String], steps: &[Line]) -> String {
     if varied.is_empty() {
         return String::new();
@@ -1138,7 +1150,10 @@ impl Server {
             note_pass(&cwd, &steps, &name);
             return match keep_answers(&seen, Some(&errors)) {
                 Ok(()) => Replayed {
-                    text: format!("{name}: its last result is the right one now"),
+                    text: format!(
+                        "{name}: its last result is the right one now{}",
+                        accepted(&steps, &seen)
+                    ),
                     lines: seen,
                     ..Replayed::default()
                 },
@@ -1228,6 +1243,9 @@ impl Server {
                 replayed.text.push('\n');
             }
             replayed.text += &format!("{name}: {verdict} ({count}, {took})");
+            if known && accept {
+                replayed.text += &accepted(&steps, &settled.seen);
+            }
             note_pass(&cwd, &steps, &name);
         }
         if !accept && (!same || !settled.left_open.is_empty()) {

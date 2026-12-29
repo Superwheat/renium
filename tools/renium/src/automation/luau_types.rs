@@ -1080,7 +1080,8 @@ fn add_checks(root: &Path, source: &Path, scripts: &mut Vec<Checked>) {
 /// Of what is told of the Luau of kept checks the places that use what a
 /// module does not have, or otherwise than it takes it.
 fn broken_by(told: &[Told], scripts: &[Checked]) -> Vec<String> {
-    let broken = told.iter().filter(|told| {
+    let told = told.iter().filter(|told| scripts[told.script].of_check);
+    let broken = told.filter(|told| {
         let is_gone = told.text.starts_with("Key '") && !told.text.contains("external type");
         is_gone || told.text.starts_with("Argument count mismatch")
     });
@@ -1142,8 +1143,8 @@ impl Analysis {
             });
         };
         let (mut of_types, read) = of_types?;
-        let in_checks = of_types.partition_point(|told| told.script < asked_for);
-        let checks = broken_by(&of_types.split_off(in_checks), &scripts);
+        let checks = broken_by(&of_types, &scripts);
+        of_types.retain(|told| told.script < asked_for);
         with_olds(&mut of_types);
         let own = own_names(&all);
         let olds = scripts[..asked_for].par_iter().enumerate();
@@ -1295,8 +1296,19 @@ impl Analysis {
         if !warnings.is_empty() {
             result["warnings"] = self.rows(&warnings);
         }
-        if !self.checks.is_empty() {
-            note_astray(result, vec![("brokenChecks", self.checks.clone())]);
+        let known = result["brokenChecks"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let is_known = |row: &&String| {
+            let place = |row: &str| row.splitn(3, ':').take(2).collect::<Vec<_>>().join(":");
+            let mut known = known.iter().filter_map(Value::as_str);
+            known.any(|known| place(known) == place(row))
+        };
+        let checks = self.checks.iter().filter(|row| !is_known(row));
+        let checks = checks.cloned().collect::<Vec<_>>();
+        if !checks.is_empty() {
+            note_astray(result, vec![("brokenChecks", checks)]);
         }
         if !self.olds.is_empty() {
             result["oldApi"] = json!(told_olds(self.olds.iter(), &self.scripts));

@@ -6111,14 +6111,16 @@ updateMouse()
 
 	-- What the server changes arrives at a client in the order of the changes, so
 	-- once this number is there, everything the chunks before it did is too.
+	-- Games have no use for TestService, whose attributes clients get.
 	local SERVER_CHUNKS = "__ReniumServerChunks"
+	local TestService = game:GetService("TestService")
 	local serverChunks = 0
 	function api.awaitServer(chunks: number)
 		if chunks <= serverChunks then
 			return
 		end
 		local deadline = os.clock() + 2
-		while (game:GetAttribute(SERVER_CHUNKS) or 0) < chunks and os.clock() < deadline do
+		while (TestService:GetAttribute(SERVER_CHUNKS) or 0) < chunks and os.clock() < deadline do
 			task.wait()
 		end
 		serverChunks = chunks
@@ -6188,7 +6190,7 @@ updateMouse()
 				detach
 			)
 			serverChunks += 1
-			game:SetAttribute(SERVER_CHUNKS, serverChunks)
+			TestService:SetAttribute(SERVER_CHUNKS, serverChunks)
 			answer.serverChunks = serverChunks
 			return answer
 		end

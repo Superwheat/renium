@@ -3232,7 +3232,7 @@ fn script_grep_functions(scripts: &[MatchedScript], limit: usize, text: bool) ->
         let spent = spend_lines(groups, &lines, &mut left, after, text);
         total_lines += spent.lines;
         let mut result = script_result(script);
-        if let Some(error) = parse_error {
+        if let Some(error) = parse_error.filter(|_| has_script_extension(Path::new(script.path))) {
             result["parseError"] = json!(error);
         }
         if !spent.functions.is_empty() {

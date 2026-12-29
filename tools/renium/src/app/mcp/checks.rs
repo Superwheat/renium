@@ -820,7 +820,8 @@ fn opened_place(parts: [&str; 3], by_nature: bool) -> Option<String> {
             } else {
                 (margin, 1e3)
             };
-            low = ((low - margin) * digits).round() / digits;
+            let least = if low < 0.0 { f64::MIN } else { 0.0 };
+            low = ((low - margin) * digits).round().max(least) / digits;
             high = ((high + margin) * digits).round() / digits;
             return Some(format!("<{low}..{high}{}>", spans[0].unit));
         }
@@ -933,7 +934,14 @@ impl Compared {
         };
         let told = described(old, at, &first.concat());
         self.differences.push(format!("{told}, then {then}"));
-        let seen = opened([first, first, second], false).unwrap_or_default();
+        // A number outside of the range it was given has none, as a clock has.
+        let had_range = before
+            .iter()
+            .any(|token| token.starts_with('<') && token.len() > 1);
+        let seen = match had_range {
+            true => VARIES.to_owned(),
+            false => opened([first, first, second], false).unwrap_or_default(),
+        };
         (kept, seen)
     }
 }
@@ -1196,7 +1204,7 @@ mod tests {
                 &["doubled 0 -> 1, then 3", "at 1.55 -> 0.2, then 9.4"],
                 &[],
                 &[],
-                r#"{"doubled":<0..4>,"at":<-4.4..14>}"#,
+                r#"{"doubled":<0..4>,"at":<0..14>}"#,
             ),
             (
                 r#"{"doubled":"no","at":1.55}"#,
@@ -1263,6 +1271,8 @@ mod tests {
             (range, "took 0.7s, 3 left", "took 0.71s, 3 left"),
         ] {
             let compared = compare(kept, first, second);
+            let is_range = kept == range;
+            assert_eq!(compared.seen == "took <varies>, 3 left", is_range, "{kept}");
             assert_eq!(compared.differences.len(), 1, "{kept}");
             assert_eq!((compared.kept.as_str(), compared.unsteady), (kept, true));
         }
