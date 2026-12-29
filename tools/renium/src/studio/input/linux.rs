@@ -272,7 +272,7 @@ pub(crate) struct Paper {
 }
 
 impl Paper {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new(_: u32) -> Result<Self> {
         Ok(Self { x: connect()?.0 })
     }
 
@@ -287,8 +287,8 @@ impl Paper {
     }
 }
 
-pub(super) fn rendered(place: &Place) -> Result<Pixels> {
-    Paper::new()?.draw(place)
+pub(super) fn rendered(pid: u32, place: &Place) -> Result<Pixels> {
+    Paper::new(pid)?.draw(place)
 }
 
 pub fn watch_auto_recovery_dialog_for_pid(pid: u32) {

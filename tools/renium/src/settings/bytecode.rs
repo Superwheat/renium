@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -2768,6 +2768,25 @@ fn build_bytecode_instance_lookup(document: &SettingsBytecode) -> SettingsBinary
     }
 }
 
+/// What is wrong with a store that is cut off, or that holds something else.
+const NO_MAGIC: &str = "Missing settings bytecode magic";
+const OTHER_MAGIC: &str = "Invalid settings bytecode magic";
+const CUT_OFF: &str = "Unexpected end of settings bytecode";
+
+/// The stores of the project at `root` that `error` is about: the damaged
+/// ones, where it tells of damage.
+pub(crate) fn damaged_stores(root: &Path, error: &str) -> Vec<PathBuf> {
+    let tells = [NO_MAGIC, OTHER_MAGIC, CUT_OFF, blocks::CUT_OFF];
+    if !tells.iter().any(|text| error.contains(text)) {
+        return Vec::new();
+    }
+    let mut stores = crate::project::storage::store_files(root).unwrap_or_default();
+    stores.retain(|store| {
+        fs::read(store).is_ok_and(|bytes| decode_settings_bytecode(&bytes).is_err())
+    });
+    stores
+}
+
 struct BytecodeReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -2781,13 +2800,10 @@ impl<'a> BytecodeReader<'a> {
 
     fn read_magic(&mut self) -> Result<()> {
         let len = SETTINGS_BINARY_MAGIC.len();
-        let magic = self
-            .bytes
-            .get(self.pos..self.pos + len)
-            .context("Missing settings bytecode magic")?;
+        let magic = self.bytes.get(self.pos..self.pos + len).context(NO_MAGIC)?;
         self.pos += len;
         if magic != SETTINGS_BINARY_MAGIC {
-            bail!("Invalid settings bytecode magic");
+            bail!(OTHER_MAGIC);
         }
         Ok(())
     }
@@ -2805,7 +2821,7 @@ impl<'a> BytecodeReader<'a> {
     #[inline]
     fn read_u8(&mut self) -> Result<u8> {
         let Some(&b) = self.bytes.get(self.pos) else {
-            bail!("Unexpected end of settings bytecode");
+            bail!(CUT_OFF);
         };
         self.pos += 1;
         Ok(b)
@@ -2818,7 +2834,7 @@ impl<'a> BytecodeReader<'a> {
             .checked_add(len)
             .context("Settings bytecode offset overflow")?;
         if end > self.bytes.len() {
-            bail!("Unexpected end of settings bytecode");
+            bail!(CUT_OFF);
         }
         self.pos = end;
         Ok(&self.bytes[start..end])
@@ -2827,7 +2843,7 @@ impl<'a> BytecodeReader<'a> {
     #[inline]
     fn read_var_u64(&mut self) -> Result<u64> {
         let Some(&first) = self.bytes.get(self.pos) else {
-            bail!("Unexpected end of settings bytecode");
+            bail!(CUT_OFF);
         };
         self.pos += 1;
         if first < 0x80 {
@@ -2837,7 +2853,7 @@ impl<'a> BytecodeReader<'a> {
         let mut shift = 7_u32;
         for _ in 1..10 {
             let Some(&byte) = self.bytes.get(self.pos) else {
-                bail!("Unexpected end of settings bytecode");
+                bail!(CUT_OFF);
             };
             self.pos += 1;
             value |= u64::from(byte & 0x7f) << shift;
@@ -4939,6 +4955,7 @@ fn resolve_ref_index(
     let mut resolved = None;
     let mut unresolved = false;
     let mut explicit_instance_index = None;
+    let mut found_by_id = false;
     let mut accept = |label: &str, candidate: usize| -> Result<()> {
         if let Some(existing) = resolved
             && existing != candidate
@@ -4979,6 +4996,7 @@ fn resolve_ref_index(
             .as_str()
             .context("Ref settingsId must be a string")?;
         let held = lookup.at_settings_id(settings_id, explicit_instance_index);
+        found_by_id = held.is_some();
         // What went and came back at the same path has another id.
         if held.is_some() || at_path.is_none() || explicit_instance_index.is_some() {
             accept_stable("settingsId", held)?;
@@ -5012,7 +5030,8 @@ fn resolve_ref_index(
             accept_stable("debugId", held)?;
         }
     }
-    if path.is_some() {
+    // What moved or got another name since still has its id.
+    if path.is_some() && !found_by_id {
         accept_stable("pathSegments", at_path)?;
     }
     if let Some(raw_path) = ref_value.get("path") {
@@ -6806,6 +6825,34 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_failure_over_a_damaged_store_names_that_store() {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let root = temp_dir("damaged-stores");
+        let _cleanup = crate::system::files::OnDrop::new(|| drop(fs::remove_dir_all(&root)));
+        let store = |service: &str| root.join(format!("instances/{service}.renium"));
+        fs::create_dir_all(root.join("instances")).unwrap();
+        for service in ["Lighting", "Workspace"] {
+            let row = settings_instance(service, service, service, None);
+            let bytes = encode_settings_bytecode(&settings_document(vec![row])).unwrap();
+            fs::write(store(service), bytes).unwrap();
+        }
+        let whole = fs::read(store("Workspace")).unwrap();
+        for damaged in [
+            vec![0; whole.len()],
+            Vec::new(),
+            whole[..whole.len() / 2].to_vec(),
+        ] {
+            fs::write(store("Workspace"), &damaged).unwrap();
+            let error = SettingsBytecode::read_file(&store("Workspace"))
+                .err()
+                .unwrap();
+            let named = damaged_stores(&root, &format!("{error:#}"));
+            assert_eq!(named, [store("Workspace")], "{error:#}");
+        }
+        assert!(damaged_stores(&root, "Studio is not running").is_empty());
     }
 }
 

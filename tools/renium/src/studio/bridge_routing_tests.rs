@@ -460,6 +460,8 @@ pub(crate) fn runs_in(bridge: &BridgeServer, channel: usize, runtime: &str, pid:
         }
     }
     BridgeServer::refresh_channel_snapshots(channel, &sockets);
+    let mut routing = bridge.routing.lock().unwrap();
+    routing.studios.insert(runtime.to_string(), pid);
 }
 
 fn connect_until_registered(address: &str) -> (WebSocket<TcpStream>, Value) {

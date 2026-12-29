@@ -271,7 +271,7 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
-/// The daemon request of `rbx l` and `rbx lc`. `keepAlive` marks the run as
+/// The daemon request of `rbx l` and `rbx lc`. `keepAliveSeconds` marks the run as
 /// the user's own, which no chunk Renium composes itself carries.
 fn luau_command_parameters(args: &ExecuteLuauArgs, timeout: f64) -> Value {
     json!({
@@ -288,7 +288,7 @@ fn luau_command_parameters(args: &ExecuteLuauArgs, timeout: f64) -> Value {
         "collect": args.runner.collect,
         "stop": args.runner.stop,
         "lifetime": args.runner.lifetime,
-        "keepAlive": true,
+        "keepAliveSeconds": LUAU_KEEP_ALIVE_SECONDS,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     })
@@ -762,6 +762,9 @@ fn ensure_luau_ok_in_context(
 /// for the next.
 const LUAU_KEEP_ALIVE_SECONDS: f64 = 120.0;
 
+/// The same for the setup of a test, which stays as long as the test runs.
+const SETUP_KEEP_ALIVE_SECONDS: f64 = 86_400.0;
+
 /// The `executeLuau` request of a user's chunk. A detached runner carries its
 /// own lifetime; any other run that may land in a Play runtime asks the
 /// plugin to keep its runner under `keepAliveSeconds`, a parameter the Edit
@@ -776,8 +779,10 @@ fn user_luau_request(
     if let Some(name) = runner.detach.as_deref() {
         request["detach"] = json!(runner_name(name)?);
         request["lifetimeSeconds"] = json!(runner.lifetime.max(1.0));
-    } else if runner.keep_alive && target != BridgeTarget::Edit {
-        request["keepAliveSeconds"] = json!(LUAU_KEEP_ALIVE_SECONDS);
+    } else if let Some(seconds) = runner.keep_alive
+        && target != BridgeTarget::Edit
+    {
+        request["keepAliveSeconds"] = json!(seconds);
         request["goesOn"] = json!(frames::goes_on(code));
     }
     Ok(request)
@@ -1025,7 +1030,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
         request["tracking"] = json!(args.tracking);
     }
-    let kept = request.get("keepAliveSeconds").is_some();
+    let kept = request["keepAliveSeconds"].as_f64();
     let limit = timeout + 10.0;
     let (mut result, lift) = send_luau(bridge, target, player, request, Some(&written), limit)?;
     if result["timedOut"] == true
@@ -1048,7 +1053,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
     }
-    if kept {
+    if kept.is_some() {
         strip_kept_runner_fields(&mut result);
     }
     if let Some(lift) = lift {
@@ -1058,16 +1063,15 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
                 runner_lift(bridge, target, player, name),
                 args.runner.lifetime,
             ),
-            None if kept && frames::goes_on(&written) => fps::leave_on(
-                lift,
-                runner_lift(bridge, target, player, ""),
-                LUAU_KEEP_ALIVE_SECONDS,
-            ),
-            None => {}
+            None => {
+                if let Some(seconds) = kept.filter(|_| frames::goes_on(&written)) {
+                    fps::leave_on(lift, runner_lift(bridge, target, player, ""), seconds);
+                }
+            }
         }
     }
     // Advice goes to the runs a caller wrote, not to chunks Renium composes.
-    if args.runner.keep_alive && args.runner.detach.is_none() {
+    if args.runner.keep_alive.is_some() && args.runner.detach.is_none() {
         let resent = sent_whole
             .then(|| lock_token_advice().resent(&written))
             .flatten()
@@ -1444,6 +1448,9 @@ impl PlayFixture {
             let mut params =
                 result_chunk_parameters(code, "server", args.until_timeout.max(1.), args);
             params["editRuntimeId"] = result["editRuntimeId"].clone();
+            if name == "setup" {
+                params["keepAliveSeconds"] = json!(SETUP_KEEP_ALIVE_SECONDS);
+            }
             params["ownedLaunch"] = json!(
                 args.owned_launch
                     .as_deref()
@@ -2186,6 +2193,9 @@ fn errors_to_report(
         let earlier = side.as_object_mut()?.remove("earlierErrors")?;
         earlier.as_u64()
     };
+    if !args.errors {
+        console::drop_chat_start(&mut errors);
+    }
     let sides = errors.as_object_mut().into_iter();
     let earlier = sides
         .flat_map(|sides| sides.values_mut())
@@ -2869,6 +2879,7 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
         "editPid",
         "editRuntimeId",
         "endedLaunchNonce",
+        "lastTest",
         "sessionDevice",
         "restoringDevice",
     ] {
@@ -3689,11 +3700,11 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
                 "added": names,
                 "clients": server_player_names(bridge, &server).map_or(clients.len(), |names| names.len()),
             });
-            let opened =
-                studio_play_status_for_runtime(bridge, &edit.runtime_id, None).and_then(|status| {
-                    let device = Some(&status["sessionDevice"]).filter(|device| device.is_object());
-                    device::open_clients(bridge, &edit.runtime_id, &added, device, wait)
-                });
+            let opened = PlayState::read(bridge, &edit.runtime_id, None).and_then(|state| {
+                let device =
+                    Some(&state.status["sessionDevice"]).filter(|device| device.is_object());
+                device::open_clients(bridge, &edit.runtime_id, &added, device, wait)
+            });
             match opened {
                 Ok(Some(device)) => result["device"] = device,
                 Ok(None) => {}
@@ -3710,7 +3721,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
             last_progress = Instant::now();
             watch.begun = true;
         }
-        watch.check_windows()?;
+        watch.check_windows(&clients, false)?;
         // An added client can be loading before its bridge exists. Check
         // once at the old deadline and give a real launch the usual time.
         let check_launch = !watch.begun && started.elapsed() >= MULTI_START_SIGN_TIMEOUT;
@@ -4121,6 +4132,7 @@ fn new_play_launch(
         ),
         edit_runtime_id: edit_runtime_id.to_string(),
         net,
+        first: true,
     })
 }
 
@@ -4587,7 +4599,8 @@ fn start_play_with_retries(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
+        let mut launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
+        launch.first = attempts == 1;
         let outcome = start_attempt(bridge, &launch, plan, args, saves, device, wait)?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => {
@@ -4875,9 +4888,36 @@ struct LaunchWatch {
     /// The windows of a test with several players and the role of each.
     windows: HashMap<u32, &'static str>,
     looked: Instant,
+    /// The windows that did nothing at the last looks.
+    idle: HashMap<u32, Idle>,
     /// The windows of tests that ran before without an Edit window.
     left_before: HashSet<u32>,
     last_test: Option<StandingStill>,
+}
+
+/// A window of a test that has not connected yet: its log, how much that and the
+/// processors' work for it have grown, and how many looks ago they last did.
+#[derive(Default)]
+struct Idle {
+    log: Option<PathBuf>,
+    length: u64,
+    worked: Duration,
+    looks: u32,
+}
+
+/// So many looks, one a second, find a window that does nothing before it counts
+/// as standing still. One that starts writes to its log every few seconds.
+const LOOKS_AT_STANDSTILL: u32 = 20;
+/// Less work than this between two looks is that of a window that only waits.
+const HARDLY_ANY_WORK: Duration = Duration::from_millis(100);
+
+impl Idle {
+    fn look(&mut self, length: u64, worked: Duration) -> bool {
+        let rests = length == self.length && worked < self.worked + HARDLY_ANY_WORK;
+        self.looks = if rests { self.looks + 1 } else { 0 };
+        (self.length, self.worked) = (length, worked);
+        self.looks >= LOOKS_AT_STANDSTILL
+    }
 }
 
 /// A window that opened just as its Edit window went has nobody else to end it.
@@ -4919,6 +4959,7 @@ impl LaunchWatch {
             begun: false,
             windows: HashMap::new(),
             looked: Instant::now(),
+            idle: HashMap::new(),
             left_before: windows_left(&table),
             last_test: None,
         }
@@ -4958,16 +4999,63 @@ impl LaunchWatch {
 
     /// Fails once a window of the test has gone again: the others would wait
     /// for it.
-    fn check_windows(&mut self) -> Result<()> {
+    ///
+    /// Says which one stands still for good, after closing them all: Studio then
+    /// ends the test, and the start can be made again.
+    fn check_windows(&mut self, clients: &[Value], closes: bool) -> Result<Option<String>> {
         if self.looked.elapsed() < Duration::from_secs(1) {
-            return Ok(());
+            return Ok(None);
         }
         self.looked = Instant::now();
         // Studio has noted the server that the look before this one found.
         if self.serves() {
             self.last_test = None;
         }
-        self.look()
+        self.look()?;
+        if !closes {
+            return Ok(None);
+        }
+        let Some((pid, role)) = self.standing_still(clients) else {
+            return Ok(None);
+        };
+        close_test_processes(self.windows.keys().copied().collect());
+        let whose = if role == BRIDGE_ROLE_PLAY_SERVER {
+            "the test server"
+        } else {
+            "a player"
+        };
+        Ok(Some(format!(
+            "the window of {whose} (pid {pid}) stood still for {LOOKS_AT_STANDSTILL} s while it opened"
+        )))
+    }
+
+    /// Players that start with their server wait for it, so they are looked at
+    /// once it runs.
+    fn standing_still(&mut self, clients: &[Value]) -> Option<(u32, &'static str)> {
+        let connected = |pid: u32| clients.iter().any(|client| client["pid"] == pid);
+        let serves = (clients.iter()).any(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
+            || (self.windows.values()).all(|role| *role == BRIDGE_ROLE_PLAY_CLIENT);
+        let expected = self.windows.iter().filter(|(pid, role)| {
+            !connected(**pid) && (serves || **role == BRIDGE_ROLE_PLAY_SERVER)
+        });
+        for (&pid, &role) in expected {
+            let idle = self.idle.entry(pid).or_default();
+            if idle.log.is_none() {
+                let started = crate::studio::diagnosis::studio_process_started_unix(pid);
+                idle.log = crate::studio::diagnosis::studio_log_for_process(pid, started);
+            }
+            let Some(worked) = crate::daemon::worked(pid) else {
+                continue;
+            };
+            // One that stopped before it named itself in its log has none here.
+            let log = (idle.log.as_ref()).and_then(|log| log.metadata().ok());
+            if idle.look(log.map_or(0, |log| log.len()), worked)
+                && !crate::studio::diagnosis::a_question_waits()
+            {
+                return Some((pid, role));
+            }
+        }
+        None
     }
 
     fn look(&mut self) -> Result<()> {
@@ -5285,8 +5373,11 @@ fn launch_play_session(
             }
         };
         watch.observe(status.as_ref().ok(), &clients);
-        if own_windows {
-            watch.check_windows()?;
+        // A window that waits for a slow network or a busy computer looks the
+        // same as one that stands still, so the next try gets all its time.
+        let tries_again = launch.first && started.elapsed() < START_RETRY_WINDOW * 9 / 10;
+        if own_windows && let Some(reason) = watch.check_windows(&clients, tries_again)? {
+            return Ok(LaunchOutcome::Ignored(reason));
         }
         if plan.start_was_ignored(unseen.elapsed(), watch.begun) {
             return Ok(LaunchOutcome::Ignored(format!(
@@ -5395,8 +5486,7 @@ fn restart_play_result(
     let running = state.is_running();
     let remembered = sessions::launched_as(&edit_runtime_id);
     let remembered_plan = remembered.map(|(plan, _)| plan);
-    let ended = |client: &Value| has_ended(&state.status, client);
-    let previous = if running && !state.running.iter().any(ended) {
+    let previous = if running {
         running_session_plan(&state.status, &state.running, remembered_plan)
     } else {
         remembered_plan
@@ -5653,10 +5743,10 @@ fn play_virtual_input(
             let waits = awaited.is_some_and(|(step, clock)| {
                 result.get("failedStep").and_then(Value::as_u64) == step
                     && click_target_may_appear(&failure.message, step, &result)
-                    && clock.seconds() < CLICK_TARGET_WAIT
+                    && clock.seconds() < target_wait(&failure.message)
             });
             if !waits {
-                return Err(failure.into());
+                return Err(after_missed_look(failure, merged.as_ref()).into());
             }
             pause(bridge, CLICK_TARGET_POLL);
         };
@@ -5698,6 +5788,20 @@ fn play_virtual_input(
         });
     }
     merged.context("Virtual input needs at least one action")
+}
+
+/// Adds to a refusal what the last look before it ended on, where that was not
+/// what it was to look at.
+fn after_missed_look(
+    mut failure: VirtualInputFailure,
+    before: Option<&Value>,
+) -> VirtualInputFailure {
+    let last = before.and_then(|answer| answer["looks"].as_array()?.last());
+    let view = last.and_then(|look| look["view"].as_str());
+    if let Some(view) = view.filter(|view| !view.starts_with("on ")) {
+        failure.message = format!("{}. The look before it: {view}", failure.message);
+    }
+    failure
 }
 
 fn is_click(action: &Value) -> bool {
@@ -5827,9 +5931,21 @@ fn with_clickable_now(message: &str, source: &Value) -> String {
 
 /// How long a click waits for its target to exist, show and be reachable.
 const CLICK_TARGET_WAIT: f64 = 2.0;
+/// The same where the window has yet to draw it, as on a busy computer.
+const DRAWN_TARGET_WAIT: f64 = 8.0;
 const CLICK_TARGET_POLL: Duration = Duration::from_millis(150);
 
 const PRESS_ANSWER_MS: u64 = 1_500;
+
+const NOT_DRAWN_YET: &str = " is not drawn yet: ";
+
+fn target_wait(refusal: &str) -> f64 {
+    if refusal.contains(NOT_DRAWN_YET) {
+        DRAWN_TARGET_WAIT
+    } else {
+        CLICK_TARGET_WAIT
+    }
+}
 
 /// Whether a click was refused before it was sent for a reason that time can
 /// mend: the target is not there yet, not shown yet or still covered. Before
@@ -5839,9 +5955,12 @@ fn click_target_may_appear(message: &str, step: Option<u64>, answer: &Value) -> 
     if step <= Some(1) {
         return answer["open"].is_null()
             && message.starts_with("GUI element ")
-            && (message.contains(" is not visible: ") || message.contains(" is covered by "));
+            && [NOT_DRAWN_YET, " is not visible: ", " is covered by "]
+                .iter()
+                .any(|reason| message.contains(reason));
     }
     [
+        NOT_DRAWN_YET,
         " is not visible: ",
         " is not on screen; ",
         " is covered by ",
@@ -7389,6 +7508,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             });
             gui_capture::Source::View
         }
+        Err(refused) if cfg!(target_os = "macos") => return Err(refused),
         Err(refused) => bail!(
             "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         ),
@@ -8405,6 +8525,10 @@ impl PlayState {
         let (running, closing) = running_windows(&status, edit_pid, clients, |client| {
             play_client_is_running(bridge, client)
         });
+        let mut status = status;
+        if (running.iter()).any(|client| has_ended(&status, client)) {
+            take_up(&mut status);
+        }
         Ok(Self {
             status,
             running,
@@ -8451,6 +8575,24 @@ impl PlayState {
 /// Whether `client` belongs to the test that the Edit window saw end last.
 fn has_ended(status: &Value, client: &Value) -> bool {
     client["launchNonce"].is_string() && client["launchNonce"] == status["endedLaunchNonce"]
+}
+
+/// Makes the status of an Edit window that took its test for ended that of the
+/// running test again.
+fn take_up(status: &mut Value) {
+    let mut test = status["lastTest"].take();
+    for key in ["mode", "players", "sessionDevice"] {
+        status[key] = test[key].take();
+    }
+    status["launchNonce"] = status["endedLaunchNonce"].clone();
+    status["running"] = json!(true);
+}
+
+/// Whether the test of a window that says it has none goes on, for the end of
+/// another Studio's test was taken for its own.
+pub(crate) fn test_goes_on(bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
+    PlayState::read(bridge, edit_runtime_id, PLAY_POLL_LIMIT)
+        .is_ok_and(|state| play_status_is_running(&state.status))
 }
 
 /// The windows of a test, those that still run apart from those that close.
@@ -8643,18 +8785,23 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 const SERVER_IS_FROZEN: Duration = Duration::from_secs(35);
 /// A stop that takes this long says what it waited for.
 const SLOW_STOP: Duration = Duration::from_secs(3);
+/// One in which nothing of the game took long is only told from here on.
+const VERY_SLOW_STOP: Duration = Duration::from_secs(10);
 
-fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> String {
-    if waits.is_empty() {
-        let seconds = began.elapsed().unwrap_or_default().as_secs();
-        if !game_ran {
-            return format!("the test was still starting; Studio took {seconds} s to end it");
-        }
-        return format!(
-            "the game took {seconds} s to close; `rbx sg BindToClose` finds what it runs then"
-        );
+fn stop_waited_for(waits: &[String], game_ran: bool, began: SystemTime) -> Option<String> {
+    if !waits.is_empty() {
+        return Some(waits.join("; "));
     }
-    waits.join("; ")
+    let took = began.elapsed().unwrap_or_default();
+    let seconds = took.as_secs();
+    match game_ran {
+        false => Some(format!(
+            "the test was still starting; Studio took {seconds} s to end it"
+        )),
+        true => {
+            (took >= VERY_SLOW_STOP).then(|| format!("Studio took {seconds} s to end the test"))
+        }
+    }
 }
 
 /// Ends the test of an Edit window and returns once its DataModels are gone.
@@ -8735,6 +8882,7 @@ pub(crate) fn stop_play_session(
                     state = current;
                     None
                 }
+                Err(error) if bridge.studio_ended(edit_runtime_id) => return Err(error),
                 Err(error) => Some(error),
             };
             if own_processes && frozen.is_none() {
@@ -8753,6 +8901,7 @@ pub(crate) fn stop_play_session(
                         let closing =
                             crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
                         stop_waited_for(&closing.waits, !connected.is_empty(), began)
+                            .unwrap_or_default()
                     }
                 };
                 bail!(
@@ -8775,12 +8924,10 @@ pub(crate) fn stop_play_session(
         result["waitedFor"] = json!(
             "another Studio's test had ended, and Studio's Edit window had taken this one for ended too; its server waits 4 s for the window then"
         );
-    } else if began.elapsed().unwrap_or_default() >= SLOW_STOP {
-        result["waitedFor"] = json!(stop_waited_for(
-            &closing.waits,
-            !connected.is_empty(),
-            began
-        ));
+    } else if began.elapsed().unwrap_or_default() >= SLOW_STOP
+        && let Some(reason) = stop_waited_for(&closing.waits, !connected.is_empty(), began)
+    {
+        result["waitedFor"] = json!(reason);
     }
     if !closing.errors.is_empty() {
         result["closeErrors"] = json!(closing.errors);
@@ -8907,6 +9054,8 @@ pub(crate) struct TestLaunch {
     pub(crate) nonce: String,
     pub(crate) edit_runtime_id: String,
     pub(crate) net: Option<Preset>,
+    /// Whether this is the first try of its command.
+    pub(crate) first: bool,
 }
 
 #[cfg(test)]
@@ -9459,6 +9608,26 @@ mod play_state_tests {
     }
 
     #[test]
+    fn a_stop_ends_when_studio_crashes() {
+        let mut studio = crate::tests::support::sleeper();
+        let bridge = fixture();
+        let running = |_: &Value| json!({ "ok": true, "running": true, "mode": "play" });
+        let window = data_model(&bridge, edit_info("edit", 20), running);
+        runs_in(&bridge, 0, "edit", studio.id());
+        let began = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                studio.kill().unwrap();
+                studio.wait().unwrap();
+                window.shutdown(std::net::Shutdown::Both).unwrap();
+            });
+            assert!(stop_play_session(&bridge, "edit", None, &thread::sleep).is_err());
+        });
+        assert!(began.elapsed() < STOP_TIMEOUT / 4);
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn a_test_without_a_plugin_to_ask_is_ended_by_studio_itself() {
         use std::io::{BufRead, BufReader, Write};
@@ -9792,6 +9961,7 @@ mod play_state_tests {
             nonce: "launch".into(),
             edit_runtime_id: "edit".into(),
             net: None,
+            first: true,
         };
         let outcome = |status: Value, begun| {
             launch_status_outcome(&status, &launch, PlayLaunchPlan::Play, begun, false)
@@ -9844,6 +10014,7 @@ mod play_state_tests {
             nonce: "late".into(),
             edit_runtime_id: window.into(),
             net: None,
+            first: true,
         };
         let error = start_fixture_launch(&bridge, &launch, &thread::sleep).unwrap_err();
         assert!(
@@ -9915,6 +10086,55 @@ mod play_state_tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_refusal_tells_that_the_look_before_it_missed() {
+        let said = |view: Value| {
+            let failure = VirtualInputFailure {
+                message: "Workspace.Shop is not on screen".into(),
+                step: Some(2),
+            };
+            let before = json!({ "looks": [{ "step": 1, "view": view }] });
+            after_missed_look(failure, Some(&before)).message
+        };
+        assert_eq!(
+            said(json!("on Workspace.Shop")),
+            "Workspace.Shop is not on screen"
+        );
+        assert_eq!(said(Value::Null), "Workspace.Shop is not on screen");
+        assert_eq!(
+            said(json!(
+                "its middle is on Workspace.Wall, not on Workspace.Shop"
+            )),
+            "Workspace.Shop is not on screen. The look before it: its middle is on Workspace.Wall, not on Workspace.Shop"
+        );
+    }
+
+    #[test]
+    fn a_window_that_writes_or_works_does_not_stand_still() {
+        let mut idle = Idle::default();
+        let mut looks = |count, grows: u64, works: u64| {
+            (0..count).any(|_| {
+                let worked = idle.worked + Duration::from_millis(works);
+                idle.look(idle.length + grows, worked)
+            })
+        };
+        assert!(!looks(100, 1, 0), "it writes");
+        assert!(!looks(100, 0, 200), "it works");
+        assert!(!looks(LOOKS_AT_STANDSTILL - 1, 0, 20));
+        assert!(!looks(1, 1, 0), "it goes on");
+        assert!(!looks(LOOKS_AT_STANDSTILL - 1, 0, 20));
+        assert!(looks(1, 0, 20));
+        let own = std::process::id();
+        let before = crate::daemon::worked(own).unwrap();
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(60) {
+            std::hint::spin_loop();
+        }
+        let spent = crate::daemon::worked(own).unwrap() - before;
+        assert!(spent > Duration::ZERO, "{spent:?}");
+        assert!(crate::daemon::worked(0x7fff_fff0).is_none());
     }
 
     #[test]
@@ -11425,7 +11645,9 @@ mod virtual_input_tests {
         let covered = "GUI element A.B is covered by A.Popup";
         let later = |message: &str| click_target_may_appear(message, Some(2), &json!({}));
         let first = |message: &str| click_target_may_appear(message, Some(1), &json!({}));
-        for message in [hidden, covered] {
+        let undrawn = "GUI element A.B is not drawn yet: its window shows nothing of it at 5,9";
+        assert!(target_wait(undrawn) > target_wait(covered));
+        for message in [hidden, covered, undrawn] {
             assert!(later(message) && first(message));
             let open = json!({ "open": "A is open; inp click A.Close closes it" });
             assert!(click_target_may_appear(message, Some(2), &open));
@@ -11437,7 +11659,7 @@ mod virtual_input_tests {
         for message in [
             "Path segment 'Shop' not found under Players.A.PlayerGui.Main",
             "Path segment 'Redeem' matched nothing under Main.Shop. Nearby: Main.Shop.Close",
-            "Workspace.Door is not on screen; go there first (rbx go)",
+            "Workspace.Door is not on screen; look at it or go there first (look Workspace.Door, rbx go)",
         ] {
             assert!(later(message) && !first(message));
         }

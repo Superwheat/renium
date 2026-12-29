@@ -637,7 +637,7 @@ pub(crate) fn swap_red_and_blue(pixels: &mut [u8]) {
 
 /// Refuses where the system lets this process copy no window.
 pub(crate) fn preflight_capture_access() -> Result<()> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     platform::preflight_capture_access()?;
     Ok(())
 }
@@ -1651,7 +1651,7 @@ mod platform {
 
     /// The window's own rendering of the view, without the rows at its top
     /// that Studio's buttons reach into: a window does not draw them.
-    pub(super) fn rendered(place: &Place) -> Result<Pixels> {
+    pub(super) fn rendered(_: u32, place: &Place) -> Result<Pixels> {
         let (width, height, mut pixels) = print_hwnd_pixels(place.view as isize)?;
         let shown = height.min(place.shown.3 as u32);
         pixels.drain(..((height - shown) * width * 4) as usize);
@@ -2616,7 +2616,6 @@ mod platform {
     const MENU_BAR_HEIGHT: f64 = 40.0;
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGGetDisplaysWithPoint(
             point: CGPoint,
             max_displays: u32,
@@ -2627,29 +2626,6 @@ mod platform {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
         fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
         -> bool;
-        fn CGWindowListCreateImage(
-            screen_bounds: CGRect,
-            options: u32,
-            window_id: u32,
-            image_options: u32,
-        ) -> *mut c_void;
-        fn CGImageGetWidth(image: *const c_void) -> usize;
-        fn CGImageGetHeight(image: *const c_void) -> usize;
-        fn CGImageRelease(image: *mut c_void);
-        fn CGImageCreateWithImageInRect(image: *const c_void, rect: CGRect) -> *mut c_void;
-        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
-        fn CGColorSpaceRelease(space: *mut c_void);
-        fn CGBitmapContextCreate(
-            data: *mut c_void,
-            width: usize,
-            height: usize,
-            bits_per_component: usize,
-            bytes_per_row: usize,
-            space: *mut c_void,
-            bitmap_info: u32,
-        ) -> *mut c_void;
-        fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *const c_void);
-        fn CGContextRelease(context: *mut c_void);
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -3797,90 +3773,20 @@ mod platform {
         Ok(studio_view(pid, false)?.filter(|place| place.view == view))
     }
 
-    pub fn preflight_capture_access() -> Result<()> {
-        // Never open a TCC prompt from a compatibility probe or an unattended capture.
-        anyhow::ensure!(
-            unsafe { CGPreflightScreenCaptureAccess() },
-            "macOS Screen Recording permission is not granted to this Renium process; only the owner can allow it"
-        );
-        Ok(())
-    }
-
-    pub(crate) struct Paper;
+    pub(crate) struct Paper(u32);
 
     impl Paper {
-        pub(super) fn new() -> Result<Self> {
-            preflight_capture_access()?;
-            Ok(Self)
+        pub(super) fn new(pid: u32) -> Result<Self> {
+            Ok(Self(pid))
         }
 
         pub(super) fn draw(&mut self, place: &Place) -> Result<Pixels> {
-            shown_in(place.window as u32, place.shown)
+            rendered(self.0, place)
         }
     }
 
-    pub(super) fn rendered(place: &Place) -> Result<Pixels> {
-        Paper::new()?.draw(place)
-    }
-
-    /// This part of a window, in the pixels of its screen.
-    fn shown_in(window: u32, shown: (i32, i32, i32, i32)) -> Result<Pixels> {
-        const INCLUDING_WINDOW: u32 = 1 << 3;
-        const BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
-        const BEST_RESOLUTION: u32 = 1 << 3;
-        const BLUE_GREEN_RED: u32 = 2 << 12 | 6;
-        let rect = |x: f64, y: f64, width: f64, height: f64| CGRect {
-            origin: CGPoint { x, y },
-            size: CGSize { width, height },
-        };
-        let whole = rect(f64::INFINITY, f64::INFINITY, 0.0, 0.0);
-        let (left, top, width, height) = shown;
-        let size = (width as usize, height as usize);
-        let mut pixels = vec![0; size.0 * size.1 * 4];
-        unsafe {
-            let window = CGWindowListCreateImage(
-                whole,
-                INCLUDING_WINDOW,
-                window,
-                BOUNDS_IGNORE_FRAMING | BEST_RESOLUTION,
-            );
-            if window.is_null() {
-                bail!(
-                    "CGWindowListCreateImage failed; grant the Screen Recording permission to the terminal running renium (System Settings > Privacy & Security)"
-                );
-            }
-            let place = rect(left.into(), top.into(), width.into(), height.into());
-            let image = CGImageCreateWithImageInRect(window, place);
-            CGImageRelease(window);
-            let whole =
-                !image.is_null() && (CGImageGetWidth(image), CGImageGetHeight(image)) == size;
-            let colors = CGColorSpaceCreateDeviceRGB();
-            let context = CGBitmapContextCreate(
-                pixels.as_mut_ptr().cast(),
-                size.0,
-                size.1,
-                8,
-                size.0 * 4,
-                colors,
-                BLUE_GREEN_RED,
-            );
-            if whole && !context.is_null() {
-                let all = rect(0.0, 0.0, width.into(), height.into());
-                CGContextDrawImage(context, all, image);
-            }
-            if !context.is_null() {
-                CGContextRelease(context);
-            }
-            if !colors.is_null() {
-                CGColorSpaceRelease(colors);
-            }
-            if !image.is_null() {
-                CGImageRelease(image);
-            }
-            ensure!(whole, "Studio's window changed while it was captured");
-            ensure!(!context.is_null(), "CGBitmapContextCreate failed");
-        }
-        Ok((size.0 as u32, size.1 as u32, pixels))
+    pub(super) fn rendered(pid: u32, place: &Place) -> Result<Pixels> {
+        crate::studio::film::whole(pid, place)
     }
 }
 

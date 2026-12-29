@@ -37,7 +37,7 @@ pub(crate) struct Paper {
 }
 
 impl Paper {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new(_: u32) -> Result<Self> {
         let dc = unsafe { CreateCompatibleDC(null_mut()) };
         ensure!(
             !dc.is_null(),
@@ -346,7 +346,7 @@ mod tests {
             let size = std::mem::size_of::<BITMAP>() as i32;
             unsafe { GetObjectW(bitmap as _, size, (&raw mut described).cast()) != 0 }
         };
-        let mut capture = Paper::new().unwrap();
+        let mut capture = Paper::new(0).unwrap();
         let dc = capture.dc;
         for (width, height) in [(64, 32), (97, 65), (128, 128), (64, 32)] {
             let replaced = capture.bitmap;

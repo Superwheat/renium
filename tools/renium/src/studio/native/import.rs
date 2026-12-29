@@ -19,9 +19,8 @@ use crate::editor::types::{
     ServiceReaderFallback, import_property_omissions,
 };
 use crate::rbx::decode::{
-    NativeOverlayRequest, NativePropertyFilter, RbxSettingsConversionOptions,
-    fetch_native_overlay_batches, native_property_filter, overlay_property_names_value,
-    rbx_properties_to_settings_records,
+    NativeOverlayRequest, NativePropertyFilter, RbxSettingsConversionOptions, fetch_native_overlay,
+    native_property_filter, overlay_property_names_value, rbx_properties_to_settings_records,
 };
 use crate::rbx::encode::{collect_rbx_subtree_preorder, rbx_property_descriptor};
 #[cfg(test)]
@@ -1267,12 +1266,10 @@ fn fetch_package_preflight_overlay_properties(
                 group.instance_count
             );
         }
-        let overlay = fetch_native_overlay_batches(
+        let overlay = fetch_native_overlay(
             bridge,
             NativeOverlayRequest {
                 service: &group.service,
-                start_index: 1,
-                take_count: group.instance_count,
                 instance_count: group.instance_count,
                 overlay_id: export_id,
                 overlay_variant: "package-preflight-defaults",
@@ -1282,6 +1279,7 @@ fn fetch_package_preflight_overlay_properties(
                 enum_value_names_by_type: &export.enum_value_names_by_type,
                 class_names: &group.class_names,
             },
+            None,
         )?;
         for item in overlay.items {
             if item.properties.is_empty() {

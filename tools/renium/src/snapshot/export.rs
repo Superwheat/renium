@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -17,11 +17,12 @@ use crate::app::output::{compact_text_output, log_global, print_json_result};
 use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
+use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, PlacesTaken, ProjectSnapshot, PulledEdits, ScopeSet,
-    SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
-    entry_publish_state, keep_order, kept_order, last_synced_store, places_in_files, pulled_edits,
-    script_folders, sync_services,
+    KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken, ProjectSnapshot, PulledEdits,
+    ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths,
+    capture_snapshot, entry_publish_state, keep_order, kept_order, last_synced_store,
+    places_in_files, pulled_edits, script_folders, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -100,6 +101,7 @@ pub(crate) fn is_transient_bridge_error(err: &anyhow::Error) -> bool {
         .join(": ");
     [
         crate::studio::bridge::BUSY,
+        crate::studio::bridge::NOT_YET,
         "Bridge call failed",
         "Bridge send failed",
         "Bridge read failed",
@@ -1234,6 +1236,46 @@ impl ExportProjectStage {
         Ok(referred)
     }
 
+    /// Has the references of the pulled `stores` into those that a pull of some
+    /// services leaves name what these hold, and answers the stores that
+    /// changes.
+    fn refer_into_left_stores(
+        &self,
+        project_root: &Path,
+        stores: &[PathBuf],
+        staged: &PathMap<PublishEntryState>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut named = Vec::new();
+        if self.pull_guard.is_none() || stores.is_empty() {
+            return Ok(named);
+        }
+        let mut left = BTreeMap::new();
+        for source_root in self.source_roots(project_root)? {
+            left.extend(store_paths(&source_root)?);
+        }
+        left.retain(|_, file| {
+            let store = file.strip_prefix(project_root);
+            store.is_ok_and(|store| !staged.contains_key(store))
+        });
+        let Some(mut left) = LeftStores::of(left) else {
+            return Ok(named);
+        };
+        for store in stores {
+            let (path, file) = (self.project_root.join(store), project_root.join(store));
+            let (pulled, files) = (fs::read(&path)?, fs::read(file)?);
+            let Some(now) = left.as_the_files_name(&pulled, &files)? else {
+                continue;
+            };
+            let now = match align_settings_bytes_to_reference(&files, &now)? {
+                SettingsAlignment::Equivalent => files,
+                SettingsAlignment::Changed(_) => now,
+            };
+            write_bytes_if_changed(&path, &now)?;
+            named.push(store.clone());
+        }
+        Ok(named)
+    }
+
     /// Makes the publication keep each file `guard` finds changed, or, with
     /// `stops`, fail with nothing written where it would overwrite or delete
     /// one.
@@ -1347,6 +1389,8 @@ impl ExportProjectStage {
             }
         }
         refresh_publish_hashes(&self.project_root, &mut staged, alignments)?;
+        let named = self.refer_into_left_stores(project_root, &settings_candidates, &staged)?;
+        refresh_publish_hashes(&self.project_root, &mut staged, &named)?;
         log_phase("settings alignment", phase);
         let phase = Instant::now();
         let same_text: Vec<PathBuf> = current
@@ -1506,13 +1550,23 @@ impl ExportProjectStage {
         let phase = Instant::now();
         crate::project::version_control::wait_while_git_reads(project_root);
         let mut exchanges = cfg!(unix);
+        let destination_of = |relative: &PathBuf| {
+            let destination = project_root.join(relative);
+            match self.project_root.join(relative).is_file() {
+                true => written_place(&destination).into_owned(),
+                false => destination,
+            }
+        };
+        let begun = history::Swaps::of(
+            &self.container,
+            [&self.project_root, &backup_root],
+            (write_paths.iter()).map(|relative| (relative.clone(), destination_of(relative))),
+        );
+        let begun = history::begin_swaps(project_root, begun)?;
         let publish_result = (|| -> Result<()> {
             for relative in &write_paths {
                 let staged = self.project_root.join(relative);
-                let mut destination = project_root.join(relative);
-                if staged.is_file() {
-                    destination = written_place(&destination).into_owned();
-                }
+                let destination = destination_of(relative);
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)
                         .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -1596,9 +1650,11 @@ impl ExportProjectStage {
                 }
                 .into());
             }
+            begun.into_iter().for_each(history::Unfinished::done);
             self.active = true;
             return Err(error);
         }
+        begun.into_iter().for_each(history::Unfinished::done);
         log_phase("file swaps", phase);
         drop(swapping);
         self.active = false;
@@ -2871,7 +2927,8 @@ fn own_entries<E>(
 
 /// Whether a capture of Studio writes files like the one at `path`.
 pub(crate) fn holds_instances(path: &Path) -> bool {
-    crate::automation::reconcile::is_source_path(path) || is_store_path(path)
+    (crate::automation::reconcile::is_source_path(path) || is_store_path(path))
+        && !crate::system::listing::is_apple_double(path)
 }
 
 impl PullGuard {
@@ -3139,12 +3196,7 @@ impl SyncedFiles {
         if scopes.is_empty() && settled.is_empty() {
             return Ok(self);
         }
-        let store_digests = |files: &PathMap<String>| {
-            let stores = files.iter().filter(|(path, _)| is_store_path(path));
-            stores.map(|(_, digest)| digest.clone()).collect()
-        };
         let mut files = Arc::unwrap_or_clone(self.hashes);
-        let named: HashSet<String> = store_digests(&files);
         let selected = ScopeSet::new(scopes);
         // The files may have a script in another form than both sides held.
         let scripts = kept.iter().filter(|path| is_source_path(path));
@@ -3158,7 +3210,7 @@ impl SyncedFiles {
             || {
                 files.retain(|path, digest| {
                     let goes = covers(path);
-                    if goes && is_source_path(path) {
+                    if goes {
                         held.insert(std::mem::take(digest));
                     }
                     !goes
@@ -3193,13 +3245,15 @@ impl SyncedFiles {
         if aside != known {
             aside.write(&synced.path)?;
         }
-        let stale = !named.is_subset(&store_digests(&synced.hashes));
-        keep_synced_stores(&synced.path, &stores, stale)?;
+        keep_synced_stores(&synced.path, &stores)?;
         let scripts = (others.iter())
             .filter(|(path, digest)| is_source_path(path) && !held.contains(digest))
             .collect::<Vec<_>>();
-        keep_mixed_scripts(&synced.path, &scripts, &synced.hashes)?;
-        keep_described_files(&synced.path, &others, &synced.hashes)?;
+        keep_mixed_scripts(&synced.path, &scripts)?;
+        keep_described_files(&synced.path, &others)?;
+        for copies in [synced_stores, mixed_copies, described_copies] {
+            synced.drop_copies(&copies(&synced.path), &held)?;
+        }
         KnownUnkept::forget_replaced(&synced, &stores)?;
         Ok(synced)
     }
@@ -3226,6 +3280,44 @@ impl SyncedFiles {
             }
         }
         others
+    }
+
+    /// Removes the copies in `directory` that no state names any more, where
+    /// this one `held` some of them before. Others may be another command's,
+    /// which names them in a moment, so those go once they are old.
+    fn drop_copies(&self, directory: &Path, held: &HashSet<String>) -> Result<()> {
+        const OLD: Duration = Duration::from_secs(3600);
+        let (Ok(copies), Some(states)) = (fs::read_dir(directory), self.path.parent()) else {
+            return Ok(());
+        };
+        let mut unnamed = (copies.flatten())
+            .map(|copy| (copy.file_name().to_string_lossy().into_owned(), copy))
+            .collect::<HashMap<_, _>>();
+        for digest in self.hashes.values() {
+            unnamed.remove(digest);
+        }
+        if !unnamed.keys().any(|name| held.contains(name)) {
+            return Ok(());
+        }
+        for entry in fs::read_dir(states)? {
+            let path = entry?.path();
+            if path.to_string_lossy().ends_with(".pull.rmp")
+                && let Ok(Some(files)) = Self::read(path)
+            {
+                for digest in files.hashes.values() {
+                    unnamed.remove(digest);
+                }
+            }
+        }
+        for (name, copy) in unnamed {
+            let written = copy.metadata().and_then(|copy| copy.modified());
+            let is_old = || written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD));
+            if held.contains(&name) || is_old() {
+                let _ = fs::remove_file(copy.path());
+            }
+        }
+        let _ = fs::remove_dir(directory);
+        Ok(())
     }
 
     fn copies(&self, path: &Path) -> PathBuf {
@@ -3326,11 +3418,10 @@ fn synced_stores(state: &Path) -> PathBuf {
     state.with_file_name("stores")
 }
 
-/// Keeps a copy of each of `stores`, and with `stale` drops those that no state
-/// names any more. No link to the store: what overwrites that in place would
-/// overwrite both.
-fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -> Result<()> {
-    let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
+/// Keeps a copy of each of `stores`. No link to the store: what overwrites that
+/// in place would overwrite both.
+fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)]) -> Result<()> {
+    let Some(root) = state.ancestors().nth(3) else {
         return Ok(());
     };
     let directory = synced_stores(state);
@@ -3342,9 +3433,6 @@ fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -
         if let Ok(bytes) = fs::read(&store) {
             crate::system::files::atomic_write_note(&copy, &bytes)?;
         }
-    }
-    if stale {
-        drop_unnamed_copies(states, &directory)?;
     }
     Ok(())
 }
@@ -3361,11 +3449,7 @@ fn mixed_copies(state: &Path) -> PathBuf {
 
 /// Keeps a copy of each of `scripts` whose lines end in more than one way: its
 /// digest does not tell the text that Studio holds of it.
-fn keep_mixed_scripts(
-    state: &Path,
-    scripts: &[&(PathBuf, String)],
-    all: &PathMap<String>,
-) -> Result<()> {
+fn keep_mixed_scripts(state: &Path, scripts: &[&(PathBuf, String)]) -> Result<()> {
     let Some(root) = state.ancestors().nth(3) else {
         return Ok(());
     };
@@ -3375,18 +3459,13 @@ fn keep_mixed_scripts(
             let copy = mixed_copies(state).join(digest);
             crate::system::files::atomic_write_note(&copy, &bytes)?;
         }
-        Ok::<_, anyhow::Error>(())
-    })?;
-    drop_stale_copies(state, &mixed_copies(state), all)
+        Ok(())
+    })
 }
 
 /// Keeps a copy of each file of `synced` that describes instances, so that a
 /// later sync tells what an edit of it changed, also where it is gone by then.
-fn keep_described_files(
-    state: &Path,
-    synced: &[(PathBuf, String)],
-    all: &PathMap<String>,
-) -> Result<()> {
+fn keep_described_files(state: &Path, synced: &[(PathBuf, String)]) -> Result<()> {
     let Some(root) = state.ancestors().nth(3) else {
         return Ok(());
     };
@@ -3406,40 +3485,6 @@ fn keep_described_files(
             if bytes != b"{}" && sha256_hex(&bytes) == *digest {
                 crate::system::files::atomic_write_note(&copy, &bytes)?;
             }
-        }
-    }
-    drop_stale_copies(state, &directory, all)
-}
-
-/// Removes the copies in `directory` that no state names any more, where one is
-/// not among the files `all` of `state`.
-fn drop_stale_copies(state: &Path, directory: &Path, all: &PathMap<String>) -> Result<()> {
-    let stale = fs::read_dir(directory).is_ok_and(|entries| {
-        let named = all.values().collect::<HashSet<_>>();
-        (entries.flatten())
-            .any(|entry| !named.contains(&entry.file_name().to_string_lossy().into_owned()))
-    });
-    if let Some(states) = state.parent().filter(|_| stale) {
-        drop_unnamed_copies(states, directory)?;
-        let _ = fs::remove_dir(directory);
-    }
-    Ok(())
-}
-
-/// Removes the copies in `directory` that none of the `states` names.
-fn drop_unnamed_copies(states: &Path, directory: &Path) -> Result<()> {
-    let mut named = HashSet::new();
-    for entry in fs::read_dir(states)? {
-        let path = entry?.path();
-        if path.to_string_lossy().ends_with(".pull.rmp")
-            && let Ok(Some(files)) = SyncedFiles::read(path)
-        {
-            named.extend(files.hashes.values().cloned());
-        }
-    }
-    for entry in fs::read_dir(directory)?.flatten() {
-        if !named.contains(&*entry.file_name().to_string_lossy()) {
-            let _ = fs::remove_file(entry.path());
         }
     }
     Ok(())
@@ -3555,6 +3600,21 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     files("two.pull.rmp")?.advance(&[], &[], std::iter::empty(), settled)?;
     assert!(kept("two.pull.rmp", "settled")?);
     assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
+    // Another command keeps one that no state names yet, and writes the next.
+    let begun = files("one.pull.rmp")?.keep(&store, b"begun")?;
+    let written = states.join("stores/digest.1-1.renium-tmp");
+    fs::write(&written, b"half")?;
+    write(b"fourth")?;
+    sync("two.pull.rmp", b"fourth")?;
+    assert!(states.join("stores").join(&begun).exists() && written.exists());
+    assert_eq!(fs::read_dir(states.join("stores"))?.count(), 4);
+    let long_ago = SystemTime::now() - Duration::from_secs(7200);
+    let old = fs::File::options().write(true).open(&written)?;
+    old.set_modified(long_ago)?;
+    drop(old);
+    write(b"fifth")?;
+    sync("two.pull.rmp", b"fifth")?;
+    assert!(states.join("stores").join(&begun).exists() && !written.exists());
     let older = (
         BTreeSet::from([PathBuf::new()]),
         BTreeMap::from([(&store, "digest")]),
@@ -4087,7 +4147,7 @@ fn ensure_publish_entries_unchanged(
 /// Files a publication would replace changed since its stage read them; it
 /// replaced none of them.
 #[derive(Debug)]
-pub(crate) struct ProjectFilesChanged(String);
+pub(crate) struct ProjectFilesChanged(pub(crate) String);
 
 impl std::fmt::Display for ProjectFilesChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -5403,7 +5463,7 @@ pub(crate) fn drop_bridge_text_payload_cache() -> usize {
     dropped
 }
 
-fn bridge_text_payload_known(slot: &str) -> Option<(String, Arc<str>)> {
+pub(crate) fn bridge_text_payload_known(slot: &str) -> Option<(String, Arc<str>)> {
     let cache = bridge_text_payload_cache().lock_recover();
     let hash = cache.last_hash_by_slot.get(slot)?;
     cache.entries.iter().find_map(|(entry_hash, text)| {

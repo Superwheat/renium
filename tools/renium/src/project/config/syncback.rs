@@ -60,10 +60,10 @@ use super::{
     ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ReverseOwner,
     ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path, active_target_ordinals,
     cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
-    load_nested_project, load_project, maps_folder_projects, parse_jsonc_value, path_slash,
-    project_part, project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
-    scripts_of_folder, target_is_within, targets_are_equal, with_project_target, with_target_parts,
-    write_project_parts,
+    load_nested_project, load_project, maps_folder_projects, may_change, parse_jsonc_value,
+    path_slash, project_part, project_script_naming, project_source_roots, project_tree_nodes,
+    recording_stage, scripts_of_folder, target_is_within, targets_are_equal, with_project_target,
+    with_target_parts, write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -134,13 +134,10 @@ fn create_adapter_stage(loaded: &LoadedProject, name: &str) -> Result<Projection
 
 fn load_adapter_baseline(loaded: &LoadedProject) -> Result<(PathBuf, AdapterBaseline)> {
     let path = loaded.root.join(".renium").join("adapter-baseline.json");
-    let baseline = if path.is_file() {
-        serde_json::from_slice::<AdapterBaseline>(&fs::read(&path)?)
-            .with_context(|| format!("Invalid adapter baseline {}", path.display()))?
-    } else {
-        AdapterBaseline::default()
-    };
-    Ok((path, baseline))
+    // One that a power cut left torn is no baseline.
+    let bytes = read_file_if_present(&path)?;
+    let baseline = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    Ok((path, baseline.unwrap_or_default()))
 }
 
 pub(super) fn build_adapters(loaded: &LoadedProject, check: bool) -> Result<()> {
@@ -458,7 +455,8 @@ fn prune_stale_adapter_targets(
             .get(key)
             .and_then(|output| output.as_deref())
             .is_some_and(|output| absolute_path(output) == absolute_path(&previous_output));
-        if still_active || !previous_output.is_file() {
+        let is_own = may_change(&loaded.root, &previous_output);
+        if still_active || !is_own || !previous_output.is_file() {
             continue;
         }
         let unchanged = entry.output_hash.as_deref().is_some_and(|hash| {

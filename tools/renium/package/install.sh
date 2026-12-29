@@ -167,6 +167,7 @@ acquire_lifecycle_lock() {
   lifecycle_lock="$lifecycle_lock_root/lifecycle.lock"
   lifecycle_cleanup="$lifecycle_lock_root/lifecycle.lock.cleanup"
   lifecycle_deadline=$(( $(date +%s) + 1 ))
+  lifecycle_others_end=$(( $(date +%s) + 120 ))
   lifecycle_start="$(process_start_identity "$$")"
   [ -n "$lifecycle_start" ] || {
     printf '%s\n' "Could not read this process's start identity." >&2
@@ -231,6 +232,11 @@ acquire_lifecycle_lock() {
     if [ -n "$holder_pid" ] && kill -0 "$holder_pid" >/dev/null 2>&1; then
       current_start="$(process_start_identity "$holder_pid")"
       if [ -z "$holder_start" ] || [ "$current_start" = "$holder_start" ]; then
+        if [ "$(date +%s)" -lt "$lifecycle_others_end" ]; then
+          sleep 0.05
+          lifecycle_deadline=$(( $(date +%s) + 1 ))
+          continue
+        fi
         rm -f "$lifecycle_temporary"
         printf '%s\n' "Another Renium install, update, or uninstall is running." >&2
         return 1
@@ -890,7 +896,10 @@ for candidate in $editors; do
       *) PATH="$candidate_dir:$PATH" ;;
     esac
     export PATH
-    candidate_arch="$(editor_architecture "$candidate_cli")"
+    if ! candidate_arch="$(editor_architecture "$candidate_cli")"; then
+      printf '%s\n' "The extension is left out of $candidate." >&2
+      continue
+    fi
     printf '%s\t%s\t%s\n' \
       "$candidate" \
       "$(editor_extension_root "$candidate")" \
@@ -936,7 +945,8 @@ elif [ "$interactive" -eq 1 ]; then
     $1 == "codium" { name = "VSCodium" }
     { print NR ". " (name == "" ? $1 : name); name = "" }
   ' "$editor_installs"
-  printf '%s\n' "0. Exit"
+  no_editor=$((editor_count + 1))
+  printf '%s\n' "$no_editor. Nowhere: only rbx and the Studio plugin" "0. Exit"
   while :; do
     printf '%s' "Choose an option: "
     IFS= read -r choice
@@ -946,6 +956,10 @@ elif [ "$interactive" -eq 1 ]; then
     fi
     case "$choice" in
       ''|*[!0-9]*) ;;
+      "$no_editor")
+        : > "$editor_installs"
+        break
+        ;;
       *)
         if [ "$choice" -ge 1 ] && [ "$choice" -le "$editor_count" ]; then
           selected_editor_installs="$stage/selected-editor-install"
@@ -955,7 +969,7 @@ elif [ "$interactive" -eq 1 ]; then
         fi
         ;;
     esac
-    printf '%s\n' "Enter a number from 0 to $editor_count."
+    printf '%s\n' "Enter a number from 0 to $no_editor."
   done
 fi
 if [ "$use_local_package" -eq 0 ]; then
@@ -1028,8 +1042,9 @@ fi
 if [ -n "$plugin_source" ]; then
   cp "$plugin_source" "$staged_install/Renium.rbxm"
 fi
-# Renium 0.7.6 kept these here on Linux; the program moves them out.
-for user_file in private collab.json; do
+# On Linux captures lie here, and Renium 0.7.6 kept the other two here, which the
+# program moves out.
+for user_file in private collab.json captures; do
   if [ -e "$install_root/$user_file" ]; then
     cp -Rp "$install_root/$user_file" "$staged_install/$user_file"
   fi
@@ -1066,8 +1081,12 @@ while IFS="$(printf '\t')" read -r editor editor_root editor_arch; do
   if ! "$editor" --extensions-dir "$editor_root" \
     --install-extension "$stage/$vsix_name" --force
   then
-    printf '%s\n' "The editor extension could not be installed." >&2
-    exit 1
+    # Beside a newer rbx an older extension would no longer fit.
+    if has_renium_extension "$editor_root"; then
+      printf '%s\n' "The extension could not be installed in $editor." >&2
+      exit 1
+    fi
+    printf '%s\n' "The extension could not be installed in $editor. The rest of Renium is installed without it." >&2
   fi
 done < "$editor_installs"
 if [ -e "$install_root" ]; then
@@ -1099,8 +1118,8 @@ if [ "$os" = "macos" ]; then
   if ! "$studio_cli" setup --file "$install_root/Renium.rbxm"; then
     exit 1
   fi
-elif ! registration="$("$install_root/renium" mcp --install)"; then
-  printf '%s\n' "$registration" >&2
+else
+  "$install_root/renium" setup || exit 1
 fi
 complete_install_transaction
 retire_update_state
@@ -1109,7 +1128,9 @@ rm -rf "$previous_install" || printf '%s\n' "Renium was installed, but the previ
 
 printf '%s\n' "Renium $version was installed in $install_root."
 case ":$PATH:" in
-  *":$bin_root:"*|*":$stable_bin_root:"*) exit 0 ;;
+  *":$bin_root:"*|*":$stable_bin_root:"*)
+    printf '%s\n' "Run \`rbx init\` in a folder for your game: it says how to go on."
+    exit 0 ;;
 esac
 path_file=""
 path_entry="$bin_path_entry"
@@ -1127,7 +1148,7 @@ case "$os${SHELL:-}" in
     done ;;
 esac
 if [ -n "$path_file" ] && { grep -Fxq "$path_entry" "$path_file" 2>/dev/null || printf '\n%s\n' "$path_entry" >> "$path_file"; }; then
-  printf '%s\n' "Open a new terminal to use rbx."
+  printf '%s\n' "Open a new terminal to use rbx." "Run \`rbx init\` there in a folder for your game: it says how to go on."
   exit 0
 fi
 printf '%s\n' "Add $bin_root to PATH before using rbx."

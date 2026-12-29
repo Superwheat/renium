@@ -3054,7 +3054,17 @@ fn write_import_source_file(source_path: &Path, content: &[u8], fresh_stage: boo
         .write(true)
         .create_new(true)
         .open(source_path)
-        .with_context(|| format!("Failed to create {}", source_path.display()))?;
+        .map_err(|error| {
+            let what = if error.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} would hold two scripts: this disk takes the names of two instances for the same one. Rename one of them in Studio",
+                    source_path.display()
+                )
+            } else {
+                format!("Failed to create {}", source_path.display())
+            };
+            anyhow::Error::new(error).context(what)
+        })?;
     file.write_all(content)
         .with_context(|| format!("Failed to write {}", source_path.display()))
 }

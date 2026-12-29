@@ -1452,12 +1452,7 @@ fn first_picture(
         None => Ok(why),
     };
     if let Some(mut film) = film {
-        let (mut pixels, _) = film.next(true)?.context("Studio drew nothing")?;
-        // A busy engine says late that it draws, and what it drew is over by then.
-        while let Ok(Some((newer, _))) = film.next(false) {
-            pixels = newer;
-        }
-        let at = Instant::now();
+        let (pixels, at) = film.newest()?;
         if !fits(pixels.0 as usize, pixels.1 as usize) {
             refuse(format!("Studio drew {}x{}", pixels.0, pixels.1))?;
         }
@@ -1844,15 +1839,12 @@ pub(crate) fn start(
         false => BridgeTarget::Client,
     };
     let pid = bridge.studio_pid_for_selector(shows, player)?;
-    // Only copying a window needs what a Mac may refuse, not what Studio itself
-    // hands over.
     let refused = (!windowless)
-        .then(input_inject::preflight_capture_access)
-        .and_then(Result::err)
-        .filter(|_| {
-            cfg!(not(target_os = "macos"))
-                || probes::run(pid, "", NativeOperation::Recording).is_err()
-        });
+        .then(|| match cfg!(target_os = "macos") {
+            true => probes::run(pid, "", NativeOperation::Recording).map(drop),
+            false => input_inject::preflight_capture_access(),
+        })
+        .and_then(Result::err);
     // Longer than the recording, which ends by itself without a word.
     let watched = |size| {
         Some(Watched {

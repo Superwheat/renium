@@ -561,6 +561,7 @@ authorized = true
 
 playRunning = true
 refused(edit, { action = "session" }, "Renium did not start this Play session")
+refused(edit, { action = "session", launchNonce = "somebody's" }, "Renium did not start this Play session")
 local seen = client.api.enlarge({}, { 3840, 2160 })
 same(simulator.device, "iphone_7", "a phone that is recorded in a size of its own")
 renderSettings.QualityLevel = levels[4]
@@ -712,6 +713,11 @@ do
 	callsBefore = #edit.calls
 	local ended = stopPlay()
 	assert(not ended.restoringDevice and ended.sessionDevice == nil, "nothing to restore in Edit")
+	same(ended.lastTest.mode, "multi", "a test that Studio may have ended for another place's")
+	same(ended.lastTest.sessionDevice.action, "stop", "its device")
+	refused(edit, { action = "session" }, "Renium did not start this Play session")
+	device(edit, { action = "session", launchNonce = "launch", current = { action = "set", device = "iphone_7" } })
+	same(edit.api.startStopPlay({}).lastTest.sessionDevice.device, "iphone_7", "the device it got since")
 	advance(3)
 	same(#edit.calls, callsBefore, "device calls in Edit after a test with its own client processes")
 end

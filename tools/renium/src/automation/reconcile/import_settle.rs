@@ -117,7 +117,9 @@ impl Journal {
             record.paths.iter().all(|path| {
                 let plain = path.components().filter(|part| *part != Component::CurDir);
                 let plain = plain.collect::<PathBuf>();
-                plain.as_os_str().is_empty() || is_within_reach(Path::new(&context.root), &plain)
+                let root = Path::new(&context.root);
+                plain.as_os_str().is_empty()
+                    || is_within_reach(root, &plain) && config::may_change(root, &plain)
             }),
             "The import settlement journal names a path outside the project; run rbx pl --replace-local to recover"
         );
@@ -1037,18 +1039,27 @@ fn restore_moved_aside(root: &Path, record: &Record) -> Result<()> {
     let previous = container.join("previous");
     crate::system::files::note_reach_of_copy(container, root);
     let moved_aside = copy_root(&previous, root);
-    match copy_root(container, root) {
+    let (around, staged) = match copy_root(container, root) {
         staged if staged == container => {
-            let staged = container.join(root.file_name().context("Project root has no name")?);
-            restore_missing(&previous, root, &staged)?;
+            let name = root.file_name().context("Project root has no name")?;
+            (root, container.join(name))
         }
         staged => {
             // The folders above the project stand in the copy too.
             let depth = staged.strip_prefix(container)?.components().count();
             let around = root.ancestors().nth(depth).unwrap_or(root);
-            restore_missing(&previous, around, container)?;
+            (around, container.to_path_buf())
         }
+    };
+    for entry in WalkDir::new(&previous).into_iter().flatten() {
+        let target = around.join(entry.path().strip_prefix(&previous)?);
+        anyhow::ensure!(
+            entry.file_type().is_dir() || config::may_change(root, &target),
+            "The import settlement journal names {}, which is not of the project; run rbx pl --replace-local to recover",
+            target.display()
+        );
     }
+    restore_missing(&previous, around, &staged)?;
     if accounted_for(&previous, &moved_aside, root, record)? {
         let _ = fs::remove_dir_all(container);
     } else {
@@ -2092,6 +2103,15 @@ mod tests {
         put(&container, "accepted")?;
         put(&container.join("previous"), "original")?;
         fs::create_dir_all(around.join("shared"))?;
+        // Git's files are none that a publication moves.
+        let hooks = Path::new(name).join("shared/.git/hooks");
+        for folder in [&container, &container.join("previous")] {
+            fs::create_dir_all(folder.join(&hooks))?;
+            fs::write(folder.join(&hooks).join("post-checkout"), "")?;
+        }
+        assert!(restore_moved_aside(&root, &journal.record).is_err());
+        assert!(!around.join("shared/.git").exists());
+        fs::remove_dir_all(container.join("previous").join(name).join("shared/.git"))?;
         restore_moved_aside(&root, &journal.record)?;
         let shared = around.join("shared").join("A.luau");
         assert_eq!(fs::read_to_string(shared)?, "original");
@@ -2247,9 +2267,9 @@ mod tests {
         let context = context(&root);
         // A drive prefix is a path of its own only on Windows.
         let outside: &[&str] = if cfg!(windows) {
-            &["../outside", "C:/outside", "/outside"]
+            &["../outside", "C:/outside", "/outside", ".git/hooks"]
         } else {
-            &["../outside", "/outside"]
+            &["../outside", "/outside", ".git/hooks"]
         };
         for outside in outside {
             begin_test(&context)?;
