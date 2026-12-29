@@ -129,7 +129,7 @@ Filters search the whole kept console before `-n` (50) cuts it. `--grep` is a re
 
 ## Listeners and long samples
 
-What a chunk connects or schedules in Play goes on for 120 s after it returns, so one call can count into `_G` and a later one read it. An `[ended]` line after your next command says when that time is over. What it prints after the return is lost. In Edit, and after an error, it ends with the chunk. For longer:
+What a chunk connects or schedules in Play goes on for 120 s after it returns, so one call can count into `_G` and a later one read it. An `[ended]` line after your next command says when that time is over. What it prints after the return is in the console (`rbx co`). In Edit, and after an error, it ends with the chunk. For longer:
 
 ```powershell
 rbx lc --detach probe "state.n = 0 while true do state.n += 1 task.wait(1) end" 1    # --lifetime SECONDS, 600 by default

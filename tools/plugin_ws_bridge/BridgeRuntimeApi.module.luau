@@ -745,7 +745,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local collect = runner:FindFirstChild("__ReniumCollect")
 		local report: any = {}
 		if collect ~= nil then
-			local collected, answer = pcall(collect.Invoke, collect)
+			local collected, answer = pcall(collect.Invoke, collect, detach == nil)
 			report = if collected then answer else {}
 		end
 		if report.error and string.find(report.error, "Requested module", 1, true) then
