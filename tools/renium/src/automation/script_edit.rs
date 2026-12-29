@@ -254,11 +254,18 @@ fn marked_pair(mut old: String, new: String) -> Pair {
     }
 }
 
-/// The pair of a text that has only the mark between OLD and NEW.
+/// The pair of a text that has only the mark between OLD and NEW. Where no
+/// line is the whole mark, one of at least three `=` is.
 fn halves(text: &str) -> Option<Pair> {
+    let lines = text.lines().map(str::trim_end).collect::<Vec<_>>();
+    let is_whole = lines.contains(&BLOCK[1]);
+    let is_mark = |line: &&str| match is_whole {
+        true => *line == BLOCK[1],
+        false => line.len() >= 3 && line.bytes().all(|byte| byte == b'='),
+    };
     let lines = text.lines().collect::<Vec<_>>();
     let mut parts = lines
-        .split(|line| line.trim_end() == BLOCK[1])
+        .split(|line| is_mark(&line.trim_end()))
         .map(|part| part.join("\n"));
     let (old, new) = parts.next().zip(parts.next())?;
     (parts.next().is_none() && !old.is_empty()).then(|| marked_pair(old, new))
@@ -2433,7 +2440,7 @@ mod tests {
             "local b = 1\nlocal c = 1\n=======\nlocal b, c = 1, 2",
             "-f",
             "src/A.luau",
-            "local a = 1\n=======\n",
+            "local a = 1\n===\n",
         ]);
         assert_eq!(ran.error, None, "{}", ran.stdout);
         assert_eq!(project.read("B.luau"), "local b, c = 1, 2\nreturn b + c\n");
@@ -2441,6 +2448,8 @@ mod tests {
 
         for (text, told) in [
             ("=======\nb", "Pair 1 of src/B.luau has no NEW"),
+            ("a\n==\nb", "Pair 1 of src/B.luau has no NEW"),
+            ("a\n===\nb\n===\nc", "Pair 1 of src/B.luau has no NEW"),
             (
                 "a\n=======\nb\n=======\nc",
                 "Pair 1 of src/B.luau has no NEW",

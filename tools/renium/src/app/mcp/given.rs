@@ -57,6 +57,8 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
     let mut commands: Vec<Command> = vec![Command::default()];
     let mut heredocs = Vec::<(usize, Option<usize>, String)>::new();
     let mut in_pipe = false;
+    // Whether the last word is a bare `-`, which stands for the text below.
+    let mut dash = false;
     let mut rest = text.as_str();
     while !rest.is_empty() {
         rest = rest.trim_start_matches([' ', '\t']);
@@ -71,7 +73,13 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
             for (at, value, mark) in heredocs.drain(..) {
                 let (input, after) = heredoc(rest, mark)?;
                 match value {
-                    Some(value) => commands[at].0[value] = input.to_owned(),
+                    Some(value) => {
+                        let words = &mut commands[at].0;
+                        // The NEW for a `-` ends as its OLD does.
+                        let is_short = words[value] == "-" && !words[value - 1].ends_with('\n');
+                        let whole = input.strip_suffix('\n').filter(|_| is_short);
+                        words[value] = whole.unwrap_or(input).to_owned();
+                    }
                     None => commands[at].1 = Some(input.to_owned()),
                 }
                 rest = after;
@@ -87,13 +95,18 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
             let (mark, after) = checks::next_word(after.strip_prefix('-').unwrap_or(after))?;
             let args = &mut commands[at].0;
             let value = (awaits_value(args) || takes_pairs(args, after)).then(|| {
-                args.push(String::new());
+                if dash {
+                    args.pop();
+                    args.pop_if(|word| matches!(word.as_str(), "-f" | "--file"));
+                }
+                args.push(if dash { "-" } else { "" }.to_owned());
                 args.len() - 1
             });
             let mark = mark.ok_or("<< needs the word that ends its text")?;
             heredocs.push((at, value, mark));
             rest = after;
             ends = false;
+            dash = false;
         } else {
             let line = rest.lines().next().unwrap_or_default();
             let (word, after) = checks::next_word(rest)
@@ -110,6 +123,7 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
                 word.pop();
             }
             commands[at].0.extend(word);
+            dash = typed == "-";
             rest = after;
         }
         if ends {
@@ -326,6 +340,10 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
         (
             json!({"run": "se A <<'EOF'\n\ta\nEOF <<'EOF'\n\tb\n\tc\nEOF\nps\nse B --all <<'OLD' <<'NEW'\na\nOLD\nNEW\nco"}),
             "se|A|\ta\n|\tb\n\tc\n; ps; se|B|--all|a\n|; co",
+        ),
+        (
+            json!({"run": "se A 'old' - <<'EOF'\nnew\nEOF\nse A $'old\\n' - <<X\nnew\nX\nse A -f - <<X\na\nX\nse A - <<X\na\nX\nse A + '-' <<X\na\nX"}),
+            "se|A|old|new; se|A|old\n|new\n; se|A|a; se|A|a; se|A|+|-|a\n",
         ),
         (
             json!({"run": "se A <<EOF --new\na\nEOF\nse A $'a\\n\\tb' $'it\\'s \\\\ \\d' \"$'\""}),
