@@ -103,7 +103,18 @@ impl Thing {
             _ => 0.0,
         };
         let noise = CERTAIN * OF_MIDDLE * spread[what].max(own) / count.sqrt();
-        (middle(values), noise)
+        (middle(values), noise.max(self.gap(what)))
+    }
+
+    /// How far the two values in the middle are from what is between them: with
+    /// two turns, of which something else disturbed one, that is much.
+    fn gap(&self, what: usize) -> f64 {
+        let mut values = Vec::from_iter(self.turns.iter().map(|turn| turn[what]));
+        values.sort_by(f64::total_cmp);
+        match values.len() {
+            0 => 0.0,
+            count => (values[count / 2] - values[(count - 1) / 2]) / 2.0,
+        }
     }
 
     /// The most it surely takes of a frame, on the CPU or the GPU.
@@ -419,6 +430,16 @@ impl Survey {
         loop {
             let few =
                 |thing: &Thing| thing.turns.len() < LOOK_TURNS.min(*self.turns(thing.list).start());
+            let spread = self.spread();
+            let few = |thing: &Thing| {
+                let turns = *self.turns(thing.list).start();
+                let disturbed = |what: &usize| {
+                    let (_, noise) = thing.cost(*what, &spread);
+                    noise > 0.0 && noise <= thing.gap(*what)
+                };
+                thing.turns.len() < LOOK_TURNS.min(turns)
+                    || thing.turns.len() < turns && [CPU, GPU].iter().any(disturbed)
+            };
             let goes_on = self.timed && stage.seconds() < seconds;
             let mut due = Vec::from_iter(0..self.things.len());
             if !goes_on {
@@ -1209,6 +1230,18 @@ mod tests {
                 "Workspace.Fans.Fan: GPU 0.9 ±0.01 ms, CPU 0.5 ±0.01 ms, 4 draw calls, 100 triangles, 62 draw calls of shadows (4 things; CFrame 240 a second)"
             ]
         );
+    }
+
+    #[test]
+    fn one_disturbed_turn_of_two_makes_a_cost_unsure() {
+        let mut thing = game(1).thing(2);
+        thing.turns = vec![[11.0, 2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0, 0.0]];
+        let spread = [0.1; 5];
+        assert_eq!(thing.cost(CPU, &spread), (5.5, 5.5));
+        assert!(thing.surely(&spread) > 1.0 && thing.cost(GPU, &spread).1 < 0.3);
+        thing.turns.push([0.1, 2.0, 0.0, 0.0, 0.0]);
+        let (cost, noise) = thing.cost(CPU, &spread);
+        assert!(cost < 0.2 && noise < 0.2, "{cost} ±{noise}");
     }
 
     #[test]
