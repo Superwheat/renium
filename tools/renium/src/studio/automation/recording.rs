@@ -1452,12 +1452,7 @@ fn first_picture(
         None => Ok(why),
     };
     if let Some(mut film) = film {
-        let (mut pixels, _) = film.next(true)?.context("Studio drew nothing")?;
-        // A busy engine says late that it draws, and what it drew is over by then.
-        while let Ok(Some((newer, _))) = film.next(false) {
-            pixels = newer;
-        }
-        let at = Instant::now();
+        let (pixels, at) = film.newest()?;
         if !fits(pixels.0 as usize, pixels.1 as usize) {
             refuse(format!("Studio drew {}x{}", pixels.0, pixels.1))?;
         }
