@@ -310,7 +310,7 @@ fn swap_back(swaps: &Swaps, since: std::time::SystemTime) -> Result<bool> {
         let backup = swaps.backups.join(&path.relative);
         let is_there = fs::symlink_metadata(destination).is_ok();
         // A new file is linked into its place before its old name goes.
-        let is_linked = is_there && crate::bytecode::same_file(&staged, destination);
+        let is_linked = is_there && same_file::is_same_file(&staged, destination).unwrap_or(false);
         let has_swapped = if path.replaces {
             fs::symlink_metadata(&backup).is_ok()
                 && (path.comes.is_none() || file_number(&backup) != path.comes)
