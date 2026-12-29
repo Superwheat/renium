@@ -4891,6 +4891,68 @@ fn a_file_that_is_back_where_a_script_moved_from_is_sent() -> Result<()> {
     Ok(())
 }
 
+/// Without the store Studio would make a second script of the file.
+#[test]
+fn a_script_renamed_beside_the_project_is_sent_with_its_store() -> Result<()> {
+    use super::moved_files::{Chosen, Reach, follow_moved_files, with_moved};
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let name = format!("{}-beside", root.file_name().unwrap().to_string_lossy());
+    let beside = root.join("..").join(&name);
+    let _clean = OnDrop::new(|| {
+        let _ = fs::remove_dir_all(&beside);
+    });
+    fs::create_dir_all(beside.join("Kit"))?;
+    fs::remove_file(root.join("renium.project.jsonc"))?;
+    let mapped = json!({"Common": {"$path": format!("../{name}")}});
+    let tree = json!({"$className": "DataModel", "ReplicatedStorage": mapped});
+    fs::write(
+        root.join("default.project.json"),
+        json!({"name": "game", "tree": tree}).to_string(),
+    )?;
+    config::load_project(None, Some(root))?;
+    let store = service_settings_path(&beside);
+    assert!(
+        store.starts_with(root.join("instances")),
+        "{}",
+        store.display()
+    );
+    let rows = [
+        ("Common", "Folder", None),
+        ("Kit", "Folder", Some(0)),
+        ("Old", "ModuleScript", Some(1)),
+    ];
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: (rows.into_iter())
+            .map(|(name, class, parent)| settings_instance(name, name, class, parent))
+            .collect(),
+    };
+    fs::create_dir_all(store.parent().unwrap())?;
+    document.write_file(&store)?;
+    let [old, new] = ["Old", "New"].map(|name| beside.join(format!("Kit/{name}.luau")));
+    fs::write(&old, "return 1")?;
+    let scopes = [PathBuf::from(format!("../{name}")), "instances".into()];
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let synced = synced_files(context, bridge)?;
+
+    fs::rename(&old, &new)?;
+    let chosen = Chosen::new(root, &[old.clone(), new.clone()]);
+    let followed = follow_moved_files(context, bridge, &synced, Reach::Some(&chosen))?;
+    let mut expected = vec![store.clone(), new, old];
+    expected.sort();
+    assert_eq!(with_moved(context, &synced, followed, &chosen)?, expected);
+    let held = SettingsBytecode::read_file(&store)?;
+    assert_eq!(held.instances[2].settings_id, "Old");
+    assert_eq!(held.instances[2].name, "New");
+    Ok(())
+}
+
 /// A copy that stands where a script moved from has the text of the last sync,
 /// so nothing tells Live Sync of it. Studio gets it as the text of a new script.
 #[test]
@@ -4943,6 +5005,63 @@ fn live_sync_sends_a_file_that_a_moved_script_left() -> Result<()> {
     });
     coordinator.push_editor_changes(context, &setup.key, bridge, &[store, new], None)?;
     assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+    Ok(())
+}
+
+#[test]
+fn live_sync_sends_a_rename_in_case_alone_there_and_back() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = root.join("instances/ReplicatedStorage.renium");
+    let [upper, lower] = ["Config", "config"]
+        .map(|name| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau")));
+    let mut document = SettingsBytecode::read_file(&store)?;
+    (document.instances).push(settings_instance("Main", "Config", "ModuleScript", Some(0)));
+    document.write_file(&store)?;
+    crate::system::files::atomic_write_file(&root.join(&upper), b"return 1")?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    for (old, new, name) in [(&upper, &lower, "config"), (&lower, &upper, "Config")] {
+        // Wine leaves a file as it is where only the case of its name changes.
+        fs::rename(root.join(old), root.join("aside"))?;
+        fs::rename(root.join("aside"), root.join(new))?;
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|_, _| {
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }));
+        });
+        let paths = [old.clone(), new.clone()];
+        let sent = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+        assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+        let held = SettingsBytecode::read_file(&store)?;
+        assert_eq!(held.instances.last().unwrap().name, name);
+        let accepted = (sent.accepted.iter())
+            .filter(|(path, _)| is_source_path(path))
+            .map(|(path, state)| (path.strip_prefix(root).unwrap(), state.is_some()));
+        assert_eq!(
+            accepted.collect::<BTreeMap<_, _>>(),
+            [(old.as_path(), false), (new.as_path(), true)].into()
+        );
+        let record = load_record(context, &setup.key)?.unwrap();
+        let baseline = record.baseline.unwrap();
+        assert!(!baseline.holds(old) && baseline.holds(new));
+    }
     Ok(())
 }
 

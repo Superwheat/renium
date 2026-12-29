@@ -2786,7 +2786,11 @@ impl Coordinator {
         if !saved.is_empty() {
             super::moved_files::join_forms(root, &synced_files(context, bridge)?, saved.iter())?;
         }
-        if (paths.iter()).any(|path| !absolutize_under(root, path).exists()) {
+        let is_gone = |path: &PathBuf| {
+            let path = absolutize_under(root, path);
+            !path.exists() || paths.len() > 1 && is_spelled_otherwise(root, &path)
+        };
+        if paths.iter().any(is_gone) {
             let synced = synced_files(context, bridge)?;
             let chosen = Chosen::new(root, &paths);
             let followed = follow_moved_files(context, bridge, &synced, Reach::Some(&chosen))?;
@@ -3119,11 +3123,7 @@ impl Coordinator {
         let requested = paths
             .iter()
             .filter_map(|requested| {
-                let absolute = if requested.is_absolute() {
-                    requested.clone()
-                } else {
-                    root.join(requested)
-                };
+                let absolute = absolutize_under(root, requested);
                 let relative = absolute.strip_prefix(root).ok()?.to_path_buf();
                 Some((absolute, relative))
             })

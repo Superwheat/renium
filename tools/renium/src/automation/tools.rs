@@ -29,7 +29,9 @@ use crate::project::experience::{find_experience_root, project_path};
 use crate::project::sourcemap::{
     SourcemapNode, build_project_sourcemap_with_loaded, path_to_sourcemap_relative,
 };
-use crate::system::files::{canonical_path, sanitized_name, service_settings_path};
+use crate::system::files::{
+    as_in_project, canonical_path, note_reach, reach_of, sanitized_name, service_settings_path,
+};
 use crate::system::listing::Listing;
 
 use super::commands::daemon_result;
@@ -1534,9 +1536,10 @@ fn script_search_at(
     let naming = script_naming(root);
     let mut holding = vec![0; needles.len()];
     let mut found = Vec::new();
-    for path in script_files(source) {
-        let source = read_script(&path, "script-search")?;
-        let relative = relative(root, &path);
+    let mapping = ScriptMapping::new(root, source);
+    for path in &mapping.tree().0 {
+        let source = read_script(path, "script-search")?;
+        let relative = relative(root, path);
         let searchable = format!("{relative}\n{source}").to_ascii_lowercase();
         let mut holds_all = true;
         for ((needle, _), holding) in needles.iter().zip(&mut holding) {
@@ -1561,7 +1564,7 @@ fn script_search_at(
         if text {
             result["lines"] = json!(source.lines().count());
         }
-        let name = script_name(&path, &naming).unwrap_or_default();
+        let name = script_name(path, &naming).unwrap_or_default();
         let name = name.to_ascii_lowercase();
         let in_name = needles.iter().all(|(needle, _)| name.contains(needle));
         found.push((!in_name, result));
@@ -1594,12 +1597,23 @@ pub(crate) fn script_search(context: &BoundContext, parameters: &Value) -> Resul
     )
 }
 
-fn resolve_script(root: &Path, requested: &str) -> Result<PathBuf, Failure> {
+/// The script file at a path in the project or in what it maps beside itself.
+fn resolve_script(mapping: &ScriptMapping, requested: &str) -> Result<PathBuf, Failure> {
+    let root = mapping.root;
     let path = canonical_path(&root.join(requested))
         .map_err(|_| failure(format!("{requested} does not exist"), "script-read"))?;
+    let reach = reach_of(root);
     let root = canonical_path(root)
         .map_err(|error| failure(format!("Failed to resolve project root: {error}"), "bind"))?;
-    if !path.starts_with(&root) || !has_script_extension(&path) {
+    note_reach(&root, reach);
+    let path = as_in_project(&root, path);
+    let is_the_projects = path.strip_prefix(&root).is_ok_and(|below| {
+        !below.starts_with("..")
+            || (mapping.mapped_sources().unwrap_or_default().iter())
+                .filter_map(|source| source.strip_prefix(mapping.root).ok())
+                .any(|source| below.starts_with(source))
+    });
+    if !is_the_projects || !has_script_extension(&path) {
         let message = format!(
             "{requested} is not a .lua or .luau file inside the project {}",
             root.display()
@@ -1989,10 +2003,10 @@ pub(super) fn resolve_read_target(
     let root = mapping.root;
     let path = mapping.project_path(requested);
     if root.join(&path).is_file() {
-        return resolve_script(root, &path);
+        return resolve_script(mapping, &path);
     }
     let named = || match one_script(mapping, requested, "sr") {
-        Ok(Some(path)) => resolve_script(root, &path.to_string_lossy()).map(Some),
+        Ok(Some(path)) => resolve_script(mapping, &path.to_string_lossy()).map(Some),
         Ok(None) => Ok(None),
         Err(shared) => Err(failure(shared, "script-read")),
     };
@@ -2019,7 +2033,7 @@ pub(super) fn resolve_read_target(
         return Err(failure(message, "script-read"));
     }
     let unmapped = match mapping.file(requested) {
-        Ok(file) => return resolve_script(root, &file),
+        Ok(file) => return resolve_script(mapping, &file),
         Err(unmapped) => unmapped,
     };
     if !name_first && let Some(path) = named()? {
@@ -3463,6 +3477,59 @@ mod tests {
     use serde_json::json;
 
     use super::{lines_asked, script_grep_at, script_hits_text};
+
+    #[test]
+    fn a_script_beside_the_project_is_named_as_one_in_it() -> anyhow::Result<()> {
+        let folder = crate::tests::support::temp_dir("script-beside");
+        let _clean = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&folder);
+        });
+        let tree = r#"{"name": "lobby", "tree": {"$className": "DataModel", "ReplicatedStorage": {
+            "Common": {"$path": "../common"}, "Own": {"$path": "src"}, "Packages": {"$path": "Packages"}}}}"#;
+        for (file, text) in [
+            ("lobby/default.project.json", tree),
+            ("lobby/src/A.luau", "return 1\n"),
+            ("lobby/Packages/Coins.luau", "return 'cheap'\n"),
+            ("common/Prices.luau", "return 'dear'\n"),
+            ("Private.luau", "return 2\n"),
+            ("other/Far.luau", "return 3\n"),
+        ] {
+            let file = folder.join(file);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, text)?;
+        }
+        let project = folder.join("lobby/default.project.json");
+        let (root, source) = super::script_roots(Some(&project))?;
+        let whole = folder.join("common/Prices.luau");
+        for asked in [
+            "Prices",
+            "../common/Prices.luau",
+            "ReplicatedStorage.Common.Prices",
+            &whole.to_string_lossy(),
+        ] {
+            let found = super::script_named(&root, &source, asked)?;
+            assert_eq!(
+                super::relative(&root, &found),
+                "../common/Prices.luau",
+                "{asked}"
+            );
+        }
+        for (word, path) in [
+            ("dear", "../common/Prices.luau"),
+            ("cheap", "Packages/Coins.luau"),
+        ] {
+            let hits = super::script_search_at(&root, &source, &json!({"keywords": word}), false);
+            let hits = hits.map_err(|failure| anyhow::anyhow!(failure.0.m))?;
+            assert_eq!(hits["results"][0]["path"], path, "{hits}");
+        }
+        for asked in ["../../Private.luau", "../Private.luau", "../other/Far.luau"] {
+            assert!(
+                super::script_named(&root, &source, asked).is_err(),
+                "{asked}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn waiting_for_a_creator_job_reports_its_failure_without_resubmitting() {

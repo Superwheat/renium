@@ -1,11 +1,11 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -132,6 +132,58 @@ pub(crate) fn path_key(path: &Path) -> String {
         key = key.replace('\\', "/");
     }
     key
+}
+
+/// Whether what `path` finds has another name below `root` that differs in upper
+/// and lower case alone: Windows and the Mac find what was renamed so by its
+/// old name too.
+pub(crate) fn is_spelled_otherwise(root: &Path, path: &Path) -> bool {
+    if !cfg!(any(windows, target_os = "macos")) || !path.starts_with(root) {
+        return false;
+    }
+    let mut below = path.ancestors().take_while(|at| *at != root);
+    below.any(|at| {
+        let held = at.file_name().zip(name_on_disk(at));
+        held.is_some_and(|(name, held)| {
+            let [name, held] = [name, &held].map(|name| name.to_string_lossy());
+            name != held && name.to_lowercase() == held.to_lowercase()
+        })
+    })
+}
+
+/// The name that the folder of `path` has it under.
+#[cfg(windows)]
+fn name_on_disk(path: &Path) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let name = entry_on_disk(path).ok()?.cFileName;
+    let end = name.iter().position(|unit| *unit == 0)?;
+    Some(std::ffi::OsString::from_wide(&name[..end]))
+}
+
+#[cfg(not(windows))]
+fn name_on_disk(path: &Path) -> Option<std::ffi::OsString> {
+    let real = fs::canonicalize(path).ok()?;
+    real.file_name().map(std::ffi::OsStr::to_os_string)
+}
+
+/// What the folder of `path` tells of it, without opening it.
+#[cfg(windows)]
+pub(crate) fn entry_on_disk(
+    path: &Path,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut found = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
+    let search = unsafe { FindFirstFileW(name.as_ptr(), &mut found) };
+    if search == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe { FindClose(search) };
+    Ok(found)
 }
 
 pub(crate) fn exact_path_key(path: &Path) -> String {
@@ -1180,9 +1232,96 @@ pub(crate) fn fnv1a_hex(bytes: &[u8]) -> String {
 
 pub(crate) fn absolutize_under(root: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
-        path.to_path_buf()
+        as_in_project(root, path.to_path_buf())
     } else {
         root.join(path)
+    }
+}
+
+/// The projects that map files beside themselves (`"$path": "../shared"`), with
+/// how many folders above them those are. Such a file goes by its path from the
+/// project, `project/../shared/A.luau`, so that it has one below the project's
+/// folder as every other file has.
+static REACHES: RwLock<BTreeMap<PathBuf, usize>> = RwLock::new(BTreeMap::new());
+
+pub(crate) fn note_reach(root: &Path, above: usize) {
+    if above > reach_of(root) {
+        let mut reaches = REACHES.write().unwrap_or_else(PoisonError::into_inner);
+        reaches.insert(root.to_path_buf(), above);
+    }
+}
+
+pub(crate) fn forget_reach(root: &Path) {
+    let mut reaches = REACHES.write().unwrap_or_else(PoisonError::into_inner);
+    reaches.retain(|of, _| !of.starts_with(root));
+}
+
+/// How many folders above the project at `root` the files begin that it maps.
+pub(crate) fn reach_of(root: &Path) -> usize {
+    let reaches = REACHES.read().unwrap_or_else(PoisonError::into_inner);
+    reaches.get(root).copied().unwrap_or_default()
+}
+
+/// Whether the `relative` path of a file of the project at `root` leads no
+/// further out of it than what the project maps.
+pub(crate) fn is_within_reach(root: &Path, relative: &Path) -> bool {
+    let mut parts = relative.components().peekable();
+    let mut above = 0;
+    while parts.next_if_eq(&Component::ParentDir).is_some() {
+        above += 1;
+    }
+    let is_named = parts.peek().is_some();
+    is_named && above <= reach_of(root) && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// The path that a file has in the project at `root` where it is beside that
+/// and the project maps files there.
+pub(crate) fn as_in_project(root: &Path, path: PathBuf) -> PathBuf {
+    if path.starts_with(root) {
+        return path;
+    }
+    let around = root.ancestors().take(reach_of(root) + 1).enumerate();
+    for (above, folder) in around.skip(1) {
+        if let Ok(below) = path.strip_prefix(folder) {
+            let mut named = root.to_path_buf();
+            named.extend((0..above).map(|_| ".."));
+            named.extend(below);
+            return named;
+        }
+    }
+    path
+}
+
+/// The folder in `folder` where a copy of the project at `root` has its files
+/// under their paths from there. Those beside the project are in `folder` too.
+pub(crate) fn copy_root(folder: &Path, root: &Path) -> PathBuf {
+    match reach_of(root) {
+        0 => folder.to_path_buf(),
+        reach => copy_with_reach(folder, root, reach),
+    }
+}
+
+fn copy_with_reach(folder: &Path, root: &Path, reach: usize) -> PathBuf {
+    let above = root.ancestors().take(reach + 1).collect::<Vec<_>>();
+    let names = (above.iter().rev()).map(|at| at.file_name().unwrap_or(OsStr::new("root")));
+    let copy = folder.join(names.collect::<PathBuf>());
+    note_reach(&copy, reach);
+    copy
+}
+
+/// Notes the reach of a project that a process which has ended made a copy of
+/// in `folder`, from where that copy is.
+pub(crate) fn note_reach_of_copy(folder: &Path, root: &Path) {
+    let reaches = 1..root.components().count();
+    if folder.join(root.file_name().unwrap_or_default()).is_dir() {
+        return;
+    }
+    for reach in reaches {
+        let copy = copy_with_reach(folder, root, reach);
+        if copy.is_dir() {
+            return note_reach(root, reach);
+        }
+        forget_reach(&copy);
     }
 }
 
@@ -1199,14 +1338,25 @@ pub(crate) fn place_file_path(path: &Path) -> PathBuf {
 
 /// The absolute form of a path that the daemon or Studio compares as text. A
 /// relative path starts at the working directory, and `.` and `..` are resolved
-/// by name, as the shell that typed them reads them.
+/// by name, as the shell that typed them reads them. From a project that maps
+/// files beside itself they lead to the path these have in it.
 pub(crate) fn absolutize_for_daemon(path: &Path) -> PathBuf {
+    let (resolved, from) = resolve_by_name(path);
+    match from {
+        Some(project) => as_in_project(&project, resolved),
+        None => resolved,
+    }
+}
+
+/// `path` without `.` and `..`, and the first project among `REACHES` that it
+/// leads out of.
+pub(crate) fn resolve_by_name(path: &Path) -> (PathBuf, Option<PathBuf>) {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
-    let mut resolved = PathBuf::new();
+    let (mut resolved, mut from) = (PathBuf::new(), None);
     for component in absolute.components() {
         match component {
             std::path::Component::CurDir => {}
@@ -1216,6 +1366,9 @@ pub(crate) fn absolutize_for_daemon(path: &Path) -> PathBuf {
                     Some(std::path::Component::Normal(_))
                 );
                 if below_a_name {
+                    if from.is_none() && reach_of(&resolved) > 0 {
+                        from = Some(resolved.clone());
+                    }
                     resolved.pop();
                 } else if !absolute.has_root() {
                     resolved.push("..");
@@ -1224,7 +1377,7 @@ pub(crate) fn absolutize_for_daemon(path: &Path) -> PathBuf {
             other => resolved.push(other.as_os_str()),
         }
     }
-    resolved
+    (resolved, from)
 }
 
 /// Windows 8.3 names (`SUPERW~1`) name the same folder as the long form that
@@ -1385,4 +1538,52 @@ pub(crate) fn resolve_project_root_if_present(path: &Path) -> Result<PathBuf> {
 
 pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
     Ok(strip_extended_prefix(resolve_project_root_if_present(raw)?))
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    #[test]
+    fn files_beside_a_project_go_by_their_path_from_it() {
+        let repo = crate::tests::support::temp_dir("reach").join("repo");
+        let lobby = repo.join("places").join("lobby");
+        let named = |path: &str| absolutize_for_daemon(&lobby.join(path));
+        assert_eq!(named("../../shared"), repo.join("shared"));
+        note_reach(&lobby, 2);
+        let shared = lobby.join("..").join("..").join("shared");
+        assert_eq!(named("../../shared"), shared);
+        assert_eq!(
+            named("../../places/../shared/./A.luau"),
+            shared.join("A.luau")
+        );
+        assert_eq!(named("../common"), lobby.join("..").join("common"));
+        assert_eq!(named("../lobby/src"), lobby.join("src"));
+        assert_eq!(named("src/../lib"), lobby.join("lib"));
+        let above = lobby.join("../../../else");
+        assert_eq!(absolutize_for_daemon(&above), repo.with_file_name("else"));
+
+        let file = repo.join("shared").join("A.luau");
+        assert_eq!(absolutize_for_daemon(&file), file);
+        assert_eq!(as_in_project(&lobby, file.clone()), shared.join("A.luau"));
+        assert_eq!(as_in_project(&repo, file.clone()), file);
+
+        for (path, within) in [
+            ("src/A.luau", true),
+            ("../../shared/A.luau", true),
+            ("../../../else", false),
+            ("src/../../common", false),
+            ("..", false),
+            ("", false),
+        ] {
+            assert_eq!(is_within_reach(&lobby, Path::new(path)), within, "{path}");
+        }
+        assert!(!is_within_reach(&repo, Path::new("../else")));
+
+        let copy = copy_root(Path::new("copies"), &lobby);
+        assert_eq!(copy, Path::new("copies").join("repo/places/lobby"));
+        forget_reach(&repo);
+        assert_eq!(named("../../shared"), repo.join("shared"));
+        assert_eq!(copy_root(Path::new("copies"), &lobby), Path::new("copies"));
+    }
 }

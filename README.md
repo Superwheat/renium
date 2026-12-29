@@ -14,6 +14,8 @@ _Your AI agent can do everything in Studio, even what Studio MCP can’t: protec
 
 **88% faster** and **2.5× more token efficient** than the default Roblox Studio MCP, and **40% faster** and **1.3× more token efficient** than [robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
+Already on Rojo? Keep `default.project.json` and [switch in one line](#switching-from-rojo).
+
 [![GitHub Release](https://github.com/Superwheat/renium/raw/badges/release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/raw/badges/canary.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](.github/assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
 
 ---
@@ -169,6 +171,26 @@ Scripts remain plain `.luau` files, while compressed stores hold the rest of the
 Live sync timings: November 2026 (Renium 0.6.18, Argon 2.0.29, Rojo 7.7.1). Size: 202,552-instance place (Renium 0.7.7, Rojo 7.8.1; Argon 2.0.29 in November 2026). Offline: December 2026, 208,921-instance public place on MacBook Pro M1 Pro. Studio MCP and robloxstudio-mcp 3.7.0: Studio 0.751 on Linux under Wine, December 2026 (Windows/macOS, Studio MCP video, and robloxstudio-mcp's 8-player limit from their docs; robloxstudio-mcp's multiplayer start finished in 1 of 3 tries under Wine, and adding/removing players was not proven).
 
 ---
+
+## Switching from Rojo
+
+From 0.7.9, Renium runs directly inside a Rojo project. Run `rbx init` in the folder to write one short `renium.project.jsonc` pointing at `default.project.json`, so both tools read the same tree and teammates can stay on Rojo (run `rbx ir --apply` when the team leaves Rojo for good). Or put one line in `rokit.toml`, `aftman.toml`, or `foreman.toml` so scripts, tasks, and GitHub workflows calling `rojo` run Renium instead:
+
+```toml
+[tools]
+rojo = "Superwheat/renium@0.7.9"
+```
+
+- **Rojo's commands work:** `init --kind`, `serve`, `build`, `sourcemap`, `syncback`, `upload` (with an Open Cloud key or `--cookie`), `fmt-project`, and `plugin install`, with no port to enter (the plugin connects on its own). Tested with Rokit, Aftman, and Foreman on Linux; mise also installs Renium.
+- **Two-way sync into Rojo's files:** edits in Studio write back to scripts, `.meta.json`, `.model.json`, `.rbxm`, `.rbxmx`, `.txt`, `.csv`, and project-file values in Rojo's own formats, so Rojo still builds the project afterwards. `.jsonc` data, model, metadata, and project files are read wherever Rojo reads them, sibling folders like `"$path": "../shared"` work (including pulls, Live Sync, and undo), and symbolic links and Windows junctions (as pnpm makes them) are followed without an `.npmrc` setting. Live Sync keeps running when Git switches to a commit from before Renium. What only Renium can hold stays in `instances/`, which Rojo ignores.
+- **Checked against Rojo 7.6.1 (Linux) and 7.8.1 (Windows):** across 50 project files from 25 public projects, wherever Rojo builds, Renium builds the same instances (including linked package folders with pnpm, plus `Lighting` and `TextChatService`). On every place project Rojo builds, pulling back unchanged changes no file, editing every script pulls each into its own file (688 of 688 in the largest), and Rojo builds it again.
+- **Speed vs Rojo 7.8.1 (release builds, measured alone):** Roblox's game template rebuilds in **52 ms** on Linux (Rojo **54 ms**; 0.7.8 **151 ms**), **30 ms** on Mac (**28 ms**; **162 ms**), and **113 ms** on Windows (**165 ms**; **979 ms**); sourcemap in **47 / 26 / 121 ms** (Rojo **53 / 29 / 172 ms**); first build in **58 / 39 / 169 ms** (Rojo **49 / 27 / 149 ms**). A 4,800-script project rebuilds in **144 ms** on Linux (Rojo **292 ms**), **105 ms** on Mac (**205 ms**), and **274 ms** on Windows (**1,556 ms**); first build in **199 / 127 / 297 ms** (Rojo **338 / 203 / 1,498 ms**); Linux sourcemap in **133 ms** (Rojo **290 ms**). Against **Rojo 7.6.1**, `NevermoreEngine` builds in **0.29 s** (Rojo **0.43 s**) with a **0.24 s** sourcemap (Rojo **0.40 s**).
+- **Every changed value on GitHub and in Git:** after `rbx vci`, Git holds the whole place as text (one line per property) while project files stay small. A pull request on GitHub shows which value of which instance changed line by line, takes comments on that line, and merges with its own button, and `git blame` names who set each value. Services with more than 50,000 instances or files over 8 MB stay binary there, with changes shown in `git diff`, `git blame`, `rbx cmp`, VS Code, and the `rbx vci --github` PR comment (tested against a stand-in, not yet on GitHub itself). In VS Code, Source Control, the timeline, and the Git tab show store and model changes as lines, and Show History in the Explorer tells who changed an instance. Everyone on an existing Git project needs 0.7.9 before `rbx vci` is run again.
+- **Safe in Team Create:** respects the lock Rojo's plugin holds and holds it too, so both do not sync into one place at once.
+- **Quiet by default:** agent guides (`AGENTS.md`, `CLAUDE.md`, `RENIUM.md`) are written only where a coding agent runs or is installed.
+- **Limits:** `rbx upload` does not look up Studio's login on the computer when given neither an Open Cloud key nor `--cookie`; modules Rojo builds from `.toml` and `.json` files do not take edits back on pull (the pull names them); Rojo 7.8.1 is still 10 to 20 ms quicker on the very first build of a small project, and level on macOS rebuild (**30 ms** vs **28 ms**).
+
+See the [Rojo guide](tools/renium/renium-guides/rojo.md) for the full command map.
 
 ## What Renium handles
 

@@ -73,14 +73,22 @@ pub(crate) fn names_in(folder: &Path) -> Vec<OsString> {
     names.map(|script| script.name.clone()).collect()
 }
 
-fn source_of(script: &Path) -> Option<PathBuf> {
+fn at<T>(script: &Path, told: impl Fn(&Lent) -> T) -> Option<T> {
     let lent = held();
     if lent.is_empty() {
         return None;
     }
     let folder = lent.get(&key(script.parent()?))?;
-    let script = folder.scripts.get(&key(script.file_name()?))?;
-    Some(script.source.clone())
+    folder.scripts.get(&key(script.file_name()?)).map(told)
+}
+
+fn source_of(script: &Path) -> Option<PathBuf> {
+    at(script, |script| script.source.clone())
+}
+
+/// Whether the script that `path` finds here has a name in another case.
+pub(super) fn is_named_otherwise(path: &Path) -> bool {
+    at(path, |script| path.file_name() != Some(&script.name)) == Some(true)
 }
 
 /// Whether a file, or a script left at its source, stands at `path`.

@@ -62,9 +62,10 @@ use crate::snapshot::refs::{InstanceNames, remap_record_reference_ids, store_ser
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::contents::{self, FileBytes};
 use crate::system::files::{
-    FILES_GO_FOR_A_MOMENT, OnDrop, absolutize_under, atomic_write_file, atomic_write_note,
-    canonical_path, check_utf8_name, create_unique_directory, is_service_settings_file_name,
-    retry_denied, service_settings_path, still_gone, unless_gone,
+    FILES_GO_FOR_A_MOMENT, OnDrop, absolutize_under, as_in_project, atomic_write_file,
+    atomic_write_note, canonical_path, check_utf8_name, copy_root, create_unique_directory,
+    is_service_settings_file_name, is_spelled_otherwise, is_within_reach, retry_denied,
+    service_settings_path, still_gone, unless_gone,
 };
 use crate::system::listing::{Kind, link_refusal, list_again, standing_at, stop_holding};
 

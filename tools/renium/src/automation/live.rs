@@ -38,7 +38,7 @@ use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
 use crate::system::contents;
 use crate::system::files::{
-    OnDrop, atomic_write_file, read_file_if_present, sha256_hex, unless_gone,
+    OnDrop, atomic_write_file, is_spelled_otherwise, read_file_if_present, sha256_hex, unless_gone,
 };
 use crate::system::listing::{Kind, ListedOnce, Listing, is_folder};
 use crate::system::path_map::PathMap;
@@ -2284,11 +2284,7 @@ impl WatchProject {
 }
 
 fn absolute(path: PathBuf, root: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    }
+    crate::system::files::absolutize_under(root, &path)
 }
 
 fn ignored_under(path: &Path, root: &Path) -> bool {
@@ -2308,6 +2304,18 @@ fn ignored_under(path: &Path, root: &Path) -> bool {
                     .is_some_and(|name| matches!(name, ".git" | ".renium"))
             })
     })
+}
+
+impl WatchProject {
+    /// `stamp` of what the disk has under this very name.
+    fn stamp(&self, path: &Path) -> Result<Option<FileStamp>> {
+        let roots = self.roots.iter().filter(|root| path.starts_with(root));
+        let root = roots.max_by_key(|root| root.components().count());
+        match root.is_some_and(|root| is_spelled_otherwise(root, path)) {
+            true => Ok(None),
+            false => stamp(path),
+        }
+    }
 }
 
 fn relevant(project: &WatchProject, path: &Path) -> bool {
@@ -2467,13 +2475,11 @@ fn capture_pending(
 ) -> Result<PathMap<Option<FileStamp>>> {
     let mut captured = paths
         .iter()
-        .map(|path| Ok((path.clone(), stamp(path)?)))
+        .map(|path| Ok((path.clone(), project.stamp(path)?)))
         .collect::<Result<PathMap<_>>>()?;
     for path in paths {
-        let directory = captured
-            .get(path)
-            .and_then(|stamp| *stamp)
-            .is_some_and(|stamp| stamp.directory)
+        let there = captured.get(path).copied().flatten();
+        let directory = there.is_some_and(|stamp| stamp.directory)
             || baseline.get(path).is_some_and(|stamp| stamp.directory);
         if !directory {
             continue;
@@ -2481,7 +2487,7 @@ fn capture_pending(
         for (descendant, _) in baseline.at_and_below(path) {
             captured.or_insert(descendant.clone(), None);
         }
-        if !is_folder(path) {
+        if there.is_none() || !is_folder(path) {
             continue;
         }
         for (below, kind) in standing_below(path)? {
@@ -2547,7 +2553,7 @@ fn queue_changed(
         if !relevant(project, &path) {
             continue;
         }
-        let current = stamp(&path)?;
+        let current = project.stamp(&path)?;
         changed |= queue_path(project, baseline, (&path, current), pending, blocked);
     }
     Ok(changed)
@@ -3414,12 +3420,13 @@ struct FileControlOutcome {
 }
 
 fn record_current_stamp(
+    project: &WatchProject,
     path: &Path,
     baseline: &mut PathMap<FileStamp>,
     pending: &mut BTreeSet<PathBuf>,
     blocked: &mut PathMap<Option<FileStamp>>,
 ) -> Result<()> {
-    record_stamp(path, stamp(path)?, baseline, pending, blocked);
+    record_stamp(path, project.stamp(path)?, baseline, pending, blocked);
     Ok(())
 }
 
@@ -3484,7 +3491,7 @@ fn apply_file_control_changes(
         if !relevant(project, &path) {
             continue;
         }
-        if let Err(error) = record_current_stamp(&path, baseline, pending, blocked) {
+        if let Err(error) = record_current_stamp(project, &path, baseline, pending, blocked) {
             control.file_changes.lock_recover().settled.insert(path);
             control.fail(format!(
                 "Live sync could not settle a written file: {error:#}"
@@ -3909,7 +3916,7 @@ impl LiveLoop {
             // compared: a pull goes around the edited files, which are sent
             // after it. One that Studio changed too waits for the stores.
             for path in both.into_iter().filter(|path| self.pending.contains(path)) {
-                let held = stamp(&path).unwrap_or(None);
+                let held = self.project.stamp(&path).unwrap_or(None);
                 self.blocked.insert(path, held);
             }
             let waits = !self.pending_push_paths().is_empty();
@@ -4096,7 +4103,7 @@ impl LiveLoop {
             .fail(format!("Live sync could not read pending files: {error:#}"));
         for path in paths {
             self.blocked
-                .insert(path.clone(), stamp(path).unwrap_or(None));
+                .insert(path.clone(), self.project.stamp(path).unwrap_or(None));
         }
         self.push_ready = false;
         self.rescan_pending = true;
@@ -4253,7 +4260,7 @@ impl LiveLoop {
         }
         add_unread(&push.captured, &mut accepted);
         for (path, expected) in accepted {
-            let current = stamp(&path);
+            let current = self.project.stamp(&path);
             record_accepted_stamp(
                 &self.project.root,
                 &path,
@@ -5441,6 +5448,55 @@ mod tests {
         }
         assert!(baseline.is_empty());
         assert_eq!(pending, BTreeSet::from([back]));
+    }
+
+    #[test]
+    fn a_rename_in_case_alone_is_sent_there_and_back() {
+        let root = crate::tests::support::project_dir("live-case-rename");
+        let service = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(service.join("Kit")).unwrap();
+        fs::write(service.join("Config.luau"), "return 1\n").unwrap();
+        fs::write(service.join("Kit/Tool.luau"), "return 2\n").unwrap();
+        let mut project = WatchedProject {
+            inputs: project_at(&root),
+            watcher: FileWatcher::new(8).unwrap(),
+            synced: None,
+        };
+        let mut baseline = scan(&project).unwrap();
+        for (from, to, below) in [
+            ("Config.luau", "config.luau", None),
+            ("config.luau", "Config.luau", None),
+            ("Kit", "kit", Some("Tool.luau")),
+            ("kit", "Kit", Some("Tool.luau")),
+        ] {
+            let [old, new] = [from, to].map(|name| service.join(name));
+            // Wine leaves a file as it is where only the case of its name changes.
+            fs::rename(&old, root.join("aside")).unwrap();
+            fs::rename(root.join("aside"), &new).unwrap();
+            let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
+            for (mode, path) in [
+                (notify::event::RenameMode::From, &old),
+                (notify::event::RenameMode::To, &new),
+            ] {
+                let kind = notify::event::ModifyKind::Name(mode);
+                let event = notify::Event::new(notify::EventKind::Modify(kind));
+                let event = event.add_path(path.clone());
+                let paths = directory_event_paths(&mut project, &baseline, &event);
+                queue_changed(&project, &baseline, &mut pending, &mut blocked, paths).unwrap();
+            }
+            let gone = std::iter::once(old.clone()).chain(below.map(|name| old.join(name)));
+            let there = std::iter::once(new.clone()).chain(below.map(|name| new.join(name)));
+            let (gone, there) = (gone.collect::<Vec<_>>(), there.collect::<Vec<_>>());
+            let both = gone.iter().chain(&there).cloned().collect::<BTreeSet<_>>();
+            assert_eq!(pending, both);
+            let paths = pending.into_iter().collect::<Vec<_>>();
+            let captured = capture_pending(&project, &baseline, &paths).unwrap();
+            assert_eq!(captured.len(), both.len());
+            assert!(gone.iter().all(|path| captured[path].is_none()));
+            assert!(there.iter().all(|path| captured[path].is_some()));
+            baseline = scan(&project).unwrap();
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
