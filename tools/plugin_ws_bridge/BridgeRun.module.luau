@@ -351,9 +351,21 @@ end
 -- What the script of a Play runner works with. The bridge reads the outcome
 -- through `__ReniumCollect` once the runner carries `Done`, or when it stops it.
 function BridgeRun.play(runner, sliceSeconds)
-	local output = BridgeRun.output()
+	local output, answered = BridgeRun.output(), false
+	-- What goes on after the answer writes to the console, as a script does.
+	local function writer(kept, console)
+		return function(...)
+			local write = if answered then console else kept
+			write(...)
+		end
+	end
 	local paused = { pauses = nil, seconds = 0 }
-	local run = { state = {}, print = output.print, warn = output.warn, turns = turnsOf(sliceSeconds, paused) }
+	local run = {
+		state = {},
+		print = writer(output.print, print),
+		warn = writer(output.warn, warn),
+		turns = turnsOf(sliceSeconds, paused),
+	}
 	local thread, unnamed, results, problem = nil, nil, nil, nil
 
 	function run.names(load, wanted, ...)
@@ -365,7 +377,8 @@ function BridgeRun.play(runner, sliceSeconds)
 	function run.run(chunk)
 		local collect = Instance.new("BindableFunction")
 		collect.Name = "__ReniumCollect"
-		collect.OnInvoke = function()
+		collect.OnInvoke = function(isAnswer)
+			answered = isAnswer
 			return {
 				done = runner:GetAttribute("Done") == true,
 				results = results,

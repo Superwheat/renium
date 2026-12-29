@@ -524,6 +524,10 @@ do
 		api.executeLuau({ code = case[3] })
 		assert(step == case[4] and next(seen) == nil and canRedo == (case.redo == true), `{case[3]} after {case[2]} with redo {case[1]} left {step}`)
 	end
+	-- A read of Renium's own is no step, also where it is the first to use a service.
+	canRedo, step, changed = false, "Move", false
+	api.executeLuau({ code = "plugin.change()", ownRead = true })
+	assert(step == "Move", `Renium's own read left {step}`)
 	-- Renium's own edits leave Studio's undo alone, also where one fails.
 	for _, code in { "plugin.change()", "error('no')" } do
 		canRedo, step, recording = false, nil, {}

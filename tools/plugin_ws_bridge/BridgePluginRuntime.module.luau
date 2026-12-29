@@ -898,6 +898,8 @@ function BridgePluginRuntime.start(context)
 	-- that opens them there, and those that stay as nothing opened them.
 	local closesOnceOpened: { [string]: Instance } = {}
 	local staysOpen: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+	-- Closing a script brings another open one to the front.
+	local closingScripts = 0
 	local function queueEditorAction(action: { [string]: any }, closes: Instance?)
 		editorActionCounter += 1
 		action.id = tostring(editorActionCounter)
@@ -1019,7 +1021,12 @@ function BridgePluginRuntime.start(context)
 						false
 					)
 				elseif closes then
-					task.spawn(requireChildModule("BridgeScriptDocuments").close, closes)
+					closingScripts += 1
+					task.spawn(function()
+						pcall(requireChildModule("BridgeScriptDocuments").close, closes)
+						task.wait()
+						closingScripts -= 1
+					end)
 				end
 			end
 			editorActions = kept
@@ -1129,6 +1136,7 @@ function BridgePluginRuntime.start(context)
 			-- Renium opens the scripts again that a sync of its own replaced.
 			if
 				opened == nil
+				or closingScripts > 0
 				or not Config.getBridgeSettings().openScriptsExternally
 				or type(liveSync) ~= "table"
 				or liveSync.running ~= true

@@ -67,6 +67,7 @@ local function complete(callback)
 end
 
 local logged = {}
+local console, printLater = {}, nil
 -- Work without a yield: the clock moves on while nothing else runs.
 local function busy(seconds)
 	now += seconds
@@ -95,9 +96,9 @@ local methods = {
 	Fire = function(self, ...)
 		if self.handler then self.handler(...) end
 	end,
-	Invoke = function(self)
+	Invoke = function(self, ...)
 		while self.OnInvoke == nil do coroutine.yield(math.huge) end
-		return self.OnInvoke()
+		return self.OnInvoke(...)
 	end,
 	SetAttribute = function(self, name, value) self[`@{name}`] = value end,
 	GetAttribute = function(self, name) return self[`@{name}`] end,
@@ -134,6 +135,7 @@ function requireIn(owner)
 			task = taskFor(owner),
 			os = { clock = function() return now end },
 			script = module,
+			print = function(line) table.insert(console, line) end,
 			require = requireIn(owner),
 		})
 	end
@@ -163,6 +165,7 @@ function newInstance(className)
 					Instance = { new = newInstance },
 					_G = {
 						busy = busy,
+						keep = function(writer) printLater = writer end,
 						logError = function(message)
 							for _, handler in logged do
 								handler(`{self.Name}:1: {message}`, "Enum.MessageType.MessageError")
@@ -223,7 +226,7 @@ local function loadModule(name, environment)
 end
 local watchdog = loadModule("BridgeWatchdog", { os = { clock = function() return now end }, task = taskFor(nil) })
 
-local function run(role, code, timeoutSeconds, names, file)
+local function run(role, code, timeoutSeconds, names, file, later)
 	services.RunService = {
 		IsRunning = function() return role ~= "edit" end,
 		IsServer = function() return role == "play-server" end,
@@ -282,6 +285,8 @@ local function run(role, code, timeoutSeconds, names, file)
 			names = names,
 			file = file,
 			by = "ann",
+			keepAliveSeconds = later and later.keepAliveSeconds,
+			detach = later and later.detach,
 		})
 	end)
 	return result, now - started, api
@@ -359,4 +364,12 @@ for role, parent in { edit = false, ["play-server"] = services.ServerScriptServi
 end
 local late = run("edit", "task.spawn(function() task.wait(1) error('late') end) task.wait(2) return 'done'", 10)
 assert(not late.ok and string.find(late.error, ":1: late", 1, true) and late.results[1] == "done", late.error)
+-- What goes on after the answer writes to the console; a detached run keeps it.
+for _, later in { { keepAliveSeconds = 60, lines = 1 }, { detach = "probe", lines = 0 } } do
+	table.clear(console)
+	local answer = run("play-server", "print('before') _G.keep(print)", 10, nil, nil, later)
+	printLater("after")
+	assert(answer.ok and #console == later.lines, `{later.detach}: {#console} lines in the console, {answer.error}`)
+	assert(#console == 0 or console[1] == "after", `{console[1]} in the console`)
+end
 print("Luau runs last as long as their limit and keep their output")
