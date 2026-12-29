@@ -4,7 +4,7 @@
 
 Put the game in the state the check needs instead of waiting for it: set the value, call the function, open the menu, hold the round. Wait only for what cannot be set, such as loading and replication.
 
-## One check
+## Test a change in one call: `rbx test`
 
 ```powershell
 rbx test --push Shop --saves copy --until 'DataService.get(me)' --server 'Shop.Buy(me, "Sword") return DataService.get(me).Coins' --shot
@@ -84,7 +84,7 @@ With API access on, Play writes to the live game's data. Start every test that e
 ```powershell
 rbx test --saves copy --push Shop --until 'DataService.get(me)' --server 'Shop.Buy(me, "Sword")' --rejoin 'return DataService.get(me).Items'
 rbx play -r --seed 'Main/Player_{id}={"Coins":5}'   # start with this save
-rbx play -s --saves fresh                           # start over from the real data
+rbx play -s --saves fresh                           # start over: the copy is reset to the real data
 ```
 
 - The unchanged game reads its real saves, and every write to data stores and memory stores goes to a throwaway copy. Memory stores start empty. Put no fake store into the game's code and clean nothing up.
@@ -139,9 +139,18 @@ rbx do buy item=Cat price=80                 # with other values
 - Values that vary between two sessions become `<varies>` and are no longer checked. When that hits the value you test, let it settle first (`--until`), or start with `--saves fresh` when the check changes saved data.
 - It starts Play when the check needs it, leaves a session that was open running, and restarts one that is older than the place. It does not touch a Play someone started in Studio. Steps with `--saves copy` get a new copy of the real data on every run.
 
-## Tests without Studio
+## Tests without Studio: unit tests, or any Luau script on the files
 
-`rbx test --offline [PATH...]` runs `NAME.spec.luau` and `NAME.test.luau` scripts, also in CI. They have `describe`, `it` and `expect` as in TestEZ and Jest, `require`, services, value types, `task`, signals and the project's instances with their properties, attributes and tags. Waits take no time. Players, data stores, physics and `Instance.new` fail there: pass such things to the function as arguments, or test them in Play.
+```powershell
+rbx test --offline                          # every NAME.spec.luau and NAME.test.luau, also in CI
+rbx test --offline checks/prices.luau       # any script, inside or outside src: what it prints and returns
+```
+
+What only computes is tried this way in a second, also while Studio is busy: `return require(game.ReplicatedStorage.Prices).of(5)`. `-` in place of a file takes the script below the command. A script outside `src` never reaches Studio.
+
+- Scripts have `require`, services, value types (`CFrame`, `Vector3`, `Random` and so on), `task`, signals and the project's instances with their properties, attributes and tags. Specs also have `describe`, `it` and `expect` as in TestEZ and Jest.
+- Players, data stores, physics and `Instance.new` fail there: pass such things to the function as arguments, or test them in Play.
+- Waits take no time, and the clock moves only with them, `os.clock` too. How long code takes is measured in Play ([live Luau](runtime.md)).
 
 ## What a joining player waits for
 
