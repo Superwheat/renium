@@ -4176,6 +4176,31 @@ fn a_script_whose_first_child_was_not_saved_keeps_one_file() -> Result<()> {
     Ok(())
 }
 
+/// The files have another text of it since, which may end its lines otherwise.
+#[test]
+fn a_saved_place_keeps_what_a_sync_took_from_no_file() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = Day::begin(&fixture, 1)?;
+    day.save()?;
+    day.arm();
+    let data = PathBuf::from("src/ReplicatedStorage/Data.json");
+    let [studio, files] = ["[1]", "[2]"].map(|text| ProjectSnapshot {
+        entries: [(data.clone(), SnapshotEntry::file(text.as_bytes().to_vec()))].into(),
+    });
+    let changes = MergeChanges {
+        studio: [data.clone()].into(),
+        ..Default::default()
+    };
+    let scopes = [data.clone()];
+    let compared = Some((&scopes[..], &changes));
+    super::super::open_place::learn_studio(day.context, day.bridge, (&studio, &files), compared)?
+        .keep(day.context, day.bridge)?;
+    day.reopen()?;
+    let held = synced_files(day.context, day.bridge)?;
+    assert_eq!(&*held.kept(&data).context("The text is not kept")?, b"[1]");
+    Ok(())
+}
+
 /// Live Sync keeps the last sync in its own record.
 #[test]
 fn a_pull_that_finds_nothing_after_live_sync_keeps_what_is_known_of_the_place() -> Result<()> {

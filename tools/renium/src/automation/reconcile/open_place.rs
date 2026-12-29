@@ -1032,7 +1032,8 @@ pub(super) struct Learned {
     gone: HashSet<PathBuf>,
     /// The stores that the files do not have so.
     stores: Vec<(PathBuf, WorkedOut)>,
-    /// The stores among `changed`, of which the last sync may keep others.
+    /// The stores and the files that describe instances among `changed`: the
+    /// last sync may keep others.
     contents: Vec<(PathBuf, FileBytes)>,
     compared: Vec<PathBuf>,
     assumed: Option<Assumed>,
@@ -1167,8 +1168,8 @@ pub(super) fn learn_studio(
             }
             Some(match (held, same || held == file) {
                 (Some(held), false) if is_store_path(path) => ((*path).clone(), Err(held.clone())),
-                (Some(held), false) => ((*path).clone(), Ok(digest(held))),
-                _ => ((*path).clone(), Ok(now.filter(|_| held.is_some()))),
+                (Some(held), false) => ((*path).clone(), Ok((digest(held), Some(held)))),
+                (held, _) => ((*path).clone(), Ok((now.filter(|_| held.is_some()), file))),
             })
         })
         .collect::<Vec<_>>();
@@ -1182,12 +1183,9 @@ pub(super) fn learn_studio(
     };
     for (path, held) in found.into_iter().flatten() {
         match held {
-            Ok(digest) => {
-                if let Some(SnapshotEntry::File(store)) = files.entries.get(&path)
-                    && digest.is_some()
-                    && is_store_path(&path)
-                {
-                    learned.contents.push((path.clone(), store.clone()));
+            Ok((digest, held)) => {
+                if let Some(held) = held.filter(|_| digest.is_some() && !is_source_path(&path)) {
+                    learned.contents.push((path.clone(), held.clone()));
                 }
                 learned.changed.insert(path, digest);
             }
