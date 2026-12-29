@@ -14,7 +14,7 @@ use super::projection::{
     project_tree_requires_stage,
 };
 use super::syncback::is_nested_project_path;
-use super::write_back::spelled;
+use super::write_back::{short, spelled};
 use super::{
     LoadedProject, ProjectNode, absolute_path, convert_rojo_game, engine_container_class,
     jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, try_load_project,
@@ -138,11 +138,12 @@ impl ProjectParts {
     }
 }
 
+/// The last sync knows a part by its bytes, so a number is written one way,
+/// whichever side it is from.
 pub(super) fn part_bytes(node: Option<&ProjectNode>) -> Result<Vec<u8>> {
     let node = node.map(serde_json::to_value).transpose()?;
-    Ok(serde_json::to_vec(
-        &node.as_ref().map_or_else(empty, given_or_empty),
-    )?)
+    let part = node.as_ref().map_or_else(empty, given_or_empty);
+    Ok(serde_json::to_vec(&short(&part))?)
 }
 
 /// What `node` and those below it give, as a part says it.
