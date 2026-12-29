@@ -2025,22 +2025,25 @@ pub(crate) fn merge_settings_entry(
         });
         settled
     };
-    let value = SnapshotEntry::File(
-        pass("store merge: merged encoded", || match &rows {
-            // What waits for a decision may leave out an instance that holds
-            // others; nothing of it is applied.
-            Some(rows) if conflicts.open().len() > open_before => Ok(rows.files.store().to_vec()),
-            Some(rows) if taken_from_files => rows.files.encoded(merged, None),
-            Some(rows) => rows.studio.encoded(merged, aligned_studio.as_ref()),
-            None => {
-                let encoded = encode_settings_bytecode(&merged);
-                drop_settings_document(merged);
-                encoded
-            }
-        })
-        .with_context(|| format!("Failed to merge {}", path.display()))?
-        .into(),
-    );
+    // What waits for a decision may leave out an instance that holds others, or
+    // have two hold each other; nothing of it is applied.
+    let undecided = editor.filter(|_| conflicts.open().len() > open_before);
+    let value = match undecided {
+        Some(files) => files.clone(),
+        None => SnapshotEntry::File(
+            pass("store merge: merged encoded", || match &rows {
+                Some(rows) if taken_from_files => rows.files.encoded(merged, None),
+                Some(rows) => rows.studio.encoded(merged, aligned_studio.as_ref()),
+                None => {
+                    let encoded = encode_settings_bytecode(&merged);
+                    drop_settings_document(merged);
+                    encoded
+                }
+            })
+            .with_context(|| format!("Failed to merge {}", path.display()))?
+            .into(),
+        ),
+    };
     let studio_changed = studio.is_none() || !studio_equivalent;
     Ok(MergedEntry {
         value: Some(value),

@@ -3137,6 +3137,44 @@ fn what_studio_put_into_a_folder_the_files_moved_stands_once() -> Result<()> {
 }
 
 #[test]
+fn moves_of_both_sides_that_put_two_instances_into_each_other_wait_for_a_decision() -> Result<()> {
+    for (older, waits) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("lid", "Lid", "Folder", "box"),
+                ("tool", "Tool", "Folder", "root"),
+            ],
+        )?;
+        if older {
+            day.write_older_stores()?;
+        }
+        if let Some(tool) = day.studio.borrow_mut().nodes.get_mut("tool") {
+            tool.parent = Some("lid".into());
+        }
+        if waits {
+            day.run("ps")?;
+        }
+        day.move_row("box", ["ReplicatedStorage"; 2], "tool")?;
+        let before = day.stand()?;
+        let answer = day.run_next("ps");
+        let answer = answer.with_context(|| format!("older {older}, waits {waits}"))?;
+        assert!(
+            answer.contains("cycle among"),
+            "older {older}, waits {waits}: {answer}"
+        );
+        assert_eq!(day.stand()?, before, "older {older}");
+        day.run("ps --replace-studio")?;
+        let [files, studio] = day.stand()?;
+        assert_eq!(files, before[0], "older {older}");
+        assert_eq!(files, studio, "older {older}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reference_of_an_older_store_leads_to_its_target() -> Result<()> {
     for pushes in [false, true] {
         let fixture = day_fixture()?;
@@ -4432,12 +4470,12 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 48] = [
+    const FAILED: [u64; 49] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
         6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
-        1006014513, 1203000072, 8310189, 8310333, 8310887,
+        1006014513, 1203000072, 8310189, 8310333, 8310887, 8311958,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
