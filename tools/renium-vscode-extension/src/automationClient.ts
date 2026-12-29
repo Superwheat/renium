@@ -318,7 +318,8 @@ export class AutomationClient {
     if (this.context?.key === key) {
       return this.context.id;
     }
-    const deadline = waitFrom + editorBridgeWaitSeconds(config) * 1_000 + 2_000;
+    const waitMs = editorBridgeWaitSeconds(config) * 1_000 + 2_000;
+    let deadline = waitFrom + waitMs;
     let observedConnection = false;
     let offeredInit = false;
     while (true) {
@@ -340,6 +341,7 @@ export class AutomationClient {
           && await this.onMissingProject(config.projectRoot)
         ) {
           offeredInit = true;
+          deadline = Date.now() + waitMs;
           continue;
         }
         throw commandFailure(bound, "Opening this project");
@@ -361,13 +363,15 @@ export class AutomationClient {
       }
       let runtimeConnected = false;
       do {
+        // Renium answers once a Studio connects or this time is over.
+        const waitSeconds = Math.max(0, deadline - Date.now()) / 1_000;
         const status = await this.send(
           config,
           "studios",
           AUTOMATION_OP.studios,
           id,
-          {},
-          { quietWait: true, timeoutMs: 1_000 },
+          { waitSeconds },
+          { quietWait: true, timeoutMs: waitSeconds * 1_000 + 2_000 },
         );
         if (status.code !== 0) {
           break;
