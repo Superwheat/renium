@@ -954,7 +954,8 @@ pub(super) fn push_is_filtered(parameters: &Value) -> bool {
 }
 
 /// A pull's export and publication, answered from the held baseline where
-/// Studio and the files still hold it.
+/// Studio and the files still hold it, and whether that told what Studio did
+/// in the services beside.
 fn pull_publication(
     context: &automation::BoundContext,
     bridge: &BridgeServer,
@@ -962,7 +963,7 @@ fn pull_publication(
     mut args: PullArgs,
     pending: &mut PendingChanges<'_>,
     (live, listed): (bool, ListedOnce),
-) -> Result<PublishedProjectChanges> {
+) -> Result<(PublishedProjectChanges, bool)> {
     use crate::automation::reconcile::{PullBaseline, pull_baseline};
     let mut baseline_of = |args: &PullArgs| {
         let _span = crate::app::profile::span("baseline of the pull");
@@ -984,7 +985,7 @@ fn pull_publication(
     if let Some(PullBaseline::Unchanged(unsent)) = baseline {
         let mut published = PublishedProjectChanges::default();
         published.kept_beside(unsent);
-        return Ok(published);
+        return Ok((published, true));
     }
     if let Some(PullBaseline::Scoped(scoped)) = baseline {
         if let Some(published) = scoped.run(
@@ -994,7 +995,7 @@ fn pull_publication(
             &mut args,
             &mut |_: &[PathBuf]| Ok(()),
         )? {
-            return Ok(published);
+            return Ok((published, true));
         }
         // The held baseline is gone: this one captures the whole place.
         baseline = baseline_of(&args)?;
@@ -1013,7 +1014,7 @@ fn pull_publication(
             format_args!("[renium] baseline: not kept after pull: {error:#}"),
         );
     }
-    Ok(published)
+    Ok((published, false))
 }
 
 pub(crate) fn automation_pull_operation(
@@ -1069,7 +1070,7 @@ pub(crate) fn pull_into_files(
         state: None,
     };
     let last = synced.clone();
-    let mut published =
+    let (mut published, told) =
         pull_publication(context, bridge, &info, args, &mut pending, (live, listed))?;
     let pending_ack = pending.last()?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
@@ -1078,8 +1079,9 @@ pub(crate) fn pull_into_files(
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
     let remembering = crate::app::profile::span("last sync remembered");
     let all = !live && (sync_services().iter()).all(|service| parsed_services.contains(service));
-    // Live Sync reads every service that Studio changes.
-    let before = match live || all && published.took_all() {
+    // Live Sync reads every service that Studio changes, and what Studio moved
+    // between services is not `told`.
+    let before = match live || told || all && published.took_all() {
         true => Vec::new(),
         false => stores_before(&synced, &published),
     };

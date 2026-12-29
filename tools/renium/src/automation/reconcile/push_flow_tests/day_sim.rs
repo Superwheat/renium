@@ -3999,20 +3999,57 @@ fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Res
         assert!(files.contains(&place), "{command}, moves {moves}");
         assert_eq!(files, studio, "{command}, moves {moves}");
     }
-    // What a sync of all services has not found either was deleted.
-    for command in ["pl", "lon"] {
+    // What a sync of all services has not found either was deleted, and so was
+    // what a pull took that knew all of Studio's changes.
+    for (command, knows) in [("pl", false), ("lon", false), ("pl", true), ("lon", true)] {
         let fixture = day_fixture()?;
-        let mut day = day_of(&fixture, &below)?;
+        let part = ("part", "Part", "ModuleScript", "root");
+        let mut day = day_of(&fixture, &[&below[..], &[part]].concat())?;
         day.save()?;
         (day.studio.borrow_mut().nodes).retain(|id, _| !["tool", "level"].contains(&&**id));
-        day.run("pl ServerStorage")?;
-        day.run(command)?;
+        for command in ["pl ServerStorage", command] {
+            match knows {
+                true => day.run_next(command)?,
+                false => day.run(command)?,
+            };
+            let edited = day.root.join("src/ReplicatedStorage/Part.luau");
+            fs::write(edited, "return 'edited'\n")?;
+        }
         day.reopen()?;
         day.run("ps")?;
         let [files, studio] = day.stand()?;
-        assert_eq!(files, BTreeSet::from(["ServerStorage/Box".into()]));
-        assert_eq!(files, studio, "{command}");
+        let left = ["ReplicatedStorage/Part", "ServerStorage/Box"];
+        assert_eq!(files, left.map(String::from).into());
+        assert_eq!(files, studio, "{command}, knows {knows}");
     }
+    Ok(())
+}
+
+/// Live Sync keeps the last sync in its own record.
+#[test]
+fn a_pull_that_finds_nothing_after_live_sync_keeps_what_is_known_of_the_place() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("own", "Own", "StringValue", "root2"),
+        ],
+    )?;
+    day.run_next("lon")?;
+    (day.studio.borrow_mut().nodes.get_mut("own").unwrap()).name = "Named".into();
+    day.save()?;
+    let answer = day.run_next("pl ReplicatedStorage")?;
+    assert!(!answer.contains("changedPaths"), "{answer}");
+    day.reopen()?;
+    let lost = super::super::open_place::lost_work(day.context, day.bridge)?;
+    assert!(lost.paths.is_empty(), "{:?}", lost.paths);
+    let answer = day.run("pl")?;
+    assert!(!answer.contains("conflict"), "{answer}");
+    let [files, studio] = day.stand()?;
+    assert!(files.contains("ServerStorage/Named"), "{files:?}");
+    assert_eq!(files, studio);
     Ok(())
 }
 
