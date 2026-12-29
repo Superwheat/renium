@@ -4868,8 +4868,13 @@ fn live_sync_sends_a_rename_in_case_alone_there_and_back() -> Result<()> {
         assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
         let held = SettingsBytecode::read_file(&store)?;
         assert_eq!(held.instances.last().unwrap().name, name);
-        let accepted = |path: &PathBuf| sent.accepted.get(root.join(path)).cloned().flatten();
-        assert!(accepted(old).is_none() && accepted(new).is_some());
+        let accepted = (sent.accepted.iter())
+            .filter(|(path, _)| is_source_path(path))
+            .map(|(path, state)| (path.strip_prefix(root).unwrap(), state.is_some()));
+        assert_eq!(
+            accepted.collect::<BTreeMap<_, _>>(),
+            [(old.as_path(), false), (new.as_path(), true)].into()
+        );
         let record = load_record(context, &setup.key)?.unwrap();
         let baseline = record.baseline.unwrap();
         assert!(!baseline.holds(old) && baseline.holds(new));
