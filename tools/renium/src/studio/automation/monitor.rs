@@ -911,13 +911,7 @@ fn add_beside(
 /// The processes of the Play that `pid` is part of: a window of a test, or the
 /// Edit window, with all windows of tests that it started.
 pub(crate) fn of_game(pid: u32) -> Vec<u32> {
-    let table = super::test_processes::studio_process_table();
-    let own = table.iter().find(|process| process.pid == pid);
-    let edit = own.and_then(|own| super::test_processes::launching_edit(&table, own));
-    let edit = edit.unwrap_or(pid);
-    let mut pids = Vec::from_iter(super::studio_child_pids(&table, edit));
-    pids.extend([pid, edit]);
-    pids
+    super::test_processes::with_its_windows(&super::test_processes::studio_process_table(), pid)
 }
 
 /// The capture or report an answer brought the first page of.
