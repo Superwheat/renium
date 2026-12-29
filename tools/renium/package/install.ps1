@@ -7,6 +7,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Drawing its progress bar takes Windows PowerShell longer than the download.
+$ProgressPreference = "SilentlyContinue"
 
 $repository = "Superwheat/renium"
 $installRoot = Join-Path $env:LOCALAPPDATA "Renium\bin"
@@ -16,8 +18,36 @@ $stableRunner = Join-Path $stableLauncherRoot "rbx-run.ps1"
 $stableExecutable = Join-Path $stableLauncherRoot "rbx.exe"
 $stableShellLauncher = Join-Path $stableLauncherRoot "rbx"
 $stableReniumExecutable = Join-Path $stableLauncherRoot "renium.exe"
-$currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$pathEntries = @($currentPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+
+# [Environment] would read %NAME% entries expanded and write them back that way.
+function Get-UserPath {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")
+    if ($null -eq $key) {
+        return ""
+    }
+    try {
+        return [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    }
+    finally {
+        $key.Dispose()
+    }
+}
+
+function Set-UserPath {
+    param([string]$Value)
+    if ($Value -eq (Get-UserPath)) {
+        return
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    try {
+        $key.SetValue("Path", $Value, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    }
+    finally {
+        $key.Dispose()
+    }
+    # Setting a variable, here one that is not there, tells open programs to read them again.
+    [Environment]::SetEnvironmentVariable("RENIUM_PATH_CHANGED", $null, "User")
+}
 
 function Get-NormalizedPathEntry {
     param([string]$Value)
@@ -405,6 +435,7 @@ function Get-EditorExtensionRoot {
         "code" { return Join-Path $env:USERPROFILE ".vscode\extensions" }
         "code-insiders" { return Join-Path $env:USERPROFILE ".vscode-insiders\extensions" }
         "windsurf" { return Join-Path $env:USERPROFILE ".windsurf\extensions" }
+        "codium" { return Join-Path $env:USERPROFILE ".vscode-oss\extensions" }
         default { throw "Unsupported editor command: $EditorName" }
     }
 }
@@ -435,13 +466,17 @@ function Get-EditorCli {
             "${env:LOCALAPPDATA}\Programs\Windsurf\bin\windsurf.cmd"
             "${env:LOCALAPPDATA}\Programs\Windsurf\Windsurf.exe"
         }
+        "codium" {
+            "${env:LOCALAPPDATA}\Programs\VSCodium\bin\codium.cmd"
+            "${env:ProgramFiles}\VSCodium\bin\codium.cmd"
+        }
     }
     return $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
 function Get-ReniumEditorInstalls {
     $installs = @()
-    foreach ($editorName in @("cursor", "code", "code-insiders", "windsurf")) {
+    foreach ($editorName in @("cursor", "code", "code-insiders", "windsurf", "codium")) {
         $installs += [pscustomobject]@{
             Name = $editorName
             Cli = Get-EditorCli $editorName
@@ -506,6 +541,7 @@ function Get-EditorDisplayName {
         "code" { return "Visual Studio Code" }
         "code-insiders" { return "Visual Studio Code Insiders" }
         "windsurf" { return "Windsurf" }
+        "codium" { return "VSCodium" }
         default { return $Name }
     }
 }
@@ -518,17 +554,23 @@ function Select-ReniumEditor {
     for ($index = 0; $index -lt $Editors.Count; $index++) {
         Write-Host "$($index + 1). $(Get-EditorDisplayName $Editors[$index].Name)"
     }
+    $none = $Editors.Count + 1
+    Write-Host "$none. Nowhere: only rbx and the Studio plugin"
     Write-Host "0. Exit"
     while ($true) {
         $choice = Read-Host "Choose an option"
         if ($choice -eq "0") {
-            return @()
+            Write-Host "Installation cancelled."
+            exit 3
         }
         $number = 0
         if ([int]::TryParse($choice, [ref]$number) -and $number -ge 1 -and $number -le $Editors.Count) {
             return @($Editors[$number - 1])
         }
-        Write-Host "Enter a number from 0 to $($Editors.Count)."
+        if ($number -eq $none) {
+            return @()
+        }
+        Write-Host "Enter a number from 0 to $none."
     }
 }
 
@@ -639,7 +681,7 @@ function Start-ReniumInstallTransaction {
         StableLauncherExisted = $stableLauncherExisted
         StableRunner = $stableRunner
         StableRunnerExisted = $stableRunnerExisted
-        UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        UserPath = Get-UserPath
         ExtensionSnapshots = $extensionSnapshots
     }
     Write-ReniumTransactionJournal $journal $journalPath
@@ -677,7 +719,7 @@ function Restore-ReniumInstallTransaction {
             Remove-Item -LiteralPath $snapshot.Root
         }
     }
-    [Environment]::SetEnvironmentVariable("Path", [string]$journal.UserPath, "User")
+    Set-UserPath ([string]$journal.UserPath)
     if (Test-Path -LiteralPath $journal.InstallRoot) {
         Remove-Item -LiteralPath $journal.InstallRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -740,8 +782,7 @@ Enter-ReniumLifecycleLock
 try {
     Restore-ReniumInstallTransaction
     Repair-ReniumCoreInstall
-    $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $pathEntries = @($currentPath -split ";" |
+    $pathEntries = @((Get-UserPath) -split ";" |
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
     if ($Uninstall) {
@@ -756,15 +797,12 @@ try {
     $coreFailure = $null
     $pathFailure = $null
     foreach ($editor in $editorInstalls) {
-        if ($null -ne $editor.Cli) {
+        # An editor that fails here does not matter: its folder goes further below.
+        if ($null -ne $editor.Cli -and @(Get-ReniumExtensionDirectories $editor.Root).Count -gt 0) {
             try {
                 & $editor.Cli --extensions-dir $editor.Root --uninstall-extension local.renium
-                if ($LASTEXITCODE -ne 0) {
-                    $extensionFailures += $editor.Name
-                }
             }
             catch {
-                $extensionFailures += $editor.Name
             }
         }
     }
@@ -846,7 +884,7 @@ try {
                 [StringComparison]::OrdinalIgnoreCase
             )
         }) -join ";"
-        [Environment]::SetEnvironmentVariable("Path", $nextPath, "User")
+        Set-UserPath $nextPath
     }
     catch {
         $pathFailure = $_.Exception.Message
@@ -865,8 +903,7 @@ try {
         $partialFailures += "the user PATH ($pathFailure)"
     }
     if ($partialFailures.Count -gt 0) {
-        $coreState = if ($coreFailure) { "the core may still be installed" } else { "the core was removed" }
-        throw "Renium uninstall is incomplete; $coreState. Remaining work: $($partialFailures -join '; ')"
+        throw "This could not be removed: $($partialFailures -join '; ')."
     }
     Complete-ReniumInstallTransaction
     Clear-ReniumUpdaterState
@@ -879,9 +916,9 @@ try {
             Restore-ReniumInstallTransaction
         }
         catch {
-            throw "$($originalError.Exception.Message) Rollback was incomplete: $($_.Exception.Message)"
+            throw "Renium uninstall failed and rollback was incomplete: $($_.Exception.Message) $($originalError.Exception.Message)"
         }
-        throw $originalError
+        throw "Renium uninstall failed; the previous installation was restored. $($originalError.Exception.Message)"
     }
     }
 
@@ -931,6 +968,7 @@ function Save-ReniumReleaseAsset {
     if ($null -eq $asset -or [string]$asset.url -ne $expectedUrl -or [string]$asset.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
         throw "$Name is missing from the Renium update manifest"
     }
+    Write-Host "Downloading $Name"
     Invoke-WebRequest $expectedUrl -OutFile $Destination -UseBasicParsing
     $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne ([string]$asset.sha256).ToLowerInvariant()) {
@@ -974,19 +1012,21 @@ if (-not $Interactive) {
 $activeEditors = @($editorInstalls | Where-Object { $null -ne $_.Cli })
 if ($activeEditors.Count -eq 0) {
     Write-Host ""
-    Write-Host "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, or Windsurf and run this installer again."
+    Write-Host "No editor was found, so the editor extension is left out. To add it later, install Cursor, Visual Studio Code, VSCodium, or Windsurf and run this installer again."
 }
 elseif ($Interactive) {
     $activeEditors = @(Select-ReniumEditor $activeEditors)
-    if ($activeEditors.Count -eq 0) {
-        Write-Host "Installation cancelled."
-        exit 3
+}
+$activeEditors = @(foreach ($editor in $activeEditors) {
+    try {
+        $editor | Add-Member -NotePropertyName Architecture `
+            -NotePropertyValue (Get-ReniumEditorArchitecture $editor.Cli) -Force
+        $editor
     }
-}
-foreach ($editor in $activeEditors) {
-    $editor | Add-Member -NotePropertyName Architecture `
-        -NotePropertyValue (Get-ReniumEditorArchitecture $editor.Cli) -Force
-}
+    catch {
+        Write-Warning "The extension is left out of $(Get-EditorDisplayName $editor.Name): $($_.Exception.Message)"
+    }
+})
 $useLocalPackage = $null -ne $localVersion -and $localVersion -eq $Version
 $transactionId = [guid]::NewGuid().ToString("N")
 $stage = Join-Path $env:TEMP "renium-install-$transactionId"
@@ -1073,7 +1113,12 @@ try {
             $vsix = $vsixFiles[$editor.Architecture]
             & $editor.Cli --extensions-dir $editor.Root --install-extension $vsix --force
             if ($LASTEXITCODE -ne 0) {
-                throw "The editor extension installation failed in $($editor.Name) with exit code $LASTEXITCODE"
+                $failure = "The extension could not be installed in $(Get-EditorDisplayName $editor.Name) (exit code $LASTEXITCODE)."
+                # Beside a newer rbx an older extension would no longer fit.
+                if (@(Get-ReniumExtensionDirectories $editor.Root).Count -gt 0) {
+                    throw $failure
+                }
+                Write-Warning "$failure The rest of Renium is installed without it."
             }
         }
         if (Test-Path -LiteralPath $installRoot) {
@@ -1098,11 +1143,7 @@ try {
                 [StringComparison]::OrdinalIgnoreCase
             )
         })) {
-            [Environment]::SetEnvironmentVariable(
-                "Path",
-                ((@($installRoot) + $pathEntries) -join ";"),
-                "User"
-            )
+            Set-UserPath ((@($installRoot) + $pathEntries) -join ";")
         }
     }
     catch {
@@ -1126,7 +1167,7 @@ try {
         }
     }
     Write-Host "Renium $Version was installed in $installRoot."
-    Write-Host "Open a new terminal before using renium or rbx."
+    Write-Host "Restart your editor and Roblox Studio. Then open a new terminal in a folder for your game and run ``rbx init``: it says how to go on."
 }
 finally {
     if (Test-Path -LiteralPath $stagedInstall) {

@@ -90,7 +90,12 @@ pub(crate) struct PublishArgs {
         help = "Universe of the destination place, when Roblox does not tell it"
     )]
     universe: Option<i64>,
-    #[arg(long, requires = "open_cloud", value_parser = clap::value_parser!(i64).range(1..))]
+    #[arg(
+        long,
+        requires = "open_cloud",
+        value_parser = clap::value_parser!(i64).range(1..),
+        help = "With --open-cloud, the place to publish to"
+    )]
     place_id: Option<i64>,
     #[arg(
         long,
@@ -152,7 +157,14 @@ pub(crate) fn run(args: PublishArgs, project: Option<&Path>) -> Result<()> {
         (Some(PublishAs::Place(target)), true) => publish_as_open_cloud(&args, project, target)?,
         (Some(target), _) => publish_as_from_studio(&args, project, target)?,
         (None, true) => open_cloud(&args, project)?,
-        (None, false) => publish_from_studio(&args, project)?,
+        (None, false) => publish_from_studio(&args, project).map_err(|error| {
+            if !error.to_string().starts_with("Studio is not running") {
+                return error;
+            }
+            anyhow::anyhow!(
+                "{error:#} `rbx publish --open-cloud` publishes the project's files without Studio."
+            )
+        })?,
     };
     let mut result = result;
     if app::output::compact_text_output() {
@@ -1209,11 +1221,12 @@ fn upload(
         let local_rejection = failure.0.c == "bad_req";
         let detail = failure.0.d.clone().unwrap_or_default();
         let error = cloud::command::cloud_error(failure);
-        if local_rejection {
-            return error;
-        }
-        if detail["status"].as_u64() != Some(409) {
-            return error.context("Publish was not confirmed. Check Version History before retrying; the upload is not automatically repeated");
+        match detail["status"].as_u64() {
+            Some(409) => {}
+            // Refused, so nothing was published.
+            Some(400..500) => return error,
+            _ if local_rejection => return error,
+            _ => return error.context("Publish was not confirmed. Check Version History before retrying; the upload is not automatically repeated"),
         }
         let report = busy_upload_report(
             cloud::team_create_members(identity, key_env, place_id).as_ref(),
@@ -1264,10 +1277,15 @@ fn busy_upload_report(members: Option<&Value>, history: Option<&Value>) -> Optio
             ),
         )
     } else {
-        (
-            "place_busy",
-            "Roblox reported the place busy; a Team Create session open on it causes this. Close that session, then publish again".to_string(),
-        )
+        let hint = match (&members, &newer_saves) {
+            (Some(_), Some(_)) => {
+                "Nothing was published. Nobody has the place open in Team Create, so Roblox itself is still busy with it, as it can be for some minutes after another upload. Publish again in 2 minutes"
+            }
+            _ => {
+                "Nothing was published. Either a Team Create session has the place open, which has to be closed first, or Roblox is still busy with another upload; then publish again in 2 minutes"
+            }
+        };
+        ("place_busy", hint.to_string())
     };
     let mut report = json!({ "code": code, "hint": hint });
     if let Some(members) = members {
@@ -1322,6 +1340,20 @@ mod tests {
     use super::*;
     use clap::Parser;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    #[test]
+    fn a_busy_place_is_blamed_on_team_create_only_where_somebody_is_in_it() {
+        let nobody = json!({ "data": [] });
+        let ann = json!({ "data": [{ "id": 7, "name": "Ann" }] });
+        let hint = |members: Option<&Value>, history: Option<&Value>| {
+            let report = busy_upload_report(members, history).unwrap();
+            report["hint"].as_str().unwrap().to_string()
+        };
+        assert!(hint(Some(&nobody), Some(&nobody)).contains("Nobody has the place open"));
+        assert!(hint(Some(&nobody), None).contains("Either a Team Create session"));
+        assert!(hint(Some(&ann), Some(&nobody)).starts_with("Ann has this place open"));
+        assert!(busy_upload_report(None, None).is_none());
+    }
 
     fn write_place(path: &Path, classes: &[&str]) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));

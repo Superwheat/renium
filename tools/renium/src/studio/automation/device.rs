@@ -92,10 +92,14 @@ pub(super) fn close_toolbar(
     target: BridgeTarget,
     runtime: &str,
 ) -> Result<()> {
-    #[cfg(windows)]
-    input_inject::close_device_emulator_toolbar(bridge.studio_pid_for_runtime(target, runtime)?)?;
-    #[cfg(not(windows))]
-    let _ = (bridge, target, runtime);
+    let pid = bridge.studio_pid_for_runtime(target, runtime)?;
+    let status = |closed: bool| {
+        let request = json!({ "action": "capture-status", "closed": closed });
+        call(bridge, target, runtime, request)
+    };
+    if status(false)?["keepsBar"] != true && input_inject::close_device_emulator_toolbar(pid)? {
+        status(true)?;
+    }
     Ok(())
 }
 
@@ -105,7 +109,7 @@ fn close_stopped_toolbar(
     runtime: &str,
     answer: &mut Value,
 ) -> Result<()> {
-    if cfg!(windows) && answer["action"] == "stop" && answer["alreadyStopped"] != true {
+    if answer["action"] == "stop" && answer["alreadyStopped"] != true {
         close_toolbar(bridge, target, runtime)?;
         let read = json!({ "action": "status", "includeSettle": true });
         answer["viewport"] = call(bridge, target, runtime, read)?["viewport"].take();
@@ -192,7 +196,11 @@ fn run_on_clients(
     let stops = request["action"] == "stop";
     let switches = stops || request["action"] == "set";
     let session = |current: Value| {
-        let request = compact_json(json!({ "action": "session", "current": current }));
+        let request = compact_json(json!({
+            "action": "session",
+            "current": current,
+            "launchNonce": clients.first().map(|client| &client["launchNonce"]),
+        }));
         call(bridge, BridgeTarget::Edit, edit, request)
     };
     if switches {
@@ -760,7 +768,10 @@ pub(super) mod tests {
         assert_eq!(calls.len(), 3);
         assert_eq!(
             calls[0],
-            ("edit".to_string(), json!({ "action": "session" }))
+            (
+                "edit".to_string(),
+                json!({ "action": "session", "launchNonce": "launch-edit" })
+            )
         );
         assert_eq!(calls[1].0, "ann");
         assert_eq!(calls[1].1["device"], "iPhone 16 Pro");

@@ -154,12 +154,17 @@
     .bar b { float: right; font: 15px var(--mono); line-height: 1.5 }
     .bar::after { width: var(--width, 100%); content: ""; display: block; background: currentColor; height: 10px; margin-top: 9px; border-radius: 2px; transform: scaleX(var(--grow, 1)); transform-origin: left }
     .bar + .bar { color: var(--renium); margin-top: 16px }
-    #rojo .pair { align-items: start }
+    #rojo .pair, #install .pair { align-items: start }
     #rojo p { margin-top: 20px; max-width: 38ch }
     #rojo small { display: block; margin-top: 16px }
-    #rojo p code, #rojo small code { font: .92em var(--mono); color: var(--ink) }
-    #rojo small a { color: var(--text); text-decoration: underline; text-underline-offset: 3px }
+    #rojo p code, #rojo small code, #install code { font: .92em var(--mono); color: var(--ink) }
+    #rojo small a, #install p a { color: var(--text); text-decoration: underline; text-underline-offset: 3px }
     .rojo-cmd { display: inline-block; margin-top: 18px; padding: 10px 14px; border: 1px solid var(--rule); border-radius: 8px; font: 13.5px var(--mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere }
+    #install h3 { margin: 0; font-size: clamp(18px, 2vw, 21px); font-weight: 600; letter-spacing: -.025em; line-height: 1.25 }
+    #install p { margin-top: 12px; max-width: 46ch; font-size: 15px }
+    #install table { margin-top: 18px }
+    #install small { display: block; margin-top: 16px; max-width: 52ch }
+    #install .cmd { margin: 18px 0 0; padding: 14px 16px; border: 1px solid var(--rule); border-radius: 8px; font: 13.5px/1.65 var(--mono); color: var(--ink); overflow-x: auto }
     footer { padding-bottom: 40px }
     a { transition: color .2s ease, opacity .2s ease, background-size .3s cubic-bezier(.2, .7, .2, 1), text-underline-offset .2s ease }
     .heading a:hover { color: var(--ink); text-underline-offset: 6px }
@@ -239,7 +244,8 @@
     <a class="brand" href="#top"><img src="https://raw.githubusercontent.com/Superwheat/renium/main/.github/assets/icon-white.png" width="30" height="30" alt="">Renium</a>
     <nav>
       <a href="#benchmarks">Benchmarks</a>
-      <a href="https://github.com/Superwheat/renium/blob/main/tools/renium/README.md">Docs</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/Superwheat/renium#readme">Docs</a>
       <a class="discord" href="https://discord.gg/wwTFHSSNn3">Discord</a>
       <a href="https://github.com/Superwheat/renium">GitHub</a>
     </nav>
@@ -398,10 +404,39 @@
         </table>
       </div>
     </section>
+    <section id="install">
+      <div class="heading">
+        <h2>Install and first sync</h2>
+        <a href="https://github.com/Superwheat/renium/blob/main/tools/renium/README.md">CLI reference</a>
+      </div>
+      <div class="pair">
+        <div>
+          <h3>1. Install Renium</h3>
+          <p>Download the <a href="https://github.com/Superwheat/renium/releases/latest">latest release</a> and run the installer for your system. It sets up <code>rbx</code>, registers MCP, offers the editor extension, and installs the Studio plugin (on Linux, the first <code>rbx so</code> does).</p>
+          <table>
+            <tbody>
+              <tr><th>Windows</th><td><a href="https://github.com/Superwheat/renium/releases/latest/download/Install-Renium.cmd">Install-Renium.cmd</a></td></tr>
+              <tr><th>macOS</th><td><a href="https://github.com/Superwheat/renium/releases/latest/download/Install-Renium.pkg">Install-Renium.pkg</a></td></tr>
+              <tr><th>Linux</th><td>./install.sh from the ZIP</td></tr>
+            </tbody>
+          </table>
+          <small>macOS: if blocked, click Open Anyway in System Settings → Privacy &amp; Security. Linux (without <code>sudo</code>): needs glibc 2.28+ and Vinegar for Studio: <code>flatpak install flathub org.vinegarhq.Vinegar</code></small>
+        </div>
+        <div>
+          <h3>2. Connect a place</h3>
+          <p>Restart Studio and your editor if open, then run these in your game folder (or an existing Rojo project):</p>
+          <pre class="cmd"><code>rbx init
+rbx so Place.rbxl
+rbx lon</code></pre>
+          <small>You can also open the place in Studio yourself (or pass a place ID to <code>rbx so</code>) before running <code>rbx lon</code>. On Linux, the first <code>rbx so</code> downloads Wine and Studio and installs the plugin; sign in to Studio afterward. After <code>rbx pi Place.rbxl</code>, run <code>rbx pl</code> once before <code>rbx lon</code>.</small>
+        </div>
+      </div>
+    </section>
   </main>
   <footer>
     <span>Renium by <a href="https://github.com/Superwheat">Superwheat</a></span>
     <nav>
+      <a href="https://github.com/Superwheat/renium/blob/main/tools/renium/README.md">CLI reference</a>
       <a href="https://github.com/Superwheat/renium/blob/main/tools/renium-vscode-extension/readme.md">Editor extension</a>
       <a href="https://github.com/Superwheat/renium/issues">Issues</a>
       <a href="https://github.com/Superwheat/renium/blob/main/LICENSE">License</a>

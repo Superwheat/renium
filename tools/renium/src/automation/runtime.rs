@@ -666,6 +666,11 @@ impl PendingChanges<'_> {
         Ok(answer)
     }
 
+    /// Takes them from `state`, Studio's of every synced service.
+    pub(crate) fn told(&mut self, state: Value) {
+        self.state.get_or_insert(state);
+    }
+
     fn seen(&mut self, bridge: &BridgeServer) -> Result<()> {
         if self.state.is_none() {
             let pending = json!({ "services": self.services, "start": false });
@@ -2192,6 +2197,10 @@ fn reuse_or_launch(
     own: bool,
     kind: Kind,
 ) -> Result<Value> {
+    // A place file has its turn in `launch_studio`.
+    let _turn = (target.file.is_none())
+        .then(|| workflows::place_turn(&target))
+        .transpose()?;
     let connected = connected_edit_studios(bridge);
     let opened = automation::opened_studio(Path::new(&context.root))
         .filter(|(place, _)| crate::studio::headless::same_place(place, &target))
@@ -2498,6 +2507,20 @@ fn studio_state_within(bridge: &BridgeServer, runtime_id: &str, seconds: f64) ->
     }
 }
 
+/// Studio tells every Edit window that the test ended when that of any Studio
+/// did. One whose windows still run goes on.
+fn keep_running(bridge: &BridgeServer, runtime_id: &str, clients: &[Value], state: &mut Value) {
+    let has_test_window = clients.iter().any(|client| {
+        client["role"] == "play-server" && client["launchEditRuntimeId"] == runtime_id
+    });
+    if state["playRunning"] == false
+        && has_test_window
+        && crate::studio::automation::test_goes_on(bridge, runtime_id)
+    {
+        state["playRunning"] = json!(true);
+    }
+}
+
 fn studio_status_result(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2586,7 +2609,10 @@ fn studio_status_result(
     let studio_state = if let Some(runtime_id) = context.runtime_id.as_deref().filter(|_| has_edit)
     {
         match studio_state_within(bridge, runtime_id, bridge_wait_seconds) {
-            Ok(state) => Some(state),
+            Ok(mut state) => {
+                keep_running(bridge, runtime_id, &clients, &mut state);
+                Some(state)
+            }
             Err(error) => {
                 result["stateError"] = json!(format!("{error:#}"));
                 None
@@ -2839,8 +2865,8 @@ fn luau_operation(
         reconcile::place_targets(&mut chunk.given, &synced, &Default::default())?;
         chunk.placed = Standing::All;
     }
-    let step =
-        parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
+    let step = parsed.runner.keep_alive.is_some()
+        && (parsed.server || parsed.client || parsed.player.is_some());
     let run = |chunk: Option<&StudioChunk>, tracking: Option<Value>| {
         let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
         let code = chunk.map_or(parsed.code, |chunk| Some(chunk.text()));
@@ -5734,12 +5760,16 @@ fn automation_execute_request_inner(
             };
             let wait = wait.unwrap_or_default();
             let launched = request.p["connects"].as_u64();
+            let none_comes = !wait.is_zero()
+                && launched.is_none()
+                && bridge.list_bridge_clients().is_empty()
+                && !workflows::a_studio_may_connect();
             if let Some(pid) = launched.and_then(|pid| u32::try_from(pid).ok()) {
                 poll_connection(wait, || {
                     let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid);
                     edit.is_ok()
                 });
-            } else {
+            } else if !none_comes {
                 bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
             }
             let mut clients = studio_clients(bridge);
@@ -5768,6 +5798,9 @@ fn automation_execute_request_inner(
             });
             if !orphans.is_empty() {
                 result["orphans"] = json!(orphans);
+            }
+            if none_comes {
+                result["mayConnect"] = json!(false);
             }
             Ok(result)
         }
@@ -7960,6 +7993,7 @@ mod tests {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
                     net: None,
+                    first: true,
                 };
                 crate::studio::automation::start_fixture_launch(
                     &self.bridge,

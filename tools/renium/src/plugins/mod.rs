@@ -38,10 +38,16 @@ impl PluginArgs {
 #[derive(Subcommand)]
 enum PluginCommand {
     /// Create a standalone Rust starter, with its SDK included. Does not build it.
-    New { name: String, path: Option<PathBuf> },
+    New {
+        /// Name of the plugin, which its commands go by.
+        name: String,
+        /// Folder to create (default: the name, here).
+        path: Option<PathBuf>,
+    },
     /// Register a trusted local plugin. Never builds or runs it during installation.
     /// Without PATH, install Renium's own plugin in Studio.
     Install {
+        /// Folder of the plugin.
         path: Option<PathBuf>,
         /// Allow edits/rebuilds without reinstalling. Only use for code you develop.
         #[arg(long, requires = "path")]
@@ -52,13 +58,23 @@ enum PluginCommand {
     /// List installed plugins without running them.
     List,
     /// Show commands, permissions and agent guidance without running plugin code.
-    Info { name: String },
+    Info {
+        /// Installed plugin.
+        name: String,
+    },
     /// Validate source metadata without requiring an executable.
-    Check { path: PathBuf },
+    Check {
+        /// Folder of the plugin.
+        path: PathBuf,
+    },
     /// Export the selected project's complete projection into a new isolated project.
-    Snapshot { destination: PathBuf },
+    Snapshot {
+        /// Folder for the new project.
+        destination: PathBuf,
+    },
     /// Inspect process liveness without depending on a Studio bridge connection.
     Process {
+        /// Process id.
         pid: std::num::NonZeroU32,
         /// Terminate this Studio process, which must have started at --started-unix
         #[arg(long, requires = "started_unix")]
@@ -70,7 +86,10 @@ enum PluginCommand {
     /// Verify that the active daemon can enforce plugin resource ownership.
     RuntimeCheck,
     /// Unregister a plugin; preserve its source, state and resource leases.
-    Remove { name: String },
+    Remove {
+        /// Installed plugin.
+        name: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -183,8 +202,16 @@ fn executable(directory: &Path, manifest: &Manifest) -> Result<(PathBuf, Vec<Str
     ))
 }
 
+fn ensure_installed(registration: &Path, name: &str) -> Result<()> {
+    if !registration.try_exists()? {
+        bail!("Plugin '{name}' is not installed; see rbx plugin list");
+    }
+    Ok(())
+}
+
 fn installed(home: &Path, name: &str) -> Result<(Registration, Manifest)> {
     let path = registration_path(home, name)?;
+    ensure_installed(&path, name)?;
     let registration: Registration = serde_json::from_slice(&bounded_read(&path, 65536)?)
         .with_context(|| format!("Invalid registration for {name}; reinstall it"))?;
     let (manifest, bytes) = load(&registration.directory)?;
@@ -298,9 +325,7 @@ pub(crate) fn manage(args: PluginArgs) -> Result<()> {
         }
         PluginCommand::Remove { name } => {
             let path = registration_path(&plugin_home()?, &name)?;
-            if !path.try_exists()? {
-                bail!("Plugin '{name}' is not installed; see rbx plugin list");
-            }
+            ensure_installed(&path, &name)?;
             fs::remove_file(path)?;
             json!({"removed":name,"statePreserved":true})
         }

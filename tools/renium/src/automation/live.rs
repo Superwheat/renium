@@ -40,7 +40,7 @@ use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, is_spelled_otherwise, read_file_if_present, sha256_hex, unless_gone,
 };
-use crate::system::listing::{Kind, ListedOnce, Listing, is_folder};
+use crate::system::listing::{Kind, ListedOnce, Listing, is_apple_double, is_folder};
 use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, Waker, watch_error};
 
@@ -2413,8 +2413,8 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
         .with_context(|| format!("Failed to read {}", path.display()))?;
     // Reading a pipe would wait for its writer.
     match metadata.and_then(|metadata| Kind::at(path, metadata.file_type())) {
-        Some(kind) => stamp_of(path, kind),
-        None => Ok(None),
+        Some(kind) if !is_apple_double(path) => stamp_of(path, kind),
+        _ => Ok(None),
     }
 }
 
@@ -2843,6 +2843,8 @@ fn settle_studio_change_state(
 fn studio_change_revision(state: &Value) -> Option<(&str, u64)> {
     Some((state["runtimeId"].as_str()?, state["seq"].as_u64()?))
 }
+
+type AskedAhead = Receiver<Result<StudioPushState>>;
 
 struct StudioPushState {
     pending: bool,
@@ -3575,6 +3577,9 @@ struct LiveLoop {
     pending: BTreeSet<PathBuf>,
     blocked: PathMap<Option<FileStamp>>,
     push_ready: bool,
+    /// What Studio is asked before a push, from the moment a file changed: the
+    /// answer takes a frame of Studio, in which the save of the file ends.
+    asked_ahead: Option<AskedAhead>,
     last_event: Instant,
     studio_events: Receiver<StudioEvent>,
     studio_resume: SyncSender<()>,
@@ -3635,6 +3640,7 @@ impl LiveLoop {
             pending,
             blocked,
             push_ready,
+            asked_ahead: None,
             last_event,
             studio_events,
             studio_resume,
@@ -3734,6 +3740,9 @@ impl LiveLoop {
             self.last_event = Instant::now();
             self.push_retry_delay = Duration::ZERO;
             self.push_ready = true;
+            if self.asked_ahead.is_none() && self.push_waits() {
+                self.ask_ahead();
+            }
         }
         self.rescan_pending |= project_event.rescan || self.project.watcher.take_overflowed();
         if rescan_project_if_due(
@@ -3834,8 +3843,25 @@ impl LiveLoop {
         self.push_waits() && self.last_event.elapsed() >= EVENT_DEBOUNCE.max(self.push_retry_delay)
     }
 
-    fn push_guard(&mut self) -> Result<Option<StudioChangeGuard>> {
-        match studio_push_state(&self.context, &self.bridge) {
+    fn ask_ahead(&mut self) {
+        let (tell, answer) = mpsc::sync_channel(1);
+        let (context, bridge) = (self.context.clone(), Arc::clone(&self.bridge));
+        thread::spawn(move || _ = tell.send(studio_push_state(&context, &bridge)));
+        self.asked_ahead = Some(answer);
+    }
+
+    /// Studio's state for a push. One from before the push was due will do
+    /// unless it told of changes, which may have been taken in since: the push
+    /// ends where Studio is no longer at it.
+    fn push_state(&self, ahead: Option<AskedAhead>) -> Result<StudioPushState> {
+        match ahead.and_then(|answer| answer.recv().ok()) {
+            Some(Ok(state)) if !state.pending => Ok(state),
+            _ => studio_push_state(&self.context, &self.bridge),
+        }
+    }
+
+    fn push_guard(&mut self, ahead: Option<AskedAhead>) -> Result<Option<StudioChangeGuard>> {
+        match self.push_state(ahead) {
             Ok(state) if state.pending && !self.pulled_around(&state.guard) => {
                 self.reconcile_concurrent_changes()
             }
@@ -3889,6 +3915,28 @@ impl LiveLoop {
             }
         }
         self.git_works.is_some()
+    }
+
+    /// Takes back what a command wrote that was stopped halfway, before it goes
+    /// to Studio.
+    fn take_back_unfinished(&self) {
+        if !self.push_ready {
+            return;
+        }
+        let root = Path::new(&self.context.root);
+        match super::reconcile::history::take_back_unfinished(root) {
+            Ok(commands) => {
+                for command in commands {
+                    log_global(
+                        2,
+                        format_args!(
+                            "[renium] took back what `rbx {command}` had written when it was stopped"
+                        ),
+                    );
+                }
+            }
+            Err(error) => self.control.fail(format!("{error:#}")),
+        }
     }
 
     /// Looks for the stores the project lost: the news of a removed one can
@@ -4422,16 +4470,17 @@ impl LiveLoop {
         if !self.push_due() {
             return Ok(false);
         }
+        let ahead = self.asked_ahead.take();
         self.look_for_stores();
         let paths = self.pending_push_paths();
         if paths.is_empty() {
             self.push_ready = false;
             return Ok(false);
         }
-        profile::logged("live push", || self.push_files(&paths))
+        profile::logged("live push", || self.push_files(&paths, ahead))
     }
 
-    fn push_files(&mut self, paths: &[PathBuf]) -> Result<bool> {
+    fn push_files(&mut self, paths: &[PathBuf], ahead: Option<AskedAhead>) -> Result<bool> {
         let project_moved = paths
             .iter()
             .any(|path| self.project.full_push.contains(path));
@@ -4456,7 +4505,7 @@ impl LiveLoop {
         let guard = if compares || paths.iter().any(|path| conflicts.contains(path)) {
             self.reconcile_concurrent_changes()?
         } else {
-            self.push_guard()?
+            self.push_guard(ahead)?
         };
         let Some(guard) = guard else {
             return Ok(true);
@@ -4777,6 +4826,7 @@ impl LiveLoop {
                 thread::sleep(EVENT_DEBOUNCE);
                 continue;
             }
+            self.take_back_unfinished();
             self.hold_missing_stores();
             if self.maybe_push()? {
                 continue;
@@ -5299,8 +5349,12 @@ mod tests {
             fs::create_dir_all(&source).unwrap();
             for name in ["First", "Second"] {
                 let file = source.join(format!("{name}{round}.luau"));
+                let companion = source.join(format!("._{name}{round}.luau"));
+                fs::write(&companion, [0, 5, 22, 7]).unwrap();
                 fs::write(&file, "return 1\n").unwrap();
-                assert!(settle(&mut project).contains(&file), "{name}, {moved}");
+                let queued = settle(&mut project);
+                assert!(queued.contains(&file), "{name}, {moved}");
+                assert!(!queued.contains(&companion), "{name}, {moved}");
             }
         }
         fs::remove_dir_all(root).unwrap();

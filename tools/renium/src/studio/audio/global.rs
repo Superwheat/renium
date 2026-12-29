@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::{Action, Reply, Status};
 use crate::app::{timing::current_millis, update};
+use crate::studio::renium::Kind;
 use crate::system::files::atomic_write_file;
 
 #[derive(Default, Deserialize, Serialize)]
@@ -253,6 +254,8 @@ pub(crate) fn run_worker() -> Result<()> {
         let setting = read_setting()?;
         let live: BTreeMap<_, _> = crate::studio::diagnosis::studio_process_ids()
             .into_iter()
+            // One without a window is never heard.
+            .filter(|pid| Kind::of(*pid) != Kind::Headless)
             .filter_map(|pid| {
                 super::validate_studio(pid)
                     .ok()

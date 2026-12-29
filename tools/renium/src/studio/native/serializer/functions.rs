@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
+#[cfg(any(windows, target_os = "macos"))]
+use super::gamepad::{GamepadAction, NativeInput, VIRTUAL_DEVICE_ID};
+
 pub(super) struct FunctionInput {
     pub mode: u32,
     pub bytes: Vec<u8>,
@@ -204,50 +207,65 @@ pub(super) fn package_input(name: &str, service: u64) -> FunctionInput {
     FunctionInput { mode, bytes }
 }
 
-#[cfg(windows)]
-fn played_input(mode: u32, values: [i32; 3]) -> FunctionInput {
+/// A function of VirtualInputManager and what it gets.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) type Played = (&'static str, FunctionInput);
+
+#[cfg(any(windows, target_os = "macos"))]
+fn played(name: &'static str, mode: u32, values: [i32; 3]) -> Played {
     let mut bytes = vec![0; 56];
     bytes[20..24].copy_from_slice(&mode.to_le_bytes());
     for (index, value) in values.into_iter().enumerate() {
         bytes[32 + index * 4..36 + index * 4].copy_from_slice(&value.to_le_bytes());
     }
-    FunctionInput { mode, bytes }
+    (name, FunctionInput { mode, bytes })
 }
 
-#[cfg(windows)]
-pub(super) fn gamepad_connection_input(connect: bool, device_id: i32) -> FunctionInput {
-    played_input(if connect { 6 } else { 7 }, [device_id, 0, 0])
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn gamepad_connection(connect: bool) -> Played {
+    let (name, mode) = if connect {
+        ("HandleGamepadConnect", 6)
+    } else {
+        ("HandleGamepadDisconnect", 7)
+    };
+    played(name, mode, [VIRTUAL_DEVICE_ID, 0, 0])
 }
 
-#[cfg(windows)]
-pub(super) fn gamepad_button_input(device_id: i32, key_code: i32, pressed: bool) -> FunctionInput {
-    played_input(8, [device_id, key_code, i32::from(pressed)])
+/// What plays an action of the gamepad, unless it only waits.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn gamepad_action(action: GamepadAction) -> Option<Played> {
+    let (key_code, axes) = match action {
+        GamepadAction::Button {
+            key_code, pressed, ..
+        } => {
+            let values = [VIRTUAL_DEVICE_ID, key_code, i32::from(pressed)];
+            return Some(played("HandleGamepadButtonInput", 8, values));
+        }
+        GamepadAction::Stick { key_code, x, y, .. } => (key_code, [x, y, 0.0]),
+        GamepadAction::Trigger {
+            key_code, value, ..
+        } => (key_code, [0.0, 0.0, value]),
+        GamepadAction::Wait { .. } => return None,
+    };
+    let mut axis = played(
+        "HandleGamepadAxisInput",
+        9,
+        [VIRTUAL_DEVICE_ID, key_code, 0],
+    );
+    axis.1.bytes[44..48].copy_from_slice(&12u32.to_le_bytes());
+    axis.1
+        .bytes
+        .extend(axes.into_iter().flat_map(f32::to_le_bytes));
+    Some(axis)
 }
 
-#[cfg(windows)]
-pub(super) fn gamepad_axis_input(
-    device_id: i32,
-    key_code: i32,
-    x: f32,
-    y: f32,
-    z: f32,
-) -> FunctionInput {
-    let mut input = played_input(9, [device_id, key_code, 0]);
-    input.bytes[44..48].copy_from_slice(&12u32.to_le_bytes());
-    for axis in [x, y, z] {
-        input.bytes.extend_from_slice(&axis.to_le_bytes());
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn native_input(input: &NativeInput, down: bool) -> Played {
+    let down = i32::from(down);
+    match input.at {
+        None => played("SendKeyEvent", 12, [down, input.code, 0]),
+        Some((x, y)) => played("SendMouseButtonEvent", 13, [x, y, input.code * 2 + down]),
     }
-    input
-}
-
-#[cfg(windows)]
-pub(super) fn key_input(key_code: i32, down: bool) -> FunctionInput {
-    played_input(12, [i32::from(down), key_code, 0])
-}
-
-#[cfg(windows)]
-pub(super) fn mouse_button_input(button: i32, x: i32, y: i32, down: bool) -> FunctionInput {
-    played_input(13, [x, y, button * 2 + i32::from(down)])
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -302,6 +320,19 @@ impl std::fmt::Display for FunctionFailure {
     }
 }
 impl std::error::Error for FunctionFailure {}
+
+/// `error` as one of a call that did not begin.
+pub(crate) fn not_sent(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<FunctionFailure>() {
+        return error;
+    }
+    FunctionFailure {
+        code: 0xE413,
+        sent: Some(false),
+        message: format!("{error:#}"),
+    }
+    .into()
+}
 
 #[cfg(test)]
 mod tests {

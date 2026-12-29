@@ -63,6 +63,7 @@ fn a_reference_finds_the_instance_each_of_its_selectors_names() {
             let captured = json!({"debugId": "0_1", "settingsId": id});
             let captured_at =
                 json!({"debugId": "0_1", "pathSegments": names, "pathOrdinals": ordinals});
+            let earlier = json!({"settingsId": id, "pathSegments": [names[0], "renamed since"], "pathOrdinals": [1, 1]});
             let all = json!({"instanceIndex": row + 1, "settingsId": id, "pathSegments": names, "pathOrdinals": ordinals});
             for reference in [
                 json!({ "settingsId": id }),
@@ -71,6 +72,7 @@ fn a_reference_finds_the_instance_each_of_its_selectors_names() {
                 anew,
                 captured,
                 captured_at,
+                earlier,
                 all,
             ] {
                 assert_eq!(

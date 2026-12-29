@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -169,9 +169,33 @@ pub(crate) fn run_git_checked(git_path: &str, args: &[String], cwd: &Path) -> Re
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
+/// What `run` gives, asked again while Git did nothing because another one
+/// writes the same file: `config` ends with 255 then, others name the lock of
+/// the index. On Windows none can read a config that is just being replaced.
+pub(crate) fn after_other_gits(mut run: impl FnMut() -> io::Result<Output>) -> io::Result<Output> {
+    let asked = Instant::now();
+    loop {
+        let output = run()?;
+        let is_held = output.status.code() == Some(255)
+            || [
+                "index.lock",
+                "/config': Permission denied",
+                "/config: Permission denied",
+            ]
+            .iter()
+            .any(|sign| String::from_utf8_lossy(&output.stderr).contains(sign));
+        if !is_held || asked.elapsed() > Duration::from_secs(5) {
+            return Ok(output);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub(crate) fn run_git_bytes(git_path: &str, args: &[String], cwd: &Path) -> Result<Vec<u8>> {
     let told = ONLY_REPOSITORIES.map(str::to_string);
-    let (_, output) = run_external_tool_output(git_path, &[&told, args].concat(), cwd)
+    let all = [&told, args].concat();
+    let run = || run_external_tool_output(git_path, &all, cwd).map(|(_, output)| output);
+    let output = after_other_gits(run)
         .with_context(|| format!("Failed to launch git using command {git_path:?}"))?;
     if !output.status.success() {
         bail!(

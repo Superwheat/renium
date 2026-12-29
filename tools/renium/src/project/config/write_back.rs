@@ -40,7 +40,7 @@ use super::syncback::{
 use super::{
     LoadedProject, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ProjectionTransform,
     jsonc_holding, load_project, mapped_places, parse_jsonc_value, project_script_naming,
-    project_source_to_staged_relatives, staged_path_to_project_source,
+    project_source_to_staged_relatives, stage_pushed, staged_path_to_project_source,
 };
 
 /// A change of Studio that the file which gives the instance cannot say.
@@ -115,6 +115,47 @@ pub(crate) fn composed_services(
     }
     let services = services.iter().cloned().collect();
     Ok(Composed::of(&loaded, &services, None)?.services.documents)
+}
+
+/// `composed_services` of the stage at `root` that sends the project at
+/// `authored`, in the copy that its push takes them from: a service whose files
+/// hold what they did is not composed again.
+pub(crate) fn services_to_send(
+    (root, authored): (&Path, &Path),
+    services: &[String],
+    without: &[PathBuf],
+) -> Result<HashMap<String, SettingsBytecode>> {
+    if !without.is_empty() {
+        return composed_services(root, services, without);
+    }
+    let loaded = load_project(None, Some(root))?;
+    let stage = stage_pushed(&loaded, authored, Some(&services.iter().cloned().collect()))?;
+    if !stage.is_temporary() {
+        return composed_services(root, services, without);
+    }
+    let mut documents = HashMap::new();
+    for service in services {
+        let store = crate::system::files::service_settings_path(&stage.root().join(service));
+        if store.is_file() {
+            documents.insert(service.clone(), SettingsBytecode::read_file(&store)?);
+        }
+    }
+    Ok(documents)
+}
+
+/// `services_to_send` with the files that `before` names as they were, where
+/// the last push left just that.
+pub(crate) fn services_last_sent(
+    (root, authored): (&Path, &Path),
+    services: &[String],
+    before: &BTreeMap<&Path, Option<&[u8]>>,
+) -> Result<Option<HashMap<String, SettingsBytecode>>> {
+    super::projection::left_by_last_push(
+        &load_project(None, Some(root))?,
+        authored,
+        services,
+        before,
+    )
 }
 
 /// Leaves of `places` those where the project at `root` neither maps nor makes
@@ -1299,6 +1340,11 @@ pub(super) fn spelled(
         })
     };
     let mut forms = Vec::new();
+    let is_over = |channel: &str| held[channel].as_f64().is_some_and(|channel| channel > 1.0);
+    if held["_type"] == "Color3" && ["r", "g", "b"].iter().any(|channel| is_over(channel)) {
+        // Rojo takes these numbers as they are, as Studio did.
+        return numbers_of(&short(held));
+    }
     let read = match saved {
         "CFrame" | "Grip" | "AttachmentPoint" if name != saved => {
             let place = held.get("components")?.as_array()?.get(..3)?;

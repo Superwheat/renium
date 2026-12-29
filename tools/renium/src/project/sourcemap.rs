@@ -50,9 +50,26 @@ pub(crate) struct SourcemapNode {
     pub(crate) children: Vec<SourcemapNode>,
 }
 
+/// `path` without the steps a project's own `$path` takes to the same folder
+/// or out of it, as `./src` does.
+fn without_steps(path: PathBuf) -> PathBuf {
+    let text = path.as_os_str().as_encoded_bytes();
+    if !(text.windows(2)).any(|pair| matches!(pair, b"./" | b".\\")) {
+        return path;
+    }
+    let mut way = PathBuf::new();
+    for part in path.components() {
+        let is_step_out = part == std::path::Component::ParentDir;
+        if !(is_step_out && way.file_name().is_some() && way.pop()) {
+            way.push(part);
+        }
+    }
+    way
+}
+
 pub(crate) fn path_to_sourcemap_relative(project_root: &Path, path: &Path) -> String {
     let root = strip_extended_prefix(project_root.to_path_buf());
-    let path = strip_extended_prefix(path.to_path_buf());
+    let path = without_steps(strip_extended_prefix(path.to_path_buf()));
     if let Ok(stripped) = path.strip_prefix(&root) {
         return stripped.to_string_lossy().replace('\\', "/");
     }
@@ -248,6 +265,7 @@ trait SourcemapInstance {
     fn name(&self) -> &str;
     fn class_name(&self) -> &str;
     fn properties(&self) -> &Map<String, Value>;
+    fn settings_id(&self) -> Option<&str>;
 }
 
 impl SourcemapInstance for SettingsBytecodeInstance {
@@ -262,6 +280,10 @@ impl SourcemapInstance for SettingsBytecodeInstance {
     fn properties(&self) -> &Map<String, Value> {
         &self.properties
     }
+
+    fn settings_id(&self) -> Option<&str> {
+        Some(&self.settings_id)
+    }
 }
 
 impl SourcemapInstance for SnapshotInstance {
@@ -275,6 +297,10 @@ impl SourcemapInstance for SnapshotInstance {
 
     fn properties(&self) -> &Map<String, Value> {
         &self.properties
+    }
+
+    fn settings_id(&self) -> Option<&str> {
+        self.transported_settings_id.as_deref()
     }
 }
 
@@ -335,6 +361,21 @@ fn build_plain_sourcemap_children<I: SourcemapInstance + Sync>(
     }
 }
 
+/// Where the scripts of a service are.
+struct MappedScripts<'a> {
+    is_file: &'a (dyn Fn(&Path) -> bool + Sync),
+    of_rows: config::lent::ScriptsOfRows,
+}
+
+impl<'a> MappedScripts<'a> {
+    fn of(service_dir: &Path, is_file: &'a (dyn Fn(&Path) -> bool + Sync)) -> Self {
+        Self {
+            is_file,
+            of_rows: config::lent::scripts_of_rows(service_dir),
+        }
+    }
+}
+
 fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
     instances: &[I],
     children_by_parent: &[Vec<usize>],
@@ -342,7 +383,7 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
     project_root: &Path,
     parent_dir: &Path,
     scripts_below: &[bool],
-    is_file: &(dyn Fn(&Path) -> bool + Sync),
+    files: &MappedScripts,
 ) -> Vec<SourcemapNode> {
     if child_indices.is_empty() {
         return Vec::new();
@@ -382,14 +423,17 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
                 ),
             };
         }
-        let source_path = existing_script_path(
-            parent_dir,
-            fs_stem,
-            !child_indices.is_empty(),
-            instance.class_name(),
-            instance.properties(),
-            is_file,
-        );
+        let by_row = (instance.settings_id()).and_then(|row| files.of_rows.get(row).cloned());
+        let source_path = by_row.or_else(|| {
+            existing_script_path(
+                parent_dir,
+                fs_stem,
+                !child_indices.is_empty(),
+                instance.class_name(),
+                instance.properties(),
+                files.is_file,
+            )
+        });
         SourcemapNode {
             name: instance.name().to_string(),
             class_name: instance.class_name().to_string(),
@@ -407,7 +451,7 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
                     project_root,
                     &parent_dir.join(fs_stem),
                     scripts_below,
-                    is_file,
+                    files,
                 )
             },
         }
@@ -426,7 +470,7 @@ fn build_full_service_sourcemap<I: SourcemapInstance + Sync>(
     service_root_index: usize,
     project_root: &Path,
     service_dir: &Path,
-    is_file: &(dyn Fn(&Path) -> bool + Sync),
+    files: &MappedScripts,
 ) -> SourcemapNode {
     let root = &instances[service_root_index];
     let child_indices = children_by_parent
@@ -443,7 +487,7 @@ fn build_full_service_sourcemap<I: SourcemapInstance + Sync>(
             project_root,
             service_dir,
             &scripts_at_or_below(instances, children_by_parent, service_root_index),
-            is_file,
+            files,
         ),
     }
 }
@@ -459,7 +503,7 @@ pub(crate) fn build_service_sourcemap_from_state(
         state.service_root_index,
         project_root,
         service_dir,
-        &|path| path.is_file(),
+        &MappedScripts::of(service_dir, &|path| path.is_file()),
     )
 }
 
@@ -475,10 +519,10 @@ pub(crate) fn build_service_sourcemap_from_state_with_files(
         state.service_root_index,
         project_root,
         service_dir,
-        &|path| {
+        &MappedScripts::of(service_dir, &|path| {
             path.strip_prefix(project_root)
                 .is_ok_and(|path| known_files.contains(path))
-        },
+        }),
     )
 }
 
@@ -627,7 +671,7 @@ fn build_service_sourcemap_from_settings(
         root_index,
         project_root,
         service_dir,
-        &|path| listed.has(path),
+        &MappedScripts::of(service_dir, &|path| listed.has(path)),
     ))
 }
 
@@ -744,10 +788,29 @@ pub(crate) fn build_project_sourcemap_with_loaded(
         || project_root.join("src"),
         |projection| projection.root().to_path_buf(),
     );
+    // A Rojo project may have nothing but its tree, and that nothing.
+    if loaded.is_some_and(config::LoadedProject::shares_with_rojo) && !src_root.is_dir() {
+        return Ok(place_node(project_root));
+    }
     let projected = loaded
         .zip(projection.as_ref())
         .filter(|(_, projection)| projection.is_temporary());
     build_project_sourcemap_from_source(project_root, &src_root, projected)
+}
+
+fn place_node(project_root: &Path) -> SourcemapNode {
+    let name = project_root
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("game");
+    SourcemapNode {
+        name: name.to_string(),
+        class_name: "DataModel".to_string(),
+        file_paths: Vec::new(),
+        children: Vec::new(),
+    }
 }
 
 fn build_project_sourcemap_from_source(
@@ -764,21 +827,7 @@ fn build_project_sourcemap_from_source(
         );
     }
 
-    let root_name = project_root
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("game")
-        .to_string();
-
-    let mut root = SourcemapNode {
-        name: root_name,
-        class_name: "DataModel".to_string(),
-        file_paths: Vec::new(),
-        children: Vec::new(),
-    };
-
+    let mut root = place_node(project_root);
     let service_entries = match projected {
         Some((_, projection)) => projection.service_folders()?,
         None => super::storage::service_directories(src_root)?,
@@ -1605,7 +1654,7 @@ mod tests {
                 0,
                 &project_root,
                 &service_dir,
-                &|path| path.is_file(),
+                &MappedScripts::of(&service_dir, &|path| path.is_file()),
             );
             let expected = expected(&project_root);
             let _ = std::fs::remove_dir_all(&project_root);

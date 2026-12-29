@@ -950,10 +950,11 @@ function BridgeLooks.create(context)
 		thing.hangs = hangs
 	end
 
-	-- Whether players walk through something large that looks solid.
+	-- Whether players walk through something large that looks solid and stays
+	-- where it is. Who turned CanQuery off too, as for a pet, meant it.
 	local function isSoft(thing, parts, looksSolid: number): boolean
 		local over = thing.target.Parent
-		if thing.solid or thing.blocked or thing.alive or thing.size:Min(STOPS) ~= STOPS or 2 * looksSolid < #parts or over == nil then
+		if not thing.anchored or not thing.queried or thing.solid or thing.blocked or thing.alive or thing.size:Min(STOPS) ~= STOPS or 2 * looksSolid < #parts or over == nil then
 			return false
 		end
 		for _, part in thing.target:GetDescendants() do
@@ -1013,6 +1014,7 @@ function BridgeLooks.create(context)
 			solid = solid or part.CanCollide and part.Transparency < 0.5
 			looksSolid += if part.Transparency < 0.5 and not UNSOLID[part.Material.Name] then 1 else 0
 			thing.anchored = thing.anchored and realOf(part).Anchored
+			thing.queried = thing.queried or part.CanQuery
 			if mesh then
 				thing.meshes += 1
 				thing.lost += if part.MeshId ~= "" and fetchFailure(part.MeshId) then 1 else 0
@@ -1116,7 +1118,8 @@ function BridgeLooks.create(context)
 				end
 			end
 		end
-		if spawn and (person or signs == 1 and #thing.faces == 0 and math.abs(front.Y) < 0.5) then
+		local isPlayer = person and game:GetService("Players"):GetPlayerFromCharacter(target)
+		if spawn and not isPlayer and (person or signs == 1 and #thing.faces == 0 and math.abs(front.Y) < 0.5) then
 			local to = (spawn.Position - box.Position) * Vector3.new(1, 0, 1)
 			if to.Magnitude > 4 and to.Magnitude < 100 then
 				local between = RaycastParams.new()
@@ -1312,14 +1315,20 @@ function BridgeLooks.create(context)
 				table.insert(seen, place)
 			end
 		end
-		for index = 2, math.min(#seen, MOST_KINDS) do
-			table.insert(names, pathOf(seen[index].one))
-		end
 		local worst = seen[1]
 		if worst == nil then
 			return {}
 		end
-		local more = if #seen > 1 then `; {#seen - 1} more: {table.concat(names, ", ")}{if #seen > MOST_KINDS then ", ..." else ""}` else ""
+		local told = { [worst.one] = true, [worst.other] = true }
+		for index = 2, math.min(#seen, MOST_KINDS) do
+			local place = seen[index]
+			local part = if told[place.one] then place.other else place.one
+			if not told[part] then
+				told[part] = true
+				table.insert(names, pathOf(part))
+			end
+		end
+		local more = if #names > 0 then `; {#seen - 1} more: {table.concat(names, ", ")}{if #seen > MOST_KINDS then ", ..." else ""}` else ""
 		return {
 			{
 				w = 74,

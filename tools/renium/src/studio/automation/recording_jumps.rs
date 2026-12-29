@@ -30,9 +30,9 @@ const STRONG: (usize, f32) = (4, 25.0);
 /// How much changes beside something that moves, as a share of what it does.
 const PASSES: f32 = 0.2;
 const LARGE: usize = BLOCKS / 33;
-/// And at least so many of them high and wide: the edge of something that
-/// moves passes over a strip at once.
-const THICK: usize = 3;
+/// In how many pictures in a row a thinner strip flips at least: something
+/// that shakes while it moves passes back over its edge once or twice.
+const LASTS: usize = 4;
 const MOST_TOLD: usize = 4;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -134,6 +134,14 @@ fn around(block: usize) -> impl Iterator<Item = usize> {
     let columns = x.saturating_sub(1)..(x + 2).min(ACROSS);
     (y.saturating_sub(1)..(y + 2).min(DOWN))
         .flat_map(move |y| columns.clone().map(move |x| y * ACROSS + x))
+}
+
+/// Whether they fill a square of three blocks a side somewhere: the edge of
+/// something that moves passes over a strip at once.
+fn is_thick(blocks: &[usize]) -> bool {
+    let mut held = vec![false; BLOCKS];
+    blocks.iter().for_each(|block| held[*block] = true);
+    (blocks.iter()).any(|block| around(*block).filter(|near| held[*near]).count() == 9)
 }
 
 /// The blocks near these which do not touch them.
@@ -271,15 +279,27 @@ impl Jumps {
             }
             second
         };
-        let turns = |block: usize| {
-            let (Some(next), Some(earlier)) = (after.first(), before.get(1)) else {
+        let turns_at = |at: usize, block: usize| {
+            let around = (at.checked_sub(2))
+                .and_then(|first| self.seen.get(first))
+                .zip(self.seen.get(at + 1));
+            let Some((earlier, next)) = around else {
                 return false;
             };
+            let (last, this) = (&self.seen[at - 1], &self.seen[at]);
             let (into, out) = (this.change[block], next.change[block]);
             let least = into.min(out).min(last.change[block]);
             least > LEAST
+                && this.step - earlier.until <= NEAR
+                && next.step - this.step <= NEAR
                 && differs(&next.points, &last.points, block) < 0.3 * least
                 && differs(&this.points, &earlier.points, block) < 0.3 * least
+        };
+        let turns = |block: usize| turns_at(at, block);
+        let lasts = |block: usize| {
+            let turning = |at: &usize| turns_at(*at, block);
+            let after = (at..self.seen.len()).take_while(turning).count();
+            after > 0 && after + (0..at).rev().take_while(turning).count() >= LASTS
         };
         let marked = |is: &dyn Fn(usize) -> bool| {
             let marked = (0..BLOCKS)
@@ -293,9 +313,17 @@ impl Jumps {
         };
 
         // What goes back and forth between two places turns at both.
-        let (blocks, weight) = marked(&turns);
-        let all = (0..BLOCKS).filter(|block| turns(*block)).count();
-        if all >= SMALLEST && blocks.len() >= STRONG.0 || is_enough(&blocks, weight) {
+        let flips = |is: &dyn Fn(usize) -> bool| {
+            let (blocks, weight) = marked(is);
+            let all = (0..BLOCKS).filter(|block| is(*block)).count();
+            let enough = all >= SMALLEST && blocks.len() >= STRONG.0 || is_enough(&blocks, weight);
+            enough.then_some((blocks, weight))
+        };
+        let found = flips(&turns).and_then(|(blocks, weight)| match is_thick(&blocks) {
+            true => Some((blocks, weight)),
+            false => flips(&lasts),
+        });
+        if let Some((blocks, weight)) = found {
             return self.add(at, &blocks, weight, Kind::Flips(self.seen[at].frame));
         }
         let (blocks, weight) =
@@ -310,39 +338,45 @@ impl Jumps {
         }
 
         let is_camera = blocks.len() > BLOCKS / 4;
-        let sides = [before.first(), after.first()];
-        // Something quick is at another place in the next picture, where all was
-        // quiet until then.
-        let goes_on = |to: usize| {
-            let moved = (0..BLOCKS).filter(|block| {
-                let [to, from] =
-                    [to, 1 - to].map(|side| sides[side].map_or(0.0, |other| other.change[*block]));
-                to >= 0.5 * strength && to >= 2.0 * from.max(this.change[*block])
-            });
-            moved.count() * 5 >= blocks.len() * 2
-        };
-        // What moves changes what is beside it a picture earlier or later, much or,
-        // unless it is the camera, more than on the other side of this moment.
-        let passes = |blocks: &[usize]| {
-            let beside = beside(blocks);
-            let [one, two] = sides
-                .map(|other| other.map_or(0.0, |other| mean(&beside, |block| other.change[block])));
-            let (less, more) = (one.min(two), one.max(two));
-            more >= PASSES * strength || !is_camera && more > LEAST + STANDS_OUT * less
-        };
         // Also beside all that changes there, though too little to stand out.
-        let whole = || {
+        let whole = {
             let mut held = vec![0.0; BLOCKS];
             blocks.iter().for_each(|block| held[*block] = 1.0);
             let changed = this.change.iter().map(|change| *change > LEAST);
             heaviest(&changed.collect::<Vec<_>>(), &held).0
         };
-        if passes(&blocks) || (0..2).any(goes_on) || passes(&whole()) {
+        let moves = |pictures: usize| {
+            let sides = [&before, &after].map(|side| {
+                let near = &side[..pictures.min(side.len())];
+                |block: usize| {
+                    near.iter()
+                        .fold(0.0, |most, other| other.change[block].max(most))
+                }
+            });
+            // Something quick is at another place in the next picture, where all
+            // was quiet until then.
+            let goes_on = |to: usize| {
+                let moved = (0..BLOCKS).filter(|block| {
+                    let [to, from] = [to, 1 - to].map(|side| sides[side](*block));
+                    to >= 0.5 * strength && to >= 2.0 * from.max(this.change[*block])
+                });
+                moved.count() * 5 >= blocks.len() * 2
+            };
+            // What moves changes what is beside it a picture earlier or later, much
+            // or, unless it is the camera, more than on the other side of this moment.
+            let passes = |blocks: &[usize]| {
+                let beside = beside(blocks);
+                let [one, two] = [0, 1].map(|side: usize| mean(&beside, sides[side]));
+                let (less, more) = (one.min(two), one.max(two));
+                more >= PASSES * strength || !is_camera && more > LEAST + STANDS_OUT * less
+            };
+            passes(&blocks) || (0..2).any(goes_on) || passes(&whole)
+        };
+        if moves(1) {
             return;
         }
 
-        let [_, _, width, height] = area(&blocks);
-        let thick = (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32;
+        let thick = is_thick(&blocks);
         let motion = if thick {
             0.5 * mean(&blocks, usual)
         } else {
@@ -356,6 +390,10 @@ impl Jumps {
             .take_while(|(_, next)| next.step - this.step <= SHORT)
             .find(|(index, next)| alike(next, last, index + 2));
         if let Some((_, back)) = back {
+            // A view that turns may stand still in every second picture.
+            if moves(2) {
+                return;
+            }
             let shown = Kind::Shows(back.frame - this.frame);
             return self.add(at, &blocks, weight, shown);
         }
@@ -527,6 +565,24 @@ mod tests {
             vec![([left, 100, 80, 80], 230)]
         });
         assert_eq!(astray, [(20, Kind::Shows(1))]);
+        // A view that turns with every second picture past something close by.
+        let steps = [
+            (20, 30),
+            (70, 50),
+            (140, 80),
+            (240, 120),
+            (380, 170),
+            (560, 250),
+        ];
+        let past = film(40, 0, |picture| {
+            let at = picture.checked_sub(15).map(|gone| gone as usize / 2);
+            let near = at.and_then(|at| steps.get(at));
+            (near.into_iter())
+                .map(|(left, side)| ([*left, 100, *side, *side], 230))
+                .chain([([0, 300, 20, 20], 60 + picture as u8)])
+                .collect()
+        });
+        assert_eq!(past, [], "a view that turns in steps");
         // Beside sparks that never rest but in that very picture.
         let sparks = film(40, 0, |picture| {
             let bright = 100 + (45 * (picture - u32::from(picture == 20)) % 130) as u8;
@@ -627,6 +683,23 @@ mod tests {
         assert!(
             matches!(small[..], [(15..18, Kind::Flips(20..24))]),
             "{small:?}"
+        );
+        // The upper edge of a head that shakes a little while it walks, and of
+        // one that never stops.
+        let shakes = |until: u32, slope: usize| {
+            film(40, 0, |picture| {
+                let up = (20..until).contains(&picture) && picture % 2 == 0;
+                let top = |column| slope * column + if up { 110 } else { 120 };
+                let column = |at| ([300 + 10 * at, top(at), 10, 230 - top(at)], 230);
+                (0..8).map(column).collect()
+            })
+        };
+        assert_eq!(shakes(24, 0), [], "a step or two");
+        assert_eq!(shakes(24, 6), [], "and at a slant");
+        let shaken = shakes(34, 0);
+        assert!(
+            matches!(shaken[..], [(20..24, Kind::Flips(30..35))]),
+            "{shaken:?}"
         );
         let blinks = film(90, 0, |picture| {
             let on = [20, 40, 60].contains(&picture);

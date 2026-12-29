@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::global_log_enabled;
 use crate::app::timing::current_millis;
+use crate::bytecode::edit::{path_ordinals_from_value, path_segments_from_value};
 use crate::cli::PushEditorChangesArgs;
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
@@ -43,6 +44,7 @@ use crate::roblox::schema::{
     USE_2022_MATERIALS_PROPERTY, has_protected_texture_pack,
 };
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
+use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::BridgeServer;
 use crate::studio::bridge::BridgeTarget;
 #[cfg(any(windows, target_os = "macos"))]
@@ -287,6 +289,80 @@ struct OutsideStore {
     index_by_id: HashMap<String, usize>,
     paths: HashMap<usize, Option<EditorInstancePath>>,
     complete: bool,
+    children: Vec<Vec<usize>>,
+    /// Itself at the last sync, as Studio still has it.
+    last: Option<LastStore>,
+}
+
+struct LastStore {
+    document: Arc<SettingsBytecode>,
+    index_by_id: HashMap<String, usize>,
+    children: Vec<Vec<usize>>,
+}
+
+/// The store of a service, and as the last sync had it where a push leaves
+/// what the files changed in it since.
+pub(crate) type OutsideDocuments = (Arc<SettingsBytecode>, Option<Arc<SettingsBytecode>>);
+
+fn indexed_by_id(document: &SettingsBytecode) -> HashMap<String, usize> {
+    let ids = document.instances.iter().enumerate();
+    ids.map(|(index, instance)| (instance.settings_id.clone(), index))
+        .collect()
+}
+
+/// The instance at a path from its service.
+fn index_at(
+    document: &SettingsBytecode,
+    children: &[Vec<usize>],
+    segments: &[String],
+    ordinals: &[usize],
+) -> Option<usize> {
+    let mut at = (document.instances.iter()).position(|row| row.parent_index.is_none())?;
+    for (depth, name) in segments.iter().enumerate().skip(1) {
+        let before = ordinals.get(depth).map_or(0, |ordinal| ordinal.max(&1) - 1);
+        let mut named = children[at]
+            .iter()
+            .filter(|row| document.instances[**row].name == *name);
+        at = *named.nth(before)?;
+    }
+    Some(at)
+}
+
+impl OutsideStore {
+    fn new((document, last): OutsideDocuments) -> Self {
+        let children = last.as_ref();
+        let children = children.map(|_| settings_children_by_parent(&document));
+        Self {
+            index_by_id: indexed_by_id(&document),
+            children: children.unwrap_or_default(),
+            document,
+            paths: HashMap::new(),
+            complete: false,
+            last: last.map(|document| LastStore {
+                index_by_id: indexed_by_id(&document),
+                children: settings_children_by_parent(&document),
+                document,
+            }),
+        }
+    }
+
+    /// Where Studio still has the instance at `index`, if elsewhere than at
+    /// `path`.
+    fn stood(
+        &self,
+        service: &str,
+        index: usize,
+        path: &EditorInstancePath,
+    ) -> Option<EditorInstancePath> {
+        let last = self.last.as_ref()?;
+        let id = &self.document.instances[index].settings_id;
+        let was = *last.index_by_id.get(id)?;
+        let (segments, ordinals) = (&path.path_segments, &path.path_ordinals);
+        if index_at(&last.document, &last.children, segments, ordinals) == Some(was) {
+            return None;
+        }
+        build_editor_instance_paths_for_indices(&last.document, service, &[was]).remove(&was)
+    }
 }
 
 /// Where the instances of a project's other stores are now, by service and
@@ -301,40 +377,46 @@ pub(crate) struct OutsideReferencePaths<'a> {
 }
 
 /// Gives the store of a service, or None when the project has none.
-type OutsideStoreLoader<'a> = dyn Fn(&str) -> Option<Arc<SettingsBytecode>> + Send + Sync + 'a;
+type OutsideStoreLoader<'a> = dyn Fn(&str) -> Option<OutsideDocuments> + Send + Sync + 'a;
 
 impl<'a> OutsideReferencePaths<'a> {
     /// `load` gives the store of a service, or None when it has none.
-    pub(crate) fn new(
-        load: impl Fn(&str) -> Option<Arc<SettingsBytecode>> + Send + Sync + 'a,
-    ) -> Self {
+    pub(crate) fn new(load: impl Fn(&str) -> Option<OutsideDocuments> + Send + Sync + 'a) -> Self {
         Self {
             load: Box::new(load),
             stores: Mutex::new(HashMap::new()),
         }
     }
 
-    fn path(&self, service: &str, settings_id: &str) -> Option<EditorInstancePath> {
+    fn path(&self, service: &str, reference: &Map<String, Value>) -> Option<EditorInstancePath> {
         let mut stores = self
             .stores
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !stores.contains_key(service) {
-            let store = (self.load)(service).map(|document| OutsideStore {
-                index_by_id: document
-                    .instances
-                    .iter()
-                    .enumerate()
-                    .map(|(index, instance)| (instance.settings_id.clone(), index))
-                    .collect(),
-                document,
-                paths: HashMap::new(),
-                complete: false,
-            });
+            let store = (self.load)(service).map(OutsideStore::new);
             stores.insert(service.to_string(), store);
         }
         let store = stores.get_mut(service)?.as_mut()?;
-        let index = *store.index_by_id.get(settings_id)?;
+        let settings_id = (reference.get("settingsId"))
+            .or_else(|| reference.get("instanceId"))
+            .and_then(Value::as_str);
+        let index = match settings_id {
+            Some(id) => *store.index_by_id.get(id)?,
+            None => {
+                store.last.as_ref()?;
+                let ordinals = reference.get("pathOrdinals");
+                let ordinals = ordinals.and_then(path_ordinals_from_value);
+                index_at(
+                    &store.document,
+                    &store.children,
+                    &reference
+                        .get("pathSegments")
+                        .and_then(path_segments_from_value)?,
+                    &ordinals.unwrap_or_default(),
+                )?
+            }
+        };
         if !store.complete && !store.paths.contains_key(&index) {
             if store.paths.len() < OUTSIDE_PATHS_ONE_BY_ONE {
                 let path =
@@ -349,7 +431,8 @@ impl<'a> OutsideReferencePaths<'a> {
                 store.complete = true;
             }
         }
-        store.paths.get(&index).cloned().flatten()
+        let path = store.paths.get(&index).cloned().flatten()?;
+        Some(store.stood(service, index, &path).unwrap_or(path))
     }
 }
 
@@ -384,8 +467,8 @@ impl<'a> EditorReferenceIds<'a> {
         self
     }
 
-    /// The current path of the instance a reference into another service
-    /// names by the id it has in that service's store.
+    /// The path in Studio of the instance that a reference into another
+    /// service names.
     fn outside_path(&self, object: &Map<String, Value>) -> Option<EditorInstancePath> {
         let own = self.service?;
         let service = object
@@ -394,11 +477,7 @@ impl<'a> EditorReferenceIds<'a> {
             .and_then(|segments| segments.first())
             .and_then(Value::as_str)
             .filter(|service| *service != own)?;
-        let settings_id = object
-            .get("settingsId")
-            .or_else(|| object.get("instanceId"))
-            .and_then(Value::as_str)?;
-        self.outside?.path(service, settings_id)
+        self.outside?.path(service, object)
     }
 
     pub(crate) fn resolve(&self, object: &Map<String, Value>) -> Option<usize> {

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -537,7 +538,67 @@ pub(crate) fn stage_to_read(
 /// `stage_to_read` for a build or a sourcemap, which finds the scripts at
 /// their sources (`lent`).
 pub(crate) fn stage_to_build(loaded: &LoadedProject) -> Result<ProjectionStage> {
-    stage_reading(loaded, None, true)
+    let loaded = without_unnamed_sources(loaded)?;
+    stage_reading(&loaded, None, true)
+}
+
+/// The project as Rojo builds it, without services in the usual source root
+/// that its tree does not name. With a project file of its own, or once it has
+/// written instances there, Renium has those services in the project too.
+fn without_unnamed_sources(loaded: &LoadedProject) -> Result<Cow<'_, LoadedProject>> {
+    use crate::project::storage::{service_directories, service_store};
+    let folder = absolute_path(&loaded.root.join(&loaded.project.source_root));
+    let is_named_alone = loaded.project.names_its_sources
+        && folder.is_dir()
+        && !loaded.root.join("instances").is_dir();
+    if !is_named_alone {
+        return Ok(Cow::Borrowed(loaded));
+    }
+    let services = service_directories(&folder)?;
+    if services
+        .iter()
+        .any(|service| service_store(service).is_file())
+    {
+        return Ok(Cow::Borrowed(loaded));
+    }
+    let nodes = project_tree_nodes(&loaded.project.tree).into_iter();
+    let named = nodes.filter_map(|(_, node)| Some(absolute_path(&loaded.root.join(node.path?))));
+    let at_their_place = &loaded.project.at_their_place;
+    let there = at_their_place.iter();
+    let there = there.map(|target| target_fs_path(&folder, target));
+    let named = named.chain(there).collect::<HashSet<_>>();
+    let mut is_unnamed = services.iter().any(|service| !named.contains(service));
+    for entry in fs::read_dir(&folder)? {
+        let path = entry?.path();
+        is_unnamed |= !named.contains(&path)
+            && (is_metadata_sidecar(&path) || service_of_root_file(loaded, &path)?.is_some());
+    }
+    if !is_unnamed {
+        return Ok(Cow::Borrowed(loaded));
+    }
+    let mut alone = loaded.clone();
+    for target in at_their_place {
+        let source = target_fs_path(&loaded.project.source_root, target);
+        let Some((service, below)) = target.split_first() else {
+            continue;
+        };
+        let Some(node) = alone.project.tree.get_mut(service) else {
+            continue;
+        };
+        let Some((first, below)) = below.split_first() else {
+            node.path = Some(source);
+            continue;
+        };
+        let mut node = node.children.get_mut(first);
+        for name in below {
+            node = node.and_then(|node| node.get_mut(name));
+        }
+        if let Some(node) = node {
+            node["$path"] = json!(source);
+        }
+    }
+    alone.project.source_root = PathBuf::from(super::SOURCES_APART);
+    Ok(Cow::Owned(alone))
 }
 
 fn stage_reading(
@@ -752,11 +813,15 @@ fn stage_service(
 ) -> Result<StageRecord> {
     let _span = crate::app::profile::span("service composed");
     let ((), mut record) = recording_stage(|| {
-        note_stage(|record| (record.standing, record.lends) = (standing, lends));
+        note_stage(|record| {
+            (record.standing, record.lends) = (standing, lends);
+            record.apart = keeps_twins_apart(loaded, lends);
+        });
         let target = std::slice::from_ref(&service.to_string()).to_vec();
         let of_service = |target: &ProjectTarget| -> Result<bool> {
             Ok(target_segments(target)?.first().map(String::as_str) == Some(service))
         };
+        lent::name_scripts_of_rows(&stage.join(service), BTreeMap::new());
         let folder = root.folder.join(service);
         let store = crate::project::storage::service_store(&folder);
         if store.is_file() && crate::project::storage::source_directory(&store) == folder {
@@ -783,7 +848,14 @@ fn stage_service(
         }
         let composed = note_stage(|record| record.composed || !record.documents.is_empty());
         if composed == Some(true) && stage.join(service).is_dir() {
-            refresh_stage_service_settings(&stage.join(service))?;
+            let folder = stage.join(service);
+            let made = refresh_stage_service_settings(&folder)?;
+            note_stage(|record| -> Option<()> {
+                let document = record.documents.get(&service_settings_path(&folder))?;
+                record.has_twins = made.has_twins;
+                record.scripts = scripts_of_other_names(document, service, &folder, made.scripts);
+                Some(())
+            });
         }
         Ok(())
     })?;
@@ -796,6 +868,34 @@ fn stage_service(
         document.write_file(&settings)?;
     }
     Ok(record)
+}
+
+/// Whether each of two files of one name is an instance, as Rojo has it. A
+/// push finds the script of a row by its name, and so cannot tell them apart.
+fn keeps_twins_apart(loaded: &LoadedProject, lends: bool) -> bool {
+    lends && loaded.shares_with_rojo()
+}
+
+/// Those of `scripts` that the names of their rows in `document` do not lead
+/// to, by the ids of these, each with its place in the folder.
+fn scripts_of_other_names(
+    document: &SettingsBytecode,
+    service: &str,
+    folder: &Path,
+    scripts: Vec<(usize, PathBuf)>,
+) -> lent::ScriptsOfRows {
+    let (rows, files): (Vec<_>, Vec<_>) = scripts.into_iter().unzip();
+    let there = files.iter().collect::<HashSet<_>>();
+    let is_file = |path: &Path| there.contains(&path.to_path_buf());
+    let by_name =
+        crate::editor::paths::source_paths_among(document, service, folder, &rows, &is_file);
+    let others = (rows.iter().zip(&files).zip(by_name))
+        .filter(|((_, file), named)| named.as_ref() != Some(*file));
+    let others = others.filter_map(|((row, file), _)| {
+        let below = file.strip_prefix(folder).ok()?.to_path_buf();
+        Some((document.instances[*row].settings_id.clone(), below))
+    });
+    others.collect()
 }
 
 fn projection_cache_entry(key: &Path) -> super::ProjectionCacheEntry {
@@ -823,9 +923,12 @@ pub fn stage_project_cached(
     loaded: &LoadedProject,
     changed_sources: &[PathBuf],
 ) -> Result<ProjectionStage> {
-    stage_kept(loaded, &kept_under(loaded), (changed_sources, None), |_| {
-        Ok(())
-    })
+    stage_kept(
+        loaded,
+        &kept_under(loaded),
+        (changed_sources, None),
+        |_, _| Ok(()),
+    )
 }
 
 /// `stage_project` for a push of what the project at `authored` holds, which
@@ -838,24 +941,138 @@ pub(crate) fn stage_pushed(
     only: Option<&BTreeSet<String>>,
 ) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
-    let key = fs::canonicalize(authored).unwrap_or_else(|_| absolute_path(authored));
-    stage_kept(loaded, &key, (&[], only), |inputs| {
-        let ProjectionInputs { roots, stamps, .. } = inputs;
-        // The source root is there when a push sends something of it.
-        let source_root = loaded.root.join(&loaded.project.source_root);
-        stamps
-            .retain(|(root, below), _| !below.as_os_str().is_empty() || roots[root] != source_root);
-        (stamps.par_iter_mut()).try_for_each(|((root, below), stamp)| {
-            if matches!(stamp, ProjectionInputStamp::File(..)) {
-                let file = match below.as_os_str().is_empty() {
-                    true => roots[root].clone(),
-                    false => roots[root].join(below),
-                };
-                *stamp = ProjectionInputStamp::Holds(Sha256::digest(fs::read(file)?).into());
-            }
-            Ok(())
-        })
+    let key = pushed_under(loaded, authored);
+    stage_kept(loaded, &key, (&[], only), |inputs, last| {
+        digest_inputs(loaded, inputs, last)
     })
+}
+
+/// What the kept copy of a push goes by: pushes of one service and of another
+/// do not take each other's.
+fn pushed_under(loaded: &LoadedProject, authored: &Path) -> PathBuf {
+    let key = fs::canonicalize(authored).unwrap_or_else(|_| absolute_path(authored));
+    let services = loaded.project.tree.keys().map(String::as_str);
+    key.join(services.collect::<Vec<_>>().join("+"))
+}
+
+/// Has the stamps of files tell what these hold, from `last` where the files
+/// have their times from before.
+fn digest_inputs(
+    loaded: &LoadedProject,
+    inputs: &mut ProjectionInputs,
+    last: Option<&ProjectionInputs>,
+) -> Result<()> {
+    let ProjectionInputs {
+        taken,
+        roots,
+        stamps,
+        digested,
+    } = inputs;
+    // The source root is there when a push sends something of it.
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    stamps.retain(|(root, below), _| !below.as_os_str().is_empty() || roots[root] != source_root);
+    let files = stamps.iter();
+    let files = files.filter(|(_, stamp)| matches!(stamp, ProjectionInputStamp::File(..)));
+    *digested = files.map(|(at, stamp)| (at.clone(), *stamp)).collect();
+    // The copy has the times of the files it is of.
+    let settled = |stamp: &ProjectionInputStamp| match stamp {
+        ProjectionInputStamp::File(_, Some(written)) => *written + left_copy::SETTLED < *taken,
+        _ => false,
+    };
+    let known = |at: &(String, PathBuf), stamp: &ProjectionInputStamp| {
+        let last = last.filter(|last| last.digested.get(at) == Some(stamp))?;
+        let digest = last.stamps.get(at)?;
+        settled(stamp).then_some(*digest)
+    };
+    (stamps.par_iter_mut()).try_for_each(|(at, stamp)| {
+        if let Some(digest) = known(at, stamp) {
+            *stamp = digest;
+        } else if matches!(stamp, ProjectionInputStamp::File(..)) {
+            let (root, below) = at;
+            let file = match below.as_os_str().is_empty() {
+                true => roots[root].clone(),
+                false => roots[root].join(below),
+            };
+            *stamp = ProjectionInputStamp::Holds(Sha256::digest(fs::read(file)?).into());
+        }
+        Ok(())
+    })
+}
+
+/// The stores of `services` from the copy that the last push of the project at
+/// `authored` left, where that has what `loaded` would with the files that
+/// `before` names as they were, or without those it has nothing of. None where
+/// anything else differs.
+pub(super) fn left_by_last_push(
+    loaded: &LoadedProject,
+    authored: &Path,
+    services: &[String],
+    before: &BTreeMap<&Path, Option<&[u8]>>,
+) -> Result<Option<HashMap<String, SettingsBytecode>>> {
+    let _span = crate::app::profile::span("services of the last push");
+    let (mut was, mut files) = (loaded.clone(), Vec::new());
+    for (path, bytes) in before {
+        if let Some((file, service)) = super::project_part(path) {
+            if loaded.root.join(file) != loaded.tree_file() {
+                return Ok(None);
+            }
+            super::parts::tree_with_part(&mut was.project.tree, service, *bytes)?;
+        } else {
+            files.push((loaded.root.join(path), *bytes));
+        }
+    }
+    let entry = projection_cache_entry(&pushed_under(&was, authored));
+    let project = hash_of(&was)?;
+    let cache = entry.lock_recover();
+    let Some(kept) = cache.as_ref().filter(|kept| kept.is_of(&project)) else {
+        return Ok(None);
+    };
+    if !services.iter().all(|name| kept.services.contains_key(name)) {
+        return Ok(None);
+    }
+    let mut inputs = projection_inputs(loaded)?;
+    digest_inputs(loaded, &mut inputs, Some(&kept.inputs))?;
+    let (last, now) = (&kept.inputs.stamps, &inputs.stamps);
+    let mut others = (now
+        .iter()
+        .filter(|(at, stamp)| last.get(*at) != Some(*stamp)))
+    .map(|(at, _)| at)
+    .chain(last.keys().filter(|at| !now.contains_key(*at)))
+    .collect::<HashSet<_>>();
+    let own = loaded.own_files();
+    // A folder comes with its first file and goes with its last one.
+    let around = |at: &(String, PathBuf)| {
+        let is_folder = [last, now].iter().any(|stamps| {
+            (stamps.get(at)).is_some_and(|stamp| matches!(stamp, ProjectionInputStamp::Directory))
+        });
+        let folder = inputs.roots.get(&at.0).map(|root| root.join(&at.1));
+        is_folder
+            && folder.is_some_and(|folder| files.iter().any(|(path, _)| path.starts_with(&folder)))
+    };
+    others.retain(|at| !around(at));
+    for (path, bytes) in files {
+        let place = (inputs.roots.iter())
+            .find_map(|(root, at)| Some((root.clone(), path.strip_prefix(at).ok()?.to_path_buf())));
+        let Some(place) = place.filter(|_| !own.contains(&path)) else {
+            return Ok(None);
+        };
+        let holds = bytes.map(|bytes| ProjectionInputStamp::Holds(Sha256::digest(bytes).into()));
+        if last.get(&place) != holds.as_ref() {
+            return Ok(None);
+        }
+        others.remove(&place);
+    }
+    if !others.is_empty() {
+        return Ok(None);
+    }
+    let mut documents = HashMap::new();
+    for service in services {
+        let store = service_settings_path(&kept.copy.0.join(service));
+        if store.is_file() {
+            documents.insert(service.clone(), SettingsBytecode::read_file(&store)?);
+        }
+    }
+    Ok(Some(documents))
 }
 
 /// The project in the copy that is kept under `key`.
@@ -863,7 +1080,7 @@ fn stage_kept(
     loaded: &LoadedProject,
     key: &Path,
     (changed_sources, only): (&[PathBuf], Option<&BTreeSet<String>>),
-    look_into: impl FnOnce(&mut ProjectionInputs) -> Result<()>,
+    look_into: impl FnOnce(&mut ProjectionInputs, Option<&ProjectionInputs>) -> Result<()>,
 ) -> Result<ProjectionStage> {
     let (entry, project) = (projection_cache_entry(key), hash_of(loaded)?);
     let mut cache = entry.lock_recover();
@@ -876,7 +1093,7 @@ fn stage_kept(
     let kept = kept.or_else(|| left_copy::take(loaded, key, &project));
     let kept = kept.and_then(|kept| kept.for_one_that(false, loaded));
     let mut inputs = projection_inputs(loaded)?;
-    look_into(&mut inputs)?;
+    look_into(&mut inputs, kept.as_ref().map(|kept| &*kept.inputs))?;
     let (mut kept, other_files) =
         CachedProjection::now(loaded, project, kept, Arc::new(inputs), changed_sources)?;
     if other_files {
@@ -931,6 +1148,8 @@ impl CachedProjection {
         if (!lends || self.root != loaded.root) && lent::write_out(&self.copy.0).ok()? {
             self.left_files = None;
         }
+        let apart = keeps_twins_apart(loaded, lends);
+        (self.services).retain(|_, record| !record.has_twins || record.apart == apart);
         self.lends = lends;
         Some(self)
     }
@@ -976,7 +1195,8 @@ impl CachedProjection {
             .retain(|service| kept.services.contains_key(service));
         let mut stale = BTreeSet::new();
         for service in touched.grown {
-            if lacks_rows(&kept.copy.0.join(&service), &service)? {
+            let apart = keeps_twins_apart(loaded, kept.lends);
+            if lacks_rows(&kept.copy.0.join(&service), &service, apart)? {
                 stale.insert(service);
             }
         }
@@ -1222,10 +1442,12 @@ impl CachedProjection {
         let services = (self.services.iter())
             .filter(|(service, _)| wanted(service))
             .map(|(service, record)| (service.clone(), Arc::clone(record)));
+        let services = services.collect();
+        super::name_scripts_of_rows(&self.copy, &services);
         ProjectionStage {
             root: self.copy.0.clone(),
             copy: Some(Arc::clone(&self.copy)),
-            services: services.collect(),
+            services,
             own: HashMap::new(),
             dated: BTreeMap::new(),
             kept: Some(Arc::clone(entry)),
@@ -1334,17 +1556,17 @@ fn scripts_left(copy: &Path, staged: &Path, changed: &[PathBuf]) -> Result<HashS
 
 /// Whether the folder of a staged service has a script or a folder that its
 /// store has no row for.
-fn lacks_rows(folder: &Path, service: &str) -> Result<bool> {
+fn lacks_rows(folder: &Path, service: &str, apart: bool) -> Result<bool> {
     let _span = crate::app::profile::span("staged rows looked up");
-    let made = crate::rbx::model::source_rows_document(folder, service)?;
+    let made = crate::rbx::model::source_rows(folder, service)?;
     let store = service_settings_path(folder);
     if !store.is_file() {
         return Ok(true);
     }
     let mut store = SettingsBytecode::read_structure_file(&store)?;
     let held = store.instances.len();
-    merge_source_only_document(&mut store, &made)?;
-    Ok(store.instances.len() > held)
+    let (_, has_twins) = merge_source_only_document(&mut store, &made, apart);
+    Ok(has_twins || store.instances.len() > held)
 }
 
 /// The files and folders a staged copy reads. A source that is one file
@@ -1377,8 +1599,11 @@ pub(super) fn projection_input_roots(
         .map(|adapter| adapter.source.clone());
     for source in tree_sources.chain(mount_sources).chain(adapter_sources) {
         let path = loaded.root.join(source);
-        if path.is_file() && is_nested_project_path(&path) {
-            projection_input_roots(&load_nested_project(&path)?, roots, store_roots, visited)?;
+        if path.is_file() {
+            if is_nested_project_path(&path) {
+                projection_input_roots(&load_nested_project(&path)?, roots, store_roots, visited)?;
+            }
+            roots.extend(metadata_beside(loaded, &path));
         }
         roots.insert(path);
     }
@@ -1394,6 +1619,7 @@ fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
         taken: SystemTime::now(),
         roots: HashMap::new(),
         stamps: HashMap::default(),
+        digested: HashMap::default(),
     };
     for root in &roots {
         if roots
@@ -1475,6 +1701,50 @@ pub(super) fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> 
     found
 }
 
+/// Files with their lengths and times, and folders without.
+pub(crate) type PlainStamps = Vec<(PathBuf, Option<(u64, SystemTime)>)>;
+
+/// The files at and below `root` with their lengths and times, and the folders
+/// without, but for the private folders of git and Renium. None where a link
+/// stands there, or something that cannot be read.
+pub(crate) fn plain_stamps_below(root: &Path) -> Option<PlainStamps> {
+    let stamp = |metadata: &fs::Metadata| -> Option<Option<(u64, SystemTime)>> {
+        match (metadata.is_dir(), metadata.is_file()) {
+            (true, _) => Some(None),
+            (_, true) => Some(Some((metadata.len(), metadata.modified().ok()?))),
+            _ => None,
+        }
+    };
+    let mut found = match fs::symlink_metadata(root) {
+        Ok(metadata) => vec![(root.to_path_buf(), stamp(&metadata)?)],
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut level = 0;
+    while level < found.len() {
+        let folders = found[level..].iter().filter(|(_, stamp)| stamp.is_none());
+        let folders = folders.map(|(folder, _)| folder).collect::<Vec<_>>();
+        let below = folders
+            .par_iter()
+            .with_min_len(FOLDERS_PER_TASK)
+            .map(|folder| {
+                let mut below = Vec::new();
+                for entry in fs::read_dir(folder).ok()? {
+                    let entry = entry.ok()?;
+                    let name = entry.file_name();
+                    if name != ".git" && name != ".renium" {
+                        below.push((entry.path(), stamp(&entry.metadata().ok()?)?));
+                    }
+                }
+                Some(below)
+            });
+        let below = below.collect::<Option<Vec<_>>>()?;
+        level = found.len();
+        found.extend(below.into_iter().flatten());
+    }
+    Some(found)
+}
+
 /// Inputs that are not on disk as the staged copy read them: rewritten,
 /// added or removed since; and whether any was added, removed or replaced by
 /// another kind.
@@ -1550,6 +1820,7 @@ fn stage_tree_node(
     node: &ProjectNode,
 ) -> Result<()> {
     let target_path = target_fs_path(stage, target);
+    let mut script = None;
     if let Some(source) = node.path.as_deref() {
         let source = loaded.root.join(source);
         if crate::project::storage::source_directory_exists(&source) {
@@ -1560,11 +1831,20 @@ fn stage_tree_node(
                 stage_nested_project_at_target(&nested, stage, target)?;
             } else {
                 copy_file_to_target(loaded, &source, &target_path)?;
+                let name = source.file_name().and_then(OsStr::to_str);
+                let naming = project_script_naming(&loaded.project);
+                script = name.and_then(|name| infer_source_script(name, &naming));
+                if let Some((class_name, _, run_context)) = &mut script {
+                    let made = (target, *class_name, *run_context);
+                    if stage_metadata_beside(loaded, stage, &source, made)? {
+                        *run_context = None;
+                    }
+                }
             }
         } else {
             bail!("Project tree source does not exist: {}", source.display());
         }
-    } else {
+    } else if !target_path.is_file() && !stage_script_without_text(loaded, stage, target, node)? {
         fs::create_dir_all(&target_path)?;
     }
     let container_class = if node.class_name.is_none() {
@@ -1587,11 +1867,20 @@ fn stage_tree_node(
         } else if target.len() == 1 {
             target[0].as_str()
         } else {
-            inferred_class = implied_stage_class(stage, target)?;
+            inferred_class = match &script {
+                Some((class_name, ..)) => (*class_name).to_string(),
+                None => implied_stage_class(stage, target)?,
+            };
             inferred_class.as_str()
         };
         let mut properties = normalize_property_map(Some(class_name), &node.properties)
             .with_context(|| format!("Invalid properties on '{}'", target.join(".")))?;
+        if let Some((script_class, _, Some(run_context))) = script
+            && script_class == class_name
+        {
+            let context = || crate::editor::paths::editor_run_context_value(run_context);
+            properties.entry("RunContext").or_insert_with(context);
+        }
         let attributes = normalize_property_map(None, &node.attributes)
             .with_context(|| format!("Invalid attributes on '{}'", target.join(".")))?;
         add_rojo_references(&mut properties, &attributes);
@@ -1630,6 +1919,47 @@ fn stage_tree_node(
         stage_tree_node(loaded, stage, &child_target, &child)?;
     }
     Ok(())
+}
+
+/// In a build, a script that the tree makes and no file gives a text has an
+/// empty one, and comes from the project file. Tells whether that is so.
+fn stage_script_without_text(
+    loaded: &LoadedProject,
+    stage: &Path,
+    target: &[String],
+    node: &ProjectNode,
+) -> Result<bool> {
+    let ending = match node.class_name.as_deref() {
+        Some("Script") => ".server.luau",
+        Some("LocalScript") => ".client.luau",
+        Some("ModuleScript") => ".luau",
+        _ => return Ok(false),
+    };
+    let path = target_fs_path(stage, target);
+    if note_stage(|record| record.apart) != Some(true)
+        || path.exists()
+        || crate::editor::sync::is_lua_source_class(&implied_stage_class(stage, target)?)
+    {
+        return Ok(false);
+    }
+    let mut script = path.clone().into_os_string();
+    script.push(ending);
+    let script = PathBuf::from(script);
+    if let Some(parent) = script.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&script, "")?;
+    note_script_alone(&path, &script);
+    note_stage(|record| {
+        record.transforms.push(ProjectionTransform {
+            target: target.to_vec(),
+            source: loaded.tree_file().into_owned(),
+            script_class_name: node.class_name.clone().map(Cow::Owned),
+            format: None,
+            is_named: true,
+        });
+    });
+    Ok(true)
 }
 
 pub(super) fn stage_mount(
@@ -1723,7 +2053,17 @@ fn stage_adapter_target(
             });
         });
     }
-    stage_adapter_format(loaded, stage, target, &source, format)
+    stage_adapter_format(loaded, stage, target, &source, format)?;
+    let class_name = match format {
+        AdapterFormat::ModelJson
+        | AdapterFormat::Rbxm
+        | AdapterFormat::Rbxmx
+        | AdapterFormat::NestedProject => return Ok(()),
+        AdapterFormat::Text => "StringValue",
+        AdapterFormat::Csv => "LocalizationTable",
+        _ => "ModuleScript",
+    };
+    stage_metadata_beside(loaded, stage, &source, (target, class_name, None)).map(drop)
 }
 
 fn stage_adapter_format(
@@ -1792,6 +2132,7 @@ fn stage_module_data(
     }
     fs::write(&output, &bytes)?;
     lent::take_back(&output);
+    note_script_alone(&target_fs_path(stage, target), &output);
     let source = String::from_utf8(bytes).context("Generated adapter source is not UTF-8")?;
     let properties = Map::from_iter([("Source".to_string(), Value::String(source))]);
     update_stage_instance(
@@ -2010,6 +2351,7 @@ pub(super) fn take_service_document(stage: &Path, service: &str) -> Result<Setti
     if let Some(document) = take_stage_document(&service_settings_path(&service_dir))? {
         return Ok(document);
     }
+    join_scripts_with_their_folders()?;
     let document = crate::rbx::model::source_rows_document(&service_dir, service)?;
     note_adopted(&document.instances);
     Ok(document)
@@ -2052,7 +2394,7 @@ fn ensure_stage_parent<'a>(stage: &Path, target: &'a [String]) -> Result<&'a [St
     let parent_class = if parent.len() == 1 {
         parent[0].clone()
     } else {
-        staged_directory_class(stage, parent)?
+        implied_stage_class(stage, parent)?
     };
     update_stage_instance(
         stage,
@@ -2067,11 +2409,15 @@ fn ensure_stage_parent<'a>(stage: &Path, target: &'a [String]) -> Result<&'a [St
 }
 
 fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Result<()> {
-    if target.len() < 2 {
-        bail!("Model target must include a service and parent path");
-    }
-    let parent = ensure_stage_parent(stage, target)?;
-    let service = &target[0];
+    let service = target.first().context("Model target has no service")?;
+    let is_service = target.len() == 1;
+    let parent = match is_service {
+        true => {
+            fs::create_dir_all(stage.join(service))?;
+            target
+        }
+        false => ensure_stage_parent(stage, target)?,
+    };
     let service_dir = stage.join(service);
     let settings_path = service_settings_path(&service_dir);
     let mut document = take_service_document(stage, service)?;
@@ -2101,7 +2447,43 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         ahash::AHashSet::new(),
     )?;
     document.instances[first].name.clone_from(name);
-    if several {
+    if is_service {
+        // The service is there already, and takes what the model's root has.
+        let root = &mut document.instances[first];
+        let (properties, attributes) = (
+            std::mem::take(&mut root.properties),
+            std::mem::take(&mut root.attributes),
+        );
+        let service = &mut document.instances[parent_index];
+        service.properties.extend(properties);
+        service.attributes.extend(attributes);
+        let (root_id, service_id) = (
+            document.instances[first].settings_id.clone(),
+            document.instances[parent_index].settings_id.clone(),
+        );
+        // The paths of the model go through its root. The ids do without.
+        let by_id = |reference: &mut Map<String, Value>| {
+            let Some(id) = reference.get_mut("settingsId") else {
+                return;
+            };
+            if id.as_str() == Some(&root_id) {
+                *id = Value::String(service_id.clone());
+            }
+            for name in ["pathSegments", "pathOrdinals", "instanceIndex"] {
+                reference.remove(name);
+            }
+        };
+        for (index, instance) in document.instances.iter_mut().enumerate() {
+            if index != parent_index && index <= first {
+                continue;
+            }
+            if instance.parent_index == Some(first) {
+                instance.parent_index = Some(parent_index);
+            }
+            crate::settings::bytecode::visit_reference_objects_mut(&mut instance.properties, by_id);
+        }
+        crate::settings::instance::remove_instances_at_indices(&mut document, &[first], true)?;
+    } else if several {
         let own = projection_settings_id("model-container", &target.join("."));
         let mut settings_id = own.clone();
         let mut suffix = 2usize;
@@ -2114,11 +2496,11 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
     let source_paths =
         crate::editor::paths::build_editor_source_paths_by_index(&document, service, &service_dir);
     let mut writes = Vec::with_capacity(outcome.source_by_settings_id.len() + 1);
+    let rows = document.instances.iter().enumerate().skip(first);
+    let rows = rows.map(|(index, instance)| (instance.settings_id.as_str(), index));
+    let rows = rows.collect::<HashMap<_, _>>();
     for (settings_id, bytes) in outcome.source_by_settings_id {
-        let index = document
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == settings_id)
+        let index = (rows.get(&*settings_id).copied())
             .with_context(|| format!("Imported script id {settings_id} disappeared"))?;
         let source_path = source_paths
             .get(index)
@@ -3876,7 +4258,11 @@ fn apply_metadata_sidecar(
     source: &Path,
     staged_path: &Path,
 ) -> Result<()> {
-    let metadata = read_metadata_sidecar(source)?;
+    let mut metadata = read_metadata_sidecar(source)?;
+    // Rojo lets such a file tell the class of a folder alone.
+    if note_stage(|record| record.apart) == Some(true) && !names_its_folder(source) {
+        metadata.class_name = None;
+    }
     if metadata.schema_version.is_some_and(|version| version != 1) {
         bail!(
             "{} uses unsupported metadata schema version {}",
@@ -3904,6 +4290,43 @@ fn apply_metadata_sidecar(
         }
         stage_metadata_of(stage, source, target, &metadata)
     })
+}
+
+/// The metadata file that Rojo reads beside a file which a project maps by
+/// itself.
+fn metadata_beside(loaded: &LoadedProject, source: &Path) -> Option<PathBuf> {
+    if !loaded.shares_with_rojo() {
+        return None;
+    }
+    let name = source.file_name()?.to_str()?;
+    let stem = match infer_source_script(name, &project_script_naming(&loaded.project)) {
+        Some((_, stem, _)) => stem?,
+        None => source.file_stem()?.to_str()?.to_string(),
+    };
+    Some(source.with_file_name(format!("{stem}.meta.json")))
+}
+
+/// `class_name` is what the file makes, and `run_context` where its name has
+/// it run. Says whether there is such a file.
+fn stage_metadata_beside(
+    loaded: &LoadedProject,
+    stage: &Path,
+    source: &Path,
+    (target, class_name, run_context): (&[String], &str, Option<&str>),
+) -> Result<bool> {
+    let Some(file) = metadata_beside(loaded, source).filter(|file| file.is_file()) else {
+        return Ok(false);
+    };
+    let mut metadata = read_metadata_sidecar(&file)?;
+    metadata.class_name = None;
+    let named = run_context.map(|name| {
+        let context = crate::editor::paths::editor_run_context_value(name);
+        ("RunContext".to_string(), context)
+    });
+    let (named, none) = (Map::from_iter(named), Map::new());
+    update_stage_instance(stage, target, class_name, None, &named, &none, None)?;
+    stage_metadata_of(stage, &file, target, &metadata)?;
+    Ok(true)
 }
 
 fn stage_metadata_of(
@@ -4446,83 +4869,183 @@ fn override_stage_identity(
     keep_stage_document(settings_path, document)
 }
 
+/// The rows of the scripts in the folder of a staged service.
+#[derive(Default)]
+pub(super) struct RowsOfFiles {
+    scripts: Vec<(usize, PathBuf)>,
+    has_twins: bool,
+}
+
 /// Gives a staged service rows for the script files no store holds.
-pub(super) fn refresh_stage_service_settings(service_dir: &Path) -> Result<()> {
+pub(super) fn refresh_stage_service_settings(service_dir: &Path) -> Result<RowsOfFiles> {
     let _span = crate::app::profile::span("staged script rows");
     let service = service_dir
         .file_name()
         .and_then(OsStr::to_str)
         .context("Projection service name is not UTF-8")?;
-    let generated = crate::rbx::model::source_rows_document(service_dir, service)?;
+    join_scripts_with_their_folders()?;
+    let made = crate::rbx::model::source_rows(service_dir, service)?;
     let settings_path = service_settings_path(service_dir);
     let mut document = take_stage_document(&settings_path)?.unwrap_or(SettingsBytecode {
-        version: generated.version,
+        version: made.0.version,
         instances: Vec::new(),
     });
     let held = document.instances.len();
-    merge_source_only_document(&mut document, &generated)?;
+    let apart = note_stage(|record| record.apart) == Some(true);
+    let (rows, has_twins) = merge_source_only_document(&mut document, &made, apart);
     note_adopted(&document.instances[held..]);
-    keep_stage_document(settings_path, document)
+    keep_stage_document(settings_path, document)?;
+    let scripts = rows.into_iter().zip(made.1);
+    let scripts = scripts.filter_map(|(row, file)| Some((row, file?)));
+    Ok(RowsOfFiles {
+        scripts: scripts.collect(),
+        has_twins,
+    })
 }
 
+/// Gives `destination` rows for the files and folders of `generated` that it
+/// lacks. Says which row each has, and whether some share a name, which
+/// `apart` decides about.
 fn merge_source_only_document(
     destination: &mut SettingsBytecode,
-    generated: &SettingsBytecode,
-) -> Result<()> {
+    source_rows: &crate::rbx::model::SourceRows,
+    apart: bool,
+) -> (Vec<usize>, bool) {
+    let (generated, _) = source_rows;
+    let made = settings_children_by_parent(generated);
     if destination.instances.is_empty() {
         destination.instances.clone_from(&generated.instances);
-        return Ok(());
+        return ((0..made.len()).collect(), false);
     }
-    let children = settings_children_by_parent(destination);
-    let mut by_parent_stem = HashMap::new();
-    for (index, instance) in destination.instances.iter().enumerate() {
-        if instance.parent_index.is_none() {
-            by_parent_stem.insert(
-                (
-                    None,
-                    normalized_child_stem_key(&sanitize_name(&instance.name)),
-                ),
-                index,
-            );
-        }
-    }
-    for (parent, child_indices) in children.iter().enumerate() {
-        for (index, stem, _) in editor_child_stems(destination, child_indices) {
-            by_parent_stem.insert((Some(parent), normalized_child_stem_key(&stem)), index);
-        }
-    }
-    let mut remap = BTreeMap::new();
-    for (index, instance) in generated.instances.iter().enumerate() {
-        let parent = instance
-            .parent_index
-            .and_then(|parent| remap.get(&parent).copied());
-        let stem = if parent.is_none() {
-            sanitize_name(&instance.name)
-        } else {
-            instance.name.clone()
-        };
-        let key = (parent, normalized_child_stem_key(&stem));
-        let mapped = if let Some(mapped) = by_parent_stem.get(&key).copied() {
-            mapped
-        } else {
-            let mapped = destination.instances.len();
-            let mut appended = instance.clone();
-            appended.parent_index = parent;
-            if destination
-                .instances
-                .iter()
-                .any(|existing| existing.settings_id == appended.settings_id)
-            {
-                appended.settings_id =
-                    projection_settings_id("source", &format!("{}:{index}", appended.settings_id));
+    let held = settings_children_by_parent(destination);
+    let roots = |document: &SettingsBytecode| {
+        let rows = document.instances.iter().enumerate();
+        let roots = rows.filter(|(_, instance)| instance.parent_index.is_none());
+        roots.map(|(index, _)| index).collect::<Vec<_>>()
+    };
+    let (roots_held, roots_made) = (roots(destination), roots(generated));
+    let mut ids = None;
+    let mut has_twins = false;
+    let mut rows = vec![0; made.len()];
+    let mut folders = vec![(None, &roots_held[..], &roots_made[..])];
+    while let Some((parent, held_here, made_here)) = folders.pop() {
+        let (found, twins) =
+            rows_of_folder((destination, held_here), (source_rows, made_here), apart);
+        has_twins |= twins;
+        for (&index, found) in made_here.iter().zip(found) {
+            rows[index] = match found {
+                Some(FileRow::Held(row)) => {
+                    let (held, made) =
+                        (&mut destination.instances[row], &generated.instances[index]);
+                    if apart && held.class_name == "Folder" && is_lua_source_class(&made.class_name)
+                    {
+                        held.class_name.clone_from(&made.class_name);
+                        let own = (made.class_name.clone(), made.properties.clone());
+                        adopt_directory_properties(held, own);
+                    }
+                    row
+                }
+                Some(FileRow::OfFile(other)) => rows[other],
+                None => {
+                    let ids = ids.get_or_insert_with(|| {
+                        let ids = destination.instances.iter();
+                        ids.map(|row| row.settings_id.clone())
+                            .collect::<HashSet<_>>()
+                    });
+                    let mut row = generated.instances[index].clone();
+                    row.parent_index = parent;
+                    if ids.contains(&row.settings_id) {
+                        let id = format!("{}:{index}", row.settings_id);
+                        row.settings_id = projection_settings_id("source", &id);
+                    }
+                    ids.insert(row.settings_id.clone());
+                    destination.instances.push(row);
+                    destination.instances.len() - 1
+                }
+            };
+            if !made[index].is_empty() {
+                let row = rows[index];
+                let held = held.get(row).map_or(&[][..], Vec::as_slice);
+                folders.push((Some(row), held, &made[index]));
             }
-            destination.instances.push(appended);
-            by_parent_stem.insert(key, mapped);
-            mapped
-        };
-        remap.insert(index, mapped);
+        }
     }
-    Ok(())
+    (rows, has_twins)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FileRow {
+    /// A row the store has.
+    Held(usize),
+    /// The one of another file or folder beside it.
+    OfFile(usize),
+}
+
+/// The rows of the files and folders `made` that stand in one folder, whose
+/// row has the children `held`; none for those that lack one. By name alone,
+/// or `apart`, where each has its own and a script only that of a script, if
+/// it is not that of its folder. Also says whether the two are not the same.
+fn rows_of_folder(
+    (document, held): (&SettingsBytecode, &[usize]),
+    ((generated, files), made): (&crate::rbx::model::SourceRows, &[usize]),
+    apart: bool,
+) -> (Vec<Option<FileRow>>, bool) {
+    let is_script = |row: &SettingsBytecodeInstance| is_lua_source_class(&row.class_name);
+    let key_of = |index: &usize| normalized_child_stem_key(&generated.instances[*index].name);
+    let mut by_name = HashMap::with_capacity(held.len());
+    let mut candidates = HashMap::<String, Vec<(usize, bool)>>::with_capacity(held.len());
+    for (index, stem, _) in editor_child_stems(document, held) {
+        let stem = normalized_child_stem_key(&stem);
+        let name = normalized_child_stem_key(&sanitize_name(&document.instances[index].name));
+        if name != stem {
+            candidates.entry(name).or_default().push((index, false));
+        }
+        candidates
+            .entry(stem.clone())
+            .or_default()
+            .push((index, true));
+        by_name.insert(stem, FileRow::Held(index));
+    }
+    let by_name = made.iter().map(|index| match by_name.entry(key_of(index)) {
+        Entry::Occupied(row) => Some(*row.get()),
+        Entry::Vacant(row) => {
+            row.insert(FileRow::OfFile(*index));
+            None
+        }
+    });
+    let by_name = by_name.collect::<Vec<_>>();
+    let mut own = vec![None; made.len()];
+    let mut taken = HashSet::new();
+    let scripts_first = [true, false].into_iter().flat_map(|scripts| {
+        let files = made.iter().enumerate();
+        files.filter(move |(_, index)| is_script(&generated.instances[**index]) == scripts)
+    });
+    for (at, index) in scripts_first {
+        let file = &generated.instances[*index];
+        let script = files[*index]
+            .as_ref()
+            .and_then(|file| file.file_name()?.to_str());
+        let is_folder = script.is_none_or(|script| script.starts_with("init."));
+        let found = (candidates.get(&key_of(index)).into_iter().flatten())
+            .map(|(row, by_stem)| (&document.instances[*row], *row, *by_stem))
+            .filter(|(row, index, _)| !taken.contains(index) && (is_script(row) || is_folder))
+            .min_by_key(|(row, _, by_stem)| {
+                let is_other_kind = is_script(row) != is_script(file);
+                let is_other_class = row.class_name != file.class_name;
+                (
+                    is_other_kind,
+                    is_other_class,
+                    !by_stem,
+                    row.name != file.name,
+                )
+            });
+        if let Some((_, row, _)) = found {
+            taken.insert(row);
+            own[at] = Some(FileRow::Held(row));
+        }
+    }
+    let differ = own != by_name;
+    (if apart { own } else { by_name }, differ)
 }
 
 pub(super) fn file_target_destination(
@@ -4530,24 +5053,16 @@ pub(super) fn file_target_destination(
     source: &Path,
     target: &Path,
 ) -> PathBuf {
-    if target.extension().is_some() {
-        target.to_path_buf()
-    } else {
-        let source_name = source.file_name().and_then(OsStr::to_str).unwrap_or("");
-        let naming = project_script_naming(&loaded.project);
-        if let Some((_, stem, _)) = infer_source_script(source_name, &naming) {
-            let prefix_len = stem.as_deref().map_or(4, str::len);
-            let suffix = &source_name[prefix_len..];
-            target.with_file_name(format!(
-                "{}{suffix}",
-                target.file_name().and_then(OsStr::to_str).unwrap_or("")
-            ))
-        } else if let Some(extension) = source.extension().and_then(OsStr::to_str) {
-            target.with_extension(extension)
-        } else {
-            target.to_path_buf()
-        }
-    }
+    let source_name = source.file_name().and_then(OsStr::to_str).unwrap_or("");
+    let naming = project_script_naming(&loaded.project);
+    let ending = match infer_source_script(source_name, &naming) {
+        Some((_, stem, _)) => source_name[stem.as_deref().map_or(4, str::len)..].to_string(),
+        None => (source.extension().and_then(OsStr::to_str))
+            .map_or_else(String::new, |extension| format!(".{extension}")),
+    };
+    // The name of the instance may have a dot too, as `Shop.story` has.
+    let name = target.file_name().and_then(OsStr::to_str).unwrap_or("");
+    target.with_file_name(format!("{name}{ending}"))
 }
 
 fn copy_file_to_target(loaded: &LoadedProject, source: &Path, target: &Path) -> Result<()> {
@@ -4555,10 +5070,45 @@ fn copy_file_to_target(loaded: &LoadedProject, source: &Path, target: &Path) -> 
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
+    if is_script_file(&destination) {
+        note_script_alone(target, &destination);
+    }
     if is_lending() && is_script_file(&destination) {
         lent::lend([(absolute_path(source), destination)]);
     } else {
         fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
+fn note_script_alone(target: &Path, script: &Path) {
+    note_stage(|record| {
+        if record.apart {
+            (record.alone).push((script.to_path_buf(), target.to_path_buf()));
+        }
+    });
+}
+
+/// Moves the scripts that stand for one file into the folder of what the
+/// project has below their instance, so that the two are not two instances.
+fn join_scripts_with_their_folders() -> Result<()> {
+    let alone = note_stage(|record| {
+        let (with_folder, alone) = std::mem::take(&mut record.alone)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, folder)| folder.is_dir());
+        record.alone = alone;
+        with_folder
+    });
+    for (script, folder) in alone.into_iter().flatten() {
+        let named = |path: &Path| path.file_name().unwrap_or_default().to_os_string();
+        let (script_name, name) = (named(&script), named(&folder));
+        let ending = script_name.to_str().zip(name.to_str());
+        let ending = ending.and_then(|(script, name)| script.strip_prefix(name));
+        if let Some(ending) = ending
+            && lent::stands(&script)
+        {
+            lent::move_script(&script, folder.join(format!("init{ending}")))?;
+        }
     }
     Ok(())
 }

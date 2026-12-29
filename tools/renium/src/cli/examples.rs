@@ -81,7 +81,10 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "cfg",
         "Examples:\n  rbx cfg list\n  rbx cfg get liveSync.initialSyncPriority\n  rbx cfg set liveSync.initialSyncPriority reconcile\n  rbx cfg set services Workspace,Lighting",
     ),
-    ("ad", "Examples:\n  rbx ad validate"),
+    (
+        "ad",
+        "An adapter in renium.project.jsonc makes an instance of a data file: \"adapters\": [{\"source\": \"data/prices.json\", \"target\": \"ReplicatedStorage.Prices\", \"generated\": true}]\n\nExamples:\n  rbx ad build\n  rbx ad build --check\n  rbx ad syncback --preview",
+    ),
     (
         "ir",
         "Examples:\n  rbx ir --preview\n  rbx ir default.project.json --apply",
@@ -205,11 +208,14 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "ai",
         "Examples:\n  rbx ai 123456789 --parent Workspace.Trees --name Palm\n  rbx ai 123456789 987654321 --parent ServerStorage.Props --name Palm --name Rock",
     ),
-    ("gm", "Examples:\n  rbx gm \"small wooden cabin\""),
+    (
+        "gm",
+        "Examples:\n  rbx gm \"small wooden cabin\" --size 24,16,20 --wait-job\n  rbx gm \"treasure chest\" --part Box --part Lid --max-triangles 4000 --parent ReplicatedStorage.Props --name Chest --wait-job",
+    ),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
     (
         "iu",
-        "Local files upload through Open Cloud and need an API key (`rbx oc key add NAME`, or ROBLOX_API_KEY); the creator is --user or --group, else Studio's signed-in user.\n\nExamples:\n  rbx iu icon.png --user 123456",
+        "Uploads go through Open Cloud with an API key (`rbx oc key add NAME`, or ROBLOX_API_KEY), without one or with --login under the login of the open Studio.\n\nExamples:\n  rbx iu icon.png\n  rbx iu hit.ogg crate.glb shop.png --group 123456\n  rbx iu --manifest assets.json   # [{\"source\":\"assets/shop.png\",\"name\":\"Shop\"}]\n  rbx iu --stage hit.ogg   # try it in Studio before uploading",
     ),
     ("ss", "Examples:\n  rbx ss DataStore UpdateAsync"),
     (

@@ -229,19 +229,32 @@ pub(crate) struct StudioCloseArgs {
 
 #[derive(Args)]
 pub(crate) struct MultiEditArgs {
+    #[arg(help = "Script file, or the path of a script in Studio")]
     file: String,
     // The first pair is two values of their own: clap lets a single value
     // start with a hyphen (a Luau comment) and still reads the options after
     // it, which it cannot do for a value list.
-    #[arg(value_name = "OLD", allow_hyphen_values = true)]
+    #[arg(
+        value_name = "OLD",
+        allow_hyphen_values = true,
+        help = "Text to find; it must occur once unless --all is given"
+    )]
     old: String,
-    #[arg(value_name = "NEW", allow_hyphen_values = true)]
+    #[arg(
+        value_name = "NEW",
+        allow_hyphen_values = true,
+        help = "Text to put there"
+    )]
     new: String,
     #[arg(help = "More replacements", value_names = ["OLD", "NEW"], num_args = 0..)]
     more: Vec<String>,
-    #[arg(short, long)]
+    #[arg(short, long, help = "Replace every occurrence")]
     all: bool,
-    #[arg(short, long)]
+    #[arg(
+        short,
+        long,
+        help = "Create the script as this class; OLD is empty then"
+    )]
     class: Option<String>,
     #[command(flatten)]
     bridge: BridgeConnectionArgs,
@@ -273,7 +286,7 @@ pub(crate) struct InputArgs {
         help = "Capture the client if input fails; pass FILE.png only to keep it"
     )]
     failure_shot: Option<Option<PathBuf>>,
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, help = "Play client by name or number")]
     player: Option<String>,
     #[arg(
         help = "After the actions, evaluate this Luau expression (or chunk) on the same client and return it as result; when they end with a hold, while the key is still down",
@@ -302,7 +315,8 @@ pub(crate) struct InputArgs {
     #[arg(
         required_unless_present_any = ["result", "shot", "read"],
         trailing_var_arg = true,
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        help = "Actions in order, listed below"
     )]
     actions: Vec<String>,
     #[command(flatten)]
@@ -348,23 +362,49 @@ pub(crate) struct PlaceReorderArgs {
 pub(crate) struct ImageUploadArgs {
     #[command(flatten)]
     batch: cloud::assets::BatchOptions,
-    #[arg(required_unless_present_any=["manifest","audit","clean","replace","verify"], num_args = 1..)]
+    #[arg(required_unless_present_any=["manifest","audit","clean","replace","verify"], num_args = 1.., value_name = "FILE", help = "Pictures, sounds and models from the project folder, or pictures from the web")]
     images: Vec<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Upload for this user [default: who is signed in to Studio]"
+    )]
     user: Option<u64>,
-    #[arg(long, conflicts_with = "user")]
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "user",
+        help = "Upload for this group"
+    )]
     group: Option<u64>,
-    #[arg(long)]
+    #[arg(long, help = "Name at Roblox [default: the file's name]")]
     name: Option<String>,
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", help = "Description at Roblox")]
     description: String,
-    #[arg(long, default_value = "ROBLOX_API_KEY")]
+    #[arg(
+        long,
+        value_name = "ENV",
+        default_value = "ROBLOX_API_KEY",
+        help = "Environment variable with the API key"
+    )]
     key_env: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        value_name = "ENV",
+        help = "Environment variable with an OAuth token to use instead of a key"
+    )]
     oauth_env: Option<String>,
-    #[arg(long, default_value_t = 30.0)]
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 30.0,
+        help = "Seconds to wait for Roblox to finish the assets"
+    )]
     upload_wait_seconds: f64,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Upload with an API key only, never under the Studio login"
+    )]
     open_cloud: bool,
     #[arg(
         long,
@@ -1863,16 +1903,19 @@ pub(crate) fn image_upload(args: ImageUploadArgs, project: Option<&Path>) -> Res
         "waitSeconds": args.upload_wait_seconds,
         "via": upload_route(args.login, args.open_cloud, keyed),
     });
-    if args.batch.enabled() {
+    let is_picture = |file: &String| cloud::assets::kind_of(file) == "Image";
+    let batch = args.batch.enabled() || !args.images.iter().all(is_picture);
+    if batch {
         let loaded = config::load_project(daemon_project_root(project), None)?;
         if let Some(result) = cloud::assets::prepare_batch(&loaded, &args.batch, &mut parameters)? {
             return app::output::print_json_output(&result, false);
         }
     }
     let root = config::project_or_current_folder(daemon_project_root(project))?;
-    cloud::assets::check_images(&root, &args.images).map_err(cloud::command::cloud_error)?;
-    let named_creator = args.user.is_some() || args.group.is_some() || args.batch.enabled();
-    if named_creator && keyed {
+    if !batch {
+        cloud::assets::check_images(&root, &args.images).map_err(cloud::command::cloud_error)?;
+    }
+    if keyed && cloud::assets::names_creator(&parameters) {
         let result =
             cloud::assets::upload(&root, &parameters, None).map_err(cloud::command::cloud_error)?;
         return app::output::print_json_output(&result, false);

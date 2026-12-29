@@ -198,14 +198,8 @@ fn play_native(
     if down {
         session.native_held.push(input.clone());
     }
-    let (member, request) = match input.at {
-        None => (KEY, native_functions::key_input(input.code, down)),
-        Some((x, y)) => (
-            MOUSE_BUTTON,
-            native_functions::mouse_button_input(input.code, x, y, down),
-        ),
-    };
-    invoke_reflected(memory, session, member, request, timeout_ms)?;
+    let played = native_functions::native_input(input, down);
+    invoke_reflected(memory, session, played, timeout_ms)?;
     if !down {
         session
             .native_held
@@ -259,8 +253,8 @@ pub(crate) fn connect_gamepad_session(
     {
         return Ok(GamepadSessionReady::Connected(slot_name));
     }
-    let input = native_functions::gamepad_connection_input(true, VIRTUAL_DEVICE_ID);
-    invoke_reflected(&memory, session, CONNECT, input, HELPER_TIMEOUT_MS)
+    let connect = native_functions::gamepad_connection(true);
+    invoke_reflected(&memory, session, connect, HELPER_TIMEOUT_MS)
         .context("Failed to connect virtual gamepad")?;
     session.connected = true;
     session.slot = init.existing_slot.clone();
@@ -302,9 +296,8 @@ pub(crate) fn set_gamepad_connected(pid: u32, runtime_id: &str, connected: bool)
         "Virtual gamepad session expired before reconnecting"
     );
     memory.authorize(NativeOperation::Gamepad, &session.auth_key())?;
-    let member = if connected { CONNECT } else { DISCONNECT };
-    let input = native_functions::gamepad_connection_input(connected, VIRTUAL_DEVICE_ID);
-    invoke_reflected(&memory, session, member, input, HELPER_TIMEOUT_MS)?;
+    let played = native_functions::gamepad_connection(connected);
+    invoke_reflected(&memory, session, played, HELPER_TIMEOUT_MS)?;
     session.connected = connected;
     if !connected {
         session.slot = None;
@@ -359,24 +352,13 @@ fn apply_gamepad_action(
     action: GamepadAction,
     timeout_ms: u32,
 ) -> Result<()> {
-    use native_functions::{gamepad_axis_input as axis, gamepad_button_input as button};
-    let (member, input) = match action {
-        GamepadAction::Button {
-            key_code, pressed, ..
-        } => (BUTTON, button(VIRTUAL_DEVICE_ID, key_code, pressed)),
-        GamepadAction::Stick { key_code, x, y, .. } => {
-            (AXIS, axis(VIRTUAL_DEVICE_ID, key_code, x, y, 0.0))
-        }
-        GamepadAction::Trigger {
-            key_code, value, ..
-        } => (AXIS, axis(VIRTUAL_DEVICE_ID, key_code, 0.0, 0.0, value)),
-        GamepadAction::Wait { ms } => {
-            std::thread::sleep(Duration::from_millis(ms));
-            return Ok(());
-        }
-    };
-    invoke_reflected(memory, session, member, input, timeout_ms)?;
-    session.held.note(action);
+    if let GamepadAction::Wait { ms } = action {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    if let Some(played) = native_functions::gamepad_action(action) {
+        invoke_reflected(memory, session, played, timeout_ms)?;
+        session.held.note(action);
+    }
     Ok(())
 }
 
@@ -446,8 +428,8 @@ fn cleanup_session(session: &mut GamepadSession) {
     {
         return;
     }
-    let input = native_functions::gamepad_connection_input(false, VIRTUAL_DEVICE_ID);
-    let _ = invoke_reflected(&memory, session, DISCONNECT, input, CLEANUP_TIMEOUT_MS);
+    let disconnect = native_functions::gamepad_connection(false);
+    let _ = invoke_reflected(&memory, session, disconnect, CLEANUP_TIMEOUT_MS);
     session.connected = false;
     session.held = HeldControls::default();
 }
@@ -757,11 +739,10 @@ fn resolve_binding(
 fn invoke_reflected(
     memory: &ProcessMemory,
     session: &mut GamepadSession,
-    member: Member,
-    mut input: native_functions::FunctionInput,
+    (name, mut input): native_functions::Played,
     timeout_ms: u32,
 ) -> Result<()> {
-    let binding = match &session.bindings[member.name] {
+    let binding = match &session.bindings[name] {
         Ok(binding) => *binding,
         Err(error) => bail!("{error:#}"),
     };
@@ -944,25 +925,39 @@ mod tests {
 
     #[test]
     fn played_inputs_carry_the_helper_s_arguments() {
-        let words = |input: native_functions::FunctionInput| {
+        let words = |(name, input): native_functions::Played| {
+            assert!(MEMBERS.iter().any(|member| member.name == name));
             assert_eq!(input.bytes.len(), 56);
             [20, 32, 36, 40, 44, 48, 52]
                 .map(|at| i32::from_le_bytes(input.bytes[at..at + 4].try_into().unwrap()))
         };
+        let played = |code, at| NativeInput {
+            code,
+            name: String::new(),
+            at,
+        };
+        let button = GamepadAction::Button {
+            name: "ButtonA",
+            key_code: 1002,
+            pressed: true,
+        };
         assert_eq!(
-            words(native_functions::key_input(49, true)),
+            words(native_functions::native_input(&played(49, None), true)),
             [12, 1, 49, 0, 0, 0, 0]
         );
         assert_eq!(
-            words(native_functions::key_input(27, false)),
+            words(native_functions::native_input(&played(27, None), false)),
             [12, 0, 27, 0, 0, 0, 0]
         );
         assert_eq!(
-            words(native_functions::mouse_button_input(1, 600, -4, true)),
+            words(native_functions::native_input(
+                &played(1, Some((600, -4))),
+                true
+            )),
             [13, 600, -4, 3, 0, 0, 0]
         );
         assert_eq!(
-            words(native_functions::gamepad_button_input(12345, 1002, true)),
+            words(native_functions::gamepad_action(button).unwrap()),
             [8, 12345, 1002, 1, 0, 0, 0]
         );
     }

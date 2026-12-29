@@ -34,6 +34,9 @@ const TRY_AGAIN: Duration = Duration::from_secs(1);
 const STALE_SAVE_WINDOW: Duration = Duration::from_secs(5);
 /// How long most of a project has to be gone before it is deleted for others.
 const BIG_LOSS_WAIT: Duration = Duration::from_secs(2);
+/// How long a file deleted here comes back for the others when the whole
+/// project turns out to be gone.
+const BRING_BACK: Duration = Duration::from_secs(60);
 const REPLACED_TEXTS: usize = 4;
 /// How many contents that came and went before they were written are kept.
 const MOST_SEEN: usize = 32;
@@ -230,6 +233,8 @@ pub(crate) struct Mirror {
     failed: BTreeMap<String, BTreeSet<ClientID>>,
     try_again: Instant,
     big_loss: Option<Instant>,
+    /// The files last deleted here.
+    deleted: VecDeque<(Instant, String)>,
     stats: Arc<MirrorStats>,
     _subscription: Subscription,
 }
@@ -405,6 +410,7 @@ impl Mirror {
             failed: BTreeMap::new(),
             try_again: Instant::now(),
             big_loss: None,
+            deleted: VecDeque::new(),
             stats,
             _subscription: subscription,
         })
@@ -928,6 +934,16 @@ impl Mirror {
         }
         drop(txn);
         drop(guard);
+        if merged.content.is_none() && shared.is_some() {
+            while self
+                .deleted
+                .front()
+                .is_some_and(|(at, _)| at.elapsed() > BRING_BACK)
+            {
+                self.deleted.pop_front();
+            }
+            self.deleted.push_back((Instant::now(), key.to_string()));
+        }
         self.versions.note(key, line, merged.content.as_ref())?;
         Ok(is_rewritten)
     }
@@ -1138,6 +1154,34 @@ impl Mirror {
         project_file_present(&self.root) || !self.ledger.keys().any(|key| changes_inputs(key))
     }
 
+    /// A folder goes file by file, so some of them were deleted for everybody
+    /// before it was seen that all go.
+    fn bring_back(&mut self) {
+        let awareness = self.awareness.clone();
+        for (at, key) in std::mem::take(&mut self.deleted) {
+            let line = self.versions.line(&key).cloned().unwrap_or_default();
+            if at.elapsed() > BRING_BACK || !line.tip().is_some_and(VersionId::is_gone) {
+                continue;
+            }
+            let Some(content) = self.versions.latest_content(&key) else {
+                continue;
+            };
+            let guard = awareness.lock_recover();
+            let mut txn = document::transact_local(guard.doc());
+            if document::read_entry(&txn, &self.files, &key).is_some() {
+                continue;
+            }
+            let mut line = line;
+            line.go_on(hash_of(Some(&content)), true);
+            self.publish(&mut txn, &key, None, Some(&content), &line);
+            drop(txn);
+            drop(guard);
+            // The log went with the folder.
+            let _ = self.versions.note(&key, line, Some(&content));
+            self.failed.entry(key).or_default();
+        }
+    }
+
     /// Keeps going until `stop`, then takes in what was saved last.
     pub(crate) fn run(&mut self, stop: &AtomicBool) -> Result<()> {
         let mut pending = BTreeSet::<PathBuf>::new();
@@ -1161,6 +1205,7 @@ impl Mirror {
                 rescan = true;
             }
             if !self.is_whole() {
+                self.bring_back();
                 self.stats.set_error(Some(format!(
                     "The project is gone from {}, so nothing is shared at the moment and nothing is deleted for the others. Put it back, or leave with `rbx collab stop`",
                     self.root.display()
@@ -1238,7 +1283,11 @@ impl Mirror {
     /// project goes only when it stays gone, and not while its folder is just
     /// being removed or replaced.
     fn may_delete(&mut self, gone: usize) -> bool {
-        if gone <= 20 || gone * 2 < self.ledger.len() {
+        let before = self.deleted.iter().rev();
+        let before = before.take_while(|(at, _)| at.elapsed() < BIG_LOSS_WAIT);
+        let before = before.count();
+        let all = self.ledger.len() + before;
+        if gone + before <= 20 || (gone + before) * 2 < all {
             self.big_loss = None;
             return true;
         }
@@ -1838,10 +1887,11 @@ mod tests {
             mirror.run(&stopped).unwrap();
             mirror
         });
-        for name in ["renium.project.jsonc", FILE] {
+        // One file is deleted for everybody before the rest goes.
+        for name in [FILE, "renium.project.jsonc"] {
             std::fs::remove_file(guest.root.join(name)).unwrap();
+            std::thread::sleep(POLL * 5);
         }
-        std::thread::sleep(POLL * 5);
         stop.store(true, Ordering::Release);
         let mirror = task.join().unwrap();
         assert!(

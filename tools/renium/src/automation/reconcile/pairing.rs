@@ -1,3 +1,4 @@
+use super::lost_stores::are_script_and_folder;
 use super::*;
 
 pub(super) mod twins;
@@ -524,6 +525,40 @@ pub(crate) fn align_new_instance_ids(
             && editor.instances[editor_index].settings_id == studio_id
         {
             editor_key_of.insert(key, editor_keys[editor_index]);
+            continue;
+        }
+        // A script without its file is a folder, so that is no other instance.
+        let other_kind = ["Folder", "Script", "LocalScript", "ModuleScript"]
+            .into_iter()
+            .filter(|_| ordinal_partner.is_none() && node.part.ordinal == 1)
+            .find_map(|class_name| {
+                let mut part = node.part.clone();
+                part.class_name = class_name.to_string();
+                let taken = interner.find(node.parent, &part);
+                if taken.is_some_and(|taken| studio_by_key.contains_key(&taken)) {
+                    return None;
+                }
+                let sibling = interner.find(mapped_parent, &part)?;
+                let row = *editor_by_key.get(&sibling)?;
+                let desired = &editor.instances[row];
+                (are_script_and_folder(desired, observed)
+                    && slot_available(
+                        editor,
+                        row,
+                        class_name,
+                        &persistent_targets,
+                        &baseline_ids,
+                        &claimed,
+                    ))
+                .then_some(row)
+            });
+        if let Some(editor_index) = other_kind {
+            let editor_id = editor.instances[editor_index].settings_id.clone();
+            editor_key_of.insert(key, editor_keys[editor_index]);
+            claimed.insert(editor_id.clone());
+            if editor_id != studio_id {
+                remap.insert(studio_id.to_string(), editor_id);
+            }
             continue;
         }
         let mut second = node.part.clone();

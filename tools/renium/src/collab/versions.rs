@@ -415,6 +415,14 @@ impl Versions {
         }))
     }
 
+    /// What `key` held last, before it was deleted.
+    pub(crate) fn latest_content(&mut self, key: &str) -> Option<Content> {
+        let ids = self.lines.get(key)?.steps.iter().rev().map(|step| step.id);
+        let ids = ids.filter(|id| !id.is_gone()).collect::<Vec<_>>();
+        ids.into_iter()
+            .find_map(|id| self.content(key, id).flatten())
+    }
+
     pub(crate) fn holds(&self, key: &str, id: VersionId) -> bool {
         id.is_gone()
             || (self.held.get(key))

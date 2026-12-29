@@ -18,6 +18,8 @@ use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
 use http::{Answer, Request};
 
 const REST: Duration = Duration::from_secs(2);
+/// The longest wait for what Studio reads.
+const READ_WAIT: Duration = Duration::from_secs(60);
 /// The game had the time to use an answer this long after it.
 const READ_TIME: Duration = Duration::from_millis(300);
 /// The longest wait of a look at the saves for one that is under way.
@@ -263,7 +265,7 @@ pub(super) fn prepare(
     }
     let pid = pid?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit_runtime)?;
-    let found = run_in_edit(bridge, pid, FIND_USES)?;
+    let found = run_in_edit(bridge, pid, FIND_USES, READ_WAIT)?;
     refuse_uses(&found, saves.block_http).context(NOT_SEPARATE)?;
     let experience = found[2].as_str().and_then(|id| id.parse::<i64>().ok());
     let hold = {
@@ -325,14 +327,14 @@ fn refuse_uses(found: &Value, block_http: bool) -> Result<()> {
 
 /// The downloads of a place just opened hold up a request of Studio to its
 /// stores: in a big place by 1.5 s at 3 MB a second, and by 51 s at 0.5 MB.
-fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str) -> Result<Value> {
+fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str, wait: Duration) -> Result<Value> {
     let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid)?;
     let result = bridge.call_for_runtime_with_timeout(
         "executeLuau",
-        luau_request(code, "ReniumSaves", BridgeTarget::Edit, 60.0)?,
+        luau_request(code, "ReniumSaves", BridgeTarget::Edit, wait.as_secs_f64())?,
         BridgeTarget::Edit,
         &edit,
-        Some(Duration::from_secs(62)),
+        Some(wait + Duration::from_secs(2)),
     )?;
     ensure_luau_api_ok(&result)?;
     result["results"]
@@ -513,7 +515,8 @@ impl Session {
             activity.uncovered = None;
             activity.probe = Some((name.clone(), Vec::new()));
         }
-        let answers = run_in_edit(bridge, self.pid, &with_names(PROBE, &[("NAME", &name)]));
+        let probe = with_names(PROBE, &[("NAME", &name)]);
+        let answers = run_in_edit(bridge, self.pid, &probe, READ_WAIT);
         let mut activity = self.activity.lock_recover();
         let arrived = activity
             .probe
@@ -656,8 +659,9 @@ struct StudioReal<'a> {
 }
 
 impl StudioReal<'_> {
-    fn read(&self, code: &str, names: &[(&str, &str)]) -> Result<Value> {
-        let text = run_in_edit(self.bridge, self.session.pid, &with_names(code, names))?;
+    fn read(&self, code: &str, names: &[(&str, &str)], wait: Duration) -> Result<Value> {
+        let code = with_names(code, names);
+        let text = run_in_edit(self.bridge, self.session.pid, &code, wait)?;
         match text.as_str() {
             Some("") => Ok(Value::Null),
             Some(text) => Ok(serde_json::from_str(text)?),
@@ -665,16 +669,17 @@ impl StudioReal<'_> {
         }
     }
 
-    fn value(&self, code: &str, store: &str, scope: &str, key: &str) -> Result<Value> {
-        self.read(code, &[("NAME", store), ("SCOPE", scope), ("KEY", key)])
+    fn value(&self, code: &str, [store, scope, key]: [&str; 3], wait: Duration) -> Result<Value> {
+        let names = [("NAME", store), ("SCOPE", scope), ("KEY", key)];
+        self.read(code, &names, wait)
             .with_context(|| format!("the real value of {store}/{scope}/{key} cannot be read"))
     }
 }
 
 impl Real for StudioReal<'_> {
-    fn object(&self, key: &ObjectKey) -> Result<Object> {
+    fn object(&self, key: &ObjectKey, wait: Duration) -> Result<Object> {
         let (scope, name) = key.key.split_once('/').context("the key names no scope")?;
-        let row = self.value(READ_OBJECT, &key.store, scope, name)?;
+        let row = self.value(READ_OBJECT, [&key.store, scope, name], wait)?;
         if row.is_null() {
             return Ok(Object::default());
         }
@@ -693,8 +698,8 @@ impl Real for StudioReal<'_> {
         })
     }
 
-    fn number(&self, key: &NumberKey) -> Result<Value> {
-        self.value(READ_NUMBER, &key.store, &key.scope, &key.key)
+    fn number(&self, key: &NumberKey, wait: Duration) -> Result<Value> {
+        self.value(READ_NUMBER, [&key.store, &key.scope, &key.key], wait)
     }
 
     fn get(&self, url: &str) -> Result<Value> {
@@ -704,7 +709,7 @@ impl Real for StudioReal<'_> {
             .lock_recover()
             .reads
             .insert(name.clone(), url.to_string());
-        let answer = self.read(READ_ADDRESS, &[("NAME", &name)]);
+        let answer = self.read(READ_ADDRESS, &[("NAME", &name)], READ_WAIT);
         activity.lock_recover().reads.remove(&name);
         match answer {
             Err(error) if format!("{error:#}").contains("does not exist") => Ok(Value::Null),

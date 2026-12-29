@@ -46,7 +46,7 @@ pub(super) struct Build {
 }
 
 /// The reflected members Renium uses whatever place is open.
-const MEMBERS: [(&str, &str); 21] = [
+const MEMBERS: [(&str, &str); 27] = [
     ("RBX::Instance", "Name"),
     ("RBX::Instance", "UniqueId"),
     ("RBX::Instance", "GetDebugId"),
@@ -68,10 +68,26 @@ const MEMBERS: [(&str, &str); 21] = [
     ("RBX::PackageUIService", "SetPackageVersion"),
     ("RBX::Stats::StatsService", "GetPaginatedMemoryByTexture"),
     ("RBX::Stats::StatsService", "GetTotalMemoryUsageMb"),
+    ("RBX::VirtualInputManager", PLAYED[0]),
+    ("RBX::VirtualInputManager", PLAYED[1]),
+    ("RBX::VirtualInputManager", PLAYED[2]),
+    ("RBX::VirtualInputManager", PLAYED[3]),
+    ("RBX::VirtualInputManager", PLAYED[4]),
+    ("RBX::VirtualInputManager", PLAYED[5]),
+];
+
+/// What plays the gamepad, keys and mouse buttons of a Play client.
+const PLAYED: [&str; 6] = [
+    "HandleGamepadConnect",
+    "HandleGamepadDisconnect",
+    "HandleGamepadButtonInput",
+    "HandleGamepadAxisInput",
+    "SendKeyEvent",
+    "SendMouseButtonEvent",
 ];
 
 /// The C++ types of the reflected functions Renium calls itself.
-const FUNCTIONS: [(&str, &str); 10] = [
+const FUNCTIONS: [(&str, &str); 16] = [
     (
         "Clear",
         "RBX::Reflection::BoundFuncDesc<RBX::MegaClusterInstance, void (), false, 0>",
@@ -111,6 +127,30 @@ const FUNCTIONS: [(&str, &str); 10] = [
     (
         "SetEnabled",
         "RBX::Reflection::BoundFuncDesc<RBX::ChangeHistoryService, void (bool), false, 1>",
+    ),
+    (
+        PLAYED[0],
+        "RBX::Reflection::BoundFuncDesc<RBX::VirtualInputManager, void (int), false, 1>",
+    ),
+    (
+        PLAYED[1],
+        "RBX::Reflection::BoundFuncDesc<RBX::VirtualInputManager, void (int), false, 1>",
+    ),
+    (
+        PLAYED[2],
+        "RBX::Reflection::BoundFuncDesc<RBX::VirtualInputManager, void (int, RBX::KeyCode, int), false, 3>",
+    ),
+    (
+        PLAYED[3],
+        "RBX::Reflection::BoundFuncDesc<RBX::VirtualInputManager, void (int, RBX::KeyCode, float, float, float), false, 5>",
+    ),
+    (
+        PLAYED[4],
+        "RBX::Reflection::BoundFuncDesc<RBX::VirtualInputManager, void (bool, RBX::KeyCode, bool, std::shared_ptr<RBX::Instance>), false, 4>",
+    ),
+    (
+        PLAYED[5],
+        "RBX::Reflection::BoundFuncDesc<RBX::VirtualInputManager, void (int, int, int, bool, std::shared_ptr<RBX::Instance>, int), false, 6>",
     ),
 ];
 
@@ -407,6 +447,17 @@ impl Build {
                     found.insert(name.into(), call);
                 }
                 (found.into(), functions)
+            }
+            NativeOperation::Gamepad => {
+                let mut found = json!({});
+                let mut functions = Vec::new();
+                for name in PLAYED {
+                    let call = self.call(name, &*member("RBX::VirtualInputManager", name)?)?;
+                    functions.push(call.function);
+                    found[name] =
+                        json!({"functionRva": rva(call.function), "descriptorField": call.field});
+                }
+                (found, functions)
             }
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())

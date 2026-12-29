@@ -2623,6 +2623,7 @@ mod tests {
                 "Workspace.Kit (package 'Kit' by user Ann)"
             ]]);
             Err(anyhow::Error::from(DaemonFailure {
+                code: "internal".to_string(),
                 message: "not owned".into(),
                 detail: Some(json!({ "foreignPackages": packages })),
             }))

@@ -16,7 +16,7 @@ use crate::editor::types::{EditorInstancePath, EditorSourcePathSpec, EditorSourc
 use crate::project::config;
 use crate::project::package_links::LinkEnforcement;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
-use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::equivalence::is_as_new;
 use crate::settings::tree::{
     assign_editor_instance_paths, editor_child_stems, editor_service_root_index,
@@ -725,23 +725,34 @@ fn merge_source_files(
     let source_paths = build_editor_source_path_map(document, service, service_dir, &files.listed);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
+    let mut of_rows = config::lent::scripts_of_rows(service_dir);
+    if !of_rows.is_empty() {
+        // Studio's rows have taken the place of those that these are of.
+        let rows = document.instances.iter();
+        let rows = rows.map(|row| &*row.settings_id).collect::<HashSet<_>>();
+        of_rows.retain(|row, _| rows.contains(&**row));
+    }
+    let of_rows = of_rows.into_iter();
+    let of_rows =
+        (of_rows.map(|(row, script)| (path_key(&script), row))).collect::<HashMap<_, _>>();
     for (path, spec) in &files.scripts {
-        let target = if let Some(target) = source_paths.get(&path_key(path)) {
-            target.clone()
+        let settings_id = if let Some(row) = of_rows.get(&path_key(path)) {
+            Some(row.clone())
+        } else if let Some(target) = source_paths.get(&path_key(path)) {
+            target.settings_id.clone()
         } else {
             let index = index.get_or_insert_with(|| EditorDocumentIndex::new(document));
-            ensure_editor_source_target_with_index(document, spec, &|_| false, index)?.target
+            let made = ensure_editor_source_target_with_index(document, spec, &|_| false, index)?;
+            made.target.settings_id
         };
-        let settings_id = target
-            .settings_id
-            .context("Source file target has no settings ID")?;
+        let settings_id = settings_id.context("Source file target has no settings ID")?;
         if let Some(previous) = actual_source_paths.insert(settings_id, path.clone())
             && path_key(&previous) != path_key(path)
         {
             bail!(
                 "{} and {} are files of the same instance; rename or remove one of them",
-                previous.display(),
-                path.display()
+                config::project_file_of(&previous).display(),
+                config::project_file_of(path).display()
             );
         }
     }
@@ -755,17 +766,18 @@ fn merge_source_files(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let packed = packed_link_scripts(document, service, link_enforcement, &gone);
-    let own_text = |index: usize| {
-        let text = document.instances[index].properties.get("Source");
-        (text.and_then(Value::as_str))
-            .is_some_and(|text| !text.is_empty() && text != EXTERNAL_SOURCE_MARKER)
-    };
-    gone.retain(|&index| !packed.contains(&index) && !own_text(index));
+    gone.retain(|&index| !packed.contains(&index) && !has_own_text(&document.instances[index]));
     let left_folders = remove_scripts_without_files(document, service, service_dir, gone)?;
     Ok(MergedScripts {
         files: actual_source_paths,
         left_folders,
     })
+}
+
+/// Whether a script holds its text in the store, and not in a file.
+pub(crate) fn has_own_text(script: &SettingsBytecodeInstance) -> bool {
+    let text = script.properties.get("Source").and_then(Value::as_str);
+    text.is_some_and(|text| !text.is_empty() && text != EXTERNAL_SOURCE_MARKER)
 }
 
 /// Removes the scripts `gone`, but for those that hold an instance that
@@ -942,7 +954,7 @@ pub(crate) fn source_paths_with_moved(
 }
 
 /// `selected_editor_source_paths` where `is_file` says which files exist.
-fn source_paths_among(
+pub(crate) fn source_paths_among(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
@@ -977,7 +989,9 @@ fn source_paths_among(
         },
     };
     walk.append_service(service, service_dir);
-    selected.iter().map(|index| paths.remove(index)).collect()
+    let mut paths = selected.iter().map(|index| paths.remove(index)).collect();
+    name_scripts_of_rows(document, service_dir, selected, &mut paths);
+    paths
 }
 
 fn source_paths_for_rows(
@@ -1002,7 +1016,28 @@ fn source_paths_for_rows(
         out: &mut |index, path| out[index] = Some(path),
     };
     walk.append_service(service, service_dir);
+    let rows = (0..document.instances.len()).collect::<Vec<_>>();
+    name_scripts_of_rows(document, service_dir, &rows, &mut out);
     out
+}
+
+/// Gives those of `rows` whose names do not lead to their scripts in a staged
+/// copy the paths of these.
+fn name_scripts_of_rows(
+    document: &SettingsBytecode,
+    service_dir: &Path,
+    rows: &[usize],
+    paths: &mut Vec<Option<PathBuf>>,
+) {
+    let mut scripts = config::lent::scripts_of_rows(service_dir);
+    if scripts.is_empty() {
+        return;
+    }
+    for (row, path) in rows.iter().zip(paths) {
+        if let Some(script) = scripts.remove(&document.instances[*row].settings_id) {
+            *path = Some(script);
+        }
+    }
 }
 
 /// Which rows are scripts of `selected` or hold some.
@@ -1514,7 +1549,10 @@ pub(crate) fn named_source_path_spec(
     let file_name = source_path.file_name()?.to_string_lossy();
     let (class_name, leaf_name, run_context) = infer_source_script(&file_name, naming)?;
     let is_init = leaf_name.is_none();
-    let run_context = run_context.map(str::to_string);
+    // Where the project gives the script another one, its file's name does not
+    // tell the context.
+    let run_context = (run_context.map(str::to_string))
+        .filter(|_| !config::lent::is_named_by_its_row(service_dir, source_path));
     let relative = source_path.strip_prefix(service_dir).ok()?;
     let mut components = relative
         .components()

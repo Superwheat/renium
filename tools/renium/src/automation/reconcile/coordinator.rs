@@ -40,6 +40,9 @@ pub(crate) struct PairSetup {
     pub(crate) moot_decisions: Vec<MootDecision>,
     /// What Studio changed that no file of the project can say.
     pub(crate) unheld: Vec<config::Unheld>,
+    /// The state of Studio in which it held the last sync, which a changed
+    /// project no longer compares by.
+    pub(crate) synced: Option<StudioCheckpoint>,
 }
 
 /// Names the scripts a first sync took from Studio that the files lack. Rojo
@@ -527,7 +530,7 @@ fn studio_lease(
         context,
         bridge,
         None,
-        false,
+        (false, false),
         (
             proofs.map(|(held, _)| held),
             proofs.and_then(|(_, pulled)| pulled),
@@ -1459,6 +1462,9 @@ pub(super) fn build_reconcile_push_plan(
         &mut prepared,
         bulk_patches,
     )?;
+    let root = Path::new(&context.root);
+    let folders = empty_folders_apart(root, &changes.studio, (merged, studio))?;
+    plan.changed_paths.extend(folders);
     attach_capture_identities(&mut plan, captured, &prepared)?;
     plan.order = plan.placed(context, studios_order(merged, studio, &prepared)?);
     if let Some(guard) = writes_saved_fields {
@@ -1617,6 +1623,7 @@ impl Coordinator {
             || record.has_open_review()
             || record.baseline.is_none()
             || runtime_replaced;
+        let synced = record.synced_checkpoint().cloned();
         if configuration_changed {
             note_configuration_change(&mut record);
         }
@@ -1662,6 +1669,7 @@ impl Coordinator {
             note: None,
             moot_decisions: Vec::new(),
             unheld: Vec::new(),
+            synced,
         })
     }
 
@@ -1888,6 +1896,45 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Makes Studio as the files have it in the services with something the
+    /// project no longer maps or maps `anew`, where Studio holds the last sync
+    /// alone.
+    fn follow_mappings(
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        setup: &PairSetup,
+        (unmapped, anew): (&Mapped, &Mapped),
+    ) -> Result<()> {
+        let (guard, now) = current_studio_change_guard_with_state(context, bridge, |_| Ok(()))?;
+        let is_synced = setup
+            .synced
+            .as_ref()
+            .is_some_and(|it| it.matches_state(context, &now));
+        log_global(
+            5,
+            format_args!(
+                "[renium] no longer mapped: {} places, mapped anew: {}, Studio as last synced: {is_synced}",
+                unmapped.len(),
+                anew.len()
+            ),
+        );
+        if !is_synced || !setup.mode.writes() {
+            if unmapped.is_empty() {
+                return Ok(());
+            }
+            bail!(unmapped_message(Path::new(&context.root), unmapped)?);
+        }
+        let services = unmapped
+            .keys()
+            .chain(anew.keys())
+            .map(|target| target[0].clone());
+        let services = Vec::from_iter(services.collect::<BTreeSet<_>>());
+        let args = json!({ "verifySources": true, "yes": true });
+        let args = automation_push_args(context, &args, false)?;
+        push_project_delta(context, bridge, &services, args, Some(&guard))?;
+        Ok(())
+    }
+
     fn reconcile_sides(
         &self,
         context: &BoundContext,
@@ -1899,7 +1946,11 @@ impl Coordinator {
         let _selection = bound_context::select_for_thread(context);
         let root = Path::new(&context.root);
         let state = pull_state_path(root, &setup.key);
-        refuse_unmapped(bridge, (root, &state), &sync_services())?;
+        let unmapped = unmapped_in_studio(bridge, (root, &state), &sync_services())?;
+        let anew = mapped_anew(root, &state)?;
+        if !unmapped.is_empty() || !anew.is_empty() {
+            Self::follow_mappings(context, bridge, setup, (&unmapped, &anew))?;
+        }
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
@@ -2062,7 +2113,7 @@ impl Coordinator {
         let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
             super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
         };
-        let (push_plan, prepared_documents) = build_reconcile_push_plan(
+        let (mut push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
             &mut changes,
@@ -2071,6 +2122,7 @@ impl Coordinator {
             &mut args,
             Some(&studio_guard),
         )?;
+        (push_plan.changed_paths).extend(stage.lacked_folders(&studio, &merged)?);
         drop(side_prepared);
         let state = pull_state_path(root, &setup.key);
         let order = match push_plan.is_empty() {
@@ -2369,6 +2421,7 @@ impl Coordinator {
             note: None,
             moot_decisions: Vec::new(),
             unheld: Vec::new(),
+            synced: record.synced_checkpoint().cloned(),
         })
     }
 
@@ -2745,6 +2798,7 @@ impl Coordinator {
         let pair_lock = self.pair_lock(key);
         let phase = Instant::now();
         let _pair = pair_lock.lock_recover();
+        let _listed = crate::system::listing::ListedOnce::begin();
         log_reconcile_timing("incremental pair lock", phase);
         let phase = Instant::now();
         let mut record = load_record(context, key)?.context("Reconciliation state is missing")?;
@@ -2910,6 +2964,8 @@ impl Coordinator {
             &mut prepared_settings,
             (!promoted_services.is_empty(), &kept),
         )?;
+        let folders = empty_folders_apart(root, &in_rows, (&current, &previous))?;
+        plan.changed_paths.extend(folders);
         plan.unread.retain(|path| root.join(path).is_file());
         if !plan.unread.is_empty() {
             let unread = baseline_scopes(context, &plan.unread)?;
@@ -3711,6 +3767,7 @@ mod decision_tests {
             note: None,
             moot_decisions: Vec::new(),
             unheld: Vec::new(),
+            synced: None,
         }
     }
 
