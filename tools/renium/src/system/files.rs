@@ -1047,7 +1047,7 @@ pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
 
 /// `atomic_write_file` without waiting for the disk, which takes 5 to 60 ms:
 /// for what Renium noted of a sync, whose reader takes a file that a power
-/// cut left torn for no note.
+/// cut left torn for no note, and for what only counts while a process runs.
 pub(crate) fn atomic_write_note(path: &Path, content: &[u8]) -> Result<()> {
     replace_with_parts(path, [content], false)
 }
