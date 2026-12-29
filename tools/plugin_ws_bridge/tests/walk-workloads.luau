@@ -240,12 +240,14 @@ local function watch()
 	camera.CFrame = CFrame.lookAlong(camera.Focus.Position - look * 12, look)
 end
 
-local function step()
+local function step(drawn)
 	clock += FRAME
-	for _, action in table.clone(bound) do
-		action(FRAME)
+	if drawn then
+		for _, action in table.clone(bound) do
+			action(FRAME)
+		end
+		watch()
 	end
-	watch()
 	if world.onFrame then
 		world.onFrame()
 	end
@@ -312,7 +314,15 @@ local function step()
 	character.fastest = math.max(character.fastest, ((character.feet - before) * Vector3.new(1, 0, 1)).Magnitude / FRAME)
 	character.pose()
 	assert(clock < world.limit, `walk did not end by {world.limit} s at {character.feet}`)
-	return FRAME
+end
+
+-- Where pictures are slow, several steps of the physics pass between two.
+local function picture()
+	local steps = world.stepsPerPicture or 1
+	for index = 1, steps do
+		step(index == 1)
+	end
+	return steps * FRAME
 end
 
 local players = { LocalPlayer = {} }
@@ -358,7 +368,8 @@ environment = {
 			return assert(({
 				Players = players,
 				RunService = {
-					Heartbeat = { Wait = step },
+					Heartbeat = { Wait = picture, Connect = function() return { Disconnect = function() end } end },
+					PreSimulation = { Connect = function() return { Disconnect = function() end } end },
 					IsServer = function() return false end,
 					BindToRenderStep = function(_, name, _, action) bound[name] = action end,
 					UnbindFromRenderStep = function(_, name) bound[name] = nil end,
@@ -597,6 +608,23 @@ assert(character.humanoid.Health > 0 and character.feet.Y > -0.1 and clock < 12,
 part(Workspace, "Roof", Vector3.new(0, 13.5, 0), Vector3.new(6, 1, 6))
 says(go({ "Roof" }), "studs short: no way on", "platform out of reach overhead")
 arrives(go({ "Roof" }, { near = 12 }), 1, "platform overhead within --near")
+for _, steps in { 1, 4, 8, 12, 20 } do
+	for _, x in { 0, 3.4 } do
+		scene()
+		world.stepsPerPicture = steps
+		part(Workspace, "Start", Vector3.new(0, -0.5, 0), Vector3.new(12, 1, 12))
+		part(Workspace, "Far", Vector3.new(x, -0.5, -26), Vector3.new(12, 1, 12))
+		says(go({ "Far" }), "on Workspace.Start", `gap of 14 studs with {steps} steps a picture`)
+		assert(character.feet.Y > -0.1, "stays on the edge")
+	end
+	scene()
+	world.stepsPerPicture = steps
+	part(Workspace, "Start", Vector3.new(0, -0.5, 0), Vector3.new(4, 1, 4))
+	part(Workspace, "Beam", Vector3.new(0, -0.5, -12), Vector3.new(3, 1, 20))
+	part(Workspace, "Side", Vector3.new(9, -0.5, -20.5), Vector3.new(15, 1, 3))
+	part(Workspace, "Back", Vector3.new(15, -0.5, -9), Vector3.new(3, 1, 20))
+	arrives(go({ "Back" }), 1, `corners of a narrow way with {steps} steps a picture`)
+end
 
 scene()
 part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(36, 1, 56))

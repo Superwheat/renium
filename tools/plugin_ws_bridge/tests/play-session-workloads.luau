@@ -229,6 +229,7 @@ do
 	local over = edit.play({})
 	assert(not over.running and not over.starting, "a multiplayer test that ends by itself leaves nothing running")
 	assert(over.endedLaunchNonce == "windows", "its closing windows are told apart from a running test")
+	assert(over.lastTest.mode == "multi" and over.lastTest.players == 2, "and what it was is known while its windows go on")
 end
 
 do
