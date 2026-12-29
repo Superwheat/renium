@@ -167,6 +167,7 @@ acquire_lifecycle_lock() {
   lifecycle_lock="$lifecycle_lock_root/lifecycle.lock"
   lifecycle_cleanup="$lifecycle_lock_root/lifecycle.lock.cleanup"
   lifecycle_deadline=$(( $(date +%s) + 1 ))
+  lifecycle_others_end=$(( $(date +%s) + 120 ))
   lifecycle_start="$(process_start_identity "$$")"
   [ -n "$lifecycle_start" ] || {
     printf '%s\n' "Could not read this process's start identity." >&2
@@ -231,6 +232,11 @@ acquire_lifecycle_lock() {
     if [ -n "$holder_pid" ] && kill -0 "$holder_pid" >/dev/null 2>&1; then
       current_start="$(process_start_identity "$holder_pid")"
       if [ -z "$holder_start" ] || [ "$current_start" = "$holder_start" ]; then
+        if [ "$(date +%s)" -lt "$lifecycle_others_end" ]; then
+          sleep 0.05
+          lifecycle_deadline=$(( $(date +%s) + 1 ))
+          continue
+        fi
         rm -f "$lifecycle_temporary"
         printf '%s\n' "Another Renium install, update, or uninstall is running." >&2
         return 1

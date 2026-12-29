@@ -212,6 +212,7 @@ function Enter-ReniumLifecycleLock {
     $path = Join-Path $root "lifecycle.lock"
     $cleanupPath = Join-Path $root "lifecycle.lock.cleanup"
     $deadline = [DateTime]::UtcNow.AddSeconds(1)
+    $othersEnd = [DateTime]::UtcNow.AddSeconds(120)
     $startIdentity = Get-ProcessStartIdentity -ProcessId $PID
     if ([string]::IsNullOrWhiteSpace($startIdentity)) {
         throw "Could not read this process's start identity."
@@ -294,6 +295,11 @@ function Enter-ReniumLifecycleLock {
             $currentStart = Get-ProcessStartIdentity -ProcessId $holderPid
             if ($null -ne $currentStart -and
                 ($null -eq $holderStart -or $currentStart -eq $holderStart)) {
+                if ([DateTime]::UtcNow -lt $othersEnd) {
+                    Start-Sleep -Milliseconds 50
+                    $deadline = [DateTime]::UtcNow.AddSeconds(1)
+                    continue
+                }
                 Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
                 throw "Another Renium install, update, or uninstall is running."
             }
@@ -384,7 +390,8 @@ function Repair-ReniumCoreInstall {
     if (Test-Path -LiteralPath $installRoot -PathType Container) {
         foreach ($entry in $reserved) {
             if (Test-Path -LiteralPath $entry.FullName) {
-                Remove-Item -LiteralPath $entry.FullName -Recurse -Force
+                # A program in it that still runs keeps it until a later install.
+                Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
     }

@@ -6,8 +6,12 @@
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
 
+- **Go on working right after an update.** `rbx upd apply` ends once the new version is in place, on Windows too, where it used to finish in the background while every command failed with "Another Renium install, update, or uninstall is running". Renium keeps working while the new version is downloaded and prepared, stops for a few moves of files, and updates the editors after that. A command given in between waits and goes on by itself, and so do the installers and a second update.
+- **An editor that refuses its extension no longer takes the whole update back.** The new version stays, and the reply names the editor and the command that tries it again.
+
 ### Bug fixes
 
+- **Updating on Windows while a program of an earlier version still runs.** An agent's Renium that has been open since before the last update no longer makes the next one fail, and what it held on to is removed once it has ended.
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 
 ## 0.7.9 - 2026-12-29

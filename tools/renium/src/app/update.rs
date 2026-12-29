@@ -1546,11 +1546,13 @@ fn apply_update(manifest: SignedUpdateManifest, args: &UpdateApplyArgs) -> Resul
     )?;
     let mut swap = prepare_swap(&plan)?;
     let owned_by_extension = cli_is_extension_owned(&plan.target);
-    let mut told = if owned_by_extension {
-        install_extensions(&plan)
-    } else {
-        ExtensionsInstalled::default()
-    };
+    let mut told = ExtensionsInstalled::default();
+    if owned_by_extension {
+        told = install_extensions(&plan);
+        if !told.failed.is_empty() {
+            bail!(told.failed.join("; "));
+        }
+    }
     let studio_preparation = if *unattended {
         prepare_connected_studios_for_update(auto::NO_STUDIO)?
     } else if update_plugin {
