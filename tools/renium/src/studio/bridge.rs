@@ -3639,22 +3639,28 @@ impl BridgeServer {
         target: BridgeTarget,
         player: Option<&str>,
     ) -> Result<u32> {
-        let runtime_pin = self.runtime_pin_for_selector(target, player)?;
-        for channel in &self.channels {
-            let guard = match channel.sockets.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            };
-            if let Some(role) = self.select_role(&guard, target, Some(&runtime_pin))
-                && let Some(socket) = guard.get(&role)
-            {
-                return socket
-                    .studio_pid
-                    .map_or_else(|| Self::studio_pid_for_peer(&socket.peer, socket.port), Ok);
-            }
-        }
-        bail!(self.not_connected(target, player))
+        let pin = self.runtime_pin_for_selector(target, player)?;
+        let connection = (self.channels.iter())
+            .find_map(|channel| self.pinned_connection(channel, target, &pin))
+            .with_context(|| self.not_connected(target, player))?;
+        (connection.studio_pid).map_or_else(
+            || Self::studio_pid_for_peer(&connection.peer, connection.port),
+            Ok,
+        )
+    }
+
+    /// The connection of the runtime `pin` names on `channel`. A held registry
+    /// is waited for, as its updates are short: skipping it would invent a
+    /// disconnection.
+    fn pinned_connection(
+        &self,
+        channel: &BridgeChannel,
+        target: BridgeTarget,
+        pin: &RuntimePin,
+    ) -> Option<BridgeConnection> {
+        let sockets = channel.sockets.lock_recover();
+        let role = self.select_role(&sockets, target, Some(pin))?;
+        sockets.get(&role).cloned()
     }
 
     /// Why no connection answers for `target`.
@@ -3719,15 +3725,9 @@ impl BridgeServer {
         runtime_pin: &RuntimePin,
     ) -> Result<Arc<BridgeInfoPayload>> {
         for channel in &self.channels {
-            // Registry updates are short metadata operations. Skipping a held
-            // registry invents a disconnection during ordinary lifecycle polling.
-            // Release it before probing I/O; a busy command still counts as alive.
-            let connection = {
-                let guard = channel.sockets.lock_recover();
-                self.select_role(&guard, target, Some(runtime_pin))
-                    .and_then(|role| guard.get(&role).cloned())
-            };
-            if let Some(socket) = connection
+            // The registry is free again before the probe of its I/O; a busy
+            // command still counts as alive.
+            if let Some(socket) = self.pinned_connection(channel, target, runtime_pin)
                 && self.runtime_is_routable(&socket.bridge_info)
                 && socket.is_open()
             {
@@ -3749,11 +3749,7 @@ impl BridgeServer {
             return;
         };
         for channel in &self.channels {
-            let mut guard = match channel.sockets.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            };
+            let mut guard = channel.sockets.lock_recover();
             for (role_key, socket) in guard.iter_mut() {
                 if self.socket_matches_selector(role_key, socket, target)
                     && Self::socket_matches_runtime_pin(socket, &runtime_pin)
@@ -3773,11 +3769,7 @@ impl BridgeServer {
         self.channels
             .iter()
             .filter_map(|channel| {
-                let guard = match channel.sockets.try_lock() {
-                    Ok(guard) => guard,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => return None,
-                };
+                let guard = channel.sockets.lock_recover();
                 if self.select_role(&guard, target, None).is_some() {
                     None
                 } else {
@@ -4315,11 +4307,7 @@ impl BridgeServer {
     pub(crate) fn max_runtime_channel_coverage(&self, target: BridgeTarget) -> usize {
         let mut ports_by_runtime: HashMap<String, HashSet<u16>> = HashMap::new();
         for channel in &self.channels {
-            let guard = match channel.sockets.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => continue,
-            };
+            let guard = channel.sockets.lock_recover();
             for (role_key, socket) in guard.iter() {
                 if !self.socket_matches_selector(role_key, socket, target) {
                     continue;
@@ -4350,14 +4338,7 @@ impl BridgeServer {
         };
         self.channels
             .iter()
-            .filter(|channel| {
-                let guard = match channel.sockets.try_lock() {
-                    Ok(guard) => guard,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => return false,
-                };
-                self.select_role(&guard, target, Some(&pin)).is_some()
-            })
+            .filter(|channel| self.pinned_connection(channel, target, &pin).is_some())
             .count()
     }
 

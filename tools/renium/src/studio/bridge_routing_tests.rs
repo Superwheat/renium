@@ -647,6 +647,22 @@ fn the_look_whether_a_pushed_studio_is_still_there_does_not_wake_it() {
 }
 
 #[test]
+fn a_studio_is_found_while_its_connections_are_held() {
+    let bridge = fixture();
+    let _studio = connect(&bridge, 0, edit_info("own", 1));
+    bridge.pin_runtime(BridgeTarget::Edit, "own");
+    let held = [0, 1].map(|channel| bridge.channels[channel].sockets.lock().unwrap());
+    thread::scope(|scope| {
+        let pid = scope.spawn(|| bridge.studio_pid_for_selector(BridgeTarget::Edit, None));
+        let channels = scope.spawn(|| bridge.channel_count_for_target(BridgeTarget::Edit));
+        thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert_eq!(pid.join().unwrap().unwrap(), std::process::id());
+        assert_eq!(channels.join().unwrap(), 1);
+    });
+}
+
+#[test]
 fn a_client_keeps_its_number_when_another_one_leaves() {
     let bridge = fixture();
     assert_eq!(
