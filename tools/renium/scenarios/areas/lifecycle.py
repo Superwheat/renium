@@ -222,24 +222,23 @@ def second_so_reuses_the_studio(ctx: Context):
 
 
 def busy_answer_within_five_seconds(ctx: Context):
-    """LIFE-002 (0.5.7): a Luau call queued behind a long Edit operation answers busy after 5 s."""
+    """LIFE-002 (0.5.7): a Luau call queued behind a long Edit operation waits for it and answers."""
     ctx.open_studio()
     env = dict(os.environ, RENIUM_PLACE=str(ctx.root / ctx.place))
     long_call = subprocess.Popen([RBX, "l", "task.wait(12) return 1", "-t", "20"], cwd=ctx.root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(1.0)
         started = time.monotonic()
-        second = ctx.rbx("l", "return 2", ok=False, timeout=60)
+        second = ctx.rbx("l", "return 2", timeout=60)
         waited = time.monotonic() - started
-        ctx.expect_in("Studio is busy", second.error, "busy answer")
-        ctx.expect(4.0 <= waited <= 9.0, f"busy answer took {waited:.1f}s")
+        ctx.expect(second.get("results") == [2] and waited <= 20.0, f"answer after {waited:.1f}s: {second.json}")
     finally:
         long_call.wait(timeout=30)
 
 
 def another_studios_request_is_not_held_up(ctx: Context):
     """LIFE-080: a long Luau call in one Studio holds only that Studio's gate: `rbx l` on a sibling Studio answers
-    within 2 s while it runs, and a second call on the held Studio still answers busy."""
+    within 2 s while it runs, and a second call on the held Studio waits for it."""
     ctx.open_studio()
     other, file, env = _open_sibling(ctx, "b", "B.rbxl")
     try:
@@ -251,8 +250,8 @@ def another_studios_request_is_not_held_up(ctx: Context):
             waited = time.monotonic() - started
             ctx.expect((sibling.get("results") or [None])[0] == 2, f"sibling answer: {sibling.json}")
             ctx.expect(waited <= 2.0, f"the sibling's `rbx l` answered after {waited:.1f}s while the long call ran")
-            held = ctx.rbx("l", "return 3", ok=False, timeout=60)
-            ctx.expect_in("Studio is busy", held.error, "busy answer on the held Studio")
+            held = ctx.rbx("l", "return 3", timeout=60)
+            ctx.expect(held.get("results") == [3], f"answer of the held Studio: {held.json}")
         finally:
             long_call.wait(timeout=30)
     finally:
@@ -1134,13 +1133,13 @@ def report_without_project_or_studio(ctx: Context):
 
 
 def docs_topics(ctx: Context):
-    """LIFE-058: docs prints the README, a guide, a README section and Roblox's documentation, and names the guides for an unknown topic."""
+    """LIFE-058: docs prints the list of guides, a guide, a README section and Roblox's documentation, and names the guides for an unknown topic."""
     readme = ctx.rbx("docs", timeout=60)
-    ctx.expect(str(readme.get("text", "")).startswith("# Renium CLI") and "topic" in readme.json, f"docs: {str(readme.json)[:100]}")
+    ctx.expect(str(readme.get("text", "")).startswith("## Guides"), f"docs: {str(readme.json)[:100]}")
     guide = ctx.rbx("docs", "sync", timeout=60)
     ctx.expect(str(guide.get("text", "")).startswith("# Sync") and guide.get("topic") == "sync", f"docs sync: {str(guide.json)[:100]}")
     section = ctx.rbx("docs", "Live Sync", timeout=60)
-    ctx.expect(str(section.get("text", "")).startswith("## Live Sync"), f"docs 'Live Sync': {str(section.json)[:100]}")
+    ctx.expect("\n## Live Sync" in str(section.get("text", "")), f"docs 'Live Sync': {str(section.json)[:100]}")
     unknown = ctx.rbx("docs", "nosuch", ok=False, timeout=120)
     ctx.expect_in("No documentation topic matches 'nosuch'", unknown.error, "unknown topic")
     ctx.expect_in(". Guides: ", unknown.error, "unknown topic lists guides")
