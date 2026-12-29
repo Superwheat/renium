@@ -100,6 +100,7 @@ pub(crate) fn is_transient_bridge_error(err: &anyhow::Error) -> bool {
         .join(": ");
     [
         crate::studio::bridge::BUSY,
+        crate::studio::bridge::NOT_YET,
         "Bridge call failed",
         "Bridge send failed",
         "Bridge read failed",
