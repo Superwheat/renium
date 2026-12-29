@@ -2747,9 +2747,23 @@ impl FileValues {
 fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
     let text =
         fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
-    parse_jsonc_value(&text)
+    let mut metadata: MetadataSidecar = parse_jsonc_value(&text)
         .and_then(|value| Ok(serde_json::from_value(value)?))
-        .with_context(|| format!("Invalid metadata sidecar {}", source.display()))
+        .with_context(|| format!("Invalid metadata sidecar {}", source.display()))?;
+    take_attributes_among(&mut metadata.properties, &mut metadata.attributes);
+    Ok(metadata)
+}
+
+/// Rojo takes the attributes of an instance also as its property `Attributes`.
+fn take_attributes_among(properties: &mut Map<String, Value>, attributes: &mut Map<String, Value>) {
+    if !properties.get("Attributes").is_some_and(Value::is_object) {
+        return;
+    }
+    if let Some(Value::Object(given)) = properties.remove("Attributes") {
+        for (name, value) in given {
+            attributes.entry(name).or_insert(value);
+        }
+    }
 }
 
 pub fn run_fmt_project(args: FmtProjectArgs, global_project: Option<&Path>) -> Result<()> {

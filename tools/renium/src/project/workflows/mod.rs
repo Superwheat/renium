@@ -490,21 +490,9 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
             args.with.push(InitFeature::Git);
         }
     }
-    let rojo_project = match (config::renium_project_file(&root)?, &args.rojo) {
-        (Some(project), Some(file)) => bail!(
-            "{} is there already; \"rojoProject\": \"{}\" in it, in place of its tree, has it go by that file",
-            project.display(),
-            file.file_name().unwrap_or_default().to_string_lossy()
-        ),
-        (Some(_), None) => None,
-        (None, Some(file)) => Some(config::rojo_project_named(&root, file)?),
-        (None, None) => config::rojo_project_in(&root)?,
-    };
-    // roblox-ts compiles for the Rojo project beside it, and not without one.
-    let starts_roblox_ts = args.with.contains(&InitFeature::RobloxTs)
-        && rojo_project.is_none()
-        && config::renium_project_file(&root)?.is_none();
-    let written_project = starts_roblox_ts.then(|| root.join("default.project.json"));
+    let rojo_project = rojo_project_to_go_by(&root, args.rojo.as_deref())?;
+    let written_project = new_roblox_ts_project(&args, &root, rojo_project.as_deref())?;
+    let starts_roblox_ts = written_project.is_some();
     let guided =
         root.join(PROJECT_INSTRUCTIONS_FILE).is_file() || args.guides.adds(an_agent_is_here());
     let source_root = match &rojo_project {
@@ -525,9 +513,6 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
         &args,
         rojo_project.as_deref().or(written_project.as_deref()),
     )?;
-    if let Some(project) = written_project {
-        files.extend(roblox_ts_files(&root, project)?);
-    }
     if !guided {
         leave_guides_out(&mut files, &root);
     }
@@ -672,11 +657,10 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
             let _ = fs::remove_dir_all(root.join("node_modules"));
         }
         for (path, original) in package_locks {
-            if let Some(original) = original {
-                let _ = atomic_write_file(&path, &original);
-            } else {
-                let _ = fs::remove_file(path);
-            }
+            let _ = match original {
+                Some(original) => atomic_write_file(&path, &original),
+                None => fs::remove_file(path).map_err(Into::into),
+            };
         }
         for path in created_files.into_iter().rev() {
             let _ = fs::remove_file(path);
@@ -694,67 +678,14 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
         git_filter::show_stores(&root);
     }
     if starts_roblox_ts {
-        // Where it fails, the check of the project below names the way on.
-        let compiled =
-            config::load_project(Some(&root), None).and_then(|loaded| compile_roblox_ts(&loaded));
-        if let Err(error) = compiled {
-            crate::log_global(2, format_args!("{error:#}"));
-        }
+        compile_first(&root);
     }
     if baseplate {
         plan.create.push("instances/".to_string());
-        // A store that is missing would be pulled from the place open in Studio.
-        let resolve = |service: &str| {
-            let (store, service) = crate::bytecode::resolve_bytecode_settings_file(
-                None,
-                Some(service),
-                None,
-                &root,
-                &source_root,
-            )?;
-            if !store.exists() {
-                crate::bytecode::make_store(&store, &service)?;
-            }
-            Ok((store, service))
-        };
-        // The stores stand first: what is missing in them would be pulled from
-        // the Studio that happens to be open, which shows another place.
-        for service in [
-            "Workspace",
-            "Lighting",
-            "SoundService",
-            "StarterPlayer",
-            "TextChatService",
-        ] {
-            crate::bytecode::make_store(&resolve(service)?.0, service)?;
-        }
-        let ops = parse_batch_ops(include_str!("new_place.json"))?;
-        let mapped = crate::bytecode::target::MappedStores::default();
-        apply_store_batch(
-            ops,
-            &resolve,
-            crate::bytecode::ScriptFiles::TakenIn,
-            &mapped,
-            false,
-            false,
-        )?;
+        store_baseplate(&root, &source_root)?;
     }
     if !holds_places {
-        let maps =
-            plan.rojo_project.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);
-        let loaded = config::load_project(Some(&root), None).and_then(|mut loaded| {
-            if maps {
-                plan.mapped = config::map_sources(&mut loaded)?;
-            }
-            config::stage_to_read(&loaded, None).map(|stage| (loaded, stage))
-        });
-        plan.warning = match loaded {
-            Ok((loaded, stage)) => match config::unbuilt_sources_note(&loaded, &stage)? {
-                None => files_to_import(&loaded)?,
-                note => note,
-            },
-            Err(error) => Some(format!("The project does not build yet: {error:#}")),
-        };
+        look_at_new_project(&root, &mut plan)?;
     }
     crate::emit_global_output(
         &serde_json::to_value(&plan)?,
@@ -2697,8 +2628,107 @@ fn init_files(
             root.join("tsconfig.json"),
             (serde_json::to_string_pretty(&tsconfig)? + "\n").into_bytes(),
         ));
+        if let Some(project) = rojo_project.filter(|project| !project.exists()) {
+            files.extend(roblox_ts_files(root, project.to_path_buf())?);
+        }
     }
     Ok(files)
+}
+
+/// Tells what the new project maps, and what is wrong with it.
+fn look_at_new_project(root: &Path, plan: &mut InitPlan) -> Result<()> {
+    let maps = plan.rojo_project.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);
+    let loaded = config::load_project(Some(root), None).and_then(|mut loaded| {
+        if maps {
+            plan.mapped = config::map_sources(&mut loaded)?;
+        }
+        config::stage_to_read(&loaded, None).map(|stage| (loaded, stage))
+    });
+    plan.warning = match loaded {
+        Ok((loaded, stage)) => match config::unbuilt_sources_note(&loaded, &stage)? {
+            None => files_to_import(&loaded)?,
+            note => note,
+        },
+        Err(error) => Some(format!("The project does not build yet: {error:#}")),
+    };
+    Ok(())
+}
+
+/// The Rojo project a new Renium project goes by: the one named, or else what
+/// is in the folder.
+fn rojo_project_to_go_by(root: &Path, named: Option<&Path>) -> Result<Option<PathBuf>> {
+    match (config::renium_project_file(root)?, named) {
+        (Some(project), Some(file)) => bail!(
+            "{} is there already; \"rojoProject\": \"{}\" in it, in place of its tree, has it go by that file",
+            project.display(),
+            file.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        (Some(_), None) => Ok(None),
+        (None, Some(file)) => config::rojo_project_named(root, file).map(Some),
+        (None, None) => config::rojo_project_in(root),
+    }
+}
+
+/// roblox-ts compiles for the Rojo project beside it, and not without one.
+/// The file of the one that a folder without a project gets for it.
+fn new_roblox_ts_project(
+    args: &InitArgs,
+    root: &Path,
+    rojo_project: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let starts = args.with.contains(&InitFeature::RobloxTs)
+        && rojo_project.is_none()
+        && config::renium_project_file(root)?.is_none();
+    Ok(starts.then(|| root.join("default.project.json")))
+}
+
+/// The place Studio's Baseplate template makes, in the stores of a new project.
+fn store_baseplate(root: &Path, source_root: &Path) -> Result<()> {
+    // A store that is missing would be pulled from the place open in Studio.
+    let resolve = |service: &str| {
+        let (store, service) = crate::bytecode::resolve_bytecode_settings_file(
+            None,
+            Some(service),
+            None,
+            root,
+            source_root,
+        )?;
+        if !store.exists() {
+            crate::bytecode::make_store(&store, &service)?;
+        }
+        Ok((store, service))
+    };
+    // The stores stand first: what is missing in them would be pulled from
+    // the Studio that happens to be open, which shows another place.
+    for service in [
+        "Workspace",
+        "Lighting",
+        "SoundService",
+        "StarterPlayer",
+        "TextChatService",
+    ] {
+        crate::bytecode::make_store(&resolve(service)?.0, service)?;
+    }
+    let ops = parse_batch_ops(include_str!("new_place.json"))?;
+    let mapped = crate::bytecode::target::MappedStores::default();
+    apply_store_batch(
+        ops,
+        &resolve,
+        crate::bytecode::ScriptFiles::TakenIn,
+        &mapped,
+        false,
+        false,
+    )?;
+    Ok(())
+}
+
+/// Where it fails, the check of the new project names the way on.
+fn compile_first(root: &Path) {
+    let compiled =
+        config::load_project(Some(root), None).and_then(|loaded| compile_roblox_ts(&loaded));
+    if let Err(error) = compiled {
+        crate::log_global(2, format_args!("{error:#}"));
+    }
 }
 
 /// The project of a new roblox-ts game, and a first script on each side where

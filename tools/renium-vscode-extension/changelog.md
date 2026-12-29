@@ -25,6 +25,7 @@
 
 - **Whole Wally packages.** `rbx wally` took only the scripts of a package. JSON and text modules, models, sounds, interfaces and the properties beside them were left out without a word, and a package that needs them failed in the game. Everything now arrives as Rojo builds it. Run `rbx wally` once to add what is missing.
 - **One Wally package no longer stops all others.** Packages whose project file names a model, a license or tags, ended the import with an error.
+- **Attributes in the way Satchel gives them.** A `meta.json` or `model.json` that sets `Attributes` among its `properties`, as some Wally packages do, ended every build and push with an error. It is now read as in Rojo.
 - **Copied `.model.json` files.** Two files that give the same `id`, as a copy of one does, ended every build and push with an error. Both are now taken, as in Rojo.
 - **Several `rbx wally` at once.** Wally fails while another install uses its package index. Renium now waits for it.
 - **React in roblox-ts projects.** With npm and yarn, `rbx build` left out `ReactLua`, on which `@rbxts/react` stands, because its project file names a model.

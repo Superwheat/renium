@@ -1262,6 +1262,50 @@ fn a_place_comes_back_into_folders_that_a_rojo_project_maps() {
     );
 }
 
+/// Rojo takes attributes as the property `Attributes` too.
+#[test]
+fn attributes_given_as_a_property_are_read_and_written() {
+    let fx = empty_folder("rojo-attributes");
+    let meta = |speed: u8| {
+        format!(
+            r#"{{"properties": {{"Name": "Other", "Attributes": {{"Speed": {{"Float64": {speed}}}, "Kind": "a"}}}}}}"#
+        )
+    };
+    let tree = r#"{"name": "a", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Shared": {"$path": "src"}}}}"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", tree),
+            ("src/Lib.luau", "return 1\n"),
+            ("src/init.meta.json", &meta(5)),
+            (
+                "src/game/default.project.json",
+                r#"{"name": "game", "tree": {"$className": "DataModel", "Lighting": {"$properties": {"Technology": "Voxel"}},
+                    "ServerStorage": {"$className": "ServerStorage", "Lib": {"$className": "Folder"}}}}"#,
+            ),
+        ],
+    );
+    let (root, place) = (fx.path(""), fx.path("a.rbxl"));
+    let build = || fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let take = || {
+        fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+            .ok();
+        fs::read_to_string(fx.path("src/init.meta.json")).unwrap()
+    };
+    build();
+    assert_eq!(take(), meta(5));
+    write_files(&fx, &[("src/init.meta.json", &meta(7))]);
+    build();
+    write_files(&fx, &[("src/init.meta.json", &meta(5))]);
+    let taken: Value = serde_json::from_str(&take()).unwrap();
+    assert_eq!(taken["properties"], json!({"Name": "Other"}), "{taken}");
+    assert_eq!(taken["attributes"]["Kind"], json!("a"), "{taken}");
+    assert!(
+        taken["attributes"]["Speed"].to_string().contains('7'),
+        "{taken}"
+    );
+}
+
 /// Copies of one file give the same id, and Rojo takes both.
 const SAME_IDS: &str = r#"{"className": "Folder", "children": [
   {"name": "Twin", "className": "Part", "id": "twin"},

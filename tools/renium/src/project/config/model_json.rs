@@ -16,7 +16,7 @@ use super::projection::{
     projection_settings_id, set_stage_properties, take_service_document,
 };
 use super::projection_references::given_again;
-use super::{keep_stage_document, parse_jsonc_value};
+use super::{keep_stage_document, parse_jsonc_value, take_attributes_among};
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
     let mut ids = Vec::with_capacity(instances.len());
@@ -261,11 +261,20 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
 /// Two files can give the same id, as copies of one do. The later one gets
 /// another here.
 fn tell_apart_from(document: &SettingsBytecode, target: usize, instances: &mut [Value]) {
-    let others = document.instances.iter().enumerate();
-    let mut taken = others
-        .filter(|(index, _)| *index != target)
-        .map(|(_, held)| held.settings_id.clone())
-        .collect::<HashSet<_>>();
+    let given = instances
+        .iter()
+        .filter_map(|instance| instance["id"].as_str());
+    let given = given.collect::<HashSet<_>>();
+    let others = || {
+        let others = document.instances.iter().enumerate();
+        others
+            .filter(|(index, _)| *index != target)
+            .map(|(_, held)| held.settings_id.as_str())
+    };
+    if !others().any(|id| given.contains(id)) {
+        return;
+    }
+    let mut taken = others().map(str::to_string).collect::<HashSet<_>>();
     let mut renamed = HashMap::new();
     for instance in instances {
         if let Some(parent) = instance["parentId"].as_str().and_then(|id| renamed.get(id)) {
@@ -326,18 +335,19 @@ fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Resu
                 })?,
             None => "Folder",
         };
-        let properties = match field(object, "properties", "Properties", path)? {
+        let mut properties = match field(object, "properties", "Properties", path)? {
             Some(value) => value.as_object().cloned().with_context(|| {
                 format!("Model JSON instance '{path}' properties must be an object")
             })?,
             None => Map::new(),
         };
-        let attributes = match field(object, "attributes", "Attributes", path)? {
+        let mut attributes = match field(object, "attributes", "Attributes", path)? {
             Some(value) => value.as_object().cloned().with_context(|| {
                 format!("Model JSON instance '{path}' attributes must be an object")
             })?,
             None => Map::new(),
         };
+        take_attributes_among(&mut properties, &mut attributes);
         let tags = match field(object, "tags", "Tags", path)? {
             Some(value) => value
                 .as_array()

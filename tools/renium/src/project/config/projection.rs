@@ -22,6 +22,7 @@ use crate::editor::paths::{build_editor_source_paths_by_index, infer_source_scri
 use crate::editor::sync::is_lua_source_class;
 use crate::project::sourcemap::path_to_sourcemap_relative;
 use crate::rbx::encode::{normalize_project_typed_value, saved_property};
+use crate::rbx::model::is_service_class;
 use crate::roblox::services::container_class;
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, is_reference_object, reindex_reference_indices,
@@ -2748,6 +2749,14 @@ fn stage_nested_project_at_target(
         for (name, node) in &nested.project.tree {
             let mut child_target = target.to_vec();
             child_target.push(name.clone());
+            if flattened && is_service_class(name) {
+                // A game inside a package: its services are folders here.
+                let mut folder = node.clone();
+                folder.class_name = None;
+                folder.properties.clear();
+                stage_tree_node(nested, stage, &child_target, &folder)?;
+                continue;
+            }
             stage_tree_node(nested, stage, &child_target, node)?;
         }
         for mount in &nested.project.mounts {
@@ -4474,6 +4483,10 @@ pub(super) fn normalize_property_map(
         rbx_reflection_database::get().context("Roblox reflection database is unavailable")?;
     let mut normalized = Map::new();
     for (name, value) in values {
+        // An instance goes by its file or key, as in what Rojo builds.
+        if class_name.is_some() && name == "Name" {
+            continue;
+        }
         if class_name.is_some()
             && name == "Disabled"
             && let Some(disabled) = value.as_bool()

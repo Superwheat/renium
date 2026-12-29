@@ -783,17 +783,25 @@ impl std::fmt::Display for WallyMissing {
 impl std::error::Error for WallyMissing {}
 
 fn run_wally_install(
-    skip_install: bool,
+    args: &SyncWallyPackagesArgs,
     all_realms_fresh: bool,
-    wally_path: &str,
     project_root: &Path,
 ) -> Result<Value> {
-    if skip_install {
+    let wally_path = &args.wally_path;
+    if args.skip_install {
         return Ok(json!({
             "skipped": true,
             "command": wally_path,
             "args": ["install"],
         }));
+    }
+    if let Some(names) = &args.update {
+        let held = unlock_versions(project_root, names)?;
+        let installed = install_packages(wally_path, project_root);
+        if let (Err(_), Some(versions)) = (&installed, held) {
+            atomic_write_file(&project_root.join("wally.lock"), &versions)?;
+        }
+        return installed;
     }
     if all_realms_fresh {
         return Ok(json!({
@@ -1151,30 +1159,16 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
                 .get(&mapped_realm_lock_key(realm))
                 .is_some_and(|entry| entry.resolved_ref.as_deref() == Some(hash))
     };
-    let mut packages = PackageChanges::default();
-    for realm in &mapped {
-        packages
-            .before
-            .extend(packages_on_disk(&realm.packages_dir));
-    }
-    let unlocked = match &args.update {
-        Some(names) => unlock_versions(&project_root, names)?,
-        None => None,
+    let on_disk = |realm: &WallyRealm| packages_on_disk(&realm.packages_dir);
+    let mut packages = PackageChanges {
+        before: mapped.iter().flat_map(on_disk).collect(),
+        now: BTreeSet::new(),
     };
-    let installed = run_wally_install(
-        args.skip_install,
-        args.update.is_none()
-            && all_realms_fresh
-            && mapped
-                .iter()
-                .all(|realm| mapped_is_fresh(realm, &initial_lock_hash)),
-        &args.wally_path,
-        &project_root,
-    );
-    if let (Err(_), Some(versions)) = (&installed, unlocked) {
-        atomic_write_file(&project_root.join("wally.lock"), &versions)?;
-    }
-    let wally_result = installed?;
+    let all_fresh = all_realms_fresh
+        && mapped
+            .iter()
+            .all(|realm| mapped_is_fresh(realm, &initial_lock_hash));
+    let wally_result = run_wally_install(&args, all_fresh, &project_root)?;
 
     let lock_hash = wally_inputs_hash(&project_root, &manifest)?;
     let mut lock = read_link_lock(&project_root)?;
@@ -1192,7 +1186,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     let mut warning = None;
 
     for realm in &mapped {
-        packages.now.extend(packages_on_disk(&realm.packages_dir));
+        packages.now.extend(on_disk(realm));
         let fresh = mapped_is_fresh(realm, &lock_hash);
         if fresh {
             skipped += 1;
@@ -1486,7 +1480,7 @@ mod tests {
             .attributes
             .insert("Authored".into(), json!(false));
         assert!(!is_fresh(&document, &realm));
-        let install = run_wally_install(false, false, "no-such-wally", &root);
+        let install = install_packages("no-such-wally", &root);
         assert!(install.unwrap_err().is::<WallyMissing>());
 
         let package = realm.packages_dir.join("_Index/a_lib@1.0.0/lib");
