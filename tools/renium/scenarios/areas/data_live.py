@@ -229,9 +229,9 @@ def del_then_pull(ctx: Context):
 def del_refuses_a_service_root(ctx: Context):
     """DATA-013: del refuses to delete a service root, by name or by an empty path."""
     ctx.open_studio()
-    for path in ('["Workspace"]', "[]"):
+    for path, reason in (('["Workspace"]', "Refusing to delete a service root"), ("[]", "Say which instance")):
         refused = ctx.rbx("del", "-s", "Workspace", "-p", path, ok=False, timeout=60)
-        ctx.expect_in("Refusing to delete a service root", refused.error, f"del -p {path}")
+        ctx.expect_in(reason, refused.error, f"del -p {path}")
     ctx.expect(ctx.luau("return workspace:FindFirstChild('Props') ~= nil") is True, "Workspace untouched")
 
 
@@ -534,7 +534,7 @@ def bpack_on_current_stores(ctx: Context):
     """DATA-038: bpack on current stores changes nothing."""
     ctx.rbx("bpack", timeout=120)
     packed = ctx.rbx("bpack", timeout=120)
-    ctx.expect(packed.get("fileCount", 0) > 0 and packed.get("changedFiles") == 0 and packed.get("changedPaths") == [], f"bpack: {str(packed.json)[:300]}")
+    ctx.expect(packed.get("stores", 0) > 0 and packed.get("changed") == [] and packed.get("bytesAfter") == packed.get("bytesBefore"), f"bpack: {str(packed.json)[:300]}")
 
 
 def bpack_under_live_sync(ctx: Context):
@@ -800,10 +800,10 @@ def first_store_keeps_a_new_script(ctx: Context):
 
 
 def store_text_and_names_stay_contained(ctx: Context):
-    """DATA-055: a store's Name, ClassName and Parent are no stored properties; a control character in an
+    """DATA-055: a store's Name and Parent are no stored properties and its ClassName takes only a class Roblox has; a control character in an
     instance name is printed escaped by the store text view; a file in instances that is no instance name is no
     store; a name that would leave the service folder as a path stays inside it."""
-    for name, reason in (("Parent", "part of the instance record"), ("Name", "part of the instance record"), ("ClassName", "read-only")):
+    for name, reason in (("Parent", "part of the instance record"), ("Name", "part of the instance record"), ("ClassName", "Roblox has no class x")):
         refused = ctx.rbx("bs", "Workspace", "Props.Sign", "-p", name, "--scope", "property", "--str", "x", ok=False, timeout=60)
         ctx.expect_in(reason, refused.error, f"bs --scope property -p {name}")
     added = ctx.rbx("ba", "Workspace", "-n", "Esc\x1b]0;t\x07Name", "-c", "Folder", timeout=60)
