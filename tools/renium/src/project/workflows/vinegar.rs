@@ -675,6 +675,11 @@ pub(super) fn renium_prefix() -> Option<PathBuf> {
     Some(crate::studio::renium::data()?.join("prefix"))
 }
 
+/// The temporary folder of Renium Studio's Windows user.
+pub(crate) fn renium_temp() -> Option<PathBuf> {
+    Some(user_directory_in(&renium_prefix()?)?.with_file_name("Temp"))
+}
+
 /// Makes the folder for the plugin before Renium Studio has ever run.
 pub(crate) fn prepare_renium_prefix() -> Result<()> {
     let prefix = renium_prefix().context("HOME is not set")?;
