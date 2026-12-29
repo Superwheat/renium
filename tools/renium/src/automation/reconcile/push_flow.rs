@@ -2910,6 +2910,7 @@ fn push_compared_project(
         .as_ref()
         .map(|changes| (&source_paths[..], changes));
     *learned = super::open_place::learn_studio(context, bridge, (&studio, &project), compared)?;
+    learned.replaced = push_args.replace_studio;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);
