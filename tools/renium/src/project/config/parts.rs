@@ -46,7 +46,16 @@ pub(crate) fn services_given_values(loaded: &LoadedProject) -> Vec<String> {
 /// The project without the values its tree gives, where its services sync with
 /// these as parts of their own.
 pub(crate) fn without_values(loaded: &LoadedProject) -> Result<Option<Value>> {
-    fn leave_values(node: &mut Value) {
+    if !syncs_parts(loaded) {
+        return Ok(None);
+    }
+    let mut project = serde_json::to_value(&loaded.project)?;
+    leave_values(&mut project);
+    Ok(Some(project))
+}
+
+fn leave_values(project: &mut Value) {
+    fn leave(node: &mut Value) {
         let Some(node) = node.as_object_mut() else {
             return;
         };
@@ -54,15 +63,21 @@ pub(crate) fn without_values(loaded: &LoadedProject) -> Result<Option<Value>> {
             node.remove(name);
         }
         let below = node.iter_mut().filter(|(name, _)| !name.starts_with('$'));
-        below.for_each(|(_, node)| leave_values(node));
+        below.for_each(|(_, node)| leave(node));
     }
-    if !syncs_parts(loaded) {
-        return Ok(None);
-    }
-    let mut project = serde_json::to_value(&loaded.project)?;
     let tree = project.get_mut("tree").and_then(Value::as_object_mut);
-    (tree.into_iter().flat_map(Map::values_mut)).for_each(leave_values);
-    Ok(Some(project))
+    (tree.into_iter().flat_map(Map::values_mut)).for_each(leave);
+}
+
+/// What tells the project in the file `text` apart from another one: all it
+/// says but the values, which sync like the rest of the game.
+pub(crate) fn identity_of(text: Vec<u8>) -> Vec<u8> {
+    let project = std::str::from_utf8(&text).ok();
+    let Some(mut project) = project.and_then(|text| parse_jsonc_value(text).ok()) else {
+        return text;
+    };
+    leave_values(&mut project);
+    project.to_string().into_bytes()
 }
 
 /// The copies of the files that described instances at the last sync.
