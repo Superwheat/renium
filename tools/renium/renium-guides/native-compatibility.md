@@ -39,7 +39,7 @@ Studio is the Windows program there and runs in Wine, so the Windows Renium does
 
 ## What a Mac does not have
 
-The gamepad (a Studio without a window has it) and `layoutSaving`. In a Studio before 0.745 protected properties go through the plugin.
+`layoutSaving`. In a Studio before 0.745 protected properties go through the plugin.
 
 ## For maintainers of Renium
 

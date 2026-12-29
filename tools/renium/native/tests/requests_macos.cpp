@@ -84,6 +84,26 @@ static void publishAs(void* service, std::int64_t universe, std::int64_t place, 
         called += " " + std::to_string(given);
 }
 
+static void connect(void*, int device) { called = "connect " + std::to_string(device); }
+static void button(void*, int device, int code, int state)
+{
+    called = "button " + std::to_string(device) + " " + std::to_string(code) + " " + std::to_string(state);
+}
+static void axis(void*, int device, int code, float x, float y, float z)
+{
+    button(nullptr, device, code, 0);
+    called += " " + std::to_string(int(x * 8)) + " " + std::to_string(int(y * 8)) + " " + std::to_string(int(z * 8));
+}
+static void key(void*, bool down, int code, bool repeated, std::shared_ptr<int> window)
+{
+    called = "key " + std::to_string(down) + " " + std::to_string(code) + " " + std::to_string(repeated || window);
+}
+static void click(void*, int x, int y, int which, bool down, std::shared_ptr<int> window, int repeats)
+{
+    called = "click " + std::to_string(x) + " " + std::to_string(y) + " " + std::to_string(which) + " " + std::to_string(down) + " "
+        + std::to_string(repeats != 0 || window);
+}
+
 struct Packages
 {
     virtual ~Packages() = default;
@@ -189,6 +209,26 @@ int main()
     const auto published = request({at(descriptor), 123, 8, 11, descriptor[1], {1, 0, 0}, 0, 0, 0},
         std::string(reinterpret_cast<const char*>(&publish), sizeof(publish)), "");
     check(called == "7 1099511627776 2199023255552 0 1 456 0 0 0" && answer(published).empty(), "A place is published otherwise than asked");
+
+    const float axes[]{0.5f, -1, 0.25f};
+    const std::string at3(reinterpret_cast<const char*>(axes), sizeof(axes));
+    const struct { std::uint32_t mode; std::uint64_t function; std::uint32_t values[3]; std::string more; const char* does; } inputs[] = {
+        {6, at(connect), {12345, 0, 0}, "", "connect 12345"},
+        {7, at(connect), {12345, 0, 0}, "", "connect 12345"},
+        {8, at(button), {12345, 1002, 1}, "", "button 12345 1002 1"},
+        {9, at(axis), {12345, 1010, 0}, at3, "button 12345 1010 0 4 -8 2"},
+        {12, at(key), {1, 49, 0}, "", "key 1 49 0"},
+        {13, at(click), {600, static_cast<std::uint32_t>(-4), 3}, "", "click 600 -4 1 1 0"},
+    };
+    for (const auto& played : inputs)
+    {
+        std::uint64_t member[] = {123, played.function, 0};
+        const Input input{at(member), 123, 8, played.mode, played.function, {played.values[0], played.values[1], played.values[2]}, 0, 0, 0};
+        check(answer(request(input, played.more, "")).empty() && called == played.does, "An input is played otherwise than asked");
+        bool refused = false;
+        try { request(input, played.more + "x", ""); } catch (const std::exception&) { refused = true; }
+        check(refused, "An input of another size is played");
+    }
 
     for (const std::uint32_t mode : {14u, 15u})
         for (const bool succeeds : {true, false})
