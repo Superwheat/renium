@@ -411,6 +411,10 @@ pub(crate) fn execute_with_identity(
             "cloud",
         ));
     }
+    // A wrong address is told before a missing key.
+    for request in &batch.requests {
+        address(identity, request)?;
+    }
     // Only Open Cloud itself is asked with a credential, so the public addresses
     // of Roblox need none.
     let public = |request: &CloudRequest| split_host(request.path.trim()).0 != API_ROOT;
@@ -537,13 +541,12 @@ fn execute_request(
     ) {
         return Err(bad_request(format!("Unsupported method {method}")));
     }
-    let (host, path) = split_host(request.path.trim());
+    let (host, path) = address(identity, request)?;
     // Only Open Cloud itself is sent the credential.
     let auth = match host {
         API_ROOT => auth,
         _ => &CloudAuth::Anonymous,
     };
-    let path = expand_path(identity, path, &request.path_params).map_err(bad_request)?;
     let mut url = url::Url::parse(&format!("{host}{path}"))
         .map_err(|error| bad_request(format!("Invalid path: {error}")))?;
     {
@@ -1249,6 +1252,13 @@ fn split_host(address: &str) -> (&str, &str) {
         plain.then_some("https://".len() + name.len() + DOMAIN.len())
     });
     host.map_or((API_ROOT, address), |end| address.split_at(end))
+}
+
+/// The host that a request goes to and the path on it.
+fn address(identity: CloudIdentity, request: &CloudRequest) -> Result<(&str, String), Failure> {
+    let (host, path) = split_host(request.path.trim());
+    let path = expand_path(identity, path, &request.path_params).map_err(bad_request)?;
+    Ok((host, path))
 }
 
 fn expand_path(
