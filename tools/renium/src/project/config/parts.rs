@@ -17,7 +17,8 @@ use super::syncback::is_nested_project_path;
 use super::write_back::{short, spelled};
 use super::{
     LoadedProject, ProjectNode, absolute_path, convert_rojo_game, engine_container_class,
-    jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, try_load_project,
+    jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, schema_of,
+    try_load_project,
 };
 use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
 
@@ -153,6 +154,13 @@ impl ProjectParts {
     }
 }
 
+/// The bytes of the part of `service` where the project file at `path` holds
+/// `text`.
+pub(crate) fn part_of_text(path: &Path, text: &str, service: &str) -> Result<Vec<u8>> {
+    let project = schema_of(path, parse_jsonc_value(text)?, convert_rojo_game)?;
+    part_bytes(project.tree.get(service))
+}
+
 /// The last sync knows a part by its bytes, so a number is written one way,
 /// whichever side it is from.
 pub(super) fn part_bytes(node: Option<&ProjectNode>) -> Result<Vec<u8>> {
@@ -218,6 +226,26 @@ fn node_giving(node: Option<&Value>, part: Option<&Value>) -> Option<Value> {
         }
     }
     (!held.is_empty() || !gave).then_some(Value::Object(held))
+}
+
+/// Gives the nodes of `node` the classes that they had in `was` where they
+/// have none now and something is still mapped below them.
+fn keep_classes(was: &Value, node: &mut Value) {
+    let Some(node) = node.as_object_mut() else {
+        return;
+    };
+    let mut holds = false;
+    for (name, below) in node.iter_mut().filter(|(name, _)| !name.starts_with('$')) {
+        keep_classes(&was[name], below);
+        holds = true;
+    }
+    if holds
+        && !node.contains_key("$path")
+        && !node.contains_key("$className")
+        && let Some(class) = was.get("$className")
+    {
+        node.insert("$className".to_string(), class.clone());
+    }
 }
 
 /// Gives the values of `part`, which are in the form of the stores, as the
@@ -307,8 +335,47 @@ pub(super) fn tree_with_part(
     Ok(())
 }
 
-/// Brings the project files under `root` to `parts`, their layout and
-/// comments kept.
+/// What the project file at `path` with `text` holds once it gives `parts`,
+/// its layout and comments kept. With `keeps_classes`, a node keeps its class
+/// while something is mapped below it: Rojo takes none without one.
+pub(crate) fn text_with_parts(
+    path: &Path,
+    text: &str,
+    parts: &[(&str, Option<Value>)],
+    keeps_classes: bool,
+) -> Result<String> {
+    let mut project = parse_jsonc_value(text)?;
+    let of_rojo = project.get("schemaVersion").is_none();
+    let tree = (project.as_object_mut())
+        .with_context(|| format!("{} is no JSON object", path.display()))?
+        .entry("tree")
+        .or_insert_with(empty)
+        .as_object_mut()
+        .with_context(|| format!("The tree of {} is no JSON object", path.display()))?;
+    for (service, part) in parts {
+        let mut part = part.clone();
+        if let Some(part) = part.as_mut().filter(|_| of_rojo) {
+            written_for_rojo(tree.get(*service), part, service)?;
+        }
+        match node_giving(tree.get(*service), part.as_ref()) {
+            Some(mut node) if tree.contains_key(*service) || node != empty() => {
+                if let Some(was) = tree.get(*service).filter(|_| keeps_classes) {
+                    keep_classes(was, &mut node);
+                }
+                tree.insert((*service).to_string(), node);
+            }
+            _ => {
+                tree.remove(*service);
+            }
+        }
+    }
+    if tree.is_empty() && !text.contains("\"tree\"") {
+        return Ok(text.to_string());
+    }
+    jsonc_holding(text, &project)
+}
+
+/// Brings the project files under `root` to `parts`.
 pub(crate) fn write_project_parts<'a>(
     root: &Path,
     parts: impl IntoIterator<Item = (&'a Path, Option<&'a [u8]>)>,
@@ -323,32 +390,7 @@ pub(crate) fn write_project_parts<'a>(
         let path = root.join(file);
         let text = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        let mut project = parse_jsonc_value(&text)?;
-        let of_rojo = project.get("schemaVersion").is_none();
-        let tree = (project.as_object_mut())
-            .with_context(|| format!("{} is no JSON object", path.display()))?
-            .entry("tree")
-            .or_insert_with(empty)
-            .as_object_mut()
-            .with_context(|| format!("The tree of {} is no JSON object", path.display()))?;
-        for (service, part) in parts {
-            let mut part = part.clone();
-            if let Some(part) = part.as_mut().filter(|_| of_rojo) {
-                written_for_rojo(tree.get(*service), part, service)?;
-            }
-            match node_giving(tree.get(*service), part.as_ref()) {
-                Some(node) if tree.contains_key(*service) || node != empty() => {
-                    tree.insert((*service).to_string(), node);
-                }
-                _ => {
-                    tree.remove(*service);
-                }
-            }
-        }
-        if tree.is_empty() && !text.contains("\"tree\"") {
-            continue;
-        }
-        let written = jsonc_holding(&text, &project)?;
+        let written = text_with_parts(&path, &text, parts, false)?;
         if written != text {
             atomic_write_file(&path, written.as_bytes())?;
         }
