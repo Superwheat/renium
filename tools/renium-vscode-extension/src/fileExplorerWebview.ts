@@ -516,7 +516,7 @@ function renderGit(){
   var canSync=canRepo&&conflicts===0;
   var canSetup=trusted;
   var dotClass=!trusted||conflicts?'err':(!connected||behind)?'warn':gitState.ok?'ok':'err';
-  var statusText=!trusted?'Workspace not trusted':!connected?'No remote connected':conflicts?(conflicts+' conflict'+(conflicts===1?'':'s')+' to resolve'):behind?(behind+' commit'+(behind===1?'':'s')+' to pull'):ahead?(ahead+' commit'+(ahead===1?'':'s')+' to push'):'Up to date';
+  var statusText=!trusted?'Workspace not trusted':!connected?'No remote connected':conflicts?(conflicts+' conflict'+(conflicts===1?'':'s')+' to resolve'):behind?(behind+' commit'+(behind===1?'':'s')+' to pull'):ahead?(ahead+' commit'+(ahead===1?'':'s')+' to push'):gitState.upstream||!gitState.repoRoot?'Up to date':'Not pushed yet';
   var repoMeta=connected?((gitState.upstream||remote)+(gitState.remoteUrl?' · '+gitState.remoteUrl:'')):'Not connected to a remote';
   var message=gitState.message||'';
   var primaryActionLabel=gitLoading?'Working...':connected?'Commit & Push':'Connect Remote...';

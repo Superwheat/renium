@@ -2428,29 +2428,18 @@ class RobloxSyncController {
   }
 
   private async connectedLocalStudioCount(): Promise<number | undefined> {
-    if (!this.isBridgeDaemonRunning()) {
+    const cfg = this.tryGetConfig();
+    if (!cfg || !this.isBridgeDaemonRunning()) {
       return 0;
     }
-    const result = await this.runCommand(
-      this.updateCli(),
-      ["a", "studios"],
-      this.context.extensionPath,
-      "update-studios",
-      2,
-      { quietLog: true, timeoutMs: 2_000 },
-    );
-    if (result.code !== 0) {
-      return undefined;
-    }
-    const response = parseCliJsonObject<{
-      ok?: number;
-      r?: { clients?: BridgeClientInfo[] };
-    }>(result.output);
-    const clients = response?.r?.clients;
+    const result = await this.runAutomationOperation(
+      cfg.cliPath, cfg, "update-studios", AUTOMATION_OP.studios, {}, { quietWait: true, timeoutMs: 5_000 },
+    ).catch(() => undefined);
+    const clients = recordValue(result?.result)?.clients;
     if (!Array.isArray(clients)) {
       return undefined;
     }
-    return clients.filter((client) =>
+    return (clients as BridgeClientInfo[]).filter((client) =>
       client.role === "edit"
       && (Boolean(client.localFile) || !(Number(client.gameId) > 0 && Number(client.placeId) > 0))
     ).length;
@@ -3006,6 +2995,7 @@ class RobloxSyncController {
       ackActionIds?: string[];
       runtimeId?: string;
       start?: boolean;
+      poll?: boolean;
     } = {},
   ): Promise<StudioChangeState> {
     const command = cfg.cliPath;
@@ -3042,7 +3032,7 @@ class RobloxSyncController {
         manageFiles: false,
         contextBound: true,
       },
-      { quietWait: true },
+      { quietWait: true, poll: options.poll },
     );
     if (result.code !== 0) {
       throw commandFailure(result, "Studio change state");
@@ -3616,7 +3606,7 @@ class RobloxSyncController {
     }
     this.studioActionPollInFlight = true;
     try {
-      await this.getStudioChangeState(cfg, cfg.services, { start: false });
+      await this.getStudioChangeState(cfg, cfg.services, { start: false, poll: true });
       if (this.liveSyncAwaitsStudio && cfg.editorLiveSyncEnabled) {
         void this.startLiveSync({ silent: true, bestEffort: true });
       }
@@ -4547,7 +4537,7 @@ class RobloxSyncController {
     label: string,
     op: number,
     parameters: Record<string, unknown>,
-    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean } = {},
+    options: { quietWait?: boolean; timeoutMs?: number; edit?: boolean; poll?: boolean } = {},
   ): Promise<CommandRunResult> {
     return this.automationClient.runOperation(command, cfg, label, op, parameters, options);
   }
@@ -4964,6 +4954,10 @@ class RobloxSyncController {
 
   public async discardPendingEditorChanges(): Promise<void> {
     const count = this.daemonPendingCount;
+    if (count === 0) {
+      vscode.window.showInformationMessage("No editor changes are pending.");
+      return;
+    }
     await this.runDaemonPendingOperation(AUTOMATION_OP.discardPending);
     vscode.window.showInformationMessage(
       count === 1

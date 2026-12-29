@@ -5751,12 +5751,16 @@ fn automation_execute_request_inner(
             };
             let wait = wait.unwrap_or_default();
             let launched = request.p["connects"].as_u64();
+            let none_comes = !wait.is_zero()
+                && launched.is_none()
+                && bridge.list_bridge_clients().is_empty()
+                && !workflows::a_studio_may_connect();
             if let Some(pid) = launched.and_then(|pid| u32::try_from(pid).ok()) {
                 poll_connection(wait, || {
                     let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid);
                     edit.is_ok()
                 });
-            } else {
+            } else if !none_comes {
                 bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
             }
             let mut clients = studio_clients(bridge);
@@ -5785,6 +5789,9 @@ fn automation_execute_request_inner(
             });
             if !orphans.is_empty() {
                 result["orphans"] = json!(orphans);
+            }
+            if none_comes {
+                result["mayConnect"] = json!(false);
             }
             Ok(result)
         }

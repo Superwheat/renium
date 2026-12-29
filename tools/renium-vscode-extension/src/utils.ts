@@ -15,14 +15,14 @@ export type RobloxModelFormat = typeof MODEL_FILE_FORMATS[number];
 /** Failures that a message has already told the user about. */
 export const shownFailures = new WeakSet<object>();
 
-/** Registers a command of the menus, whose failure VS Code shows unless a message already did. */
+/** Registers a command of the menus, whose failure is shown unless a message already did. */
 export function registerCommand(id: string, run: (...args: any[]) => unknown): vscode.Disposable {
   return vscode.commands.registerCommand(id, async (...args: unknown[]) => {
     try {
       return await run(...args);
     } catch (error) {
       if (!shownFailures.has(error as object)) {
-        throw error;
+        void vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
       }
     }
   });

@@ -12,7 +12,7 @@ import {
   refTargetFromObject,
   usesDisabledProperty,
 } from "./explorerProperties";
-import { delay, safeObject, type RobloxModelFormat } from "./utils";
+import { delay, isPathInside, safeObject, type RobloxModelFormat } from "./utils";
 import {
   type CliBatchOp,
   type CliChildrenDump,
@@ -379,11 +379,17 @@ export class FileExplorerModel {
     }
   }
 
-  public async ensureLoaded(node: FileExplorerNode): Promise<FileExplorerNode> {
-    const current = this.nodesById.get(node.treeId);
-    if (!current) {
+  /** An instance as it is known now. Reading its service again forgets it for a moment. */
+  private current(node: FileExplorerNode): FileExplorerNode {
+    const known = this.nodesById.get(node.treeId);
+    if (!known && !isPathInside(node.settingsFile, getExplorerConfig().projectRoot)) {
       throw new Error("The selected instance no longer belongs to the active Renium project.");
     }
+    return known ?? node;
+  }
+
+  public async ensureLoaded(node: FileExplorerNode): Promise<FileExplorerNode> {
+    const current = this.current(node);
     if (current.loaded) {
       return current;
     }
@@ -398,10 +404,7 @@ export class FileExplorerModel {
 
   public async loadDetails(node: FileExplorerNode): Promise<FileExplorerNode> {
     const generation = this.projectGeneration;
-    const loaded = this.nodesById.get(node.treeId);
-    if (!loaded) {
-      throw new Error("The selected instance no longer belongs to the active Renium project.");
-    }
+    const loaded = this.current(node);
     if (loaded.detailsLoaded) {
       return loaded;
     }

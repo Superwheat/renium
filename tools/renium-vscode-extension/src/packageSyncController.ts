@@ -1456,6 +1456,7 @@ export class PackageSyncController<TConfig extends PackageSyncControllerConfig> 
   public async revealLinkSourceForFile(uri: vscode.Uri | undefined): Promise<void> {
     const target = uri ?? vscode.window.activeTextEditor?.document.uri;
     if (!target) {
+      vscode.window.showInformationMessage("Open or select a linked file first.");
       return;
     }
     const info = await this.linkInfoForFile(target);

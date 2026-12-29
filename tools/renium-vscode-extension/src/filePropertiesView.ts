@@ -53,6 +53,12 @@ type PropertiesMessage = {
   live?: boolean;
 };
 
+function requireFreeAttributeName(node: FileExplorerNode, name: string): void {
+  if (Object.prototype.hasOwnProperty.call(node.attributes, name)) {
+    throw new Error(`${node.name} already has an attribute named ${name}.`);
+  }
+}
+
 const MUTATION_MESSAGE_TYPES = new Set([
   "setProperty", "undo", "redo", "addTag", "removeTag", "addAttribute", "setAttribute", "removeAttribute",
   "renameAttribute",
@@ -830,6 +836,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     if (!name) {
       return;
     }
+    requireFreeAttributeName(node, name);
     await this.model.setValue(node, "attribute", name, JSON.stringify(defaultAttributeValue(type ?? "string")));
     await this.reloadCurrent();
   }
@@ -846,6 +853,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     if (!oldName || !newName || oldName === newName) {
       return;
     }
+    requireFreeAttributeName(node, newName);
     const currentValue = node.attributes[oldName];
     await this.model.setValue(node, "attribute", newName, JSON.stringify(currentValue ?? ""));
     await this.model.setValue(node, "attribute", oldName, "null");

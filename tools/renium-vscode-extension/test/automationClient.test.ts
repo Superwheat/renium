@@ -42,6 +42,8 @@ test("an edit waits for Studio only while Renium has just started", async () => 
   };
   await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, 0), NoStudioError);
   assert.deepEqual(seen, ["bind", "studios"]);
+  await assert.rejects(client.ensureContext({ projectRoot: process.cwd(), bridgeWaitSeconds: 8 }, true, undefined, true), NoStudioError);
+  assert.deepEqual(seen.slice(2), ["bind"], "a look in the background waits for nothing");
 });
 
 function reader(): { feed(data: Buffer | string): void; lines: string[]; errors: Error[] } {
