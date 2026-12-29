@@ -14,7 +14,7 @@ use super::projection::{
     project_tree_requires_stage,
 };
 use super::syncback::is_nested_project_path;
-use super::write_back::spelled;
+use super::write_back::{short, spelled};
 use super::{
     LoadedProject, ProjectNode, absolute_path, convert_rojo_game, engine_container_class,
     jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, try_load_project,
@@ -43,6 +43,28 @@ pub(crate) fn services_given_values(loaded: &LoadedProject) -> Vec<String> {
         .collect()
 }
 
+/// The project without the values its tree gives, where its services sync with
+/// these as parts of their own.
+pub(crate) fn without_values(loaded: &LoadedProject) -> Result<Option<Value>> {
+    fn leave_values(node: &mut Value) {
+        let Some(node) = node.as_object_mut() else {
+            return;
+        };
+        for name in ["$attributes", "$properties", "$tags"] {
+            node.remove(name);
+        }
+        let below = node.iter_mut().filter(|(name, _)| !name.starts_with('$'));
+        below.for_each(|(_, node)| leave_values(node));
+    }
+    if !syncs_parts(loaded) {
+        return Ok(None);
+    }
+    let mut project = serde_json::to_value(&loaded.project)?;
+    let tree = project.get_mut("tree").and_then(Value::as_object_mut);
+    (tree.into_iter().flat_map(Map::values_mut)).for_each(leave_values);
+    Ok(Some(project))
+}
+
 /// The copies of the files that described instances at the last sync.
 pub(crate) fn remembered_files(root: &Path) -> PathBuf {
     root.join(".renium").join("reconcile").join("files")
@@ -54,9 +76,32 @@ fn some_services(root: &Path) -> PathBuf {
 
 /// Notes that the copy of a project at `root` has only some of its services.
 pub(crate) fn note_some_services(root: &Path) -> Result<()> {
-    let note = some_services(root);
+    write_note(&some_services(root), "")
+}
+
+fn write_note(note: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(note.parent().context("The note has no folder")?)?;
-    fs::write(&note, []).with_context(|| format!("Failed to write {}", note.display()))
+    fs::write(note, text).with_context(|| format!("Failed to write {}", note.display()))
+}
+
+fn own_file(root: &Path) -> PathBuf {
+    root.join(".renium").join("project-file")
+}
+
+/// Notes that a copy of a project goes by `file`: a library that the project
+/// maps can lie beside it as the folder's default.project.json.
+pub(crate) fn note_project_file(file: &Path) -> Result<()> {
+    let root = file.parent().context("The project file has no folder")?;
+    let name = file.file_name().and_then(|name| name.to_str());
+    write_note(
+        &own_file(root),
+        name.context("The project file has no name")?,
+    )
+}
+
+pub(super) fn noted_project_file(root: &Path) -> Option<PathBuf> {
+    let name = fs::read_to_string(own_file(root)).ok()?;
+    Some(root.join(name)).filter(|file| file.is_file())
 }
 
 pub(super) fn has_some_services(root: &Path) -> bool {
@@ -93,11 +138,12 @@ impl ProjectParts {
     }
 }
 
+/// The last sync knows a part by its bytes, so a number is written one way,
+/// whichever side it is from.
 pub(super) fn part_bytes(node: Option<&ProjectNode>) -> Result<Vec<u8>> {
     let node = node.map(serde_json::to_value).transpose()?;
-    Ok(serde_json::to_vec(
-        &node.as_ref().map_or_else(empty, given_or_empty),
-    )?)
+    let part = node.as_ref().map_or_else(empty, given_or_empty);
+    Ok(serde_json::to_vec(&short(&part))?)
 }
 
 /// What `node` and those below it give, as a part says it.

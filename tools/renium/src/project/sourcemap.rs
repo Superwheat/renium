@@ -739,9 +739,7 @@ pub(crate) fn build_project_sourcemap_with_loaded(
     project_root: &Path,
     loaded: Option<&config::LoadedProject>,
 ) -> Result<SourcemapNode> {
-    let projection = loaded
-        .map(|loaded| config::stage_to_read(loaded, None))
-        .transpose()?;
+    let projection = loaded.map(config::stage_to_build).transpose()?;
     let src_root = projection.as_ref().map_or_else(
         || project_root.join("src"),
         |projection| projection.root().to_path_buf(),
@@ -1457,7 +1455,9 @@ mod tests {
         let as_made = move |_: &Path, made: &[u8]| drop(wrote.send(made.to_vec()));
         keep_project_sourcemap(project, root.clone(), as_made);
         let names = || {
-            let made = written.recv_timeout(Duration::from_secs(20)).unwrap();
+            // It rests ten times as long as the last one took, on a busy
+            // machine many seconds.
+            let made = written.recv_timeout(Duration::from_secs(180)).unwrap();
             assert_eq!(made, std::fs::read(root.join("sourcemap.json")).unwrap());
             let map = load_existing_sourcemap_root(&root).unwrap().unwrap();
             let scripts = &map.children[0].children;

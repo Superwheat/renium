@@ -1565,7 +1565,7 @@ pub(super) fn restructured_stores(
     drop(planning);
     let capturing = crate::app::profile::span("touched instances captured");
     let (exported, read) = std::thread::scope(|scope| {
-        let read = scope.spawn(|| {
+        let read = scope.spawn(crate::studio::bridge::for_request(|| {
             (of_stores.iter().zip(&plans))
                 .map(|((_, store, held, _), (_, plan))| {
                     let comparing = crate::app::profile::span("pushed instances found");
@@ -1575,7 +1575,7 @@ pub(super) fn restructured_stores(
                     Ok((plan.references()?, pushed.transpose()?))
                 })
                 .collect::<Result<Vec<_>>>()
-        });
+        }));
         let exported = match chosen.is_empty() {
             true => Ok((HashMap::new(), None)),
             false => export_chosen_instances(bridge, &chosen)

@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use ahash::{AHashMap, AHashSet};
@@ -36,6 +35,7 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::target::path_texts;
 use crate::editor::sync::is_lua_source_class;
+use crate::project::config::lent::{read_script, stands};
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
@@ -377,12 +377,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
         if is_lua_source_class(&instance.class_name) && !options.skip_source {
             builder.add_property(
                 "Source",
-                RbxVariant::String(bytecode_export_script_source_values(
+                RbxVariant::String(studio_line_ends(bytecode_export_script_source_values(
                     instance,
                     properties,
                     options.source_path,
                     options.virtual_files,
-                )?),
+                )?)),
             );
         }
 
@@ -659,12 +659,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
         if is_lua_source_class(&instance.class_name) && !options.skip_source {
             builder.add_property(
                 "Source",
-                RbxVariant::String(bytecode_export_script_source_raw(
+                RbxVariant::String(studio_line_ends(bytecode_export_script_source_raw(
                     instance,
                     raw_props,
                     options.source_path,
                     options.virtual_files,
-                )?),
+                )?)),
             );
         }
 
@@ -1104,28 +1104,7 @@ fn bytecode_export_script_source_raw(
             })
         })
         .flatten();
-    if stored_source == Some(EXTERNAL_SOURCE_MARKER) {
-        let path = source_path.with_context(|| {
-            format!(
-                "{} ({}) has external source but no source path",
-                instance.name, instance.class_name
-            )
-        })?;
-        if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
-            return result;
-        }
-        return fs::read_to_string(path)
-            .with_context(|| format!("Failed to read external source {}", path.display()));
-    }
-    if let Some(path) = source_path {
-        if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
-            return result;
-        }
-        if let Some(source) = read_source_file(path)? {
-            return Ok(source);
-        }
-    }
-    Ok(stored_source.unwrap_or("").to_string())
+    script_text(instance, stored_source, source_path, virtual_files)
 }
 
 /// Studio takes a place or a model without these flags for one saved before
@@ -1419,34 +1398,50 @@ fn bytecode_export_script_source_values(
     virtual_files: Option<&crate::editor::types::VirtualStageFiles>,
 ) -> Result<String> {
     let stored_source = properties.get("Source").and_then(Value::as_str);
-    if stored_source == Some(EXTERNAL_SOURCE_MARKER) {
-        let path = source_path.with_context(|| {
-            format!(
+    script_text(instance, stored_source, source_path, virtual_files)
+}
+
+/// The text of a script: that of its file, or the `stored` one.
+fn script_text(
+    instance: &SettingsBytecodeInstance,
+    stored: Option<&str>,
+    source_path: Option<&Path>,
+    virtual_files: Option<&crate::editor::types::VirtualStageFiles>,
+) -> Result<String> {
+    let is_external = stored == Some(EXTERNAL_SOURCE_MARKER);
+    let Some(path) = source_path else {
+        if is_external {
+            bail!(
                 "{} ({}) has external source but no source path",
-                instance.name, instance.class_name
-            )
-        })?;
-        if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
-            return result;
+                instance.name,
+                instance.class_name
+            );
         }
-        return fs::read_to_string(path)
+        return Ok(stored.unwrap_or("").to_string());
+    };
+    if let Some(text) = virtual_files.and_then(|files| files.read_to_string(path)) {
+        return text;
+    }
+    if is_external {
+        return read_script(path)
             .with_context(|| format!("Failed to read external source {}", path.display()));
     }
-    if let Some(path) = source_path {
-        if let Some(result) = virtual_files.and_then(|vf| vf.read_to_string(path)) {
-            return result;
-        }
-        if let Some(source) = read_source_file(path)? {
-            return Ok(source);
-        }
+    Ok(read_source_file(path)?.unwrap_or_else(|| stored.unwrap_or("").to_string()))
+}
+
+/// The `text` of a script with the line ends that Studio and Rojo have in one,
+/// also where Git gave its file those of Windows.
+fn studio_line_ends(text: String) -> String {
+    match text.contains('\r') {
+        true => text.replace("\r\n", "\n"),
+        false => text,
     }
-    Ok(stored_source.unwrap_or("").to_string())
 }
 
 /// The text of a script's file, where it has one.
 fn read_source_file(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Err(_) if !path.is_file() => Ok(None),
+    match read_script(path) {
+        Err(_) if !stands(path) => Ok(None),
         read => read.map(Some).with_context(|| {
             let file = crate::project::config::project_file_of(path);
             format!("Failed to read source {}", file.display())

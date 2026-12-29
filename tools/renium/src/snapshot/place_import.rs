@@ -8,7 +8,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_binary::{FlatDom, FlatInstance};
-use rbx_dom_weak::types::Ref as RbxRef;
+use rbx_dom_weak::types::{Ref as RbxRef, Variant};
 use rbx_dom_weak::{InstanceBuilder, UstrMap, WeakDom};
 use rbx_reflection::ReflectionDatabase;
 use serde_json::{Value, json};
@@ -217,15 +217,20 @@ fn import_services(
 }
 
 /// What the files of the project at `(root, source folder)` would hold of
-/// `services` with `place` imported into them, and the UniqueIds it holds.
+/// `services` with `place` imported into them, and the UniqueIds it holds. One
+/// that describes instances and changed or went since the sync that `held` it
+/// is told as it was then.
 pub(crate) fn place_files(
     project: (&Path, &Path),
     place: &Path,
     services: &[String],
+    held: Option<crate::snapshot::export::SyncedFiles>,
 ) -> Result<ProjectSnapshot> {
-    let flat = read_place(place, services)?;
+    let mut flat = read_place(place, services)?;
+    give_unsaved_values(&mut flat, project.0)?;
     let (_, _, mut stage) = stage_services(project, flat, services, (None, true), Instant::now())?;
     stage.mark_settings_aligned();
+    stage.last_sync = held;
     stage.finish_projection(false)?;
     let mut files = capture_snapshot(&stage.project_root, stage.publish_paths())?;
     if let Some(scripts) = stage.virtual_scripts() {
@@ -234,6 +239,32 @@ pub(crate) fn place_files(
         (files.entries).extend(capture_snapshot(project.0, &same)?.entries);
     }
     Ok(files)
+}
+
+/// Gives a service what the project file has of it and the place does not name,
+/// as Studio opens it.
+fn give_unsaved_values(flat: &mut FlatDom, root: &Path) -> Result<()> {
+    let Some(loaded) = config::try_load_project(None, Some(root))? else {
+        return Ok(());
+    };
+    let database = rbx_reflection_database::get()?;
+    for &root in &flat.root_indices {
+        let service = &mut flat.instances[root];
+        let class = service.class;
+        let given = loaded.project.tree.get(class.as_str());
+        let Some((given, defaults)) = given.zip(database.classes.get(class.as_str())) else {
+            continue;
+        };
+        for name in given.properties.keys() {
+            let saved = crate::bytecode::property_derived_from(&class, name).unwrap_or(name);
+            let names = [name.as_str(), saved];
+            let is_named = (service.properties.iter()).any(|(held, _)| names.contains(&&**held));
+            if !is_named && let Some(value) = defaults.default_properties.get(saved) {
+                service.properties.push((saved.into(), value.clone()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn stage_services(
@@ -366,6 +397,7 @@ fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
         .deserialize_flat(Cursor::new(bytes))
         .with_context(|| format!("{} is not a valid place file", path.display()))?;
     crate::rbx::encode::name_state_of_apart_welds(&mut flat);
+    name_hour_as_studio(&mut flat)?;
     if let Some(hulls) = xml_hulls {
         let paths = PlacePaths::new(&flat, |instance| {
             (instance.properties.iter())
@@ -387,6 +419,26 @@ fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
         bail!("{} contains no services", path.display());
     }
     Ok(flat)
+}
+
+/// Studio saves the hour as the text TimeOfDay, and Rojo as the number a project
+/// gives.
+fn name_hour_as_studio(flat: &mut FlatDom) -> Result<()> {
+    let lightings = (flat.instances.iter_mut()).filter(|it| it.class.as_str() == "Lighting");
+    for lighting in lightings {
+        if (lighting.properties.iter()).any(|(name, _)| name.as_str() == "TimeOfDay") {
+            continue;
+        }
+        let clock = (lighting.properties.iter_mut()).find(|(name, _)| name.as_str() == "ClockTime");
+        if let Some((name, value)) = clock
+            && let Variant::Float32(hour) = value
+            && let Value::String(text) =
+                crate::bytecode::edit::time_of_day_from_hours(&json!(hour.rem_euclid(24.0)))?
+        {
+            (*name, *value) = ("TimeOfDay".into(), Variant::String(text));
+        }
+    }
+    Ok(())
 }
 
 struct PlacePaths {
@@ -1031,6 +1083,51 @@ mod tests {
                     "{class}.{name}, xml={xml}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_place_file_tells_the_values_of_a_project_file_as_studio_does() {
+        use rbx_dom_weak::types::{Color3, Variant};
+        let root = crate::tests::support::temp_dir("place-parts");
+        let _cleanup = crate::system::files::OnDrop::new(|| drop(std::fs::remove_dir_all(&root)));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let project = r#"{"name":"g","tree":{"$className":"DataModel","Lighting":{
+            "$properties":{"Ambient":[0.2,0.2,0.2],"ClockTime":3}}}}"#;
+        std::fs::write(root.join("default.project.json"), project).unwrap();
+        // As Studio saves it, as Rojo builds it, and not at all.
+        let hours = [
+            ("TimeOfDay", Variant::String("14:00:00".into())),
+            ("ClockTime", Variant::Float32(14.0)),
+            ("FogEnd", Variant::Float32(9.0)),
+        ];
+        for (name, hour) in hours {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let lighting = InstanceBuilder::new("Lighting")
+                .with_property("Ambient", Color3::new(0.2, 0.2, 0.2))
+                .with_property(name, hour);
+            dom.insert(dom.root_ref(), lighting);
+            let mut bytes = Vec::new();
+            rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+            let place = root.join("place.rbxl");
+            std::fs::write(&place, bytes).unwrap();
+            let files = place_files(
+                (&root, Path::new("src")),
+                &place,
+                &["Lighting".to_string()],
+                None,
+            );
+            let files = files.unwrap().entries;
+            let part = files.get(Path::new("default.project.json/Lighting"));
+            let Some(crate::automation::reconcile::SnapshotEntry::File(part)) = part else {
+                panic!("{name}: {:?}", files.keys().collect::<Vec<_>>());
+            };
+            let color = r#"{"_type":"Color3","b":0.2,"g":0.2,"r":0.2}"#;
+            assert_eq!(
+                std::str::from_utf8(part).unwrap(),
+                format!(r#"{{"$properties":{{"Ambient":{color},"ClockTime":14}}}}"#),
+                "{name}"
+            );
         }
     }
 

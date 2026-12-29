@@ -212,6 +212,11 @@ impl PlaceState {
         assumed: &BTreeMap<PathBuf, Assumed>,
     ) -> Result<(PathMap<String>, HashSet<PathBuf>)> {
         let services = services_for_snapshot_paths(context, &assumed.keys().cloned().collect());
+        // What the files cannot say of the place is of no sync.
+        let as_held = SyncedFiles {
+            path: self.held.with_file_name("place.pull.rmp"),
+            hashes: Arc::clone(&held.hashes),
+        };
         let place = crate::snapshot::place_import::place_files(
             (
                 Path::new(&context.root),
@@ -219,7 +224,10 @@ impl PlaceState {
             ),
             &self.place,
             &services,
-        )?;
+            Some(as_held.clone()),
+        );
+        Aside::default().write(&as_held.path)?;
+        let place = place?;
         // A script with children there alone has the other form of its file.
         let file = |path: &Path| {
             let entry =
@@ -236,7 +244,11 @@ impl PlaceState {
                 continue;
             };
             if !is_store_path(path) {
-                read.insert(path.clone(), crate::system::files::sha256_hex(bytes));
+                let digest = match is_source_path(path) {
+                    true => crate::system::files::sha256_hex(bytes),
+                    false => held.keep(path, bytes.clone())?,
+                };
+                read.insert(path.clone(), digest);
                 continue;
             }
             let Some(known) = held.kept(path).map(SnapshotEntry::file) else {

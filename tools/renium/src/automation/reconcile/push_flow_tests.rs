@@ -816,7 +816,7 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         let paths = std::slice::from_ref(&store);
         let stamped = stamps(root, paths)?;
         let sent = crate::snapshot::export::collect_publish_hashes(root, paths)?;
-        EditorSettingsTransaction::apply(&mut changes)?.commit();
+        EditorSettingsTransaction::apply(&mut changes, (root, root))?.commit();
         let written = store_writes(&changes)?;
         assert_eq!(written.len(), usize::from(!held));
         let holds = |written: &[_]| hold_what_was_sent((root, paths), (&stamped, &sent), written);
@@ -4464,6 +4464,130 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     Ok(())
 }
 
+/// What a file made of a place that was saved with it is known when the file
+/// is long gone from the last sync.
+#[test]
+fn a_saved_place_keeps_the_files_that_describe_its_instances() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let root = Path::new(&context.root);
+    let data = PathBuf::from("src/ReplicatedStorage/Data.json");
+    fs::write(root.join(&data), "[1]")?;
+    let rojo = r#"{"name":"g","tree":{"ReplicatedStorage":{"$path":"src/ReplicatedStorage"}}}"#;
+    fs::write(root.join("default.project.json"), rojo)?;
+    let shared = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
+    fs::write(&context.project, shared)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, fixture.bridge.as_ref().unwrap(), writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    let mut sync = |files: &ProjectSnapshot| -> Result<SyncedFiles> {
+        record.baseline = Some(StoredSnapshot::write(root, &setup.key, files)?);
+        write_record(context, &setup.key, &record)?;
+        super::open_place::recorded_sync(root, &setup.key, &record).context("No last sync")
+    };
+    let mut files = capture_snapshot(root, &["src".into(), "instances".into()])?;
+    let state = pull_state_path(root, "place");
+    let place = sync(&files)?.copy_to(&state)?;
+    fs::remove_file(root.join(&data))?;
+    files.entries.remove(&data);
+    assert_eq!(sync(&files)?.kept(&data), None);
+    let kept = place.kept(&data).context("The file is not kept")?;
+    assert_eq!(&*kept, b"[1]");
+    Ok(())
+}
+
+/// At a commit from before Renium a start sends the scripts Git changed and
+/// writes no store: not the ids that a push gives one, and not with its folder.
+#[test]
+fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    for (mapped, studio_known) in [(false, false), (false, true), (true, false)] {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let context = &fixture.context;
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let service = PathBuf::from("instances/ReplicatedStorage.renium");
+        let (store, script, tree) = match mapped {
+            false => (
+                service.clone(),
+                "src/ReplicatedStorage/Main.luau",
+                r#"{"$path":"src/ReplicatedStorage"}"#,
+            ),
+            true => (
+                PathBuf::from("instances/ReplicatedStorage/Shared.renium"),
+                "src/shared/Main.luau",
+                r#"{"Shared":{"$path":"src/shared"}}"#,
+            ),
+        };
+        let script = PathBuf::from(script);
+        let mut document = SettingsBytecode::read_file(&root.join(&service))?;
+        if mapped {
+            (document.instances).push(settings_instance("Shared", "Shared", "Folder", Some(0)));
+            document.write_file(&root.join(&service))?;
+            document.instances = vec![settings_instance("Shared", "Shared", "Folder", None)];
+        }
+        let main = settings_instance("Main", "Main", "ModuleScript", Some(0));
+        document.instances.push(main);
+        for path in [&store, &script] {
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+        }
+        document.write_file(&root.join(&store))?;
+        fs::write(root.join(&script), "return 1")?;
+        let rojo = format!(r#"{{"name":"g","tree":{{"ReplicatedStorage":{tree}}}}}"#);
+        fs::write(root.join("default.project.json"), rojo)?;
+        let shared = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
+        fs::write(&context.project, shared)?;
+        let _selection = bound_context::select_for_thread(context);
+        let mut synced = capture_snapshot(root, &["src".into(), "instances".into()])?;
+        // A comparison reads what holds services, not the folders around.
+        for around in ["src", "instances"] {
+            synced.entries.remove(Path::new(around));
+        }
+        replace_capture(synced.clone());
+        let mut after = synced.clone();
+        (after.entries).insert(script.clone(), SnapshotEntry::file(b"return 2".to_vec()));
+        CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(after))));
+        let coordinator = Coordinator::default();
+        let mut setup = coordinator.prepare(context, bridge, writing_pair())?;
+        let mut record = load_record(context, &setup.key)?.unwrap();
+        record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+        write_record(context, &setup.key, &record)?;
+        if studio_known {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.checkpoint = true;
+            let state = tracker_reply(&tracker, &json!({}), "push-fixture");
+            drop(tracker);
+            coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
+            setup.requires_reconcile = false;
+        }
+        fs::remove_dir_all(root.join("instances"))?;
+        fs::write(root.join(&script), "return 2")?;
+        let (written, sent) = (store.clone(), script.clone());
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                assert!(input.kept_stores.contains(&written));
+                assert_eq!(input.plan.changed_paths, [sent]);
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(true),
+                })
+            }));
+        });
+        coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
+        assert!(MUTATION.with(|slot| slot.borrow().is_none()));
+        assert!(setup.conflicts.is_empty() && setup.error.is_none());
+        assert!(!root.join("instances").exists());
+        let baseline = load_record(context, &setup.key)?.unwrap().baseline.unwrap();
+        let baseline = baseline.load(root, &setup.key)?;
+        assert!(baseline.entries.contains_key(&store));
+    }
+    Ok(())
+}
+
 /// Git takes a store away together with the script below another, whose file
 /// is `Main.luau` then.
 #[test]
@@ -4606,6 +4730,59 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     let refused = coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..2], None);
     let refused = refused.err().map(|error| error.to_string());
     assert!(refused.is_some_and(|error| error.contains("both were edited")));
+    Ok(())
+}
+
+/// The parts of a project file go for it, and only what a service is given
+/// otherwise than before is sent.
+#[test]
+fn live_sync_sends_the_values_of_a_project_file_alone() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let write = |hour: u8| {
+        let tree = format!(
+            r#"{{"Lighting":{{"$properties":{{"ClockTime":{hour}}}}},"Workspace":{{"$properties":{{"Gravity":150}}}}}}"#
+        );
+        let project = format!(r#"{{"schemaVersion":1,"sourceRoot":"src","tree":{tree}}}"#);
+        fs::write(root.join("renium.project.jsonc"), project)
+    };
+    write(9)?;
+    let parts = ["Lighting", "Workspace"].map(|it| Path::new("renium.project.jsonc").join(it));
+    let scopes = [
+        "src".into(),
+        "instances".into(),
+        parts[0].clone(),
+        parts[1].clone(),
+    ];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    write(7)?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            assert_eq!(
+                input.plan.changed_paths,
+                [Path::new("instances/Lighting.renium")]
+            );
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    let push = || coordinator.push_editor_changes(context, &setup.key, bridge, &parts, None);
+    push()?;
+    assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+    assert_eq!(push()?.summary["unchanged"], true);
     Ok(())
 }
 

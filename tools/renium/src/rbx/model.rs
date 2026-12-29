@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -1123,7 +1124,7 @@ pub(crate) fn source_only_settings_document(
     let (mut document, files) = source_settings_document(service_dir, service, None, &[], None)?;
     for (instance, file) in document.instances.iter_mut().zip(files) {
         if let Some(file) = file {
-            let text = fs::read_to_string(&file)
+            let text = config::lent::read_script(&file)
                 .with_context(|| format!("{} is not valid UTF-8", file.display()))?;
             instance.properties.insert("Source".into(), text.into());
         }
@@ -1226,14 +1227,42 @@ struct SourceSettingsOptions<'a> {
     along: Option<&'a [String]>,
 }
 
-fn directory_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
-    Ok(fs::read_dir(directory)?.collect::<std::io::Result<_>>()?)
+struct Entry {
+    path: PathBuf,
+    name: OsString,
+    /// None for a script that is left at its source (`lent`).
+    of: Option<fs::FileType>,
+}
+
+fn directory_entries(directory: &Path) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    let lent = config::lent::names_in(directory);
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !lent.contains(&name) {
+            entries.push(Entry {
+                path: entry.path(),
+                name,
+                of: Some(entry.file_type()?),
+            });
+        }
+    }
+    entries.extend(lent.into_iter().map(|name| Entry {
+        path: directory.join(&name),
+        name,
+        of: None,
+    }));
+    Ok(entries)
 }
 
 /// What an entry of a folder stands for; none where a link leads nowhere.
-fn kind_of(entry: &fs::DirEntry) -> Result<Option<Kind>> {
-    let kind = Kind::at(&entry.path(), entry.file_type()?);
-    let refused = (kind == Some(Kind::Link)).then(|| link_refusal(&entry.path()));
+fn kind_of(entry: &Entry) -> Result<Option<Kind>> {
+    let kind = match entry.of {
+        Some(of) => Kind::at(&entry.path, of),
+        None => Some(Kind::File),
+    };
+    let refused = (kind == Some(Kind::Link)).then(|| link_refusal(&entry.path));
     match refused.flatten() {
         Some(refusal) => bail!(refusal),
         None => Ok(kind),
@@ -1257,7 +1286,7 @@ pub(crate) fn source_directory_instance(
 /// init file.
 fn directory_instance(
     directory: &Path,
-    entries: &[fs::DirEntry],
+    entries: &[Entry],
     parent_class: &str,
     naming: &config::ProjectScriptNaming,
 ) -> Result<(String, Map<String, Value>, Option<PathBuf>)> {
@@ -1266,9 +1295,9 @@ fn directory_instance(
         if kind_of(child)? != Some(Kind::File) {
             continue;
         }
-        let name = child.file_name().to_string_lossy().into_owned();
+        let name = child.name.to_string_lossy();
         if let Some((class_name, None, run_context)) = infer_source_script(&name, naming) {
-            init_sources.push((child.path(), class_name, run_context));
+            init_sources.push((child.path.clone(), class_name, run_context));
         }
     }
     let [(source_path, class_name, run_context)] = init_sources.as_slice() else {
@@ -1295,7 +1324,7 @@ fn directory_instance(
 
 fn append_source_only_children(
     rows: &mut SourceRows,
-    (directory, mut entries): (&Path, Vec<fs::DirEntry>),
+    (directory, mut entries): (&Path, Vec<Entry>),
     service: &str,
     parent_index: usize,
     path_key: &str,
@@ -1309,11 +1338,11 @@ fn append_source_only_children(
             &cached
         }
     };
-    entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+    entries.sort_by_cached_key(|entry| entry.name.to_string_lossy().to_ascii_lowercase());
     for entry in entries {
-        let path = entry.path();
-        check_utf8_name(&path)?;
-        let physical_key = exact_path_key(&path);
+        let path = entry.path.as_path();
+        check_utf8_name(path)?;
+        let physical_key = exact_path_key(path);
         let physical_key = if cfg!(any(windows, target_os = "macos")) {
             physical_key.to_ascii_lowercase()
         } else {
@@ -1327,7 +1356,7 @@ fn append_source_only_children(
         }) {
             continue;
         }
-        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let file_name = entry.name.to_string_lossy().into_owned();
         if is_service_settings_file_name(&file_name) {
             continue;
         }
@@ -1344,10 +1373,10 @@ fn append_source_only_children(
             {
                 continue;
             }
-            let entries = directory_entries(&path)?;
+            let entries = directory_entries(path)?;
             let parent_class = &rows.0.instances[parent_index].class_name;
             let (class_name, properties, file) =
-                directory_instance(&path, &entries, parent_class, resolved_naming)?;
+                directory_instance(path, &entries, parent_class, resolved_naming)?;
             let index = rows.1.len();
             rows.1.push(file);
             rows.0.instances.push(SettingsBytecodeInstance {
@@ -1358,7 +1387,7 @@ fn append_source_only_children(
                 properties,
                 attributes: Map::new(),
             });
-            let directory = (path.as_path(), entries);
+            let directory = (path, entries);
             append_source_only_children(rows, directory, service, index, &child_path_key, options)?;
             continue;
         }
@@ -1381,7 +1410,7 @@ fn append_source_only_children(
                 editor_run_context_value(run_context),
             );
         }
-        rows.1.push(Some(path));
+        rows.1.push(Some(entry.path));
         rows.0.instances.push(SettingsBytecodeInstance {
             settings_id: source_projection_settings_id(service, &child_path_key, class_name),
             name,
@@ -4216,5 +4245,38 @@ fn a_row_whose_content_names_an_instance_is_kept_for_the_supplemental_pass() -> 
         .map(|(_, index, _)| *index)
         .collect::<Vec<_>>();
     assert_eq!(kept, [3]);
+    Ok(())
+}
+
+/// Git on Windows gives a script's file the line ends of Windows. Studio gets
+/// it as Rojo sends it, and the file stays.
+#[cfg(test)]
+#[test]
+fn a_script_with_windows_line_ends_goes_to_studio_without_them() -> Result<()> {
+    let root = crate::tests::support::temp_dir("script-line-ends");
+    let folder = root.join("ReplicatedStorage");
+    fs::create_dir_all(&folder)?;
+    let file = folder.join("Main.luau");
+    fs::write(&file, "local a = 1\r\nreturn a\r\n")?;
+    let read = source_rows_document(&folder, "ReplicatedStorage")?;
+    let store = service_settings_path(&folder);
+    fs::write(
+        &store,
+        crate::settings::bytecode::encode_settings_bytecode(&read)?,
+    )?;
+    for given in [
+        Some(HashMap::from([("ReplicatedStorage".into(), &read)])),
+        None,
+    ] {
+        let services = vec!["ReplicatedStorage".into()];
+        let build = build_rbx_place(&root, services, given.as_ref(), false, false, true)?;
+        let mut texts =
+            (build.dom.descendants()).filter_map(|it| it.properties.get(&"Source".into()));
+        let RbxVariant::String(text) = texts.next().context("The script is there")? else {
+            bail!("A script holds text");
+        };
+        assert_eq!(text, "local a = 1\nreturn a\n");
+    }
+    assert_eq!(fs::read(&file)?, b"local a = 1\r\nreturn a\r\n");
     Ok(())
 }

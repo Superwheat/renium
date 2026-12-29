@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -207,6 +208,18 @@ fn write_history_files(staged: &[(PathBuf, HistoryFiles<'_>)]) -> Result<()> {
     })
 }
 
+/// The time in milliseconds, later than the one given last: two pushes may end
+/// in the same one.
+fn next_stamp() -> u128 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = u64::try_from(current_millis()).unwrap_or(u64::MAX - 1);
+    let last = LAST.fetch_max(now, Ordering::Relaxed);
+    u128::from(match last < now {
+        true => now,
+        false => LAST.fetch_add(1, Ordering::Relaxed) + 1,
+    })
+}
+
 pub(crate) fn write_editor_history_entries(
     project_root: &Path,
     entries: &[EditorHistoryEntry],
@@ -214,7 +227,7 @@ pub(crate) fn write_editor_history_entries(
 ) -> Result<Option<EditorHistoryTransaction>> {
     let _span = crate::app::profile::span("editor history entries written");
     // The entries of a push share its stamp and order by their sequence.
-    let created_unix_ms = current_millis();
+    let created_unix_ms = next_stamp();
     let mut transaction = None;
     let mut seen = HashSet::new();
     let mut staged = Vec::new();
