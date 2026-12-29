@@ -59,6 +59,10 @@ unsafe impl Sync for Shared {}
 impl Shared {
     fn new(pid: u32, window: i64, slot_bytes: usize) -> Result<Self> {
         let slots = (WAITING_BYTES / slot_bytes).clamp(4, SLOTS);
+        Self::with(pid, window, (slots, slot_bytes))
+    }
+
+    fn with(pid: u32, window: i64, (slots, slot_bytes): (usize, usize)) -> Result<Self> {
         let memory = memory::Memory::new(pid, PICTURES + slots * slot_bytes)?;
         let header = memory.start.cast::<Header>();
         // SAFETY: the memory is new, zeroed and larger than the header.
@@ -81,6 +85,12 @@ impl Shared {
         let text = &self.header().error;
         let end = text.iter().position(|byte| *byte == 0);
         String::from_utf8_lossy(&text[..end.unwrap_or(text.len())]).into_owned()
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.header().active.store(0, Ordering::Release);
     }
 }
 
@@ -158,6 +168,43 @@ impl Clock {
             true => self.now.checked_sub(length).unwrap_or(self.now),
             false => self.now + length,
         }
+    }
+}
+
+/// The next picture that Studio draws of the view at `place`, with all its
+/// colors.
+#[cfg(target_os = "macos")]
+pub(crate) fn whole(pid: u32, place: &super::input::Place) -> Result<super::input::Pixels> {
+    const LIMIT: Duration = Duration::from_secs(5);
+    let asked = Instant::now();
+    let (width, height) = place.size;
+    let mut bytes = width.max(1) as usize * height.max(1) as usize * 4;
+    loop {
+        let room = (1, bytes.next_multiple_of(4096));
+        let shared = Shared::with(pid, place.view, room)?;
+        let _hook = FilmHook::whole(pid, shared.memory.name())?;
+        let header = shared.header();
+        let slot = &header.slot[0];
+        while header.wanted.load(Ordering::Acquire) <= room.1 as u64 {
+            if slot.number.load(Ordering::Acquire) != 0 {
+                let size = slot.width as usize * slot.height as usize * 4;
+                ensure!(
+                    size <= room.1,
+                    "Studio handed over a picture that does not fit its place"
+                );
+                // SAFETY: the memory has this room behind the header, and
+                // Studio leaves the picture alone while it has a number.
+                let start = unsafe { shared.memory.start.add(PICTURES) };
+                let pixels = unsafe { std::slice::from_raw_parts(start, size) }.to_vec();
+                return Ok((slot.width, slot.height, pixels));
+            }
+            if header.active.load(Ordering::Acquire) == 0 {
+                bail!("{}", shared.error());
+            }
+            ensure!(asked.elapsed() < LIMIT, "Studio drew nothing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        bytes = header.wanted.load(Ordering::Acquire) as usize;
     }
 }
 

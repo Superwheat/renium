@@ -5,6 +5,7 @@
 ### Improvements
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+- **Pictures on a Mac without the Screen Recording permission.** `rbx sc` and the pictures of `rbx inp` take what Studio draws straight from Studio, as recordings do. They no longer need the permission, show every client of a test with several players, and have Roblox's own menu, chat and player list in them. A picture takes about a quarter of a second instead of 0.7 to 1.0.
 
 ### Bug fixes
 
@@ -14,6 +15,9 @@
 - **`rbx setup` on Linux before Studio has run.** It failed, so after an installation coding agents had the MCP server but no note about Renium. Now setup gives them both, also when the notes file of one agent cannot be written, and the plugin comes with the first `rbx so`, and `rbx setup --status` also says which agents know Renium. On a Mac without Roblox Studio, setup installs the plugin and says to run it again once Studio is there.
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 - **Kept checks.** `rbx do NAME` no longer counts what Renium adds behind an answer, such as how long a Luau call held Studio or a `[sound]` line, as part of the game's answer, so a check no longer changes because another sound happened to play. What is wrong with a sound still stands under the check's result. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
+- **Companion files of macOS.** On exFAT and network drives, and in archives made on a Mac, a file such as `._Main.server.luau` can stand beside each script. Renium took it for a script of its own and sent it to Studio, and a Rojo project with a `._default.project.json` did not build at all. Both are left alone now.
+- **First setup on a Mac.** Where macOS keeps `rbx setup` from changing Roblox Studio, it now names the App Management permission that is missing, and no failed rollback of a Studio that was never changed.
+- **Names that a disk takes for the same one.** A pull that stops because two scripts would be one file says so and what to do.
 - **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
 
