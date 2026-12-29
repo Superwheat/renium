@@ -1,0 +1,1484 @@
+# MIT License
+#
+# Copyright (c) 2026 Roblox Corporation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy of
+# this software and associated documentation files (the "Software"), to deal in
+# the Software without restriction, including without limitation the rights to
+# use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+# of the Software, and to permit persons to whom the Software is furnished to do
+# so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+heartbeat	heartbeatInternal	Fires the internal heartbeat signal to all engine systems that subscribe to the per-frame heartbeat.
+heartbeat	RunService.Heartbeat	Fires the RunService.Heartbeat Lua event (the script-facing heartbeat callback).
+heartbeat	proximityPromptOnHeartbeat	Updates ProximityPromptService state: determines which proximity prompts are visible and calculates their display priority.
+heartbeat	pointsServiceOnHeartbeat	Processes batched point award requests in PointsService.
+physics	gameFixedStepped	Top-level fixed-rate simulation frame: orchestrates humanoids, animation, scripts, and physics at 60 Hz.
+physics	gameStepped	Runs the frame's RunService script callbacks at the render (variable) rate.
+physics	physicsSteppedTotal	The complete physics step including pre/post work (ISR sync, interpolation, callbacks).
+physics	physicsStepped	Runs the physics simulation.
+physics	RunService.PreAnimation	Fires the RunService.PreAnimation Lua event: runs before animation stepping.
+physics	RunService.Stepped	Runs the functions connected to the RunService.Stepped event: fires every frame, before the physics simulation.
+physics	RunService.PreSimulation	Fires the RunService.PreSimulation Lua event: runs before physics solving.
+physics	RunService.PostSimulation	Fires the RunService.PostSimulation Lua event: runs after physics solving.
+physics	stepHumanoid	Steps all Humanoid instances: computes character movement, state machines, and platform standing.
+physics	HumanoidParallelManager::stepAll	Parallel dispatch of all Humanoid steps: distributes work across worker threads.
+physics	HumanoidParallelManager::stepAll::wakeUpHumanoid	Wakes (or prevents sleep of) local humanoids each step: those owned by the local player, or locally simulating and not in a ragdoll/physics state (legacy physics path only).
+physics	HumanoidParallelManager::stepAll::forceUpdate	Computes and applies movement forces for all active humanoids.
+physics	HumanoidParallelManager::stepAll::setPartCanCollide	Updates collision state for humanoid body parts (e.g., disable collision during certain states).
+physics	HumanoidParallelManager::stepAll::syncQueue	Synchronizes parallel humanoid results back to the main thread.
+physics	HumanoidParallelManager::stepAll::clear	Sizes the per-worker collision-map buffers for the parallel humanoid step (runs before the parallel work, not after).
+physics	HumanoidParallelManager::updateHumanoidOverlaps	Detects overlapping player Humanoids using a sweep-and-prune AABB (optionally OBB) test and tracks how long each pair has overlapped.
+physics	HumanoidState::doAutoJump	Evaluates auto-jump conditions: raycasts ahead of the humanoid to detect obstacles that trigger automatic jumping.
+physics	Humanoid::computeForce	Computes movement forces for all humanoid connectors in the physics kernel this step.
+physics	humanoidPlatformsMovement	Corrects a character's position when it is standing on a moving platform that is owned or simulated by another peer, compensating for network-induced inaccuracies.
+physics	stepAnimationPrepare	Fires the preparation signal just before animation evaluation, letting subscribers update their inputs before poses are computed.
+physics	stepAnimation	Evaluates all Animator instances: steps animation tracks and produces skeletal poses.
+physics	AnimatorParallelManager::stepAll	Parallel dispatch of all Animator step operations across worker threads.
+physics	stepIK	Runs inverse kinematics solvers after animation evaluation.
+physics	stepLegacy	Fires the internal per-frame step signal for engine objects that step each frame (Humanoid, BodyGyro, and similar). This is not Lua script stepping: scripts connected to RunService.Stepped are served under the separate RunService.Stepped scope.
+physics	stepLegacyControllers	Steps legacy body movers (BodyVelocity, BodyForce, BodyGyro, etc.).
+physics	worldStep	One full physics world step: the core simulation tick including broadphase, contacts, and solving.
+physics	Kernel::stepWorld	Steps the physics kernel: the low-level simulation engine.
+physics	Kernel::stepWorldThrottled	Throttled world step: runs when the engine is overloaded and unable to simulate everything in real time.
+physics	updateBroadphase	Updates the spatial acceleration structure for collision detection (grid hierarchy).
+physics	adaptiveUpdateBroadphase	Updates the spatial acceleration structure for collision detection (grid hierarchy).
+physics	BroadPhase and primitiveMovementCallbackCollect	Processes the results of the completed parallel broadphase update and fires primitive movement callbacks.
+physics	BroadPhaseIslandReprocess	Reprocesses broadphase islands when topology changes (parts added/removed).
+physics	doBroadPhaseIslandAssemblyFilter	Filters assemblies for broadphase island assignment based on movement and spatial proximity.
+physics	doBroadPhaseParallel MT Work	Parallel broadphase work distributed across worker threads.
+physics	postParallelBroadphase	Post-processing after parallel broadphase: merges results from worker threads.
+physics	expandByContacts	Expands the Ik dragger's simulation set by walking contacts outward from the dragged primitives to pull in additional primitives that must be included in the drag solve.
+physics	stepMidPhase	Mid-phase collision detection: spatial traversal for potential contact pairs within overlapping bounds.
+physics	MidPhase processMidPhaseStepResults	Processes results from parallel midphase work: notifies callbacks for assembly/terrain pairs that were added or removed this step.
+physics	stepContacts	Narrow-phase contact generation: computes exact contact points and normals between colliding shapes.
+physics	newStepContacts	Narrow-phase contact generation: computes exact contact points and normals between colliding shapes.
+physics	newStepContacts - Adaptive	Narrow-phase contact generation: computes exact contact points and normals between colliding shapes.
+physics	stepContactsAsyncPrepare	Builds the list of contacts to be processed asynchronously and flags their bodies for interpolation updates.
+physics	Finalize With Malformed Output Checks	Integrates the solved positions into the simulated bodies while checking for numerically unstable (exploded) solver output.
+physics	preContactStepSleepStage	Pre-contact sleep evaluation: determines which assemblies can remain sleeping this frame.
+physics	postContactStepSleepStage	Post-contact sleep evaluation: puts assemblies to sleep that have settled.
+physics	stepAssembliesWakePending	Wakes assemblies that have pending wake requests (touched by a moving object, force applied, etc.). The recursive variant also propagates waking through connected assemblies up to a bounded depth.
+physics	stepAssembliesRecursiveWakePending	Wakes assemblies that have pending wake requests (touched by a moving object, force applied, etc.). The recursive variant also propagates waking through connected assemblies up to a bounded depth.
+physics	stepAwakeAssemblies	Iterates over all awake assemblies to check if they should continue being awake.
+physics	sampleAwakeNonSimulatingAssemblies	Samples awake assemblies that aren't actively simulating to check if they need to start simulating.
+physics	updateContactSleepState	Updates the sleep state of contacts: removes contacts for sleeping pairs, activates for waking pairs.
+physics	updateVisuallySleeping	Advances each visually-moving part's "steps to sleep" countdown and moves parts that have stopped moving into a visually-sleeping state: the second part of the moving-assemblies (notifyMovingAssembliesAndPrimMovementCallbacks) tracking. Parts marked visually sleeping no longer need per-frame transform updates on the render side.
+physics	Generating Islands	Partitions the awake world into independent islands for parallel solving.
+physics	Repack Islandizer	Compacts island data structures after topology changes.
+physics	Generating Tasks	Creates solver tasks for each island: prepares work items for the constraint solver.
+physics	Init Batch Solve	Initializes batch solving: prepares shared data structures for parallel island solving.
+physics	Solve Batch	Solves a batch of constraint islands using the constraint solver.
+physics	Solve Batch Primal	Solves a batch of constraint islands using the alternate constraint solver.
+physics	Sort Constraints	Partitions an island's constraints into interior versus exterior groups as a preparation step for the alternate (Primal) solver path.
+physics	LDLPGSSolver::solve	Main constraint solver iteration loop: iterates to convergence.
+physics	LDL Decomp	Decomposes the constraint matrix for efficient solving.
+physics	Apply forces	Evaluates active force objects (such as VectorForce and the legacy body-force movers) and accumulates their force and torque onto bodies for later integration. These are user-created forces, not constraint forces, and velocities are not updated here.
+physics	ConstructLDLProgram	Constructs the solver program: builds the computation graph for constraint solving.
+physics	ConstructLDLMxVProgram	Constructs the solver program: builds the computation graph for constraint solving.
+physics	LDLMxVProgram::applyInverse	Applies the inverse of the factored constraint matrix to a residual vector, producing impulse corrections during constraint solving.
+physics	LDLMxVProgram::applyInverseLDL	Applies the inverse of the factored constraint matrix to a residual vector, producing impulse corrections during constraint solving.
+physics	ConstructBodyShattering	Constructs body shattering data: splits a body with a large constraint dimension into smaller shards to reduce the cost of the direct solve.
+physics	ConstructConnectedComponent	Identifies connected components in the constraint graph for island decomposition.
+physics	ConstructLinearForceModel	Builds a part's aerodynamic force model: precomputing the coefficient matrices used to evaluate fluid (aerodynamic) forces from the part's surface geometry.
+physics	CreateMinimumLocalFillElimination	Computes a fill-reducing elimination ordering for the solver by greedily eliminating the node with the fewest resulting fill-in edges.
+physics	buildLDLComponents	Builds the solver's factorization structures from the constraint topology: buildLDLComponents splits the constraint graph into independent components, and buildLDLProgram builds the solve plan for a single component.
+physics	buildLDLProgram	Builds the solver's factorization structures from the constraint topology: buildLDLComponents splits the constraint graph into independent components, and buildLDLProgram builds the solve plan for a single component.
+physics	constructLineGraph	Constructs the line graph representation of constraint connectivity.
+physics	orderEdgeReductionsInPivotOrder	Prepares the solver's elimination ordering: orderPivotsInDepthFirstOrder reorders pivots by a depth-first walk of the elimination tree, while orderEdgeReductionsInPivotOrder orients each edge reduction so the factorization uses only the lower-triangular blocks.
+physics	orderPivotsInDepthFirstOrder	Prepares the solver's elimination ordering: orderPivotsInDepthFirstOrder reorders pivots by a depth-first walk of the elimination tree, while orderEdgeReductionsInPivotOrder orients each edge reduction so the factorization uses only the lower-triangular blocks.
+physics	applyDiagonalPreconditioner	Applies diagonal preconditioning to improve solver convergence rate.
+physics	Primal::solve2	Alternate constraint solver entry point: iterates to convergence.
+physics	Primal::newton	One iteration of the alternate solver.
+physics	Primal::buildSystem	Constructs the linearized system of equations for the solver step.
+physics	Primal::buildEquations	Constructs the linearized system of equations for the solver step.
+physics	Primal::linearSolve	Solves the linear system within a solver iteration.
+physics	Primal::velocityStage	Velocity and position correction stages of the alternate solver.
+physics	Primal::positionStage	Velocity and position correction stages of the alternate solver.
+physics	Primal::explicitForces	Applies explicit (non-constraint) forces before the solve; in the current path this is limited to buoyancy for submerged bodies, and the scope does no work when fluid forces are disabled.
+physics	Primal::buoyancy	Computes buoyancy forces for submerged bodies in the alternate solver path.
+physics	Primal::convergence	Checks convergence criteria: determines if the solver has reached an acceptable solution.
+physics	Primal::warmstart	Initializes the solver's iteration start point. Primal::warmstart carries the velocity-stage solution forward (blending toward the integrated velocity) as a warm start; Primal::warmstartPositionStage instead zeroes the position-stage solution (a cold start).
+physics	Primal::warmstartPositionStage	Initializes the solver's iteration start point. Primal::warmstart carries the velocity-stage solution forward (blending toward the integrated velocity) as a warm start; Primal::warmstartPositionStage instead zeroes the position-stage solution (a cold start).
+physics	Primal::sortLowerTriangularBlocks	Sorts lower-triangular blocks for efficient forward/back substitution.
+physics	Primal::bodyData	Gathers body data (mass, inertia, position) for the solver.
+physics	Primal::DualUpdateTerm	Solver iteration steps for the primal solver: DualUpdateTerm advances the augmented-Lagrangian dual (force) variables per constraint; InitializeNewtonIteration sets up per-iteration solver state.
+physics	Primal::InitializeNewtonIteration	Solver iteration steps for the primal solver: DualUpdateTerm advances the augmented-Lagrangian dual (force) variables per constraint; InitializeNewtonIteration sets up per-iteration solver state.
+physics	Primal::NewtonIterationApplyAero	Applies aerodynamic forces within a solver iteration.
+physics	Primal::StoreOutput	Stores solver output: packs per-body velocity and position virtual displacements, and stores the solved constraint forces.
+physics	Primal::StoreOutputForConstraints	Stores solver output: packs per-body velocity and position virtual displacements, and stores the solved constraint forces.
+physics	Primal::StoreOutputForSimBodies	Stores solver output: packs per-body velocity and position virtual displacements, and stores the solved constraint forces.
+physics	PrimalSolverContext::PrimalSolverContext	Constructs the primal solver context: allocates working memory and initializes state.
+physics	RaycastBatched	Performs a batch of raycasts against the physics world (used by humanoids, sensors, scripts).
+physics	RaycastBroadphase	Broadphase traversal for raycasts: finds candidate objects along the ray path.
+physics	RaycastTerrain	Raycasts against Smooth Terrain voxel data.
+physics	RaycastTerrainBatched	Raycasts against Smooth Terrain voxel data.
+physics	raycastAgainstCachedTerrain	Raycasts against Smooth Terrain voxel data.
+physics	Shapecast	Performs a shape cast (swept volume test): tests if a shape would collide moving along a path.
+physics	buildKDTree	Builds a KDTree and launches batched raycasts used to compute mesh self-occlusion for aerodynamic force calculations.
+physics	createKDTreeAsyncAndLaunchRaycastTasks	Builds a KDTree and launches batched raycasts used to compute mesh self-occlusion for aerodynamic force calculations.
+physics	getHitLocationPartFilterDescendents	Filters raycast results by part hierarchy (respects FilterDescendantsInstances).
+physics	buildClientRegion3d	Builds the local player's client-side simulation region: computes the simulation radius and replication focus used to filter physics networking.
+physics	Interpolation	Interpolates network-replicated assemblies toward their latest received state: the per-task worker inside interpolateNetworkedAssemblies.
+physics	interpolateAfterWorldsteps	Post-world-step interpolation: updates visual positions after all physics steps in a frame.
+physics	interpolateNetworkedAssemblies	Interpolates network-replicated assemblies between received server states.
+physics	notifyMovingAssembliesAndPrimMovementCallbacks	Fires movement callbacks for all assemblies that moved this step.
+physics	notifyVisuallyMovingPrimitives	Notifies the visual system about primitives that are visually moving (for rendering updates).
+physics	primitiveMovedCallback	Per-primitive movement callback: updates rendering, streaming, and other systems.
+physics	onPrimitiveMovementCallbacks	Per-primitive movement callback: updates rendering, streaming, and other systems.
+physics	movedPrimitives	Processes primitives that moved during parallel interpolation: fires post-move updates and wakes touching assemblies.
+physics	collectPrimitivesFromMovingAssemblies	Processes primitives that moved during parallel interpolation: fires post-move updates and wakes touching assemblies.
+physics	prepareCallbacks	Prepares callback data structures before firing movement notifications.
+physics	WorldStepSignal	Fires the world step signal: notifies all world step observers.
+physics	fireStateChangeEvents	Fires Humanoid state change events (e.g., Landing, Freefall, Running transitions).
+physics	queueJointGuidsForPropChangedSignals	Queues property-changed signals for joints that were modified by the solver.
+physics	applyDeferredTerrainChanges	Applies queued terrain modifications to the physics representation.
+physics	applyDeferredUpdates	Applies queued terrain modifications to the physics representation.
+physics	deletedTerrainChunks	Processes removed and updated terrain chunks for the physics representation.
+physics	updatedTerrainChunks	Processes removed and updated terrain chunks for the physics representation.
+physics	cacheCurrentTerrain	Reads and caches terrain voxel data for physics queries.
+physics	readGrid	Reads and caches terrain voxel data for physics queries.
+physics	testClearTerrainWeldsForGatheredCells	Clears terrain weld constraints for cells that have been modified.
+physics	assemble	Updates a tree of connected objects (assemblies) used by the physics engine.
+physics	GatherAssemblies	Gathers the actively-simulating assemblies (and, when not throttling, moving dynamic assemblies) into the broadphase set for this step.
+physics	processPendingCollisionAssemblies	Processes assemblies with pending collision changes: CanCollide changes, geometry/CollisionFidelity changes, size changes, and NoCollision joint add/remove.
+physics	ResetBroadIslandForAssembly	Resets the broadphase island assignment for an assembly that changed connectivity.
+physics	getAdaptiveBodiesInSolver	Retrieves bodies that use adaptive simulation quality (LOD for physics).
+physics	computeMassAndIntertia	Computes mass properties (centroid, volume, inertia tensor) for a single mesh-based part from its own mesh geometry.
+physics	AerodynamicInterpolatorConstruction	Constructs the aerodynamic force interpolator for wind/drag simulation.
+physics	ReducedMeshAeroForceModelConstruction	Builds a reduced mesh model for efficient aerodynamic force computation.
+physics	extractAeroMeshFromPrimitive	Extracts the aerodynamic mesh surface from a primitive shape for drag calculation.
+physics	generateAeroMesh	Generates the full aerodynamic mesh for a body.
+physics	TurbulenceCoefficientsUpdate	Updates turbulence coefficients for wind simulation.
+physics	getOccludedMeshDataMTLimited	Computes wind occlusion data for aerodynamic surfaces (which faces are sheltered).
+physics	BuoyancyAccumulator::computeForce	Applies the buoyancy force to each body that is in water (floating or submerged).
+physics	KernelJoint::computeForce	Computes constraint forces for one joint (Motor6D, HingeConstraint, etc.).
+physics	AtmosphereSensor	Sensor scopes for various force-computation systems: gather environmental data for force calculations.
+physics	BuoyancySensor	Sensor scopes for various force-computation systems: gather environmental data for force calculations.
+physics	ControllerPartSensor	Sensor scopes for various force-computation systems: gather environmental data for force calculations.
+physics	FluidForceSensor	Sensor scopes for various force-computation systems: gather environmental data for force calculations.
+physics	workspaceOnHeartbeat	Workspace heartbeat handler: performs per-frame physics housekeeping.
+physics	handleFallenParts	Detects and destroys parts that have fallen below the workspace's FallenPartsDestroyHeight.
+physics	updateBones	Updates dirty attachment-hierarchy constraints after physics solving: refreshes bones and attachment-attached constraints.
+physics	updatePhysicsInstructions	Updates physics instruction state for adaptive simulation.
+physics	updatePartCollisions	Recomputes character part collision data when avatar scaling changes (R15 scaling defaults).
+physics	SafeMove	Kinematic movement functions: move parts safely without tunneling through geometry.
+physics	MoveCoarse	Kinematic movement functions: move parts safely without tunneling through geometry.
+physics	MoveFine	Kinematic movement functions: move parts safely without tunneling through geometry.
+physics	collectCharacterParts	Collects all parts belonging to a character model for physics grouping.
+physics	Batch Expansion	Reserves and populates an island batch's working buffers (sim bodies, anchored bodies, constraints) for the current solver step.
+physics	ContactManagerPhysicalPropertiesChanged	Handles physical property changes (friction, elasticity) on existing contacts.
+physics	ContactManagerOnAssemblyAdded	Handles assembly addition/removal from the contact manager.
+physics	ContactManagerOnAssemblyRemoving	Handles assembly addition/removal from the contact manager.
+physics	ISR-PhysicsStep::notifyMovingNOURoots	Notifies the Instance State Replicator about moving Network Owner Unit roots for replication.
+physics	ISR-WorkspaceSynchHelper::processQueuedSynchData	Processes queued synchronization data from the ISR system for physics state.
+physics	SpatialFilter::filterStep	Updates simulation islands, arranging parts according to network ownership and local simulation. Islands are non-interacting groups of parts which can be simulated independently.
+physics	UpdateControllers	Steps all constraint controllers (VectorForce, LinearVelocity, AlignOrientation, etc.).
+physics	MeshAssembly-Task	Builds a body's aerodynamic mesh data on a worker thread (used by fluid-force / buoyancy models), not collision geometry.
+physics	MeshProcessing-Task	Builds a body's aerodynamic mesh data on a worker thread (used by fluid-force / buoyancy models), not collision geometry.
+physics	generateCollisionGeometry	Generates the collision representation for a part (e.g. convex decomposition of a mesh) used by the physics broad/narrowphase.
+physics	generateShape	Generates the collision mesh for a Terrain chunk (smooth-voxel geometry).
+physics	generate	Generates the collision mesh for a Terrain chunk (smooth-voxel geometry).
+physics	Aerodynamic Integrator	Integrates rigid body velocities with aerodynamic force models.
+physics	LadderRaycast	Raycast used to detect ladder surfaces for character climbing state transitions.
+physics	Kernel::stepIkSolver	Executes inverse kinematics solving on connectors for kinematic chains.
+physics	NOUSignals	Processes deferred Network Ownership Unit (NOU) signals and joint change callbacks for ownership and spanning tree modifications.
+physics	PGS Solve	Executes iterative constraint solving on contacts and collisions.
+physics	Primal::linearSolve (Partition Blocks By Row, Unpack Diagonal)	Solves the linear system using row-partitioned blocks with diagonal unpacking.
+physics	Primal::linearSolve (SIMD Partition Blocks By Row, Unpack Diagonal)	SIMD-accelerated variant of the row-partitioned linear solve: used when the island's diagonal blocks can be processed with SIMD.
+physics	Primal::linearSolve (pure block-diagonal direct solve)	Direct solve for block-diagonal systems: fast path for simple constraint topologies.
+physics	Primal::linearSolve (two-body direct solve)	Optimized direct solve for two-body contact constraints.
+physics	applyInnerBox	Updates part collision data for avatars to enforce inner box collision constraints based on R15 scaling models.
+physics	applyJointTransforms	Applies kinematic joint transformations to moving assemblies and updates their primitive positions in parallel.
+physics	primitiveMovementCallbacks	Invokes movement callbacks for primitives whose extents changed due to assembly operations or joint transformations.
+physics	stepIk	Executes the IK dragger physics step including contact stepping and solver updates for IK-controlled bodies.
+physics	stepUiLegacyJoints	Updates legacy kinematic joints (VehicleSeat, SkateBoardPlatform, DynamicRotateJoint) using their stepUi callbacks.
+simulation	AuroraService::stepPhysics	Performs one fixed-rate physics step within the Aurora simulation framework.
+simulation	AuroraService::onWorldFixedRateTick	Top-level entry point for a single Aurora fixed-rate tick: orchestrates input, scripts, and physics for one simulation frame.
+simulation	Update Inputs	Applies queued player inputs to the simulation state for the current tick.
+simulation	fixedRateTickSignal	Fires the fixed-rate tick signal to all Lua scripts connected to Aurora's fixed-step callback.
+simulation	AuroraService::prunePredictedInstances	Removes predicted instances that are no longer relevant to the current simulation state.
+simulation	AuroraService::getCurrentInputFrame	Retrieves the current input frame data for the local player.
+simulation	AuroraService::applyInput	Applies the input frame matching a given world-step id (all of that frame's actions) to the simulation, on the client or server.
+simulation	AuroraService::applyInputFrame	Applies an entire frame's worth of inputs at once.
+simulation	AuroraService::rollback	Rolls back the simulation to a previous state when the server's authoritative state disagrees with the client's prediction.
+simulation	AuroraService::resimulate	Re-runs the simulation forward from the rollback point to the current time.
+simulation	AuroraService::checkServerViewAndRollback	Compares the client's predicted state against the server's authoritative state and triggers a rollback if they disagree.
+simulation	fixedStepCallbacks	Fires all callbacks registered for the fixed-step simulation rate.
+simulation	RunService::getCurrentInputFrame	Reads the current input frame from the ContextActionService for server-authority input routing.
+simulation	ContextActionService::applyInputFrame	Applies an Aurora input frame through the ContextActionService action routing system.
+simulation	ContextActionService::applyInput	Applies a single input through ContextActionService action routing.
+simulation	UpdatePredictedHashes	Computes and stores hashes of predicted simulation state for later comparison against server state.
+render	RunService.RenderStepped	Fires the RunService.RenderStepped Lua event: game scripts that need to run before rendering.
+render	RunService.PreRender	Fires the RunService.PreRender Lua event: the preferred pre-render callback.
+render	RenderSteppedInternal	Internal engine render-step callback: updates engine visual systems before scene traversal.
+render	fireBindToRenderStepCallbacks	Fires callbacks registered via RunService:BindToRenderStep(): priority-ordered pre-render callbacks.
+render	Prepare	Top-level preparation scope: updates the scene graph before rendering.
+render	Perform	When actual rendering commands are created and issued.
+render	SceneUpdater::UpdatePrepare	Prepares scene state: processes pending part additions, removals, material changes, and attachments.
+render	SceneUpdater::updateDynamicParts	Updates the coordinate frames (world matrices) for all dynamic parts each frame: including Beams, ParticleEmitters, Trails, Lights, and Humanoids, so their rendering follows their latest positions.
+render	SceneUpdater::performUpdateCoordinateFrame	Updates the GPU-visible coordinate frames (world matrices) for dynamic FastCluster parts.
+render	SceneUpdater::preparePerformUpdateCoordinateFrame	Updates the GPU-visible coordinate frames (world matrices) for dynamic FastCluster parts.
+render	SceneUpdater::computeLightingPerform	Computes dynamic lighting: updates light grid, shadow parameters, and environment lighting.
+render	SceneUpdater::computeLightingPrepare	Computes dynamic lighting: updates light grid, shadow parameters, and environment lighting.
+render	SceneUpdater::updateInstancedClusters2	Updates instanced cluster rendering state: the batching system for similar parts.
+render	updateInvalidatedFastClusters	Processes parts that were invalidated (material change, resize, etc.) and need visual updates.
+render	updateInvalidParts	Processes parts that were invalidated (material change, resize, etc.) and need visual updates.
+render	updateWaitingParts	Processes parts that were invalidated (material change, resize, etc.) and need visual updates.
+render	sortObjects	Sorts the render queue by material, distance, or Z-index for optimal draw order.
+render	SpawnCullJobs	Spawns frustum culling work on worker threads: determines which objects are visible.
+render	CullJob	One culling thread's work: tests a batch of objects against the view frustum.
+render	CullableSceneUpdate	Updates the cullable scene representation: maintains spatial acceleration structures for culling.
+render	CullView	Culls one view (camera): produces the visible set for that view.
+render	WaitOnRenderNodeQueryFence	Waits for culling to complete: synchronizes the main thread with cull worker threads.
+render	updateRenderQueue	Updates render queue groups for all passes: assigns visible objects to their render pass slots.
+render	BuildView	Builds the draw call list for a view: creates GPU command data.
+render	BuildDraws	Builds the draw call list for a view: creates GPU command data.
+render	BuildPass.BatchAndSort	Batches and sorts draw calls within a pass for state-change minimization.
+render	Dispatch	The render-command dispatch phase. Dispatch is the actual CPU→GPU submission of draw calls; DispatchScene.beginRender sets up per-frame state (clears frame data, refreshes technique caches, applies mip results) and DispatchScene.refreshMeshSubsets refreshes CPU-side mesh LOD/subset tables: neither submits GPU commands.
+render	DispatchScene.beginRender	The render-command dispatch phase. Dispatch is the actual CPU→GPU submission of draw calls; DispatchScene.beginRender sets up per-frame state (clears frame data, refreshes technique caches, applies mip results) and DispatchScene.refreshMeshSubsets refreshes CPU-side mesh LOD/subset tables: neither submits GPU commands.
+render	DispatchScene.refreshMeshSubsets	The render-command dispatch phase. Dispatch is the actual CPU→GPU submission of draw calls; DispatchScene.beginRender sets up per-frame state (clears frame data, refreshes technique caches, applies mip results) and DispatchScene.refreshMeshSubsets refreshes CPU-side mesh LOD/subset tables: neither submits GPU commands.
+render	DispatchSceneFRMBudget	Frame Rate Manager budget calculation for the legacy-pipeline emulation path.
+render	DepthPrePass	Depth-only pre-pass: renders opaque, terrain, and opaque-caster geometry to populate the depth buffer without color writes. Alpha-tested opaque geometry is handled separately by the OpaqueWithAlpha depth passes.
+render	OpaqueWithAlphaDepthPass	Depth pass for objects with alpha-tested materials (foliage, fences, etc.).
+render	OpaqueWithAlphaLateDepthPass	Depth pass for objects with alpha-tested materials (foliage, fences, etc.).
+render	depthPrepass	CPU-side scope for the respective depth and main render passes within UpdateView.
+render	alphaPrepass	CPU-side scope for the respective depth and main render passes within UpdateView.
+render	mainView	CPU-side scope for the respective depth and main render passes within UpdateView.
+render	Scene2D	2D screen-space rendering: draws the screen-space UI render queues (screen-space GUIs and adornments).
+render	GuiScene	ViewportFrame rendering: renders 3D content within ViewportFrame UI elements.
+render	Highlight	Highlight effect pass: populates the CPU-side render queues for the Highlight instance's passes. The actual GPU rendering of highlighted objects happens later in the frame.
+render	Clear	Clears the framebuffer at the start of rendering.
+render	UI	Renders all 2D UI elements (ScreenGuis, adorns, text, images).
+render	HBAO	Screen-space ambient occlusion: screen-space AO computation.
+render	Glow	Bloom/glow post-processing: extracts bright areas and blurs them for glow effect.
+render	DOF	Depth of Field effect: blurs areas that are out of the camera's focus range.
+render	Depth of Field	Depth of Field effect: blurs areas that are out of the camera's focus range.
+render	BlurFx	Blur effect: general-purpose screen blur (not DOF-specific).
+render	SunRays	Sun shaft (god ray) effect: computes volumetric light scattering from the sun.
+render	ColorCorrection	Final image composition: applies color correction, tonemapping, and combines all layers.
+render	Image Composition	Final image composition: applies color correction, tonemapping, and combines all layers.
+render	VignetteEffect	CPU-side update of the vignette effect parameters (aperture based on camera motion). The vignette darkening itself is applied later during image composition.
+render	MSAA	MSAA resolve pass: resolves multi-sample targets to single-sample for post-processing.
+render	DownSample	Downsamples the framebuffer for lower-resolution effects (bloom, AO).
+render	Upscale SmootherStep	Resolution upscaling: renders at lower resolution and upscales for performance.
+render	Upscale Lanczos	Resolution upscaling: renders at lower resolution and upscales for performance.
+render	Upscale Linear	Resolution upscaling: renders at lower resolution and upscales for performance.
+render	renderShadowMap	Renders the shadow map atlas: generates depth maps from light perspectives.
+render	Shadow Blur	Blurs shadow maps for soft shadow edges.
+render	updateTerrainPrepare	Prepares and executes terrain rendering updates (LOD transitions, texture streaming).
+render	updateTerrainPerform	Prepares and executes terrain rendering updates (LOD transitions, texture streaming).
+render	TerrainFeedbackJittered	Virtual texture feedback passes: determines which terrain texture tiles to load.
+render	TerrainFeedbackTiled	Virtual texture feedback passes: determines which terrain texture tiles to load.
+render	AdvSky	Renders the advanced sky: skybox with atmospheric scattering (sky color, haze, glare). AdvSky/Compute is a background-thread step that tessellates the sky mesh and computes per-vertex scattering colors; it does no GPU rendering. Volumetric clouds are rendered separately (see Clouds / CloudsComp).
+render	AdvSky/Compute	Renders the advanced sky: skybox with atmospheric scattering (sky color, haze, glare). AdvSky/Compute is a background-thread step that tessellates the sky mesh and computes per-vertex scattering colors; it does no GPU rendering. Volumetric clouds are rendered separately (see Clouds / CloudsComp).
+render	Clouds	Renders volumetric clouds.
+render	CloudsComp	Renders volumetric clouds.
+render	EnvCapture	Captures the environment map: renders a cube map for reflections.
+render	DynamicGeometryManager::processPendingRequests	Processes pending geometry requests: loads/decodes mesh data for rendering.
+render	DynamicGeometryManager::prepareMeshUpdates	Prepares mesh updates: processes EditableMesh changes and mesh LOD transitions.
+render	prepareMeshUpdates::perEditableMesh	Prepares mesh updates: processes EditableMesh changes and mesh LOD transitions.
+render	DynamicGeometryManager::garbageCollectIncremental	Incrementally garbage-collects unused mesh GPU resources.
+render	DynamicGeometryManager::prepareConsumerUpdates	Updates mesh consumer state and reallocates bindings for EditableMesh changes.
+render	reallocateEditableMeshBinding	Updates mesh consumer state and reallocates bindings for EditableMesh changes.
+render	DynamicGeometryManager::transcodeVerticesAndCalculateBounds	Transcodes mesh vertices from asset format to GPU format and computes bounding boxes.
+render	TextureManager::processPendingRequests	Texture management: loads textures, prepares updates, and garbage-collects unused textures.
+render	DynamicTextureManager::prepareTextureUpdates	Texture management: loads textures, prepares updates, and garbage-collects unused textures.
+render	DynamicTextureManager::garbageCollectIncremental	Texture management: loads textures, prepares updates, and garbage-collects unused textures.
+render	MeshManager::processPendingRequests	Processes pending mesh loading requests.
+render	MeshJob	Render-thread mesh upload: pops decoded mesh jobs from the upload queue and uploads their geometry to the GPU.
+render	CheckAndGetAssets	WrapDeformer (layered clothing) asset check: requests the WrapDeformer's body-part and cage meshes, initiating loading for any that are missing.
+render	BroadcastInvalidations	Broadcasts rendering invalidations to all affected subsystems.
+render	UpdateStyleQueries	Updates CSS-like style queries and UI layout computations.
+render	UpdateUILayouts	Updates CSS-like style queries and UI layout computations.
+render	Pass2d	Renders 2D GUI passes and 3D adornments (BillboardGuis, selection boxes, etc.).
+render	Pass3dAdorn	Renders 2D GUI passes and 3D adornments (BillboardGuis, selection boxes, etc.).
+render	AlwaysOnTopAdorns	Renders special adorn categories: always-on-top, core UI, debug, and edit mode.
+render	CoreGuiAdorns	Renders special adorn categories: always-on-top, core UI, debug, and edit mode.
+render	DebugAdorns	Renders special adorn categories: always-on-top, core UI, debug, and edit mode.
+render	DebugAndEditAdorns	Renders special adorn categories: always-on-top, core UI, debug, and edit mode.
+render	FrameRateManager::submitCurrentFrame	Submits frame timing data to the Frame Rate Manager for adaptive quality decisions.
+render	Present	Presents the rendered frame: swaps the back buffer to the display.
+render	waitUntilCompleted	Waits for the GPU to finish rendering the previous frame.
+render	Context::beginFrame	Low-level graphics context operations: frame boundaries and resource management.
+render	Context::endFrame()	Low-level graphics context operations: frame boundaries and resource management.
+render	Context::copyFramebuffer	Low-level graphics context operations: frame boundaries and resource management.
+render	Context::generateMipMaps	Low-level graphics context operations: frame boundaries and resource management.
+render	Context::resolveFramebuffer	Low-level graphics context operations: frame boundaries and resource management.
+render	uploadBufferData	Uploads vertex/index/constant buffer data from CPU to GPU.
+render	RTPool::getRT	Creates a new render target when the pool has no reusable match: used for off-screen rendering.
+render	Copy	GPU resource copy operations.
+render	Copy Data	GPU resource copy operations.
+render	CopyTexture::LightMap	GPU resource copy operations.
+render	CopyTexture::Skylight	GPU resource copy operations.
+render	renderHighlightIdPass	Highlight system passes: renders object IDs for the Highlight effect.
+render	renderMobileHighlightDepthMarkPass	Highlight system passes: renders object IDs for the Highlight effect.
+render	renderMobileHighlightIdsPass	Highlight system passes: renders object IDs for the Highlight effect.
+render	renderPerformanceOverlay	Renders the performance debug overlay (light counts, draw call counts, etc.).
+render	SortQueueJob	Sorts the render queue on a worker thread.
+render	meshTaskJobManager	Terrain mesh generation job manager: generates terrain render meshes in the background.
+render	TextureCompositorJob::update	Updates the texture compositor: checks that all layer assets (meshes/textures) for avatar layered textures have loaded and updates their request priorities.
+render	UITextureRenderer::renderJob	UI texture rendering jobs: renders off-screen UI textures (CanvasGroups, ViewportFrames).
+render	UITextureRendererBaseline::renderJob	UI texture rendering jobs: renders off-screen UI textures (CanvasGroups, ViewportFrames).
+render	UITextureJob::updateAndGetFramebuffer	UI texture rendering jobs: renders off-screen UI textures (CanvasGroups, ViewportFrames).
+render	EnvMapView::cullJob	Environment map culling and raycast processing for reflections.
+render	EnvMapRaycastContext::raycastProcessingTask	Environment map culling and raycast processing for reflections.
+render	EditableImage::drawImageProjected	EditableImage and EditableMesh rendering updates: processes changes to editable assets.
+render	EditableMesh::updateRenderMesh	EditableImage and EditableMesh rendering updates: processes changes to editable assets.
+render	EditableMeshData::convertFileMeshDataToEditableMeshData	EditableImage and EditableMesh rendering updates: processes changes to editable assets.
+render	EditableMeshUpdateQueue::flushUpdates	EditableImage and EditableMesh rendering updates: processes changes to editable assets.
+render	FACSRigCFrameProvider::prepare	FACS (Facial Action Coding System) rig updates: face tracking data to bone transforms.
+render	FACSRigCFrameProvider::update	FACS (Facial Action Coding System) rig updates: face tracking data to bone transforms.
+render	updateAvatarMemoryTracking	Tracks avatar rendering memory usage for budget management.
+render	updateAvatarMemoryTrackingSummary	Tracks avatar rendering memory usage for budget management.
+render	updateEffectBoundings	Updates bounding volumes for trail effects.
+render	LightGrid::createCPU	CPU-side light grid operations: computes lighting for the voxel-based light grid.
+render	LightGridCPU::	CPU-side light grid operations: computes lighting for the voxel-based light grid.
+render	DM	Syncs VR device state into the DataModel (VRService): VREnabled and head/floor/hand UserCFrame poses each frame while VR is active.
+render	(Lookup)Build list of new tiles	Diffs currently loaded virtual texture tiles against requested tiles and returns the list of new tiles to load.
+render	BuildDeformedMeshPart	Builds deformed mesh geometry for the wrap deformer system using target and cage vertices.
+render	Dedup sampled chunks	Deduplicates sampled terrain chunks to avoid redundant processing.
+render	DrawBlockFilter	Filters visible opaque blocks by render queue ID: removes already-rendered handles.
+render	DynamicGeometryManager::prepareMeshUpdates::perEditableMesh	Processes per-editable-mesh binding updates for all consumers.
+render	DynamicGeometryManager::reallocateEditableMeshBinding	Reallocates GPU buffers for editable mesh vertices and indices when size changes.
+render	DynamicGeometryManager::transcodeBoxMappedVerticesAndCalculateBounds	Transcodes box-mapped vertices from editable mesh format and calculates bounding volumes.
+render	DynamicGeometryManager::transcodeFaceFilteredVerticesAndCalculateBounds	Transcodes face-filtered vertices from editable mesh data and calculates bounds.
+render	EditableMeshUpdateQueue::flushUpdates::perEditableMesh	Updates the render mesh for each queued editable mesh modification.
+render	EnvMapSampleRaycastStep	Performs indoor raycasting for environment map sampling: determines room boundaries.
+render	EnvMapUpdateStep	Updates environment map with filtered raycast results to determine indoor/outdoor candidates.
+render	FastCluster::finalizeSkinningAndEntities	Clears the cluster's existing entities before new avatar-cluster geometry is generated.
+render	FastCluster::finishUpdatingGeometry	Completes geometry update and records telemetry for avatar loading state.
+render	FastCluster::updateEntity	Updates entity data, handles invalidations and failsafe avatar fallback.
+render	FastCluster::updateGeometry	Updates geometry for fast cluster avatars including skinning and asset loading.
+render	FastCluster::updateInstanceData	Updates per-instance data (transforms, colors) for all fast cluster entities.
+render	FillSubmitThreadData	Fills submission thread data for multi-threaded GPU command submission.
+render	Generate tile update commands	Generates tile update commands from changed terrain tiles for virtual texturing.
+render	GeometryGenerator::fetchResources	Fetches geometry resources: loads file meshes and handles asset loading for parts.
+render	GetBestTechniques	Retrieves best rendering techniques/shaders for materials per pass based on capability flags.
+render	HumanoidAdornRaycasts	Performs raycasts to determine humanoid name/health bar visibility.
+render	HumanoidHealth	Renders the humanoid health bar GUI adornment above characters.
+render	HumanoidName	Renders the humanoid name plate GUI adornment above characters.
+render	Image::scale	Scales an image texture by resampling all mip levels to new dimensions.
+render	InsertRenderQueue	Inserts items from the render queue into the dispatch scene view for submission.
+render	LightExtentsQuery	Queries lights within spatial extents using the light octree spatial structure.
+render	LightFrustumQuery	Queries lights visible within a frustum using the light octree spatial structure.
+render	LightGridCPU::updatePrepare	Prepares CPU light grid updates each frame: activates lighting for global shadows, refreshes lighting technology/brightness settings, and selects which dirty chunks to update within the per-frame budget.
+render	Octree::maintenance	Performs spatial structure maintenance: validates nodes and rebalances the spatial tree.
+render	RenderWorkspaceAdorns	Renders 3D adornments for workspace content (selection boxes, handles, etc.).
+render	StandardAdorns	Renders standard adornments including humanoid name cache raycasts.
+render	PlayerAdorns	Renders 3D adornments for player GUI content.
+render	SceneUpdater::checkFastClusters	Checks fast clusters for geometry changes that require visual updates.
+render	SceneUpdater::processPendingAttachments	Processes newly added Attachment instances for rendering (beam/constraint anchors).
+render	SceneUpdater::processPendingMegaClusters	Processes newly added terrain chunks for rendering.
+render	SceneUpdater::processPendingParts	Processes newly added parts into instanced rendering clusters.
+render	SceneUpdater::updateModelClusters	Updates model-level clusters and removes empty ones.
+render	WaitForRenderThread	Waits for the render thread to complete frame rendering before proceeding.
+render	TransferControlToRenderThread	Submits rendering work to the dedicated render thread for processing.
+render	updateLightingAsyncTask	Sequential per-chunk light-grid propagation on the calling thread, after the parallel occupancy pass has finished.
+render	updateTerrainPrepareChangedChunks	Identifies and prepares terrain chunks that changed since last frame for mesh regeneration.
+render	updateUsedChunkMaterials	Updates the set of materials used by visible terrain chunks.
+render	updateWater	Updates water surface rendering state and shader parameters, plus terrain material constants (tiling/atlas/blend/emissive) for all terrain materials.
+render	updateWaterMaterialConstants	Updates water surface rendering state and shader parameters, plus terrain material constants (tiling/atlas/blend/emissive) for all terrain materials.
+render	updateWaterMaterialParams	Updates water surface rendering state and shader parameters, plus terrain material constants (tiling/atlas/blend/emissive) for all terrain materials.
+render	processGizmos	Processes constraint and attachment gizmos (hover/selection state and detail display).
+render	queryExtents	Spatial queries: extent-based, frustum-based (ordered and unordered), and occlusion queries.
+render	queryFrustum	Spatial queries: extent-based, frustum-based (ordered and unordered), and occlusion queries.
+render	queryFrustumOrdered	Spatial queries: extent-based, frustum-based (ordered and unordered), and occlusion queries.
+render	queryOcclusion	Spatial queries: extent-based, frustum-based (ordered and unordered), and occlusion queries.
+render	relocateGrid	Relocates the light grid when the camera moves to a new region.
+render	smoothClusterGetOrCreateChunk	Terrain rendering chunk management: creates chunks or marks them for regeneration.
+render	smoothClusterMarkDirty	Terrain rendering chunk management: creates chunks or marks them for regeneration.
+render	Draw Tiles	Draws virtual texture tile content into a staging texture (later copied into the atlas).
+render	Edge Expansion	Renders tile border expansion using radial shader to expand edges of virtual texture tiles.
+render	Emitter estimated boundings	Estimates bounding volumes for particle emitters for culling purposes.
+render	FXCompositing	Composites glow and sun rays effects: binds source, glow, and sun rays textures and renders a fullscreen compositing pass.
+render	Generate Mips Custom	Generates custom mipmap levels for font atlas textures through downsampling and copying passes.
+render	HbaoRenderCompute	Computes HBAO (Screen-space ambient occlusion) using compute shaders.
+render	IndoorSkybox	Renders a fallback indoor environment cubemap (per cube face) used as a reflection/image-based-lighting source for indoor areas: not a visible sky replacement.
+render	InstanceGlob	Performs GPU buffer uploads of instance data, handling both stable-slot path uploads and overflow entries via compute shaders.
+render	LightGridCPU::LightGridCPU	CPU light grid lifecycle and update phases: construction, per-frame update, async chunk updates, and occupancy tracking.
+render	LightGridCPU::updatePerform	CPU light grid lifecycle and update phases: construction, per-frame update, async chunk updates, and occupancy tracking.
+render	LightGridCPU::updateChunksAsyncTask	CPU light grid lifecycle and update phases: construction, per-frame update, async chunk updates, and occupancy tracking.
+render	LightGridCPU::updateChunkOccupancy	CPU light grid lifecycle and update phases: construction, per-frame update, async chunk updates, and occupancy tracking.
+render	LoadImage	Loads and decodes an image file into a GPU texture.
+render	MaterialGenerator::garbageCollectIncremental	Incrementally garbage-collects unused material GPU resources.
+render	MeshReceived	Processes a mesh asset that finished downloading: decodes and prepares for rendering.
+render	MotionBuffer	Motion vector generation for temporal effects: computes per-pixel motion for TAA, motion blur, and reprojection. Separate passes for fast clusters and instanced clusters.
+render	MotionBuffer Fast Cluster Dispatch	Motion vector generation for temporal effects: computes per-pixel motion for TAA, motion blur, and reprojection. Separate passes for fast clusters and instanced clusters.
+render	MotionBuffer Instanced Cluster Dispatch	Motion vector generation for temporal effects: computes per-pixel motion for TAA, motion blur, and reprojection. Separate passes for fast clusters and instanced clusters.
+render	MotionBuffer update fast cluster movement	Motion vector generation for temporal effects: computes per-pixel motion for TAA, motion blur, and reprojection. Separate passes for fast clusters and instanced clusters.
+render	MotionBuffer update non fast cluster movement	Motion vector generation for temporal effects: computes per-pixel motion for TAA, motion blur, and reprojection. Separate passes for fast clusters and instanced clusters.
+render	OpenXrBeginFrame	OpenXR VR frame lifecycle: begins/ends the VR frame and updates tracking state.
+render	OpenXrEndFrame	OpenXR VR frame lifecycle: begins/ends the VR frame and updates tracking state.
+render	UpdateOpenXr	OpenXR VR frame lifecycle: begins/ends the VR frame and updates tracking state.
+render	Outline Effect	Renders outline effects (Highlight instance outlines).
+render	Parallel FastClusters	Updates fast cluster rendering data in parallel across worker threads.
+render	Parse and Layout RichText	Parses rich text markup and computes layout for styled text content.
+render	ParticleLighting	Renders particle lighting via a lighting atlas: clears the atlas framebuffer, binds lighting resources, and draws particles as triangles to generate per-particle lighting.
+render	Prepare2dWindow	Prepares different window/surface types for rendering (2D window, bound surface, standalone).
+render	PrepareBound	Prepares different window/surface types for rendering (2D window, bound surface, standalone).
+render	PrepareStandalone	Prepares different window/surface types for rendering (2D window, bound surface, standalone).
+render	ProcessUpdaterQueue	Processes queued scene updater operations.
+render	Processes Feedback	Processes virtual texture feedback requests: determines which tiles need loading. Bypass path skips when no feedback is available.
+render	Processes Feedback (bypass)	Processes virtual texture feedback requests: determines which tiles need loading. Bypass path skips when no feedback is available.
+render	Profiler	Renders the profiler UI and profiler adornments.
+render	ProfilerAdorn	Renders the profiler UI and profiler adornments.
+render	RaycastIndoorSingleRay	Indoor environment raycasting for the PBR reflection probe: sampling rays to determine room boundaries, plus line-of-sight checks between two points.
+render	RaycastPointsClear	Indoor environment raycasting for the PBR reflection probe: sampling rays to determine room boundaries, plus line-of-sight checks between two points.
+render	Render feedback	Renders virtual texture feedback and tile content.
+render	RenderTiles	Renders virtual texture feedback and tile content.
+render	RenderView	Renders one complete view (the main camera view or a secondary view).
+render	Reproject	Reprojects previous frame cloud data for temporal coherence: swaps cloud framebuffers and renders a reproject + filter pass.
+render	SSAO	Screen-space ambient occlusion computation and application to the scene.
+render	SSAOApply	Screen-space ambient occlusion computation and application to the scene.
+render	SceneUpdater::invalidatePartMaterial	Marks parts with material changes for shader/batch reassignment.
+render	ShadowMapSystem::updatePerform	Performs shadow map rendering: the GPU-side shadow pass execution.
+render	Sort active chunks	Sorts active terrain chunks by priority for rendering/streaming.
+render	SunRaysBlur	Sun ray effect sub-passes: computes light shafts, blurs them, and downsamples for efficiency.
+render	SunRaysCompute	Sun ray effect sub-passes: computes light shafts, blurs them, and downsamples for efficiency.
+render	SunRaysDownSample	Sun ray effect sub-passes: computes light shafts, blurs them, and downsamples for efficiency.
+render	SwOcc main loop	Software occlusion culling: rasterizes simplified occluders on the CPU to cull hidden objects before GPU submission.
+render	SwOcc setup	Software occlusion culling: rasterizes simplified occluders on the CPU to cull hidden objects before GPU submission.
+render	Synthetic feedback	Generates synthetic virtual texture feedback for tiles that weren't rendered but are needed.
+render	Text Shaping+Layout	Text rendering pipeline: font lookup, text shaping (glyph selection and positioning), and layout computation.
+render	Typesetter::layout	Text rendering pipeline: font lookup, text shaping (glyph selection and positioning), and layout computation.
+render	Typesetter::shape	Text rendering pipeline: font lookup, text shaping (glyph selection and positioning), and layout computation.
+render	getHbFont	Text rendering pipeline: font lookup, text shaping (glyph selection and positioning), and layout computation.
+render	hb_shape	Text rendering pipeline: font lookup, text shaping (glyph selection and positioning), and layout computation.
+render	TextureAtlas::upload	Uploads texture atlas data to the GPU.
+render	TextureCompositor::render	Composites layered textures (avatar clothing, decals) and updates compositor state.
+render	TextureCompositor::update	Composites layered textures (avatar clothing, decals) and updates compositor state.
+render	TextureManager::loadImage	Loads image textures and processes texture quality changes from the performance control system.
+render	TextureManager::processTextureQualityChange	Loads image textures and processes texture quality changes from the performance control system.
+render	TreeTraversal	Traverses terrain spatial structure for LOD chunk activation: processes destroy handles, updates chunks based on point of interest, and activates/deactivates chunks by camera distance.
+render	UITextureRenderer::compositeUITextures	Composites UI textures (CanvasGroups) and resolves their dependency trees.
+render	UITextureRendererBaseline::compositeUITextures	Composites UI textures (CanvasGroups) and resolves their dependency trees.
+render	UITextureRendererBaseline::recurseDependencyTree	Composites UI textures (CanvasGroups) and resolves their dependency trees.
+render	UpSample	Upsamples a lower-resolution render target back up the mip chain: bloom (Glow) combines its blurred mip levels, and volumetric clouds upsample their half-resolution buffer.
+render	Upsample	Upsamples a lower-resolution render target back up the mip chain: bloom (Glow) combines its blurred mip levels, and volumetric clouds upsample their half-resolution buffer.
+render	UploadingMeshSizeBucketTelemetry	Telemetry scopes for mesh metrics: size distribution and time-to-serve of mesh uploads, plus render-fidelity (LOD/detail-level) analytics that are not upload measurements.
+render	UploadingMeshTTMQTelemetry	Telemetry scopes for mesh metrics: size distribution and time-to-serve of mesh uploads, plus render-fidelity (LOD/detail-level) analytics that are not upload measurements.
+render	UploadingMeshTimeToServeTelemetry	Telemetry scopes for mesh metrics: size distribution and time-to-serve of mesh uploads, plus render-fidelity (LOD/detail-level) analytics that are not upload measurements.
+render	UploadingRenderFidelityTelemetry	Telemetry scopes for mesh metrics: size distribution and time-to-serve of mesh uploads, plus render-fidelity (LOD/detail-level) analytics that are not upload measurements.
+render	VertexStreamer::renderPrepare	Prepares streaming vertex data and world-space streamer for the render pass.
+render	WorldSpaceStreamer::renderPrepare	Prepares streaming vertex data and world-space streamer for the render pass.
+render	ViewportFrameSky	Renders sky within ViewportFrame contexts.
+render	VisibleQuery	Performs a visibility query to determine which objects are in view.
+render	VrSubmitFrame	VR frame lifecycle: prepares, submits, and synchronizes VR frames.
+render	vrPrepareFrame	VR frame lifecycle: prepares, submits, and synchronizes VR frames.
+render	waitVR	VR frame lifecycle: prepares, submits, and synchronizes VR frames.
+render	xrWaitFrame	VR frame lifecycle: prepares, submits, and synchronizes VR frames.
+render	WaitForLock	Waits for a rendering lock to be released.
+render	acquireFramebuffer	Acquires the framebuffer and swap chain images for the current frame.
+render	acquireSwapchains	Acquires the framebuffer and swap chain images for the current frame.
+render	add tile mips	Virtual texture mipmap management: adds mip levels, applies results, and computes requirements.
+render	applyMipResults	Virtual texture mipmap management: adds mip levels, applies results, and computes requirements.
+render	computeMipRequirements	Virtual texture mipmap management: adds mip levels, applies results, and computes requirements.
+render	asyncGrassTask	Grass rendering: generates grass geometry asynchronously and uploads to GPU.
+render	generateGrass	Grass rendering: generates grass geometry asynchronously and uploads to GPU.
+render	uploadGrass	Grass rendering: generates grass geometry asynchronously and uploads to GPU.
+render	blurRender	Generic screen-space Gaussian blur pass used by post-processing effects (e.g. depth of field, bloom).
+render	cameraOnHeartbeat	Updates camera state on the heartbeat: drives constant-speed interpolation (Studio) and signals when a smooth transition is complete.
+render	clear	Clears invalidation event queue and merged invalidate events in dispatch scene.
+render	computeUploadFull	GPU compute upload passes: full upload, staging area, and overflow handling.
+render	computeUploadStaging	GPU compute upload passes: full upload, staging area, and overflow handling.
+render	computeUploadStagingOverflow	GPU compute upload passes: full upload, staging area, and overflow handling.
+render	copyLockedContent	Copy-on-write clone of voxelizer occupancy data when a write is needed while readers hold it.
+render	copySkylight	Copies combined skylight+sunlight data into a destination texture buffer for processing.
+render	count covered pixels	Counts how many feedback-buffer pixels each virtual texture tile covers, driving which terrain texture tiles to stream in.
+render	destroyGeometry	Destroys geometry resources that are no longer needed.
+render	encodeDXT5	Real-time texture compression: DXT5 (desktop) and ETC2 (mobile) formats.
+render	encodeETC2	Real-time texture compression: DXT5 (desktop) and ETC2 (mobile) formats.
+render	endBatcher	Completes instance handle batch upload and allocates buffer if needed.
+render	filterRequests	Filters pending terrain/mesh requests by priority and budget.
+render	fitIntoMeshesBudget	Manages mesh LOD promotion within video memory budget: assigns priorities, sorts, promotes LODs within budget, unloads lower priority, and applies requests.
+render	gpuVoxelsPerform	GPU voxel terrain system: prepares, processes feedback, updates chunk tables, handles requests, and uploads subtrees.
+render	gpuVoxelsPrepare	GPU voxel terrain system: prepares, processes feedback, updates chunk tables, handles requests, and uploads subtrees.
+render	gpuVoxelsProcessChunkTableUpdates	GPU voxel terrain system: prepares, processes feedback, updates chunk tables, handles requests, and uploads subtrees.
+render	gpuVoxelsProcessFeedback	GPU voxel terrain system: prepares, processes feedback, updates chunk tables, handles requests, and uploads subtrees.
+render	gpuVoxelsProcessRequestedChunks	GPU voxel terrain system: prepares, processes feedback, updates chunk tables, handles requests, and uploads subtrees.
+render	gpuVoxelsUpdateCompressedChunkPriorityQueue	GPU voxel terrain system: prepares, processes feedback, updates chunk tables, handles requests, and uploads subtrees.
+render	gpuVoxelsUploadSubtree	GPU voxel terrain system: prepares, processes feedback, updates chunk tables, handles requests, and uploads subtrees.
+render	invalidateFailedResource	Invalidates a resource that failed to load: marks it for retry or fallback.
+render	lightingClearSkylightSunlightChunk	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	lightingComposit	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	lightingGetLights	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	lightingUpdateChunkGlobal	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	lightingUpdateChunkLocal	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	lightingUpdateChunkSkylight	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	lightingUploadChunk	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	lightingUploadCommit	Light grid computation sub-phases: clears skylight data, composites lighting, computes shadow masks, gathers lights, updates chunks (local/global/skylight), updates individual light types, and uploads/commits results to GPU.
+render	meshChunk	Terrain mesh chunk operations: generates, reads, and processes terrain mesh chunks and their borders.
+render	readChunk	Terrain mesh chunk operations: generates, reads, and processes terrain mesh chunks and their borders.
+render	readChunkBorder	Terrain mesh chunk operations: generates, reads, and processes terrain mesh chunks and their borders.
+render	readChunk_async	Terrain mesh chunk operations: generates, reads, and processes terrain mesh chunks and their borders.
+render	readTask	Terrain mesh chunk operations: generates, reads, and processes terrain mesh chunks and their borders.
+render	occupancyUpdateChunkPerform	Updates light grid chunk occupancy: determines which grid cells contain geometry.
+render	occupancyUpdateChunkPrepare	Updates light grid chunk occupancy: determines which grid cells contain geometry.
+render	plantGrass	Plants grass decoration geometry on terrain surfaces.
+render	prepareProfiler	Prepares profiler data for on-screen rendering.
+render	processDestroyQueue	Destroys terrain render chunks queued for teardown.
+render	processTextureQuality	Adjusts texture mip levels up or down each frame based on GPU memory pressure against configured budget thresholds.
+render	queryFrustumEnvMap	Reads back GPU timer-query results to compute the previous frame's GPU time.
+render	queryResults	Reads back GPU timer-query results to compute the previous frame's GPU time.
+render	querySphere	Reads back GPU timer-query results to compute the previous frame's GPU time.
+render	queuePresent	Queues the present operation and submits/flips the swap chain.
+render	submitAndFlip	Queues the present operation and submits/flips the swap chain.
+render	releaseResources	Releases GPU resources that are no longer referenced.
+render	remove overflow tiles	Removes virtual texture tiles that exceeded the atlas capacity.
+render	render2D	VertexStreamer adorn rendering: render3D draws world-space adorn geometry; render2D draws screen-space adorn geometry via an orthographic camera.
+render	render3D	VertexStreamer adorn rendering: render3D draws world-space adorn geometry; render2D draws screen-space adorn geometry via an orthographic camera.
+render	requestMeshContent	Applies pending mesh LOD requests within the memory budget: both unloading/evicting LODs and requesting new LOD downloads from the asset system.
+render	resetCommandPool	Resets the GPU command pool for reuse in the next frame.
+render	sampleGpuCounters	Samples GPU hardware performance counters.
+render	sampleGpuCountersImplementation	Samples GPU hardware performance counters.
+render	sortUpdates	Sorts pending updates by priority before processing.
+render	synthesize tile requests	Synthesizes virtual texture tile requests from visible renderables: the CPU fallback path used when the GPU feedback buffer is not consumed.
+render	trimMemory	Trims GPU memory by evicting low-priority resources.
+render	updateChunk	Updates terrain rendering chunks and their skirt masks (LOD seam hiding).
+render	updateChunkSkirtMasks	Updates terrain rendering chunks and their skirt masks (LOD seam hiding).
+render	updateDynamicObjectList	Removes old dynamic object status after 32 frames by checking entry age.
+render	updateLod	Updates terrain LOD levels and transition blending state.
+render	updateTransitionState	Updates terrain LOD levels and transition blending state.
+render	updateParticles	Updates particle simulations: visible particles, non-visible particles (for streaming back), and their bounding volumes.
+render	updateParticlesNonVisible	Updates particle simulations: visible particles, non-visible particles (for streaming back), and their bounding volumes.
+render	updateParticlesVisible	Updates particle simulations: visible particles, non-visible particles (for streaming back), and their bounding volumes.
+render	updateParticleBoundings	Updates particle simulations: visible particles, non-visible particles (for streaming back), and their bounding volumes.
+render	updatePlaneEffect	Updates plane-based visual effects.
+render	updateTerrainPrepareChangedChunksFilter	Sorts the changed-terrain-chunk list by LOD and coordinate, then deduplicates it before preparation.
+render	updateVR	Updates VR-specific rendering state (head tracking, eye buffers).
+render	uploadChunk	Uploads a single terrain chunk's mesh data to the GPU (vertex/index buffers). Queue iteration is handled by the caller.
+render	videoPresent	Presents a video frame to the display.
+render	waitOnGpu	Synchronization points: waits for async worker thread or GPU completion.
+gpu	Scene2D	2D screen-space rendering on the GPU: BillboardGuis, particles in screen space.
+gpu	GuiScene	ViewportFrame GPU rendering: each ViewportFrame gets its own GPU render pass.
+gpu	UI	GPU rendering of all 2D user interface elements.
+gpu	Window	GPU rendering of the application window content.
+gpu	DepthPrePass	GPU depth-only rendering: populates the Z-buffer for early rejection.
+gpu	Depth	GPU depth downsampling for SSAO: halves depth resolution before ambient-occlusion computation.
+gpu	DepthMip	GPU depth downsampling for SSAO: halves depth resolution before ambient-occlusion computation.
+gpu	OpaqueWithAlphaDepthPass	GPU depth passes for alpha-tested materials (foliage, fences): early and late variants.
+gpu	OpaqueWithAlphaLateDepthPass	GPU depth passes for alpha-tested materials (foliage, fences): early and late variants.
+gpu	ShadowMap	GPU shadow map rendering and filtering.
+gpu	Shadows	GPU shadow map rendering and filtering.
+gpu	Shadow Blur	GPU shadow map rendering and filtering.
+gpu	StencilMark	GPU stencil marking for shadow map regions.
+gpu	EVSM Scroll (Copy)	GPU shadow atlas management: scrolling, remapping, and vertical blur for soft shadows.
+gpu	EVSM Scroll (Remap)	GPU shadow atlas management: scrolling, remapping, and vertical blur for soft shadows.
+gpu	EVSM VBlur	GPU shadow atlas management: scrolling, remapping, and vertical blur for soft shadows.
+gpu	Convert into EVSM and HBlur	GPU conversion of depth maps to shadow format with horizontal blur.
+gpu	clearShadowAtlas	GPU clear operations for shadow atlas regions.
+gpu	clearChart	GPU clear operations for shadow atlas regions.
+gpu	depthPass	GPU shadow rendering sub-passes: depth rendering from the light's perspective (depthPass), cached depth reuse (depthCachePass), per-view dispatch (dispatchView), and submission of all shadow-caster geometry for one light (renderShadowQueue).
+gpu	depthCachePass	GPU shadow rendering sub-passes: depth rendering from the light's perspective (depthPass), cached depth reuse (depthCachePass), per-view dispatch (dispatchView), and submission of all shadow-caster geometry for one light (renderShadowQueue).
+gpu	dispatchView	GPU shadow rendering sub-passes: depth rendering from the light's perspective (depthPass), cached depth reuse (depthCachePass), per-view dispatch (dispatchView), and submission of all shadow-caster geometry for one light (renderShadowQueue).
+gpu	renderShadowQueue	GPU shadow rendering sub-passes: depth rendering from the light's perspective (depthPass), cached depth reuse (depthCachePass), per-view dispatch (dispatchView), and submission of all shadow-caster geometry for one light (renderShadowQueue).
+gpu	Glow	GPU bloom and blur effects: multi-pass multi-pass blur.
+gpu	BlurFx	GPU bloom and blur effects: multi-pass multi-pass blur.
+gpu	BlurX	GPU bloom and blur effects: multi-pass multi-pass blur.
+gpu	BlurY	GPU bloom and blur effects: multi-pass multi-pass blur.
+gpu	blurRender	GPU bloom and blur effects: multi-pass multi-pass blur.
+gpu	DOF	GPU depth-of-field computation: blur based on depth distance from focus plane. Bokeh variants for high-quality circular blur shapes.
+gpu	Depth of Field	GPU depth-of-field computation: blur based on depth distance from focus plane. Bokeh variants for high-quality circular blur shapes.
+gpu	Bokeh Blur	GPU depth-of-field computation: blur based on depth distance from focus plane. Bokeh variants for high-quality circular blur shapes.
+gpu	Optimized Bokeh Full Resolution	GPU depth-of-field computation: blur based on depth distance from focus plane. Bokeh variants for high-quality circular blur shapes.
+gpu	Resolve Depth of Field Full Resolution	GPU depth-of-field computation: blur based on depth distance from focus plane. Bokeh variants for high-quality circular blur shapes.
+gpu	SunRays	GPU god ray effect: radial blur from sun position, with downsample and blur passes.
+gpu	SunRaysBlur	GPU god ray effect: radial blur from sun position, with downsample and blur passes.
+gpu	SunRaysCompute	GPU god ray effect: radial blur from sun position, with downsample and blur passes.
+gpu	SunRaysDownSample	GPU god ray effect: radial blur from sun position, with downsample and blur passes.
+gpu	ColorCorrection	GPU post-process compositing: ColorCorrection and Image Composition apply tonemapping and color grading, while FXCompositing composites the glow and sun-rays buffers.
+gpu	Image Composition	GPU post-process compositing: ColorCorrection and Image Composition apply tonemapping and color grading, while FXCompositing composites the glow and sun-rays buffers.
+gpu	FXCompositing	GPU post-process compositing: ColorCorrection and Image Composition apply tonemapping and color grading, while FXCompositing composites the glow and sun-rays buffers.
+gpu	SSAO	GPU ambient occlusion: computation, application, and blur/upsample passes.
+gpu	SSAOApply	GPU ambient occlusion: computation, application, and blur/upsample passes.
+gpu	Hbao PS	GPU ambient occlusion: computation, application, and blur/upsample passes.
+gpu	HbaoRenderCompute	GPU ambient occlusion: computation, application, and blur/upsample passes.
+gpu	Blur & upsample AO	GPU ambient occlusion: computation, application, and blur/upsample passes.
+gpu	Eye	GPU per-eye scene render in VR: times the full scene render pass for one stereo eye (multiview or split-stereo).
+gpu	MotionBuffer	GPU motion vector rendering for temporal effects: separate passes for fast clusters and instanced clusters. ASW variant for VR reprojection.
+gpu	MotionBuffer Fast Clusters	GPU motion vector rendering for temporal effects: separate passes for fast clusters and instanced clusters. ASW variant for VR reprojection.
+gpu	MotionBuffer Instanced Clusters	GPU motion vector rendering for temporal effects: separate passes for fast clusters and instanced clusters. ASW variant for VR reprojection.
+gpu	MotionBufferASW	GPU motion vector rendering for temporal effects: separate passes for fast clusters and instanced clusters. ASW variant for VR reprojection.
+gpu	Reproject	GPU temporal reprojection: Reproject reprojects the previous frame's volumetric cloud data, while Reproject & filter reprojects and filters the previous frame's ambient-occlusion (SSAO) result for temporal stability.
+gpu	Reproject & filter	GPU temporal reprojection: Reproject reprojects the previous frame's volumetric cloud data, while Reproject & filter reprojects and filters the previous frame's ambient-occlusion (SSAO) result for temporal stability.
+gpu	Accum	GPU accumulation pass in clustered light culling: accumulates per-froxel light visibility into the light grid.
+gpu	FroxelGrid	GPU clustered light culling: assigns lights to froxel tiles for efficient forward rendering.
+gpu	ParticleLighting	GPU particle lighting via a lighting atlas: draws particles as triangles to compute per-particle light contribution.
+gpu	AdvSky	GPU atmospheric sky rendering and volumetric cloud computation.
+gpu	Sky	GPU atmospheric sky rendering and volumetric cloud computation.
+gpu	Clouds	GPU atmospheric sky rendering and volumetric cloud computation.
+gpu	CloudsComp	GPU atmospheric sky rendering and volumetric cloud computation.
+gpu	EnvCapture	GPU environment map capture (EnvCapture/EnvMap) and specular prefiltering (PrefilterSpecular); Generate Reflection is separate and generates the volumetric-clouds reflection texture.
+gpu	EnvMap	GPU environment map capture (EnvCapture/EnvMap) and specular prefiltering (PrefilterSpecular); Generate Reflection is separate and generates the volumetric-clouds reflection texture.
+gpu	Generate Reflection	GPU environment map capture (EnvCapture/EnvMap) and specular prefiltering (PrefilterSpecular); Generate Reflection is separate and generates the volumetric-clouds reflection texture.
+gpu	PrefilterSpecular	GPU environment map capture (EnvCapture/EnvMap) and specular prefiltering (PrefilterSpecular); Generate Reflection is separate and generates the volumetric-clouds reflection texture.
+gpu	IndoorSkybox	GPU indoor skybox rendering: renders environment map faces converting sRGB to linear.
+gpu	ViewportFrameSky	GPU sky rendering within ViewportFrame contexts.
+gpu	TerrainFeedbackJittered	GPU virtual texture feedback: determines which texture tiles are needed at what resolution.
+gpu	TerrainFeedbackTiled	GPU virtual texture feedback: determines which texture tiles are needed at what resolution.
+gpu	Draw Tiles	GPU virtual texture tile management: renders and compresses the texture tiles for the material/terrain virtual texture.
+gpu	RenderTiles	GPU virtual texture tile management: renders and compresses the texture tiles for the material/terrain virtual texture.
+gpu	Compress Tile	GPU virtual texture tile management: renders and compresses the texture tiles for the material/terrain virtual texture.
+gpu	Edge Expansion	GPU virtual texture tile border expansion: expands tile edges to prevent seam artifacts between tiles.
+gpu	Compute	GPU screen-space ambient occlusion (SSAO) buffer computation pass.
+gpu	computeUploadFull	GPU upload of per-instance transform/object data into the instance buffer: a full re-upload path, an incremental staging path, and a staging-overflow path.
+gpu	computeUploadStaging	GPU upload of per-instance transform/object data into the instance buffer: a full re-upload path, an incremental staging path, and a staging-overflow path.
+gpu	computeUploadStagingOverflow	GPU upload of per-instance transform/object data into the instance buffer: a full re-upload path, an incremental staging path, and a staging-overflow path.
+gpu	Average tiles	GPU Depth-of-Field near-field passes: average and spread the Circle-of-Confusion map, and fatten edges to hide disocclusion artifacts. (Tile here refers to DOF work tiles, not virtual-texture tiles.)
+gpu	Spread tiles	GPU Depth-of-Field near-field passes: average and spread the Circle-of-Confusion map, and fatten edges to hide disocclusion artifacts. (Tile here refers to DOF work tiles, not virtual-texture tiles.)
+gpu	Spread vertical	GPU Depth-of-Field near-field passes: average and spread the Circle-of-Confusion map, and fatten edges to hide disocclusion artifacts. (Tile here refers to DOF work tiles, not virtual-texture tiles.)
+gpu	Edge Fatten	GPU Depth-of-Field near-field passes: average and spread the Circle-of-Confusion map, and fatten edges to hide disocclusion artifacts. (Tile here refers to DOF work tiles, not virtual-texture tiles.)
+gpu	Count offsets	GPU clustered-lighting step: counts the per-froxel light-list offsets while assigning lights to froxels (part of froxel light culling).
+gpu	Upscale SmootherStep	GPU upscaling algorithms for final image output.
+gpu	Upscale Lanczos	GPU upscaling algorithms for final image output.
+gpu	Upscale Linear	GPU upscaling algorithms for final image output.
+gpu	Linearize Depth to color target	GPU conversion of non-linear Z-buffer to linear depth for effects that need it.
+gpu	Linearize full resolution depth	GPU conversion of non-linear Z-buffer to linear depth for effects that need it.
+gpu	Linearize half resolution depth	GPU conversion of non-linear Z-buffer to linear depth for effects that need it.
+gpu	Capture Depth to R32F	GPU depth buffer capture into R32F format texture.
+gpu	Downsample & mask 1/4th or 1/2	GPU depth-of-field preparation: downsamples and masks at quarter/half resolution.
+gpu	Downsample & mask 1/4th or 1/2 width	GPU depth-of-field preparation: downsamples and masks at quarter/half resolution.
+gpu	Extract Alpha and spread width wise	GPU DOF alpha extraction and horizontal spreading.
+gpu	Copy and Compute CoC Full Resolution	GPU computes Circle of Confusion at full resolution for depth-of-field.
+gpu	Clear	GPU clear operations: ClearColor/ClearColorCmask clear color render targets, ClearDepthStencil clears depth/stencil, ClearTexture clears textures, and Context::clearFramebuffer clears the framebuffer; Clear clears the clustered light-culling buffers via a compute pass.
+gpu	ClearColor	GPU clear operations: ClearColor/ClearColorCmask clear color render targets, ClearDepthStencil clears depth/stencil, ClearTexture clears textures, and Context::clearFramebuffer clears the framebuffer; Clear clears the clustered light-culling buffers via a compute pass.
+gpu	ClearColorCmask	GPU clear operations: ClearColor/ClearColorCmask clear color render targets, ClearDepthStencil clears depth/stencil, ClearTexture clears textures, and Context::clearFramebuffer clears the framebuffer; Clear clears the clustered light-culling buffers via a compute pass.
+gpu	ClearDepthStencil	GPU clear operations: ClearColor/ClearColorCmask clear color render targets, ClearDepthStencil clears depth/stencil, ClearTexture clears textures, and Context::clearFramebuffer clears the framebuffer; Clear clears the clustered light-culling buffers via a compute pass.
+gpu	ClearTexture	GPU clear operations: ClearColor/ClearColorCmask clear color render targets, ClearDepthStencil clears depth/stencil, ClearTexture clears textures, and Context::clearFramebuffer clears the framebuffer; Clear clears the clustered light-culling buffers via a compute pass.
+gpu	Context::clearFramebuffer	GPU clear operations: ClearColor/ClearColorCmask clear color render targets, ClearDepthStencil clears depth/stencil, ClearTexture clears textures, and Context::clearFramebuffer clears the framebuffer; Clear clears the clustered light-culling buffers via a compute pass.
+gpu	Copy	GPU resource copy operations between render targets.
+gpu	Copy Color	GPU resource copy operations between render targets.
+gpu	Copy Color Full Resolution	GPU resource copy operations between render targets.
+gpu	Copy from Scratch	GPU resource copy operations between render targets.
+gpu	CopyTexture::LightMap	GPU copies of light map and skylight texture data.
+gpu	CopyTexture::Skylight	GPU copies of light map and skylight texture data.
+gpu	ResolveColor	GPU MSAA resolve: converts multi-sample targets to single-sample. Software depth resolve for platforms without hardware resolve.
+gpu	msaaResolveFrameBuffer	GPU MSAA resolve: converts multi-sample targets to single-sample. Software depth resolve for platforms without hardware resolve.
+gpu	Software Depth Resolve	GPU MSAA resolve: converts multi-sample targets to single-sample. Software depth resolve for platforms without hardware resolve.
+gpu	Gen Normals	Gen Normals generates normals for screen-space effects; Sample World Pos is a debug tool that samples the depth buffer to compute a single world-space point on demand (not a per-frame pass).
+gpu	Sample World Pos	Gen Normals generates normals for screen-space effects; Sample World Pos is a debug tool that samples the depth buffer to compute a single world-space point on demand (not a per-frame pass).
+gpu	Dilate Temporal	GPU SSAO temporal-stability pass: spreads less-stable areas of the ambient-occlusion result so moving objects get fresh AO values.
+gpu	Gather	GPU light-culling gather pass: assigns visible lights into the clustered light-grid tiles.
+gpu	InstanceGlob	GPU buffer uploads of instance data: handles stable-slot uploads and overflow entries via compute shaders.
+gpu	TextureCompositor::render	GPU texture compositing: layers avatar clothing and decal textures.
+gpu	gpuCompress	GPU real-time texture compression for dynamically generated textures.
+gpu	Generate Mips Custom	GPU custom mipmap generation for font atlas textures through downsampling passes.
+gpu	Outline Effect	GPU highlight outline computation with color LUT and MSAA handling.
+gpu	renderHighlightIdPass	GPU highlight ID rendering for the Highlight instance effect (desktop and mobile variants).
+gpu	renderMobileHighlightDepthMarkPass	GPU highlight ID rendering for the Highlight instance effect (desktop and mobile variants).
+gpu	renderMobileHighlightIdsPass	GPU highlight ID rendering for the Highlight instance effect (desktop and mobile variants).
+gpu	MSAA	GPU MSAA resolve pass.
+gpu	AlwaysOnTopAdorns	GPU rendering of always-on-top adorns into the resolved color buffer, after bloom sampling but before image composition.
+gpu	PerformanceOverlay	GPU performance debug overlay rendering.
+gpu	WaitUntilSafeForRendering	GPU fence wait: ensures previous frame work is complete before starting new frame.
+gpu	Dispatch	GPU command dispatch, GPU-side culling, and CPU-side culling fallback.
+gpu	Cull	GPU command dispatch, GPU-side culling, and CPU-side culling fallback.
+gpu	CullCPU	GPU command dispatch, GPU-side culling, and CPU-side culling fallback.
+gpu	UITextureRenderer::renderJob	GPU off-screen UI texture rendering for CanvasGroups.
+gpu	UITextureRendererBaseline::renderJob	GPU off-screen UI texture rendering for CanvasGroups.
+shadows	ShadowMapSystem::updatePrepare	Top-level shadow system update: prepares all shadow maps for the current frame.
+shadows	ShadowMapSystemNew	Alternate shadow map system entry point.
+shadows	ShadowObjectDirectional	Updates the directional light (sun) shadow cascades.
+shadows	ShadowObjectDirectionalNew	Updates the directional light (sun) shadow cascades.
+shadows	ShadowObjectPoint	Updates a point light shadow map (6-face cube map).
+shadows	ShadowObjectPointNew	Updates a point light shadow map (6-face cube map).
+shadows	ShadowObjectSpot	Updates a spot light shadow map (single frustum).
+shadows	ShadowObjectSpotNew	Updates a spot light shadow map (single frustum).
+shadows	buildFrustums	Computes and merges shadow frustums for cascade shadow maps.
+shadows	TerrainShadow::updateFrustums	Computes and merges shadow frustums for cascade shadow maps.
+shadows	Merge frustums	Computes and merges shadow frustums for cascade shadow maps.
+shadows	allocateAndBuildViewports	Allocates atlas viewport space for each shadow map and spawns parallel culling jobs.
+shadows	allocateDispatchViewsSpawnCullJobs	Allocates atlas viewport space for each shadow map and spawns parallel culling jobs.
+shadows	invalidatePerformCascades	Marks shadow data as invalid when lights or geometry change, triggering re-render.
+shadows	invalidatePerformLights	Marks shadow data as invalid when lights or geometry change, triggering re-render.
+shadows	tiledScrollAtlasChart	Scrolls the shadow atlas when the camera moves: reuses existing shadow data where possible.
+shadows	Get shadow casters	Gathers all objects that cast shadows within the shadow frustum.
+shadows	getPotentialShadowCasters	Gathers all objects that cast shadows within the shadow frustum.
+shadows	Filter cascade casters	Filters, sorts, and fills the caster list for each cascade: determines which objects to render into each cascade's shadow map.
+shadows	Sort cascade casters	Filters, sorts, and fills the caster list for each cascade: determines which objects to render into each cascade's shadow map.
+shadows	Fill casters	Filters, sorts, and fills the caster list for each cascade: determines which objects to render into each cascade's shadow map.
+shadows	Fill tiled casters	Filters, sorts, and fills the caster list for each cascade: determines which objects to render into each cascade's shadow map.
+shadows	buildVisibleShadowObjectsList	Builds the list of shadow-casting lights that are actually visible, then priority-sorts them (nested 'Priority sort' scope) so nearer/larger lights are updated first.
+shadows	Perform culling	Culls shadow casters against the shadow frustum: determines which actually contribute to shadows.
+shadows	Precise culling	Culls shadow casters against the shadow frustum: determines which actually contribute to shadows.
+shadows	Spatial culling	Culls shadow casters against the shadow frustum: determines which actually contribute to shadows.
+shadows	ShadowCullJob	Worker thread shadow culling job: tests objects against shadow frustums in parallel.
+shadows	TileClassification	Computes, per shadow caster, which atlas tiles the caster overlaps (tile coverage bitmasks). The re-render-vs-reuse decision happens later in 'Fill tiled casters'.
+shadows	depthPass	Renders objects into the shadow map depth buffer.
+shadows	depthCachePass	Renders objects into the shadow map depth buffer.
+shadows	dispatchView	Dispatches one shadow view's render commands to the GPU.
+shadows	renderShadowQueue	Submits the shadow render queue to the GPU: all shadow draw calls for one light.
+shadows	updateFrustumRenderQueue	Updates the render queue for a specific shadow frustum.
+shadows	horizontalBlur	Shadow map blur passes: multi-pass blur for soft shadows.
+shadows	verticalBlur	Shadow map blur passes: multi-pass blur for soft shadows.
+shadows	Sort	Sort orders each shadow render-queue by material and index buffer to reduce GPU state changes (a draw-order sort). Priority sort orders shadow casters by distance/priority to decide which get updated, and Priority sort throttling caps how many are updated per frame.
+shadows	Priority sort	Sort orders each shadow render-queue by material and index buffer to reduce GPU state changes (a draw-order sort). Priority sort orders shadow casters by distance/priority to decide which get updated, and Priority sort throttling caps how many are updated per frame.
+shadows	Priority sort throttling	Sort orders each shadow render-queue by material and index buffer to reduce GPU state changes (a draw-order sort). Priority sort orders shadow casters by distance/priority to decide which get updated, and Priority sort throttling caps how many are updated per frame.
+shadows	LegacyRenderNodes	Prepares sun-shadow casters for the legacy (non-new-pipeline) code path: gathers and culls shadow casters against the cascade frustums and updates the per-cascade shadow frustums.
+shadows	drawFrustums	Allocates atlas viewports and builds the frustum update list, then dispatches the per-frustum shadow draw passes into the shadow atlas.
+script	runSerial	Resumes threads scheduled for serial execution during the Parallel Luau work-queue iteration: the serial half of the parallel/serial orchestration.
+script	runParallel	Executes Lua scripts across parallel VM threads: distributes Actor-isolated scripts to worker threads.
+script	runSignals	Delivers signal results from parallel execution back to the main thread.
+script	resumeVMThreads	Resumes Luau coroutines/threads that are ready to continue.
+script	resumeParallelWaitingScripts	Orchestrates resumption of scripts waiting for parallel execution results.
+script	collectParallel	Collects and buckets parallel-ready scripts into per-thread work queues.
+script	executeParallelHybridCallback	Executes a hybrid parallel/serial callback: scripts that partially run in parallel.
+script	delayedThreads	Resumes threads whose task.wait(N) or task.delay(N) timers have expired.
+script	deferredThreads	Processes callbacks queued with task.defer(): runs them at the end of the current resumption cycle.
+script	deleteDeferred	Releases instances that were queued for deferred deletion, freeing them at a GC-safe point.
+script	GC	Runs one step of the Luau garbage collector: reclaims unused memory.
+script	AuroraScriptService::onPreAnimation	Lifecycle hooks that drive Server Authority script execution at specific points in the frame.
+script	onPreSimulation	Lifecycle hooks that drive Server Authority script execution at specific points in the frame.
+script	onPostSimulation	Lifecycle hooks that drive Server Authority script execution at specific points in the frame.
+script	onFixedHeartbeat	Lifecycle hooks that drive Server Authority script execution at specific points in the frame.
+script	onPresentation	Lifecycle hooks that drive Server Authority script execution at specific points in the frame.
+script	AuroraScriptService::stepAllObjects	Steps all Server-Authority-managed objects through one simulation frame.
+script	AuroraScriptService::startAuroraServiceStep	Bookends for a service step: initialization and completion phases.
+script	completeAuroraServiceStep	Bookends for a service step: initialization and completion phases.
+script	AuroraScriptService::finishFrame	Finalizes the frame: commits state changes and prepares for the next frame.
+script	AuroraScriptService::iterativelyProcessMessages	Processes inter-object messages iteratively until stable.
+script	AuroraScriptService::rollback	Reverts script state when the server's authoritative state diverges from the client's prediction.
+script	rollbackToWorldStep	Reverts script state when the server's authoritative state diverges from the client's prediction.
+script	rollbackEffectedObjectsAtFrame	Reverts script state when the server's authoritative state diverges from the client's prediction.
+script	AuroraScriptService::snapshotRollback	Captures state snapshots for rollback support and hooks into the engine simulation.
+script	simulateEngineHook	Captures state snapshots for rollback support and hooks into the engine simulation.
+script	AuroraScript::start	Lifecycle management for individual scripts: initialization and teardown.
+script	AuroraScript::stop	Lifecycle management for individual scripts: initialization and teardown.
+script	AuroraScript::invokeCallback	Invokes a Lua callback function from the script system.
+script	AuroraScript::processUpdate	Processes state updates and messages for one script.
+script	processUpdates	Processes state updates and messages for one script.
+script	processMessages	Processes state updates and messages for one script.
+script	AuroraScript::onStartFrame	Per-frame lifecycle hooks for individual scripts.
+script	onSendScheduledMessages	Per-frame lifecycle hooks for individual scripts.
+script	onSimulate	Per-frame lifecycle hooks for individual scripts.
+script	stepObjectsAtFrame	Per-frame lifecycle hooks for individual scripts.
+script	onFinishFrame	Per-frame lifecycle hooks for individual scripts.
+script	AuroraScript::readStateObject	Reads a state object from the state store for script access.
+script	AuroraScript::snapshotRollback	Captures a rollback snapshot for one script.
+script	AuroraScriptRuntime::invoke	Low-level Luau callback invocation wrapper.
+script	getCollection	Retrieves the internal instance collection for a given class/type name: an engine-internal registry, distinct from the CollectionService tag query (GetTagged).
+script	addInstance	Adds a tag to an instance: registers it with CollectionService.
+script	addTag	Adds a tag to an instance: registers it with CollectionService.
+script	addTagHelper	Adds a tag to an instance: registers it with CollectionService.
+script	addTagLua	Adds a tag to an instance: registers it with CollectionService.
+script	removeTag	Removes a tag from an instance. (The removeTagLua label is reused by a few other CollectionService operations: reading an instance's tags (GetTags), listing every tag in use (GetAllTags), and instance teardown, so a removeTagLua block in a capture may be one of those rather than a tag removal.)
+script	removeTagLua	Removes a tag from an instance. (The removeTagLua label is reused by a few other CollectionService operations: reading an instance's tags (GetTags), listing every tag in use (GetAllTags), and instance teardown, so a removeTagLua block in a capture may be one of those rather than a tag removal.)
+script	computeAddedAndRemoved	Computes the tag diff for a single instance: which tag names were added or removed between its previous and current tag strings.
+script	getTagged	Tag-query APIs backing the Lua GetTagged and GetTags calls (and the enumerate-all-tags query).
+script	getAllTags	Tag-query APIs backing the Lua GetTagged and GetTags calls (and the enumerate-all-tags query).
+script	getTagsLua	Tag-query APIs backing the Lua GetTagged and GetTags calls (and the enumerate-all-tags query).
+script	hasTag	Checks if an instance has a specific tag.
+script	hasTagLua	Checks if an instance has a specific tag.
+script	getInstanceAddedSignal	Returns the signal for tag add/remove events.
+script	getInstanceRemovedSignal	Returns the signal for tag add/remove events.
+script	iterateCollection	Iterates all instances in a collection, invoking a callback for each.
+script	connectToSignal	Connects Lua callbacks to instance signals within the collection system.
+script	connectPropertyChangedCallback	Connects Lua callbacks to instance signals within the collection system.
+script	connectAttributeChangedCallback	Connects Lua callbacks to instance signals within the collection system.
+script	match	Matches or unmatches an instance against collection query criteria.
+script	unmatch	Matches or unmatches an instance against collection query criteria.
+script	onTaggedInstanceServiceProvider	Internal event handlers for tag system state changes.
+script	onTagsChanged	Internal event handlers for tag system state changes.
+script	tagRemoved	Internal event handlers for tag system state changes.
+script	CollectionWatcherConstructor	Constructs a CollectionWatcher: sets up monitoring for a tag collection.
+script	LuauHeapMemoryReport::runProcessAsync	Runs the heap memory report generation: either async (non-blocking) or immediate (blocking).
+script	runProcessImmediate	Runs the heap memory report generation: either async (non-blocking) or immediate (blocking).
+script	LuauHeapMemoryReport::runGc	Forces a full GC cycle as part of heap profiling to get accurate live-object counts.
+script	gc	Forces a full GC cycle as part of heap profiling to get accurate live-object counts.
+script	LuauHeapMemoryReport::collectInstances	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	collectBasicStats	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	prepareGraph	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	linkHeap	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	aggregate	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	collect	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	createResultTable	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	reportTelemetry	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	processCoroutineBody	Sub-phases of heap analysis: collecting instance data, building the object graph, linking references, aggregating statistics, and generating the report.
+script	LuauUniqueReferenceReportProcess:: (same sub-phases + walkRoots)	Unique/leaked reference report: flags instances held by exactly one reference, and also instances not parented under the DataModel. Its sub-phases are collectInstances, prepareGraph, linkHeap, walkRoots, collectBasicStats, createResultTable, reportTelemetry, processCoroutineBody.
+script	getLuauHeapMemoryReport	Top-level API entry points for heap profiling features.
+script	getLuauHeapInstanceReferenceReport	Top-level API entry points for heap profiling features.
+script	getLuauHeapJSONDataAsync	Top-level API entry points for heap profiling features.
+script	getRootObjectsMemoryAsync	Top-level API entry points for heap profiling features.
+script	Script_*Name*	Identifies which script is currently executing.
+script	$ScriptOverflow	The profiler ran out of available scope slots for this category.
+script	$ProfileBeginOverflow	The profiler ran out of available scope slots for this category.
+script	::*CoreScriptScope*	A scope belonging to an internal or core script rather than game scripts.
+script	debug.profilebegin	Custom profiler scopes created by game scripts using debug.profilebegin("name") and debug.profileend().
+script	debug.profileend scopes	Custom profiler scopes created by game scripts using debug.profilebegin("name") and debug.profileend().
+network	Force World Assemble	Forces all pending physics assemblies to be assembled before replication.
+network	PrepopulateMRDs	Pre-populates MegaReplicator Descriptors for new instances that need replication.
+network	RaiseCompleteness	Propagates completeness state through the instance hierarchy: determines what clients can see.
+network	Updating Mega World Extents	Updates the spatial bounds of the replicated world for streaming calculations.
+network	Prepare Physics Rep Assembly List Sync	Synchronizes the physics replication assembly list with the current world state.
+network	SharedQCleanUp	Cleans up the shared replication queue: removes completed or expired items.
+network	Deferred MotorAngles update	Applies previously received, deferred Motor6D angle updates to the physics world (receive side).
+network	GenerateJDIv2	Generates Join Data Items v2: prepares replication data for the join snapshot.
+network	Detect Join-Batchable Replicators	Identifies replicators that can be batched together during join for efficiency.
+network	Prebuild join cache	Pre-builds cached data for the join snapshot to speed up subsequent joins.
+network	ISR Update Timestamp Offsets	Updates Instance State Replicator timestamp offsets for clock synchronization.
+network	Dispatch ISR Prep And Send	Dispatches the ISR (Instance State Replicator) preparation and sending phase.
+network	Update and allocate bandwidth	Allocates available network bandwidth to replicators based on priority.
+network	Replicator Status Checks	Checks replicator connection health: detects disconnects and timeout conditions.
+network	Assign Network Object Priorities	Assigns priorities to network objects based on distance, relevance, and importance.
+network	LR Pull Manager Notify	Large Replicator pull manager: notifies and generates large data transfers.
+network	LR Pull Manager Generate	Large Replicator pull manager: notifies and generates large data transfers.
+network	Dispatch Data Senders	Dispatches all data sender tasks: sends queued replication data to clients.
+network	Send clusters	Sends terrain data to clients.
+network	Cluster: insufficient buffer to send	Diagnostic scope: fires when a cluster's data exceeds the send buffer.
+network	Dispatch PhysicsSenders and TouchSenders	Sends physics state updates (positions, velocities) and touch events to clients.
+network	CompletenessPropagation	Multi-phase completeness state propagation and finalization.
+network	CompletenessFinalization	Multi-phase completeness state propagation and finalization.
+network	CompletenessUpdateExpectedChildren	Multi-phase completeness state propagation and finalization.
+network	Preserialize network streams	Pre-serializes network data streams: encodes data ahead of the send phase.
+network	Data Senders	Sends individual replication items to a specific client.
+network	Send Item	Sends individual replication items to a specific client.
+network	Sending Globals	Two distinct join-flow scopes: Sending Globals sends global setup data to a newly-joining client; Sending Network Schema sends the serialization schema.
+network	Sending Network Schema	Two distinct join-flow scopes: Sending Globals sends global setup data to a newly-joining client; Sending Network Schema sends the serialization schema.
+network	Dispatch StreamJob	Dispatches the streaming job: determines what to stream in/out based on player position.
+network	StreamJob	The actual streaming computation: priority-based instance streaming decisions.
+network	StreamingSolverV2	The streaming solver: spatial computation for which instances are in range.
+network	InstanceObjectManager	Manages instance lifecycle for streaming: creates/destroys instances as they stream in/out.
+network	Replication Foci Streaming	Manages streaming focus points: where each client is "looking" for streaming purposes.
+network	Foci and Set Changes	Manages streaming focus points: where each client is "looking" for streaming purposes.
+network	Refresh Tracked Location	Manages streaming focus points: where each client is "looking" for streaming purposes.
+network	StreamingObserver processBatchedSetMoves	Processes batched set membership changes in the streaming observer.
+network	StreamingObserver sets change	Processes batched set membership changes in the streaming observer.
+network	Collect Parts For Min Area	Collects parts that are within the minimum streaming area (always loaded).
+network	Prefetch Gather From Uncollected Regions	Prefetches data from regions that haven't been collected yet for proactive streaming.
+network	Replication Foci GC	Garbage-collects stale replication data: removes objects that are no longer relevant.
+network	GC Loop	Garbage-collects stale replication data: removes objects that are no longer relevant.
+network	Process Deferred GC	Garbage-collects stale replication data: removes objects that are no longer relevant.
+network	Part/Model Removals	Processes pending removal of parts, models, and containers from the replication system.
+network	Foci Removals	Processes pending removal of parts, models, and containers from the replication system.
+network	Model Removals	Processes pending removal of parts, models, and containers from the replication system.
+network	Container Removals	Processes pending removal of parts, models, and containers from the replication system.
+network	GC Version Tracking	Manages version tracking for GC'd instances and cleans up synchronization maps.
+network	DeallocateInstanceVersionsAsync	Manages version tracking for GC'd instances and cleans up synchronization maps.
+network	DecayInstanceSyncMap	Manages version tracking for GC'd instances and cleans up synchronization maps.
+network	Join Snapshot	Captures the current world state as a snapshot for a joining player.
+network	Server Join Snapshot	Captures the current world state as a snapshot for a joining player.
+network	GameLoad	Client-side join-completion handler: fires when the top replication container's 'finished' tag arrives, marking initial game data fully received.
+network	Container Queue	Processes the container queue during join: creates instance hierarchies in order.
+network	Performing player install	Server-side scope for setting up a new player's Player Instance.
+network	Install Remote Player	Server-side scope for setting up a new player's Player Instance.
+network	Getting Replication Cache and Queue JDI	Retrieves cached replication data and queues Join Data Items for the new player.
+network	RakNetUpdate	Processes incoming and outgoing network packets: the transport layer tick.
+network	deserializeItem	Deserializes individual replication items from the network bitstream.
+network	deserializeClientItem	Deserializes individual replication items from the network bitstream.
+network	Tag deserialized	Reads a replication flow-control tag item from the stream (e.g. join-milestone markers).
+network	SettingInstanceAlive	Marks replication-data instances as alive and complete for a replicator during the join flow.
+network	asyncHttpQueueOnHeartbeat	Processes the legacy async HTTP request queue.
+network	contentProviderOnHeartbeat	Processes content provider asset loading: handles asset request completion.
+network	cacheableContentProviderOnHeartbeat	Processes content provider asset loading: handles asset request completion.
+network	HttpRequestAsync	Individual HTTP request processing scopes.
+network	HttpClientReq	Individual HTTP request processing scopes.
+network	HttpClientTC	Individual HTTP request processing scopes.
+network	HttpHandleCacheAsyncWriter	Writes HTTP response data to RbxStorage asynchronously for caching.
+network	WsClient::workerThreadProcess	WebSocket client worker thread: processes incoming WebSocket messages.
+network	ParallelPhysicsReceive	Processes received physics state in parallel: applies server physics corrections.
+network	InputReplicator::sendInputs	Sends local player inputs to the server / receives remote player inputs from the server.
+network	InputReplicator::receiveInputs	Sends local player inputs to the server / receives remote player inputs from the server.
+network	Sort Priorities	Sorts and refines physics-assembly send priorities for the physics state replication sender.
+network	Further Prioritization	Sorts and refines physics-assembly send priorities for the physics state replication sender.
+network	Network Quality Checks	Monitors network connection quality and responds to quality-of-service queries.
+network	NetworkQualityResponder	Monitors network connection quality and responds to quality-of-service queries.
+network	ISRFinalizeStep	Finalizes the ISR send step: resets the per-frame change tracking after all replicators have sent.
+network	IsrPartialSortMetrics	Collects metrics about ISR partial sorting performance.
+network	GroupManager	Manages replication groups and sets: organizes instances into replication units.
+network	SetManager	Manages replication groups and sets: organizes instances into replication units.
+network	Game Services Reporting	Reports game service status and collects job statistics for diagnostics.
+network	GetJobStats	Reports game service status and collects job statistics for diagnostics.
+network	Disconnect Cleanup	Handles disconnection cleanup: removes all replication state for a disconnected client.
+network	updateMemoryStats	Updates network memory usage statistics for telemetry.
+network	GenerateDataBlobsCacheable	Generates serialized data blobs for different categories of replication data.
+network	GenerateDataBlobsNotCacheable	Generates serialized data blobs for different categories of replication data.
+network	GenerateDataBlobsCharacterModelRoots	Generates serialized data blobs for different categories of replication data.
+network	GenerateDataBlobsParts	Generates serialized data blobs for different categories of replication data.
+ui	Layout	Runs the UI layout system: computes positions and sizes for all dirty GuiObjects.
+ui	Post-Layout Event Dispatch	Dispatches events after layout completes: fires AbsoluteSize/AbsolutePosition changed signals.
+ui	Layout Viewport	Computes layout for viewport-specific UI elements.
+ui	TweenService	Steps all active tweens forward by the frame's delta time.
+ui	updateGenericTweens	Updates non-property tweens (NumberSequence animations, etc.).
+ui	StyleEngine::update	Updates the UI style engine: resolves CSS-like style rules for GuiObjects.
+ui	StyleEngine::updateV2	Updates the UI style engine: resolves CSS-like style rules for GuiObjects.
+ui	StyleEngine::updateV3	Updates the UI style engine: resolves CSS-like style rules for GuiObjects.
+ui	StyleEngine::addRoot	Adds a new root element to the style engine's managed tree.
+ui	StyleEngine::update() - sync instances	Synchronizes styled instance state with the style engine's internal representation.
+ui	StyleEngine::updateSubtrees	Sub-phases of style resolution: tree traversal, property computation, and property application.
+ui	StyleEngine::resolveProperties	Sub-phases of style resolution: tree traversal, property computation, and property application.
+ui	StyleEngine::applyProperties	Sub-phases of style resolution: tree traversal, property computation, and property application.
+ui	applying property overrides	Applies the resolved style property values to each matched instance (the property-application step of the style update).
+ui	StyleAnimator::update	Updates style animations: processes archetype (visual state) transitions and computes interpolated values.
+ui	ProcessArchetypeChanges	Updates style animations: processes archetype (visual state) transitions and computes interpolated values.
+ui	ComputeAnimatedProperties	Updates style animations: processes archetype (visual state) transitions and computes interpolated values.
+ui	StyleTree::updateSelectors	Updates CSS-like selector matching when the instance tree changes.
+ui	StyleCache::update	Updates the style cache: invalidates and recomputes cached style resolutions.
+ui	load font family metadata	Loads font family metadata: parses font files to extract available weights, styles, and metrics.
+ui	lookup font	Looks up a font face in the font system and initiates loading if not already cached.
+ui	request font face load	Looks up a font face in the font system and initiates loading if not already cached.
+ui	TextRender::render	Renders text glyphs for a text element: submits glyph geometry to the GPU.
+ui	update GlyphRenderer list	Updates the list of active glyph renderers for font atlas management.
+ui	getBestFitProximityPrompts	Finds the best proximity prompts to display based on distance and screen position.
+ui	checkIfLineOfSightClear	Raycasts to check if a ProximityPrompt has clear line of sight to the player.
+ui	doRebuildRenderAndInputLists	Rebuilds the sorted lists of UI elements for rendering and input hit-testing.
+ui	reSortInputList	Re-sorts the UI input list after Z-order changes.
+ui	GuiService::getSelectionGroupIntersection	Computes the intersection of gamepad selection groups for navigation.
+ui	Move Gamepad Selection	Moves the gamepad UI selection cursor in a direction (up/down/left/right).
+ui	Rebuild Quadtree	Maintains the spatial quadtree used for fast UI hit-testing and the Z-order rendering list.
+ui	Update Quadtree	Maintains the spatial quadtree used for fast UI hit-testing and the Z-order rendering list.
+ui	Rebuild Z-order list	Maintains the spatial quadtree used for fast UI hit-testing and the Z-order rendering list.
+ui	UIQuadTree::processUpdateList	Processes pending spatial updates in the UI quadtree.
+ui	RelativeGui input	Processes input, gestures, and child-list rebuilds for a RelativeGui: a GuiObject that positions its children in relative 2D screen space.
+ui	RelativeGui gesture	Processes input, gestures, and child-list rebuilds for a RelativeGui: a GuiObject that positions its children in relative 2D screen space.
+ui	RelativeGui build vector	Processes input, gestures, and child-list rebuilds for a RelativeGui: a GuiObject that positions its children in relative 2D screen space.
+ui	LocalizationService::attemptTranslation	Attempts to translate UI text using localization tables.
+ui	attemptLocalization	Attempts to translate UI text using localization tables.
+ui	attemptDynamicTranslation	Attempts to translate UI text using localization tables.
+ui	LocalizationService::invalidateAutoTranslations	Invalidates cached auto-translations when locale changes or translation tables update.
+ui	TextScraper::ScraperJob::step	Scrapes text from the game for automatic localization table generation.
+ui	TextScraper::ClientScraperJob::stepDataModelJob	Scrapes text from the game for automatic localization table generation.
+ui	TextScraper::ServerScraperJob::stepDataModelJob	Scrapes text from the game for automatic localization table generation.
+ui	Path2D_Rebuild	Rebuilds a Path2D's spline and mesh geometry when it is marked dirty, during the UI render pass.
+ui	fillGuiVertices	Fills GPU vertex buffers with UI element geometry (quads, borders, gradients).
+ui	Process GuiEffect	Processes GuiEffect instances (UIBlur, etc.) during UI rendering.
+ui	UIDragDetector::dragStart	UIDragDetector lifecycle: handles the start, continuation, and end of a UI drag interaction.
+ui	UIDragDetector::dragContinue	UIDragDetector lifecycle: handles the start, continuation, and end of a UI drag interaction.
+ui	UIDragDetector::dragEnd	UIDragDetector lifecycle: handles the start, continuation, and end of a UI drag interaction.
+ui	UIDragDetector::restartDrag	Restarts a drag operation (e.g., after a constraint change during drag).
+ui	UIDragDetector::applyCallbacksInDragContinue	Invokes Lua callbacks during drag continuation.
+ui	UIDragDetector::applyDragBounds	Applies drag bounds constraints: restricts drag movement to defined regions, lines, planes, or rotations.
+ui	boundDragByBoundingRect	Applies drag bounds constraints: restricts drag movement to defined regions, lines, planes, or rotations.
+ui	boundRotate	Applies drag bounds constraints: restricts drag movement to defined regions, lines, planes, or rotations.
+ui	boundTranslateLine	Applies drag bounds constraints: restricts drag movement to defined regions, lines, planes, or rotations.
+ui	boundTranslatePlane	Applies drag bounds constraints: restricts drag movement to defined regions, lines, planes, or rotations.
+ui	GuiObject::processWithDragDetector	Processes input on a GuiObject that has a UIDragDetector attached.
+ui	LocalizationService::attemptDynamicTranslation	Attempts dynamic runtime translation of text content.
+ui	LocalizationService::attemptLocalization	Attempts to localize a text string using the active localization table.
+animation	AnimationTrack::stepRetargeted	Evaluates one animation track with retargeting applied: the main per-track step function.
+animation	AnimationTrack::clipApply	Applies the raw clip data (keyframes/curves) to produce joint transforms for one time sample.
+animation	stepRetargeted::accumulators	Accumulates retargeted joint transforms into the final pose blend buffer.
+animation	AnimationTrack::refreshTargetRig	Rebuilds the retargeting mapping when the target rig changes (e.g., avatar changes body shape).
+animation	refreshTargetRig::checkCache	Checks if the cached retargeting data is still valid for the current rig.
+animation	refreshTargetRig::newRetargeter	Builds a new retargeter for the current source-to-target rig pair: set up when an animation authored for one rig is played on a differently-proportioned rig.
+animation	AnimationTrack::createSrcRigForTrack	Constructs the source rig representation from the animation clip's skeleton data.
+animation	KeyframeSequence::apply	Applies a KeyframeSequence (legacy animation format) to produce joint transforms.
+animation	CurveAnimation::apply	Applies a CurveAnimation (modern animation format) to produce joint transforms.
+animation	ClipEvaluator::evaluate	Evaluates a generic animation clip: dispatches to the appropriate format handler.
+animation	IkControlManager::update	Updates all IkControl instances: runs inverse kinematics for each active IK chain.
+animation	AnimationRig::bindRigToR15Joints	Binds the animation rig to the R15 joint hierarchy of a character model.
+animation	R15ToR15Retargeter::initialize	Initializes the R15-to-R15 retargeting system for a source/target rig pair.
+animation	R15ToR15Retargeter::newInitialize	Initializes the R15-to-R15 retargeting system for a source/target rig pair.
+animation	retarget	Performs the actual retargeting computation: maps source joint transforms to target proportions.
+animation	RetargetFK	Forward kinematics phase of retargeting: transforms joints from source to target space.
+animation	RetargetIK	Inverse kinematics phase of retargeting: corrects end-effector positions after FK mapping.
+animation	AnimationGraph::update	Updates the animation graph state machine: evaluates transitions and advances node states.
+animation	AnimationGraph::evaluate	Evaluates the animation graph output: produces the final blended pose from all active nodes.
+animation	ModelSkinningTransformsView::reset	Resets the skinning transforms view, clearing cached bone transforms.
+animation	ModelSkinningTransformsView::rebuildView	Rebuilds the complete skinning transforms view for a model: maps bones to GPU-ready transform matrices.
+sound	updateFmod	Ticks the audio engine: passes pending datamodel changes into FMOD.
+sound	updatePanning	Updates 3D spatial panning for all active sound emitters based on listener position.
+sound	stepInstances	Steps all active sound instances: advances their state machines and checks for completion.
+sound	stepInstances_Parallel	Steps all active sound instances: advances their state machines and checks for completion.
+sound	updateReverb	Updates reverb parameters based on the listener's environment.
+sound	calculateTrace	Computes an audio occlusion trace between a sound source and the listener: traces the path through the scene to work out how much the sound is blocked or muffled by geometry.
+sound	FMOD::Output::mix	Evaluates the audio DSP graph: mixes all audio producers and effects into a final buffer for the soundcard.
+sound	release	Releases a sound resource: frees the underlying FMOD sound object.
+sound	FMODPlaybackChannel::createFMODChannel_	Creates a playback channel: initializes a hardware channel for a sound to play on.
+sound	FMODPlaybackChannel::setPlaying	Starts/stops playback on an audio channel.
+sound	FMODPlaybackChannel::setTimePosition	Seeks an audio channel to a specific time position.
+sound	SpeechEncoder::beginEncode	Begins a speech encoding session: initializes the encoder for capturing speech.
+sound	SpeechEncoder::encode	Encodes one chunk of audio data for speech-to-text processing.
+sound	SpeechEncoder::endEncode	Ends the speech encoding session: finalizes the encoded audio stream.
+sound	SpeechEncoder::encodeSpeech_DEPRECATED	Alternate speech encoding path (retained for compatibility).
+sound	SpeechEncoder::makeRequestBody	Constructs the HTTP request body for the STT API call.
+sound	SpeechEncoder::makeCallback	Creates the response callback for the STT API request.
+sound	SpeechEncoder::makeAndSendQuery	Sends the encoded speech to the speech-to-text server.
+input	ProcessInput	Top-level scope for processing all pending input events from the UserInputService on the render step.
+input	ProcessUIActions	Routes input events through ContextActionService UI-priority bindings.
+input	ProcessActions	Routes input events through ContextActionService game-world bindings.
+input	ProcessActionsInternal	Internal dispatch of action processing: iterates through bound actions and invokes matching handlers.
+input	UIS:InputBeganChangedEnd	Fires UserInputService.InputBegan, InputChanged, or InputEnded signals to Lua.
+input	UserInputService::processGestures	Processes pending touch gesture events (pinch, pan, rotate, tap, etc.).
+input	NullTool::onMouseHover	Performs hover detection: raycasts into the 3D scene under the mouse cursor to detect ClickDetectors and hoverable parts.
+input	NullTool::onMouseMove	Handles mouse-move while a ClickDetector already has input capture: updates the activated cursor and forwards the moved ray to that detector.
+input	DEPRECATED_ContextActionService::tryProcess	Alternate ContextActionService input processing path.
+input	GuiLayerCollector::processGesture	Routes a gesture event through the GUI input system to find which UI element should handle it.
+input	GuiLayerCollector::processDescendants	Walks the GUI hierarchy to find input targets for mouse/touch events.
+input	HapticMixer.run	Mixes haptic motor intensities from multiple sources and applies them to the gamepad.
+input	HapticService.getNextHapticIntensities	Collects pending haptic intensity requests from game scripts.
+input	updateControllers	Updates SDL gamepad controller state: polls connected controllers for button/axis changes.
+input	PollAllInput	Polls the platform input system for new events (Windows client): raw input, legacy input, or all input sources at once.
+input	PollRawInput	Polls the platform input system for new events (Windows client): raw input, legacy input, or all input sources at once.
+input	PollLegacyInput	Polls the platform input system for new events (Windows client): raw input, legacy input, or all input sources at once.
+navigation	computePath	Computes a navigation path from start to goal on the navmesh.
+navigation	navmeshWorkerFunction	Main navmesh worker loop: processes dirty tiles and regenerates their navigation meshes.
+navigation	rasterizeTile	Updates navigation tiles needed for a pathfinding request, usually followed by computePath which requires those tiles be up-to-date.
+navigation	getDirtyTilesForRegion	Identifies which navigation tiles overlap a changed region and need regeneration.
+navigation	preprocessParts	Preprocesses part geometry for rasterization: collects and transforms part shapes.
+navigation	preprocessTerrain	Preprocesses terrain for rasterization: extracts terrain geometry in the tile's bounds.
+navigation	ReadingTerrainBox	Reads terrain voxel data for a region: queries the terrain spatial structure.
+navigation	TerrainMeshWork	Converts terrain voxels to triangle mesh for rasterization.
+navigation	getPrimitivesOverlapping	Broadphase query: finds all physics primitives overlapping a pathfinding tile's bounds.
+navigation	rasterize	Core rasterization: converts triangles and terrain into heightfield voxels.
+navigation	rasterize/triangleMesh	Core rasterization: converts triangles and terrain into heightfield voxels.
+navigation	rasterize/Terrain	Core rasterization: converts triangles and terrain into heightfield voxels.
+navigation	buildCompactHeightfield	Builds a compact heightfield from the rasterized data: compresses the voxel grid.
+navigation	buildOffMeshConnections	Builds automatic off-mesh connections: jump, drop, and climb links derived from the heightfield geometry.
+navigation	buildRegions	Builds navigable regions by flood-filling connected walkable areas.
+navigation	buildContours	Builds contour outlines of navigable regions: extracts region boundaries.
+navigation	buildPolyMesh	Builds the polygon mesh from contours: creates the final navmesh triangulation.
+navigation	buildNavMeshTiles	Assembles the final navmesh tile from the polygon mesh: creates the runtime query tile data.
+voxel	read	Reads voxel data from the terrain spatial structure for a given region.
+voxel	read_vjm	Reads voxel data from the terrain spatial structure for a given region.
+voxel	write	Writes voxel data into terrain storage: the low-level write used both for terrain edits and for the writes that occur when terrain is loaded or streamed in.
+voxel	readRegionEmptyLod0	Reads a terrain region, returning quickly if LOD0 shows the region is empty.
+voxel	downsample	Downsamples terrain data to coarser LOD levels.
+voxel	downsampleAll	Downsamples terrain data to coarser LOD levels.
+voxel	downsampleAllVJM	Downsamples terrain data to coarser LOD levels.
+voxel	downsampleSdf	Downsamples the SDF (Signed Distance Field) representation of terrain.
+voxel	asyncDownsample	Deferred, time-budgeted terrain LOD operations (downsampling / upsampling).
+voxel	asyncUpsample	Deferred, time-budgeted terrain LOD operations (downsampling / upsampling).
+voxel	asyncDestroy	Asynchronously destroys terrain data for regions that have been cleared.
+voxel	rebuildAllLods	Rebuilds all LOD levels from scratch: expensive full-terrain LOD regeneration.
+voxel	compressedToSdf	Converts terrain between compressed storage format and SDF (Signed Distance Field) representation.
+voxel	sdfToCompressed	Converts terrain between compressed storage format and SDF (Signed Distance Field) representation.
+voxel	packSdf	Converts terrain between compressed storage format and SDF (Signed Distance Field) representation.
+voxel	unpackSdf	Converts terrain between compressed storage format and SDF (Signed Distance Field) representation.
+voxel	unclampSdfBox	Unclamps SDF values for specific material types: restores full-range values from clamped storage.
+voxel	unclampSolid	Unclamps SDF values for specific material types: restores full-range values from clamped storage.
+voxel	unclampWater	Unclamps SDF values for specific material types: restores full-range values from clamped storage.
+voxel	upsampleCompressed	Upsamples compressed terrain data to finer resolution levels.
+voxel	upsampleSolid	Upsamples compressed terrain data to finer resolution levels.
+voxel	generateGeometry	Generates triangle meshes from terrain voxel data for rendering.
+voxel	generateGraphicsGeometry	Generates triangle meshes from terrain voxel data for rendering.
+voxel	generateGraphicsGeometryPacked	Generates packed geometry for different render passes: main rendering, shadow maps, and virtual texture feedback.
+voxel	generateShadowGeometryPacked	Generates packed geometry for different render passes: main rendering, shadow maps, and virtual texture feedback.
+voxel	generatefeedbackGeometryPacked	Generates packed geometry for different render passes: main rendering, shadow maps, and virtual texture feedback.
+voxel	compactMeshVertices	Compacts mesh vertex arrays: removes unused vertices after geometry generation.
+voxel	addEdges	Builds the per-face edge-to-triangle adjacency map used to group terrain surface triangles into UV islands during texture unwrapping.
+voxel	growOctree	Adds another level to the terrain octree (increasing its depth) so it can hold coarser LOD levels.
+voxel	isEmpty	Checks if a terrain region is empty (no non-air cells).
+voxel	isHighLod	Queries the LOD state of terrain regions.
+voxel	getAvailableNonEmptyLod	Queries the LOD state of terrain regions.
+voxel	getCellLevel	Spatial queries on the terrain structure: finds non-empty cells or regions.
+voxel	getNonEmptyIds	Spatial queries on the terrain structure: finds non-empty cells or regions.
+voxel	getNonEmptyRegions	Spatial queries on the terrain structure: finds non-empty cells or regions.
+voxel	getNonEmptyRegionsInside	Spatial queries on the terrain structure: finds non-empty cells or regions.
+voxel	serialize	Serializes/deserializes terrain data for saving, networking, or streaming.
+voxel	serializeTerrainRegion	Serializes/deserializes terrain data for saving, networking, or streaming.
+voxel	deserialize	Serializes/deserializes terrain data for saving, networking, or streaming.
+voxel	unzipCells	Decompresses terrain cell data from compressed storage.
+voxel	erase	Erases terrain: sets cells to air material.
+voxel	eraseHigherResolution	Erases terrain: sets cells to air material.
+voxel	sweep	Runs the fast-sweep pass that propagates signed-distance-field values across the terrain voxel grid (part of unclamping SDF data for surface meshing/LOD).
+voxel	processModifyOperations	Processes batched terrain modification and read operations from the job queue.
+voxel	processModifyWrite	Processes batched terrain modification and read operations from the job queue.
+voxel	processReadOperations	Processes batched terrain modification and read operations from the job queue.
+voxel	getUnwrapData	Generates texture unwrapping data for terrain: computes UV coordinates for virtual texturing.
+voxel	getUnwrapDataHeightmap	Generates texture unwrapping data for terrain: computes UV coordinates for virtual texturing.
+voxel	getUnwrapDataOriented	Generates texture unwrapping data for terrain: computes UV coordinates for virtual texturing.
+voxel	placeUnwrappedCharts	Packs unwrapped texture charts into the atlas and builds atlas triangle data.
+voxel	buildAtlasTris	Packs unwrapped texture charts into the atlas and builds atlas triangle data.
+voxel	GridJob	The main terrain grid processing job: coordinates all per-frame terrain work.
+voxel	On Fragment Loaded	Processes a terrain fragment that has finished loading from disk or network.
+voxel	Decode PBC Chunk	Decodes a PBC (Packed Binary Chunk) of terrain data received from the network.
+voxel	UpdateRegionChangeListeners	Notifies listeners about terrain region changes (rendering, physics, streaming).
+voxel	approximateRegionAtLevel	Computes the bounding region (AABB) enclosing all terrain chunks present at a given LOD level.
+voxel	fixupLimits	Corrects sharp SDF transitions during unclamping: converts adjacent full/empty (±max) voxel pairs into ±0.5 boundary values.
+voice	GenerateAndRunOperations	Top-level voice operation loop: generates and executes pending voice operations (join, leave, mute, subscribe).
+voice	UpdateRecordedBuffer	Captures audio from the microphone and buffers it for processing.
+voice	RobloxAudioDevice::UpdateRecordedBuffer	Captures audio from the microphone and buffers it for processing.
+voice	RecordingDeviceManager::UpdateRecordedBuffer	Captures audio from the microphone and buffers it for processing.
+voice	ClientOperation::run	Executes one voice client operation (join room, publish stream, subscribe to peer, etc.).
+voice	CustomAudioProcessing::ProcessStream	Processes a voice audio stream: applies noise suppression, echo cancellation, and gain control.
+voice	CustomAudioProcessing::writeToAudioSink	Writes processed captured microphone audio into the capture sink that feeds the voice send/encode pipeline.
+voice	CustomAudioProcessing::CustomAudioProcessing	Initializes the custom audio processing pipeline.
+voice	CustomAudioMixer::Mix	Mixes multiple voice streams into the final audio output.
+voice	CustomAudioMixer::updateSources	Updates voice source positions and states for spatial audio mixing.
+voice	AudioDeviceSharedState::OnPostMix	Audio device callbacks: fire during the audio render pipeline for voice integration.
+voice	RobloxAudioDevice::OnPostMix	Audio device callbacks: fire during the audio render pipeline for voice integration.
+voice	RobloxAudioDevice::OnMidMix	Audio device callbacks: fire during the audio render pipeline for voice integration.
+voice	NeedMorePlayData	Audio device callbacks: signals that the playback device needs data or recording data is ready.
+voice	RecordedDataIsAvailable	Audio device callbacks: signals that the playback device needs data or recording data is ready.
+voice	RecordingDeviceManager::ProcessAndDeliverAudioBlock	Processes a recorded audio block and delivers it to the voice pipeline.
+voice	RecordingDeviceManager::ReadRecordingBuffer	Reads the recording ring buffer: extracts captured audio samples.
+voice	StreamTransactionMessageTransport::receive	Receives/sends voice transport messages over the voice data channel.
+voice	StreamTransactionMessageTransport::sendMessage	Receives/sends voice transport messages over the voice data channel.
+voice	ClientVoiceRtcStatsEmitVoiceRtcStatsState::nextImpl	Collects and emits voice statistics for voice quality monitoring.
+voice	ClientVoiceRtcStatsMonitorState::emitLegacyCombinedStats	Emits voice chat quality statistics (packet loss, jitter, RTT) for telemetry.
+voice	emitSplitStats	Emits voice chat quality statistics (packet loss, jitter, RTT) for telemetry.
+voice	ClientVoiceRtcStatsSubmitGetStatsAsyncState::nextImpl	Submits an async request for voice stats from the peer connection.
+voice	VoiceChatInternal::VoiceChatInternal()	VoiceChat system construction and initialization.
+voice	VoiceChatInternal::connectToSoundService	Connects/disconnects from the sound system and voice chat backend services.
+voice	connectToVoiceChatService	Connects/disconnects from the sound system and voice chat backend services.
+voice	disconnectFromVoiceChatService	Connects/disconnects from the sound system and voice chat backend services.
+voice	VoiceChatInternal::connectToVoiceChatService->onJoined	Voice chat event handlers: triggered when participants join, leave, start/stop publishing, or subscribe/unsubscribe.
+voice	onLeft	Voice chat event handlers: triggered when participants join, leave, start/stop publishing, or subscribe/unsubscribe.
+voice	onPublishBegan	Voice chat event handlers: triggered when participants join, leave, start/stop publishing, or subscribe/unsubscribe.
+voice	onPublishEnded	Voice chat event handlers: triggered when participants join, leave, start/stop publishing, or subscribe/unsubscribe.
+voice	onSubscribeBegan	Voice chat event handlers: triggered when participants join, leave, start/stop publishing, or subscribe/unsubscribe.
+voice	onSubscribeEnded	Voice chat event handlers: triggered when participants join, leave, start/stop publishing, or subscribe/unsubscribe.
+voice	VoiceChatInternal::SoundVoice	Voice service lifecycle handling: wires up (or tears down) VoiceChatService when it is added to or removed from the game; the paired handler tracks voice-API enrollment changes.
+voice	SoundVoice->onApiEnrollmentChanged	Voice service lifecycle handling: wires up (or tears down) VoiceChatService when it is added to or removed from the game; the paired handler tracks voice-API enrollment changes.
+voice	VoiceChatInternal::::DeviceRegistry::add	Manages audio input/output device registry: adds, changes, removes, and queries devices.
+voice	change	Manages audio input/output device registry: adds, changes, removes, and queries devices.
+voice	remove	Manages audio input/output device registry: adds, changes, removes, and queries devices.
+voice	getDevicesFor	Manages audio input/output device registry: adds, changes, removes, and queries devices.
+voice	VoiceChatInternal::::DeviceRegistry::add->propertyChanged	Handles an AudioDeviceInput Player-property change: re-maps which player owns a voice input device.
+voice	VoiceChatInternal::createAudioSink	Creates and destroys voice audio sinks. createAudioSink / createUnboundAudioSink produce per-participant output nodes; createSystemAudioSinkOutput / deleteSystemAudioSinkOutput attach/detach the system-audio ring buffer used for acoustic echo cancellation (AEC).
+voice	createSystemAudioSinkOutput	Creates and destroys voice audio sinks. createAudioSink / createUnboundAudioSink produce per-participant output nodes; createSystemAudioSinkOutput / deleteSystemAudioSinkOutput attach/detach the system-audio ring buffer used for acoustic echo cancellation (AEC).
+voice	createUnboundAudioSink	Creates and destroys voice audio sinks. createAudioSink / createUnboundAudioSink produce per-participant output nodes; createSystemAudioSinkOutput / deleteSystemAudioSinkOutput attach/detach the system-audio ring buffer used for acoustic echo cancellation (AEC).
+voice	deleteSystemAudioSinkOutput	Creates and destroys voice audio sinks. createAudioSink / createUnboundAudioSink produce per-participant output nodes; createSystemAudioSinkOutput / deleteSystemAudioSinkOutput attach/detach the system-audio ring buffer used for acoustic echo cancellation (AEC).
+voice	VoiceChatInternal::getAudibilityOf	Queries voice system state: audibility checks, device info, processing settings, error messages.
+voice	getAudioDevice	Queries voice system state: audibility checks, device info, processing settings, error messages.
+voice	getAudioProcessingSettings	Queries voice system state: audibility checks, device info, processing settings, error messages.
+voice	getAndClearCallFailureMessage()	Queries voice system state: audibility checks, device info, processing settings, error messages.
+voice	ClientVoiceRtcStatsMonitorState::emitSplitStats	Emits split (per-stream) voice quality statistics.
+video	MediaCodecDecoder::receiveFrame	Android MediaCodec hardware decoder: sends encoded packets and receives decoded frames.
+video	MediaCodecDecoder::sendPacket	Android MediaCodec hardware decoder: sends encoded packets and receives decoded frames.
+video	AlphaVideoMediaCodecDecoder::receiveFrame	Android alpha-channel video decoder (transparent video).
+video	AlphaVideoMediaCodecDecoder::sendPacket	Android alpha-channel video decoder (transparent video).
+video	MediaFoundationCodec::receiveFrameInternal	Windows Media Foundation codec: hardware-accelerated encode/decode on Windows.
+video	sendFrameInternal	Windows Media Foundation codec: hardware-accelerated encode/decode on Windows.
+video	receivePacketInternal	Windows Media Foundation codec: hardware-accelerated encode/decode on Windows.
+video	sendPacketInternal	Windows Media Foundation codec: hardware-accelerated encode/decode on Windows.
+video	MvtDecoder::receiveFrameInternal	MVT (Apple VideoToolbox) codec: Apple hardware encode/decode.
+video	releaseFrame	MVT (Apple VideoToolbox) codec: Apple hardware encode/decode.
+video	decoderCallback	MVT (Apple VideoToolbox) codec: Apple hardware encode/decode.
+video	MvtEncoder::encoderCallback	MVT (Apple VideoToolbox) codec: Apple hardware encode/decode.
+video	sendFrame	MVT (Apple VideoToolbox) codec: Apple hardware encode/decode.
+video	PS4VideoDec2Decoder::receiveFrameInternal	PlayStation 4 hardware video decoder.
+video	Av1SoftwareCodec::receiveFrameInternal	AV1 software codec: CPU-based AV1 decode.
+video	OpusSoftwareCodec::receiveFrameInternal	Opus audio codec: encodes and decodes Opus audio for voice/audio streaming.
+video	MediaCodecEncoder::receivePacket	Android hardware video encoder: feeds video frames to the platform encoder and dequeues the encoded packets.
+video	MediaCodecEncoder::sendFrame	Android hardware video encoder: feeds video frames to the platform encoder and dequeues the encoded packets.
+video	McaEncoder::receivePacketInternal	Apple/Mac AAC audio encoder (Core Audio): encodes PCM audio into AAC packets and dequeues them. (This is audio, even though it appears under the Video profiler group.)
+video	McaEncoder::sendFrame	Apple/Mac AAC audio encoder (Core Audio): encodes PCM audio into AAC packets and dequeues them. (This is audio, even though it appears under the Video profiler group.)
+video	VorbisSoftwareCodec::receivePacketInternal	Vorbis software audio codec: encodes PCM audio into Vorbis packets (encoder output step).
+video	VpxSoftwareCodec::receiveFrameInternal	VP8/VP9 software codec: CPU-based VP8/VP9 encode/decode.
+video	WinCodecDriver::receiveFrameInternal	Windows codec driver: dispatches encode/decode to the platform codec.
+video	WebmInputFormat::readPacket	Reads packets from a WebM container (demuxing).
+video	RvCodecReceive	High-level codec receive/send: wraps the platform-specific codec for the Rv (Roblox Video) pipeline.
+video	RvCodecSend	High-level codec receive/send: wraps the platform-specific codec for the Rv (Roblox Video) pipeline.
+video	VideoFeatureControl::save	Saves video feature control settings.
+video	VideoManager::incrementCounter	Increments video system counters for telemetry.
+video	VideoStream::renderStep	Per-frame video stream update: delivers decoded frames for rendering.
+video	convertToPng	Converts a video frame to PNG format (for screenshots/thumbnails).
+video	processPendingRequests	Processes pending video requests and advances the video system state.
+video	step	Processes pending video requests and advances the video system state.
+video	loadVideoCallback	Video asset loading and packet reading during playback.
+video	onAssetLoaded	Video asset loading and packet reading during playback.
+video	onReadAudio	Video asset loading and packet reading during playback.
+video	readPacket	Video asset loading and packet reading during playback.
+video	RVScale::rvsScale	Video frame scaling: resizes frames for different resolution targets.
+video	RvSchedulerService::runCallbacks	Dispatches scheduled video callbacks to a thread pool for asynchronous execution.
+video	ScreenDensity::getCurrentScreenDensity	Queries the current screen density for appropriate resolution selection.
+video	CanvasGroupHandle	Handles CanvasGroup video texture rendering.
+player	loadCharacterRig	Loads the character rig (R6 or R15 skeleton): creates the body part hierarchy and Motor6D joints.
+player	loadCharacterModel	Assembles the base character model: loads the rig, sets up the Humanoid, and installs character scripts.
+player	loadCharacterAppearanceAssets	Loads and applies appearance assets (clothing, body parts, face) to the character.
+player	applyCharacterAppearanceAssets	Loads and applies appearance assets (clothing, body parts, face) to the character.
+player	applyAppearanceAsset	Applies a single appearance asset to the character (one clothing item or body part).
+player	loadCharacterScripts	Installs the Animate script and other character scripts onto the spawned character.
+player	loadHumanoidAnimationScripts	Installs the Animate script and other character scripts onto the spawned character.
+player	destroyMotor6Ds	Destroys Motor6D joints during character teardown or rig swap.
+player	handleAvatarFetchResponse	Processes the avatar fetch API response: parses appearance data from the backend.
+player	ParentPlayer	Parents a Player instance into the Players service: the core player installation step.
+player	RemovePlayer	Removes a Player instance from the game: handles disconnection cleanup.
+slim	SlimController::update	Main update tick for the SLIM controller: orchestrates all SLIM work for the frame to update all models.
+slim	SlimController::updateBindings	Updates render bindings for SLIM models: connects SLIM data to the rendering system.
+slim	SlimController::updateLoadRequests	Processes load requests for SLIM model data (mesh, animation, texture streaming).
+slim	SlimController::makeStreamingDecisions	Determines which SLIM model LOD levels to stream in/out based on distance and budget.
+slim	SlimController::garbageCollect	Garbage-collects SLIM data that is no longer needed (model left view, LOD downgraded).
+slim	SlimController::removeBindings	Removes render bindings for SLIM models that are being unloaded.
+slim	SlimController2::update	Main update for the current SLIM controller implementation.
+slim	SlimController2::processCommands	Processes queued commands for SLIM models (load, unload, transition LOD).
+slim	SlimController2::updateLodStates	Updates LOD states for all SLIM models: determines current LOD level based on distance/budget.
+slim	SlimController2::updatePrepareRenderBindings	Prepares render bindings for the rendering system: sets up GPU data for SLIM models.
+slim	SlimLoadBalancerImpl::prepare	Prepares load balancing data: refreshes configuration and processes pending load responses for the frame.
+slim	SlimLoadBalancerImpl::computeScores	Computes priority scores for each SLIM model: determines who gets resources.
+slim	SlimLoadBalancerImpl::computeLodDownBias	Computes a bias toward lower LODs when memory/performance pressure is high.
+slim	SlimLoadBalancerImpl::makeOptimizationScores	Generates and sorts optimization scores for load-shedding decisions.
+slim	sortOptimizationScores	Generates and sorts optimization scores for load-shedding decisions.
+slim	SlimLoadBalancerImpl::balanceLoadsAndEvictions	Balances loading new model data against evicting low-priority data to stay within budget.
+slim	SlimLoadBalancerImpl::applyOptimization	Applies load balancing decisions: triggers actual load/evict operations.
+slim	SlimLoadBalancerImpl::processLoadResponses	Processes completed load operations: finalizes model data that finished loading.
+slim	SlimLoaderImpl::update	Updates the SLIM loader: processes the load queue and manages worker threads.
+slim	SlimLoaderImpl::workerStep	One worker thread step: processes the SLIM load pipeline: content-load, ACR, manifest, chunk, and load requests.
+slim	SlimLoaderImpl::loadSynchronousChunks	Loads SLIM data chunks that must be synchronous (blocking): used for immediate-need models.
+slim	SlimRenderer::updatePrepare	Prepares SLIM rendering data for the current frame: updates skinned bone data from replicated SLIM animation streams.
+slim	SlimRenderer::updatePrepareAnimations	Processes the SLIM animation-stream deletion queue: tears down animation streams for models that no longer need them.
+slim	SlimReplicationService::onHeartbeatClient	Per-frame replication update for SLIM data: sends/receives SLIM state changes over the network.
+slim	onHeartbeatServer	Per-frame replication update for SLIM data: sends/receives SLIM state changes over the network.
+lc	deformBase	Builds RBF deformation solutions for WrapDeformer-equipped parts in the base layer: computes how each body part's cage transforms from its rest pose to the deformed pose.
+lc	deformFileMeshData	Deforms a file mesh (asset mesh) using cage data: reshapes a clothing mesh to fit the body.
+lc	wrapDeformers	Processes all WrapDeformer instances: applies layered clothing deformations.
+lc	solvePose	Runs the layered-clothing deformation for one avatar: from pose setup through fitting the clothing to the body.
+lc	solver	Runs the layered-clothing deformation for one avatar: from pose setup through fitting the clothing to the body.
+lc	fitting	Runs the layered-clothing deformation for one avatar: from pose setup through fitting the clothing to the body.
+lc	finalSolution	Computes the final solution for the deformation: output mesh positions.
+lc	createLayers	Creates and processes individual clothing layers in the deformation stack.
+lc	layer	Creates and processes individual clothing layers in the deformation stack.
+lc	createPieces	Creates deformation pieces from the clothing mesh: segments the mesh for independent deformation.
+lc	expand	Expands clothing layers outward from the body: adds thickness and prevents interpenetration.
+lc	expand layer	Expands clothing layers outward from the body: adds thickness and prevents interpenetration.
+lc	puffines	Expands clothing layers outward from the body: adds thickness and prevents interpenetration.
+lc	target	Builds the deformation field for body target parts: maps the original cage to the compressed cage positions so the body mesh deforms inward under clothing.
+lc	createAlternateMeshes	Creates deformed mesh for fitted layered clothing.
+lc	compress	Geometrically compresses stacked clothing layers: fits lower cage layers to the deformed upper layers so layers don't interpenetrate.
+lc	compressBody	Geometrically compresses stacked clothing layers: fits lower cage layers to the deformed upper layers so layers don't interpenetrate.
+lc	writeFileMesh	Serializes a deformed layered-clothing mesh into the file-mesh format so it can be written to the persistent cache and evicted from memory.
+lc	serializeEvictableMeshes	Serializes mesh data that can be evicted from memory and reloaded later.
+lc	applyHSR	Applies the HSR (Hidden Surface Removal) pass: removes body-mesh surfaces fully hidden beneath clothing layers so they aren't rendered.
+lc	Dispatcher::tick	Ticks the deformation job dispatcher: processes queued deformation work.
+lc	SceneUpdater::forceUpdateAllExistingDeformers	Forces every existing layered-clothing deformer to re-run in one pass.
+lc	invalidate instances	Invalidates deformation instances that need recalculation (body shape changed, clothing added).
+lc	forceSyncUpdate	Forces a synchronous (blocking) deformation update: waits for results immediately.
+lc	rbxStorageSet	Stores deformation cache data in RbxStorage for persistence.
+systems	Async_Mesh	Background mesh asset loading: decodes and prepares mesh data from downloaded assets.
+systems	Async_Texture	Background texture asset loading: decodes image data into GPU textures.
+systems	Dynamic Flag Reloader	Reloads dynamic fast flags from the CDN: checks for updated flag values.
+systems	InstallDefaultScripts	Initializes the default StarterPlayerScripts (PlayerModule: control, camera, and player-script loader) once at service startup.
+systems	RbxStorage::asyncWrite	Asynchronously writes data to RbxStorage, the engine's internal storage backend.
+systems	RbxStorage::cleanupThreadFunc	Background cleanup thread for RbxStorage: removes expired entries.
+systems	RbxStorage::rollingTelemetry	Emits rolling telemetry about storage usage and performance.
+systems	read_or_mmap	Reads or memory-maps a file from storage.
+systems	timerServiceOnHeartbeat	Steps the timer service: fires any timers whose deadlines have passed.
+systems	timerServiceDelay	Schedules or cancels a timer in the timer service.
+systems	timerServiceCancel	Schedules or cancels a timer in the timer service.
+systems	ProbeCPUFrequency	Measures CPU frequency: used for accurate timing calibration.
+systems	notifyHeartbeatAlive	Pings the hang detector to indicate the heartbeat is still running.
+systems	print	Scope for engine print/log output (when profiled).
+jobs	TS::Step	One step of the TaskScheduler: selects and dispatches the next ready job.
+jobs	TS::JobStep	Executes one job's step() function: the inner scope of actual job work.
+jobs	TS::JobWait	A job is waiting for a condition (blocked by tryJobAgain mechanism).
+jobs	TS::ArbiterStep	Steps the arbiter: manages job ordering within one DataModel context.
+jobs	TS::Reschedule	Reschedules a job that has more work remaining.
+jobs	TS::GC	TaskScheduler garbage collection: removes completed or dead jobs.
+jobs	AsyncTask	Executes an asynchronous task from a task queue.
+jobs	Heartbeat	The per-frame heartbeat job: runs all heartbeat subscribers and RunService.Heartbeat callbacks.
+jobs	Simulation	The physics simulation job: steps humanoids, animation, physics solver at fixed rate.
+jobs	RenderJob	The main rendering job: executes the full render pipeline (Perform phase).
+jobs	PreRenderJob	The pre-render job: runs the render step ahead of the main render job (and updates VR state on VR platforms).
+jobs	SimpleRenderStepJob	A render-step job used in headless / minimal rendering contexts. Calls the same render step as the main render jobs.
+jobs	InputDispatch	Dispatches input events: processes keyboard, mouse, touch, and gamepad input.
+jobs	LuaGc	Runs the Luau garbage collector as a scheduled job.
+jobs	WaitingHybridScriptsJob	Resumes scripts waiting on Instance:WaitForChild() or task.wait().
+jobs	Allocate Bandwidth and Run Senders	Allocates network bandwidth budget and sends replication data to clients.
+jobs	Replicator ProcessPackets	Processes received network packets: deserializes incoming replication data.
+jobs	Replicator SendData	Sends queued instance and property data to connected clients.
+jobs	Replicator StreamData	Streams instances to/from clients based on proximity.
+jobs	Replicator GC Job	Manages instance-streaming region lifecycle on the client: pauses, expands, and garbage-collects streamed regions based on the character's position.
+jobs	Replicator StatsSender	Sends replicator statistics for diagnostics.
+jobs	receive physics Mega Job	Receives and applies physics state updates from the server.
+jobs	Streaming Solver V2	Computes which instances each client should have streamed in.
+jobs	InstanceObjectManager Job	Manages instance lifecycle for streaming: creates/destroys instances as they stream in/out.
+jobs	Distributed Physics Ownership	Determines whether the server or a client has authority over certain instances such as parts.
+jobs	Net PacketReceive	Receives raw network packets from the transport layer.
+jobs	Net Peer Send	Sends raw network packets to connected peers.
+jobs	Net Peer Stats	Collects network peer statistics (latency, bandwidth, packet loss).
+jobs	Network Join Processor	Processes player join requests: builds the initial world snapshot.
+jobs	Network Quality Processor	Periodic server-side per-connection maintenance jobs. Each runs over all client connections on a throttled interval (a few times per second).
+jobs	Network Quality Responder	Periodic server-side per-connection maintenance jobs. Each runs over all client connections on a throttled interval (a few times per second).
+jobs	Network Disconnect Clean Up	Cleans up after a player disconnects.
+jobs	ServerToClientSender	Sends real-time text translations from the server to a specific client (server-side job).
+jobs	Sound	The runtime Sound job advances the audio mix each frame; Sound Job Studio is a Studio-only job that steps sound-asset loading into channels.
+jobs	Sound Job Studio	The runtime Sound job advances the audio mix each frame; Sound Job Studio is a Studio-only job that steps sound-asset loading into channels.
+jobs	NavigationJob	Processes navigation mesh generation on a background thread.
+jobs	PathUpdateJob	Updates computed paths when the navmesh changes.
+jobs	GridJob	The terrain worker job: processes terrain read/write/LOD operations.
+jobs	Video	Video playback job: steps VideoFrame playback each frame (VideoService clients, playback managers, and thumbnail generation).
+jobs	VideoCaptureTimer	Monitors elapsed time during video capture and stops capture when duration limit is reached or render buffer timeout occurs.
+jobs	VideoStreamMonitor	Monitors active video streams and closes a stream when no new frames have arrived for longer than a timeout (derived from the stream's frame rate).
+jobs	Format Muxer	Muxes audio/video streams into a container format.
+jobs	LocalPlaybackJob	Handles local video playback.
+jobs	DataStoreJob	Manages DataStore request execution including adding throttling budgets, executing throttled and retry requests, refetching cached keys, and refreshing locks.
+jobs	MemoryStoreJob	Processes MemoryStore requests.
+jobs	PlayerDataJob	Handles player-specific data operations.
+jobs	ModelMesh	Computes optimized mesh representations of 3D models for LOD rendering, processing changed models and managing async mesh generation.
+jobs	ThumbnailFetchJob	Fetches asset thumbnails.
+jobs	BlockingRead	Synchronous and asynchronous terrain voxel-grid reads: read voxel channel data (material/volume) from the terrain grid via the VoxelJobManager.
+jobs	ReadAsync	Synchronous and asynchronous terrain voxel-grid reads: read voxel channel data (material/volume) from the terrain grid via the VoxelJobManager.
+jobs	AnalyticsServiceJob	Batches and sends analytics events.
+jobs	CollectionServiceJob	Collects per-frame CollectionService tag operation metrics, processes pending player disconnections for tag rule cleanup, and reports telemetry.
+jobs	Romark Phase Tracking Job	Tracks performance phases for telemetry.
+jobs	ScreenTimeHeartbeatJob	Executes a periodic heartbeat for screen time tracking.
+jobs	DataModelSnapshotJob	Captures DataModel state snapshots.
+jobs	SoapMicroprofilingHeartbeatJob	Profiling heartbeat for server diagnostics.
+jobs	HttpRbxApiJob	Processes HTTP API requests to Roblox services.
+jobs	LogServiceJob	Batches and processes log events for analytics/telemetry on a 1 Hz interval.
+jobs	HangDetectionJob	A per-frame heartbeat job that marks the main loop alive; a background watcher thread flags a hang if the heartbeat stops.
+jobs	NotifyAliveJob	Periodically signals that the main thread is responsive.
+jobs	MemoryPrioritizationJob	A periodic client-side job that monitors how much memory the app is using against what's available and tracks the current level of memory pressure. As memory runs low it asks memory-holding systems to release memory so the app stays within the device's memory budget. Runs on mobile and Windows clients, and matters most on memory-constrained devices such as phones and tablets.
+jobs	TimerTickerJob	Advances engine timer ticks.
+jobs	PhysicsTrackerJob	Collects physics state changes (position/rotation) for BaseParts that moved and batches them by frame intervals.
+jobs	CreatorConfigProviderPollingJob	Polls and reports creator configuration settings.
+jobs	CreatorConfigProviderReportingJob	Polls and reports creator configuration settings.
+jobs	CreatorConfigPlatformProviderPollingJob	Polls and reports creator configuration settings.
+jobs	CreatorConfigPlatformProviderReportingJob	Polls and reports creator configuration settings.
+jobs	PlayStationTerminateMsgDialogJob	PlayStation platform: handles termination message dialogs.
+jobs	RCCInstanceTrackingDMJob	Server instance tracking.
+jobs	PluginOTAJob	Over-the-air plugin update checking.
+jobs	ModifyResolveUnavailable	Resolves unavailable terrain modification requests.
+jobs	TextScraper::ScraperJob	Text scraping jobs for automatic localization.
+jobs	TextScraper::ServiceScraperJob	Text scraping jobs for automatic localization.
+jobs	TotalPlayerCountJob_	Tracks total player count for analytics services.
+jobs	EventBroadcastrelayFireEventJob	Fires queued events through the cross-DataModel event-relay system.
+jobs	WorkspaceTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	ScriptContextTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	HumanoidParallelManagerTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	AnimatorParallelManagerTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	SlimReplicationTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	SmoothClusterTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	SceneUpdaterTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	DataModelCharacterTaskQueue	Various task queues that batch operations for their respective subsystems.
+jobs	MegaReplicatorTaskQueue	Server-side replication task queues. MegaReplicatorTaskQueue runs the per-frame work of sending replicated state out to connected clients: property changes, physics and touch updates, instance streaming, and the initial snapshot sent to joining players; MegaReplicatorPPRTaskQueue processes incoming physics updates in parallel. Both run on the server, so a wide block here is server frame time, not the client's.
+jobs	MegaReplicatorPPRTaskQueue	Server-side replication task queues. MegaReplicatorTaskQueue runs the per-frame work of sending replicated state out to connected clients: property changes, physics and touch updates, instance streaming, and the initial snapshot sent to joining players; MegaReplicatorPPRTaskQueue processes incoming physics updates in parallel. Both run on the server, so a wide block here is server frame time, not the client's.
+jobs	Write Marshalled	Thread-safe operations that are marshalled to the DataModel thread. Write requires write lock, Read requires read lock, None requires no lock.
+jobs	Read Marshalled	Thread-safe operations that are marshalled to the DataModel thread. Write requires write lock, Read requires read lock, None requires no lock.
+jobs	None Marshalled	Thread-safe operations that are marshalled to the DataModel thread. Write requires write lock, Read requires read lock, None requires no lock.
+profiler-runtime	MicroProfileFlip	The profiler's per-frame housekeeping: collects timing data and advances the frame counter.
+profiler-runtime	Draw	Renders the profiler's on-screen UI (bar view, graph view, detailed view).
+profiler-runtime	DrawBarView	Renders the profiler's on-screen UI (bar view, graph view, detailed view).
+profiler-runtime	Draw Graph	Renders the profiler's on-screen UI (bar view, graph view, detailed view).
+profiler-runtime	Detailed View	Renders the profiler's on-screen UI (bar view, graph view, detailed view).
+profiler-runtime	ThreadLoop	The profiler's data collection thread loop.
+profiler-runtime	Clear	Clears per-frame data and accumulates statistics across frames.
+profiler-runtime	Accumulate	Clears per-frame data and accumulates statistics across frames.
+profiler-runtime	ContextSwitchSearch	Searches for OS thread context switches for the profiler's context-switch visualization.
+profiler-runtime	FrameCheck	FrameCheck flags profiler frames whose capture data is incomplete (a thread's log buffer wrapped mid-frame); CPUFreq samples the CPU clock speed each frame.
+profiler-runtime	CPUFreq	FrameCheck flags profiler frames whose capture data is incomplete (a thread's log buffer wrapped mid-frame); CPUFreq samples the CPU clock speed each frame.
+profiler-runtime	MpDataUpdate	Processes completed frames into the profiler's live data view: updates timer/thread registrations and feeds frame timing data into the timeline buffer.
+profiler-runtime	WebServerUpdate	Updates the profiler web server (for remote viewing via browser).
+profiler-runtime	Thread (BG)	A fiber is actively executing.
+profiler-runtime	Thread (FG)	A fiber is actively executing.
+profiler-runtime	Sleep	A worker thread is idle: waiting for new work to be scheduled.
+profiler-runtime	Sched	The scheduler is between fibers: selecting the next fiber to resume.
+profiler-runtime	$namecall	A :Method() call on a Roblox instance.
+profiler-runtime	$index	A .Property or [key] read on a Roblox instance.
+profiler-runtime	$newindex	A .Property = value or [key] = value write on a Roblox instance.
+profiler-runtime	$call	Executes a Roblox instance member function or yielding function that was already resolved.
+telemetry	telem	Gathers performance data v2: collects per-frame timing samples from telemetry-enabled scopes.
+telemetry	perfdata_v2	Gathers performance data v2: collects per-frame timing samples from telemetry-enabled scopes.
+telemetry	perfdata_v2_sendphase	Sends gathered performance data to the backend: the network transmission phase.
+telemetry	prof_v2	Aggregates performance-statistics telemetry: FPS and frame-time averages/min/max plus quality-level percentiles.
+telemetry	profileTelemetry_v2	Aggregates performance-statistics telemetry: FPS and frame-time averages/min/max plus quality-level percentiles.
+telemetry	gfx	Gathers graphics/rendering telemetry: GPU/adapter info, display resolution, lighting counts, quality level, and render-pass stats.
+telemetry	memory	Gathers memory telemetry: heap usage, texture memory, mesh memory, Luau heap size.
+telemetry	memory_v2	Gathers memory telemetry: heap usage, texture memory, mesh memory, Luau heap size.
+telemetry	script	Gathers script telemetry: Luau garbage-collection time (GC assist and step) and heap size, for the game and core-script VMs.
+telemetry	avatar	Gathers avatar memory telemetry: humanoid count, texture memory, and mesh memory usage.
+telemetry	sessionTracking_v2	Per-session telemetry aggregation: gathers and records the session's periodic perf-data and stability markers.
+telemetry	sessionTracking_ph2	Per-session telemetry aggregation: gathers and records the session's periodic perf-data and stability markers.
+telemetry	send	Sends a telemetry batch to the backend.
+telemetry	Counter::send	Telemetry transmission operations: sends counters, ephemeral stats, events, and statistics to the analytics backend.
+telemetry	EphemeralCounter::send	Telemetry transmission operations: sends counters, ephemeral stats, events, and statistics to the analytics backend.
+telemetry	EphemeralStat::send	Telemetry transmission operations: sends counters, ephemeral stats, events, and statistics to the analytics backend.
+telemetry	Event::send	Telemetry transmission operations: sends counters, ephemeral stats, events, and statistics to the analytics backend.
+telemetry	Stat::send	Telemetry transmission operations: sends counters, ephemeral stats, events, and statistics to the analytics backend.
+misc	SkeletonWatcher::createAndBindToSkeleton	Creates a skeleton watcher and binds it to a character's skeleton: monitors rig changes for animation invalidation.
+misc	SkeletonWatcher::create	Creates a skeleton watcher and binds it to a character's skeleton: monitors rig changes for animation invalidation.
+misc	SkeletonWatcher::bindToSkeleton	Creates a skeleton watcher and binds it to a character's skeleton: monitors rig changes for animation invalidation.
+misc	allocatePose	Pose buffer management: allocates pose storage, prepares pose data, fetches physics/animation state, builds the skeleton structure, and maps bones by hash.
+misc	getPosePrepare	Pose buffer management: allocates pose storage, prepares pose data, fetches physics/animation state, builds the skeleton structure, and maps bones by hash.
+misc	fetchPhysics	Pose buffer management: allocates pose storage, prepares pose data, fetches physics/animation state, builds the skeleton structure, and maps bones by hash.
+misc	fetchAnimation	Pose buffer management: allocates pose storage, prepares pose data, fetches physics/animation state, builds the skeleton structure, and maps bones by hash.
+misc	buildSkeleton	Pose buffer management: allocates pose storage, prepares pose data, fetches physics/animation state, builds the skeleton structure, and maps bones by hash.
+misc	getBoneIndicesBySortedBoneHashes	Pose buffer management: allocates pose storage, prepares pose data, fetches physics/animation state, builds the skeleton structure, and maps bones by hash.
+misc	A2cInference	Audio-driven and video-driven face-animation inference: runs ML models to generate facial animation from audio or camera input.
+misc	V2cInference	Audio-driven and video-driven face-animation inference: runs ML models to generate facial animation from audio or camera input.
+misc	completeSdkSetup_AudioOnly	Completes face tracker SDK setup for audio-only or full model delivery modes.
+misc	completeSdkSetup_ForModelDelivery	Completes face tracker SDK setup for audio-only or full model delivery modes.
+misc	initAsync_ModelDelivery_JIT	Async initialization of the face tracking model delivery system: JIT setup and model download service launch.
+misc	initAsync_ModelDelivery_SetupAndLaunchMDS	Async initialization of the face tracking model delivery system: JIT setup and model download service launch.
+misc	FinalDMTask_ModelDelivery	Final DataModel task for face tracking model delivery completion.
+misc	GenerateHSRData	Computes which mesh surfaces are occluded by cage geometry, using reference, cage, and parent mesh data to generate compression-optimized hidden-surface-removal metadata.
+misc	generate HSR data	Computes which mesh surfaces are occluded by cage geometry, using reference, cage, and parent mesh data to generate compression-optimized hidden-surface-removal metadata.
+misc	HSR data deserialize	Serializes/deserializes HSR data for network transfer or disk caching.
+misc	HSR data serialization	Serializes/deserializes HSR data for network transfer or disk caching.
+misc	generate WrapLayer HSR data	Generates HSR data for specific deformation targets: wrap layers, inner cage, and outer cage.
+misc	generate from inner cage HSR data	Generates HSR data for specific deformation targets: wrap layers, inner cage, and outer cage.
+misc	generate to outer cage HSR data	Generates HSR data for specific deformation targets: wrap layers, inner cage, and outer cage.
+misc	solutionBuild	Builds the deformation solution for mesh fitting.
+misc	deduplication/masking	Deduplicates control points and applies masking for interpolation.
+misc	distance_matrix	Computes distance and target matrices for deformation interpolation.
+misc	target_matrix	Computes distance and target matrices for deformation interpolation.
+misc	factorize	Solver operations for the deformation system; cached for reuse across frames. solve_reuse_llt reuses the cached factorization. llt_cache_hit fires when the cache is valid.
+misc	solve_reuse_llt	Solver operations for the deformation system; cached for reuse across frames. solve_reuse_llt reuses the cached factorization. llt_cache_hit fires when the cache is valid.
+misc	llt_cache_hit	Solver operations for the deformation system; cached for reuse across frames. solve_reuse_llt reuses the cached factorization. llt_cache_hit fires when the cache is valid.
+misc	IO::Process	I/O dispatcher: IO::Process runs a blocking call thread worker with thread monitoring disabled. IO::Request executes individual blocking call function requests in a background thread.
+misc	IO::Request	I/O dispatcher: IO::Process runs a blocking call thread worker with thread monitoring disabled. IO::Request executes individual blocking call function requests in a background thread.
+misc	CallMessage	Platform-specific function marshalling: runs a callback on the thread it was marshalled to. On Android this is CallMessage (runs the callback on the main thread, with exception handling); some other platforms use marshalledJob instead.
+misc	marshalledJob	Platform-specific function marshalling: runs a callback on the thread it was marshalled to. On Android this is CallMessage (runs the callback on the main thread, with exception handling); some other platforms use marshalledJob instead.
+misc	parallelFor	Generic parallel-for dispatch: distributes iterations across worker threads.
+misc	cullLights	Culls lights against the froxel grid: determines which lights affect which screen regions. CPU variant for fallback path.
+misc	cullLightsCPU	Culls lights against the froxel grid: determines which lights affect which screen regions. CPU variant for fallback path.
+misc	uploadGPULightCullData	Uploads light culling data and rendering data to the GPU for the clustered lighting system.
+misc	uploadGPULightRenderData	Uploads light culling data and rendering data to the GPU for the clustered lighting system.
+misc	Gather	Gathers light data, copies to staging buffers, and writes back results from GPU.
+misc	Memcpy	Gathers light data, copies to staging buffers, and writes back results from GPU.
+misc	WriteBack	Gathers light data, copies to staging buffers, and writes back results from GPU.
+misc	Load font	Loads a font into the graphics system.
+misc	commitChanges	GPU command buffer operations: creates command buffers, records commands, commits changes, and submits to the GPU queue.
+misc	commitCommandBuffer	GPU command buffer operations: creates command buffers, records commands, commits changes, and submits to the GPU queue.
+misc	makeCommandBuffer	GPU command buffer operations: creates command buffers, records commands, commits changes, and submits to the GPU queue.
+misc	queueSubmit	GPU command buffer operations: creates command buffers, records commands, commits changes, and submits to the GPU queue.
+misc	BasePacketSender.processPendingTx	Processes pending packet transmissions: sends queued network data.
+misc	BasePacketSenderDeprecated.processPendingTx	Processes pending packet transmissions: sends queued network data.
+misc	PacketSenderDeprecated.processPendingTx	Processes pending packet transmissions: sends queued network data.
+misc	ConnectionHandler.handle	Handles incoming connections and listener events at the transport layer.
+misc	ListenerHandler.handle	Handles incoming connections and listener events at the transport layer.
+misc	QuicPacketReader.onRecv	Transport I/O: reads QUIC packets, runs the libuv event loop, and processes system events.
+misc	LibuvEventLoop.runOnce	Transport I/O: reads QUIC packets, runs the libuv event loop, and processes system events.
+misc	SysEventLoop.processAllEvents	Transport I/O: reads QUIC packets, runs the libuv event loop, and processes system events.
+misc	ModelLODComputation	ModelLODComputation generates optimized mesh representations for model LOD rendering. GetGeometryForComputation collects geometry from CSG/MeshParts/BaseParts. fetchModelMeshDependencies async-loads all mesh/texture dependencies.
+misc	GetGeometryForComputation	ModelLODComputation generates optimized mesh representations for model LOD rendering. GetGeometryForComputation collects geometry from CSG/MeshParts/BaseParts. fetchModelMeshDependencies async-loads all mesh/texture dependencies.
+misc	fetchModelMeshDependencies	ModelLODComputation generates optimized mesh representations for model LOD rendering. GetGeometryForComputation collects geometry from CSG/MeshParts/BaseParts. fetchModelMeshDependencies async-loads all mesh/texture dependencies.
+misc	new Texture	D3D11-specific GPU operations: commits pending state changes and creates texture resources.
+misc	AdGuiHeartbeat	Per-frame ad system heartbeats: updates ad GUI state and checks ad visibility.
+misc	VisibilityHeartbeat	Per-frame ad system heartbeats: updates ad GUI state and checks ad visibility.
+misc	AdPortalValidate	Validates ad portal state and collects performance data for ad telemetry.
+misc	getPerfData	Validates ad portal state and collects performance data for ad telemetry.
+misc	Raycasting	Ad visibility checks: Raycasting casts a ray to test whether the ad surface is occluded, while VisibilityCheck evaluates screen-space area coverage and tracks viewability history.
+misc	VisibilityCheck	Ad visibility checks: Raycasting casts a ray to test whether the ad surface is occluded, while VisibilityCheck evaluates screen-space area coverage and tracks viewability history.
+misc	App	Submits a marshalled function call from a background thread to the main thread.
+misc	Submit	Submits a marshalled function call from a background thread to the main thread.
+misc	Execute	Executes a marshalled function call on the main thread.
+misc	ProcessMessages	Processes all pending marshalled messages on the main thread.
+misc	ProcessMessagesOfType	Processes messages of a specific type/priority.
+misc	OnAsyncEvent (Windows)	Runs a function marshalled onto the main thread: the handler for an async Windows event.
+misc	StepEngineCamera	Steps the engine camera system and advances the camera subject (target tracking).
+misc	StepSubject	Steps the engine camera system and advances the camera subject (target tracking).
+misc	Initialize Scratch	Initialize Scratch creates buffers for vertex normals, positions, and validity tracking. deformVertices applies cage deformation to mesh vertices using precomputed solutions.
+misc	deformVertices	Initialize Scratch creates buffers for vertex normals, positions, and validity tracking. deformVertices applies cage deformation to mesh vertices using precomputed solutions.
+misc	HashSetInsert	Hash set insertion for terrain chunk tracking and terrain region change notifications.
+misc	onTerrainRegionChanged	Hash set insertion for terrain chunk tracking and terrain region change notifications.
+misc	AssetProvider	One cycle of the asset provider workflow executor: processes asset loading steps.
+misc	AssetProviderWorkflowExecutorCycle	One cycle of the asset provider workflow executor: processes asset loading steps.
+misc	onWorkflowComplete	Offloads asset workflow completion telemetry outside the hot loop.
+misc	CSG	Executes a CSG boolean operation (union, intersect, subtract) on meshes.
+misc	csgFunc	Executes a CSG boolean operation (union, intersect, subtract) on meshes.
+misc	commit	Commits CSG results: finalizes the computed mesh and updates the PartOperation.
+misc	getInstancesThatNeedFetching	Categorizes CSG operand instances into those needing validation, asset fetching, or rebuilding.
+misc	collision geometry	Generates physics collision geometry from CSG results.
+misc	Generate physics data	Generates physics collision geometry from CSG results.
+misc	dcd convert	Generates physics collision geometry from CSG results.
+misc	planesForVertex	Collects the BSP planes that pass through a given vertex during CSG computation.
+misc	Terrain	Casts a ray against terrain geometry.
+misc	castRay	Casts a ray against terrain geometry.
+misc	generateTilesWorker	Generates terrain tiles from heightmap data.
+misc	generateTile	Generates terrain tiles from heightmap data.
+misc	SDFFromHeightMap	Generates terrain tiles from heightmap data.
+misc	importHeightmapSetup	Sets up and processes heightmap import operations.
+misc	drainImportQueue	Sets up and processes heightmap import operations.

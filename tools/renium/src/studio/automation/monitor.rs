@@ -15,11 +15,11 @@ use crate::studio::{fps, headless};
 
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
-    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "assets", "network", "heap", "analyze", "compare"])]
+    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "assets", "network", "heap", "analyze", "compare", "means"])]
     action: String,
     #[arg(
         value_name = "FILE",
-        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze, or several for a line each; for compare two or more, in turns of A and B"
+        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze, or several for a line each; for compare two or more, in turns of A and B. For means names of scopes"
     )]
     files: Vec<PathBuf>,
     #[arg(
@@ -89,11 +89,34 @@ pub(crate) struct MonitorArgs {
     repeat: Vec<String>,
     #[arg(
         long,
-        help = "Entries in each list: 10 by default, 5 in heap and with --repeat"
+        help = "Entries in each list: 10 by default, 5 in heap and with --repeat and --worst"
     )]
     top: Option<usize>,
-    #[arg(long, help = "analyze: one frame, by the number the lists give")]
-    frame: Option<u32>,
+    #[arg(
+        long,
+        value_name = "N or N-M",
+        value_parser = frames,
+        help = "analyze: one frame, by the number the lists give, or several, as in 84-120"
+    )]
+    frame: Option<(u32, u32)>,
+    #[arg(
+        long,
+        value_name = "WHEN",
+        help = "analyze: the frames in which a scope or label ran (boom), or a time between two edges, each a label, seconds or nothing (2..4.5, boom..boomOver, boom..+2), beside the other frames"
+    )]
+    during: Option<String>,
+    #[arg(
+        long,
+        value_name = "WHAT",
+        help = "analyze: a table over time with a line for each frame (frame), for so many seconds (0.5) or for each label of a name ('MARK_*'); --scope gives it columns"
+    )]
+    each: Option<String>,
+    #[arg(
+        long,
+        value_name = "BY",
+        help = "analyze: the frames with the most of this and what was in them: game (without Studio's and Renium's own work), scripts, another part of splitMs, gpu, frame or the name of a scope"
+    )]
+    worst: Option<String>,
     #[arg(
         long,
         help = "analyze: scopes whose name holds this, with callers and contents; * wildcard, | alternatives"
@@ -238,10 +261,26 @@ impl Parameters {
     }
 }
 
+/// The first and the last frame of `84` or `84-120`.
+fn frames(text: &str) -> Result<(u32, u32), String> {
+    let (from, to) = text.split_once('-').unwrap_or((text, text));
+    match (from.trim().parse(), to.trim().parse()) {
+        (Ok(from), Ok(to)) if from <= to => Ok((from, to)),
+        _ => Err("a frame is a number, several are 84-120".into()),
+    }
+}
+
 pub(crate) fn command(args: MonitorArgs) -> Result<()> {
+    use super::microprofiler::{Each, Moment, Worst};
+    let during = args.during.as_deref().map(Moment::read).transpose()?;
+    let each = args.each.as_deref().map(Each::read).transpose()?;
+    let worst = args.worst.as_deref().map(Worst::read).transpose()?;
     let question = super::microprofiler::Question {
         frame: args.frame,
-        top: args.top.unwrap_or(10),
+        during: during.as_ref(),
+        each: each.as_ref(),
+        worst: worst.as_ref().zip(args.worst.as_deref()),
+        top: (args.top).unwrap_or(if worst.is_some() { 5 } else { 10 }),
         scope: args.scope.as_deref(),
         thread: args.thread.as_deref(),
         counter: args.counter.as_deref(),
@@ -266,8 +305,12 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
                 [path] => super::microprofiler::analyze(path, question, args.out.as_deref())?,
                 paths => {
                     ensure!(
-                        args.out.is_none() && args.frame.is_none() && args.counter.is_none(),
-                        "--out, --frame and --counter take one capture"
+                        args.out.is_none()
+                            && args.frame.is_none()
+                            && args.counter.is_none()
+                            && each.is_none()
+                            && worst.is_none(),
+                        "--out, --frame, --each, --worst and --counter take one capture"
                     );
                     super::microprofiler::overview(paths, question)?
                 }
@@ -275,9 +318,18 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         };
         return print_tables(&result);
     }
+    if args.action == "means" {
+        ensure!(
+            !args.files.is_empty(),
+            "means takes names of scopes, as in `rbx perf means updatePerform Id_Screen`"
+        );
+        let names = args.files.iter().map(|name| name.to_string_lossy());
+        let names = Vec::from_iter(names.map(|name| name.into_owned()));
+        return print_tables(&super::microprofiler::meanings(&names, question.top));
+    }
     if !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
         bail!(
-            "FILE, --frame, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`"
+            "FILE, --frame, --during, --each, --worst, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`"
         );
     }
     let looks = matches!(args.action.as_str(), "scene" | "network");
