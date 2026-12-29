@@ -23,7 +23,7 @@ impl Process {
 
 /// How Windows lists processes: the class to ask for, the room it usually takes,
 /// and at which words of an entry the process, its parent, a number that grows with
-/// every start, its name and its time in programs and in Windows stand.
+/// every start, its name, its time in programs and in Windows, and its memory stand.
 struct Listing {
     class: i32,
     bytes: usize,
@@ -32,6 +32,17 @@ struct Listing {
     start: usize,
     name: usize,
     times: [usize; 2],
+    /// What it holds of the memory for itself, and what Windows promised it.
+    memory: [usize; 2],
+}
+
+/// What a program has taken of the computer.
+#[derive(Clone, Copy)]
+pub(crate) struct Used {
+    /// The seconds of a processor.
+    pub(crate) seconds: f64,
+    pub(crate) held: u64,
+    pub(crate) promised: u64,
 }
 
 /// Without their threads, which takes a hundredth of the time. Only newer
@@ -44,6 +55,7 @@ const BRIEF: Listing = Listing {
     start: 3,
     name: 4,
     times: [0; 2],
+    memory: [0; 2],
 };
 
 const FULL: Listing = Listing {
@@ -54,6 +66,7 @@ const FULL: Listing = Listing {
     start: 4,
     name: 7,
     times: [5, 6],
+    memory: [1, 25],
 };
 
 pub(crate) fn running() -> Result<Vec<Process>> {
@@ -64,12 +77,12 @@ pub(crate) fn running() -> Result<Vec<Process>> {
         }
         NO_BRIEF.store(true, Ordering::Relaxed);
     }
-    let running = with_times()?.into_iter();
+    let running = with_use()?.into_iter();
     Ok(running.map(|(process, _)| process).collect())
 }
 
-/// The programs with the seconds of a processor that each has taken.
-pub(crate) fn with_times() -> Result<Vec<(Process, f64)>> {
+/// The programs with what each has taken.
+pub(crate) fn with_use() -> Result<Vec<(Process, Used)>> {
     FULL.read()
 }
 
@@ -101,7 +114,7 @@ pub(super) fn busy() -> Option<f64> {
 const TICKS: f64 = 1e7;
 
 impl Listing {
-    fn read(&self) -> Result<Vec<(Process, f64)>> {
+    fn read(&self) -> Result<Vec<(Process, Used)>> {
         let mut bytes = self.bytes;
         loop {
             let mut told = vec![0u64; bytes.div_ceil(8)];
@@ -122,7 +135,7 @@ impl Listing {
     }
 
     /// The processes that `told` lists, none where this program is missing.
-    fn entries(&self, told: &[u64]) -> Option<Vec<(Process, f64)>> {
+    fn entries(&self, told: &[u64]) -> Option<Vec<(Process, Used)>> {
         let unit = |at: usize| Some((told.get(at / 4)? >> (at % 4 * 16)) as u16);
         let mut running = Vec::new();
         let mut starts = HashMap::new();
@@ -146,7 +159,13 @@ impl Listing {
             };
             starts.insert(process.pid, word(self.start)?);
             let [own, windows] = self.times.map(|at| word(at).unwrap_or(0) as f64 / TICKS);
-            running.push((process, own + windows));
+            let [held, promised] = self.memory.map(|at| word(at).unwrap_or(0));
+            let used = Used {
+                seconds: own + windows,
+                held,
+                promised,
+            };
+            running.push((process, used));
             match word(0)? as u32 as usize / 8 {
                 0 => break,
                 next => at += next,

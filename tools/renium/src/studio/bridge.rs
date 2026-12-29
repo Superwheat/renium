@@ -3371,6 +3371,26 @@ impl BridgeServer {
         });
     }
 
+    /// Every Studio that has connected, and whether it still runs.
+    pub(crate) fn studio_pids(&self) -> Vec<(u32, bool)> {
+        let routing = self.routing.lock_recover();
+        let mut pids = Vec::from_iter(routing.studios.values().copied());
+        drop(routing);
+        pids.sort_unstable();
+        pids.dedup();
+        let runs = |pid| (pid, crate::daemon::is_process_alive(pid));
+        pids.into_iter().map(runs).collect()
+    }
+
+    /// What a command says whose runtime has ended, with what the memory had to
+    /// do with it.
+    pub(crate) fn ended_text(&self, runtime: &str, target: BridgeTarget) -> String {
+        let pid = self.routing.lock_recover().studios.get(runtime).copied();
+        let memory = pid.and_then(crate::daemon::shortage::before_end);
+        let memory = memory.map_or(String::new(), |memory| format!(". {memory}"));
+        ended_text(target) + memory.trim_end_matches('.')
+    }
+
     pub(crate) fn studio_ended(&self, runtime: &str) -> bool {
         let routing = self.routing.lock_recover();
         let studio = routing.studios.get(runtime);
@@ -3388,8 +3408,9 @@ impl BridgeServer {
             window.is_some_and(|window| how_it_ended(self, &window).is_some())
         };
         if self.studio_ended(runtime) || play_ended() {
+            let ended = self.ended_text(runtime, target);
             self.retire_runtime(runtime);
-            bail!(ended_text(target));
+            bail!(ended);
         }
         Ok(())
     }
@@ -3397,8 +3418,8 @@ impl BridgeServer {
     /// Refuses the rest of a request whose Studio ended after it was selected.
     fn selected_studio_runs(&self) -> Result<()> {
         let selected = crate::app::context::automation_runtime();
-        if selected.is_some_and(|runtime| self.studio_ended(&runtime)) {
-            bail!(ended_text(BridgeTarget::Edit));
+        if let Some(runtime) = selected.filter(|runtime| self.studio_ended(runtime)) {
+            bail!(self.ended_text(&runtime, BridgeTarget::Edit));
         }
         Ok(())
     }
@@ -3883,7 +3904,7 @@ impl BridgeServer {
             .retired
             .contains(&context.runtime_pin.runtime_id)
         {
-            bail!(ended_text(context.target));
+            bail!(self.ended_text(&context.runtime_pin.runtime_id, context.target));
         }
         if !bridge_request_allowed_after_cancel(context.method, context.params)
             && let Some(lease) = self.active_request_lease()
@@ -3956,7 +3977,7 @@ impl BridgeServer {
             let routable = self.runtime_is_routable(&socket.bridge_info);
             drop(socket);
             if !routable {
-                bail!(ended_text(context.target));
+                bail!(self.ended_text(&context.runtime_pin.runtime_id, context.target));
             }
             match result {
                 Ok(result) => return Ok((Some(result), true)),
