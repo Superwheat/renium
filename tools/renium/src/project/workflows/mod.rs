@@ -4911,6 +4911,11 @@ mod tests {
             ("RenderStepped", "", "Roblox: RenderStepped"),
             ("take turns studio", "rbx turn: ", "## Taking turns"),
             (
+                "test an old version of the scripts",
+                "rbx play --with: ",
+                "## Try other scripts",
+            ),
+            (
                 "see a model from every side",
                 "rbx sc --around: ",
                 "## Capture a picture",
