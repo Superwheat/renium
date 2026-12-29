@@ -1235,7 +1235,7 @@ fn drive_recording(
             first
         }
     };
-    let mut capture = |take| match kept.pop_front() {
+    let mut capture = move |take| match kept.pop_front() {
         Some(picture) => Ok(Some(picture)),
         None => capture(take),
     };
@@ -1309,6 +1309,8 @@ fn drive_recording(
         frames += 1;
         next_frame += interval;
     }
+    // Studio is free while the file is finished, which may take long.
+    drop(capture);
     let duration = (ended.unwrap_or_else(|| started.elapsed())).max(shown(last_step + 1));
     let duration_ms = millis_u64(duration);
     let (audio, audio_error, heard) = audio_track.finish(duration_ms, video.as_mut());
@@ -1384,17 +1386,19 @@ fn record_shown(
         }
         Source::Tap(mut tap) => {
             let mut begun = false;
-            let next = |take| {
+            let mut told = (0, Duration::ZERO);
+            let tell = &mut told;
+            let next = move |take| {
                 if take == Take::Next && !std::mem::replace(&mut begun, true) {
                     tap.begin();
                 }
                 let limit = Duration::from_millis(if take == Take::Held { 0 } else { 100 });
-                let drawn = tap.next(&window, limit)?;
-                Ok(drawn.map(|(picture, at)| (Picture::Drawn(picture), at)))
+                let drawn = tap.next(&window, limit);
+                *tell = (tap.lost(), tap.still());
+                Ok(drawn?.map(|(picture, at)| (Picture::Drawn(picture), at)))
             };
             let mut finished = record_file(next, first, &options, stop, ready, temp_path)?;
-            finished.captured.lost = tap.lost();
-            finished.captured.hidden = tap.still();
+            (finished.captured.lost, finished.captured.hidden) = told;
             finished.captured.refusal = Some("Studio drew none".into());
             Ok(finished)
         }
@@ -2725,6 +2729,7 @@ mod tests {
     fn audio_write_failure_preserves_video_mp4_and_reports_reason() -> Result<()> {
         struct FailingAudioVideo {
             inner: Written,
+            studio: std::sync::Weak<()>,
         }
         impl Video for FailingAudioVideo {
             fn name(&self) -> &'static str {
@@ -2740,6 +2745,7 @@ mod tests {
                 self.inner.add(planes, at)
             }
             fn end(self: Box<Self>, duration: Duration) -> Result<()> {
+                ensure!(self.studio.upgrade().is_none(), "Studio still draws for it");
                 Box::new(self.inner).end(duration)
             }
         }
@@ -2758,17 +2764,20 @@ mod tests {
         let _ = tap_tx.send(Ok(
             Box::new(SyntheticToneSource::new()) as Box<dyn AudioSource>
         ));
+        let studio = Arc::new(());
         let video = Box::new(FailingAudioVideo {
             inner: written(&options, &temp, false)?,
+            studio: Arc::downgrade(&studio),
         });
         let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 17) % 255) as u8, x as u8, 200, 255]);
         let mut n = 0u32;
-        let stop = AtomicBool::new(false);
+        let stop = &AtomicBool::new(false);
         let res = drive_recording(
             video,
             (Some(tap_rx), None, None),
-            |t| {
+            move |t| {
+                let _draws = &studio;
                 if t == Take::Held {
                     Ok(None)
                 } else {
@@ -2779,7 +2788,7 @@ mod tests {
             },
             (frame(0), Instant::now()),
             &options,
-            (&stop, ready_tx, &temp),
+            (stop, ready_tx, &temp),
         )?;
         assert!(output.is_file());
         assert!(res.frames > 1);
