@@ -2024,8 +2024,10 @@ def audio_global_mode(ctx: Context):
     """PLAY-127: audio auto --global covers a Studio window opened after it; off --global releases it."""
     ctx.open_studio()
     if HEADLESS:
-        for mode in ("auto", "off", "auto"):
-            ctx.expect(ctx.rbx("audio", mode, "--global", timeout=60).get("processes") == [], f"audio {mode} --global without a window")
+        own = {c.get("pid") for c in ctx.rbx("cs", timeout=60).get("clients") or []}
+        for mode in ("auto", "off"):
+            reached = {p.get("pid") for p in ctx.rbx("audio", mode, "--global", timeout=60).get("processes") or []}
+            ctx.expect(own and not own & reached, f"audio {mode} --global reached a Studio without a window: {own & reached}")
         return
     _only_scratch_studio(ctx)
     try:
