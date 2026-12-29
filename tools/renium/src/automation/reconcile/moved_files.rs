@@ -153,6 +153,7 @@ impl<'a> Folders<'a> {
         let there = files.iter().filter_map(|path| path.parent());
         let there = there.collect::<HashSet<_>>();
         let held = synced.hashes.keys().filter_map(|path| path.parent());
+        let held = held.chain(synced.folders.iter().map(PathBuf::as_path));
         (held.collect::<BTreeSet<_>>().into_iter())
             .map(|folder| self.root.join(folder))
             .filter(|folder| !there.contains(&**folder))
@@ -2078,7 +2079,12 @@ impl Stores<'_> {
             let mapped = *name == path_key(outer);
             let place = [vec![name.clone()], names_of(folder.strip_prefix(outer)?)].concat();
             let described = self.is_synced(&folder.join("init.meta.json"));
-            let by_hand = described || self.lost_others(folder, &place)?;
+            // An empty folder that is mapped is an instance too.
+            let was_there = |root: &Path| {
+                (folder.strip_prefix(root)).is_ok_and(|path| self.synced.folders.contains(path))
+            };
+            let by_hand =
+                described || mapped && was_there(self.root) || self.lost_others(folder, &place)?;
             let file = self.folders.store(name);
             let store = self.store(&place[0])?;
             let Some(top) = store.at_exactly(&place) else {

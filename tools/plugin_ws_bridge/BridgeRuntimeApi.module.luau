@@ -212,7 +212,8 @@ local function setRunnerSource(runner, code)
 end
 
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
--- What Renium's own changes stays out of it, as its pushes do. Studio also
+-- What Renium's own changes stays out of it, as its pushes do, and its own
+-- reads make no step: the first to ask for a service adds it. Studio also
 -- records changes of its own, as after its first save or picture of a place.
 -- They go into a step before the chunk, named after the one below it, unless
 -- the chunk undoes: Studio then takes them back with that step. Studio drops a
@@ -457,6 +458,14 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local deviceSimulatorReadyAt = os.clock() + 4
 	local editDevice = nil
 	local deviceSession = nil
+	-- Puts back the graphics levels from before the last change of the device.
+	local deviceLevelsBack = nil
+	local levelEnds = false
+	-- Whether a level that nobody set is to end with a simulated device, which ends
+	-- the simulated network too.
+	local function hasLevelLeft()
+		return not runtimeContext.networkSimulation.isActive() and runtimeContext.renderQuality.isLeft()
+	end
 	local endDeviceSession = nil
 	local captureProbeGui = nil
 	local captureProbeFrame = nil
@@ -736,7 +745,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local collect = runner:FindFirstChild("__ReniumCollect")
 		local report: any = {}
 		if collect ~= nil then
-			local collected, answer = pcall(collect.Invoke, collect)
+			local collected, answer = pcall(collect.Invoke, collect, detach == nil)
 			report = if collected then answer else {}
 		end
 		if report.error and string.find(report.error, "Requested module", 1, true) then
@@ -5886,12 +5895,21 @@ updateMouse()
 		end
 
 		if action == "status" or action == "capture-status" then
+			if params.closed and deviceLevelsBack then
+				deviceLevelsBack()
+				levelEnds = false
+			end
 			local configured, info = configuration()
 			if action == "status" and params.includeSettle == true then
 				settleViewport(configured, configured, viewportSize(), 1)
 			end
 			local result = report(configured, info)
-			if action == "status" and not playRunning then
+			if action == "capture-status" then
+				-- Studio's bar holds the graphics level and the network as well, and
+				-- both end as it closes.
+				result.keepsBar = not levelEnds
+					and (runtimeContext.networkSimulation.isActive() or runtimeContext.renderQuality.isManual())
+			elseif not playRunning then
 				local fields = {}
 				local available, emulator = pcall(function()
 					return game:FindService("PlayerEmulatorService")
@@ -5927,17 +5945,23 @@ updateMouse()
 			return { ok = true, action = action, count = #devices, devices = names }
 		elseif action == "restore" then
 			local session = deviceSession
-			if session then
+			local quality = session and session.quality
+			if quality then
+				runtimeContext.renderQuality.putBack(quality)
+			end
+			deviceLevelsBack = runtimeContext.renderQuality.noted()
+			if not session and hasLevelLeft() then
+				runtimeContext.renderQuality.forgetLeft()
+				levelEnds = true
+				service:SetDeviceAsync("hd_1080")
+				apply({ action = "stop" })
+			elseif session then
 				local before, size = configuration(), viewportSize()
-				local quality = session.quality
-				if quality then
-					runtimeContext.renderQuality.putBack(quality)
-				end
 				apply(session.restore)
 				if quality then
 					settleViewport(before, session.restore, size, 2)
-					runtimeContext.renderQuality.putBack(quality)
 				end
+				deviceLevelsBack()
 				if deviceSession == session then
 					deviceSession = nil
 				end
@@ -5974,6 +5998,10 @@ updateMouse()
 			end
 		end
 		local size = viewportSize()
+		deviceLevelsBack = runtimeContext.renderQuality.noted()
+		if action == "set" then
+			runtimeContext.renderQuality.expect()
+		end
 		local pendingSession = deviceSession
 		if not isClient then
 			deviceSession = if params.session == true then pendingSession or { restore = before } else nil
@@ -5982,6 +6010,7 @@ updateMouse()
 		if not applied then
 			assertDeviceActive()
 			local restored, restoreProblem = pcall(apply, before)
+			deviceLevelsBack()
 			if not restored then
 				error(`{problem}; device simulator rollback failed: {restoreProblem}`, 0)
 			end
@@ -5994,6 +6023,7 @@ updateMouse()
 		else
 			settleViewport(before, after, size, 2)
 		end
+		deviceLevelsBack()
 		local result = report(after, info)
 		if orientation and not after.orientation then
 			local fixed = `{info.name} does not rotate`
@@ -6262,7 +6292,7 @@ updateMouse()
 			chunk = function()
 				return BridgeRun.withoutUndo(ownEdit)
 			end
-		else
+		elseif params.ownRead ~= true then
 			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"), runtimeContext.undoStep(), code)
 		end
 		local endLongRun = BridgeParallel.beginLongRun(timeoutSeconds)
@@ -6489,7 +6519,11 @@ updateMouse()
 			action = action,
 			running = running,
 			starting = playSession.starting,
-			restoringDevice = deviceSession and deviceSession.ended,
+			restoringDevice = if deviceSession
+				then deviceSession.ended
+				else not running
+					and not (editDevice and editDevice.action == "set")
+					and hasLevelLeft(),
 			-- The daemon tells a start Studio ignored (the call returned or never
 			-- showed the test) from one that is still coming up.
 			engineRunning = engineRunning,

@@ -21,11 +21,22 @@ Cloudflare's free plan covers small teams: 100,000 Durable Object requests
 a day, where each incoming WebSocket message counts as one request, and 5 GB
 of storage. Larger teams move the Worker to the paid plan without code changes.
 
+A room is stored in pieces of 1 MB, so its size does not matter for storage;
+one message holds at most 32 MB, which limits a project shared here. Relays
+deployed by Renium before 0.8.0 lose rooms above 2 MB: deploy again, rooms and
+invites stay.
+
 ## Local run
 
 ```bash
 npm run dev
 rbx collab start --relay http://127.0.0.1:8787
+```
+
+## Test
+
+```bash
+npm test
 ```
 
 ## Protocol

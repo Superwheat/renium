@@ -1,21 +1,18 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use rayon::prelude::*;
+use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::output::print_json_output;
-use crate::bytecode::edit::{
-    collect_settings_subtree_preorder, instance_path_parts_key, prune_removed_source_dirs,
-};
+use crate::bytecode::edit::{collect_settings_subtree_preorder, prune_removed_source_dirs};
 use crate::bytecode::{acquire_settings_file_locks, apply_file_mutations};
 use crate::cli::SyncWallyPackagesArgs;
-use crate::editor::document::ensure_editor_source_target_in_bytecode;
-use crate::editor::paths::{
-    build_editor_instance_paths, infer_editor_source_path_spec_in_service, infer_source_script,
-};
+use crate::editor::paths::{build_editor_instance_paths, infer_source_script};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
@@ -23,24 +20,24 @@ use crate::settings::bytecode::{
     SettingsBytecode, decode_settings_bytecode, encode_settings_bytecode,
 };
 use crate::settings::instance as instance_api;
-use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
+use crate::settings::tree::settings_children_by_parent;
 use crate::system::files::{
-    absolutize_under, ensure_existing_ancestor_inside, fnv1a_hex, is_service_settings_file_name,
-    path_key, read_file_if_present, resolve_existing_project_root, service_settings_path,
-    validate_filesystem_instance_name,
+    absolutize_under, atomic_write_file, ensure_existing_ancestor_inside, fnv1a_hex,
+    is_service_settings_file_name, path_key, read_file_if_present, resolve_existing_project_root,
+    service_settings_path, validate_filesystem_instance_name,
 };
 use crate::system::tools::{fetched_program, run_checked_external_tool};
 
 use super::{
-    LinkFilePair, LinkLock, LinkTargetRef, LinkTargetStorage, RENIUM_DIR_GITIGNORE,
-    apply_preserved_subtree_identity, collect_project_settings_files, ensure_editor_container_path,
-    ensure_settings_document, link_lock_path, link_manifest_path, link_project_naming,
-    link_target_document_selector_parts, link_target_file_pairs_at, link_target_ordinals,
-    link_target_ref_key, link_target_segments, load_settings_documents, package_target_fingerprint,
+    LinkLock, LinkTargetRef, LinkTargetStorage, PackageMaterialization, RENIUM_DIR_GITIGNORE,
+    collect_project_settings_files, ensure_settings_document, link_lock_path, link_manifest_path,
+    link_project_naming, link_script_file_names, link_target_document_selector_parts,
+    link_target_ordinals, link_target_ref_key, link_target_segments, load_settings_documents,
+    materialize_package_target, package_document_fingerprint, package_target_fingerprint,
     prepare_package_replacement, read_link_lock, read_link_manifest,
     referenced_settings_ids_outside, resolve_editor_instance_by_path_ordinals,
     resolve_link_target_storage, selector_starts_with, serialize_link_lock,
-    stage_settings_document_writes, subtree_relative_indices,
+    stage_settings_document_writes,
 };
 
 struct WallyRealm {
@@ -51,6 +48,23 @@ struct WallyRealm {
     required: bool,
     /// The project maps the packages folder itself, so nothing is imported.
     mapped: bool,
+    /// The target of the last sync, whose packages go elsewhere now.
+    left: bool,
+}
+
+impl WallyRealm {
+    fn is_installed(&self) -> bool {
+        !self.left && self.packages_dir.is_dir()
+    }
+
+    /// Which of the storages is its own.
+    fn key(&self) -> (&'static str, bool) {
+        (self.realm, self.left)
+    }
+
+    fn target_label(&self) -> String {
+        format!("{}.{}", self.service, self.target_name)
+    }
 }
 
 /// Where the packages of a realm go and the options that say so.
@@ -82,15 +96,16 @@ fn wally_realm_lock_key(realm: &WallyRealm, storage: &LinkTargetStorage) -> Stri
     )
 }
 
-/// The target of the last sync of a realm.
-fn recorded_wally_target<'a>(lock: &'a LinkLock, realm: &str) -> Option<(&'a str, &'a str)> {
+/// The target of the last sync of a realm, and whether it was imported there.
+fn recorded_wally_target<'a>(lock: &'a LinkLock, realm: &str) -> Option<(&'a str, &'a str, bool)> {
     lock.entries.keys().find_map(|key| {
-        key.strip_prefix("wally:")?
+        let (target, owner) = key
+            .strip_prefix("wally:")?
             .strip_prefix(realm)?
             .strip_prefix(':')?
-            .split_once('@')?
-            .0
-            .split_once('/')
+            .split_once('@')?;
+        let (service, name) = target.split_once('/')?;
+        Some((service, name, owner != "mapped"))
     })
 }
 
@@ -164,8 +179,9 @@ fn build_wally_realms(
             .as_deref()
             .and_then(|path| path.split_once('.'))
             .map(|(service, name)| (service.to_string(), name.to_string()));
-        let (recorded_service, recorded_name) = recorded_wally_target(lock, realm)
-            .unwrap_or((defaults.default_service, defaults.default_name));
+        let recorded = recorded_wally_target(lock, realm);
+        let (recorded_service, recorded_name, _) =
+            recorded.unwrap_or((defaults.default_service, defaults.default_name, false));
         let is_mapped = mapped.is_some();
         let (service, target_name) = match mapped {
             Some(target) => target,
@@ -177,6 +193,19 @@ fn build_wally_realms(
                 validate_wally_target_name(defaults.name.unwrap_or(recorded_name), "target name")?,
             ),
         };
+        if let Some((old_service, old_name, true)) = recorded
+            && (old_service, old_name) != (&*service, &*target_name)
+        {
+            realms.push(WallyRealm {
+                realm,
+                packages_dir: packages_dir.clone(),
+                service: old_service.to_string(),
+                target_name: old_name.to_string(),
+                required: false,
+                mapped: false,
+                left: true,
+            });
+        }
         realms.push(WallyRealm {
             realm,
             packages_dir,
@@ -184,6 +213,7 @@ fn build_wally_realms(
             target_name,
             required: realm == "shared",
             mapped: is_mapped,
+            left: false,
         });
     }
     Ok(realms)
@@ -366,350 +396,395 @@ struct WallyRealmOutcome {
     removed_target: Value,
     removed_settings_ids: Vec<String>,
     settings_ids: Vec<String>,
-    source_writes: Vec<Value>,
     changed_paths: Vec<String>,
     writes: BTreeMap<PathBuf, Vec<u8>>,
     removals: Vec<PathBuf>,
+    packages_before: BTreeSet<String>,
+    packages_now: BTreeSet<String>,
 }
 
-/// The scripts of the packages and where each goes. A manifest without
-/// packages leaves the folder empty.
-fn package_files(
+/// The packages of a realm as Rojo makes instances of their folder, so with
+/// the data modules, models and properties beside the scripts.
+struct RealmPackages {
+    instances: SettingsBytecode,
+    scripts: BTreeMap<PathBuf, Vec<u8>>,
+    /// The digest of the folder they were read from.
+    digest: Option<String>,
+}
+
+fn read_packages(
+    project_root: &Path,
     realm: &WallyRealm,
-    target: &LinkTargetRef,
     storage: &LinkTargetStorage,
-) -> Result<Vec<LinkFilePair>> {
-    if (realm.packages_dir.read_dir()).map_or(true, |mut entries| entries.next().is_none()) {
-        return Ok(Vec::new());
+) -> Result<RealmPackages> {
+    let (service, name) = (&realm.service, &realm.target_name);
+    let packages = &realm.packages_dir;
+    let (folder, digest) = std::thread::scope(|scope| {
+        let digest = scope.spawn(|| digest_of_folder(packages, None));
+        let folder = config::read_folder(project_root, packages, service, name);
+        (folder, digest.join())
+    });
+    let (folder, digest) = (
+        folder?,
+        digest.map_err(|_| anyhow::anyhow!("Reading {} failed", packages.display()))??,
+    );
+    let scripts = folder.scripts.par_iter().map(|script| {
+        let file_name = script.place.file_name().unwrap_or_default();
+        let (init_name, suffix) = link_script_file_names(
+            &storage.naming,
+            script.class_name,
+            script.run_context.as_deref(),
+            &file_name.to_string_lossy(),
+        )
+        .with_context(|| format!("Unsupported script {}", script.place.display()))?;
+        let leaf_name = script.leaf_name.as_ref();
+        let file_name = leaf_name.map_or(init_name, |name| format!("{name}{suffix}"));
+        let mirror = storage
+            .target_path
+            .join(script.place.with_file_name(file_name));
+        let content = fs::read(&script.file)
+            .with_context(|| format!("Failed to read {}", script.place.display()))?;
+        Ok((mirror, content))
+    });
+    let mut instances = decode_settings_bytecode(&encode_settings_bytecode(&folder.instances)?)?;
+    // Only Studio makes a PackageLink, so a push with one would be refused.
+    let links = (0..instances.instances.len())
+        .filter(|index| instances.instances[*index].class_name == "PackageLink")
+        .collect::<Vec<_>>();
+    if !links.is_empty() {
+        instance_api::remove_instances_at_indices(&mut instances, &links, true)?;
     }
-    link_target_file_pairs_at(
-        target,
-        &realm.packages_dir,
-        true,
-        &storage.naming,
-        &storage.target_path,
-        &storage.source_root,
-        storage.source_is_file,
-    )
+    Ok(RealmPackages {
+        scripts: scripts.collect::<Result<_>>()?,
+        instances,
+        digest,
+    })
 }
 
+/// Puts `packages` in the place of what the realm's target holds, or removes
+/// the target where there are none.
 fn import_wally_realm(
     document: &mut SettingsBytecode,
     realm: &WallyRealm,
     storage: &LinkTargetStorage,
-    remove_only: bool,
+    packages: Option<RealmPackages>,
     external_references: &HashSet<String>,
 ) -> Result<WallyRealmOutcome> {
     refuse_to_replace_own_instances(document, realm, storage)?;
     let target = wally_realm_target(realm);
-    let segments = link_target_segments(&target);
     let (service, target_segments, target_ordinals) = link_target_document_selector_parts(
         &target.service,
-        &segments,
+        &link_target_segments(&target),
         &link_target_ordinals(&target),
         storage,
         document,
     )?;
-    let service_dir = storage.source_root.clone();
-    let target_name = realm.target_name.clone();
-    let pairs = package_files(realm, &target, storage)?;
-    let target_prefix = std::iter::once(service.clone())
-        .chain(target_segments.iter().cloned())
-        .collect::<Vec<_>>();
-    let root_key = instance_path_parts_key(&[], &[]);
-    let mut expected_classes = HashMap::from([(root_key, "Folder".to_string())]);
-    let mut explicit_sources = HashMap::<String, PathBuf>::new();
-    for pair in &pairs {
-        let Some(spec) =
-            infer_editor_source_path_spec_in_service(&service_dir, &service, &pair.mirror)
-        else {
-            continue;
-        };
-        if !spec.path_segments.starts_with(&target_prefix) {
-            bail!(
-                "Wally source {} maps outside {}.{}",
-                pair.mirror.display(),
-                service,
-                target_segments.join(".")
-            );
-        }
-        let relative = &spec.path_segments[target_prefix.len()..];
-        for end in 1..=relative.len() {
-            let segments = relative[..end].to_vec();
-            let key = instance_path_parts_key(&segments, &vec![1; segments.len()]);
-            if end < relative.len() {
-                expected_classes
-                    .entry(key)
-                    .or_insert_with(|| "Folder".to_string());
-                continue;
-            }
-            if let Some(existing_source) = explicit_sources.get(&key)
-                && expected_classes.get(&key) != Some(&spec.class_name)
-            {
-                let path = target_prefix
-                    .iter()
-                    .chain(relative.iter())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(".");
-                bail!(
-                    "Wally sources {} and {} map {path} to incompatible classes {} and {}",
-                    existing_source.display(),
-                    pair.canonical.display(),
-                    expected_classes[&key],
-                    spec.class_name,
-                );
-            }
-            expected_classes.insert(key.clone(), spec.class_name.clone());
-            explicit_sources.insert(key, pair.canonical.clone());
-        }
-    }
-
     let mut removed_target = Value::Null;
-    let mut removed_settings_ids = Vec::new();
-    let mut preserved = HashMap::new();
+    let mut before = Vec::new();
+    let mut packages_before = BTreeSet::new();
     if let Some(existing_index) = resolve_editor_instance_by_path_ordinals(
         document,
         &service,
         &target_segments,
         &target_ordinals,
     ) {
-        let existing = document.instances[existing_index].clone();
+        let existing = &document.instances[existing_index];
         if existing.class_name != "Folder" {
             bail!(
-                "Refusing to replace {service}.{target_name} because the existing instance is a {}, not a Folder.",
+                "Refusing to replace {service}.{} because the existing instance is a {}, not a Folder.",
+                realm.target_name,
                 existing.class_name
             );
         }
         let children_by_parent = settings_children_by_parent(document);
-        let mut subtree = Vec::new();
-        collect_settings_subtree_preorder(&children_by_parent, existing_index, &mut subtree);
-        let existing_by_key = subtree_relative_indices(document, existing_index);
-        let mut preserved_by_index = HashMap::new();
-        for (key, class_name) in &expected_classes {
-            let Some(index) = existing_by_key.get(key).copied() else {
-                continue;
-            };
-            if document.instances[index].class_name != *class_name {
-                continue;
-            }
-            let settings_id = document.instances[index].settings_id.clone();
-            preserved.insert(key.clone(), settings_id.clone());
-            preserved_by_index.insert(index, settings_id);
-        }
-        prepare_package_replacement(
-            document,
-            &subtree,
-            &preserved_by_index,
-            external_references,
-            "Wally",
-        )?;
-        let removed_indexes = if target_segments.is_empty() {
-            subtree.iter().copied().skip(1).collect::<Vec<_>>()
+        collect_settings_subtree_preorder(&children_by_parent, existing_index, &mut before);
+        packages_before = packages_in(document, existing_index);
+        if target_segments.is_empty() {
+            before.remove(0);
         } else {
-            let paths_by_index = build_editor_instance_paths(document, &service);
-            if let Some(path_info) = paths_by_index
-                .get(existing_index)
-                .and_then(std::clone::Clone::clone)
-            {
-                removed_target = json!({
+            let paths = build_editor_instance_paths(document, &service);
+            let path = paths.get(existing_index).and_then(Option::as_ref);
+            removed_target = path.map_or(Value::Null, |path| {
+                json!({
                     "settingsId": existing.settings_id,
                     "className": existing.class_name,
-                    "pathSegments": path_info.path_segments,
-                    "pathOrdinals": path_info.path_ordinals,
-                });
-            }
-            subtree.clone()
-        };
-        removed_settings_ids = removed_indexes
-            .iter()
-            .filter_map(|index| document.instances.get(*index))
-            .map(|instance| instance.settings_id.clone())
-            .collect();
-        if target_segments.is_empty() {
-            let direct_children = children_by_parent[existing_index].clone();
-            for child in direct_children.into_iter().rev() {
-                instance_api::remove_instances_at_indices(document, &[child], true)?;
-            }
-        } else {
-            instance_api::remove_instances_at_indices(document, &[existing_index], true)?;
+                    "pathSegments": path.path_segments,
+                    "pathOrdinals": path.path_ordinals,
+                })
+            });
         }
     }
+    let removed_settings_ids = before
+        .iter()
+        .map(|index| document.instances[*index].settings_id.clone())
+        .collect();
 
-    let package_source_dir = storage.target_path.clone();
+    let package_source_dir = &storage.target_path;
     let mut removals = Vec::new();
     if package_source_dir.is_dir() {
         ensure_existing_ancestor_inside(
-            &service_dir,
-            &package_source_dir,
+            &storage.source_root,
+            package_source_dir,
             "Wally package source directory",
         )?;
-        for entry in WalkDir::new(&package_source_dir).follow_links(false) {
+        for entry in WalkDir::new(package_source_dir).follow_links(false) {
             let entry = entry?;
             if entry.file_type().is_file() || entry.file_type().is_symlink() {
                 removals.push(entry.path().to_path_buf());
             }
         }
-    } else if fs::symlink_metadata(&package_source_dir).is_ok() {
+    } else if fs::symlink_metadata(package_source_dir).is_ok() {
         bail!(
             "Refusing to replace Wally package source path because it is not a directory: {}",
             package_source_dir.display()
         );
     }
 
-    if remove_only {
+    let Some(packages) = packages else {
+        prepare_package_replacement(
+            document,
+            &before,
+            &HashMap::new(),
+            external_references,
+            "Wally",
+        )?;
+        instance_api::remove_instances_at_indices(document, &before, true)?;
         return Ok(WallyRealmOutcome {
             service: realm.service.clone(),
             removed_target,
             removed_settings_ids,
             settings_ids: Vec::new(),
-            source_writes: Vec::new(),
-            changed_paths: removals
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
+            changed_paths: file_names(removals.iter()),
             writes: BTreeMap::new(),
             removals,
+            packages_before,
+            packages_now: BTreeSet::new(),
         });
-    }
-
-    let mut settings_ids = Vec::new();
-    let mut ensured_targets = Vec::new();
-    let mut source_writes = Vec::new();
-    let mut changed_paths = Vec::new();
-    let mut writes = BTreeMap::new();
-    let mut seen = HashSet::new();
-    if pairs.is_empty() && !target_segments.is_empty() {
-        ensure_editor_container_path(document, &service, &target_segments)?;
-    }
-    for pair in &pairs {
-        let content = fs::read(&pair.canonical)
-            .with_context(|| format!("Failed to read {}", pair.canonical.display()))?;
-        writes.insert(pair.mirror.clone(), content);
-        let Some(spec) =
-            infer_editor_source_path_spec_in_service(&service_dir, &service, &pair.mirror)
-        else {
-            continue;
-        };
-        let ensured = ensure_editor_source_target_in_bytecode(document, &spec)?;
-        ensured_targets.push((
-            ensured.target.path_segments.clone(),
-            ensured.target.path_ordinals.clone(),
-        ));
-        let mirror_str = pair.mirror.to_string_lossy().into_owned();
-        if seen.insert(path_key(&pair.mirror)) {
-            changed_paths.push(mirror_str.clone());
-        }
-        source_writes.push(json!({ "path": mirror_str }));
-    }
-    let rebuilt_root = if target_segments.is_empty() {
-        editor_service_root_index(document, &service)
-    } else {
-        resolve_editor_instance_by_path_ordinals(
-            document,
-            &service,
-            &target_segments,
-            &target_ordinals,
-        )
-    }
-    .with_context(|| format!("Wally target {service}.{target_name} was not rebuilt"))?;
-    apply_preserved_subtree_identity(document, rebuilt_root, &preserved)?;
-    for (segments, ordinals) in ensured_targets {
-        let offset = usize::from(segments.first().is_some_and(|value| value == &service));
-        if let Some(index) = resolve_editor_instance_by_path_ordinals(
-            document,
-            &service,
-            &segments[offset..],
-            &ordinals[offset.min(ordinals.len())..],
-        ) {
-            settings_ids.push(document.instances[index].settings_id.clone());
-        }
-    }
-
+    };
+    let materialized = materialize_package_target(
+        document,
+        PackageMaterialization {
+            service_dir: &storage.source_root,
+            service: &service,
+            target_segments: &target_segments,
+            target_ordinals: &target_ordinals,
+            package: &packages.instances,
+            label: "Wally",
+            filesystem_target: false,
+            plans_removals: false,
+            external_references,
+            displace_into: None,
+        },
+    )?;
     Ok(WallyRealmOutcome {
         service: realm.service.clone(),
         removed_target,
         removed_settings_ids,
-        settings_ids,
-        source_writes,
-        changed_paths,
-        writes,
+        settings_ids: materialized.settings_ids,
+        changed_paths: file_names(packages.scripts.keys()),
+        writes: packages.scripts,
         removals,
+        packages_before,
+        packages_now: packages_in(&packages.instances, 0),
     })
 }
 
+/// The packages below the instance Wally filled, as `scope_name@version`.
+fn packages_in(document: &SettingsBytecode, root: usize) -> BTreeSet<String> {
+    let children = settings_children_by_parent(document);
+    let named = |index: &&usize| document.instances[**index].name == "_Index";
+    let index = children[root].iter().find(named);
+    let packages = index.into_iter().flat_map(|index| &children[*index]);
+    packages
+        .map(|package| document.instances[*package].name.clone())
+        .collect()
+}
+
+/// The packages in a folder Wally filled, as `scope_name@version`.
+fn packages_on_disk(folder: &Path) -> BTreeSet<String> {
+    let entries = fs::read_dir(folder.join("_Index"));
+    let names = entries.into_iter().flatten().flatten();
+    names
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// Which packages came, changed their version or went.
+#[derive(Default)]
+struct PackageChanges {
+    before: BTreeSet<String>,
+    now: BTreeSet<String>,
+}
+
+impl PackageChanges {
+    fn told(&self, details: bool) -> Map<String, Value> {
+        let split = |package: &String| {
+            let (name, version) = package.split_once('@').unwrap_or((package, ""));
+            (name.replacen('_', "/", 1), version.to_string())
+        };
+        let mut gone = self
+            .before
+            .difference(&self.now)
+            .map(split)
+            .collect::<Vec<_>>();
+        let (mut added, mut updated) = (Vec::new(), Vec::new());
+        for (name, version) in self.now.difference(&self.before).map(split) {
+            match gone.iter().position(|(old, _)| *old == name) {
+                Some(old) => updated.push(format!("{name} {} -> {version}", gone.remove(old).1)),
+                None => added.push(format!("{name} {version}")),
+            }
+        }
+        let removed = gone
+            .into_iter()
+            .map(|(name, version)| format!("{name} {version}"))
+            .collect();
+        [("added", added), ("updated", updated), ("removed", removed)]
+            .into_iter()
+            .filter(|(_, packages): &(_, Vec<String>)| !packages.is_empty())
+            .map(|(kind, packages)| {
+                let shown = match details {
+                    true => json!(packages),
+                    false => json!(shown_names(&packages)),
+                };
+                (kind.to_string(), shown)
+            })
+            .collect()
+    }
+}
+
+fn file_names<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<String> {
+    paths
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Whether the project holds `packages` as they are.
 fn wally_realm_is_fresh(
     document: &SettingsBytecode,
     realm: &WallyRealm,
     storage: &LinkTargetStorage,
+    packages: &RealmPackages,
 ) -> Result<bool> {
-    if !realm.packages_dir.is_dir() {
+    let mut held = 0;
+    let settings = storage.settings_file.as_deref().map(path_key);
+    let folder = &storage.target_path;
+    for entry in (folder.is_dir().then(|| WalkDir::new(folder)).into_iter()).flatten() {
+        let entry = entry?;
+        if entry.file_type().is_dir() || settings.as_ref() == Some(&path_key(entry.path())) {
+            continue;
+        }
+        let expected = packages.scripts.get(entry.path());
+        if entry.file_type().is_symlink() || expected != Some(&fs::read(entry.path())?) {
+            return Ok(false);
+        }
+        held += 1;
+    }
+    if held != packages.scripts.len() {
         return Ok(false);
     }
     let target = wally_realm_target(realm);
-    let segments = link_target_segments(&target);
-    let (service, target_segments, target_ordinals) = link_target_document_selector_parts(
+    let (service, segments, ordinals) = link_target_document_selector_parts(
         &target.service,
-        &segments,
+        &link_target_segments(&target),
         &link_target_ordinals(&target),
         storage,
         document,
     )?;
-    let pairs = package_files(realm, &target, storage)?;
-    let target_dir = storage.target_path.clone();
-    let mut expected_files = BTreeMap::new();
-    for pair in pairs {
-        expected_files.insert(
-            path_key(&pair.mirror),
-            fs::read(&pair.canonical)
-                .with_context(|| format!("Failed to read {}", pair.canonical.display()))?,
-        );
-    }
-    let mut actual_files = BTreeMap::new();
-    let packages = (target_dir.is_dir()).then(|| WalkDir::new(&target_dir).follow_links(false));
-    for entry in packages.into_iter().flatten() {
+    let current = package_target_fingerprint(document, &service, &segments, &ordinals)?;
+    Ok(current == Some(package_document_fingerprint(&packages.instances)?))
+}
+
+/// What an import read and what it left in the project, by which the next run
+/// knows both again without making the instances anew.
+type RealmState = BTreeMap<String, String>;
+
+/// The digest of files, each with the one of its content.
+fn digest_of(mut files: Vec<(String, String)>) -> String {
+    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let lines = files
+        .iter()
+        .map(|(path, digest)| format!("{path}\0{digest}\n"));
+    let lines = lines.collect::<String>();
+    fnv1a_hex(lines.as_bytes())
+}
+
+fn relative_text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The digest of the files in a folder; none where one is a link.
+fn digest_of_folder(folder: &Path, passed: Option<&Path>) -> Result<Option<String>> {
+    let passed = passed.map(path_key);
+    let mut files = Vec::new();
+    for entry in (folder.is_dir().then(|| WalkDir::new(folder)).into_iter()).flatten() {
         let entry = entry?;
         if entry.file_type().is_symlink() {
-            return Ok(false);
+            return Ok(None);
         }
-        if entry.file_type().is_file() {
-            if storage
-                .settings_file
-                .as_ref()
-                .is_some_and(|settings| path_key(settings) == path_key(entry.path()))
-            {
-                continue;
-            }
-            actual_files.insert(
-                path_key(entry.path()),
-                fs::read(entry.path())
-                    .with_context(|| format!("Failed to read {}", entry.path().display()))?,
-            );
+        if entry.file_type().is_file() && passed.as_ref() != Some(&path_key(entry.path())) {
+            files.push(entry.into_path());
         }
     }
-    if actual_files != expected_files {
-        return Ok(false);
-    }
+    let read = files.into_par_iter().map(|file| {
+        let bytes =
+            fs::read(&file).with_context(|| format!("Failed to read {}", file.display()))?;
+        Ok((relative_text(file.strip_prefix(folder)?), fnv1a_hex(&bytes)))
+    });
+    Ok(Some(digest_of(read.collect::<Result<_>>()?)))
+}
 
-    let current_fingerprint =
-        package_target_fingerprint(document, &service, &target_segments, &target_ordinals)?;
-    let mut expected_document = document.clone();
-    import_wally_realm(
-        &mut expected_document,
-        realm,
+fn realm_state(
+    storage: &LinkTargetStorage,
+    (packages, scripts, instances): (Option<String>, Option<String>, Option<String>),
+) -> Result<RealmState> {
+    let (Some(packages), Some(scripts), Some(instances)) = (packages, scripts, instances) else {
+        return Ok(RealmState::new());
+    };
+    // Another version may read more of a package.
+    let reader = format!(
+        "{} {}",
+        env!("CARGO_PKG_VERSION"),
+        serde_json::to_string(&storage.naming)?
+    );
+    Ok(RealmState::from([
+        ("reader".to_string(), fnv1a_hex(reader.as_bytes())),
+        ("packages".to_string(), packages),
+        ("scripts".to_string(), scripts),
+        ("instances".to_string(), instances),
+    ]))
+}
+
+/// The state that importing `packages` leads to.
+fn state_after(storage: &LinkTargetStorage, packages: &RealmPackages) -> Result<RealmState> {
+    let scripts = packages.scripts.par_iter().map(|(path, bytes)| {
+        let below = path.strip_prefix(&storage.target_path)?;
+        Ok((relative_text(below), fnv1a_hex(bytes)))
+    });
+    let scripts = digest_of(scripts.collect::<Result<_>>()?);
+    let instances = package_document_fingerprint(&packages.instances)?;
+    realm_state(
         storage,
-        false,
-        &HashSet::new(),
+        (packages.digest.clone(), Some(scripts), Some(instances)),
+    )
+}
+
+fn state_now(
+    document: &SettingsBytecode,
+    realm: &WallyRealm,
+    storage: &LinkTargetStorage,
+) -> Result<RealmState> {
+    let target = wally_realm_target(realm);
+    let (service, segments, ordinals) = link_target_document_selector_parts(
+        &target.service,
+        &link_target_segments(&target),
+        &link_target_ordinals(&target),
+        storage,
+        document,
     )?;
-    let expected_document =
-        decode_settings_bytecode(&encode_settings_bytecode(&expected_document)?)?;
-    let expected_fingerprint = package_target_fingerprint(
-        &expected_document,
-        &service,
-        &target_segments,
-        &target_ordinals,
-    )?;
-    Ok(current_fingerprint.is_some() && current_fingerprint == expected_fingerprint)
+    let instances = package_target_fingerprint(document, &service, &segments, &ordinals)?;
+    let scripts = digest_of_folder(&storage.target_path, storage.settings_file.as_deref())?;
+    let packages = digest_of_folder(&realm.packages_dir, None)?;
+    realm_state(storage, (packages, scripts, instances))
 }
 
 fn resolve_wally_realm_storages(
@@ -717,7 +792,7 @@ fn resolve_wally_realm_storages(
     src_root: &Path,
     realms: &[WallyRealm],
     lock: &LinkLock,
-) -> Result<HashMap<&'static str, LinkTargetStorage>> {
+) -> Result<HashMap<(&'static str, bool), LinkTargetStorage>> {
     let mut storages = HashMap::new();
     for realm in realms {
         match resolve_link_target_storage(
@@ -728,11 +803,11 @@ fn resolve_wally_realm_storages(
             true,
         ) {
             Ok(storage) => {
-                storages.insert(realm.realm, storage);
+                storages.insert(realm.key(), storage);
             }
             Err(_)
                 if !realm.required
-                    && !realm.packages_dir.is_dir()
+                    && !realm.is_installed()
                     && !lock_has_wally_realm(lock, realm) => {}
             Err(error) => return Err(error),
         }
@@ -740,49 +815,84 @@ fn resolve_wally_realm_storages(
     Ok(storages)
 }
 
+/// Which realms hold what their packages make, all of them or by their keys in
+/// the lock, and the states of those that the lock did not know by it.
+#[derive(Default)]
+struct RealmFreshness {
+    all: bool,
+    realms: HashMap<String, bool>,
+    learned: HashMap<String, RealmState>,
+}
+
+impl RealmFreshness {
+    /// Has the lock know what it did not, where no import writes it.
+    fn keep_learned(self, mut lock: LinkLock, project_root: &Path) -> Result<()> {
+        if self.learned.is_empty() {
+            return Ok(());
+        }
+        for (key, state) in self.learned {
+            lock.entries.entry(key).or_default().files = state;
+        }
+        atomic_write_file(&link_lock_path(project_root), &serialize_link_lock(&lock)?)
+    }
+}
+
 fn initial_wally_realm_freshness(
+    project_root: &Path,
     force: bool,
     realms: &[WallyRealm],
-    storages: &HashMap<&'static str, LinkTargetStorage>,
+    storages: &HashMap<(&'static str, bool), LinkTargetStorage>,
     documents: &HashMap<PathBuf, SettingsBytecode>,
     lock: &LinkLock,
     input_hash: &str,
-) -> Result<(bool, HashMap<String, bool>)> {
+) -> Result<RealmFreshness> {
+    let mut freshness = RealmFreshness::default();
     if force {
-        return Ok((false, HashMap::new()));
+        return Ok(freshness);
     }
-    let mut freshness = HashMap::new();
     for realm in realms {
-        let Some(storage) = storages.get(realm.realm) else {
+        let Some(storage) = storages.get(&realm.key()) else {
             continue;
         };
         let lock_key = wally_realm_lock_key(realm, storage);
-        let settings_file = match (realm.packages_dir.is_dir(), storage.settings_file.as_ref()) {
+        let settings_file = match (realm.is_installed(), storage.settings_file.as_ref()) {
             (true, Some(settings_file)) => settings_file,
             _ if realm.required || lock.entries.contains_key(&lock_key) => {
-                freshness.insert(lock_key, false);
-                return Ok((false, freshness));
+                freshness.realms.insert(lock_key, false);
+                return Ok(freshness);
             }
             _ => continue,
         };
-        let previous_hash = lock
-            .entries
-            .get(&lock_key)
-            .and_then(|entry| entry.resolved_ref.as_deref());
-        let fresh = previous_hash == Some(input_hash)
-            && wally_realm_is_fresh(
-                documents
-                    .get(settings_file)
-                    .context("Wally settings store was not loaded")?,
-                realm,
-                storage,
-            )?;
-        freshness.insert(lock_key, fresh);
+        let document = documents
+            .get(settings_file)
+            .context("Wally settings store was not loaded")?;
+        let previous = lock.entries.get(&lock_key);
+        let previous = previous.filter(|entry| entry.resolved_ref.as_deref() == Some(input_hash));
+        let fresh = match previous {
+            None => false,
+            Some(entry) => {
+                let state = state_now(document, realm, storage)?;
+                let is_known = !state.is_empty() && entry.files == state;
+                let fresh = is_known
+                    || wally_realm_is_fresh(
+                        document,
+                        realm,
+                        storage,
+                        &read_packages(project_root, realm, storage)?,
+                    )?;
+                if fresh && !is_known && !state.is_empty() {
+                    freshness.learned.insert(lock_key.clone(), state);
+                }
+                fresh
+            }
+        };
+        freshness.realms.insert(lock_key, fresh);
         if !fresh {
-            return Ok((false, freshness));
+            return Ok(freshness);
         }
     }
-    Ok((true, freshness))
+    freshness.all = true;
+    Ok(freshness)
 }
 
 fn mapped_realm_lock_key(realm: &WallyRealm) -> String {
@@ -812,17 +922,25 @@ impl std::fmt::Display for WallyMissing {
 impl std::error::Error for WallyMissing {}
 
 fn run_wally_install(
-    skip_install: bool,
+    args: &SyncWallyPackagesArgs,
     all_realms_fresh: bool,
-    wally_path: &str,
     project_root: &Path,
 ) -> Result<Value> {
-    if skip_install {
+    let wally_path = &args.wally_path;
+    if args.skip_install {
         return Ok(json!({
             "skipped": true,
             "command": wally_path,
             "args": ["install"],
         }));
+    }
+    if let Some(names) = &args.update {
+        let held = unlock_versions(project_root, names)?;
+        let installed = install_packages(wally_path, project_root);
+        if let (Err(_), Some(versions)) = (&installed, held) {
+            atomic_write_file(&project_root.join("wally.lock"), &versions)?;
+        }
+        return installed;
     }
     if all_realms_fresh {
         return Ok(json!({
@@ -836,8 +954,24 @@ fn run_wally_install(
 }
 
 pub(super) fn install_packages(wally_path: &str, project_root: &Path) -> Result<Value> {
-    let install =
+    let run =
         |wally: &str| run_checked_external_tool("wally install", wally, &["install"], project_root);
+    // All projects share one package index, and Wally fails while another
+    // install has it.
+    let started = Instant::now();
+    let install = |wally: &str| {
+        loop {
+            match run(wally) {
+                Err(error)
+                    if started.elapsed() < Duration::from_secs(20)
+                        && format!("{error:#}").contains("index is locked") =>
+                {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                result => return result,
+            }
+        }
+    };
     let is_missing = |error: &anyhow::Error| {
         let cause = error.downcast_ref::<std::io::Error>();
         cause.is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
@@ -883,6 +1017,76 @@ fn fetched_wally() -> Result<PathBuf> {
     fetched_program(WALLY, "0.3.2", &url, digest)
 }
 
+/// Has the next install take the newest versions that wally.toml allows of the
+/// packages with these names, or of all. Returns wally.lock as it was.
+fn unlock_versions(project_root: &Path, names: &[String]) -> Result<Option<Vec<u8>>> {
+    let path = project_root.join("wally.lock");
+    let Some(held) = read_file_if_present(&path)? else {
+        return Ok(None);
+    };
+    if names.is_empty() {
+        fs::remove_file(&path)?;
+        return Ok(Some(held));
+    }
+    let mut lock: toml::Table = std::str::from_utf8(&held)?
+        .parse()
+        .with_context(|| format!("Invalid {}", path.display()))?;
+    let packages = lock.get_mut("package").and_then(toml::Value::as_array_mut);
+    let mut unlocked = HashSet::new();
+    if let Some(packages) = packages {
+        packages.retain(|package| {
+            let name = package.get("name").and_then(toml::Value::as_str);
+            let named = name.and_then(|name| {
+                names.iter().find(|wanted| {
+                    let short = name.rsplit('/').next();
+                    wanted.eq_ignore_ascii_case(name)
+                        || short.is_some_and(|short| wanted.eq_ignore_ascii_case(short))
+                })
+            });
+            unlocked.extend(named);
+            named.is_none()
+        });
+    }
+    if let Some(unknown) = names.iter().find(|name| !unlocked.contains(name)) {
+        bail!(
+            "The project has no package {unknown}. Name it as in wally.lock, such as sleitnick/signal, or name none to update all"
+        );
+    }
+    atomic_write_file(&path, toml::to_string(&lock)?.as_bytes())?;
+    Ok(Some(held))
+}
+
+/// Packages of one realm find those of another by the place wally.toml names.
+fn misplaced_packages(
+    manifest: &Path,
+    realms: &[WallyRealm],
+    scripts: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<Option<String>> {
+    let manifest: toml::Table = match fs::read_to_string(manifest)?.parse() {
+        Ok(manifest) => manifest,
+        Err(_) => return Ok(None),
+    };
+    for realm in realms.iter().filter(|realm| realm.is_installed()) {
+        let key = format!("{}-packages", realm.realm);
+        let named = manifest.get("place").and_then(|place| place.get(&key));
+        let target = format!("game.{}", realm.target_label());
+        let Some(named) = named
+            .and_then(toml::Value::as_str)
+            .filter(|named| *named != target)
+        else {
+            continue;
+        };
+        let asks = format!("{named}._Index");
+        let is_asked = |script: &Vec<u8>| String::from_utf8_lossy(script).contains(&asks);
+        if scripts.values().any(is_asked) {
+            return Ok(Some(format!(
+                "Some packages look for others in {named}, and these are in {target}. Write `{key} = \"{target}\"` under [place] in wally.toml and run `rbx wally` again"
+            )));
+        }
+    }
+    Ok(None)
+}
+
 fn commit_wally_changes(
     project_root: &Path,
     src_root: &Path,
@@ -898,8 +1102,10 @@ fn commit_wally_changes(
         writes.insert(gitignore, RENIUM_DIR_GITIGNORE.as_bytes().to_vec());
     }
     writes.insert(link_lock_path(project_root), serialize_link_lock(lock)?);
-    removals.retain(|path| !writes.keys().any(|write| path_key(write) == path_key(path)));
-    removals.sort_by_key(|path| path_key(path));
+    let written = writes.keys().map(|path| path_key(path));
+    let written = written.collect::<HashSet<_>>();
+    removals.retain(|path| !written.contains(&path_key(path)));
+    removals.sort_by_cached_key(|path| path_key(path));
     removals.dedup_by(|left, right| path_key(left) == path_key(right));
     apply_file_mutations(writes, removals)?;
     prune_removed_source_dirs(src_root, removals);
@@ -922,6 +1128,8 @@ struct WallySyncReport {
     applied: usize,
     skipped: usize,
     wally_result: Value,
+    packages: PackageChanges,
+    warning: Option<String>,
 }
 
 impl WallySyncReport {
@@ -961,6 +1169,8 @@ impl WallySyncReport {
                 compact
             })
             .collect::<Vec<_>>();
+        let is_removed = |realm: &&Value| realm.get("removed").is_some();
+        let removed = self.realm_results.iter().filter(is_removed).count();
         let mut result = json!({
             "ok": true,
             "projectRoot": self.project_root,
@@ -969,16 +1179,20 @@ impl WallySyncReport {
             "skippedRealms": self.skipped,
             "processedPathCount": self.changed_paths.len(),
             "importedInstanceCount": self.target_settings_ids.len(),
-            "removedTargetCount": self.removed_targets.len(),
+            "removedTargetCount": removed,
             "realms": compact_realms,
             "wallyInstall": self.wally_result,
         });
-        if !details {
-            return Ok(result);
-        }
         let object = result
             .as_object_mut()
             .context("Wally result was not an object")?;
+        object.extend(self.packages.told(details));
+        if let Some(warning) = self.warning {
+            object.insert("warning".to_string(), json!(warning));
+        }
+        if !details {
+            return Ok(result);
+        }
         object.extend(primary_fields);
         object.insert("changedPaths".to_string(), json!(self.changed_paths));
         object.insert(
@@ -996,7 +1210,7 @@ impl WallySyncReport {
 fn refuse_to_lose_own_instances<'a>(
     emptied: impl Iterator<Item = &'a WallyRealm>,
     realms: &[WallyRealm],
-    storages: &HashMap<&'static str, LinkTargetStorage>,
+    storages: &HashMap<(&'static str, bool), LinkTargetStorage>,
     documents: &HashMap<PathBuf, SettingsBytecode>,
     naming: &config::ProjectScriptNaming,
 ) -> Result<()> {
@@ -1005,9 +1219,9 @@ fn refuse_to_lose_own_instances<'a>(
     }
     for realm in realms
         .iter()
-        .filter(|realm| realm.required || realm.packages_dir.is_dir())
+        .filter(|realm| realm.required || realm.is_installed())
     {
-        if let Some(storage) = storages.get(realm.realm)
+        if let Some(storage) = storages.get(&realm.key())
             && let Some(document) = storage
                 .settings_file
                 .as_ref()
@@ -1054,7 +1268,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         .collect::<Vec<_>>();
     let (mut documents, mut settings_outputs) = load_settings_documents(&existing_settings_files)?;
     for realm in &realms {
-        if let Some(storage) = realm_storages.get(realm.realm) {
+        if let Some(storage) = realm_storages.get(&realm.key()) {
             ensure_settings_document(
                 &mut documents,
                 &mut settings_outputs,
@@ -1069,7 +1283,8 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     refuse_to_lose_own_instances(emptied, &realms, &realm_storages, &documents, &naming)?;
 
     let initial_lock_hash = wally_inputs_hash(&project_root, &manifest)?;
-    let (all_realms_fresh, initial_realm_fresh) = initial_wally_realm_freshness(
+    let initially = initial_wally_realm_freshness(
+        &project_root,
         args.force,
         &realms,
         &realm_storages,
@@ -1079,21 +1294,22 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     )?;
     let mapped_is_fresh = |realm: &WallyRealm, hash: &str| {
         !args.force
-            && realm.packages_dir.is_dir()
+            && realm.is_installed()
             && initial_lock
                 .entries
                 .get(&mapped_realm_lock_key(realm))
                 .is_some_and(|entry| entry.resolved_ref.as_deref() == Some(hash))
     };
-    let wally_result = run_wally_install(
-        args.skip_install,
-        all_realms_fresh
-            && mapped
-                .iter()
-                .all(|realm| mapped_is_fresh(realm, &initial_lock_hash)),
-        &args.wally_path,
-        &project_root,
-    )?;
+    let on_disk = |realm: &WallyRealm| packages_on_disk(&realm.packages_dir);
+    let mut packages = PackageChanges {
+        before: mapped.iter().flat_map(on_disk).collect(),
+        now: BTreeSet::new(),
+    };
+    let all_fresh = initially.all
+        && mapped
+            .iter()
+            .all(|realm| mapped_is_fresh(realm, &initial_lock_hash));
+    let wally_result = run_wally_install(&args, all_fresh, &project_root)?;
 
     let lock_hash = wally_inputs_hash(&project_root, &manifest)?;
     let mut lock = read_link_lock(&project_root)?;
@@ -1108,8 +1324,10 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     let mut transaction_removals = Vec::new();
     let mut applied = 0usize;
     let mut skipped = 0usize;
+    let mut warning = None;
 
     for realm in &mapped {
+        packages.now.extend(on_disk(realm));
         let fresh = mapped_is_fresh(realm, &lock_hash);
         if fresh {
             skipped += 1;
@@ -1126,7 +1344,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         }));
     }
     for realm in &realms {
-        let storage = realm_storages.get(realm.realm);
+        let storage = realm_storages.get(&realm.key());
         let lock_key = storage.map_or_else(
             || {
                 format!(
@@ -1136,7 +1354,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
             },
             |storage| wally_realm_lock_key(realm, storage),
         );
-        if !realm.packages_dir.is_dir() {
+        if !realm.is_installed() {
             if !realm.required {
                 if !lock.entries.contains_key(&lock_key) {
                     continue;
@@ -1149,8 +1367,20 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
                     let document = documents
                         .get_mut(settings_file)
                         .context("Wally owner settings store was not loaded")?;
+                    if realm.left
+                        && refuse_to_replace_own_instances(document, realm, storage).is_err()
+                    {
+                        warning = Some(format!(
+                            "The packages of the last sync stay in {}, because it holds instances of your own too",
+                            realm.target_label()
+                        ));
+                        lock.entries.remove(&lock_key);
+                        applied += 1;
+                        continue;
+                    }
                     let outcome =
-                        import_wally_realm(document, realm, storage, true, &external_references)?;
+                        import_wally_realm(document, realm, storage, None, &external_references)?;
+                    packages.before.extend(outcome.packages_before);
                     for path in &outcome.changed_paths {
                         if changed_seen.insert(path_key(Path::new(path))) {
                             changed_paths.push(path.clone());
@@ -1166,7 +1396,6 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
                         "targetName": realm.target_name,
                         "settingsFile": settings_file,
                         "settingsIds": [],
-                        "sourceWrites": [],
                         "removedSettingsIds": outcome.removed_settings_ids,
                         "removedTarget": outcome.removed_target,
                         "skipped": false,
@@ -1191,7 +1420,6 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
                         "targetName": realm.target_name,
                         "settingsFile": Value::Null,
                         "settingsIds": [],
-                        "sourceWrites": [],
                         "removedSettingsIds": [],
                         "removedTarget": Value::Null,
                         "skipped": false,
@@ -1226,22 +1454,23 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
             .entries
             .get(&lock_key)
             .and_then(|entry| entry.resolved_ref.clone());
-        let realm_is_fresh = if args.force || previous_hash.as_deref() != Some(lock_hash.as_str()) {
-            false
-        } else if initial_lock_hash == lock_hash
-            && initial_realm_fresh.get(&lock_key).copied() == Some(true)
-        {
-            true
-        } else {
-            wally_realm_is_fresh(
-                documents
+        let may_be_fresh = !args.force && previous_hash.as_deref() == Some(lock_hash.as_str());
+        let was_fresh = may_be_fresh
+            && initial_lock_hash == lock_hash
+            && initially.realms.get(&lock_key) == Some(&true);
+        let read = match was_fresh {
+            true => None,
+            false => {
+                let packages = read_packages(&project_root, realm, storage)?;
+                let document = documents
                     .get(settings_file)
-                    .context("Wally settings store was not loaded")?,
-                realm,
-                storage,
-            )?
+                    .context("Wally settings store was not loaded")?;
+                let fresh =
+                    may_be_fresh && wally_realm_is_fresh(document, realm, storage, &packages)?;
+                Some(packages).filter(|_| !fresh)
+            }
         };
-        if realm_is_fresh {
+        let Some(read) = read else {
             skipped += 1;
             realm_results.push(json!({
                 "realm": realm.realm,
@@ -1250,13 +1479,17 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
                 "skipped": true,
             }));
             continue;
-        }
+        };
 
+        let state = state_after(storage, &read)?;
         let external_references = referenced_settings_ids_outside(&documents, settings_file);
         let document = documents
             .get_mut(settings_file)
             .context("Wally owner settings store was not loaded")?;
-        let outcome = import_wally_realm(document, realm, storage, false, &external_references)?;
+        let outcome =
+            import_wally_realm(document, realm, storage, Some(read), &external_references)?;
+        packages.before.extend(outcome.packages_before);
+        packages.now.extend(outcome.packages_now);
 
         applied += 1;
         for path in &outcome.changed_paths {
@@ -1275,20 +1508,22 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         }
         transaction_writes.extend(outcome.writes);
         transaction_removals.extend(outcome.removals);
-        record_wally_realm(&mut lock, realm, lock_key, &lock_hash);
+        record_wally_realm(&mut lock, realm, lock_key.clone(), &lock_hash);
+        lock.entries.entry(lock_key).or_default().files = state;
         realm_results.push(json!({
             "realm": realm.realm,
             "service": outcome.service,
             "targetName": realm.target_name,
             "settingsFile": settings_file,
             "settingsIds": outcome.settings_ids,
-            "sourceWrites": outcome.source_writes,
             "removedSettingsIds": outcome.removed_settings_ids,
             "removedTarget": outcome.removed_target,
             "skipped": false,
         }));
     }
 
+    let placed = misplaced_packages(&manifest, &realms, &transaction_writes)?;
+    let warning = placed.or(warning);
     if applied > 0 {
         documents.retain(|file, document| file.is_file() || document.instances.len() > 1);
         commit_wally_changes(
@@ -1300,6 +1535,8 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
             &mut transaction_writes,
             &mut transaction_removals,
         )?;
+    } else {
+        initially.keep_learned(lock, &project_root)?;
     }
     drop(guards);
 
@@ -1313,6 +1550,8 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         applied,
         skipped,
         wally_result,
+        packages,
+        warning,
     }
     .into_value(args.details)
 }
@@ -1351,6 +1590,7 @@ mod tests {
             target_name: "Packages".into(),
             required: true,
             mapped: false,
+            left: false,
         };
         fs::create_dir_all(&realm.packages_dir).unwrap();
         let linked = r#"return require(script.Parent._Index["a_lib@1.0.0"]["lib"])"#;
@@ -1358,15 +1598,34 @@ mod tests {
         let storage =
             resolve_link_target_storage(&root, &src, &wally_realm_target(&realm), true, true)
                 .unwrap();
-        let outcome =
-            import_wally_realm(&mut document, &realm, &storage, false, &HashSet::new()).unwrap();
+        let packages = |realm: &WallyRealm| read_packages(&root, realm, &storage).unwrap();
+        let outcome = import_wally_realm(
+            &mut document,
+            &realm,
+            &storage,
+            Some(packages(&realm)),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let is_fresh = |document: &SettingsBytecode, realm: &WallyRealm| {
+            wally_realm_is_fresh(document, realm, &storage, &packages(realm)).unwrap()
+        };
+        let state = state_after(&storage, &packages(&realm)).unwrap();
+        let is_known = |document: &SettingsBytecode| {
+            !state.is_empty() && state_now(document, &realm, &storage).unwrap() == state
+        };
         apply_file_mutations(&outcome.writes, &outcome.removals).unwrap();
         document = decode_settings_bytecode(&encode_settings_bytecode(&document).unwrap()).unwrap();
-        assert!(wally_realm_is_fresh(&document, &realm, &storage).unwrap());
+        assert!(is_fresh(&document, &realm) && is_known(&document));
         let mirror = service_dir.join("Packages/Lib.luau");
         fs::write(&mirror, "return 2").unwrap();
-        assert!(!wally_realm_is_fresh(&document, &realm, &storage).unwrap());
+        assert!(!is_fresh(&document, &realm) && !is_known(&document));
         fs::write(&mirror, linked).unwrap();
+        let data = realm.packages_dir.join("Data.json");
+        fs::write(&data, "{}").unwrap();
+        assert!(!is_known(&document));
+        fs::remove_file(&data).unwrap();
+        assert!(is_known(&document));
         document
             .instances
             .iter_mut()
@@ -1374,8 +1633,8 @@ mod tests {
             .unwrap()
             .attributes
             .insert("Authored".into(), json!(false));
-        assert!(!wally_realm_is_fresh(&document, &realm, &storage).unwrap());
-        let install = run_wally_install(false, false, "no-such-wally", &root);
+        assert!(!is_fresh(&document, &realm) && !is_known(&document));
+        let install = install_packages("no-such-wally", &root);
         assert!(install.unwrap_err().is::<WallyMissing>());
 
         let package = realm.packages_dir.join("_Index/a_lib@1.0.0/lib");
@@ -1390,7 +1649,8 @@ mod tests {
         fs::write(&mirror, linked.replace("1.0.0", "0.9.0")).unwrap();
         fs::write(service_dir.join("Packages/Own.luau"), "return 4").unwrap();
         let import = |document: &mut SettingsBytecode| {
-            import_wally_realm(document, &realm, &storage, false, &HashSet::new())
+            let packages = read_packages(&root, &realm, &storage)?;
+            import_wally_realm(document, &realm, &storage, Some(packages), &HashSet::new())
         };
         let refused = import(&mut document.clone()).err().unwrap().to_string();
         assert!(
@@ -1411,12 +1671,12 @@ mod tests {
             &mut document.clone(),
             &without_packages,
             &storage,
-            false,
+            Some(packages(&without_packages)),
             &HashSet::new(),
         );
         assert!(outcome.unwrap().writes.is_empty());
         let mut document = document.clone();
-        assert!(!wally_realm_is_fresh(&document, &without_packages, &storage).unwrap());
+        assert!(!is_fresh(&document, &without_packages));
         fs::remove_dir_all(without_packages.packages_dir).unwrap();
         let outcome = import(&mut document).unwrap();
         let writes = outcome.writes.into_keys().collect::<Vec<_>>();
@@ -1454,7 +1714,10 @@ mod tests {
             build_wally_realms(&root, &args, &lock)
                 .unwrap()
                 .into_iter()
-                .map(|realm| format!("{}.{} {}", realm.service, realm.target_name, realm.mapped))
+                .map(|realm| match realm.left {
+                    true => format!("leaves {}", realm.target_label()),
+                    false => format!("{} {}", realm.target_label(), realm.mapped),
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -1468,10 +1731,60 @@ mod tests {
         assert_eq!(
             targets(&["--target-name", "Libs", "--server-target-name", "Libs"]),
             [
+                "leaves ReplicatedStorage.WallyPackages",
                 "ReplicatedStorage.Libs false",
                 "ServerStorage.Libs false",
                 "ReplicatedStorage.DevPackages false",
             ]
         );
+    }
+
+    #[test]
+    fn an_answer_names_the_packages_that_changed() {
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        let changes = PackageChanges {
+            before: names(&[
+                "a_lib@1.0.0",
+                "a_my_lib@1.0.0",
+                "b_gone@2.0.0",
+                "c_two@1.0.0",
+            ]),
+            now: names(&[
+                "a_lib@1.1.0",
+                "a_my_lib@1.0.0",
+                "c_two@1.0.0",
+                "c_two@2.0.0",
+            ]),
+        };
+        assert_eq!(
+            Value::Object(changes.told(false)),
+            json!({
+                "added": "c/two 2.0.0",
+                "updated": "a/lib 1.0.0 -> 1.1.0",
+                "removed": "b/gone 2.0.0",
+            })
+        );
+        assert_eq!(changes.told(true)["added"], json!(["c/two 2.0.0"]));
+    }
+
+    #[test]
+    fn an_update_frees_the_packages_named_or_all() {
+        let root = temp_dir("wally-update");
+        let lock = root.join("wally.lock");
+        let held = "[[package]]\nname = \"a/lib\"\nversion = \"1.0.0\"\ndependencies = []\n\n[[package]]\nname = \"b/other\"\nversion = \"1.0.0\"\ndependencies = []\n";
+        assert!(unlock_versions(&root, &[]).unwrap().is_none());
+        fs::write(&lock, held).unwrap();
+        let unknown = unlock_versions(&root, &["nope".into()]).unwrap_err();
+        assert!(unknown.to_string().contains("no package nope"), "{unknown}");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), held);
+        let before = unlock_versions(&root, &["Lib".into()]).unwrap();
+        assert_eq!(before.unwrap(), held.as_bytes());
+        let left = fs::read_to_string(&lock).unwrap();
+        assert!(
+            left.contains("b/other") && !left.contains("a/lib"),
+            "{left}"
+        );
+        unlock_versions(&root, &[]).unwrap();
+        assert!(!lock.exists());
     }
 }

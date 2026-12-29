@@ -3,7 +3,7 @@ local luau = require("@lune/luau")
 
 -- A script and its tab as Studio has them: a source the script is given
 -- reaches its readers but not the open tab, and an update that gives the tab
--- its own text again changes nothing.
+-- its own text again changes nothing. An update leaves the end of a longer tab.
 local function load(tabText: string?)
 	local instance = { Source = "print(1)" }
 	function instance.IsDescendantOf()
@@ -39,9 +39,11 @@ local function load(tabText: string?)
 	end
 	function service.UpdateSourceAsync(_, _, callback)
 		local text = callback(instance.Source)
-		if tab.text ~= text then
+		if tab.text == nil then
 			instance.Source = text
-			tab.text = tab.text and text
+		elseif tab.text ~= text then
+			tab.text = text .. string.sub(tab.text, #text + 1)
+			instance.Source = tab.text
 		end
 	end
 	local environment = {
@@ -72,5 +74,30 @@ instance.Source = "print(1)\n"
 local written = 0
 assert(documents.setSource(instance, "print(2)\r\n", nil, function() written += 1 end))
 assert(written == 1 and tab.edits == 1)
+
+-- `rbx me` on a script whose tab still shows a longer text.
+documents, instance, tab = load('print("main")')
+instance.Source, instance.Name = "print(1) a a", "Main"
+instance.Parent = { GetChildren = function() return { instance } end }
+function instance.IsA()
+	return true
+end
+function instance.GetFullName()
+	return "Workspace.Main"
+end
+local environment = {
+	game = {
+		GetService = function()
+			return instance.Parent
+		end,
+	},
+}
+local creator = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeCreatorApi.module.luau"), { environment = environment })()
+	.create({ assertRequestLeaseActive = function() end, scriptDocuments = documents })
+local edited = creator.multiEdit({ filePath = "Workspace.Main", edits = { { oldString = "print(1)", newString = "print(2)" } } })
+assert(edited.ok, edited.error)
+assert(instance.Source == "print(2) a a" and tab.text == "print(2) a a", instance.Source)
+edited = creator.multiEdit({ filePath = "Workspace.Main", edits = { { oldString = "absent", newString = "b" } } })
+assert(not edited.ok and instance.Source == "print(2) a a")
 
 print("Script documents: a script gets the text its open tab already shows")

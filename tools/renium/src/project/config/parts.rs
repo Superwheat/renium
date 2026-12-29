@@ -17,7 +17,7 @@ use super::syncback::is_nested_project_path;
 use super::write_back::{short, spelled};
 use super::{
     LoadedProject, ProjectNode, absolute_path, convert_rojo_game, engine_container_class,
-    jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, schema_of,
+    jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, read_saved, schema_of,
     try_load_project,
 };
 use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
@@ -70,15 +70,15 @@ fn leave_values(project: &mut Value) {
     (tree.into_iter().flat_map(Map::values_mut)).for_each(leave);
 }
 
-/// What tells the project in the file `text` apart from another one: all it
-/// says but the values, which sync like the rest of the game.
-pub(crate) fn identity_of(text: Vec<u8>) -> Vec<u8> {
-    let project = std::str::from_utf8(&text).ok();
-    let Some(mut project) = project.and_then(|text| parse_jsonc_value(text).ok()) else {
-        return text;
+/// What tells the project in `file` apart from another one: all it says but
+/// the values, which sync like the rest of the game.
+pub(crate) fn identity_of(file: &Path) -> std::io::Result<Vec<u8>> {
+    let (text, project) = read_saved(file)?;
+    let Ok(mut project) = project else {
+        return Ok(text);
     };
     leave_values(&mut project);
-    project.to_string().into_bytes()
+    Ok(project.to_string().into_bytes())
 }
 
 /// The copies of the files that described instances at the last sync.

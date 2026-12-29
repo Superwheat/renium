@@ -382,6 +382,19 @@ do -- a button that clicks when it is pressed and when it is let go
 	same(faults, "1: plays twice at once (at 0.05 s, 2 times)")
 end
 
+do -- steps of a character that lands as it spawns
+	local _, faults = recorded(function()
+		return { sound("1", { SoundId = "rbxasset://sounds/step.mp3", Looped = true }) }
+	end, function(world)
+		play(world[1])
+		pass(0.02)
+		halt(world[1])
+		play(world[1])
+		pass(0.5)
+	end)
+	same(faults, "")
+end
+
 do -- what goes on after the video ended
 	local lines, faults = recorded(function()
 		return { sound("1", { Looped = true }), sound("2") }

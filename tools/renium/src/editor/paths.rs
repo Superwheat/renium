@@ -202,18 +202,24 @@ pub(crate) fn project_script_file_names_with_lookup(
         config::ScriptExtensionPolicy::Luau => &["luau"],
         config::ScriptExtensionPolicy::Preserve => &["luau", "lua"],
     };
-    if !has_children {
-        for extension in extensions {
-            if is_file(&layout_dir.join(format!("{fs_stem}{suffix}.{extension}"))) {
-                return Some(ProjectScriptFileNames::new(suffix, extension, false));
+    let script_dir = layout_dir.join(fs_stem);
+    let mut has_dir = None;
+    // The metadata of a Script can give its context, which its file's name
+    // then does not tell.
+    let server = (class_name == "Script").then_some(naming.server_suffix.as_str());
+    for standing in std::iter::once(suffix).chain(server.filter(|server| *server != suffix)) {
+        if !has_children {
+            for extension in extensions {
+                if is_file(&layout_dir.join(format!("{fs_stem}{standing}.{extension}"))) {
+                    return Some(ProjectScriptFileNames::new(suffix, extension, false));
+                }
             }
         }
-    }
-    let script_dir = layout_dir.join(fs_stem);
-    if is_dir(&script_dir) {
-        for extension in extensions {
-            if is_file(&script_dir.join(format!("init{suffix}.{extension}"))) {
-                return Some(ProjectScriptFileNames::new(suffix, extension, true));
+        if *has_dir.get_or_insert_with(|| is_dir(&script_dir)) {
+            for extension in extensions {
+                if is_file(&script_dir.join(format!("init{standing}.{extension}"))) {
+                    return Some(ProjectScriptFileNames::new(suffix, extension, true));
+                }
             }
         }
     }
@@ -751,8 +757,8 @@ fn merge_source_files(
         {
             bail!(
                 "{} and {} are files of the same instance; rename or remove one of them",
-                previous.display(),
-                path.display()
+                config::project_file_of(&previous).display(),
+                config::project_file_of(path).display()
             );
         }
     }
@@ -1549,7 +1555,10 @@ pub(crate) fn named_source_path_spec(
     let file_name = source_path.file_name()?.to_string_lossy();
     let (class_name, leaf_name, run_context) = infer_source_script(&file_name, naming)?;
     let is_init = leaf_name.is_none();
-    let run_context = run_context.map(str::to_string);
+    // Where the project gives the script another one, its file's name does not
+    // tell the context.
+    let run_context = (run_context.map(str::to_string))
+        .filter(|_| !config::lent::is_named_by_its_row(service_dir, source_path));
     let relative = source_path.strip_prefix(service_dir).ok()?;
     let mut components = relative
         .components()

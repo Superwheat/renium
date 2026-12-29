@@ -2529,6 +2529,10 @@ fn studio_status_result(
     bridge_wait_seconds: f64,
 ) -> Value {
     let entered = Instant::now();
+    let bridge_wait_seconds = parameters["bridgeWaitSeconds"]
+        .as_f64()
+        .unwrap_or(bridge_wait_seconds)
+        .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
     let wait = Duration::from_secs_f64(bridge_wait_seconds.max(0.0));
     let (mut before_wait, mut waited) = (Duration::ZERO, Duration::ZERO);
     let (mut polls, mut slowest_bind, mut slowest_diagnosis) =
@@ -5440,12 +5444,20 @@ fn admission_limit(operation: u16, wait_seconds: f64) -> Option<Duration> {
 
 /// A probe waits behind a holder that just started, such as a Live Sync
 /// pass. A holder that has already run past the limit is answered at once,
-/// unless the request asked for its turn.
+/// unless the request asked for its turn. What an edit asks for its push
+/// queues as other pushes do.
 fn runtime_admission_limit(
     operation: u16,
-    wait_seconds: f64,
+    parameters: &Value,
     held: Option<Duration>,
 ) -> Option<Duration> {
+    if parameters["changesPlace"] == true || parameters["queues"] == true {
+        return None;
+    }
+    let wait_seconds = parameters["bridgeWaitSeconds"]
+        .as_f64()
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
     admission_limit(operation, wait_seconds).map(|limit| {
         if !waits_for_turn(wait_seconds) && held.is_some_and(|age| age >= limit) {
             Duration::ZERO
@@ -5459,7 +5471,7 @@ fn request_runtime_gate<'a>(
     bridge: &'a BridgeServer,
     runtime_id: &str,
     operation: u16,
-    wait_seconds: f64,
+    parameters: &Value,
     lease: Option<&BridgeRequestLease>,
 ) -> std::result::Result<RuntimeGateGuard<'a>, automation::Failure> {
     bridge
@@ -5469,7 +5481,7 @@ fn request_runtime_gate<'a>(
             lease,
             runtime_admission_limit(
                 operation,
-                wait_seconds,
+                parameters,
                 bridge.runtime_gate_holder(runtime_id).map(|(_, age)| age),
             ),
         )
@@ -6742,15 +6754,11 @@ fn edit_request_guard<'a>(
     // creatorJob only reads the plugin's job table, so nothing is held
     // between its polls for up to 120s.
     if operation != op::JOB_STATUS {
-        let wait_seconds = request.p["bridgeWaitSeconds"]
-            .as_f64()
-            .unwrap_or(DEFAULT_WAIT_SECONDS)
-            .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
         guard._runtime_gate = Some(request_runtime_gate(
             bridge,
             &runtime_id,
             operation,
-            wait_seconds,
+            &request.p,
             lease,
         )?);
     }
@@ -8768,6 +8776,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
+    #[test]
+    fn a_status_waits_as_long_as_it_asks_for() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        use tungstenite::{Message, WebSocket};
+        let bridge = Arc::new(fixture());
+        let peer = connect(&bridge, 0, edit_info("hangs", 51));
+        std::thread::spawn(move || {
+            let mut peer =
+                WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None);
+            let mut hung = false;
+            while let Ok(message) = peer.read() {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request["method"] == "getStudioState" && !std::mem::replace(&mut hung, true) {
+                    continue;
+                }
+                let answer = json!({ "id": request["id"], "ok": true, "result": { "ok": true } });
+                if peer.send(Message::Text(answer.to_string().into())).is_err() {
+                    break;
+                }
+            }
+        });
+        let context = automation::BoundContext {
+            id: 1,
+            initialized: true,
+            project: "test".into(),
+            root: String::new(),
+            source: "src".into(),
+            experience: String::new(),
+            resource_lease: None,
+            place_id: Some(51),
+            game_id: Some(10),
+            selector: String::new(),
+            runtime_id: Some("hangs".into()),
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+        let asked = json!({ "bridgeWaitSeconds": 60.0 });
+        let status = studio_status_result(&context, &asked, None, &bridge, 0.1);
+        assert_eq!(status["stateError"], Value::Null, "{status}");
+    }
+
     /// A slow request on one Studio does not hold requests on another Studio
     /// of the same project.
     #[test]
@@ -8832,7 +8884,7 @@ mod tests {
         let (a, b) = (contexts[0], contexts[1]);
         let limit = admission_limit(op::SHOT, DEFAULT_WAIT_SECONDS).unwrap();
         let runtime_admission_limit =
-            |operation, held| runtime_admission_limit(operation, DEFAULT_WAIT_SECONDS, held);
+            |operation, held| runtime_admission_limit(operation, &json!({}), held);
         assert_eq!(runtime_admission_limit(op::SHOT, None), Some(limit));
         assert_eq!(
             runtime_admission_limit(op::LUAU, Some(Duration::from_millis(200))),
@@ -8844,10 +8896,19 @@ mod tests {
         );
         assert_eq!(runtime_admission_limit(op::MULTI_EDIT, Some(limit)), None);
         assert_eq!(
-            super::runtime_admission_limit(op::SHOT, 60.0, Some(limit)),
+            super::runtime_admission_limit(
+                op::SHOT,
+                &json!({ "bridgeWaitSeconds": 60.0 }),
+                Some(limit)
+            ),
             Some(Duration::from_secs(60)),
             "-w 60 waits for its turn"
         );
+        for of_an_edit in ["changesPlace", "queues"] {
+            let parameters = json!({ of_an_edit: true, "bridgeWaitSeconds": 8.0 });
+            let limit = super::runtime_admission_limit(op::LUAU, &parameters, Some(limit));
+            assert_eq!(limit, None, "an edit queues for its push");
+        }
         let slow = {
             let (bridge, state) = (Arc::clone(&bridge), Arc::clone(&state));
             std::thread::spawn(move || {

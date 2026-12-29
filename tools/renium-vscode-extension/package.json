@@ -2,7 +2,7 @@
   "name": "renium",
   "displayName": "Renium",
   "description": "Roblox Studio sync for VS Code/Cursor using native executables",
-  "version": "0.7.9",
+  "version": "0.8.0",
   "publisher": "local",
   "license": "AGPL-3.0-only",
   "repository": {
@@ -713,13 +713,13 @@
         },
         "renium.wallySync.targetService": {
           "type": "string",
-          "default": "ReplicatedStorage",
-          "description": "Service that receives the generated Wally Packages folder."
+          "default": "",
+          "description": "Service that receives the generated Wally Packages folder. Empty: where the last sync put them, or ReplicatedStorage."
         },
         "renium.wallySync.targetName": {
           "type": "string",
-          "default": "Packages",
-          "description": "Folder name used for imported Wally packages under the target service."
+          "default": "",
+          "description": "Folder name used for imported Wally packages under the target service. Empty: where the last sync put them, or Packages."
         },
         "renium.wallySync.serverPackagesDir": {
           "type": "string",
@@ -728,13 +728,13 @@
         },
         "renium.wallySync.serverTargetService": {
           "type": "string",
-          "default": "ServerStorage",
-          "description": "Service that receives server-realm Wally packages."
+          "default": "",
+          "description": "Service that receives server-realm Wally packages. Empty: where the last sync put them, or ServerStorage."
         },
         "renium.wallySync.serverTargetName": {
           "type": "string",
-          "default": "ServerPackages",
-          "description": "Folder name used for server-realm Wally packages."
+          "default": "",
+          "description": "Folder name used for server-realm Wally packages. Empty: where the last sync put them, or ServerPackages."
         },
         "renium.wallySync.devPackagesDir": {
           "type": "string",
@@ -743,13 +743,13 @@
         },
         "renium.wallySync.devTargetService": {
           "type": "string",
-          "default": "ReplicatedStorage",
-          "description": "Service that receives development-realm Wally packages."
+          "default": "",
+          "description": "Service that receives development-realm Wally packages. Empty: where the last sync put them, or ReplicatedStorage."
         },
         "renium.wallySync.devTargetName": {
           "type": "string",
-          "default": "DevPackages",
-          "description": "Folder name used for development-realm Wally packages."
+          "default": "",
+          "description": "Folder name used for development-realm Wally packages. Empty: where the last sync put them, or DevPackages."
         },
         "renium.wallySync.runInstall": {
           "type": "boolean",

@@ -3548,6 +3548,8 @@ fn play_result(
 ) -> Result<Value> {
     validate_play_args(&args)?;
     if args.stop {
+        let edit = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None);
+        let _stopping = edit.map(|edit| sessions::stopping(&edit.runtime_id, args.restart));
         let stopped =
             stop_studio_play_with_bridge_result(bridge, args.owned_launch.as_deref(), wait)?;
         if stopped["action"] == "stop"
@@ -5505,6 +5507,7 @@ fn restart_play_result(
         block_http: args.block_http || kept.is_some_and(|saves| saves.block_http),
     };
     let (plan, note) = restart_plan(&args, previous, running);
+    let _stopping = running.then(|| sessions::stopping(&edit_runtime_id, true));
     let stopped = if running {
         stop_studio_play_with_bridge_result(bridge, None, wait)?
     } else {
@@ -8943,17 +8946,21 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     }
-    if session_device.is_object() {
-        if !own_processes {
-            match device::restore(bridge, edit_runtime_id) {
-                Ok(()) => result["device"] = json!("restored"),
-                Err(error) => {
-                    result["deviceError"] = json!(format!(
-                        "Studio's own device is not back: {error:#}. `rbx dev off` ends the simulation"
-                    ));
-                }
+    let had_device = session_device.is_object();
+    let leaves_level =
+        [&result, &result["status"]].map(|status| status["restoringDevice"] == true) != [false; 2];
+    if !own_processes && (had_device || leaves_level) {
+        match device::restore(bridge, edit_runtime_id) {
+            Ok(()) if had_device => result["device"] = json!("restored"),
+            Ok(()) => {}
+            Err(error) => {
+                result["deviceError"] = json!(format!(
+                    "Studio's own device is not back: {error:#}. `rbx dev off` ends the simulation"
+                ));
             }
         }
+    }
+    if had_device {
         result["sessionDevice"] = session_device;
     }
     bridge.clear_runtime_pins();
@@ -9932,7 +9939,19 @@ mod play_state_tests {
             sessions::began(Instant::now(), 0, window, plan, saves, None);
             sessions::ended(window, false);
             assert!(sessions::over(&bridge, window).is_none());
+            let window = "stopped-meanwhile";
+            data_model(&bridge, edit_info(window, 20), move |_| {
+                sessions::ended(window, false);
+                json!({ "ok": true, "running": false, "lastResult": true })
+            });
+            sessions::began(Instant::now(), 0, window, plan, saves, None);
+            let stopped = sessions::how_it_ended(&bridge, window).unwrap();
+            assert_eq!(stopped, "Play was stopped 0 s ago by `rbx `");
             let window = "ends-itself";
+            let stopping = sessions::stopping(window, false);
+            let stopped = sessions::over(&bridge, window).unwrap();
+            assert_eq!(stopped, "Play was stopped 0 s ago by `rbx `");
+            drop(stopping);
             let ended = sessions::over(&bridge, window).unwrap();
             let _bound = crate::studio::bridge::bind_request_edit_runtime(window);
             assert_eq!(

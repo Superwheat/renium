@@ -5526,8 +5526,16 @@ pub(super) struct SyncWallyPackagesArgs {
         long
     )]
     pub(super) force: bool,
-    #[arg(help = "Link existing packages without installing", long)]
+    #[arg(help = "Import the packages that are there without installing", long)]
     pub(super) skip_install: bool,
+    #[arg(
+        help = "Take the newest versions that wally.toml allows, of all packages or of those named",
+        long,
+        value_name = "PACKAGE",
+        num_args = 0..,
+        conflicts_with = "skip_install"
+    )]
+    pub(super) update: Option<Vec<String>>,
     #[arg(help = "Include full paths and IDs", long)]
     pub(super) details: bool,
     #[arg(help = "Pretty-print the JSON result", long)]

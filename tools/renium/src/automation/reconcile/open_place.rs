@@ -216,6 +216,7 @@ impl PlaceState {
         let as_held = SyncedFiles {
             path: self.held.with_file_name("place.pull.rmp"),
             hashes: Arc::clone(&held.hashes),
+            ..Default::default()
         };
         let place = crate::snapshot::place_import::place_files(
             (
@@ -478,6 +479,7 @@ impl PlaceState {
         SyncedFiles {
             path: files.path.clone(),
             hashes: Arc::new(hashes),
+            ..Default::default()
         }
         .copy_to(&self.held)?;
         Ok(())
@@ -896,6 +898,7 @@ pub(super) fn recorded_sync(root: &Path, key: &str, record: &PairRecord) -> Opti
     Some(SyncedFiles {
         path,
         hashes: Arc::new(hashes),
+        ..Default::default()
     })
 }
 

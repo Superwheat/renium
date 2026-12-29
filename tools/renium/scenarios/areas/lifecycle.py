@@ -187,7 +187,9 @@ def _kill_tree(process: subprocess.Popen):
     if process.poll() is not None:
         return
     if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, timeout=30)
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, timeout=30, creationflags=NO_WINDOW)
+    elif os.getpgid(process.pid) == process.pid:
+        os.killpg(process.pid, 9)
     else:
         process.kill()
     try:
@@ -1224,7 +1226,7 @@ def setup_into_a_scratch_folder(ctx: Context):
     ctx.expect(repaired.get("action") == "repair", f"repair: {repaired.json}")
     ctx.expect(Path(repaired.get("installedTo") or "") == plugins / "Renium.rbxm", f"repair reinstalled the plugin: {repaired.json}")
     helped = _run(ctx, "setup", "--help", env=env, json_mode=False, ok=None, timeout=60)
-    ctx.expect("PATH is left" in (helped.stdout + helped.stderr), "setup --help says PATH is left alone (L4)")
+    ctx.expect("PATH stays" in (helped.stdout + helped.stderr), "setup --help says PATH is left alone (L4)")
 
 
 def setup_refusals(ctx: Context):

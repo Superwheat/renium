@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -7,6 +8,8 @@ use crate::app::output::print_json_output;
 use crate::automation::commands::daemon_result;
 use crate::automation::op;
 use crate::cli::{CollabAction, CollabArgs, CollabRelayAction};
+
+const READY_WAIT: Duration = Duration::from_secs(20);
 
 fn session_root(project: Option<&Path>) -> Result<PathBuf> {
     let root = match project {
@@ -53,12 +56,30 @@ pub(crate) fn collab_command(args: CollabArgs, project: Option<&Path>) -> Result
             (op::COLLAB_STATUS, json!({ "root": root_text }))
         }
     };
-    let result = daemon_result(operation, Some(&root), parameters, false, None)?;
+    let is_new = matches!(operation, op::COLLAB_START | op::COLLAB_JOIN);
+    let mut result = daemon_result(operation, Some(&root), parameters, false, None)?;
+    // The answer says whether the files are there; a big project goes on
+    // coming after it.
+    let started = Instant::now();
+    while is_new
+        && result["running"] == true
+        && result["ready"] == false
+        && result["error"].is_null()
+        && started.elapsed() < READY_WAIT
+    {
+        std::thread::sleep(Duration::from_millis(50));
+        let parameters = json!({ "root": root.display().to_string() });
+        result = daemon_result(op::COLLAB_STATUS, Some(&root), parameters, false, None)?;
+    }
     if invite_only {
+        let missing = match result["running"] == true {
+            true => (result["error"].as_str()).unwrap_or("There is no invite at the moment"),
+            false => "No collaboration session is running for this project",
+        };
         let invite = result
             .get("invite")
             .and_then(Value::as_str)
-            .context("No collaboration session is running for this project")?;
+            .context(missing.to_string())?;
         println!("{invite}");
         return Ok(());
     }

@@ -36,7 +36,6 @@ use crate::settings::bytecode::{
 };
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
-use crate::snapshot::refs::remap_store_reference_ids;
 use crate::system::files::{
     absolutize_under, canonical_path, ensure_existing_ancestor_inside, exact_path_key, fnv1a_hex,
     is_service_settings_file_name, path_extension_is, path_key, service_settings_path,
@@ -2497,68 +2496,6 @@ fn stage_settings_document_writes(
     Ok(())
 }
 
-fn apply_preserved_subtree_identity(
-    document: &mut SettingsBytecode,
-    root: usize,
-    preserved: &HashMap<String, String>,
-) -> Result<()> {
-    let by_key = subtree_relative_indices(document, root);
-    let subtree = by_key.values().copied().collect::<HashSet<_>>();
-    let desired = preserved.values().cloned().collect::<HashSet<_>>();
-    let mut used = document
-        .instances
-        .iter()
-        .enumerate()
-        .filter_map(|(index, instance)| {
-            (!subtree.contains(&index)).then_some(instance.settings_id.clone())
-        })
-        .collect::<HashSet<_>>();
-    let mut remapped = HashMap::new();
-    let mut seed = document.instances.len();
-    let mut entries = by_key.into_iter().collect::<Vec<_>>();
-    entries.sort_by_key(|(_, index)| *index);
-    for (key, index) in entries {
-        let old = document.instances[index].settings_id.clone();
-        let next = if let Some(settings_id) = preserved.get(&key) {
-            if used.contains(settings_id) {
-                bail!("Preserved package settings id {settings_id} is already in use");
-            }
-            settings_id.clone()
-        } else if !used.contains(&old) && !desired.contains(&old) {
-            old.clone()
-        } else {
-            next_editor_settings_id_fast(&mut used, &mut seed)
-        };
-        used.insert(next.clone());
-        if old != next {
-            remapped.insert(old, next.clone());
-            document.instances[index].settings_id = next;
-        }
-    }
-    // The ids are those of this store's instances; a reference into another
-    // service keeps the id its target has in that service's store.
-    let service = document_service_name(document)
-        .unwrap_or_default()
-        .to_string();
-    if !remapped.is_empty() {
-        for instance in &mut document.instances {
-            remap_store_reference_ids(&mut instance.properties, &remapped, &service);
-            remap_store_reference_ids(&mut instance.attributes, &remapped, &service);
-        }
-    }
-    let indices = document
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| (instance.settings_id.clone(), index))
-        .collect::<HashMap<_, _>>();
-    for instance in &mut document.instances {
-        reindex_store_reference_indices(&mut instance.properties, &indices, &service);
-        reindex_store_reference_indices(&mut instance.attributes, &indices, &service);
-    }
-    Ok(())
-}
-
 const COPY_IDENTITY_PROPERTIES: [&str; 3] = ["UniqueId", "HistoryId", "ScriptGuid"];
 
 fn capture_copy_identity_properties(
@@ -2707,8 +2644,13 @@ struct PackageMaterialization<'a> {
     service: &'a str,
     target_segments: &'a [String],
     target_ordinals: &'a [usize],
-    package_path: &'a Path,
+    package: &'a SettingsBytecode,
+    /// What a refusal calls it.
+    label: &'a str,
     filesystem_target: bool,
+    /// Whether the caller removes the scripts of what is replaced by this
+    /// plan, not by one of its own.
+    plans_removals: bool,
     external_references: &'a HashSet<String>,
     /// Files under the target that no instance owns are moved here instead of
     /// refusing the apply; only shared links set it, because their source wins.
@@ -2730,22 +2672,20 @@ fn materialize_package_target(
         service,
         target_segments,
         target_ordinals,
-        package_path,
+        package,
+        label,
         filesystem_target,
+        plans_removals,
         external_references,
         displace_into,
     } = request;
-    let package = SettingsBytecode::read_file(package_path)?;
-    if package.instances.is_empty() {
-        bail!("link package is empty: {}", package_path.display());
-    }
-    let package_roots = settings_root_indices(&package);
+    let package_roots = settings_root_indices(package);
     if package_roots.len() != 1 {
         bail!("link package must contain exactly one root instance");
     }
     let package_root = package_roots[0];
     if target_segments.is_empty() {
-        return materialize_package_root(document, service_dir, service, &package);
+        return materialize_package_root(document, service_dir, service, package);
     }
     let (leaf, parent_segments) = target_segments
         .split_last()
@@ -2770,7 +2710,7 @@ fn materialize_package_target(
     let leaf_ordinal = target_ordinals.last().copied().unwrap_or(1);
     let package_indices = (0..package.instances.len()).collect::<Vec<_>>();
     let (package_path_segments, package_path_ordinals) =
-        build_editor_instance_path_parts(&package, "");
+        build_editor_instance_path_parts(package, "");
 
     let mut planned_removals = Vec::new();
     let mut identity = PackageIdentityMatches::default();
@@ -2800,20 +2740,22 @@ fn materialize_package_target(
             .map(|(_, instance)| instance.settings_id.clone())
     });
     if let Some(existing) = existing {
-        placement = model_placement_delta(document, existing, &package, package_root)?;
-        let source_paths_before =
-            build_editor_source_paths_by_index(document, service, service_dir);
+        placement = model_placement_delta(document, existing, package, package_root)?;
+        let source_paths_before = match plans_removals {
+            true => build_editor_source_paths_by_index(document, service, service_dir),
+            false => Vec::new(),
+        };
         let children = settings_children_by_parent(document);
         let mut subtree = Vec::new();
         collect_settings_subtree_preorder(&children, existing, &mut subtree);
-        identity = package_identity_matches(document, existing, &package, package_root, false);
+        identity = package_identity_matches(document, existing, package, package_root, false);
         copy_identities = capture_copy_identity_properties(document, &identity);
         prepare_package_replacement(
             document,
             &subtree,
             &identity.by_existing_index,
             external_references,
-            "Package",
+            label,
         )?;
         let removed = instance_api::remove_instances_at_indices(document, &[existing], true)?;
         planned_removals.extend(plan_editor_source_file_removals(
@@ -2915,7 +2857,7 @@ fn materialize_package_target(
     }
 
     let refs = build_clone_ref_map(
-        &package,
+        package,
         CloneRefMapInput {
             source_subtree: &package_indices,
             old_to_new_index: &new_index_by_pkg,

@@ -2817,6 +2817,7 @@ fn editor_folders() -> Vec<PathBuf> {
                 r"Microsoft VS Code\bin",
                 r"Microsoft VS Code Insiders\bin",
                 r"Windsurf\bin",
+                r"VSCodium\bin",
             ],
         )
     } else if cfg!(target_os = "macos") {

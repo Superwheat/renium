@@ -13,7 +13,10 @@ end
 
 -- A test with one session, the server when it has `scripts`.
 local function world(helper: boolean, players: number, scripts)
-	local self = { real = 100, skipped = 0, skipping = false, asked = {}, queue = 0, sounds = {} }
+	local self = { real = 100, skipped = 0, skipping = false, asked = {}, queue = 0, sounds = {}, players = {} }
+	for index = 1, players do
+		self.players[index] = { Character = {} }
+	end
 	local learning, reads = false, 0
 	local ready, sleeping, frames = {}, {}, {}
 	local added
@@ -65,8 +68,8 @@ local function world(helper: boolean, players: number, scripts)
 		ContentProvider = setmetatable({}, { __index = function()
 			return self.queue
 		end }),
-		Players = { GetPlayers = function()
-			return table.create(players, true)
+		Players = { CharacterAutoLoads = true, GetPlayers = function()
+			return self.players
 		end },
 		RunService = { PreSimulation = signal(frames), IsClient = function()
 			return scripts == nil
@@ -138,6 +141,9 @@ local function world(helper: boolean, players: number, scripts)
 	} })()
 	self.task = fake
 	self.clock = clock
+	self.autoLoads = function(on)
+		services.Players.CharacterAutoLoads = on
+	end
 	self.joins = function()
 		self.taught = false
 	end
@@ -246,6 +252,31 @@ do
 	test.command(pace, 4)
 	local took = test.run(4, 0.01)
 	assert(took > 3, `an engine with another clock keeps its time: {took}`)
+end
+
+for _, case in {
+	{ comes = 0.8, took = 0.8 },
+	{ took = 30 },
+	{ comes = 0.8, took = 0, isClient = true },
+	{ comes = 0.8, took = 0, isOff = true },
+	{ comes = 0.8, took = 0, hadOne = true },
+} do
+	local test = world(true, 1, if case.isClient then nil else {})
+	local pace = test.Pace.create()
+	if not case.hadOne then
+		test.players[1].Character = nil
+	end
+	test.autoLoads(not case.isOff)
+	test.run(0.1)
+	test.players[1].Character = nil
+	if case.comes then
+		test.task.delay(case.comes, function()
+			test.players[1].Character = {}
+		end)
+	end
+	test.command(pace, 40)
+	local took = test.run(40)
+	assert(took > case.took and took < case.took + 3, `a player without a character: {took}, not {case.took}`)
 end
 
 local BY_ENDS, BY_POSITION = "shot.Ended:Wait()", "local at = song.TimePosition - offset"

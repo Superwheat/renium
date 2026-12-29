@@ -27,7 +27,7 @@ const RECORD: &str = "left.mpk";
 
 /// A file written this shortly before its time was read may have changed once
 /// more without another time.
-const SETTLED: Duration = Duration::from_secs(2);
+pub(super) const SETTLED: Duration = Duration::from_secs(2);
 
 /// Two readings of when the computer started differ by less than this.
 const SAME_START: Duration = Duration::from_secs(10);

@@ -28,6 +28,15 @@ function NetworkSimulation.create(getSettings)
 		return result
 	end
 
+	function api.isActive()
+		for _, value in read(getSettings()) do
+			if value ~= 0 then
+				return true
+			end
+		end
+		return false
+	end
+
 	-- `waiting` leaves what differs for later: another plugin may put that back.
 	function api.restore(waiting)
 		if next(baseline) == nil then
