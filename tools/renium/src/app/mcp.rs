@@ -1191,9 +1191,6 @@ impl Server {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
-            if worker::is_update_command(args) {
-                command.env("RENIUM_MCP_UPDATE_RECEIPT", "1");
-            }
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -1227,16 +1224,6 @@ impl Server {
         let cancelled = matches!(ending, Ending::Cancelled);
         let note = match ending {
             Ending::Exited(status) if status.success() => {
-                #[cfg(windows)]
-                if worker::is_update_command(args)
-                    && let Err(error) = crate::app::update::finish_mcp_update(child.id(), &mut text)
-                {
-                    return Step {
-                        text: format!("{error:#}"),
-                        failed: true,
-                        cancelled: false,
-                    };
-                }
                 return Step {
                     text,
                     failed: false,

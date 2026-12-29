@@ -72,7 +72,7 @@ See each asked thing work once, then stop: one case stands for all that run the 
 
 ## Instances
 
-- Look: `rbx tr Workspace Lobby --depth 2 -F tree,props` (place, size, color and material of each part; without `-F` the names), `rbx in Workspace Lobby.Door -F props,attrs`, `rbx ui StarterGui.Shop` (a whole UI with layout, text, colors).
+- Look: `rbx tr Workspace Lobby --depth 2 -F tree,props` (place, size, color and material of each part, but no value that a new one has; without `-F` the names), `rbx in Workspace Lobby.Door -F props,attrs`, `rbx ui StarterGui.Shop` (a whole UI with layout, text, colors).
 - Make or change many: `rbx ba - --push` and below it the tree, as `tr` and `ui` print it:
   ```
   Workspace.Props

@@ -454,6 +454,24 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
 const NO_STORES: &str = "You must publish this place to the web to access DataStore";
 /// What the chat that Roblox adds to a game says where its start came first.
 const CHAT_START: &str = "SetCore: CoreGuiChatConnections has not been registered";
+/// Leaves out of the errors of a start what the chat that Roblox adds says,
+/// which no game can change.
+pub(super) fn drop_chat_start(errors: &mut Value) {
+    let sides = errors.as_object_mut().into_iter();
+    let sides = sides
+        .flat_map(|sides| sides.values_mut())
+        .flat_map(|side| match side {
+            Value::Array(clients) => clients.iter_mut().collect(),
+            side => vec![side],
+        });
+    for entries in sides.filter_map(|side| side.get_mut("entries")?.as_array_mut()) {
+        entries.retain(|entry| {
+            let message = entry["message"].as_str().unwrap_or_default();
+            !message.contains(CHAT_START)
+        });
+    }
+}
+
 /// How the engine begins a message of a script of its own.
 const ROBLOX_SCRIPT: &str = "[Roblox][";
 
@@ -1036,6 +1054,16 @@ mod tests {
         })];
         let line = play_console_lines(&chat, 3).text.concat();
         assert!(line.starts_with(&format!("[error] {CHAT_START}")) && !line.contains("Line"));
+        let own = json!({ "type": "MessageError", "message": "Main:3: no" });
+        let mut errors = json!({
+            "server": { "entries": [] },
+            "clients": [{ "player": 1, "entries": chat }, { "player": 2, "entries": [chat[0], own] }],
+        });
+        drop_chat_start(&mut errors);
+        assert_eq!(
+            errors["clients"],
+            json!([{ "player": 1, "entries": [] }, { "player": 2, "entries": [own] }])
+        );
         let own = [("PlayerList", 5), ("TopBar", 48), ("TopBar", 48)].map(|(name, line)| {
             json!({
                 "type": "MessageError",

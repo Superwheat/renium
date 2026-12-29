@@ -217,7 +217,9 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
             || lower.contains("plugin bridge did not connect");
         return automation::Failure::new("timeout", message, waiting_for_connection, "studios");
     }
-    if message.contains(crate::studio::bridge::BUSY) {
+    if message.contains(crate::studio::bridge::BUSY)
+        || message.contains(crate::studio::bridge::SEND_AGAIN)
+    {
         return automation::Failure::new("busy", message, true, "retry");
     }
     if lower.contains("connection reset")
@@ -228,7 +230,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     {
         return automation::Failure::new("bridge_off", message, true, "studios");
     }
-    if lower.contains("no studio runtime")
+    if message.contains(crate::studio::diagnosis::NOT_CONNECTED)
         || lower.contains("no connected")
         || lower.contains("no plugin bridge")
         || lower.contains("pinned studio runtime disconnected")
@@ -236,7 +238,9 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     {
         return automation::Failure::new("no_studio", message, false, "studios");
     }
-    if lower.contains("only ") && lower.contains("bridge channel") {
+    if message.contains(crate::studio::bridge::NOT_YET)
+        || lower.contains("only ") && lower.contains("bridge channel")
+    {
         return automation::Failure::new("bridge_off", message, true, "studios");
     }
     if lower.contains("multiple studio") || lower.contains("ambiguous") {
@@ -1570,9 +1574,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         .collect::<Vec<_>>();
     let local_count = studios.iter().filter(|studio| studio.local).count();
     if local_action == "ask" && local_count > 0 {
-        bail!(
-            "{local_count} connected local Studio place(s) need a close choice before the plugin can be updated: add --local-places save-and-close, leave-open or terminate"
-        );
+        bail!(crate::app::update::local_places_need_a_choice(local_count));
     }
     // One order for every update, so that two never wait for each other.
     studios.sort_by(|one, other| one.runtime_id.cmp(&other.runtime_id));
@@ -6981,6 +6983,18 @@ pub(crate) fn oversized_automation_request_response() -> automation::Response {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_play_that_is_not_ready_can_be_asked_again() {
+        use crate::studio::bridge::{NOT_YET, SEND_AGAIN};
+        for (message, code) in [
+            (format!("The server of this Play {NOT_YET}"), "bridge_off"),
+            (format!("Player1 {SEND_AGAIN}"), "busy"),
+        ] {
+            let failure = classify_failure(&anyhow!(message)).0;
+            assert_eq!((failure.c.as_str(), failure.rt), (code, 1));
+        }
+    }
 
     #[test]
     fn a_push_says_unchanged_only_where_studio_holds_every_value() {

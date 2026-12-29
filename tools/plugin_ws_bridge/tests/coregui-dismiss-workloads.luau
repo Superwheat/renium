@@ -2706,7 +2706,7 @@ part("Aside", workspace, -200, 300, 50, 60)
 part("Glow", workspace, 300, 300, 50, 60, { CanQuery = false })
 for _, name in { "Behind", "Aside" } do
 	message = failure({ clickPath("Workspace." .. name) })
-	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so go there first (rbx go)`, message)
+	assert(message == `Workspace.{name} is not on screen; the game holds the camera, so look at it or go there first (look Workspace.{name}, rbx go)`, message)
 end
 local facing, behind = camera.CFrame, workspace:FindFirstChild("Behind")
 camera.CameraType = Enum.CameraType.Custom

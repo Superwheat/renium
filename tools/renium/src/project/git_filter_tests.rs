@@ -181,6 +181,15 @@ fn stores_git_holds_as_files_turn_to_text_without_what_is_not_committed() {
     assert!(!to_be_shown(&game));
     assert_eq!(turn_to_text("git", &game).unwrap(), (1, Vec::new()));
     assert_eq!(turn_to_text("git", &game).unwrap(), (0, Vec::new()));
+    // One that Git does not hold yet is told when it will stay a file.
+    let mut large = store();
+    let part = |row: usize| settings_instance(format!("p{row}"), "Part", "Part", Some(0));
+    large.instances.extend((2..=MOST_INSTANCES).map(part));
+    let large = encode_settings_bytecode(&large).unwrap();
+    fs::write(game.join("large.renium"), large).unwrap();
+    fs::write(game.join("new.renium"), &bytes).unwrap();
+    let kept = vec!["game/large.renium".to_string()];
+    assert_eq!(turn_to_text("git", &game).unwrap(), (0, kept));
     let held = git(&["cat-file", "blob", ":game/a.renium"]);
     assert_eq!(held, text_of_store(&bytes).unwrap().trim());
     assert_eq!(fs::read(&file).unwrap(), edited);
@@ -316,6 +325,20 @@ fn a_clone_is_set_up_and_its_stores_become_files_again() {
     fs::write(&file, text_of_store(&bytes).unwrap()).unwrap();
     keep_set_up(&root);
     assert_eq!(fs::read(&file).unwrap(), bytes);
+    // A branch from before the texts keeps its stores as they are, and one
+    // that gives them to Git LFS is left to it.
+    let attributes = root.join(".gitattributes");
+    let shared = root.join(".git");
+    let path = "instances/Workspace.renium";
+    let of_branch = || cleaned(bytes.clone(), path, &root, &mut HeldFiles::default());
+    assert!(is_text_store(&of_branch()));
+    fs::write(&attributes, "*.renium binary merge=renium\n").unwrap();
+    keep_set_up(&root);
+    assert!(is_named_in_clone(&shared));
+    assert_eq!(of_branch(), bytes);
+    fs::write(&attributes, "*.renium filter=lfs -text\n").unwrap();
+    keep_set_up(&root);
+    assert!(!is_named_in_clone(&shared));
     fs::remove_dir_all(&root).unwrap();
 }
 

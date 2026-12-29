@@ -88,8 +88,8 @@ rbx audio mute              # this Studio only: mute, unmute, auto, off, status
 
 The user chose what is muted, so change it only when they ask. Recordings have the sound while Renium mutes Studio.
 
-`off` ends Renium's control, `unmute` also lifts a mute from before. `--global` covers present and future windows until `rbx audio off --global`; without it the mode lasts until that Studio closes. `--player 1` is a separate test client, `--pid PID` a certain Studio. Sounds in the place and the system mixer stay as they are. On macOS `status --global` lists the windows that have to be reopened first. `rbx cfg set studioAudioMode auto --scope user` is the same setting.
+`off` ends Renium's control, `unmute` also lifts a mute from before. `--global` covers present and future windows until `rbx audio off --global`; without it the mode lasts until that Studio closes. `--player 1` is a separate test client, `--pid PID` a certain Studio. Sounds in the place and the system mixer stay as they are. On macOS `audio status --global` lists the windows that have to be reopened first. `rbx cfg set studioAudioMode auto --scope user` is the same setting.
 
 ## Update Renium
 
-`rbx upd apply` installs a new version when no Play is running. Renium also updates itself while it is idle (`rbx upd auto off` stops that). A Studio that stays open runs the old plugin until it is restarted; pull, push, Play and `rbx save` still work there. When a reply says to restart Studio, do it yourself once no Play is running: `rbx sx --save`, then `rbx ro`. Read the guides again when the version at their top has changed.
+`rbx upd apply` installs a new version when no Play is running. It ends once the new version is in place, and commands given meanwhile wait for it. Renium also updates itself while it is idle (`rbx upd auto off` stops that). A Studio that stays open runs the old plugin until it is restarted; pull, push, Play and `rbx save` still work there. When a reply says to restart Studio, do it yourself once no Play is running: `rbx sx --save`, then `rbx ro`. Read the guides again when the version at their top has changed.
