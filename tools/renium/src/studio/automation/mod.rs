@@ -8943,17 +8943,21 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     }
-    if session_device.is_object() {
-        if !own_processes {
-            match device::restore(bridge, edit_runtime_id) {
-                Ok(()) => result["device"] = json!("restored"),
-                Err(error) => {
-                    result["deviceError"] = json!(format!(
-                        "Studio's own device is not back: {error:#}. `rbx dev off` ends the simulation"
-                    ));
-                }
+    let had_device = session_device.is_object();
+    let leaves_level =
+        [&result, &result["status"]].map(|status| status["restoringDevice"] == true) != [false; 2];
+    if !own_processes && (had_device || leaves_level) {
+        match device::restore(bridge, edit_runtime_id) {
+            Ok(()) if had_device => result["device"] = json!("restored"),
+            Ok(()) => {}
+            Err(error) => {
+                result["deviceError"] = json!(format!(
+                    "Studio's own device is not back: {error:#}. `rbx dev off` ends the simulation"
+                ));
             }
         }
+    }
+    if had_device {
         result["sessionDevice"] = session_device;
     }
     bridge.clear_runtime_pins();

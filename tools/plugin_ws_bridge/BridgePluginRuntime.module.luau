@@ -514,13 +514,24 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
+	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
+	if RunService:IsEdit() and plugin:GetSetting(lentLevel) then
+		plugin:SetSetting(lentLevel, nil)
+	end
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
 	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
 		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
-		else nil)
+		else nil, {
+		read = function()
+			return plugin:GetSetting(lentLevel)
+		end,
+		write = function(value)
+			plugin:SetSetting(lentLevel, value)
+		end,
+	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local BridgePace = requireChildModule("BridgePace")
 	local pace = if RunService:IsEdit() then nil else BridgePace.create()
@@ -5096,6 +5107,9 @@ function BridgePluginRuntime.start(context)
 			assert(not RunService:IsEdit() and game:GetService("Players").LocalPlayer ~= nil, "The selected play client has stopped")
 		elseif p.action ~= "show" then
 			assert(RunService:IsEdit(), "Use --player to change networking during Play")
+		end
+		if p.action == "set" then
+			renderQuality.expect()
 		end
 		local result = networkSimulation.handle(p)
 		result.runtimeId = Config.bridgeRuntimeId

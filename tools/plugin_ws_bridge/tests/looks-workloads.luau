@@ -466,8 +466,14 @@ function motion.watch(target)
 		watched = false
 	end
 end
-local watchedViews = 0
+local watchedViews, raised = 0, nil
 view = View.create({
+	enlarge = function(undo, _, level)
+		raised = level or "all"
+		table.insert(undo, function()
+			raised = nil
+		end)
+	end,
 	find = looks.find,
 	box = looks.box,
 	element = function(across)
@@ -507,7 +513,7 @@ view = View.create({
 local GRAY = Color3.fromRGB(163, 162, 165)
 local function part(parent, name, position, size, props)
 	local fields = {
-		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, LocalTransparencyModifier = 0, CanCollide = true, Anchored = true,
+		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, LocalTransparencyModifier = 0, CanCollide = true, CanQuery = true, Anchored = true,
 		Color = Color3.fromRGB(200, 120, 60), Material = if props and props.class == "MeshPart" then Enum.Material.Plastic else Enum.Material.Wood, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block,
 	}
 	for key, value in props or {} do
@@ -555,6 +561,14 @@ expect("a dummy in the ground", dummy("Deep", Vector3.new(40, -1.3, 0), 180), "W
 expect("a dummy in the air", dummy("High", Vector3.new(80, 1.5, 0), 180), "Workspace.High: floats 1.5 studs above Workspace.Baseplate")
 expect("a dummy without colors", dummy("Black", Vector3.new(-40, 0, 0), 180, Color3.new()), "Workspace.Black: all of its parts are black")
 expect("a shopkeeper with its back to the player", dummy("Back", Vector3.new(-5, 0, 30), 0), "Workspace.Back: shows its back to Workspace.SpawnLocation, 30 studs away")
+local shopkeeper = Workspace:FindFirstChild("Back")
+Players.GetPlayerFromCharacter = function(_, character)
+	return if character == shopkeeper then new("Player") else nil
+end
+shopkeeper.Name = "Runner"
+expect("a player who looks elsewhere", shopkeeper, "")
+Players.GetPlayerFromCharacter = function() end
+shopkeeper.Name = "Back"
 expect("a tree above the grass", part(Workspace, "Tree", Vector3.new(100, 6, 100), Vector3.new(3, 10, 3)), "Workspace.Tree: floats 1.0 studs above Workspace.Baseplate")
 expect("a rock let into the grass", part(Workspace, "Rock", Vector3.new(120, 2, 100), Vector3.new(6, 6, 6)), "")
 expect("the same rock when it is asked about, deeper", part(Workspace, "Boulder", Vector3.new(120, 1, 120), Vector3.new(6, 6, 6)), "Workspace.Boulder: is 2.0 studs deep in Workspace.Baseplate")
@@ -577,6 +591,11 @@ expect("a sign whose back is flush with that of its board", flush, flickers)
 flush.Color = board.Color
 expect("one that looks like its board", flush, "")
 flush.Color, flush.CFrame, flush.Size = Color3.new(1, 0, 0), board.CFrame, Vector3.new(12, 4, 1)
+local lamp = part(Workspace, "Lamp", Vector3.new(-203, 5, -0.5), Vector3.new(1, 1, 2), { Color = Color3.new(0, 1, 0) })
+flush.CFrame, flush.Size = CFrame.new(-200, 5, -0.5), Vector3.new(4, 4, 2)
+expect("a board with a sign and a lamp", board, "Workspace.Board: its Back side lies in the same plane as Workspace.Sign over 4.0 x 4.0 studs and looks different, so both flicker there; move one by 0.05; 1 more: Workspace.Lamp")
+lamp.Parent = nil
+flush.CFrame, flush.Size = board.CFrame, Vector3.new(12, 4, 1)
 expect("one through its board, flush on two sides", flush, "Workspace.Sign: its Back side lies in the same plane as Workspace.Board over 10.0 x 4.0 studs and looks different, so both flicker there; move one by 0.05")
 flush.CFrame, flush.Size = CFrame.new(-200, 5, -0.45), Vector3.new(4, 4, 2)
 expect("one that stands out by a little", flush, "")
@@ -640,6 +659,8 @@ local function relic(name, x, props)
 end
 local ghostly = "players walk through it: CanCollide is off on every part of it"
 expect("a relic that nothing stops at", relic("Relic", -220), `Workspace.Relic: {ghostly}`)
+expect("one that a script holds in the air", relic("Follower", -240, { CanCollide = false, Anchored = false }), "")
+expect("a pet that nothing meets", relic("Pet", -260, { CanCollide = false, CanQuery = false }), "")
 expect("one of glass", relic("Vitrine", -200, { CanCollide = false, Material = Enum.Material.Glass }), "")
 part(relic("Boxed", -180), "Blocker", Vector3.new(-180, 3, -200), Vector3.new(5, 6, 5), { Transparency = 1 })
 expect("one with a clear block around it", Workspace:FindFirstChild("Boxed"), "")
@@ -969,13 +990,16 @@ local ridge = part(Workspace, "Ridge", Vector3.new(0, 0, 9000), Vector3.new(900,
 for _, case in {
 	{ { path = "Workspace.Ridge" }, true, "without the haze or fog of the place, which hides what is %d+ studs away" },
 	{ { path = "Workspace.Ridge", aspect = 1 }, true, "without the haze" },
-	{ { path = "Workspace.Good" }, nil, "" },
-	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "^a low render quality does not draw what is 1004 studs away; `rbx gfx max` does$" },
+	{ { path = "Workspace.Good" }, nil, "^$" },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "^$", "all" },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, level = 3 }, nil, "^$", 3 },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, watch = true }, nil, "^a low render quality does not draw what is 1004 studs away; `rbx gfx max` does$" },
 	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, clear = true }, true, "without the haze" },
 } do
 	local seen = view.cameraCapture(setmetatable(case[1], { __index = { action = "prepare" } }), nil, "lease")
 	assert(seen.ok and seen.clear == case[2] and string.find(seen.note or "", case[3]), seen.error or `{seen.clear} {seen.note}`)
 	assert(haze.Density == (if case[2] then 0 else 0.4), "The air is as the picture needs it")
+	assert(raised == (if case[2] then "all" else case[4]), `Drawn at {raised}`)
 	view.release()
 	assert(haze.Density == 0.4, "and is put back")
 end
