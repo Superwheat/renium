@@ -329,9 +329,11 @@ fn refuse_uses(found: &Value, block_http: bool) -> Result<()> {
 /// stores: in a big place by 1.5 s at 3 MB a second, and by 51 s at 0.5 MB.
 fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str, wait: Duration) -> Result<Value> {
     let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid)?;
+    let mut request = luau_request(code, "ReniumSaves", BridgeTarget::Edit, wait.as_secs_f64())?;
+    request["ownRead"] = json!(true);
     let result = bridge.call_for_runtime_with_timeout(
         "executeLuau",
-        luau_request(code, "ReniumSaves", BridgeTarget::Edit, wait.as_secs_f64())?,
+        request,
         BridgeTarget::Edit,
         &edit,
         Some(wait + Duration::from_secs(2)),

@@ -93,11 +93,12 @@ def touch_drag_and_gamepad(ctx: Context):
     game; --read and --sample tell what came of it."""
     ctx.open_studio()
     ctx.luau(PAD)
-    ctx.rbx("play", "-s", timeout=300)
+    ctx.rbx("play", "-s", "--device", "iPad 10th Generation", timeout=300)
     try:
         ctx.rbx("inp", "-p", "1", "touch", "1", "Pad.One", "touch", "2", "Pad.Two", "touch-up", "2", "touch-up", "1", timeout=60)
         seen = ctx.rbx("lc", SEEN, "1", timeout=60).get("results")[0]
         ctx.expect(seen.get("One") == 1 and seen.get("Two") == 1, f"two fingers: {seen}")
+        ctx.rbx("dev", "off", timeout=60)
         ctx.rbx("inp", "-p", "1", "drag", "Pad.Knob", "760,240", timeout=60)
         seen = ctx.rbx("lc", SEEN, "1", timeout=60).get("results")[0]
         ctx.expect(60 <= (seen.get("Dragged") or 0) <= 140, f"the drag: {seen}")
@@ -105,7 +106,7 @@ def touch_drag_and_gamepad(ctx: Context):
         seen = ctx.rbx("lc", SEEN, "1", timeout=60).get("results")[0]
         ctx.expect(seen.get("Stick") is True, f"the stick: {seen}")
         walked = ctx.rbx("inp", "-p", "1", "hold", "W", "800", "--sample", "root(me).AssemblyLinearVelocity.Magnitude", "--read", "Pad.One.Text", timeout=60)
-        ctx.expect("One" in json.dumps(walked.get("read")) and walked.get("sample"), f"--read and --sample: {str(walked.json)[:800]}")
+        ctx.expect("One" in json.dumps(walked.get("read")) and walked.get("samples"), f"--read and --sample: {str(walked.json)[:800]}")
     finally:
         _stop(ctx)
 

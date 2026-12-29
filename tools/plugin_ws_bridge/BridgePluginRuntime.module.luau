@@ -514,13 +514,24 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
+	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
+	if RunService:IsEdit() and plugin:GetSetting(lentLevel) then
+		plugin:SetSetting(lentLevel, nil)
+	end
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
 	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
 		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
-		else nil)
+		else nil, {
+		read = function()
+			return plugin:GetSetting(lentLevel)
+		end,
+		write = function(value)
+			plugin:SetSetting(lentLevel, value)
+		end,
+	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local BridgePace = requireChildModule("BridgePace")
 	local pace = if RunService:IsEdit() then nil else BridgePace.create()
@@ -887,6 +898,8 @@ function BridgePluginRuntime.start(context)
 	-- that opens them there, and those that stay as nothing opened them.
 	local closesOnceOpened: { [string]: Instance } = {}
 	local staysOpen: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+	-- Closing a script brings another open one to the front.
+	local closingScripts = 0
 	local function queueEditorAction(action: { [string]: any }, closes: Instance?)
 		editorActionCounter += 1
 		action.id = tostring(editorActionCounter)
@@ -1008,7 +1021,12 @@ function BridgePluginRuntime.start(context)
 						false
 					)
 				elseif closes then
-					task.spawn(requireChildModule("BridgeScriptDocuments").close, closes)
+					closingScripts += 1
+					task.spawn(function()
+						pcall(requireChildModule("BridgeScriptDocuments").close, closes)
+						task.wait()
+						closingScripts -= 1
+					end)
 				end
 			end
 			editorActions = kept
@@ -1118,6 +1136,7 @@ function BridgePluginRuntime.start(context)
 			-- Renium opens the scripts again that a sync of its own replaced.
 			if
 				opened == nil
+				or closingScripts > 0
 				or not Config.getBridgeSettings().openScriptsExternally
 				or type(liveSync) ~= "table"
 				or liveSync.running ~= true
@@ -5096,6 +5115,9 @@ function BridgePluginRuntime.start(context)
 			assert(not RunService:IsEdit() and game:GetService("Players").LocalPlayer ~= nil, "The selected play client has stopped")
 		elseif p.action ~= "show" then
 			assert(RunService:IsEdit(), "Use --player to change networking during Play")
+		end
+		if p.action == "set" then
+			renderQuality.expect()
 		end
 		local result = networkSimulation.handle(p)
 		result.runtimeId = Config.bridgeRuntimeId

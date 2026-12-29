@@ -139,7 +139,7 @@ for value = 0, 21 do
 	levels[value] = { Value = value }
 end
 local renderSettings = { QualityLevel = levels[0], EditQualityLevel = levels[0] }
-local levelFound, levelNoted = nil, nil
+local levelFound, levelNoted, levelKept = nil, nil, nil
 local function change(values)
 	levelFound = levelFound or renderSettings.QualityLevel.Value
 	renderSettings.QualityLevel = levelNoted or renderSettings.QualityLevel
@@ -184,7 +184,11 @@ local simulatorService = {
 	GetPixelDensityAsync = function()
 		return simulator.density
 	end,
+	-- Studio keeps the level of the last device it showed for the next one.
 	SetDeviceAsync = function(_, id)
+		if simulator.device == "default" and levelKept then
+			renderSettings.QualityLevel, renderSettings.EditQualityLevel = levelKept, levelKept
+		end
 		change({ device = id, width = catalog[id].width, height = catalog[id].height, density = 400 })
 	end,
 	SetOrientationAsync = function(_, value)
@@ -202,14 +206,27 @@ local simulatorService = {
 		change({ density = value })
 	end,
 	StopSimulationAsync = function()
+		if simulator.device ~= "default" then
+			levelKept = renderSettings.QualityLevel
+		end
 		change({ device = "default" })
 	end,
 }
 
+local lentMark, savedLevel, lagged = nil, 0, false
 local function quality(frames)
 	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))().create(function()
 		return renderSettings
-	end, function() end, levels, frames)
+	end, function()
+		return { SavedQualityLevel = { Value = savedLevel } }
+	end, levels, frames, {
+		read = function()
+			return lentMark
+		end,
+		write = function(value)
+			lentMark = value
+		end,
+	})
 end
 
 local function dataModel(role)
@@ -349,7 +366,12 @@ local function dataModel(role)
 		bridgeRole = role,
 		changedAt = function() end,
 		ownEdit = function() end,
-		networkSimulation = { restore = function() end },
+		networkSimulation = {
+			restore = function() end,
+			isActive = function()
+				return lagged
+			end,
+		},
 		renderQuality = quality(),
 		assertRequestLeaseActive = function()
 			assert(authorized, "cancelled lease")
@@ -545,9 +567,9 @@ authorized = true
 playRunning = true
 refused(edit, { action = "session" }, "Renium did not start this Play session")
 refused(edit, { action = "session", launchNonce = "somebody's" }, "Renium did not start this Play session")
+lentMark, renderSettings.QualityLevel = nil, levels[4]
 local seen = client.api.enlarge({}, { 3840, 2160 })
 same(simulator.device, "iphone_7", "a phone that is recorded in a size of its own")
-renderSettings.QualityLevel = levels[4]
 seen.quality = quality().handle({ action = "set", values = { play = 21 } })
 device(edit, { action = "session", restore = seen })
 playRunning = false
@@ -557,6 +579,46 @@ levelNoted = nil
 ownDeviceIsBack("a Play somebody else ended while it was recorded")
 same(renderSettings.QualityLevel.Value, 4, "its graphics level")
 same(levelFound, 4, "the level that Studio finds as its simulator ends")
+
+-- What the daemon does with Studio's bar once a device is off.
+local function closeBar()
+	if device(edit, { action = "capture-status" }).keepsBar then
+		return false
+	end
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel, savedLevel = levels[0], levels[0], 0
+	device(edit, { action = "capture-status", closed = true })
+	return true
+end
+
+do
+	local function hasLevels(moment)
+		same(`{renderSettings.EditQualityLevel.Value} {renderSettings.QualityLevel.Value}`, "12 9", moment)
+	end
+	device(edit, { action = "stop" })
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[12], levels[9]
+	device(edit, { action = "set", device = "iPhone 11" })
+	hasLevels("the levels on a device")
+	device(edit, { action = "stop" })
+	assert(not closeBar(), "a bar that shows a level set by hand")
+	hasLevels("the levels after `rbx dev stop`")
+	levelKept = levels[3]
+	device(edit, { action = "set", device = "iPhone 11" })
+	hasLevels("the levels where Studio kept others for its devices")
+	device(edit, { action = "stop" })
+	device(edit, { action = "set", device = "iPhone 11", session = true })
+	startPlay()
+	stopPlay()
+	device(edit, { action = "restore" })
+	closeBar()
+	hasLevels("the levels after a Play on a device")
+	local undo = {}
+	edit.api.enlarge(undo, { 1920, 1080 })
+	undo[1]()
+	closeBar()
+	hasLevels("the levels after a picture in a size of its own")
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+	own({ device = "iPhone 7", pixelDensity = 326 })
+end
 
 do
 	local function frames()
@@ -606,11 +668,49 @@ do
 	begin()
 	same(renderSettings.QualityLevel.Value, 0, "the level of a frame after `rbx gfx restore`")
 	renderSettings.QualityLevel = levels[3]
+	before, begin = frames()
+	player = quality({ before = before, after = after })
 	player.handle({ action = "set", values = { play = 7 } })
-	same(levelAt(over), 7, "a level over one that Studio keeps itself")
+	same(renderSettings.QualityLevel.Value, 7, "a level over one that Studio keeps itself")
 	player.handle({ action = "restore" })
 	same(renderSettings.QualityLevel.Value, 3, "the level that Studio kept itself")
+	player.expect()
+	same(levelAt(begin), 3, "the level of a frame where somebody set it")
 	renderSettings.QualityLevel = levels[0]
+	player.expect()
+	renderSettings.QualityLevel = levels[8]
+	same(levelAt(begin), 0, "the level of a frame after Studio's bar brought back its own")
+
+	local function restoring()
+		return edit.api.startStopPlay({}).restoringDevice
+	end
+	device(edit, { action = "stop" })
+	player.whileDrawn({}, 3)
+	savedLevel, renderSettings.QualityLevel, renderSettings.EditQualityLevel = 2, levels[3], levels[12]
+	assert(restoring(), "Studio kept a level that a test had lent")
+	local calls = #edit.calls
+	device(edit, { action = "restore" })
+	assert(table.find(edit.calls, "SetDeviceAsync", calls + 1), "a simulated device ends such a level")
+	assert(closeBar())
+	same(renderSettings.QualityLevel.Value, 0, "the level of tests after that")
+	same(renderSettings.EditQualityLevel.Value, 12, "the level of Edit after that")
+	assert(not restoring())
+	renderSettings.QualityLevel = levels[5]
+	assert(not restoring(), "a level that somebody set by hand")
+	calls = #edit.calls
+	device(edit, { action = "restore" })
+	assert(not table.find(edit.calls, "SetDeviceAsync", calls + 1), "no device without such a level")
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+	device(edit, { action = "set", device = "iPhone 11" })
+	savedLevel, renderSettings.QualityLevel = 3, levels[7]
+	device(edit, { action = "stop" })
+	lagged = true
+	assert(not closeBar(), "a bar that shows a network set by hand")
+	assert(not restoring(), "a level left stays as long as the network needs the bar")
+	lagged = false
+	assert(closeBar(), "a level that came with the bar goes with it")
+	same(renderSettings.QualityLevel.Value, 0, "the level once the bar is closed")
+	own({ device = "iPhone 7", pixelDensity = 326 })
 end
 
 do

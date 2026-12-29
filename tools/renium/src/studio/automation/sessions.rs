@@ -59,6 +59,8 @@ struct Session {
     began: Event,
     /// The play servers it was seen to run in.
     servers: Vec<String>,
+    /// The command that is ending it now.
+    stopping: Option<(&'static str, Event)>,
     ended: Option<End>,
     /// The connection the session was started with.
     net: Option<Preset>,
@@ -107,6 +109,7 @@ pub(super) fn began(
             agents: HashMap::from([(began.by.agent.clone(), 0)]),
             began,
             servers: Vec::new(),
+            stopping: None,
             ended: None,
             net,
             network: BTreeMap::new(),
@@ -134,6 +137,29 @@ pub(super) fn is_own(edit_runtime_id: &str, server: &str) -> bool {
     })
 }
 
+/// While it lives, a session that is gone was ended by this command: Studio
+/// takes seconds to answer a stop, and others miss their test at once.
+pub(super) struct Stopping(String);
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        if let Some(session) = SESSIONS.lock_recover().get_mut(&self.0) {
+            session.stopping = None;
+        }
+    }
+}
+
+pub(super) fn stopping(edit_runtime_id: &str, restarts: bool) -> Stopping {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.stopping = Some((stop_word(restarts), Event::now()));
+    }
+    Stopping(edit_runtime_id.to_string())
+}
+
+fn stop_word(restarts: bool) -> &'static str {
+    if restarts { "restarted" } else { "stopped" }
+}
+
 /// Notes a stop, `restarts` when a start follows it. Who ends a session for
 /// good needs no word of it later.
 pub(super) fn ended(edit_runtime_id: &str, restarts: bool) {
@@ -143,8 +169,7 @@ pub(super) fn ended(edit_runtime_id: &str, restarts: bool) {
             session.agents.remove(&event.by.agent);
             session.lost.remove(&event.by.agent);
         }
-        let how = if restarts { "restarted" } else { "stopped" };
-        session.ended = Some(End::Command(how, event));
+        session.ended = Some(End::Command(stop_word(restarts), event));
     }
 }
 
@@ -175,6 +200,9 @@ impl Session {
 
     /// How a session no command ended did, by the `status` of its Edit window.
     fn how_it_ended_itself(&self, status: &Value) -> String {
+        if let Some((how, event)) = &self.stopping {
+            return format!("Play was {how} {}", event.told());
+        }
         let began = self.began.told();
         let engine = headless::of(self.studio);
         if let Some(why) = engine.and_then(|engine| engine.why_test_ended()) {

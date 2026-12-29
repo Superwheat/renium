@@ -2667,19 +2667,23 @@ impl BridgeServer {
                     request.get("action").and_then(Value::as_str) == Some("stop");
                 apply(&request).map(|peer| (peer, should_close_toolbar))
             })();
-            #[cfg(windows)]
             let applied = applied.and_then(|(peer, should_close_toolbar)| {
                 if !should_close_toolbar {
                     return Ok(());
                 }
                 (|| -> Result<()> {
                     let pid = Self::studio_pid_for_peer(&peer, channel.port)?;
-                    input_inject::close_device_emulator_toolbar_when_visible(pid)?;
+                    let status = |closed: bool| {
+                        call_device(&json!({ "action": "capture-status", "closed": closed }))
+                    };
+                    if status(false)?.0["keepsBar"] != true
+                        && input_inject::close_device_emulator_toolbar_when_visible(pid)?
+                    {
+                        status(true)?;
+                    }
                     Ok(())
                 })()
             });
-            #[cfg(not(windows))]
-            let applied = applied.map(|_| ());
             if let Err(error) = &applied {
                 eprintln!("[renium] failed to restore device simulator state: {error:#}");
             }

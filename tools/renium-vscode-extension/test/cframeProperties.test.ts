@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import Module from "node:module";
+import { nearestBrickColor } from "../src/brickColors";
 
 const loader = Module as unknown as { _load(request: string, parent: NodeModule | null, isMain: boolean): unknown };
 const original = loader._load;
@@ -51,4 +52,10 @@ test("sequence and enum attributes keep their type and values", () => {
   const colors = shown({ ColorSequence: { keypoints: [{ time: 0, color: [1, 0, 0.5] }] } });
   assert.deepEqual([colors.type, colors.value], ["ColorSequence", { Keypoints: [{ Time: 0, Value: { R: 1, G: 0, B: 0.5 } }] }]);
   assert.equal(shown({ _type: "EnumItem", enumType: "Material", name: "Wood" }).type, "Enum.Material");
+});
+
+test("a BrickColor is given as its Color and shown as the nearest one", () => {
+  const red = properties.colorFromBrickColor("21");
+  assert.equal(nearestBrickColor([red.R + 0.01, red.G, red.B]), 21);
+  assert.throws(() => properties.colorFromBrickColor("4"), /There is no BrickColor 4/);
 });
