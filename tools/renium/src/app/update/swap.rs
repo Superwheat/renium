@@ -75,12 +75,15 @@ impl Swap {
         self.dropped.push(target);
     }
 
-    /// Removes the files of the folder `target` that `source` does not have.
+    /// Removes the files in and below the folder `target` that `source` does not
+    /// have.
     pub(super) fn drop_others(&mut self, source: &Path, target: &Path) {
         for entry in fs::read_dir(target).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let ours = name.to_str().is_some_and(is_of_update);
-            if entry.path().is_file() && !ours && !source.join(&name).exists() {
+            if entry.path().is_dir() {
+                self.drop_others(&source.join(&name), &entry.path());
+            } else if !ours && !source.join(&name).exists() {
                 self.dropped.push(entry.path());
             }
         }
@@ -252,6 +255,14 @@ pub(super) fn discard_left_behind(folder: &Path) {
     }
 }
 
+pub(super) fn discard_left_in_and_below(folder: &Path) {
+    for entry in walkdir::WalkDir::new(folder).into_iter().flatten() {
+        if entry.file_type().is_dir() {
+            discard_left_behind(entry.path());
+        }
+    }
+}
+
 fn is_left_behind(name: &str) -> bool {
     match written_by(name) {
         Some(rest) => rest
@@ -287,6 +298,7 @@ mod tests {
             ("Renium.rbxm", "old"),
             ("stage/core/renium", "new"),
             ("stage/core/guides/new.md", "new"),
+            ("bin/guides/best/old.md", "old"),
             ("stage/Renium.rbxm", "new"),
         ] {
             let file = root.join(file);
@@ -346,6 +358,7 @@ mod tests {
         drop(swap);
         let old = [
             "Renium.rbxm old",
+            "bin/guides/best/old.md old",
             "bin/guides/sync.md old",
             "bin/renium old",
         ];
@@ -430,6 +443,12 @@ mod tests {
             fs::write(root.join(name).join("renium"), "").unwrap();
         }
         discard_left_behind(&root);
+        let deep = root.join("guides/best");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join(&left[0]), "").unwrap();
+        fs::write(deep.join("sync.md"), "").unwrap();
+        discard_left_in_and_below(&root.join("guides"));
+        assert_eq!(files(&deep), ["sync.md "]);
         let there = |name: &String| root.join(name).exists();
         assert!(kept.iter().all(there));
         assert!(!left.iter().any(there));

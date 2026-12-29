@@ -944,7 +944,7 @@ pub(crate) fn discard_replaced_programs() {
     .flatten()
     {
         swap::discard_left_behind(folder);
-        swap::discard_left_behind(&folder.join(AGENT_GUIDES_DIRECTORY));
+        swap::discard_left_in_and_below(&folder.join(AGENT_GUIDES_DIRECTORY));
     }
 }
 
