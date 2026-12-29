@@ -132,6 +132,7 @@ rbx do buy item=Cat price=80                 # with other values
 
 - Steps are kept once all of them worked, with their answers, in `RENIUM/checks/shop.txt`. Commit that file. When the UI changes, correct the step in it and run `rbx do shop --accept`.
 - Edits of files, pushes and source reads are left out of a check, and the reply names them. `do` pushes nothing itself.
+- Steps you write into a check by hand may also edit, push or publish.
 - What `l --edit` steps change is in the Play that starts after them, and `do` undoes it when the check ends.
 - `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures.
 - An error that did not come when the check was kept fails it, whichever step it came in. Errors known then stand in its file as `# error:` lines. When a check fails, the reply names the scripts that changed since it last passed.

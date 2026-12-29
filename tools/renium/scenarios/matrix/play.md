@@ -155,7 +155,7 @@ Platform: `dev` Windows and macOS; `net`/`gfx` Windows and macOS only (net.rs:32
 
 ## K. `perf`, `pf`, `audio`, `access`
 
-Platform: `perf` Windows and macOS; `pf` Windows only (macOS: E"macOS does not expose a standard ordinary-user CPU quota"); `audio` Windows and macOS (Mac: Studio opened by `rbx so`); `access` Windows and macOS, Edit only. `pf` and `audio --global` reach every connected Studio: run them while `rbx cs` lists the scratch Studio alone.
+Platform: `perf` everywhere; `pf` Windows only (elsewhere E"Performance profiles limit Studio on Windows only"); `audio` Windows and macOS (Mac: Studio opened by `rbx so`); `access` Windows and macOS, Edit only. `pf` and `audio --global` reach every connected Studio: run them while `rbx cs` lists the scratch Studio alone.
 
 | id | feature | precondition | action | must-hold | how proven | covered by | size |
 |---|---|---|---|---|---|---|---|

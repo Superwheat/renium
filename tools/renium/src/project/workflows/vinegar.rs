@@ -974,7 +974,7 @@ pub(crate) mod tests {
     fn a_studio_that_only_starts_is_left_alone() {
         let home = StandIn::new("starts", "vinegar", "");
         let starts = r#"ended=0; for _ in $(seq 400); do
-"$0" -c 'while :; do sleep 0.2; done' & sleep 0.003; kill $!; wait $!
+"$0" -c 'n=0; while [ $n -lt 300 ]; do n=$((n + 1)); sleep 0.2; done' & sleep 0.003; kill $!; wait $!
 [ $? = 137 ] && ended=$((ended + 1)); done; echo $ended"#;
         let mut starter = Command::new("/bin/sh")
             .args(["-c", starts])

@@ -3615,6 +3615,14 @@ pub(crate) fn agent_instruction_version(contents: &str) -> Option<&str> {
         .strip_suffix(AGENT_VERSION_SUFFIX)
 }
 
+/// The name and text of every guide.
+#[cfg(test)]
+pub(crate) fn guide_texts() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let main = [("RENIUM.md", EMBEDDED_AGENT_INSTRUCTIONS)];
+    main.into_iter()
+        .chain(EMBEDDED_AGENT_GUIDES.iter().copied())
+}
+
 pub(crate) fn embedded_guide_names() -> Vec<&'static str> {
     EMBEDDED_AGENT_GUIDES
         .iter()

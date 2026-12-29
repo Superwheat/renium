@@ -42,6 +42,7 @@ mod model_json;
 mod parts;
 mod projection;
 mod projection_references;
+mod reach;
 mod syncback;
 mod validation;
 mod write_back;
@@ -61,6 +62,7 @@ pub(crate) use parts::{
     note_some_services, only_gives_values, project_part, remembered_files, services_given_values,
     syncs_parts, without_values, write_project_parts,
 };
+pub(crate) use reach::{distrust, ensure_reachable, is_of_git, may_change, note_since};
 #[cfg(test)]
 pub(crate) use write_back::composed_services;
 pub(crate) use write_back::{
@@ -4227,19 +4229,44 @@ fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> 
 }
 
 /// The settings that only the user can give, for every Studio here.
-const USER_SETTINGS: [&str; 4] = [
+const USER_SETTINGS: [&str; 5] = [
+    reach::SETTING,
     "studioAudioMode",
     "studioFpsMode",
     "studioProgram",
     "studioHeadlessProgram",
 ];
 
+/// Programs the editor starts, which it takes from the user's settings alone.
+const PROGRAM_SETTINGS: [&str; 4] = [
+    "cliPath",
+    "gitSync.gitPath",
+    "link.gitPath",
+    "wallySync.wallyPath",
+];
+
+impl ConfigArgs {
+    /// Whether it sets which programs run here, or which projects are trusted.
+    pub(crate) fn chooses_programs(&self) -> bool {
+        let ConfigCommand::Set(set) = &self.command else {
+            return false;
+        };
+        let key = set.key.split('=').next().unwrap_or_default();
+        config_setting(key).is_ok_and(|setting| {
+            let own = [reach::SETTING, "studioProgram", "studioHeadlessProgram"];
+            own.contains(&setting.key) || PROGRAM_SETTINGS.contains(&setting.key)
+        })
+    }
+}
+
 /// Where a setting goes: the scope a command named, else the only one it can have.
 fn scope_of(named: Option<ConfigScope>, key: &str) -> ConfigScope {
-    named.unwrap_or(match USER_SETTINGS.contains(&key) {
-        true => ConfigScope::User,
-        false => ConfigScope::Place,
-    })
+    named.unwrap_or(
+        match USER_SETTINGS.contains(&key) || PROGRAM_SETTINGS.contains(&key) {
+            true => ConfigScope::User,
+            false => ConfigScope::Place,
+        },
+    )
 }
 
 fn validate_scope(scope: ConfigScope, value: &Value) -> Result<()> {
@@ -4930,10 +4957,10 @@ fn merged_layers(root: &Path) -> Result<(Vec<ConfigLayer>, Option<LoadedProject>
     let Ok(project) = try_resolve_project_path(None, Some(root)) else {
         return Ok((layers, None));
     };
-    layers.push((
-        ConfigScope::Place,
-        place_config_path(root, project.as_deref()),
-    ));
+    let place = place_config_path(root, project.as_deref());
+    if !is_user_file(&layers[0].1, &place) {
+        layers.push((ConfigScope::Place, place));
+    }
     let project = project
         .filter(|path| !is_rojo_project(path))
         .map(|path| load_project(Some(&path), None))
@@ -5076,6 +5103,14 @@ fn config_scope_path(scope: ConfigScope, root: &Path) -> Result<PathBuf> {
         }
         ConfigScope::Merged => bail!("Merged configuration has no writable path"),
     }
+}
+
+/// Whether a folder's own settings are the `user`'s: in the profile folder on
+/// Windows both have the same path.
+fn is_user_file(user: &Path, place: &Path) -> bool {
+    let folder = user.parent().filter(|folder| folder.ends_with(".renium"));
+    let profile = folder.and_then(Path::parent);
+    profile.is_some_and(|profile| place_config_path(profile, None) == place)
 }
 
 fn place_config_path(root: &Path, project: Option<&Path>) -> PathBuf {
@@ -6145,6 +6180,7 @@ mod tests {
             json!({"studioAudioMode": "auto"}),
             json!({"studioAudioMode": "mute"}),
             json!({"studioProgram": "renium"}),
+            json!({"trustedProjects": ["/home/me/shared"]}),
             json!({"studioHeadlessProgram": "/opt/renium-engine/renium-headless"}),
         ] {
             validate_merged_config(&value).unwrap();
@@ -6160,6 +6196,15 @@ mod tests {
             }
         }
         assert!(scope_of(None, "studioHeadless") == ConfigScope::Place);
+        let home = crate::tests::support::temp_dir("profile-config");
+        let own = home.join(".renium").join("config.json");
+        assert!(is_user_file(&own, &place_config_path(&home, None)));
+        assert!(!is_user_file(
+            &own,
+            &place_config_path(&home.join("game"), None)
+        ));
+        let own = home.join("renium").join("config.json");
+        assert!(!is_user_file(&own, &place_config_path(&home, None)));
         assert!(validate_merged_config(&json!({"studioAudioMode": true})).is_err());
         assert!(validate_merged_config(&json!({"studioAudioMode": "status"})).is_err());
     }

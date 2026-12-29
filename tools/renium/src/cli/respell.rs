@@ -62,6 +62,8 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
     ("ps", "dry-run", "cmp studio"),
     ("ps", "check", "cmp studio"),
     ("sc", "device", "dev set --shot"),
+    ("in", "where", "f"),
+    ("tr", "where", "f"),
 ];
 
 /// Parses a command line by the commands `commands_for` gives for it and gives
@@ -597,6 +599,9 @@ impl<'a> Line<'a> {
                 };
                 let option = option.unwrap_or(unknown);
                 let told = match self.nearest(&option) {
+                    _ if option == "--shot" => {
+                        "a picture is a line of its own: `rbx sc -p 1`".to_string()
+                    }
                     Some(near) => format!("did you mean --{near}?"),
                     None => format!("it takes {}", self.takes()),
                 };
@@ -686,8 +691,12 @@ impl<'a> Line<'a> {
             let shared = matches!(arg.get_id().as_str(), "help" | "wait_seconds" | "ports");
             !arg.is_hide_set() && !shared
         });
+        // Paths as JSON are what programs give.
         let arguments = arguments.map(|arg| arg.to_string().replace(['<', '>'], ""));
-        let arguments = arguments.collect::<Vec<_>>();
+        let mut arguments = arguments
+            .filter(|argument| !argument.ends_with("_JSON"))
+            .collect::<Vec<_>>();
+        arguments.dedup();
         match arguments.is_empty() {
             true => "no arguments".into(),
             false => arguments.join(", "),
@@ -859,6 +868,10 @@ mod tests {
                 &["--place", "play", "status"],
             ),
             (&["rs", "stop"], &["re"]),
+            (
+                &["in", "Workspace.Map", "--where", "is:Part", "-F", "props"],
+                &["f", "Workspace.Map", "is:Part", "-F", "props"],
+            ),
             (&["lon", "--stop"], &["lof"]),
             (&["lon", "off"], &["lof"]),
             (&["dm", "ls"], &["dm", "list"]),
@@ -955,6 +968,14 @@ mod tests {
                 "`rbx co` has no --detail; it takes --limit LIMIT, ",
             ),
             (&["pl", "Lobby"], "`rbx pl` has no Lobby; it takes "),
+            (
+                &["lc", "-p", "1", "return 1", "--shot"],
+                "`rbx lc` has no --shot; a picture is a line of its own: `rbx sc -p 1`",
+            ),
+            (
+                &["in", "Lobby", "--offline"],
+                "--name NAME, --class-name CLASS_NAME, [TARGET]..., --project-root PATH, ",
+            ),
             (
                 &["wait", "-t", "3", "--edit", "workspace.Door"],
                 "`rbx wait` has no --edit; it takes ",

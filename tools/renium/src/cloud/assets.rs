@@ -310,7 +310,7 @@ pub(crate) fn search(
                 url.query_pairs_mut().append_pair("filter", &filter);
             }
             let body = checked_response(
-                auth.apply(agent().get(url.as_str())).call(),
+                auth.request("GET", url.as_str()).call(),
                 &auth,
                 "asset-search",
             )?;
@@ -563,7 +563,7 @@ impl<'a> UploadRoute<'a> {
                 let mut attempt = 0;
                 loop {
                     let result = auth
-                        .apply(agent().post(&format!("{API_ROOT}/assets/v1/assets")))
+                        .request("POST", &format!("{API_ROOT}/assets/v1/assets"))
                         .set("Content-Type", &content_type)
                         .send_bytes(body);
                     match &result {
@@ -590,7 +590,7 @@ impl<'a> UploadRoute<'a> {
     fn operation(&self, id: &str) -> Result<Value, Failure> {
         match self {
             Self::OpenCloud(auth) => checked_response(
-                auth.apply(agent().get(&format!("{API_ROOT}/assets/v1/operations/{id}")))
+                auth.request("GET", &format!("{API_ROOT}/assets/v1/operations/{id}"))
                     .call(),
                 auth,
                 "image-upload",

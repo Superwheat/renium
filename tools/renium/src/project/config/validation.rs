@@ -12,10 +12,11 @@ use crate::bytecode::target::check_service;
 
 use super::{
     AdapterDirection, LoadedProject, MountOwnership, PROJECT_SCHEMA_VERSION, ProjectNode,
-    ProjectTarget, absolute_path, compile_glob, instance_target_overlaps, key_contains,
-    project_adapter_output_path, project_script_naming, project_tree_nodes, projection_path_key,
-    target_is_within, validate_direct_owner_source, validate_filesystem_target,
-    validate_instance_target, validate_mapped_source, validate_relative_portable_path,
+    ProjectTarget, absolute_path, compile_glob, ensure_reachable, instance_target_overlaps,
+    key_contains, project_adapter_output_path, project_script_naming, project_tree_nodes,
+    projection_path_key, target_is_within, validate_direct_owner_source,
+    validate_filesystem_target, validate_instance_target, validate_mapped_source,
+    validate_relative_portable_path,
 };
 
 pub(crate) type MountTarget<'a> = (&'a ProjectTarget, &'a Path, MountOwnership);
@@ -246,11 +247,9 @@ fn validate_adapters(
     let mut adapter_targets = Vec::<(&ProjectTarget, &Path)>::new();
     let mut reverse_adapter_sources = BTreeMap::<PathBuf, ProjectTarget>::new();
     for (index, adapter) in loaded.project.adapters.iter().enumerate() {
-        validate_mapped_source(
-            loaded,
-            &adapter.source,
-            &format!("adapters[{index}].source"),
-        )?;
+        let field = format!("adapters[{index}].source");
+        validate_mapped_source(loaded, &adapter.source, &field)?;
+        ensure_reachable(&loaded.root, &loaded.root.join(&adapter.source), &field)?;
         validate_instance_target(&adapter.target, &format!("adapters[{index}].target"))?;
         validate_filesystem_target(&adapter.target, &format!("adapters[{index}].target"))?;
         for (target, source) in &adapter_targets {

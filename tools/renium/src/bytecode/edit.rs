@@ -3069,7 +3069,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         prune_empty_source_dirs(source_root, service_dir)?;
     }
     let most = args.where_query.as_ref().map_or(LISTED, |_| EXAMPLES);
-    let (listed, truncated) = listed_paths(&in_studio, most, unshared);
+    let (listed, left_out) = listed_paths(&in_studio, most, unshared);
     let mut result = json!({
         "ok": true,
         "settingsFile": settings_file,
@@ -3083,8 +3083,9 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         result["where"] = json!(query);
         result["matched"] = json!(in_studio.len());
     }
-    if truncated {
+    if left_out > 0 {
         result["truncated"] = json!(true);
+        result["leftOut"] = json!(left_out);
     }
     if args.push {
         let later = cleared.iter().map(|store| store.settings_file.as_path());
