@@ -428,8 +428,6 @@ impl Survey {
         });
         let mut backwards = false;
         loop {
-            let few =
-                |thing: &Thing| thing.turns.len() < LOOK_TURNS.min(*self.turns(thing.list).start());
             let spread = self.spread();
             let few = |thing: &Thing| {
                 let turns = *self.turns(thing.list).start();
