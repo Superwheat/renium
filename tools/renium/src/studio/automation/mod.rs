@@ -5367,10 +5367,8 @@ fn launch_play_session(
             }
         };
         watch.observe(status.as_ref().ok(), &clients);
-        if own_windows {
-            if let Some(reason) = watch.check_windows(&clients)? {
-                return Ok(LaunchOutcome::Ignored(reason));
-            }
+        if own_windows && let Some(reason) = watch.check_windows(&clients)? {
+            return Ok(LaunchOutcome::Ignored(reason));
         }
         if plan.start_was_ignored(unseen.elapsed(), watch.begun) {
             return Ok(LaunchOutcome::Ignored(format!(
