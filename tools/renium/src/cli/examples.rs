@@ -87,7 +87,26 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "Examples:\n  rbx ir --preview\n  rbx ir default.project.json --apply",
     ),
     ("init", "Examples:\n  rbx init ."),
-    ("build", "Examples:\n  rbx build\n  rbx build -o game.rbxl"),
+    (
+        "build",
+        "Examples:\n  rbx build\n  rbx build -o game.rbxl\n  rbx build default.project.json -o game.rbxl\n  rbx build plugin.project.json --plugin MyPlugin.rbxm",
+    ),
+    (
+        "serve",
+        "Examples:\n  rbx serve\n  rbx serve dev.project.json",
+    ),
+    (
+        "sourcemap",
+        "Examples:\n  rbx sourcemap -o sourcemap.json\n  rbx sourcemap default.project.json -o sourcemap.json --watch",
+    ),
+    (
+        "syncback",
+        "Examples:\n  rbx syncback --input game.rbxl --dry-run\n  rbx syncback default.project.json --input game.rbxl",
+    ),
+    (
+        "upload",
+        "Examples:\n  rbx upload --asset-id 123 --universe-id 456 --api-key KEY\n  rbx upload plugin.project.json --asset-id 789",
+    ),
     (
         "q",
         "Examples:\n  rbx q Place.rbxl -n Reward\n  rbx q Place.rbxl 'is:Script Enabled=false'\n  rbx q Place.rbxl --source \"Free car\"\n  rbx q Place.rbxl -c Workspace --props PlayerCharacterDestroyBehavior,Gravity",
@@ -367,7 +386,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "Examples:\n  rbx bpack Workspace ReplicatedStorage",
     ),
     ("sm", "Examples:\n  rbx sm -o sourcemap.json"),
-    ("vci", "Examples:\n  rbx vci"),
+    ("vci", "Examples:\n  rbx vci\n  rbx vci --github"),
     ("vct", "Examples:\n  rbx vct instances/Workspace.renium"),
     (
         "v",

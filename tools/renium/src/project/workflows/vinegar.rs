@@ -221,6 +221,8 @@ fn run(
         command.arg(FLATPAK_APP);
     }
     let earlier = vinegars();
+    // Studio keeps the choice of the process that starts it.
+    crate::use_huge_pages(true);
     let mut vinegar = command
         // Its window appears as if asked for before all the user did since.
         .env("DESKTOP_STARTUP_ID", "renium_TIME1")

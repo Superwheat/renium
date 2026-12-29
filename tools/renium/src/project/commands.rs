@@ -340,7 +340,8 @@ impl Staged {
         let (loaded, stage) = (&self.loaded, &self.stages[service]);
         let defined_elsewhere = || {
             let target = target.join(".");
-            let file = stage.source_of(&target).unwrap_or(&loaded.path);
+            let tree = loaded.tree_file();
+            let file = stage.source_of(&target).unwrap_or(&tree);
             anyhow!(
                 "{target} is defined in {}, not in the {service} store; change it there",
                 path_slash(file.strip_prefix(&loaded.root).unwrap_or(file))

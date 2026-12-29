@@ -45,6 +45,14 @@ fn is_keyword(name: &str) -> bool {
     )
 }
 
+/// Whether a table can take `text` as a key without brackets and quotes.
+pub(crate) fn is_name(text: &str) -> bool {
+    !is_keyword(text)
+        && !text.starts_with(|first: char| first.is_ascii_digit())
+        && !text.is_empty()
+        && (text.chars()).all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
+}
+
 struct Lexer<'a> {
     source: &'a str,
     at: usize,

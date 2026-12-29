@@ -4310,6 +4310,7 @@ fn begin_live_tracking(
     let mut parameters = parameters.clone();
     parameters["reset"] = json!(true);
     parameters["replaceServices"] = json!(true);
+    parameters["sharesWithRojo"] = json!(shares_with_rojo(context));
     let mut plugin = {
         let _gate = acquire_context_gate(bridge, context, op::LIVE_START);
         automation_dispatch_with_retry(
@@ -4510,7 +4511,63 @@ fn automation_live_operation(
                 .filter(|team_create| *team_create),
         );
     }
+    if operation == op::LIVE_STOP {
+        let mut served = state.served.lock_recover();
+        served.retain(|served| served.context.root != context.root);
+    } else if let Some(pid) = parameters["servedBy"].as_u64() {
+        serve_for(state, context, pid as u32);
+    }
     Ok(result)
+}
+
+/// Has the Live Sync of `context` end with the process `pid`.
+fn serve_for(state: &automation::State, context: &automation::BoundContext, pid: u32) {
+    let Some(started) = crate::app::update::process_start_identity(pid) else {
+        return;
+    };
+    let mut served = state.served.lock_recover();
+    served.retain(|served| served.context.root != context.root || served.pid != pid);
+    served.push(automation::Served {
+        context: context.clone(),
+        pid,
+        started,
+    });
+}
+
+/// Ends each Live Sync whose `rbx serve` ended, by itself or by force.
+pub(crate) fn stop_unserved(state: &Arc<automation::State>, bridge: &Arc<BridgeServer>) {
+    let mut served = state.served.lock_recover();
+    if served.is_empty() {
+        return;
+    }
+    let (left, ended) = std::mem::take(&mut *served)
+        .into_iter()
+        .partition::<Vec<_>, _>(|served| {
+            crate::daemon::is_recorded_process(served.pid, &served.started)
+        });
+    *served = left;
+    for ended in ended {
+        if (served.iter()).any(|other| other.context.root == ended.context.root) {
+            continue;
+        }
+        let (state, bridge) = (Arc::clone(state), Arc::clone(bridge));
+        std::thread::spawn(move || {
+            let stopped = automation_live_operation(
+                op::LIVE_STOP,
+                &ended.context,
+                &json!({ "manageFiles": true, "compact": true }),
+                &state,
+                &bridge,
+                1.0,
+            );
+            if let Err(failure) = stopped {
+                log_global(
+                    3,
+                    format_args!("[renium] the Live Sync of an ended serve: {}", failure.0.m),
+                );
+            }
+        });
+    }
 }
 
 fn automation_live_operation_result(
@@ -4564,6 +4621,7 @@ fn automation_live_operation_result(
     }
 
     if options.manage_files && options.files_only && operation == op::LIVE_STATUS {
+        state.live_sync().note_editor(context.id);
         return Ok(merge_live_status(
             state.live_sync().plugin_status(context.id),
             state.live_sync().status(context.id),
@@ -4969,6 +5027,11 @@ fn shows_edit_without_play(operation: u16, parameters: &Value) -> bool {
     }
 }
 
+pub(super) fn shares_with_rojo(context: &automation::BoundContext) -> bool {
+    crate::project::config::load_project(Some(Path::new(&context.project)), None)
+        .is_ok_and(|project| project.shares_with_rojo())
+}
+
 /// Claims Live Sync of the Edit window's Team Create place for this session;
 /// a place outside Team Create has nothing to claim.
 fn claim_live_sync(
@@ -4977,7 +5040,10 @@ fn claim_live_sync(
 ) -> std::result::Result<Value, automation::Failure> {
     let claimed = (context.runtime_id.as_deref())
         .context("No bound Edit runtime")
-        .and_then(|runtime_id| automation::live::claim_live_sync(bridge, runtime_id))
+        .and_then(|runtime_id| {
+            let shared = shares_with_rojo(context);
+            automation::live::claim_live_sync(bridge, runtime_id, shared)
+        })
         .map_err(automation_failure)?;
     match automation::live::live_sync_refusal(&claimed["liveSyncLock"]) {
         Some(refusal) => Err(automation_failure(anyhow!(refusal))),

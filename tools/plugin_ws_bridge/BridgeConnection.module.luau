@@ -352,6 +352,7 @@ function BridgeConnection.create(context)
 			value = value,
 		}
 		savePendingRuntimeSettingChanges()
+		Config.newsForEditor += 1
 		if Config.studioChanges then
 			Config.studioChanges.signalChange()
 		end
@@ -374,8 +375,12 @@ function BridgeConnection.create(context)
 		return changes, maxSeq, count
 	end
 
-	function Config.hasPendingBridgeSettingChanges(): boolean
-		return next(pendingRuntimeSettingChanges) ~= nil
+	-- Changed settings and scripts to open stay in every answer until an editor
+	-- takes them, which may be never. They end a wait only once.
+	Config.newsForEditor = 0
+	Config.newsForEditorTold = 0
+	function Config.hasNewsForEditor(): boolean
+		return Config.newsForEditor > Config.newsForEditorTold
 	end
 
 	function Config.ackPendingBridgeSettingChanges(value)
@@ -1595,6 +1600,16 @@ function BridgeConnection.create(context)
 					"session-info",
 					"This Studio runs Live Sync for the place",
 					"Collaborators' Reniums stay connected and see the edits through Team Create.",
+					nil,
+					nil,
+					false
+				)
+			elseif details.holder and details.holder.program then
+				ui.notify(
+					"session-info",
+					"A collaborator syncs the place with " .. details.holder.program,
+					context.sessionPersonText(details.holder)
+						.. ". Live Sync can start here once they disconnect; everything else works.",
 					nil,
 					nil,
 					false

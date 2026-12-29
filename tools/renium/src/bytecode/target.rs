@@ -1193,7 +1193,10 @@ impl Declared {
         let nodes = nodes.into_iter().filter_map(|(names, node)| {
             let name = names.join(".");
             let rest = path.strip_prefix(&name)?;
-            let place = format!("{} under tree.{name}", project_file_name(&loaded.path));
+            let place = format!(
+                "{} under tree.{name}",
+                project_file_name(&loaded.tree_file())
+            );
             if rest.is_empty() {
                 return Some(Self {
                     node: place,

@@ -10,12 +10,33 @@ use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 
 use super::{StageRecord, note_stage, service_settings_path};
 
+/// The attribute by which Rojo knows an instance that a file refers to, the
+/// start of the attributes that refer to one, and what the id of such a
+/// reference starts with here until its target is found. A store keeps no
+/// selectors but its own.
+const ROJO_ID: &str = "Rojo_Id";
+const ROJO_TARGET: &str = "Rojo_Target_";
+const BY_ROJO_ID: &str = "Rojo_Id:";
+
+/// The properties that `attributes` give as references, as Rojo reads them.
+pub(super) fn rojo_references(
+    attributes: &Map<String, Value>,
+) -> impl Iterator<Item = (&str, Value)> {
+    attributes.iter().filter_map(|(name, id)| {
+        let property = name.strip_prefix(ROJO_TARGET)?;
+        let id = id.as_str().filter(|id| !id.is_empty())?;
+        let id = format!("{BY_ROJO_ID}{id}");
+        Some((property, json!({ "_type": "Ref", "settingsId": id })))
+    })
+}
+
 /// The instances of a service, by all that a reference can name them.
 pub(super) struct ReferenceIndex<'a> {
     instances: &'a [SettingsBytecodeInstance],
     /// Which one of its name each is below its parent, from one.
     ordinals: Vec<usize>,
     by_settings_id: AHashMap<&'a str, Vec<usize>>,
+    by_rojo_id: AHashMap<&'a str, usize>,
     by_name: AHashMap<(Option<usize>, &'a str), Vec<usize>>,
 }
 
@@ -25,11 +46,15 @@ impl<'a> ReferenceIndex<'a> {
             instances,
             ordinals: Vec::with_capacity(instances.len()),
             by_settings_id: AHashMap::with_capacity(instances.len()),
+            by_rojo_id: AHashMap::new(),
             by_name: AHashMap::with_capacity(instances.len()),
         };
         for (at, instance) in instances.iter().enumerate() {
             let ids = &mut index.by_settings_id;
             ids.entry(&instance.settings_id).or_default().push(at);
+            if let Some(id) = instance.attributes.get(ROJO_ID).and_then(Value::as_str) {
+                index.by_rojo_id.entry(id).or_insert(at);
+            }
             let place = (instance.parent_index, instance.name.as_str());
             let named = index.by_name.entry(place).or_default();
             named.push(at);
@@ -40,6 +65,11 @@ impl<'a> ReferenceIndex<'a> {
 
     fn with_id(&self, id: &str) -> Vec<usize> {
         self.by_settings_id.get(id).cloned().unwrap_or_default()
+    }
+
+    fn with_rojo_id(&self, id: &str) -> Option<usize> {
+        let given = || self.by_settings_id.get(id)?.first().copied();
+        self.by_rojo_id.get(id).copied().or_else(given)
     }
 
     pub(super) fn at_names(&self, names: &[&str]) -> Vec<usize> {
@@ -101,6 +131,9 @@ impl<'a> ReferenceIndex<'a> {
     /// The instance that everything a reference of `holder` says of its target
     /// is true of. None where it says nothing.
     fn target_of(&self, reference: &Map<String, Value>, holder: &[&str]) -> Result<Option<usize>> {
+        if let Some(id) = rojo_id(reference) {
+            return Ok(self.with_rojo_id(id));
+        }
         let mut named = Vec::new();
         if let Some(row) = reference.get("instanceIndex") {
             let row = (row.as_u64())
@@ -204,6 +237,9 @@ impl<'a> ReferenceIndex<'a> {
     fn is_elsewhere(&self, reference: &Map<String, Value>) -> bool {
         if reference.contains_key("instanceIndex") {
             return false;
+        }
+        if let Some(id) = rojo_id(reference) {
+            return self.with_rojo_id(id).is_none();
         }
         if let Some(path) = reference.get("pathSegments").and_then(Value::as_array) {
             return (path.first().and_then(Value::as_str)).is_some_and(|first| {
@@ -325,7 +361,9 @@ pub(super) fn canonicalize_projection_references(document: &mut SettingsBytecode
             if !index.is_elsewhere(reference) {
                 return true;
             }
-            if let Some(service) = path_only_service(reference) {
+            if rojo_id(reference).is_some() {
+                note_stage(|record| record.outward_by_id = true);
+            } else if let Some(service) = path_only_service(reference) {
                 note_stage(|record| record.outward.insert(service.to_string()));
             }
             false
@@ -337,7 +375,8 @@ pub(super) fn canonicalize_projection_references(document: &mut SettingsBytecode
 /// their target in another service by its path, as a model or metadata file
 /// does. A service that is not in `stage` is read from `rest`; where neither
 /// has it, a reference into it is wrong in the `whole` project and else stays
-/// as it is.
+/// as it is. The target of one by a Rojo id can be in any service, and where
+/// none has it, the property is not given.
 pub(super) fn complete_outward_references(
     services: &BTreeMap<String, Arc<StageRecord>>,
     (stage, rest): (&Path, &Path),
@@ -380,7 +419,58 @@ pub(super) fn complete_outward_references(
         })?;
         document.write_file(&settings)?;
     }
+    complete_by_rojo_id(services, (stage, rest))
+}
+
+fn complete_by_rojo_id(
+    services: &BTreeMap<String, Arc<StageRecord>>,
+    (stage, rest): (&Path, &Path),
+) -> Result<()> {
+    if !services.values().any(|record| record.outward_by_id) {
+        return Ok(());
+    }
+    let mut stores = BTreeMap::new();
+    for root in [
+        Some(rest).filter(|rest| *rest != stage && rest.is_dir()),
+        Some(stage),
+    ] {
+        let Some(root) = root else { continue };
+        for folder in std::fs::read_dir(root)? {
+            let folder = folder?;
+            let store = service_settings_path(&folder.path());
+            if store.is_file() {
+                stores.insert(folder.file_name(), SettingsBytecode::read_file(&store)?);
+            }
+        }
+    }
+    let indices = (stores.values())
+        .map(|document| ReferenceIndex::of(&document.instances))
+        .collect::<Vec<_>>();
+    for service in services
+        .keys()
+        .filter(|service| services[*service].outward_by_id)
+    {
+        let settings = service_settings_path(&stage.join(service));
+        let mut document = SettingsBytecode::read_file(&settings)?;
+        with_holders(&mut document, |instances, holders| {
+            for index in &indices {
+                index.complete(instances, holders, &|reference| {
+                    rojo_id(reference).is_some_and(|id| index.with_rojo_id(id).is_some())
+                })?;
+            }
+            for (_, [properties, _]) in holders {
+                properties.retain(|_, value| value.as_object().and_then(rojo_id).is_none());
+            }
+            Ok(())
+        })?;
+        document.write_file(&settings)?;
+    }
     Ok(())
+}
+
+fn rojo_id(reference: &Map<String, Value>) -> Option<&str> {
+    let id = reference.get("settingsId")?.as_str()?;
+    id.strip_prefix(BY_ROJO_ID)
 }
 
 /// The service of a reference that has the path of its target and no id.

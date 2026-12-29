@@ -98,7 +98,7 @@ use crate::system::files::{
     local_state_of, path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
-use crate::system::listing::{ListedOnce, Listing, list_again, read_again};
+use crate::system::listing::{ListedOnce, Listing, is_folder, list_again, read_again};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2701,6 +2701,19 @@ fn property_not_found_message(
     }
     message.push_str(&format!(" (rbx in '{path}' -F {fields} lists all)"));
     message
+}
+
+/// Whether `class` is `ancestor` or inherits from it.
+pub(crate) fn inherits(class: &str, ancestor: &str) -> bool {
+    class == ancestor
+        || rbx_reflection_database::get().is_ok_and(|database| {
+            let class = database.classes.get(class);
+            let classes = class.map(|class| database.superclasses_iter(class));
+            classes
+                .into_iter()
+                .flatten()
+                .any(|above| above.name == ancestor)
+        })
 }
 
 pub(crate) fn reflected_property_names(class_name: &str) -> Vec<&'static str> {
@@ -5980,6 +5993,45 @@ fn kept_removals(
     kept
 }
 
+/// The links to folders of which an edit leaves nothing to the project. They
+/// go, and what is behind them stays: it may be there for others too.
+fn emptied_links(
+    writes: &BTreeMap<PathBuf, Vec<u8>>,
+    removals: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut seen = HashSet::new();
+    let mut links = BTreeSet::new();
+    for path in removals {
+        let above = path.ancestors().take_while(|at| seen.insert(*at));
+        links.extend(above.filter(|at| at.is_symlink() && is_folder(at)));
+    }
+    let mut emptied = Vec::<PathBuf>::new();
+    for link in links {
+        let Some((root, _, _)) = crate::project::storage::project_of(link) else {
+            continue;
+        };
+        if emptied.iter().any(|above| link.starts_with(above))
+            || writes.keys().any(|path| path.starts_with(link))
+        {
+            continue;
+        }
+        let removed = removals.iter().collect::<HashSet<_>>();
+        let project = config::DescribedFiles::of(&root)?;
+        if project.maps_from(link) {
+            continue;
+        }
+        let is_left = |file: &PathBuf| {
+            !removed.contains(file) && (has_script_extension(file) || project.holds(file))
+        };
+        if removed.contains(&link.to_path_buf())
+            || !Listing::anew(link).under(link).iter().any(is_left)
+        {
+            emptied.push(link.to_path_buf());
+        }
+    }
+    Ok(emptied)
+}
+
 /// Writes and removes an edit's files: a file moved to a name in another
 /// letter case on a file system that ignores case is renamed in place before
 /// any other file is written, and a removal that names a file the edit writes
@@ -5990,6 +6042,9 @@ fn write_file_mutations(
     permissions: &BTreeMap<PathBuf, bool>,
 ) -> Result<()> {
     let _span = crate::app::profile::span("file writes");
+    let links = emptied_links(writes, removals)?;
+    let stays = |path: &&PathBuf| !links.iter().any(|link| path.starts_with(link));
+    let removals = &removals.iter().filter(stays).cloned().collect::<Vec<_>>();
     let mut case_moves = Vec::new();
     for (from, to) in case_pairs(writes, removals) {
         if from.is_file() && !other_files(from, to) {
@@ -6012,8 +6067,10 @@ fn write_file_mutations(
         .iter()
         .map(|path| read_file_if_present(path))
         .collect::<io::Result<Vec<_>>>()?;
-    let in_place =
-        removals.is_empty() && case_moves.is_empty() && originals.iter().all(Option::is_some);
+    let in_place = removals.is_empty()
+        && links.is_empty()
+        && case_moves.is_empty()
+        && originals.iter().all(Option::is_some);
     let kept = kept_removals(writes, &paths, &originals);
     let removed = removals
         .iter()
@@ -6031,7 +6088,10 @@ fn write_file_mutations(
             (to.as_path(), [None, Some(writes[*to].as_slice())]),
         ]
     });
-    let history = keep_files(replaced.chain(recased))?;
+    let unlinked = links
+        .iter()
+        .map(|link| (link.as_path(), [Some(&[][..]), None]));
+    let history = keep_files(replaced.chain(recased).chain(unlinked))?;
     let in_line = InLine::before_write(writes.keys().chain(removals));
     let mut permission_paths = paths.clone();
     for (from, to, _) in &case_moves {
@@ -6099,6 +6159,11 @@ fn write_file_mutations(
                 );
             }
             set_path_readonly(path, *readonly)?;
+        }
+        for link in &links {
+            // It takes the link alone, also one that Windows holds as a folder.
+            fs::remove_dir_all(link)
+                .with_context(|| format!("Failed to remove {}", link.display()))?;
         }
         Ok(())
     })();

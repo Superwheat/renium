@@ -3206,6 +3206,7 @@ pub(crate) fn studio_change_state_result(
         "contextBound": args.context_bound,
         "compact": !details,
         "liveSyncLock": args.live_sync_lock,
+        "sharesWithRojo": args.shares_with_rojo,
         "nativeTerrainRelay": claims,
     });
     let mut result = ask(&request)?;
@@ -3319,7 +3320,10 @@ pub(crate) fn compact_live_status(value: Value) -> Value {
                     .map(Vec::len)
             })
             .unwrap_or_default();
-        pending_changes += count;
+        // The last two wait for an editor, not for a sync.
+        if matches!(count_key, "changeCount" | "propertyChangeCount") {
+            pending_changes += count;
+        }
         if count > 0 {
             result.insert(count_key.to_string(), json!(count));
         }
@@ -9889,7 +9893,6 @@ mod play_state_tests {
             parent,
             studio: true,
             test_role: None,
-            parent_reused: false,
         };
         let windows = HashMap::from([(11, BRIDGE_ROLE_PLAY_SERVER), (12, BRIDGE_ROLE_PLAY_CLIENT)]);
         let [edit, server, player] = [process(10, 1), process(11, 10), process(12, 11)];

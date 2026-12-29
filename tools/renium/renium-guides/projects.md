@@ -25,7 +25,7 @@ rbx build -o game.rbxl
 
 - Neither needs Studio. What the project does not hold (HttpService, PhysicsService, hulls of meshes, unions, terrain materials) comes from the place `pi` imported or from `--base`. `warning` names what the place lacks, so read it.
 - `bep -s Workspace` builds that service from the files and takes the others from the base.
-- `build` first installs the packages of `wally.toml` and compiles roblox-ts (`--wally never`, `--ts never` skip that). An `-o` file ending in `.rbxm` holds one instance, `--target SERVICE.NAME`; `--plugin` builds a Studio plugin.
+- `build` first installs the packages of `wally.toml` and compiles roblox-ts (`--wally never`, `--ts never` skip that), but not in a [Rojo project](rojo.md), whose team does it itself. An `-o` file ending in `.rbxm` holds one instance, `--target SERVICE.NAME`; `--plugin` builds a Studio plugin.
 - `rbx sm` writes `sourcemap.json` for a language server. From then on it follows every change of the files by itself, as long as VS Code or a Studio is connected to the project; without them `rbx sm --watch` does that.
 
 ## Model files

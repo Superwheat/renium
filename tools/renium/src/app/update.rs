@@ -1010,8 +1010,9 @@ pub(crate) fn can_emit_stderr_advice() -> bool {
 
 pub(crate) fn format_update_notice(version: &str) -> String {
     format!(
-        "[renium] {version} is available (installed {}): run `rbx upd apply` when no Play session is running",
-        crate::app::build::VERSION
+        "[renium] {version} is available (installed {}): {} when no Play session is running",
+        crate::app::build::VERSION,
+        how_to_update()
     )
 }
 
@@ -1202,6 +1203,9 @@ fn apply_update(
     } = args;
     if *unattended {
         auto::refuse_when_busy()?;
+    }
+    if tool_manager().is_some() {
+        bail!("{}", how_to_update());
     }
     let platform = platform_key();
     let components = &manifest.payload.artifacts(&platform)?;
@@ -3198,8 +3202,52 @@ fn platform_key() -> String {
 
 /// Whether the running CLI is the copy an editor extension carries: an update
 /// installs a new copy beside it, which the editor runs after a restart.
-pub(crate) fn runs_from_an_editor_extension() -> bool {
+fn runs_from_an_editor_extension() -> bool {
     resolved_current_executable().is_ok_and(|path| cli_is_extension_owned(&path))
+}
+
+/// The tool manager that installed the program at `path`, with the file in which
+/// a project names the version of its tools.
+fn tool_manager_of(path: &Path) -> Option<(&'static str, &'static str)> {
+    // `ROKIT_ROOT` and `AFTMAN_ROOT` put this folder anywhere; only Aftman
+    // lists in it what it installed.
+    let storage = path
+        .ancestors()
+        .find(|folder| folder.file_name() == Some(OsStr::new("tool-storage")));
+    if let Some(storage) = storage {
+        return Some(if storage.join("installed.txt").is_file() {
+            ("Aftman", "aftman.toml")
+        } else {
+            ("Rokit", "rokit.toml")
+        });
+    }
+    let path = path.to_string_lossy().replace('\\', "/");
+    [
+        ("/.foreman/tools/", "Foreman", "foreman.toml"),
+        ("/mise/installs/", "mise", "mise.toml"),
+    ]
+    .into_iter()
+    .find(|(folder, ..)| path.contains(folder))
+    .map(|(_, manager, file)| (manager, file))
+}
+
+/// The tool manager that installed the running Renium, as `tool_manager_of`
+/// tells it.
+pub(crate) fn tool_manager() -> Option<(&'static str, &'static str)> {
+    tool_manager_of(&resolved_current_executable().ok()?)
+}
+
+/// How the running Renium is brought to another version.
+pub(crate) fn how_to_update() -> String {
+    match tool_manager() {
+        Some((manager, file)) => {
+            format!("{manager} installed this Renium: name the new version in {file}")
+        }
+        None if runs_from_an_editor_extension() => {
+            "run `rbx upd apply`, restart the editor whose Renium extension this is".to_string()
+        }
+        None => "run `rbx upd apply`".to_string(),
+    }
 }
 
 fn cli_is_extension_owned(path: &Path) -> bool {
@@ -3761,6 +3809,34 @@ fn group_editor_installs_by_platform(
 #[cfg(test)]
 mod result_tests {
     use super::*;
+
+    #[test]
+    fn a_tool_managers_program_is_known_wherever_its_folder_lies() {
+        let root = crate::tests::support::temp_dir("tool-managers");
+        let program = |home: &str, folder: &str| root.join(home).join(folder).join("renium");
+        let rokit = "tool-storage/superwheat/renium/0.7.9";
+        let aftman = "tool-storage/Superwheat/renium/0.7.9";
+        for home in [".aftman", "tools-a"] {
+            let folder = root.join(home).join("tool-storage");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("installed.txt"), "").unwrap();
+        }
+        for (path, file) in [
+            (program(".rokit", rokit), Some("rokit.toml")),
+            (program("tools-r", rokit), Some("rokit.toml")),
+            (program(".aftman", aftman), Some("aftman.toml")),
+            (program("tools-a", aftman), Some("aftman.toml")),
+            (
+                program(".local/share/mise/installs", "renium/0.7.9"),
+                Some("mise.toml"),
+            ),
+            (program(".local/share", "renium"), None),
+        ] {
+            let found = tool_manager_of(&path).map(|(_, file)| file);
+            assert_eq!(found, file, "{}", path.display());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn only_the_program_in_its_place_is_the_installed_one() {

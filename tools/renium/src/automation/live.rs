@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,15 +10,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use walkdir::WalkDir;
 
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
-    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside, files_that_cannot_go,
-    held_pull_proof, is_source_path, lost_with_a_store, push_project_delta,
-    retry_where_studio_changed, sent_again, settle_aside, studio_change_guard_from_state,
-    unkept_note,
+    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside,
+    files_beside_unreadable, files_that_cannot_go, held_pull_proof, is_source_path,
+    lost_with_a_store, push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
+    studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -41,7 +40,7 @@ use crate::system::contents;
 use crate::system::files::{
     OnDrop, atomic_write_file, read_file_if_present, sha256_hex, unless_gone,
 };
-use crate::system::listing::{Kind, ListedOnce, Listing};
+use crate::system::listing::{Kind, ListedOnce, Listing, is_folder};
 use crate::system::path_map::PathMap;
 use crate::system::watch::{FileWatcher, Waker, watch_error};
 
@@ -57,6 +56,8 @@ const GIT_WORK_NAMED: Duration = Duration::from_secs(5);
 const SHARED_LINK_SETTLE: Duration = Duration::from_millis(500);
 const ENABLED_FILE: &str = "live-watch-state.enabled";
 
+#[path = "live_scripts.rs"]
+mod scripts;
 #[path = "live_terrain.rs"]
 mod terrain;
 const ENABLED_MARKER_VERSION: u8 = 1;
@@ -78,7 +79,7 @@ pub(super) fn log_live_timing(label: &str, started: Instant) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     directory: bool,
-    /// A symbolic link, which stands for no more than where it leads to.
+    /// A symbolic link that is not followed.
     link: bool,
     length: u64,
     hash: u64,
@@ -222,9 +223,12 @@ fn collaborator_text(person: &Value) -> String {
 }
 
 /// The collaborator whose Renium runs Live Sync of a Team Create place, with
-/// how long and on which Renium.
+/// how long and on which Renium, or whose Rojo syncs it.
 pub(crate) fn live_sync_holder_text(holder: &Value) -> String {
     let mut text = collaborator_text(holder);
+    if let Some(program) = holder["program"].as_str() {
+        text.push_str(&format!(", with {program}"));
+    }
     let now = (crate::app::timing::current_millis() / 1000) as u64;
     if let Some(since) = holder["since"].as_u64().filter(|since| *since > 0) {
         let minutes = now.saturating_sub(since) / 60;
@@ -259,6 +263,10 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
             live_sync_holder_text(holder)
         ),
         (Some(_), None) => "Live Sync stopped here: a collaborator's Renium removed this session's claim on the Team Create place (a Renium older than 0.7.1 does that when its user takes the place over). `rbx lon` starts Live Sync again.".to_string(),
+        (None, Some(holder)) if holder["program"] == "Rojo" => format!(
+            "{} syncs this Team Create place with Rojo, and two syncs would overwrite each other. Ask them to press Disconnect in Rojo's panel, then run `rbx lon` again; every other command works here (`rbx ps`, `rbx pl`, `rbx l`, Play). `rbx lon --take-over` starts Live Sync all the same, but does not end theirs.",
+            collaborator_text(holder)
+        ),
         (None, Some(holder)) => format!(
             "Live Sync of this Team Create place runs in a collaborator's Renium: {}. {STAYS_CONNECTED} `rbx lon --take-over` moves Live Sync here and ends theirs.",
             live_sync_holder_text(holder)
@@ -269,13 +277,18 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
 
 /// Claims Live Sync of the Edit window's place for this session where Studio
 /// is tracked already: what Studio answers a start that claims it.
-pub(crate) fn claim_live_sync(bridge: &BridgeServer, runtime_id: &str) -> Result<Value> {
+pub(crate) fn claim_live_sync(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    shares_with_rojo: bool,
+) -> Result<Value> {
     let result = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({
             "compact": true,
             "start": false,
             "liveSyncLock": "acquire",
+            "sharesWithRojo": shares_with_rojo,
             "nativeTerrainRelay": true,
         }),
         BridgeTarget::Edit,
@@ -421,6 +434,10 @@ struct Control {
     plugin_state: Mutex<Value>,
     studio_wait_error: Mutex<Option<String>>,
     terrain_observer: Mutex<terrain::Observer>,
+    /// When the extension of an editor last asked how the session stands.
+    editor_looked: Mutex<Option<Instant>>,
+    /// While a thread opens scripts that Studio wants opened.
+    opens_scripts: AtomicBool,
     finished: Mutex<bool>,
     finished_event: Condvar,
 }
@@ -517,6 +534,8 @@ impl Control {
             plugin_state: Mutex::new(json!({})),
             studio_wait_error: Mutex::new(None),
             terrain_observer: Mutex::new(terrain::Observer::default()),
+            editor_looked: Mutex::new(None),
+            opens_scripts: AtomicBool::new(false),
             finished: Mutex::new(false),
             finished_event: Condvar::new(),
         }
@@ -1072,15 +1091,9 @@ impl Control {
 }
 
 fn studio_has_pending_changes(state: &Value) -> bool {
-    [
-        "pendingChanges",
-        "changeCount",
-        "propertyChangeCount",
-        "editorActionCount",
-        "runtimeSettingChangeCount",
-    ]
-    .iter()
-    .any(|field| state[field].as_u64().unwrap_or(0) > 0)
+    ["pendingChanges", "changeCount", "propertyChangeCount"]
+        .iter()
+        .any(|field| state[field].as_u64().unwrap_or(0) > 0)
         || state["dirtyServices"]
             .as_array()
             .is_some_and(|services| !services.is_empty())
@@ -1146,11 +1159,15 @@ pub(crate) fn unsettled_reason(daemon: &Value, studio: &Value) -> Option<String>
     )
 }
 
-fn studio_sync_activity(state: &Value) -> (Option<&str>, Option<u64>, bool) {
+/// Scripts to open and changed settings wait for an editor, not for a sync, but
+/// an editor that follows the session has to hear of them.
+fn studio_sync_activity(state: &Value) -> (Option<&str>, Option<u64>, bool, [u64; 2]) {
     (
         state["runtimeId"].as_str(),
         state["seq"].as_u64(),
         studio_has_pending_changes(state),
+        ["editorActionCount", "runtimeSettingChangeCount"]
+            .map(|field| state[field].as_u64().unwrap_or(0)),
     )
 }
 
@@ -1278,6 +1295,12 @@ impl Manager {
         self.sessions.lock_recover().insert(key.clone(), session);
         let alias = SessionAlias { key, session_id };
         self.aliases.lock_recover().insert(context_id, alias);
+    }
+
+    pub(crate) fn note_editor(&self, context_id: u64) {
+        if let Some(control) = self.control(context_id) {
+            control.note_editor();
+        }
     }
 
     fn control(&self, context_id: u64) -> Option<Arc<Control>> {
@@ -2054,6 +2077,11 @@ fn enabled_path(root: &Path) -> PathBuf {
     root.join(".renium").join(ENABLED_FILE)
 }
 
+/// Whether the Live Sync of a project was turned on and not off since.
+pub(crate) fn is_wanted(root: &Path) -> bool {
+    enabled_path(root).is_file()
+}
+
 fn write_enabled(path: &Path, target: String) -> Result<()> {
     let marker = EnabledMarker {
         version: ENABLED_MARKER_VERSION,
@@ -2183,9 +2211,13 @@ fn read_watch_project(context: &BoundContext) -> Result<WatchProject> {
 
 impl WatchProject {
     fn lost_with_a_store(&self, synced: &PathMap<FileStamp>, path: &Path) -> bool {
-        lost_with_a_store([&self.root, &self.source], path, |store| {
-            synced.contains_key(self.root.join(store))
-        })
+        let held = || synced.below(path).filter(|(_, was)| !was.directory);
+        let held_only_stores =
+            held().next().is_some() && held().all(|(path, _)| is_store_path(path));
+        held_only_stores
+            || lost_with_a_store([&self.root, &self.source], path, |store| {
+                synced.contains_key(self.root.join(store))
+            })
     }
 }
 
@@ -2281,7 +2313,7 @@ fn stamp(path: &Path) -> Result<Option<FileStamp>> {
     let metadata = unless_gone(fs::symlink_metadata(path))
         .with_context(|| format!("Failed to read {}", path.display()))?;
     // Reading a pipe would wait for its writer.
-    match metadata.and_then(|metadata| Kind::of(metadata.file_type())) {
+    match metadata.and_then(|metadata| Kind::at(path, metadata.file_type())) {
         Some(kind) => stamp_of(path, kind),
         None => Ok(None),
     }
@@ -2387,7 +2419,7 @@ fn capture_pending(
         for (descendant, _) in baseline.at_and_below(path) {
             captured.or_insert(descendant.clone(), None);
         }
-        if !path.is_dir() || path.is_symlink() {
+        if !is_folder(path) {
             continue;
         }
         for (below, kind) in standing_below(path)? {
@@ -2424,20 +2456,15 @@ fn directory_event_paths(
     let mut paths = BTreeSet::new();
     for path in &event.paths {
         let path = absolute(path.clone(), &project.root);
-        let folder = path.is_dir() && !path.is_symlink();
+        let folder = is_folder(&path);
         let directory = folder || baseline.get(&path).is_some_and(|stamp| stamp.directory);
         if structural && directory && relevant(project, &path) {
             paths.extend(baseline.at_and_below(&path).map(|(held, _)| held.clone()));
             if folder {
                 // A failure comes as an event of its own.
                 let _ = project.watcher.cover(&path);
-                for entry in WalkDir::new(&path)
-                    .into_iter()
-                    .filter_entry(|entry| !ignored_under(entry.path(), &path))
-                    .flatten()
-                {
-                    paths.insert(entry.into_path());
-                }
+                let below = standing_below(&path).unwrap_or_default();
+                paths.extend(below.into_iter().map(|(below, _)| below));
             }
         }
         paths.insert(path);
@@ -2510,6 +2537,11 @@ fn queue_path(
     pending.insert(path.to_path_buf()) || edited_after_failure
 }
 
+/// What Live Sync says in a project shared with Rojo that has no store left.
+const BEFORE_RENIUM: &str = "The project has no stores of Renium now, as a commit from before \
+    Renium. Scripts and what else Rojo reads are in sync. What only Studio has stays there and \
+    goes into no file until the stores are back or `rbx pl` writes them.";
+
 fn missing_stores(blocked: &PathMap<Option<FileStamp>>) -> impl Iterator<Item = &PathBuf> {
     (blocked.iter())
         .filter(|(path, attempted)| attempted.is_none() && is_store_path(path))
@@ -2521,19 +2553,27 @@ fn holds_failed(blocked: &PathMap<Option<FileStamp>>) -> bool {
     blocked.len() > missing_stores(blocked).count()
 }
 
-/// The pending files that nothing holds back. A file of no service waits while
-/// a store is missing: it is pushed with the whole project.
+/// The pending files that nothing holds back. A file of no service, `is_mapped`
+/// into none either, waits while a store is missing: it is pushed with the
+/// whole project.
 fn paths_to_push(
     source: &Path,
     pending: &BTreeSet<PathBuf>,
     blocked: &PathMap<Option<FileStamp>>,
+    is_mapped: impl Fn(&[&PathBuf]) -> HashSet<PathBuf>,
 ) -> Vec<PathBuf> {
-    let whole = missing_stores(blocked).next().is_none();
-    (pending.iter())
-        .filter(|path| !blocked.contains_key(*path))
-        .filter(|path| whole || service_from_changed_path(source, path).is_some())
-        .cloned()
-        .collect()
+    let unheld = pending.iter().filter(|path| !blocked.contains_key(*path));
+    if missing_stores(blocked).next().is_none() {
+        return unheld.cloned().collect();
+    }
+    let (mut goes, elsewhere) =
+        unheld.partition::<Vec<_>, _>(|path| service_from_changed_path(source, path).is_some());
+    if !elsewhere.is_empty() {
+        let mapped = is_mapped(&elsewhere);
+        goes.extend(elsewhere.into_iter().filter(|path| mapped.contains(*path)));
+        goes.sort();
+    }
+    goes.into_iter().cloned().collect()
 }
 
 fn unblock_full_push(project: &WatchProject, blocked: &mut PathMap<Option<FileStamp>>) {
@@ -2788,7 +2828,10 @@ fn start_studio_event_waiter(
             let _selection = bound_context::select_for_thread(&context);
             while !control.stop.load(Ordering::Acquire) && bridge.alive.load(Ordering::Acquire) {
                 let event = match wait_for_studio_event(&context, &bridge, &control) {
-                    Ok(state) => StudioEvent::State(state),
+                    Ok(state) => {
+                        scripts::open_wanted(&context, &bridge, &control, &state);
+                        StudioEvent::State(state)
+                    }
                     Err(error) => StudioEvent::Error(error),
                 };
                 if event_sender.send(event).is_err() {
@@ -3741,8 +3784,18 @@ impl LiveLoop {
         let shown = (missing.iter())
             .map(|path| path.strip_prefix(&project.root).unwrap_or(path))
             .collect::<Vec<_>>();
-        self.control.status.lock_recover().missing_stores = (!shown.is_empty())
-            .then(|| format!("{}.", super::reconcile::missing_store_message(&shown)));
+        let none_left = (baseline.keys())
+            .filter(|path| is_store_path(path))
+            .all(|path| missing.contains(path));
+        let note = if shown.is_empty() {
+            None
+        } else if none_left && super::runtime::shares_with_rojo(&self.context) {
+            Some(BEFORE_RENIUM.to_string())
+        } else {
+            let message = super::reconcile::missing_store_message(&shown);
+            Some(format!("{message}."))
+        };
+        self.control.status.lock_recover().missing_stores = note;
         self.control.update_pending(&self.pending);
         self.missing = missing;
     }
@@ -3889,7 +3942,25 @@ impl LiveLoop {
             Path::new(&self.context.source),
             &self.pending,
             &self.blocked,
+            |paths| self.mapped_into_a_service(paths),
         )
+    }
+
+    /// Those of `paths` that the project maps into a service, as `$path` of a
+    /// Rojo project does.
+    fn mapped_into_a_service(&self, paths: &[&PathBuf]) -> HashSet<PathBuf> {
+        let Ok(loaded) = config::load_project(Some(Path::new(&self.context.project)), None) else {
+            return HashSet::new();
+        };
+        let is_mapped = |path: &&&PathBuf| {
+            !self.project.full_push.contains(**path)
+                && config::services_of_source(&loaded, path).is_ok_and(|into| !into.is_empty())
+        };
+        paths
+            .iter()
+            .filter(is_mapped)
+            .map(|path| (*path).clone())
+            .collect()
     }
 
     fn prepare_push(&mut self, guard: StudioChangeGuard) -> Result<PreparedPush> {
@@ -4164,7 +4235,12 @@ impl LiveLoop {
             self.push_retry_delay = next_retry_delay(self.push_retry_delay);
             self.last_event = Instant::now();
         } else {
-            let cannot = files_that_cannot_go(&self.project.root, &push.paths);
+            let mut cannot = files_that_cannot_go(&self.project.root, &push.paths);
+            let project = Some(Path::new(&self.context.project));
+            if let Ok(loaded) = config::load_project(project, None) {
+                let held = self.blocked.keys();
+                cannot.extend(files_beside_unreadable(&loaded, &push.paths, held));
+            }
             let failed = (&push.paths[..], &push.captured);
             hold_failed(failed, &cannot, &self.baseline, &mut self.blocked);
             self.push_ready = !cannot.is_empty();
@@ -4676,6 +4752,11 @@ mod tests {
         told(2);
         assert!(!settled());
         assert!(control.wait_settled(asked, Duration::from_secs(5)));
+        control.set_plugin_state(json!({
+            "runtimeId": "a", "seq": 2, "runtimeSettingChangeCount": 1, "editorActionCount": 1,
+        }));
+        *control.last_activity.lock_recover() = asked;
+        assert!(settled(), "what waits for an editor is no sync");
         control.set_plugin_state(json!({"runtimeId": "a", "seq": 2, "pendingChanges": 1}));
         *control.last_activity.lock_recover() = asked;
         assert!(!settled());
@@ -4736,6 +4817,15 @@ mod tests {
         }))
         .unwrap();
         assert!(removed.contains("older than 0.7.1"), "{removed}");
+        let rojo = live_sync_refusal(&json!({
+            "teamCreate": true, "held": false,
+            "holder": { "userId": 22, "name": "bob", "displayName": "Bob B", "program": "Rojo" },
+        }))
+        .unwrap();
+        assert!(
+            rojo.starts_with("Bob B (@bob, user 22) syncs this Team Create place with Rojo"),
+            "{rojo}"
+        );
         assert_eq!(
             live_sync_holder_text(&json!({ "userId": 22, "name": "bob", "displayName": "bob" })),
             "@bob (user 22)"
@@ -5538,8 +5628,16 @@ mod tests {
         pending.insert("game/src".into());
         blocked.insert(lost, None);
         assert_eq!(
-            paths_to_push(Path::new("game/src"), &pending, &blocked),
+            paths_to_push(Path::new("game/src"), &pending, &blocked, |_| HashSet::new(
+            )),
             [script("Lighting"), script("Teams")]
+        );
+        let mapped = PathBuf::from("game/lib/Kit.luau");
+        pending.insert(mapped.clone());
+        let into = |_: &[&PathBuf]| HashSet::from([mapped.clone()]);
+        assert_eq!(
+            paths_to_push(Path::new("game/src"), &pending, &blocked, into),
+            [mapped.clone(), script("Lighting"), script("Teams")]
         );
     }
 }

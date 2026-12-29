@@ -65,19 +65,20 @@ use crate::studio::native::editor::rbx_variant_referent;
 use crate::system::files::{
     absolutize_under, canonical_path, check_utf8_name, create_output_writer, exact_path_key,
     file_sha256_hex, hex, is_service_settings_file_name, resolve_existing_project_root,
-    service_settings_path, symlink_refusal, validate_filesystem_instance_name,
-    write_bytes_if_changed, write_json_file,
+    service_settings_path, validate_filesystem_instance_name, write_bytes_if_changed,
+    write_json_file,
 };
+use crate::system::listing::{Kind, link_refusal};
 use crate::system::text::few;
 
 /// Service roots are addressed by class, even when their saved Name differs.
 pub(crate) fn is_service_class(class_name: &str) -> bool {
-    rbx_reflection_database::get().is_ok_and(|database| {
-        database
-            .classes
-            .get(class_name)
-            .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
-    })
+    // The usual ones are known before the database is read.
+    DEFAULT_SYNC_SERVICES.contains(&class_name)
+        || rbx_reflection_database::get().is_ok_and(|database| {
+            let class = database.classes.get(class_name);
+            class.is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
+        })
 }
 
 pub(crate) fn rbx_dom_instance_by_path_unique(
@@ -486,10 +487,20 @@ impl RbxPlaceFormat {
         elide_defaults: bool,
         bare_below: Option<&HashSet<String>>,
     ) -> Result<RbxWeakDom> {
-        use crate::rbx::encode::{BASE_GEOMETRY_PROPERTIES, RETAINED_DEFAULT_PROPERTIES};
         let (format, reader) = self.open(path)?;
+        (format.decode(reader, elide_defaults, bare_below))
+            .with_context(|| format!("Failed to read {}", path.display()))
+    }
+
+    fn decode(
+        self,
+        reader: impl std::io::Read,
+        elide_defaults: bool,
+        bare_below: Option<&HashSet<String>>,
+    ) -> Result<RbxWeakDom> {
+        use crate::rbx::encode::{BASE_GEOMETRY_PROPERTIES, RETAINED_DEFAULT_PROPERTIES};
         let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
-        match format {
+        match self {
             Self::Binary => {
                 let mut binary = rbx_binary::Deserializer::new()
                     .elide_defaults(elide_defaults)
@@ -497,15 +508,13 @@ impl RbxPlaceFormat {
                 if let Some(services) = bare_below {
                     binary = binary.keep_below(services.clone(), named(&BASE_GEOMETRY_PROPERTIES));
                 }
-                (binary.deserialize(reader))
-                    .with_context(|| format!("Failed to read {}", path.display()))
+                Ok(binary.deserialize(reader)?)
             }
-            Self::Xml => rbx_xml::from_reader(
+            Self::Xml => Ok(rbx_xml::from_reader(
                 reader,
                 rbx_xml::DecodeOptions::new()
                     .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown),
-            )
-            .with_context(|| format!("Failed to read {}", path.display())),
+            )?),
         }
     }
 
@@ -1221,6 +1230,16 @@ fn directory_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
     Ok(fs::read_dir(directory)?.collect::<std::io::Result<_>>()?)
 }
 
+/// What an entry of a folder stands for; none where a link leads nowhere.
+fn kind_of(entry: &fs::DirEntry) -> Result<Option<Kind>> {
+    let kind = Kind::at(&entry.path(), entry.file_type()?);
+    let refused = (kind == Some(Kind::Link)).then(|| link_refusal(&entry.path()));
+    match refused.flatten() {
+        Some(refusal) => bail!(refusal),
+        None => Ok(kind),
+    }
+}
+
 /// The class and properties a source directory has as an instance: those of
 /// the script in its init file, or a container's below a `parent_class`.
 pub(crate) fn source_directory_instance(
@@ -1244,11 +1263,7 @@ fn directory_instance(
 ) -> Result<(String, Map<String, Value>, Option<PathBuf>)> {
     let mut init_sources = Vec::new();
     for child in entries {
-        let child_type = child.file_type()?;
-        if child_type.is_symlink() {
-            return Err(symlink_refusal(&child.path()));
-        }
-        if !child_type.is_file() {
+        if kind_of(child)? != Some(Kind::File) {
             continue;
         }
         let name = child.file_name().to_string_lossy().into_owned();
@@ -1316,11 +1331,8 @@ fn append_source_only_children(
         if is_service_settings_file_name(&file_name) {
             continue;
         }
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(symlink_refusal(&path));
-        }
-        if file_type.is_dir() {
+        let kind = kind_of(&entry)?;
+        if kind == Some(Kind::Folder) {
             let child_path_key = format!("{path_key}/{file_name}");
             let leads_to = |target: &String| {
                 let below = target.strip_prefix(&child_path_key);
@@ -1350,7 +1362,7 @@ fn append_source_only_children(
             append_source_only_children(rows, directory, service, index, &child_path_key, options)?;
             continue;
         }
-        if !file_type.is_file() {
+        if kind != Some(Kind::File) {
             continue;
         }
         let Some((class_name, leaf_name, run_context)) =
@@ -2257,8 +2269,11 @@ pub(crate) fn prepare_rbx_place<'a>(
         .sum();
     // Only the cross-service identity index outlives a converted document.
     // Its owned strings allow the service's property maps to be released.
-    let per_service_refs = export_inputs
-        .par_iter()
+    let services_at_once = match total_instances < 1024 {
+        true => export_inputs.len(),
+        false => 1,
+    };
+    let per_service_refs = (export_inputs.par_iter().with_min_len(services_at_once))
         .map(|(_, _, _, document, _, _, _, subtree)| {
             let referents = subtree
                 .par_iter()
@@ -2281,7 +2296,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         .map(|(service, ..)| service.clone())
         .zip(per_service_ids)
         .collect::<ServiceSettingsRefs>();
-    let legacy_path_keys = export_inputs.par_iter().any(|(_, _, _, document, ..)| {
+    let services = export_inputs.par_iter().with_min_len(services_at_once);
+    let legacy_path_keys = services.any(|(_, _, _, document, ..)| {
         document
             .instances
             .iter()
@@ -2327,9 +2343,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         )
     };
     let needs_paths = any_file_doc
-        || export_inputs
-            .par_iter()
-            .any(|(service, _, _, document, _, _, _, subtree)| {
+        || (export_inputs.par_iter().with_min_len(services_at_once)).any(
+            |(service, _, _, document, _, _, _, subtree)| {
                 subtree.par_chunks(4096).any(|chunk| {
                     chunk.iter().any(|&index| {
                         document.instances[index].properties.values().any(|value| {
@@ -2342,7 +2357,8 @@ pub(crate) fn prepare_rbx_place<'a>(
                         })
                     })
                 })
-            });
+            },
+        );
     let mut global_path_refs = HashMap::new();
     let mut global_path_segment_refs = HashMap::new();
     if needs_paths && !legacy_path_keys && !any_file_doc {
@@ -3794,20 +3810,8 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     print_json_output(&result, args.pretty)
 }
 
-pub(crate) fn import_rbx_model_into_document(
-    document: &mut SettingsBytecode,
-    settings_file: Option<&Path>,
-    service: &str,
-    model: &Path,
-    target_parent_index: Option<usize>,
-) -> Result<BytecodeModelImportOutcome> {
-    let dom = read_model_to_import(model)?;
-    let place = (settings_file, service);
-    import_rbx_dom_into_document(document, place, &dom, target_parent_index, AHashSet::new())
-}
-
 /// A model file without the values an import leaves out as defaults.
-fn read_model_to_import(model: &Path) -> Result<RbxWeakDom> {
+pub(crate) fn read_model_to_import(model: &Path) -> Result<RbxWeakDom> {
     RbxPlaceFormat::of_model_file(model)?.read_with_defaults(model, true, None)
 }
 
@@ -4035,12 +4039,26 @@ impl<'m> ModelRows<'m> {
 }
 
 pub(crate) fn read_settings_model_document(path: &Path) -> Result<SettingsBytecode> {
+    settings_model_document(&read_model_to_import(path)?)
+}
+
+/// What `encode_settings_model` made, as it is read from a file.
+pub(crate) fn decode_settings_model(bytes: &[u8], binary: bool) -> Result<SettingsBytecode> {
+    let format = match binary {
+        true => RbxPlaceFormat::Binary,
+        false => RbxPlaceFormat::Xml,
+    };
+    settings_model_document(&format.decode(bytes, true, None)?)
+}
+
+fn settings_model_document(dom: &RbxWeakDom) -> Result<SettingsBytecode> {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: Vec::new(),
     };
-    let mut sources =
-        import_rbx_model_into_document(&mut document, None, "", path, None)?.source_by_settings_id;
+    let outcome =
+        import_rbx_dom_into_document(&mut document, (None, ""), dom, None, AHashSet::new())?;
+    let mut sources = outcome.source_by_settings_id;
     for instance in &mut document.instances {
         let Some(source) = sources.remove(&instance.settings_id) else {
             continue;

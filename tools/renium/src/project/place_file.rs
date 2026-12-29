@@ -40,7 +40,10 @@ use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
 use crate::system::LockRecover;
-use crate::system::files::{create_unique_directory, service_settings_path};
+use crate::system::files::{
+    create_unique_directory, ensure_existing_ancestor_inside, service_settings_path,
+};
+use crate::system::listing::Listing;
 use crate::system::text::normalized_source_bytes;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -1039,14 +1042,14 @@ pub(super) fn asked_service(path: &str) -> Option<&str> {
 /// Whether two folders, or two files, hold the same.
 fn same_files(one: &Path, other: &Path) -> Result<bool> {
     let files = |root: &Path| -> Result<Vec<PathBuf>> {
-        let files = walkdir::WalkDir::new(root).sort_by_file_name().into_iter();
-        (files.filter(|entry| {
-            entry
-                .as_ref()
-                .is_ok_and(|entry| !entry.file_type().is_dir())
-        }))
-        .map(|entry| Ok(entry?.path().strip_prefix(root)?.to_path_buf()))
-        .collect()
+        if !root.is_dir() {
+            return Ok(root.exists().then(PathBuf::new).into_iter().collect());
+        }
+        let listing = Listing::of(root);
+        let files = listing.all_under(root)?.iter();
+        files
+            .map(|file| Ok(file.strip_prefix(root)?.to_path_buf()))
+            .collect()
     };
     let (ours, theirs) = rayon::join(|| files(one), || files(other));
     let ours = ours?;
@@ -1203,22 +1206,8 @@ fn script_path(root: &Path, relative: &Path) -> Result<std::path::PathBuf> {
             && !relative.to_string_lossy().contains(':'),
         "Use project-relative .luau or .lua paths with `rbx cmp --scripts`"
     );
-    let mut path = root.to_path_buf();
-    for component in relative.components() {
-        path.push(component);
-        anyhow::ensure!(
-            !path.is_symlink(),
-            "Check linked script path {} with `rbx cmp --scripts`",
-            relative.display()
-        );
-        if path.try_exists()? {
-            anyhow::ensure!(
-                std::fs::canonicalize(&path)?.starts_with(root),
-                "Script path leaves its project: {}",
-                relative.display()
-            );
-        }
-    }
+    let path = root.join(relative);
+    ensure_existing_ancestor_inside(root, &path, "A compared script")?;
     Ok(path)
 }
 

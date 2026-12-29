@@ -120,16 +120,16 @@ fn settle_allocator() {
     }
 }
 
-/// Runs before the standard library allocates. A server for an agent would
-/// take a huge page of 2 MB for the first few KB; what it starts gets them.
+/// Runs before the standard library allocates, which would take a huge page of
+/// 2 MB for the first few KB: a small command spends longer on clearing those
+/// than on its work. A command that goes on gets them, as does what a server
+/// for an agent starts.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[used]
 #[unsafe(link_section = ".init_array")]
 static CHOOSE_PAGES: extern "C" fn(i32, *const *const std::ffi::c_char) = {
-    extern "C" fn choose(count: i32, words: *const *const std::ffi::c_char) {
-        // SAFETY: glibc passes the arguments of `main`.
-        let serves = count == 2 && unsafe { std::ffi::CStr::from_ptr(*words.add(1)) } == c"mcp";
-        use_huge_pages(!serves);
+    extern "C" fn choose(_: i32, _: *const *const std::ffi::c_char) {
+        use_huge_pages(false);
     }
     choose
 };
@@ -160,8 +160,17 @@ fn start_worker_threads() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         drop(std::thread::spawn(build_worker_threads));
+        #[cfg(target_os = "linux")]
+        drop(std::thread::spawn(|| {
+            std::thread::sleep(SMALL_COMMAND);
+            use_huge_pages(true);
+        }));
     });
 }
+
+/// How long a command may take that gets by with small pages.
+#[cfg(target_os = "linux")]
+const SMALL_COMMAND: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn build_worker_threads() {
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
@@ -443,7 +452,7 @@ impl WorkerSession {
     }
 }
 
-fn restore_env_var(name: &str, value: Option<&OsStr>) {
+pub(crate) fn restore_env_var(name: &str, value: Option<&OsStr>) {
     unsafe {
         match value {
             Some(value) => std::env::set_var(name, value),
@@ -865,6 +874,13 @@ fn in_order(mut arguments: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
         arguments.push(flag);
     }
     name_the_numbered_client(&mut arguments);
+    if let Some(program) = arguments.first_mut()
+        && let Some(name) = Path::new(program).file_stem()
+        && name.to_string_lossy().contains("__renium-")
+    {
+        // Foreman calls it by its owner and its version.
+        *program = "rbx".into();
+    }
     arguments
 }
 
@@ -1038,7 +1054,7 @@ fn chosen_place(cli: &Cli) -> Option<String> {
 /// known, and for another of its names once that is read.
 fn load_classes_for(command: &str) {
     static LOADED: std::sync::Once = std::sync::Once::new();
-    if cli::queue::names_classes(command) {
+    if cli::queue::names_classes(command) || matches!(command, "build" | "sourcemap" | "sm") {
         LOADED.call_once(|| {
             std::thread::spawn(rbx_reflection_database::get);
         });
@@ -1071,6 +1087,11 @@ fn run_cli_from_args(
         anyhow::bail!(
             "The folder this ran in was deleted or replaced. Enter it again (`cd \"$PWD\"`) or go to another one"
         );
+    }
+    let named = cli::rojo::take_project(&mut cli.command);
+    let is_rojos = cli::rojo::is_rojos(&cli.command, named.is_some());
+    if let Some(project) = named {
+        cli.project = Some(cli::rojo::named_project(&project)?);
     }
     context::set_named_root(match root {
         Some(_) => std::env::current_dir().ok(),
@@ -1124,7 +1145,8 @@ fn run_cli_from_args(
         given.is_some_and(|given| matches!(given.try_get_one::<bool>(option), Ok(Some(true))))
     };
     daemon::bind_meanwhile(given("push"));
-    let keeps_agent_files = !is_plugin_child() && checks_agent_instructions(&cli.command);
+    let keeps_agent_files =
+        !is_plugin_child() && !is_rojos && checks_agent_instructions(&cli.command);
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
     let (alone, names_classes) = (session.is_none(), cli::queue::names_classes(running));
@@ -1165,13 +1187,9 @@ fn run_cli_from_args(
         && let Some(minimum) = update::unsupported_below()
     {
         anyhow::bail!(
-            "Renium {} is no longer supported (the oldest supported version is {minimum}): run `rbx upd apply`{}, then repeat the command",
+            "Renium {} is no longer supported (the oldest supported version is {minimum}): {}, then repeat the command",
             app::build::VERSION,
-            if update::runs_from_an_editor_extension() {
-                ", restart the editor whose Renium extension this is"
-            } else {
-                ""
-            }
+            update::how_to_update(),
         );
     }
     let project = cli.project.clone();
@@ -1373,23 +1391,6 @@ fn is_mcp_child() -> bool {
     std::env::var_os("RENIUM_VIA_MCP").is_some()
 }
 
-fn has_agent_env() -> bool {
-    const VARS: [&str; 10] = [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CODEX_THREAD_ID",
-        "T3_ACP_MCP_NODE",
-        "T3_ACP_MCP_CALL",
-        "ANTIGRAVITY_AGENT",
-        "CURSOR_AGENT",
-        "OPENCODE",
-        "WINDSURF_AGENT",
-        "GEMINI_CLI",
-    ];
-    VARS.iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
 fn format_mcp_auto_notice(
     registration: &app::mcp::register::Registration,
     executable: &Path,
@@ -1421,7 +1422,10 @@ fn ensure_agent_mcp_registered() {
     };
     let registration = app::mcp::register::install(&executable);
     if update::can_emit_stderr_advice()
-        && let Some(notice) = format_mcp_auto_notice(&registration, &executable, has_agent_env())
+        && let Some(notice) = {
+            let agent = project::workflows::an_agent_runs_this();
+            format_mcp_auto_notice(&registration, &executable, agent)
+        }
     {
         eprintln!("{notice}");
     }

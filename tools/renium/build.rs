@@ -959,6 +959,16 @@ fn generate_config_settings(out_dir: &Path) {
         .collect::<Vec<_>>();
     settings.extend([
         (
+            "agentGuides".to_string(),
+            "string".to_string(),
+            Some("\"auto\"".to_string()),
+            vec![
+                "auto".to_string(),
+                "always".to_string(),
+                "never".to_string(),
+            ],
+        ),
+        (
             "backtrace".to_string(),
             "boolean".to_string(),
             Some("false".to_string()),

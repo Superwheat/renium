@@ -789,14 +789,14 @@ def init_creates_and_keeps_a_project(ctx: Context):
     a second run keeps everything."""
     fresh = ctx.root / "fresh"
     fresh.mkdir()
-    preview = ctx.rbx("init", "--preview", cwd=fresh, timeout=60)
+    preview = ctx.rbx("init", "--guides", "always", "--preview", cwd=fresh, timeout=60)
     ctx.expect(not any(fresh.iterdir()), f"preview wrote files: {list(fresh.iterdir())}")
-    created = ctx.rbx("init", cwd=fresh, timeout=60)
+    created = ctx.rbx("init", "--guides", "always", cwd=fresh, timeout=60)
     wanted = {"AGENTS.md", "RENIUM.md", "CLAUDE.md", "renium.project.jsonc", "RENIUM/sync.md"}
     ctx.expect(wanted <= set(created.get("create") or []), f"init: {created.json}")
     ctx.expect(created.get("directories") == ["src"] and preview.get("create") == created.get("create"), f"init directories / preview plan: {created.json}")
     ctx.expect((fresh / "RENIUM.md").exists() and (fresh / "src").is_dir(), "guides and src created")
-    again = ctx.rbx("init", cwd=fresh, timeout=60)
+    again = ctx.rbx("init", "--guides", "always", cwd=fresh, timeout=60)
     ctx.expect(again.get("create") == [] and again.get("update") == [] and "renium.project.jsonc" in (again.get("keep") or []), f"second init: {again.json}")
 
 
@@ -805,11 +805,11 @@ def init_keeps_a_user_claude_md(ctx: Context):
     fresh = ctx.root / "fresh"
     fresh.mkdir()
     (fresh / "CLAUDE.md").write_text("own text\n", encoding="utf-8")
-    created = ctx.rbx("init", cwd=fresh, timeout=60)
+    created = ctx.rbx("init", "--guides", "always", cwd=fresh, timeout=60)
     ctx.expect("CLAUDE.md" in (created.get("update") or []), f"init update: {created.json}")
     text = (fresh / "CLAUDE.md").read_text(encoding="utf-8")
     ctx.expect("own text" in text and text.count("RENIUM.md") == 1, f"CLAUDE.md: {text!r}")
-    ctx.rbx("init", cwd=fresh, timeout=60)
+    ctx.rbx("init", "--guides", "always", cwd=fresh, timeout=60)
     ctx.expect((fresh / "CLAUDE.md").read_text(encoding="utf-8").count("RENIUM.md") == 1, "rerun keeps one pointer")
 
 
@@ -823,13 +823,14 @@ def _rojo(folder: Path) -> Path:
     return folder
 
 
-def init_converts_a_rojo_project(ctx: Context):
-    """LIFE-039: init in a Rojo folder converts default.project.json into renium.project.jsonc."""
+def init_goes_by_a_rojo_project(ctx: Context):
+    """LIFE-039: init in a Rojo folder writes a renium.project.jsonc that names default.project.json."""
     fresh = _rojo(ctx.root / "rojo")
     created = ctx.rbx("init", cwd=fresh, timeout=60)
-    ctx.expect(created.get("converted") == "default.project.json", f"init: {created.json}")
+    ctx.expect(created.get("rojoProject") == "default.project.json", f"init: {created.json}")
     text = (fresh / "renium.project.jsonc").read_text(encoding="utf-8")
-    ctx.expect('"ServerScriptService"' in text and "src/server" in text, f"converted tree: {text[:300]}")
+    ctx.expect('"rojoProject": "default.project.json"' in text and '"tree"' not in text, f"project: {text[:300]}")
+    ctx.expect((fresh / "default.project.json").read_text(encoding="utf-8") == ROJO, "the Rojo project stays as it is")
 
 
 def bare_place_file_flow(ctx: Context):
@@ -1519,7 +1520,7 @@ SCENARIOS = [
     Scenario("LIFE-035", "daemon has no idle exit", "small", daemon_has_no_idle_exit, needs_studio=False, default_daemon=True, long=True),
     Scenario("LIFE-036", "init creates and keeps a project", "small", init_creates_and_keeps_a_project, needs_studio=False),
     Scenario("LIFE-038", "init keeps a user CLAUDE.md", "small", init_keeps_a_user_claude_md, needs_studio=False),
-    Scenario("LIFE-039", "init converts a Rojo project", "small", init_converts_a_rojo_project, needs_studio=False),
+    Scenario("LIFE-039", "init goes by a Rojo project", "small", init_goes_by_a_rojo_project, needs_studio=False),
     Scenario("LIFE-040", "bare place file flow", "small", slotted(bare_place_file_flow)),
     Scenario("LIFE-041", "commands never create a project", "small", commands_never_create_a_project, needs_studio=False),
     Scenario("LIFE-042", "outdated guide refreshed", "small", outdated_guide_refreshed, needs_studio=False),

@@ -34,12 +34,15 @@ enum PluginCommand {
     /// Create a standalone Rust starter, with its SDK included. Does not build it.
     New { name: String, path: Option<PathBuf> },
     /// Register a trusted local plugin. Never builds or runs it during installation.
+    /// Without PATH, install Renium's own plugin in Studio.
     Install {
-        path: PathBuf,
+        path: Option<PathBuf>,
         /// Allow edits/rebuilds without reinstalling. Only use for code you develop.
-        #[arg(long)]
+        #[arg(long, requires = "path")]
         dev: bool,
     },
+    /// Remove Renium's own plugin from Studio.
+    Uninstall,
     /// List installed plugins without running them.
     List,
     /// Show commands, permissions and agent guidance without running plugin code.
@@ -219,7 +222,17 @@ pub(crate) fn manage(args: PluginArgs) -> Result<()> {
             }
             json!({"pluginResourceLeases":1,"ready":true})
         }
-        PluginCommand::Install { path, dev } => {
+        PluginCommand::Install { path: None, .. } => {
+            return crate::cli::rojo::run_line(&["setup", "--plugin-only"], None);
+        }
+        PluginCommand::Uninstall => {
+            let line = ["setup", "--uninstall", "--plugin-only"];
+            return crate::cli::rojo::run_line(&line, None);
+        }
+        PluginCommand::Install {
+            path: Some(path),
+            dev,
+        } => {
             let directory = fs::canonicalize(path)?;
             let (manifest, bytes) = load(&directory)?;
             if let Some(guide) = &manifest.guide {
@@ -361,6 +374,8 @@ pub(crate) fn run(args: Vec<OsString>, project: Option<&Path>) -> Result<()> {
             permissions: manifest.permissions,
         },
     };
+    #[cfg(target_os = "linux")]
+    crate::use_huge_pages(true);
     let mut command = Command::new(exe);
     command
         .args(argv)

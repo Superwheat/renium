@@ -341,7 +341,13 @@ impl Jumps {
             return;
         }
 
-        let motion = 0.5 * mean(&blocks, usual);
+        let [_, _, width, height] = area(&blocks);
+        let thick = (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32;
+        let motion = if thick {
+            0.5 * mean(&blocks, usual)
+        } else {
+            0.0
+        };
         let alike = |one: &Seen, two: &Seen, pictures: usize| {
             let apart = mean(&blocks, |block| differs(&one.points, &two.points, block));
             apart < (0.35 * strength + pictures as f32 * motion).min(0.75 * strength)
@@ -355,9 +361,8 @@ impl Jumps {
         }
         let stays = after.iter().take(3).enumerate().next_back();
         let stood = before.iter().skip(1).enumerate().next_back();
-        let [_, _, width, height] = area(&blocks);
         if blocks.len() >= LARGE
-            && (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32
+            && thick
             && later >= 2
             && stays.is_none_or(|(index, later)| alike(later, this, index + 1))
             && stood.is_none_or(|(index, earlier)| alike(earlier, last, index + 1))
@@ -575,6 +580,25 @@ mod tests {
             vec![([200, 80, 240, 200], bright)]
         });
         assert_eq!(fades, none);
+        // The dark side of a block that turns passes over a strip of the sky,
+        // and the bright front follows it.
+        let edges = [
+            (277, 298),
+            (281, 301),
+            (292, 310),
+            (297, 313),
+            (308, 321),
+            (316, 327),
+            (319, 330),
+        ];
+        let turns = film(40, 0, |picture| {
+            let at = picture.saturating_sub(12) as usize;
+            let (left, right) = edges[at.min(edges.len() - 1)];
+            let sky = ([0, 0, SIZE.0, SIZE.1], 193);
+            let front = ([190, 180, left - 190, 130], 104);
+            vec![sky, front, ([left, 180, right - left, 130], 47)]
+        });
+        assert_eq!(turns, none, "a block that turns");
         assert_eq!(film(40, 7, |_| Vec::new()), none, "a camera that moves");
     }
 

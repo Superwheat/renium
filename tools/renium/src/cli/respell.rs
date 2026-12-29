@@ -11,6 +11,7 @@ use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use super::queue::{StepKind, usual_kind};
+use crate::app::report::without_secrets;
 use crate::bytecode::{assign::is_assignment, edit_distance};
 use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
@@ -71,6 +72,7 @@ pub(crate) fn parse<T: DerefMut<Target = Command>>(
     commands_for: impl Fn(&[OsString]) -> T,
     arguments: Vec<OsString>,
 ) -> Result<(ArgMatches, Vec<OsString>)> {
+    let arguments = own_sourcemap(&commands_for, arguments);
     let root = commands_for(&arguments);
     let mut arguments = Line::new(&root, arguments).with_long_options(&root);
     drop(root);
@@ -94,6 +96,25 @@ pub(crate) fn parse<T: DerefMut<Target = Command>>(
             Some(again) => arguments = again,
             None => anyhow::bail!(line.refusal(&error)),
         }
+    }
+}
+
+/// `sourcemap` is Rojo's word, and `sm` where a line of it says nothing that
+/// only Rojo's takes.
+fn own_sourcemap<T: DerefMut<Target = Command>>(
+    commands_for: impl Fn(&[OsString]) -> T,
+    arguments: Vec<OsString>,
+) -> Vec<OsString> {
+    let Some(at) = arguments.iter().position(|word| word == "sourcemap") else {
+        return arguments;
+    };
+    let mut own = arguments.clone();
+    own[at] = "sm".into();
+    let matches = commands_for(&own).try_get_matches_from_mut(&own);
+    let is_own = matches.is_ok_and(|matches| matches.subcommand_name() == Some("sm"));
+    match is_own && !super::rojo::called_as_rojo() {
+        true => own,
+        false => arguments,
     }
 }
 
@@ -590,10 +611,14 @@ impl<'a> Line<'a> {
             }
             ErrorKind::MissingRequiredArgument => format!(
                 "Add {unknown} to `{names}{}`",
-                self.arguments[self.command_at + 1..]
-                    .iter()
-                    .map(|argument| format!(" {}", short(&argument.to_string_lossy())))
-                    .collect::<String>()
+                without_secrets(
+                    self.arguments[self.command_at + 1..]
+                        .iter()
+                        .map(|argument| argument.to_string_lossy().into_owned())
+                )
+                .iter()
+                .map(|argument| format!(" {}", short(argument)))
+                .collect::<String>()
             ),
             ErrorKind::ArgumentConflict if unknown == other || other.is_empty() => {
                 format!("{unknown} is given twice; give it once")
@@ -879,7 +904,6 @@ mod tests {
                 &["bs", "Lighting", "Brightness=3"],
                 &["bs", "Lighting", "--property", "Brightness=3"],
             ),
-            (&["build", "Game.rbxl"], &["build", "--output", "Game.rbxl"]),
             (
                 &[
                     "ba",
@@ -965,6 +989,10 @@ mod tests {
                 "`rbx oc games` has no --all; it takes [NAME]",
             ),
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
+            (
+                &["upload", "a.rbxl", "--cookie", "secret"],
+                "Add --asset-id ID to `rbx upload a.rbxl --cookie [redacted]`",
+            ),
             (&["sg", "a", "-o", "-c"], "exclude each other"),
             (
                 &["sc", "--frames-ms", "0,90", "--annotate", "Shop"],

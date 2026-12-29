@@ -217,7 +217,6 @@ mod tests {
             parent,
             studio,
             test_role: None,
-            parent_reused: false,
         };
         let all = [
             process(1, 0, false),

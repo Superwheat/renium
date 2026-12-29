@@ -1123,16 +1123,7 @@ fn open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
             let output = directory.join("place.rbxl");
             let warning = workflows::build_once(
                 loaded,
-                &workflows::BuildArgs {
-                    output: Some(output.clone()),
-                    project: Some(loaded.path.clone()),
-                    watch: false,
-                    sourcemap: false,
-                    plugin: false,
-                    target: None,
-                    wally: workflows::ToolPolicy::Auto,
-                    typescript: workflows::ToolPolicy::Auto,
-                },
+                &workflows::BuildArgs::of(loaded, &output),
                 &output,
                 false,
                 None,

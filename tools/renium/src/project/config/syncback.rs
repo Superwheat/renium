@@ -33,6 +33,7 @@ use crate::system::files::{
     atomic_write_file, discard_directory, path_extension_is, read_file_if_present,
     service_settings_path, sha256_hex,
 };
+use crate::system::listing::Listing;
 use crate::system::watch::FileWatcher;
 
 use super::adapter_format::{
@@ -49,17 +50,17 @@ use super::projection::{
 use super::projection_references::{canonicalize_projection_references, way_to};
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
-    Composed, Lookups, Studio, cannot_say, described_as_held, files_of, lookups,
+    Composed, Lookups, Studio, cannot_say, described_as_held, documents_alike, files_of, lookups,
     projected_parts_alike, studio_place,
 };
 use super::{
-    AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
-    FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
+    AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, DEFAULT_PROJECTS,
+    FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
     ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ReverseOwner,
     ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path, active_target_ordinals,
     cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
-    load_nested_project, load_project, parse_jsonc_value, path_slash, project_part,
-    project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
+    load_nested_project, load_project, maps_folder_projects, parse_jsonc_value, path_slash,
+    project_part, project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
     scripts_of_folder, target_is_within, targets_are_equal, with_project_target, with_target_parts,
     write_project_parts,
 };
@@ -126,7 +127,7 @@ fn create_adapter_stage(loaded: &LoadedProject, name: &str) -> Result<Projection
     if source_root.is_dir() {
         copy_directory_tree(&source_root, &copy.0)?;
     }
-    cache_script_naming(&copy.0, &loaded.project);
+    cache_script_naming(&copy.0, loaded);
     Ok(ProjectionStage::of_copy(copy, BTreeMap::new()))
 }
 
@@ -618,7 +619,7 @@ fn settle_owners(
 ) -> Result<Vec<ProjectTarget>> {
     let mut elsewhere = Vec::new();
     let named = |path: &Path| path_slash(path.strip_prefix(&loaded.root).unwrap_or(path));
-    let project = named(&loaded.path);
+    let project = named(&loaded.tree_file());
     let mut kept = Vec::with_capacity(owners.len());
     for owner in owners.drain(..) {
         let service = owner.target[0].as_str();
@@ -731,13 +732,40 @@ struct ReversePlan {
     unheld: Vec<Unheld>,
 }
 
+/// Whether two contents of the file at `path` say the same: those of a store
+/// also where the instance it is for has another name.
+fn files_alike(path: &Path, one: &[u8], other: &[u8]) -> Result<bool> {
+    if one == other || !path_extension_is(path, &["renium"]) {
+        return Ok(one == other);
+    }
+    let [one, mut other] = [one, other].map(decode_settings_bytecode);
+    let one = one?;
+    if let (Some(root), Ok(other)) = (one.instances.first(), &mut other)
+        && let Some(named) = other.instances.first_mut()
+    {
+        named.name.clone_from(&root.name);
+    }
+    Ok(documents_alike(one, other?))
+}
+
 impl ReversePlan {
+    /// Of two places that fill one file, the one that changed it counts.
     fn write(&mut self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
-        if self.writes.get(&path).is_some_and(|held| *held != bytes) {
-            bail!(
-                "Two places of the project fill {}; map it to one instance only",
-                path.display()
-            );
+        if let Some(held) = self.writes.get(&path).filter(|held| **held != bytes) {
+            let stands = read_file_if_present(&path)?;
+            let is_as_it_stands = |bytes: &[u8]| match &stands {
+                Some(stands) => files_alike(&path, stands, bytes),
+                None => Ok(false),
+            };
+            if is_as_it_stands(&bytes)? || files_alike(&path, held, &bytes)? {
+                return Ok(());
+            }
+            if !is_as_it_stands(held)? {
+                bail!(
+                    "Two places of the project fill {} and hold it differently; make them alike in Studio, or map it to one instance only",
+                    path.display()
+                );
+            }
         }
         self.writes.insert(path, bytes);
         Ok(())
@@ -750,8 +778,9 @@ impl ReversePlan {
             let removals = self.removals.into_iter().collect::<Vec<_>>();
             apply_file_mutations(&self.writes, &removals)?;
         }
-        for folder in self.folders {
-            remove_empty_folder(&folder)
+        // Two places of the project can name the same one.
+        for folder in self.folders.iter().filter(|folder| folder.is_dir()) {
+            remove_empty_folder(folder)
                 .with_context(|| format!("Failed to remove {}", folder.display()))?;
         }
         Ok(())
@@ -831,7 +860,11 @@ impl ProjectPlace {
         {
             return Ok(Found::default());
         }
-        Found::in_folder(&self.folder)
+        let mut found = Found::in_folder(&self.folder)?;
+        if maps_folder_projects(loaded)? {
+            found.leave_projects(&self.folder);
+        }
+        Ok(found)
     }
 
     /// The script files of those `found` there, without those the project
@@ -855,19 +888,30 @@ struct Found {
 
 impl Found {
     fn in_folder(folder: &Path) -> Result<Self> {
-        let mut found = Self::default();
-        if folder.is_dir() {
-            for entry in walkdir::WalkDir::new(folder).min_depth(1) {
-                let entry =
-                    entry.with_context(|| format!("Failed to scan {}", folder.display()))?;
-                if entry.file_type().is_dir() {
-                    found.folders.push(entry.into_path());
-                } else {
-                    found.files.push(entry.into_path());
-                }
-            }
+        let listing = Listing::anew(folder);
+        let folders = listing.folders_under(folder).iter();
+        Ok(Self {
+            files: listing.all_under(folder)?.to_vec(),
+            folders: folders.filter(|at| *at != folder).cloned().collect(),
+        })
+    }
+
+    /// Leaves out the folders below `folder` that are projects of their own,
+    /// with all in them.
+    fn leave_projects(&mut self, folder: &Path) {
+        let is_default = |file: &&PathBuf| {
+            (file.file_name()).is_some_and(|name| DEFAULT_PROJECTS.iter().any(|it| name == *it))
+        };
+        let projects = (self.files.iter().filter(is_default))
+            .filter_map(|file| file.parent())
+            .filter(|project| *project != folder)
+            .map(Path::to_path_buf)
+            .collect::<HashSet<_>>();
+        if !projects.is_empty() {
+            let is_own = |path: &PathBuf| !path.ancestors().any(|above| projects.contains(above));
+            self.files.retain(is_own);
+            self.folders.retain(is_own);
         }
-        Ok(found)
     }
 
     fn scripts(&self, naming: &ProjectScriptNaming) -> impl Iterator<Item = &PathBuf> {
@@ -1151,8 +1195,7 @@ fn tell_one_way_adapters(
     studio: &Studio<'_>,
     plan: &mut ReversePlan,
 ) -> Result<()> {
-    let one_way =
-        (loaded.project.adapters.iter()).filter(|it| it.direction == AdapterDirection::ToProject);
+    let one_way = (loaded.project.adapters.iter()).filter(|it| !loaded.takes_back(it));
     for adapter in one_way {
         let target = adapter.target.segments();
         let alike = match (made.held(&target), studio.services.held(&target)) {
@@ -1360,7 +1403,7 @@ fn plan_composed_services(
                 plan,
             )?;
         } else {
-            plan_reverse_owner(loaded, &part.place, &part.document, sources, plan)?;
+            plan_reverse_owner(loaded, &part.place, &part.document, None, sources, plan)?;
         }
     }
     Ok(project_parts)
@@ -1476,8 +1519,10 @@ fn syncback_nested_owner(
     })?;
     apply_reverse_filters(&filtered, &root_target, &mut output, Some(&baseline_output))?;
     let place = ProjectPlace::of_source(nested.root.join(&nested.project.source_root));
+    let studio = output.clone();
     restore_project_owned_fields(fields, &[], &place, &mut output)?;
-    plan_reverse_owner(&nested, &place, &output, sources, plan)?;
+    let sides = Some((studio, baseline_output));
+    plan_reverse_owner(&nested, &place, &output, sides, sources, plan)?;
     let mut overlay_provenance = HashMap::new();
     for owner in owners
         .iter()
@@ -1545,6 +1590,7 @@ fn syncback_nested_owner(
             owner_output.instances[0].parent_index = None;
         }
         let place = ProjectPlace::of_source(owner.source);
+        let studio = owner_output.clone();
         restore_project_owned_fields(fields, &owner.target, &place, &mut owner_output)?;
         if is_nested_project_path(&place.folder) {
             syncback_nested_owner(
@@ -1557,7 +1603,8 @@ fn syncback_nested_owner(
                 plan,
             )?;
         } else {
-            plan_reverse_owner(&nested, &place, &owner_output, sources, plan)?;
+            let sides = Some((studio, owner_baseline));
+            plan_reverse_owner(&nested, &place, &owner_output, sides, sources, plan)?;
         }
     }
     if nested
@@ -1767,7 +1814,7 @@ fn overlay_owner_provenance_at(
         .context("Overlay reverse owner no longer matches a project mount")?;
     let root = fresh_projection_stage(&env::temp_dir(), "renium-overlay-owner-")?;
     let result = (|| {
-        cache_script_naming(&root, &loaded.project);
+        cache_script_naming(&root, loaded);
         let mut staged_mount = mount.clone();
         staged_mount.target = staged_target.clone();
         let target = staged_target.segments();
@@ -2569,6 +2616,12 @@ fn restore_project_owned_fields(
                 .clone_from(&canonical_instance.class_name);
         }
         for property in &owner.properties {
+            // A file that gives the hour gives all of it, while one that gives
+            // a part of a CFrame leaves the rest to the store.
+            let class_name = output.instances[output_index].class_name.as_str();
+            let whole = crate::bytecode::property_derived_from(class_name, property)
+                .filter(|saved| *saved != "CFrame");
+            let property = &whole.map_or_else(|| property.clone(), str::to_string);
             if let Some(value) =
                 canonical_instance.and_then(|instance| instance.properties.get(property))
             {
@@ -2626,10 +2679,13 @@ fn restore_project_owned_fields(
     Ok(())
 }
 
+/// `sides` is what Studio holds there and what the files make, where a store
+/// that is not there yet is only wanted for a difference: a package gets none.
 fn plan_reverse_owner(
     loaded: &LoadedProject,
     place: &ProjectPlace,
     document: &SettingsBytecode,
+    sides: Option<(SettingsBytecode, SettingsBytecode)>,
     projected_sources: &HashMap<String, ReverseSource>,
     plan: &mut ReversePlan,
 ) -> Result<()> {
@@ -2648,7 +2704,10 @@ fn plan_reverse_owner(
         return plan.write(destination.clone(), source.text.as_bytes().to_vec());
     }
     let naming = project_script_naming(&loaded.project);
-    plan.write(place.store.clone(), encode_settings_bytecode(document)?)?;
+    let needs_none = |(studio, files)| !place.store.is_file() && documents_alike(studio, files);
+    if !sides.is_some_and(needs_none) {
+        plan.write(place.store.clone(), encode_settings_bytecode(document)?)?;
+    }
     for (path, source) in reverse_script_plan(destination, document, projected_sources, &naming)? {
         plan.write(path, source.into_bytes())?;
     }
@@ -2657,13 +2716,16 @@ fn plan_reverse_owner(
     plan.drop_folders(loaded, place, document, &found)
 }
 
+/// The bytes of the model file at `destination` that hold `document`: those it
+/// has where they say the same.
 pub(super) fn reverse_model_bytes(
     destination: &Path,
     document: &SettingsBytecode,
     sources: &HashMap<String, ReverseSource>,
 ) -> Result<Vec<u8>> {
     let mut model = document.clone();
-    restore_reverse_model_topology(destination, &mut model)?;
+    let there = crate::rbx::model::read_settings_model_document(destination)?;
+    restore_model_roots(&there, &mut model)?;
     for instance in &mut model.instances {
         if let Some(source) = sources.get(&instance.settings_id) {
             instance
@@ -2673,67 +2735,55 @@ pub(super) fn reverse_model_bytes(
     }
     validate_settings_model_internal_references(&model, &destination.to_string_lossy())?;
     let binary = path_extension_is(destination, &["rbxm"]);
-    crate::rbx::model::encode_settings_model(&model, binary)
+    let bytes = crate::rbx::model::encode_settings_model(&model, binary)?;
+    let held = crate::rbx::model::decode_settings_model(&bytes, binary)?;
+    match documents_alike(there, held) {
+        true => fs::read(destination)
+            .with_context(|| format!("Failed to read {}", destination.display())),
+        false => Ok(bytes),
+    }
 }
 
-fn restore_reverse_model_topology(destination: &Path, model: &mut SettingsBytecode) -> Result<()> {
-    let canonical = crate::rbx::model::read_settings_model_document(destination)?;
-    let canonical_roots = canonical
-        .instances
-        .iter()
-        .filter(|instance| instance.parent_index.is_none())
-        .collect::<Vec<_>>();
-    if canonical_roots.len() == 1 {
-        let canonical_root = canonical_roots[0];
-        let root = model
-            .instances
-            .iter_mut()
-            .find(|instance| instance.settings_id == canonical_root.settings_id)
-            .context("Projected model no longer contains its canonical root")?;
-        if root.parent_index.is_some() {
-            bail!("Projected model root moved beneath another instance");
+/// Gives a staged model the roots its file has: the project names a single
+/// one, and holds several in a folder.
+fn restore_model_roots(there: &SettingsBytecode, model: &mut SettingsBytecode) -> Result<()> {
+    // The ways to the instances change with the roots, their ids do not.
+    let ids = (model.instances.iter())
+        .map(|instance| instance.settings_id.clone())
+        .collect::<HashSet<_>>();
+    for instance in &mut model.instances {
+        for record in [&mut instance.properties, &mut instance.attributes] {
+            visit_reference_objects_mut(record, |reference| {
+                let id = reference.get("settingsId").and_then(Value::as_str);
+                if id.is_some_and(|id| ids.contains(id)) {
+                    reference.remove("pathSegments");
+                    reference.remove("pathOrdinals");
+                }
+            });
         }
-        root.name.clone_from(&canonical_root.name);
+    }
+    let is_root = |instance: &&SettingsBytecodeInstance| instance.parent_index.is_none();
+    let roots = there.instances.iter().filter(is_root).collect::<Vec<_>>();
+    let top = (model.instances.iter())
+        .position(|instance| instance.parent_index.is_none())
+        .context("The model has no instance")?;
+    if let [root] = roots[..] {
+        model.instances[top].name.clone_from(&root.name);
         return Ok(());
     }
-    if canonical_roots.len() < 2 {
-        bail!("Canonical model has no root instances");
+    let in_top = |instance: &&SettingsBytecodeInstance| instance.parent_index == Some(top);
+    let left = model.instances.iter().filter(in_top).count();
+    if left < 2 {
+        bail!(
+            "The model file held {} instances side by side and would hold {left}, which the project then takes for the folder itself",
+            roots.len()
+        );
     }
-    let wrapper = model
-        .instances
-        .iter()
-        .position(|instance| instance.parent_index.is_none())
-        .context("Projected multi-root model has no synthetic root")?;
-    let canonical_ids = canonical_roots
-        .iter()
-        .map(|instance| instance.settings_id.as_str())
-        .collect::<HashSet<_>>();
-    for canonical_root in &canonical_roots {
-        let index = model
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == canonical_root.settings_id)
-            .with_context(|| {
-                format!(
-                    "Projected multi-root model no longer contains root {}",
-                    canonical_root.name
-                )
-            })?;
-        if model.instances[index].parent_index != Some(wrapper) {
-            bail!(
-                "Projected multi-root model root '{}' moved outside its synthetic container",
-                canonical_root.name
-            );
-        }
-    }
-    if canonical_ids.contains(model.instances[wrapper].settings_id.as_str()) {
-        bail!("Projected multi-root model is missing its synthetic container");
-    }
-    model.instances.remove(wrapper);
+    model.instances.remove(top);
     for instance in &mut model.instances {
         instance.parent_index = match instance.parent_index {
-            Some(parent) if parent == wrapper => None,
-            Some(parent) if parent > wrapper => Some(parent - 1),
+            Some(parent) if parent == top => None,
+            Some(parent) if parent > top => Some(parent - 1),
             parent => parent,
         };
     }
@@ -3340,7 +3390,7 @@ pub(super) fn watch_adapters(loaded: &LoadedProject, interval_ms: u64) -> Result
 }
 
 fn adapter_watch_inputs(loaded: &LoadedProject) -> Result<BTreeSet<PathBuf>> {
-    let mut inputs = BTreeSet::from([loaded.path.clone()]);
+    let mut inputs = loaded.own_files();
     for adapter in &loaded.project.adapters {
         if adapter.direction == AdapterDirection::FromProject {
             continue;

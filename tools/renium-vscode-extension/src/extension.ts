@@ -10,10 +10,10 @@ import {
 } from "./automationClient";
 import {
   ensureReniumAgentInstructions,
-  isReniumProjectRoot,
 } from "./agentInstructions";
 import {
   bundledReniumCliPath,
+  findExecutableOnPath,
   reniumBinaryName,
 } from "./cliResolution";
 import {
@@ -73,6 +73,7 @@ import {
   normalizeServices,
   chooseProjectFolder,
   editorProjectFolder,
+  goesByRojoProject,
   isProjectFolder,
   pickWorkspaceRoot,
   recordValue,
@@ -119,6 +120,7 @@ const RENIUM_ACTIVE_EXPERIENCE_PLACES_STATE_KEY = "renium.activeExperiencePlaces
 const RENIUM_PLACE_PROJECT_FILES = [
   "renium.project.jsonc",
   "renium.project.json",
+  "default.project.json",
   "sourcemap.json",
   "renium-link.json",
   "wally.toml",
@@ -129,6 +131,7 @@ const RENIUM_PLACE_PROJECT_FILES = [
 const RENIUM_SINGLE_PLACE_FILES = [
   "renium.project.jsonc",
   "renium.project.json",
+  "default.project.json",
   "sourcemap.json",
   "renium-link.json",
   ".renium",
@@ -556,7 +559,7 @@ class RobloxSyncController {
   ): Promise<void> {
     if (
       !vscode.extensions.getExtension("JohnnyMorganz.luau-lsp") ||
-      !isReniumProjectRoot(cfg.experienceRoot)
+      !isProjectFolder(cfg.experienceRoot)
     ) {
       return;
     }
@@ -598,6 +601,15 @@ class RobloxSyncController {
       generator.global?.trim()
     ) {
       this.output.appendLine("[renium] keeping custom Luau sourcemap generation settings");
+      return;
+    }
+    // These three together are what this function leaves behind, perhaps on a machine without `rojo`.
+    const isKeptHere =
+      autogenerate.workspace === false &&
+      inspectSetting<boolean>(luau, "enabled").workspace === true &&
+      inspectSetting<boolean>(luau, "includeNonScripts").workspace === true;
+    if (goesByRojoProject(projectRoot) && !isKeptHere && findExecutableOnPath("rojo")) {
+      this.output.appendLine("[renium] leaving the Luau sourcemap to `rojo sourcemap`, as the team has it");
       return;
     }
     try {
@@ -895,7 +907,7 @@ class RobloxSyncController {
       return false;
     }
     const choice = await vscode.window.showInformationMessage(
-      `Renium: ${projectRoot} has no Renium project. Initialize one here? This writes renium.project.jsonc and the agent guides.`,
+      `Renium: ${projectRoot} has no Renium project. Initialize one here? This writes renium.project.jsonc, and guides for coding agents where one is installed.`,
       "Initialize",
       "Not now",
     );
@@ -2120,7 +2132,7 @@ class RobloxSyncController {
       "build",
       "--project",
       manifest,
-      "--sourcemap",
+      ...(goesByRojoProject(cfg.projectRoot) ? [] : ["--sourcemap"]),
     ]);
   }
 

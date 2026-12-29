@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -287,14 +287,48 @@ pub(crate) fn wine_stands(pid: u32) -> Option<String> {
     })
 }
 
+/// The Windows Renium of this version: beside the program `own`, or in the
+/// installation at `installed`, since Rokit and Aftman take the Linux program
+/// alone out of the package.
+fn packaged_program(own: &Path, installed: Option<&Path>) -> Result<PathBuf> {
+    use crate::app::build::VERSION;
+    use crate::project::workflows::agent_instruction_version;
+
+    let beside = own.with_file_name(PROGRAM);
+    if beside.is_file() {
+        return Ok(beside);
+    }
+    let is_this_version = |root: &&Path| {
+        fs::read_to_string(root.join("renium-agents.md"))
+            .is_ok_and(|notes| agent_instruction_version(&notes) == Some(VERSION))
+    };
+    if let Some(program) = installed
+        .filter(is_this_version)
+        .map(|root| root.join(PROGRAM))
+        .filter(|program| program.is_file())
+    {
+        return Ok(program);
+    }
+    let missing = beside.display();
+    match crate::app::update::tool_manager() {
+        Some((manager, _)) => bail!(
+            "{missing} is missing, as {manager} installs the Linux program alone: also install Renium {VERSION} with the install.sh of its release"
+        ),
+        None => bail!("{missing} is missing; run `rbx upd apply`"),
+    }
+}
+
 /// Puts the Windows Renium of this version where Wine starts it from.
 fn place_program(folder: &Path) -> Result<()> {
     // Two windows of a test can ask for it at the same moment.
     static PLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = PLACING.lock();
-    let own = crate::system::files::resolved_current_executable()?.with_file_name(PROGRAM);
-    let packaged = fs::metadata(&own)
-        .with_context(|| format!("{} is missing; run `rbx upd apply`", own.display()))?;
+    let own = packaged_program(
+        &crate::system::files::resolved_current_executable()?,
+        crate::app::update::installer_core_root().as_deref(),
+    )?;
+    let packaged =
+        fs::metadata(&own).with_context(|| format!("{} cannot be read", own.display()))?;
     let placed = folder.join(PROGRAM);
     let stamp = |file: &fs::Metadata| Some((file.len(), file.modified().ok()?));
     let is_placed = || fs::metadata(&placed).is_ok_and(|file| stamp(&file) == stamp(&packaged));
@@ -1148,4 +1182,34 @@ impl FilmHook {
 controls! {
     FpsControl, "fps", "fps.step", fps;
     AudioControl, "audio", "audio.step", audio;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lone_linux_program_takes_the_windows_one_of_an_installation_of_its_version() {
+        let root = crate::tests::support::temp_dir("packaged-program");
+        let (alone, installed) = (root.join("tools"), root.join("installed"));
+        for folder in [&alone, &installed] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(installed.join(PROGRAM), "").unwrap();
+        let own = alone.join("renium");
+        let notes = |version: &str| {
+            let text = format!("<!-- renium-version: {version} -->\n");
+            fs::write(installed.join("renium-agents.md"), text).unwrap();
+        };
+        notes("0.0.1");
+        let refused = packaged_program(&own, Some(&installed)).unwrap_err();
+        assert!(refused.to_string().contains("renium.exe is missing"));
+        notes(crate::app::build::VERSION);
+        let found = packaged_program(&own, Some(&installed)).unwrap();
+        assert_eq!(found, installed.join(PROGRAM));
+        fs::write(alone.join(PROGRAM), "").unwrap();
+        let found = packaged_program(&own, Some(&installed)).unwrap();
+        assert_eq!(found, alone.join(PROGRAM));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
