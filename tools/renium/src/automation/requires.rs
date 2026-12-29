@@ -1643,6 +1643,12 @@ pub(crate) fn note_astray(result: &mut Value, astray: Vec<(&'static str, Vec<Str
     }
 }
 
+/// `astray` of a push that names no scripts, which leaves the kept checks.
+pub(crate) fn astray_checks(project: &Path) -> Vec<(&'static str, Vec<String>)> {
+    let loaded = config::try_load_project(None, Some(project)).ok().flatten();
+    loaded.map_or_else(Vec::new, |loaded| astray(&loaded, &[]))
+}
+
 /// `astray` of script files as they are.
 pub(crate) fn astray_files(files: &[PathBuf]) -> Vec<(&'static str, Vec<String>)> {
     let read = files.par_iter().filter_map(|file| {
