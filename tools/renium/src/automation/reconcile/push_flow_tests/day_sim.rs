@@ -3812,6 +3812,59 @@ fn what_studio_moved_into_a_folder_the_files_removed_stays_until_it_is_decided()
     Ok(())
 }
 
+#[test]
+fn a_reference_stays_where_its_target_has_another_name_in_a_service_that_is_not_sent() -> Result<()>
+{
+    let named = "ps instances/ServerStorage.renium src/ServerStorage";
+    for (command, by_id, swapped) in ["ps -s ServerStorage", named]
+        .into_iter()
+        .flat_map(|command| [false, true].map(|by_id| (command, by_id)))
+        .flat_map(|(command, by_id)| [false, true].map(|swapped| (command, by_id, swapped)))
+    {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "Folder", "root"),
+                ("kit", "Kit", "Folder", "tool"),
+                ("shelf", "Shelf", "Folder", "root"),
+                ("other", "Kit", "Folder", "shelf"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("kit".into());
+        day.run("pl")?;
+        let rename = |path: &str, name: &str| {
+            day.edit_row(json!({
+                "op": "rename", "service": "ReplicatedStorage", "path": path, "name": name,
+            }))
+        };
+        let name = if swapped { "Shelf" } else { "Named" };
+        if swapped {
+            rename("shelf", "Bench")?;
+        }
+        rename("tool", name)?;
+        let file = day.root.join(&day.scopes["ServerStorage"][0]);
+        let mut store = SettingsBytecode::read_file(&file)?;
+        let early = store.instances.iter_mut().find(|row| row.name == "Early");
+        let value = early.unwrap().properties.get_mut("Value").unwrap();
+        value["pathSegments"][1] = json!(name);
+        value.as_object_mut().unwrap().remove("debugId");
+        if by_id {
+            value["settingsId"] = json!("kit");
+        }
+        fs::write(&file, encode_settings_bytecode(&store)?)?;
+        for command in [command, "ps"] {
+            let answer = day.run(command)?;
+            let value = day.studio.borrow().nodes["early"].value.clone();
+            let what = format!("{command}, {by_id}, {swapped}: {answer}");
+            assert_eq!(value.as_deref(), Some("kit"), "{what}");
+        }
+        assert_eq!(day.studio.borrow().nodes["tool"].name, name);
+    }
+    Ok(())
+}
+
 /// As Git has it that goes back to where a script was new, without a sync yet.
 #[test]
 fn an_older_script_that_studio_renamed_since_stays_in_the_files() -> Result<()> {
@@ -5419,7 +5472,10 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 3] = [8700002282, 8700003634, 8700004153];
+    const FAILED: [u64; 9] = [
+        8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153,
+        8900000282, 8900000914,
+    ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
     });
