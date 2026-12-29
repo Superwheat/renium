@@ -113,6 +113,21 @@ fn builtin_profiles() -> Vec<BuiltinProfile> {
     ]
 }
 
+/// How many times slower one player of a test works with this profile, or with
+/// a number of the caller's own as in `4x`. This computer counts as the fastest.
+pub(crate) fn times_slower(name: &str) -> Result<f64> {
+    let normalized = name.trim().to_ascii_lowercase();
+    if let Ok(times) = normalized.trim_end_matches('x').parse() {
+        return Ok(times);
+    }
+    let profile = (builtin_profiles().into_iter())
+        .find(|profile| profile.name == normalized)
+        .with_context(|| {
+            format!("For one player give a device of `rbx pf ls` or how many times slower, as in 4x, not '{name}'")
+        })?;
+    Ok((10.0 / profile.reference_single).round() / 10.0)
+}
+
 fn builtin(
     name: &'static str,
     label: &'static str,
@@ -1005,7 +1020,7 @@ impl Manager {
     }
 }
 
-const WINDOWS_ONLY: &str = "Performance profiles limit Studio on Windows only. To play at about 20 frames a second here: `rbx lc \"game:GetService('RunService').Heartbeat:Connect(function() local t = os.clock() while os.clock() - t < 0.05 do end end)\"`; `rbx gfx 1` shows the look of a weak graphics card";
+const WINDOWS_ONLY: &str = "Performance profiles limit all of Studio on Windows only. One player of a test works slower on every system: `rbx play -s -p 1 --mode play`, then `rbx pf use galaxy-a14 -p 1`; `rbx gfx 1` shows the look of a weak graphics card";
 const LIMITS: &str = "A profile limits the CPU, cores and memory of Studio's processes, not the GPU, memory speed, storage or screen: judge the GPU by gpuMs of `rbx perf -p 1 --seconds 5` at the level `rbx gfx` sets";
 
 fn phase_name(phase: TransitionPhase) -> &'static str {
@@ -1181,7 +1196,20 @@ pub(super) struct CommitInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_saved_name;
+    use super::{normalize_saved_name, times_slower};
+
+    #[test]
+    fn a_player_is_as_slow_as_its_device_or_a_number() {
+        for (name, times) in [
+            ("Galaxy-A14", 8.3),
+            ("iphone-16", 1.0),
+            ("4x", 4.0),
+            ("2.5", 2.5),
+        ] {
+            assert_eq!(times_slower(name).unwrap(), times, "{name}");
+        }
+        assert!(times_slower("nokia").is_err());
+    }
 
     #[test]
     fn validates_saved_profile_names() {

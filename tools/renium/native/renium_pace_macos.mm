@@ -8,10 +8,8 @@
 #include <condition_variable>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
-#include <mach-o/nlist.h>
 #include <mach/clock.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -26,6 +24,7 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "renium_imports_macos.h"
 #include "renium_pace_process.h"
 
 extern "C" int __ulock_wait(std::uint32_t operation, void* address, std::uint64_t value, std::uint32_t micros);
@@ -363,47 +362,6 @@ std::vector<Hook> Hooks() {
     };
 }
 
-// Visits every slot of Studio's own image through which it calls another one.
-template <typename Visit>
-void EachImport(const mach_header_64* header, std::intptr_t slide, Visit visit) {
-    std::uintptr_t linkedit = 0;
-    const symtab_command* symbols = nullptr;
-    const dysymtab_command* indirect = nullptr;
-    std::vector<const section_64*> sections;
-    const auto* command = reinterpret_cast<const load_command*>(header + 1);
-    for (std::uint32_t at = 0; at < header->ncmds; ++at) {
-        if (command->cmd == LC_SEGMENT_64) {
-            const auto* segment = reinterpret_cast<const segment_command_64*>(command);
-            if (!std::strcmp(segment->segname, SEG_LINKEDIT)) linkedit = segment->vmaddr + slide - segment->fileoff;
-            const auto* section = reinterpret_cast<const section_64*>(segment + 1);
-            for (std::uint32_t index = 0; index < segment->nsects; ++index) {
-                const auto type = section[index].flags & SECTION_TYPE;
-                if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) sections.push_back(section + index);
-            }
-        }
-        else if (command->cmd == LC_SYMTAB) symbols = reinterpret_cast<const symtab_command*>(command);
-        else if (command->cmd == LC_DYSYMTAB) indirect = reinterpret_cast<const dysymtab_command*>(command);
-        command = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(command) + command->cmdsize);
-    }
-    if (!linkedit || !symbols || !indirect) return;
-    const auto* names = reinterpret_cast<const char*>(linkedit + symbols->stroff);
-    const auto* symbol = reinterpret_cast<const nlist_64*>(linkedit + symbols->symoff);
-    const auto* table = reinterpret_cast<const std::uint32_t*>(linkedit + indirect->indirectsymoff);
-    for (const auto* section : sections)
-        for (std::size_t at = 0; at < section->size / sizeof(void*); ++at) {
-            const auto index = table[section->reserved1 + at];
-            if (index & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
-            visit(reinterpret_cast<void**>(section->addr + slide) + at, names + symbol[index].n_un.n_strx);
-        }
-}
-
-bool Swap(void** slot, void* value) {
-    const auto page = reinterpret_cast<vm_address_t>(slot) & ~(vm_page_size - 1);
-    if (vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return false;
-    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
-    return true;
-}
-
 Shared* OpenShared(const std::string& test) {
     char folder[1024];
     if (!confstr(_CS_DARWIN_USER_TEMP_DIR, folder, sizeof(folder))) return nullptr;
@@ -421,16 +379,10 @@ struct Import {
 
 // The slots of Studio through which it reads its clock and waits. Null: they are all there.
 const char* FindImports(std::vector<Import>& found) {
-    std::intptr_t slide = 0;
-    for (std::uint32_t at = 0; at < _dyld_image_count(); ++at)
-        if (const auto* image = _dyld_get_image_header(at); image && image->filetype == MH_EXECUTE) {
-            studio = reinterpret_cast<const mach_header_64*>(image);
-            slide = _dyld_get_image_vmaddr_slide(at);
-            break;
-        }
+    studio = renium_imports::Studio().header;
     if (!studio) return "Studio has no main image";
     const auto hooks = Hooks();
-    EachImport(studio, slide, [&](void** slot, const char* name) {
+    renium_imports::Each([&](void** slot, const char* name) {
         for (const auto& hook : hooks)
             if (!std::strcmp(name, hook.name)) found.push_back({slot, hook});
     });
@@ -462,7 +414,7 @@ const char* ReniumPace(const std::string& test) {
     for (const auto& [slot, hook] : found) *hook.original = *slot;
     joined = shared->skipped;
     for (const auto& [slot, hook] : found)
-        if (!Swap(slot, hook.replacement)) return "Studio's imports cannot be changed";
+        if (!renium_imports::Swap(slot, hook.replacement)) return "Studio's imports cannot be changed";
     HurryPictures();
     shared->processes.fetch_add(1);
     ListenToOthers();

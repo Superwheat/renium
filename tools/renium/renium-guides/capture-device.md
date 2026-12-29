@@ -176,7 +176,7 @@ rbx dev off
 - When the game reads the input type as it starts, begin with `play -s --device NAME` (one player). In a test with several clients the device comes a few seconds after they join.
 - With several clients it changes all of them, `-p N` one.
 - `--orientation portrait` works only where `StarterGui.ScreenOrientation` allows it. `--resolution 1280x720` sets a size of your own.
-- `--device` does not make Studio slower: see `rbx pf` in [performance-profiler](performance-profiler.md).
+- `--device` does not make Studio slower: see `rbx pf use NAME -p 1` in [performance-profiler](performance-profiler.md).
 - For a preroll ad use Show Preroll Ad in Studio's Player Emulator (`rbx dev status --details` tells its state) and join again. That the game loaded does not prove that the ad played.
 
 ## Render quality: `rbx gfx`

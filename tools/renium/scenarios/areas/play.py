@@ -1767,7 +1767,7 @@ def network_simulation_settings(ctx: Context):
     ctx.open_studio()
     try:
         presets = ctx.rbx("net", "presets", timeout=60)
-        ctx.expect(len(presets.get("presets") or []) == 4 and presets.get("units"), f"net presets: {presets.json}")
+        ctx.expect(len(presets.get("presets") or []) == 6 and presets.get("units"), f"net presets: {presets.json}")
         shown = ctx.rbx("net", "show", timeout=60)
         ctx.expect(shown.get("active") is False and shown.get("preset") is None and shown.pointer("/settings/inDelay") == 0, f"net show: {shown.json}")
         changed = ctx.rbx("net", "set", "--in-delay", "120", timeout=60)
@@ -1793,6 +1793,9 @@ def network_validation(ctx: Context):
         (("set", "--out-loss", "0.6"), "between 0 and 0.5"),
         (("set", "--in-delay", "1001"), "between 0 and 1000"),
         (("restore",), "Restore requires --player"),
+        (("set", "--in-rate", "0.01"), "megabits"),
+        (("set", "--preset", "slow"), "-p 1"),
+        (("watch",), "add -p 1"),
         (("set", "--player", "0", "--in-delay", "5"), "positive index"),
         (("presets", "--player", "1"), "offline"),
     ]
@@ -1814,6 +1817,11 @@ def network_per_client(ctx: Context):
         other = ctx.rbx("net", "show", "--player", "2", timeout=60)
         ctx.expect(other.get("active") is False, f"p2 untouched: {other.json}")
         ctx.expect_in("Use --player to change network simulation during Play", ctx.rbx("net", "set", "--preset", "poor", ok=False, timeout=60).error, "net set without --player")
+        slow = ctx.rbx("net", "set", "--player", "1", "--preset", "slow", timeout=60)
+        ctx.expect(ctx.rbx("net", "show", "--player", "1", timeout=60).get("preset") == "slow", f"p1 slow: {slow.json}")
+        weak = ctx.rbx("pf", "use", "4x", "--player", "1", timeout=60)
+        ctx.expect(weak.get("timesSlower") == 4 and ctx.rbx("pf", "show", "--player", "2", timeout=60).get("timesSlower") == 1, f"p1 weak: {weak.json}")
+        ctx.expect(ctx.rbx("net", "watch", "--player", "1", timeout=60).get("received"), "what p1 received")
         restored = ctx.rbx("net", "restore", "--player", "1", timeout=60)
         ctx.expect(restored.ok and ctx.rbx("net", "show", "--player", "1", timeout=60).get("active") is False, f"p1 restored: {restored.json}")
     finally:

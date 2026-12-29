@@ -378,7 +378,7 @@ pub(super) fn compare_variants(path: &Path, names: &[&str], budget: f64) -> Resu
             "The recording was full before the end: {count} rounds are in it"
         ));
     }
-    for key in ["viewport", "errors", "others"] {
+    for key in ["viewport", "errors", "others", "slowed"] {
         if measured[key].is_string() {
             result[key] = measured[key].clone();
         }
@@ -401,7 +401,7 @@ pub(super) fn overview(paths: &[PathBuf], question: Question) -> Result<Value> {
             ..question
         };
         let mut line = study::overview(&bytes, &question)?;
-        for key in ["held", "others", "errors"] {
+        for key in ["held", "others", "errors", "slowed"] {
             if let Some(told) = measured[key].as_str() {
                 let count = told.split(": ").next().unwrap_or(told);
                 line += &format!("; {key}: {count}");

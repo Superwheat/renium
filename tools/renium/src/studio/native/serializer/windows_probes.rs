@@ -94,6 +94,7 @@ fn check_locators(
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::Recording => return film::probe(loaded, from_file),
         NativeOperation::Pace => return pace::probe(studio),
+        NativeOperation::WeakPlayer => return Ok(weak::contract()),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),

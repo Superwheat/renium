@@ -39,6 +39,8 @@ pub(crate) use texture_memory::with_texture_memory;
 mod types;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use types::*;
+mod weak_player;
+pub(crate) use weak_player::Weaken;
 #[cfg(windows)]
 mod windows;
 

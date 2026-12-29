@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Args)]
 pub(crate) struct NetworkArgs {
-    #[arg(default_value = "show", value_parser = ["show", "set", "reset", "restore", "presets"])]
+    #[arg(default_value = "show", value_parser = ["show", "watch", "set", "reset", "restore", "presets"])]
     pub(crate) action: String,
     #[arg(
         short,
@@ -39,16 +39,37 @@ pub(crate) enum Preset {
     Mid,
     High,
     Poor,
+    Mobile,
+    Slow,
 }
 
 impl Preset {
+    const NAMED: [Self; 6] = [
+        Self::Normal,
+        Self::Mid,
+        Self::High,
+        Self::Poor,
+        Self::Mobile,
+        Self::Slow,
+    ];
+
+    /// Megabits a second to and from a player, where they are few.
+    pub(super) fn rates(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Mobile => Some((5.0, 1.5)),
+            Self::Slow => Some((1.0, 0.4)),
+            _ => None,
+        }
+    }
+
     pub(super) fn values(self) -> NetworkValues {
         let (delay, jitter, loss) = match self {
             Self::Off => (0.0, 0.0, 0.0),
             Self::Normal => (15.0, 2.0, 0.0),
             Self::Mid => (50.0, 10.0, 0.05),
             Self::High => (100.0, 15.0, 0.1),
-            Self::Poor => (100.0, 30.0, 0.5),
+            Self::Poor | Self::Slow => (100.0, 30.0, 0.5),
+            Self::Mobile => (40.0, 15.0, 0.1),
         };
         NetworkValues {
             in_delay: Some(delay),
@@ -57,6 +78,9 @@ impl Preset {
             out_jitter: Some(jitter),
             in_loss: Some(loss),
             out_loss: Some(loss),
+            in_rate: Some(self.rates().map_or(0.0, |(rate, _)| rate)),
+            out_rate: Some(self.rates().map_or(0.0, |(_, rate)| rate)),
+            slower: None,
         }
     }
 
@@ -67,6 +91,8 @@ impl Preset {
             Self::Mid => "mid",
             Self::High => "high",
             Self::Poor => "poor",
+            Self::Mobile => "mobile",
+            Self::Slow => "slow",
         }
     }
 }
@@ -78,22 +104,32 @@ fn show_summary(result: &Value) -> Value {
             .and_then(Value::as_f64)
             .is_none_or(|value| (value - expected).abs() > 0.0001)
     };
-    let active = settings
-        .as_object()
-        .is_some_and(|values| values.values().any(|value| differs(Some(value), 0.0)));
-    let preset = [Preset::Normal, Preset::Mid, Preset::High, Preset::Poor]
-        .into_iter()
-        .find(|preset| {
-            serde_json::to_value(preset.values())
-                .ok()
-                .and_then(|values| values.as_object().cloned())
-                .is_some_and(|values| {
-                    values.iter().all(|(key, expected)| {
-                        !differs(settings.get(key), expected.as_f64().unwrap_or(f64::NAN))
-                    })
+    let line = |name: &str| settings[name].as_f64().map_or(json!(0), Value::from);
+    let settings = {
+        let mut whole = settings.clone();
+        for name in ["inRate", "outRate"] {
+            whole[name] = line(name);
+        }
+        whole
+    };
+    let active = settings.as_object().is_some_and(|values| {
+        (values.iter()).any(|(name, value)| name != "slower" && differs(Some(value), 0.0))
+    });
+    let preset = Preset::NAMED.into_iter().find(|preset| {
+        serde_json::to_value(preset.values())
+            .ok()
+            .and_then(|values| values.as_object().cloned())
+            .is_some_and(|values| {
+                values.iter().all(|(key, expected)| {
+                    !differs(settings.get(key), expected.as_f64().unwrap_or(f64::NAN))
                 })
-        });
-    json!({"settings": settings, "active": active, "preset": preset})
+            })
+    });
+    let mut summary = json!({"settings": result["settings"], "active": active, "preset": preset});
+    if result["line"].is_object() {
+        summary["line"] = result["line"].clone();
+    }
+    summary
 }
 
 #[derive(Args, Default, Deserialize, Serialize)]
@@ -120,6 +156,34 @@ pub(super) struct NetworkValues {
     #[arg(long, help = "Client-to-server packet loss, 0–0.5 percent")]
     #[serde(skip_serializing_if = "Option::is_none")]
     out_loss: Option<f64>,
+    #[arg(
+        long,
+        help = "What the line to the client carries, in megabits a second; 0 for as much as there is"
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_rate: Option<f64>,
+    #[arg(
+        long,
+        help = "What the line from the client carries, in megabits a second"
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    out_rate: Option<f64>,
+    /// How many times slower the client works, which `rbx pf` sets.
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slower: Option<f64>,
+}
+
+impl NetworkValues {
+    /// The part that Studio simulates itself.
+    pub(super) fn lag(self) -> Self {
+        Self {
+            in_rate: None,
+            out_rate: None,
+            slower: None,
+            ..self
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -134,8 +198,14 @@ struct NetworkRequest {
 
 impl NetworkRequest {
     fn validate(&self) -> Result<()> {
-        if !matches!(self.action.as_str(), "show" | "set" | "reset" | "restore") {
-            bail!("Network action must be show, set, reset or restore");
+        if !matches!(
+            self.action.as_str(),
+            "show" | "watch" | "set" | "reset" | "restore"
+        ) {
+            bail!("Network action must be show, watch, set, reset or restore");
+        }
+        if self.action == "watch" && self.player.is_none() {
+            bail!("net watch tells what one player got: add -p 1");
         }
         if self.preset.is_some() && self.action != "set" {
             bail!("Only net set accepts --preset");
@@ -148,6 +218,8 @@ impl NetworkRequest {
             ("out-jitter", self.values.out_jitter, 1000.0),
             ("in-loss", self.values.in_loss, 0.5),
             ("out-loss", self.values.out_loss, 0.5),
+            ("in-rate", self.values.in_rate, MOST_RATE),
+            ("out-rate", self.values.out_rate, MOST_RATE),
         ] {
             if let Some(value) = value {
                 if !value.is_finite() || !(0.0..=max).contains(&value) {
@@ -155,6 +227,20 @@ impl NetworkRequest {
                 }
                 count += 1;
             }
+        }
+        for (name, rate) in [
+            ("in-rate", self.values.in_rate),
+            ("out-rate", self.values.out_rate),
+        ] {
+            if rate.is_some_and(|rate| rate > 0.0 && rate < LEAST_RATE) {
+                bail!("{name} is in megabits a second, at least {LEAST_RATE}; 0 lifts the limit");
+            }
+        }
+        if let Some(slower) = self.values.slower {
+            if !(1.0..=MOST_SLOWER).contains(&slower) {
+                bail!("A player works 1 to {MOST_SLOWER} times slower");
+            }
+            count += 1;
         }
         if (self.action == "set") != (count > 0 || self.preset.is_some()) {
             bail!("Only net set accepts values; set needs at least one value");
@@ -181,6 +267,8 @@ impl NetworkRequest {
             self.values.out_jitter = self.values.out_jitter.or(base.out_jitter);
             self.values.in_loss = self.values.in_loss.or(base.in_loss);
             self.values.out_loss = self.values.out_loss.or(base.out_loss);
+            self.values.in_rate = self.values.in_rate.or(base.in_rate);
+            self.values.out_rate = self.values.out_rate.or(base.out_rate);
         }
     }
 }
@@ -201,10 +289,9 @@ pub(crate) fn command(args: NetworkArgs) -> Result<()> {
         {
             bail!("net presets lists templates offline and accepts no settings or player");
         }
-        let presets = [Preset::Normal, Preset::Mid, Preset::High, Preset::Poor]
-            .map(|preset| json!({"name":preset,"settings":preset.values()}));
+        let presets = Preset::NAMED.map(|preset| json!({"name":preset,"settings":preset.values()}));
         return print_json_output(
-            &json!({"presets":presets,"units":{"delay":"ms per direction","jitter":"ms per direction","loss":"percent"}}),
+            &json!({"presets":presets,"units":{"delay":"ms per direction","jitter":"ms per direction","loss":"percent","rate":"megabits a second"}}),
             false,
         );
     }
@@ -217,10 +304,134 @@ pub(crate) fn command(args: NetworkArgs) -> Result<()> {
         false,
         Some(&args.bridge),
     )?;
+    if result["rows"].is_array() {
+        return print_json_output(&received(&result), false);
+    }
     if show {
         return print_json_output(&show_summary(&result), false);
     }
     print_json_output(&result, false)
+}
+
+/// A second of a player: the KB it got, whether the line counted them, and once
+/// its game runs, ping, instances, frames and the longest of these in ms.
+type Second = (f64, bool, Option<[f64; 4]>);
+
+/// The seconds since the first packet of the line, or since the game began
+/// where that came first or no line counts.
+fn seconds(result: &Value) -> BTreeMap<i64, Second> {
+    let line = result["lineSeconds"].as_array();
+    let begins = |key: &str| -result[key].as_f64().unwrap_or(0.0);
+    let (line_begins, game_begins) = (begins("lineAge"), begins("age"));
+    let zero = line.map_or(game_begins, |_| line_begins.min(game_begins));
+    let mut seconds = BTreeMap::<i64, Second>::new();
+    let rows = result["rows"].as_array().into_iter().flatten();
+    for row in rows.filter_map(|row| serde_json::from_value::<[f64; 6]>(row.clone()).ok()) {
+        let [at, received, rest @ ..] = row;
+        let second = (at + game_begins - zero).round() as i64;
+        seconds.insert(second, (received, false, Some(rest)));
+    }
+    // The game tells of a second a moment later than the line does.
+    let told = seconds.keys().next_back().copied();
+    for (at, received) in line.into_iter().flatten().enumerate() {
+        let second = at as i64 + (line_begins - zero).round() as i64;
+        if told.is_some_and(|told| second > told) {
+            break;
+        }
+        let second = seconds.entry(second).or_default();
+        (second.0, second.1) = (received.as_f64().unwrap_or(0.0), true);
+    }
+    seconds
+}
+
+/// What a player got of its server, a line for each second in which something
+/// happened and one for all alike ones between two of these.
+fn received(result: &Value) -> Value {
+    const QUIET_KB: f64 = 5.0;
+    let mut spans = Vec::<Vec<(i64, Second)>>::new();
+    let seconds = seconds(result);
+    let runs = seconds.iter().find(|(_, second)| second.2.is_some());
+    let runs = runs.map_or(i64::MAX, |(at, _)| *at);
+    for (at, second) in seconds {
+        let last = spans.last().and_then(|span| span.last());
+        let goes_on = last.is_some_and(|(_, last)| match (last.2, second.2) {
+            (Some(before), Some(now)) => {
+                last.0 < QUIET_KB
+                    && second.0 < QUIET_KB
+                    && (before[1] - now[1]).abs() < 0.01 * before[1]
+            }
+            (before, now) => before.is_none() && now.is_none(),
+        });
+        match spans.last_mut() {
+            Some(span) if goes_on => span.push((at, second)),
+            _ => spans.push(vec![(at, second)]),
+        }
+    }
+    let line = |span: &Vec<(i64, Second)>| {
+        let (first, last) = (span[0].0, span[span.len() - 1].0);
+        let count = span.len() as f64;
+        let received = span.iter().map(|(_, second)| second.0).sum::<f64>() / count;
+        let time = if first == last {
+            format!("{first} s")
+        } else {
+            format!("{first}-{last} s")
+        };
+        // Studio's own figure is rough, and far too high in a burst.
+        let about = if span[0].1.1 { "" } else { "about " };
+        let rows = span.iter().filter_map(|(_, second)| second.2);
+        let rows = rows.collect::<Vec<_>>();
+        let Some([_, instances, ..]) = rows.last() else {
+            let what = if last < runs {
+                "the game does not run there yet"
+            } else {
+                "no frame came"
+            };
+            return format!("{time}: {received:.0} KB/s, {what}");
+        };
+        let most = |at: usize| rows.iter().map(|row| row[at]).fold(0.0, f64::max);
+        let frames = rows.iter().map(|row| row[2]).sum::<f64>() / count;
+        format!(
+            "{time}: {about}{received:.0} KB/s, ping {:.0} ms, {instances} instances, {frames:.0} frames/s, longest {:.0} ms",
+            most(0),
+            most(3)
+        )
+    };
+    let mut told = json!({"received": spans.iter().map(line).collect::<Vec<_>>()});
+    if !result["line"].is_null() {
+        told["line"] = result["line"].clone();
+    }
+    told
+}
+
+const LEAST_RATE: f64 = 0.05;
+const MOST_RATE: f64 = 1000.0;
+const MOST_SLOWER: f64 = 50.0;
+
+/// Has one client work so many times slower, or tells how many times it does.
+pub(crate) fn processor(
+    player: &str,
+    slower: Option<f64>,
+    bridge: &BridgeConnectionArgs,
+) -> Result<()> {
+    let request = NetworkRequest {
+        action: if slower.is_some() { "set" } else { "show" }.into(),
+        player: Some(player.to_string()),
+        preset: None,
+        values: NetworkValues {
+            slower,
+            ..Default::default()
+        },
+    };
+    request.validate()?;
+    let result = daemon_result(
+        op::NETWORK_SIMULATION,
+        None,
+        serde_json::to_value(request)?,
+        false,
+        Some(bridge),
+    )?;
+    let slower = result["settings"]["slower"].as_f64().unwrap_or(1.0);
+    print_json_output(&json!({"player": player, "timesSlower": slower}), false)
 }
 
 /// A window saves its settings one to two seconds after one of them changed.
@@ -410,6 +621,13 @@ pub(crate) fn result(
     object.remove("bridgePorts");
     let mut request: NetworkRequest = serde_json::from_value(parameters)?;
     request.validate()?;
+    let own_limits = [
+        request.values.in_rate,
+        request.values.out_rate,
+        request.values.slower,
+    ];
+    let anew = own_limits.iter().any(Option::is_some)
+        || matches!(request.action.as_str(), "reset" | "restore");
     request.resolve_preset();
     let client = request.player.is_some();
     let target = if client {
@@ -442,15 +660,70 @@ pub(crate) fn result(
         &pin.runtime_id,
         pid,
         client,
-        request.action != "show",
+        !matches!(request.action.as_str(), "show" | "watch"),
     )?;
-    let own = (client && request.action != "show")
-        .then(Own::hold)
-        .flatten();
+    let was = weak::of(pid);
+    let NetworkValues {
+        in_rate,
+        out_rate,
+        slower,
+        ..
+    } = request.values;
+    let limits = match request.action.as_str() {
+        "show" | "watch" => was,
+        "set" => weak::Weak {
+            in_rate: in_rate.unwrap_or(was.in_rate),
+            out_rate: out_rate.unwrap_or(was.out_rate),
+            slower: slower.unwrap_or(was.slower),
+        },
+        _ => weak::Weak::NOT,
+    };
+    let shares = |entry: &Value| {
+        entry["pid"].as_u64() == Some(u64::from(pid)) && entry["role"] == BRIDGE_ROLE_EDIT
+    };
+    let asked = limits != was || limits.is_limited();
+    let anew = anew && client && weak::was_there_before(pid) && !clients.iter().any(shares);
+    if limits != was || anew {
+        if !client {
+            bail!(
+                "Only a running test can have lines of limited speed: `rbx play -s -p 1 --net slow`, or `rbx net set -p 1` in one started with `-p 1 --mode play`"
+            );
+        }
+        let entry = |runtime: &str| {
+            clients
+                .iter()
+                .find(|entry| entry["runtimeId"].as_str() == Some(runtime))
+        };
+        let launch = entry(&pin.runtime_id).map(|entry| &entry["launchEditRuntimeId"]);
+        let server = clients
+            .iter()
+            .find(|entry| {
+                entry["role"] == BRIDGE_ROLE_PLAY_SERVER
+                    && Some(&entry["launchEditRuntimeId"]) == launch
+            })
+            .and_then(|entry| entry["pid"].as_u64())
+            .context("The server of this player is not connected");
+        let done = server.and_then(|server| weak::set(pid, server as u32, limits, anew));
+        // A player that nobody limited needs nothing of this.
+        if asked {
+            done?;
+        }
+    }
+    let changes = json!(request.values.lag());
+    let action = match request.action.as_str() {
+        "set" if changes == json!({}) => "show",
+        action => action,
+    };
+    let reads = matches!(action, "show" | "watch");
+    let own = (client && !reads).then(Own::hold).flatten();
+    let mut parameters = json!({"action": action, "values": changes, "client": client});
+    if client && !matches!(request.action.as_str(), "show" | "watch") {
+        parameters["realTime"] = json!(limits.is_limited());
+    }
     let mut result = bridge
         .call_for_selector_runtime_with_timeout(
             "networkSimulation",
-            json!({"action":request.action,"values":request.values,"client":client}),
+            parameters,
             target,
             request.player.as_deref(),
             Some(&pin.runtime_id),
@@ -464,9 +737,21 @@ pub(crate) fn result(
         });
     }
     ensure_plugin_api_ok(&result)?;
+    if request.action == "watch" {
+        result["line"] = json!(weak::line(pid));
+        if let Some((seconds, age)) = weak::seconds(pid) {
+            result["lineSeconds"] = json!(seconds);
+            result["lineAge"] = json!(age);
+        }
+        return Ok(result);
+    }
     result["pid"] = json!(pid);
     result["player"] = json!(request.player);
     result["preset"] = json!(request.preset);
+    limits.write(&mut result["settings"]);
+    if let Some(line) = limits.has_line().then(|| weak::line(pid)).flatten() {
+        result["line"] = line;
+    }
     if request.action == "show" {
         return Ok(result);
     }
@@ -517,6 +802,10 @@ mod tests {
             ("set", json!({"outDelay":1000.01}), false),
             ("set", json!({"inJitter":1000.01}), false),
             ("set", json!({"outJitter":1000.01}), false),
+            ("set", json!({"inRate":0.01}), false),
+            ("set", json!({"inRate":0}), true),
+            ("set", json!({"slower":0.5}), false),
+            ("set", json!({"slower":4}), true),
             ("reset", json!({}), true),
         ] {
             let request: NetworkRequest =
@@ -528,6 +817,74 @@ mod tests {
             serde_json::from_value::<NetworkRequest>(json!({"action":"set","values":{"other":1}}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn quiet_seconds_are_told_together() {
+        let row = |second: i32, received: f64, instances: i32| {
+            json!([second, received, 40 + second, instances, 60, 17])
+        };
+        let rows = [
+            row(0, 90.4, 500),
+            row(1, 80.0, 900),
+            row(2, 1.0, 1000),
+            row(3, 0.0, 1001),
+            row(4, 2.0, 1000),
+            row(5, 1.0, 2000),
+        ];
+        assert_eq!(
+            received(&json!({"rows": rows, "age": 6.3, "line": null})),
+            json!({"received": [
+                "0 s: about 90 KB/s, ping 40 ms, 500 instances, 60 frames/s, longest 17 ms",
+                "1 s: about 80 KB/s, ping 41 ms, 900 instances, 60 frames/s, longest 17 ms",
+                "2-4 s: about 1 KB/s, ping 44 ms, 1000 instances, 60 frames/s, longest 17 ms",
+                "5 s: about 1 KB/s, ping 45 ms, 2000 instances, 60 frames/s, longest 17 ms",
+            ]})
+        );
+        // The line counts from the join on, and more exactly.
+        let joined = json!({
+            "rows": [row(0, 90.4, 500), row(1, 80.0, 900), row(3, 1.0, 900)],
+            "age": 4.4, "lineAge": 7.5, "lineSeconds": [120, 122, 121, 99, 3, 2, 1, 1]
+        });
+        assert_eq!(
+            received(&joined),
+            json!({"received": [
+                "0-2 s: 121 KB/s, the game does not run there yet",
+                "3 s: 99 KB/s, ping 40 ms, 500 instances, 60 frames/s, longest 17 ms",
+                "4 s: 3 KB/s, ping 41 ms, 900 instances, 60 frames/s, longest 17 ms",
+                "5 s: 2 KB/s, no frame came",
+                "6 s: 1 KB/s, ping 43 ms, 900 instances, 60 frames/s, longest 17 ms",
+            ]})
+        );
+        // It was limited while the game ran already.
+        let later = json!({"rows": rows[..3], "age": 3.0, "lineAge": 1.1, "lineSeconds": [7]});
+        assert_eq!(
+            received(&later)["received"][2],
+            "2 s: 7 KB/s, ping 42 ms, 1000 instances, 60 frames/s, longest 17 ms"
+        );
+    }
+
+    #[test]
+    fn a_connection_is_told_by_its_preset() {
+        for preset in Preset::NAMED {
+            let mut settings = json!(preset.values());
+            // Studio's plugin knows these six alone.
+            assert_eq!(json!(preset.values().lag()).as_object().unwrap().len(), 6);
+            assert_eq!(
+                show_summary(&json!({"settings": settings}))["preset"],
+                json!(preset)
+            );
+            settings["slower"] = json!(4);
+            assert_eq!(
+                show_summary(&json!({"settings": settings}))["preset"],
+                json!(preset)
+            );
+            settings["inRate"] = json!(3);
+            assert!(show_summary(&json!({"settings": settings}))["preset"].is_null());
+        }
+        let mut idle = json!(Preset::Off.values());
+        idle["slower"] = json!(4);
+        assert_eq!(show_summary(&json!({"settings": idle}))["active"], false);
     }
 
     #[test]

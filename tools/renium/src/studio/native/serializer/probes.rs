@@ -49,6 +49,7 @@ pub(crate) enum NativeOperation {
     ShaderCache,
     MemoryAreas,
     Pace,
+    WeakPlayer,
     TestPanels,
     MeshWait,
     SettingsWait,
@@ -79,7 +80,7 @@ pub(super) const SETTINGS_STEP: &str = "WaitForUserSettingsReady";
 pub(super) const TASK_WAITS: &str = "Tasks: Future invalidated multiple times";
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 33] = [
+    pub(crate) const ALL: [Self; 34] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -110,6 +111,7 @@ impl NativeOperation {
         Self::ShaderCache,
         Self::MemoryAreas,
         Self::Pace,
+        Self::WeakPlayer,
         Self::TestPanels,
         Self::MeshWait,
         Self::SettingsWait,
@@ -164,6 +166,9 @@ impl NativeOperation {
                 "where Linux allows a process 65,530 memory areas, Studio can crash after long work on a large place"
             }
             Self::Pace => "commands wait in a test as long as the game takes",
+            Self::WeakPlayer => {
+                "no player of a test gets a slow line or processor; delay, jitter and loss still work"
+            }
             Self::TestPanels => "a test loads all of Studio's own panels before it runs",
             Self::MeshWait => {
                 "Studio can stand still for good when a test ends while its game makes a mesh"

@@ -19,6 +19,7 @@ pub(super) fn from_report(
             | NativeOperation::Recording
             | NativeOperation::MemoryAreas
             | NativeOperation::Pace
+            | NativeOperation::WeakPlayer
             | NativeOperation::TestPanels
             | NativeOperation::MeshWait
             | NativeOperation::SettingsWait

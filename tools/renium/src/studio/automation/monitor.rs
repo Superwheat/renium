@@ -889,6 +889,9 @@ pub(crate) fn result(
             measured["undrawn"] = json!(true);
         }
         add_beside(measured, bridge, target, beside);
+        if let Some(slowed) = super::weak::note(pid) {
+            measured["slowed"] = json!(slowed);
+        }
         if parameters.join {
             let state = bridge.call_for_selector_runtime_with_timeout(
                 "playerState",

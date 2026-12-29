@@ -84,6 +84,7 @@ pub(super) fn probe_operation(
         }
         NativeOperation::Recording => film::probe(pid),
         NativeOperation::Pace => pace::probe(pid),
+        NativeOperation::WeakPlayer => weak::probe(pid),
         NativeOperation::BackgroundLaunch
         | NativeOperation::SignIn
         | NativeOperation::TestPanels
@@ -120,6 +121,9 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
         NativeOperation::Recording => Err(Unjudged::RunningOnly("what it draws with").into()),
         NativeOperation::Pace => Err(Unjudged::RunningOnly("how it reads its clock").into()),
+        NativeOperation::WeakPlayer => {
+            Err(Unjudged::RunningOnly("how its players and its server talk").into())
+        }
         NativeOperation::BackgroundLaunch => {
             Err(Unjudged::RunningOnly("whether it stays in the background").into())
         }
@@ -270,6 +274,8 @@ mod saves;
 mod settings_wait;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
+#[path = "macos_weak.rs"]
+mod weak;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::FpsControl;
 pub(crate) use gamepad::{
@@ -289,6 +295,7 @@ pub(crate) use properties::{
 pub(super) use properties::{platform_package_action, platform_package_status};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;
+pub(crate) use weak::weaken;
 
 const HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-studio-helper.dylib"));
 const LAUNCHER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-studio-launcher"));
