@@ -27,7 +27,7 @@ local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
 local MOUSE_HOLD_STEP = "ReniumMouseHold"
-local MENU_WAY = "`inp dismiss` closes it, in a Studio with a window on a Mac only Escape there"
+local MENU_WAY = "`inp dismiss` closes it"
 local AIM_GRID = 8
 local LOOK_SECONDS = 1.5
 local OVER_THE_HEAD = 0.18
@@ -452,6 +452,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		executionPending = false,
 		stopRequested = false,
 		testEnded = false,
+		lastTest = nil,
 	}
 	local deviceSimulatorReadyAt = os.clock() + 4
 	local editDevice = nil
@@ -1392,6 +1393,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return true
 	end
 
+	-- What a click on `target` would meet instead. Studio finds elements where
+	-- it drew them last, so one a slow window has yet to draw is not found.
+	local NOT_DRAWN = ""
 	local function coverOf(target, canvas, position: Vector2, depth: number): string?
 		local playerGui = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
 		local listed, over = false, nil
@@ -1412,7 +1416,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 		end
 		if not canvas.inWorld then
-			return "another GUI element"
+			return NOT_DRAWN
 		elseif listed and over then
 			return pathOf(over)
 		elseif canvas.stand then
@@ -1453,7 +1457,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 		end
 		local cover = coverOf(target, canvas, aim.center, depth)
-		if cover then
+		if cover == NOT_DRAWN then
+			aim.problem = `GUI element {pathOf(target)} is not drawn yet: its window shows nothing of it at {aim.center.X},{aim.center.Y}`
+		elseif cover then
 			aim.problem = `GUI element {pathOf(target)} is covered by {cover}`
 		else
 			aim.position = aim.center
@@ -3159,10 +3165,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if camera.CameraType ~= Enum.CameraType.Custom or way.Magnitude < 1 then
 			return false
 		end
-		camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + way)
-		for _ = 1, 2 do
-			RunService.RenderStepped:Wait()
-		end
+		BridgeGaze.turn(camera, way)
 		return true
 	end
 
@@ -3235,7 +3238,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local name = pathOf(target)
 		local held = if turned then "" else "the game holds the camera, so "
-		local problem = `{name} is not on screen; {held}go there first (rbx go)`
+		local problem = `{name} is not on screen; {held}look at it or go there first (look {name}, rbx go)`
 		if center then
 			local under, eye = center.under, camera.CFrame.Position
 			local inTheWay = under.gui or under.part
@@ -3943,13 +3946,16 @@ updateMouse()
 				end
 				return toward
 			end, 0.16)
-			gaze.settle(LOOK_SECONDS, function()
+			local rested, problem = pcall(gaze.settle, LOOK_SECONDS, function()
 				RunService.Heartbeat:Wait()
 				assertOperationOwnership(operationGeneration)
 			end)
 			local camera = workspace.CurrentCamera
 			local held = gaze.isHeld()
 			gaze.stop()
+			if not rested then
+				error(problem, 0)
+			end
 			if not isPoint and not target:IsDescendantOf(game) then
 				return nil
 			end
@@ -5543,6 +5549,13 @@ updateMouse()
 		local isClient = runtimeContext.bridgeRole == "play-client"
 		local playRunning = api.isPlayModeRunning()
 		if action == "session" then
+			-- Studio takes this test for ended once another place ends one of its
+			-- own; its windows have devices that nothing here has to restore.
+			local lastTest = playSession.lastTest
+			if not playSession.owned and lastTest and params.launchNonce == playSession.endedLaunchNonce then
+				lastTest.sessionDevice = params.current or lastTest.sessionDevice
+				return { ok = true, action = action }
+			end
 			assert(
 				playSession.owned or params.restore,
 				"Renium did not start this Play session, so its device stays as it is. When it ends, start your own with `rbx play -s --device NAME`"
@@ -6453,7 +6466,16 @@ updateMouse()
 		playSession.starting = false
 		playSession.stopRequested = false
 		playSession.lastStoppedAt = os.clock()
-		playSession.endedLaunchNonce = playSession.launchNonce or playSession.endedLaunchNonce
+		if playSession.launchNonce then
+			playSession.endedLaunchNonce = playSession.launchNonce
+			playSession.lastTest = if playSession.mode == "multi"
+				then {
+					mode = playSession.mode,
+					players = playSession.players,
+					sessionDevice = deviceSession and deviceSession.current,
+				}
+				else nil
+		end
 		releasePlayOwnership()
 		endDeviceSession()
 		endNetworkSession()
@@ -6478,6 +6500,7 @@ updateMouse()
 			players = playSession.players,
 			launchNonce = playSession.launchNonce,
 			endedLaunchNonce = playSession.endedLaunchNonce,
+			lastTest = playSession.lastTest,
 			lastError = playSession.lastError,
 			lastResult = playSession.lastResult,
 			runState = currentRunStateText(),

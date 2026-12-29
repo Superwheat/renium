@@ -668,6 +668,7 @@ impl Recent {
         };
         if let Some((at, found)) = self.0.lock_recover().get(folder)
             && recent(*at)
+            && found.is_dir()
         {
             return Ok((found.clone(), false));
         }
@@ -1011,15 +1012,9 @@ pub(crate) fn write_staged_json_streaming<T: Serialize>(path: &Path, value: &T) 
 }
 
 fn write_json_streaming_inner<T: Serialize>(path: &Path, value: &T, durable: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-    }
-
     let temp_path = temp_path_for(path);
     let result = (|| -> Result<()> {
-        let file = File::create(&temp_path)
-            .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        let file = create_with_folder(&temp_path, path)?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, file);
         serde_json::to_writer(&mut writer, value).context("Failed to serialize JSON")?;
         writer
@@ -1060,26 +1055,31 @@ pub(crate) fn atomic_write_parts<'a>(
     replace_with_parts(path, parts, true)
 }
 
-fn replace_with_parts<'a>(
-    path: &Path,
-    parts: impl IntoIterator<Item = &'a [u8]>,
-    durable: bool,
-) -> Result<()> {
+/// Creates `temp_path`, which becomes `path`, and the folder of that. Another
+/// command removes a folder of `.renium` that it finds empty.
+fn create_with_folder(temp_path: &Path, path: &Path) -> Result<File> {
     let make_folder = || match path.parent() {
         Some(parent) => fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display())),
         None => Ok(()),
     };
     make_folder()?;
+    let mut file = File::create(temp_path);
+    if (file.as_ref()).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        make_folder()?;
+        file = File::create(temp_path);
+    }
+    file.with_context(|| format!("Failed to create {}", temp_path.display()))
+}
+
+fn replace_with_parts<'a>(
+    path: &Path,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    durable: bool,
+) -> Result<()> {
     let temp_path = temp_path_for(path);
     let result = (|| -> Result<()> {
-        let mut file = File::create(&temp_path);
-        // The end of a stage takes an empty `.renium` along.
-        if (file.as_ref()).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
-            make_folder()?;
-            file = File::create(&temp_path);
-        }
-        let mut file = file.with_context(|| format!("Failed to create {}", temp_path.display()))?;
+        let mut file = create_with_folder(&temp_path, path)?;
         for part in parts {
             file.write_all(part)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
@@ -1550,6 +1550,18 @@ pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod reach_tests {
     use super::*;
+
+    #[test]
+    fn a_state_folder_that_went_is_not_used_again() {
+        let project = crate::tests::support::temp_dir("state-went");
+        let state = project.join(".renium");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join(".gitignore"), "*").unwrap();
+        assert_eq!(temp_folder(&project), state);
+        fs::remove_dir_all(&state).unwrap();
+        assert_eq!(temp_folder(&project), project);
+        write_bytes_if_changed(&project.join("a.txt"), b"a").unwrap();
+    }
 
     #[test]
     fn files_beside_a_project_go_by_their_path_from_it() {

@@ -110,7 +110,7 @@ Platform: virtual input on Windows and macOS, no focus or visible window; macOS 
 | PLAY-082 | ambiguity, refusals | H4 | `pr Shop.Dup` (one visible, then both); `pr 'Shop.Dup[2]'`; `pr --id <id>`; `pr NoSuchGui`; `pr Shop.Hidden`; `pr Shop.Covered` | visible one pressed, `matchedCount:2`; E"Disambiguate with [n] ordinals or press by id"; `[2]`/`--id` press; E"matched nothing"; E"is not visible"; E"is covered by" | plug:1250-1300; mod.rs:2365 | play.py:press_ambiguity_and_refusals | small |
 | PLAY-083 | `pr --world` | H4 (the detector's crate is renamed Target); H2; `go 'Props.Target' --near 8 -p 1` | `pr 'Props.Target' --world -p 1`; camera turned away, repeat | `Clicked` = 1 (`l --server`); E"is not on screen" | mod.rs `press_result` | play.py:press_a_world_part | small |
 | PLAY-084 | `inp` viewport clicks, Roblox UI | H2 | `inp -p 1 click 450,323`; `inp -p 1 right-down 450,323 wait 200 right-up 450,323`; `inp -p 1 click 30,30`; a player-list point | `actions:1`, `inputMethod:"virtual"`; `actions:3`; E"The engine reserves this point (the Roblox menu button)"; `throughSystemUi[0].hid` (not constructed: 24 probed points along the top of the 1778x676 solo viewport, x 80-250 and W-40-W-220, y 20-160, never reported it; CoreGui layout is unreadable from scripts) | inp.rs:433-463; plug:1764-1781 | play.py:viewport_clicks | small |
-| PLAY-085 | `inp key`, hotbar slot | H2; a Tool in the Backpack | `inp -p 1 key Space`; `inp -p 1 key 1` twice; `inp -p 1 click W/2,H-35` twice; `inp -p 1 key Escape` twice; `kd`/`ku` Tab, F7, F9; `inp -p 1 key Gamepad1` | `actions:1`, `inputMethod:"virtual"`; the tool equipped, then not; the same, `hits[0].path` in CoreGui, no `throughSystemUi`; `GuiService.MenuIsOpen` true, then false; `heldKeys`, `keysObserved`; macOS: E"Renium could not send Escape"; E"Unsupported key 'Gamepad1'" | inp.rs:394-420; plug:1810-1823; studio/input.rs:411 | play.py:key_presses | small |
+| PLAY-085 | `inp key`, hotbar slot | H2; a Tool in the Backpack | `inp -p 1 key Space`; `inp -p 1 key 1` twice; `inp -p 1 click W/2,H-35` twice; `inp -p 1 key Escape` twice; `kd`/`ku` Tab, F7, F9; `inp -p 1 key Gamepad1` | `actions:1`, `inputMethod:"virtual"`; the tool equipped, then not; the same, `hits[0].path` in CoreGui, no `throughSystemUi`; `GuiService.MenuIsOpen` true, then false; `heldKeys`, `keysObserved`; E"Unsupported key 'Gamepad1'" | inp.rs:394-420; plug:1810-1823; studio/input.rs:411 | play.py:key_presses | small |
 | PLAY-086 | `inp hold` 45 s and the 60 s cap (D3) | H2; key sampler | `inp -p 1 hold W 45000`; `inp -p 1 hold W 70000` | sampler ~45 s, then ~60 s more, by the test's clock | inp.rs:476-479; mod.rs:3021-3045; bridge.rs:35, :184 | play.py:long_key_holds | small |
 | PLAY-087 | `ty` | H4 | `ty hello --path Shop.Box --enter -p 1`; read Box with `lc`; `ty x --path Shop.BuyButton -p 1` | `chars:5`, `focused` = Box, `enter:true`; Text "hello", `enter` true; E"is not a TextBox" | mod.rs:2680, :2738 | play.py:type_into_a_box | small |
 | PLAY-088 | `go` and refusals | H2 | `go 'Props.Crate[1]'`; `go --pos 0,5,0 --tp`; `go Props.Crate`; `go Props.Sign`; `go Props.Nope`; `go --pos 1,2`; `go --pos 900,5,900 -t 3` (all `-p 1`) | `reached` ends in `Workspace.Props.Crate`; `teleported to 0.0,5.0,0.0`; `Workspace.Props.Crate[n], the nearest of 2`; E"is not a BasePart or Model"; E"not found"; E"--pos X,Y,Z must contain exactly three numbers"; E"the character was still walking at" | mod.rs:goto_result; BridgeWalk.module.luau | play.py:walk_and_teleport | small |
@@ -126,7 +126,7 @@ Platform: virtual input on Windows and macOS, no focus or visible window; macOS 
 
 ## I. Capture: `sc`, `rs`, `re`, `rf`
 
-Platform: `sc`/`rs` Windows and macOS only (mod.rs:2229, rec.rs:134); the captured window must be restored, never minimized; macOS needs Screen Recording permission. `rf` is offline. Rows check files and counts, not pixels.
+Platform: `sc`/`rs` Windows and macOS only (mod.rs:2229, rec.rs:134); the captured window must be restored, never minimized. `rf` is offline. Rows check files and counts, not pixels.
 
 | id | feature | precondition | action | must-hold | how proven | covered by | size |
 |---|---|---|---|---|---|---|---|
@@ -155,7 +155,7 @@ Platform: `dev` Windows and macOS; `net`/`gfx` Windows and macOS only (net.rs:32
 
 ## K. `perf`, `pf`, `audio`, `access`
 
-Platform: `perf` Windows and macOS; `pf` Windows only (macOS: E"macOS does not expose a standard ordinary-user CPU quota"); `audio` Windows and macOS (Mac: Studio opened by `rbx so`); `access` Windows and macOS, Edit only. `pf` and `audio --global` reach every connected Studio: run them while `rbx cs` lists the scratch Studio alone.
+Platform: `perf` everywhere; `pf` Windows only (elsewhere E"Performance profiles limit Studio on Windows only"); `audio` Windows and macOS (Mac: Studio opened by `rbx so`); `access` Windows and macOS, Edit only. `pf` and `audio --global` reach every connected Studio: run them while `rbx cs` lists the scratch Studio alone.
 
 | id | feature | precondition | action | must-hold | how proven | covered by | size |
 |---|---|---|---|---|---|---|---|

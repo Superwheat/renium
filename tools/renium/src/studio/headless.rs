@@ -62,7 +62,7 @@ const CAPTURE_LIMIT: Duration = Duration::from_secs(300);
 const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 const FAILURE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
-const KILLED: &str = "something ended its program, and what was not saved is lost";
+const KILLED: &str = "something ended its program";
 
 /// The file in which a running program says how to reach it.
 #[derive(Clone, PartialEq)]
@@ -313,6 +313,16 @@ impl Film {
         Ok(Some((picture, begun + since)))
     }
 
+    /// The frame drawn last by now. A busy engine says late that it draws, and
+    /// what it drew is over by then.
+    pub(crate) fn newest(&mut self) -> Result<(Picture, Instant)> {
+        let mut last = self.next(true)?.context("Studio drew nothing")?;
+        while let Ok(Some(newer)) = self.next(false) {
+            last = newer;
+        }
+        Ok(last)
+    }
+
     /// Ends the recording and reads what it played. The file is as old as its
     /// first sample.
     pub(crate) fn sound(&mut self) -> Result<Vec<AudioPacket>> {
@@ -334,11 +344,13 @@ enum Ready {
         /// Told by a window, in which its user can open another place.
         #[serde(default)]
         place: Value,
+        /// Told of a program that was killed: where its Studio left copies.
+        #[serde(default)]
+        recovery: Option<PathBuf>,
     },
     Listens {
         port: u16,
         token: String,
-        #[cfg_attr(target_os = "linux", allow(dead_code))]
         pid: u32,
         /// The only folder that its engines may write into.
         #[cfg(target_os = "macos")]
@@ -515,17 +527,73 @@ fn crash_of(
 ) -> Option<String> {
     sessions
         .filter_map(|session| {
-            let why = session.failure()?;
-            if !same_place(&session.place()?, target) {
+            let Ok(Some(Ready::Failed {
+                error, recovery, ..
+            })) = session.ready()
+            else {
+                return None;
+            };
+            let place = session.place()?;
+            if !same_place(&place, target) {
                 return None;
             }
+            let left = recovery.map(|folder| match session.keep_recovery(&folder, &place) {
+                Some((copy, at)) => format!(
+                    ". A copy of the place as of {} is {}; what changed after that is lost",
+                    crate::app::report::utc_stamp(at),
+                    copy.display()
+                ),
+                None => ", and what was not saved is lost".to_owned(),
+            });
             session.forget();
             Some(format!(
-                "The Studio that had this place open has ended: {}.",
-                why.trim_end_matches('.')
+                "The Studio that had this place open has ended: {}{}.",
+                error.trim_end_matches('.'),
+                left.unwrap_or_default()
             ))
         })
         .last()
+}
+
+/// Where a program kept Studio's recovery copies of its place, which stay there
+/// when it is killed.
+#[cfg(not(target_os = "macos"))]
+fn recovery_folder(program: &Ready) -> Option<PathBuf> {
+    let Ready::Listens { pid, .. } = program else {
+        return None;
+    };
+    #[cfg(windows)]
+    let temp = std::env::temp_dir();
+    #[cfg(target_os = "linux")]
+    let temp = crate::project::workflows::vinegar::renium_temp()?;
+    let own = format!("renium-headless-{pid}-");
+    let folders = fs::read_dir(temp).ok()?.flatten();
+    let folders = folders.filter(|folder| folder.file_name().to_string_lossy().starts_with(&own));
+    let last = folders.max_by_key(|folder| folder.metadata().and_then(|it| it.modified()).ok())?;
+    Some(last.path().join("AutoSaves"))
+}
+
+#[cfg(target_os = "macos")]
+fn recovery_folder(program: &Ready) -> Option<PathBuf> {
+    let Ready::Listens { native_dir, .. } = program else {
+        return None;
+    };
+    let home = native_dir.as_ref()?.parent()?;
+    Some(home.join("Library/Application Support/Roblox/RobloxStudio/AutoSaves"))
+}
+
+/// The last whole copy that Studio left in `folder`, and when it was made.
+fn last_copy(folder: &Path) -> Option<(SystemTime, PathBuf)> {
+    let whole = |file: fs::DirEntry| {
+        let (file, about) = (file.path(), file.metadata().ok()?);
+        let name = file.file_stem()?.to_string_lossy();
+        // On the Mac `Renium` is a finished save that has not reached the place's file.
+        let number = name.rsplit_once('_').map_or("", |(_, number)| number);
+        let named = name == "Renium" || number.parse::<u32>().is_ok();
+        (named && about.len() > 0).then_some((about.modified().ok()?, file))
+    };
+    let files = fs::read_dir(folder).ok()?.flatten();
+    files.filter_map(whole).max()
 }
 
 fn unsaved_copies_in(sessions: &Path, target: &StudioReopenTarget) -> Vec<String> {
@@ -853,16 +921,21 @@ impl Session {
     fn forget_dead(&self) {
         let ended = match self.ready() {
             // One that is busy takes no connection either, and lives.
-            Ok(Some(Ready::Listens { port, .. })) => {
+            Ok(Some(ready @ Ready::Listens { port, .. })) => {
                 if connect(port, STATUS_LIMIT * 2)
                     .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
                 {
-                    let _ = fs::write(&self.0, json!({ "error": KILLED }).to_string());
+                    let recovery = recovery_folder(&ready).unwrap_or_default();
+                    let ended = json!({ "error": KILLED, "recovery": recovery });
+                    let _ = fs::write(&self.0, ended.to_string());
                 }
                 false
             }
             // Its place may still open again, which tells why it ended.
-            Ok(Some(Ready::Failed { .. })) => is_older(&self.0, FAILURE_KEPT),
+            Ok(Some(Ready::Failed { recovery, .. })) => {
+                is_older(&self.0, FAILURE_KEPT)
+                    && recovery.and_then(|folder| last_copy(&folder)).is_none()
+            }
             // Another Renium may still start it.
             Ok(None) => is_older(&self.place_file(), START_LIMIT),
             Err(_) => false,
@@ -870,6 +943,31 @@ impl Session {
         if ended {
             self.forget();
         }
+    }
+
+    /// Moves the last whole copy that Studio left in `folder` to where the other
+    /// copies are, and tells when it was made. One from before the last save of
+    /// the place holds nothing that its file does not.
+    fn keep_recovery(
+        &self,
+        folder: &Path,
+        place: &StudioReopenTarget,
+    ) -> Option<(PathBuf, SystemTime)> {
+        let (at, copy) = last_copy(folder)?;
+        let saved = |file: &Path| fs::metadata(file).ok()?.modified().ok();
+        if place.file.as_deref().and_then(saved) > Some(at) {
+            return None;
+        }
+        let name = place.file.as_deref().and_then(Path::file_stem);
+        let name = name.map_or_else(
+            || place.place_id.unwrap_or_default().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let session = self.0.file_stem()?.to_string_lossy();
+        let mut kept = self.0.with_file_name(format!("{name} {session}"));
+        kept.as_mut_os_string().push(".");
+        kept.as_mut_os_string().push(copy.extension()?);
+        Some((fs::rename(&copy, &kept).map_or(copy, |()| kept), at))
     }
 
     fn forget(&self) {
@@ -1281,6 +1379,10 @@ mod tests {
             }
             film
         };
+        let mut film = view.film(60.0, 1.0, false);
+        let (_, at) = film.newest().unwrap();
+        let drawn = Duration::from_millis(u64::from(film.left.frame - 1) * 200);
+        assert_eq!(at - film.begun.unwrap().1, drawn);
         let error = after(5).next(true).unwrap_err().to_string();
         assert!(error.contains("Play ended"), "{error}");
         let heard = after(2).sound().unwrap();
@@ -1347,6 +1449,39 @@ mod tests {
         fs::remove_file(&session.0).unwrap();
         assert_eq!(windows(), (vec![], vec![pid]), "it is closing");
         workflows::TEST_STUDIO_WINDOWS.set(None);
+    }
+
+    fn a_killed_program_leaves_its_last_copy(sessions: &Path, place: &StudioReopenTarget) {
+        let killed = Session(sessions.join("5-5.json"));
+        let recovery = sessions.join("AutoSaves");
+        fs::create_dir(&recovery).unwrap();
+        let ended = json!({ "error": KILLED, "recovery": recovery });
+        let told = || {
+            fs::write(killed.place_file(), serde_json::to_vec(place).unwrap()).unwrap();
+            fs::write(&killed.0, ended.to_string()).unwrap();
+            crash_of(sessions_in(sessions), place).unwrap()
+        };
+        for (name, holds) in [
+            ("My Game_AutoRecovery_0.rbxl", "older"),
+            ("My Game_AutoRecovery_1.rbxl", "last"),
+            ("My Game_AutoRecovery_1_AutoRecovery_a12bcd.rbxl", "half"),
+            ("My Game_AutoRecovery_2.rbxl", ""),
+        ] {
+            fs::write(recovery.join(name), holds).unwrap();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let kept = sessions.join("My Game 5-5.rbxl");
+        fs::write(&killed.0, ended.to_string()).unwrap();
+        let old = fs::File::options().append(true).open(&killed.0).unwrap();
+        old.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        killed.forget_dead();
+        assert!(killed.0.exists(), "nobody was told of the copy");
+        let said = told();
+        assert!(said.contains(&format!("Z is {}; what", kept.display())));
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "last");
+        assert!(!killed.0.exists());
+        fs::write(place.file.as_ref().unwrap(), "saved since").unwrap();
+        assert!(told().ends_with(" its program, and what was not saved is lost."));
     }
 
     #[test]
@@ -1461,6 +1596,8 @@ mod tests {
         assert!(told("copy.rbxl").is_empty());
         a_copy_is_told_once(told("My Game.rbxl"));
         assert!(!note.exists());
+
+        a_killed_program_leaves_its_last_copy(&sessions, &target(&home, "My Game.rbxl"));
 
         let crashed = Session(sessions.join("1-1.json"));
         let place = serde_json::to_vec(&target(&home, "My Game.rbxl")).unwrap();

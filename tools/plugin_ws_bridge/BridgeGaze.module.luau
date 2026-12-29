@@ -1,6 +1,8 @@
 -- Turns a player's view as a hand on the mouse does: it sets off gently, goes
 -- on evenly and comes to rest on what it looks at.
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local BridgeGaze = {}
 
@@ -37,6 +39,66 @@ local function eased(gap: number, speed: number, smooth: number, seconds: number
 	return (back + drive) * decay - back, (speed - rate * drive) * decay
 end
 
+-- Whether the camera is Roblox's Follow one, which phones have: it looks again
+-- in the next frame where it looked before, unless a finger turned it.
+local function turnsBack(camera): boolean
+	if camera.CameraType == Enum.CameraType.Scriptable then
+		return false
+	end
+	local player, touch = Players.LocalPlayer, UserInputService.TouchEnabled
+	local mode = (if touch then player.DevTouchCameraMode else player.DevComputerCameraMode).Name
+	if mode ~= "UserChoice" then
+		return mode == "Follow"
+	end
+	local settings = UserSettings():GetService("UserGameSettings")
+	local chosen = (if touch then settings.TouchCameraMovementMode else settings.ComputerCameraMovementMode).Name
+	return chosen == "Follow" or touch and chosen == "Default"
+end
+
+-- Such a camera forgets where it looked while its type is another one, and
+-- goes on from how it finds the view. It is that during the physics of each
+-- frame, until the function this returns is called.
+local function keepTurns(): () -> ()
+	local was = nil
+	local camera
+	local function giveBack()
+		if was and camera.CameraType == Enum.CameraType.Scriptable then
+			camera.CameraType = was
+		end
+		was = nil
+	end
+	local before = RunService.PreSimulation:Connect(function()
+		camera = workspace.CurrentCamera
+		if was == nil and turnsBack(camera) then
+			was = camera.CameraType
+			camera.CameraType = Enum.CameraType.Scriptable
+		end
+	end)
+	local after = RunService.Heartbeat:Connect(giveBack)
+	return function()
+		before:Disconnect()
+		after:Disconnect()
+		giveBack()
+	end
+end
+
+-- Turns the view at once.
+function BridgeGaze.turn(camera, look: Vector3)
+	local was = if turnsBack(camera) then camera.CameraType else nil
+	if was then
+		camera.CameraType = Enum.CameraType.Scriptable
+	end
+	camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + look)
+	RunService.RenderStepped:Wait()
+	if was then
+		if camera.CameraType == Enum.CameraType.Scriptable then
+			camera.CameraType = was
+		end
+		RunService.RenderStepped:Wait()
+	end
+	RunService.RenderStepped:Wait()
+end
+
 -- Where the view turns around: the head of who is watched from behind, or the
 -- eye itself.
 function BridgeGaze.pivot(camera): Vector3
@@ -63,7 +125,7 @@ end
 -- whether it holds it, `turnBy(way)` moves it and `letGo()` gives it back.
 function BridgeGaze.create(hand)
 	local gaze = {}
-	local mode, aim, running = nil, nil, false
+	local mode, aim, giveBack = nil, nil, nil
 	local smooth = 0.2
 	local yawSpeed, pitchSpeed, gap = 0, 0, 0
 	local told, refused = nil, 0
@@ -143,8 +205,8 @@ function BridgeGaze.create(hand)
 	-- `calm` seconds or so it does most of what is left.
 	function gaze.follow(toward, calm: number)
 		aim, smooth = toward, calm
-		if not running then
-			running = true
+		if giveBack == nil then
+			giveBack = keepTurns()
 			mode = mode or choose()
 			RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Camera.Value - 1, step)
 		end
@@ -177,9 +239,10 @@ function BridgeGaze.create(hand)
 
 	function gaze.stop()
 		aim = nil
-		if running then
-			running = false
+		if giveBack then
 			RunService:UnbindFromRenderStep(STEP_NAME)
+			giveBack()
+			giveBack = nil
 			yawSpeed, pitchSpeed, told, refused = 0, 0, nil, 0
 			if mode == "mouse" or mode == "none" then
 				hand.letGo()

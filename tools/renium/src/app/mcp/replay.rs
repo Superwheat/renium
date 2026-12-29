@@ -18,6 +18,7 @@ use super::{
 };
 use crate::cli::queue::{self, StepKind, step_kind};
 use crate::cli::{Commands, DoArgs};
+use crate::project::config::{distrust, may_change};
 use crate::project::experience::resolve_experience_place;
 use crate::project::version_control::ensure_renium_local_state_ignored;
 use crate::project::workflows::project_scripts;
@@ -111,6 +112,8 @@ struct Settled {
     round: Round,
     /// The errors of the runs, also of one before the last, each once.
     errors: Vec<String>,
+    /// What the runs said is wrong with sounds.
+    sounds: Vec<String>,
     differences: Vec<(usize, String)>,
     varied: Vec<String>,
     /// The kept answers and the new ones, each open where the runs varied.
@@ -275,6 +278,20 @@ fn repeatable(line: &Line, cwd: &Path, playing: bool) -> Option<Line> {
         args,
         ..line.clone()
     })
+}
+
+/// Why a step has no business in a check, which can be another person's: it
+/// chooses programs, or names files that they read when they start.
+fn reaches_out(args: &[String], root: &Path) -> Option<String> {
+    let why = distrust(root)?;
+    if queue::chooses_programs(args) {
+        return Some(format!(
+            "It sets which programs Renium runs or which projects it trusts. {why}"
+        ));
+    }
+    let mut files = queue::named_files(args).into_iter();
+    let file = files.find(|file| !may_change(root, file))?;
+    Some(format!("It names {}. {why}", file.display()))
 }
 
 /// Whether the step fails without a Play session.
@@ -648,6 +665,11 @@ impl Round {
             .flat_map(|answer| checks::errors(&answer.text))
             .collect()
     }
+
+    fn sounds(&self) -> impl Iterator<Item = String> {
+        let answers = self.answers.iter();
+        answers.flat_map(|answer| checks::sounds(&answer.text))
+    }
 }
 
 fn error_keys(errors: &[String]) -> Vec<String> {
@@ -679,11 +701,13 @@ fn settled(
 ) -> Result<Settled, String> {
     let compared = steps.iter().any(|step| step.answer.is_some());
     let mut round = play_round(steps, fresh, exec, owned)?;
+    let mut sounds = round.sounds().collect::<Vec<_>>();
     if round.joined
         && compared
         && (round.failed.is_some() || differs(steps, &round.facts(steps.len())))
     {
         round = play_round(steps, true, exec, owned)?;
+        sounds.extend(round.sounds());
     }
     let mut facts = round.facts(steps.len());
     let mut runs = vec![facts.clone()];
@@ -692,6 +716,7 @@ fn settled(
         let first = facts;
         round = play_round(steps, true, exec, owned)?;
         errors.extend(round.errors());
+        sounds.extend(round.sounds());
         facts = round.facts(steps.len());
         runs.push(facts.clone());
         if round.failed.is_none() {
@@ -707,6 +732,7 @@ fn settled(
     let mut settled = Settled {
         round,
         errors,
+        sounds,
         differences: Vec::new(),
         varied: Vec::new(),
         kept: steps.to_vec(),
@@ -876,7 +902,15 @@ fn asked(given: &DoArgs, place: &str, cwd: &Path) -> Result<Vec<Asked>, String> 
         }
         .to_owned();
         let root = root.clone().unwrap_or_default();
-        asked.push(Asked::of(check, &own, &place, root));
+        let one = Asked::of(check, &own, &place, root.clone());
+        let reaching = one
+            .steps
+            .iter()
+            .find_map(|step| Some((step.shown(), reaches_out(&step.args, &root)?)));
+        if let Some((step, why)) = reaching {
+            return Err(format!("{name} was not run, for its step `{step}`. {why}"));
+        }
+        asked.push(one);
     }
     Ok(asked)
 }
@@ -1135,6 +1169,11 @@ impl Server {
         }
         replayed.text += &unpushed;
         replayed.text += &varying_note(&settled.varied, &steps);
+        if known {
+            for sound in &settled.sounds {
+                replayed.text += &format!("\n{sound}");
+            }
+        }
         let kept = if accept { &settled.seen } else { &settled.kept };
         let errors = (accept || !known).then_some(&*settled.errors);
         if (*kept != steps || accept)
@@ -1668,6 +1707,37 @@ mod tests {
         let asked = typed("signs: the sign", &step, "", &mut left).unwrap();
         assert_eq!(asked.steps.len(), 1);
         assert_eq!(left_out(&left), "\nLeft out: steps 1, 3");
+    }
+
+    #[test]
+    fn a_check_chooses_no_programs() {
+        let root = crate::tests::support::temp_dir("check-reach");
+        let own = format!("sc -o {}", root.join("a.png").display());
+        for step in [
+            "test --push --until X",
+            "l -o out/a.json return(1)",
+            "sc a.png",
+            &own,
+            "oc datastore set Coins 1 5",
+            "publish",
+            "se A.luau --new",
+            "cfg set studioAudioMode mute",
+        ] {
+            assert_eq!(reaches_out(&line(step, None).args, &root), None, "{step}");
+        }
+        let kept = if cfg!(windows) { "C:/Windows" } else { "/etc" };
+        let away = format!("l --out={kept}/a return(1)");
+        for step in [
+            "cfg set studioProgram ./a",
+            "plugin install ./a",
+            &away,
+            "lc -o .git/hooks/a return(1)",
+        ] {
+            assert!(
+                reaches_out(&line(step, None).args, &root).is_some(),
+                "{step}"
+            );
+        }
     }
 
     #[test]

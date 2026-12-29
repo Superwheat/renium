@@ -41,7 +41,7 @@ use crate::studio::renium::{self, Kind};
 use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, exact_path_key as path_text,
-    path_extension_is, path_word, place_file_path, write_bytes_if_changed,
+    path_extension_is, path_word, place_file_path, unless_gone, write_bytes_if_changed,
 };
 use crate::system::tools::child_command;
 
@@ -2726,7 +2726,7 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
                 && path.extension().and_then(OsStr::to_str) == Some("md")
                 && !expected.contains(&path)
             {
-                fs::remove_file(path)?;
+                unless_gone(fs::remove_file(path))?;
             }
         }
     }
@@ -3613,6 +3613,14 @@ pub(crate) fn agent_instruction_version(contents: &str) -> Option<&str> {
         .next()?
         .strip_prefix(AGENT_VERSION_PREFIX)?
         .strip_suffix(AGENT_VERSION_SUFFIX)
+}
+
+/// The name and text of every guide.
+#[cfg(test)]
+pub(crate) fn guide_texts() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let main = [("RENIUM.md", EMBEDDED_AGENT_INSTRUCTIONS)];
+    main.into_iter()
+        .chain(EMBEDDED_AGENT_GUIDES.iter().copied())
 }
 
 pub(crate) fn embedded_guide_names() -> Vec<&'static str> {

@@ -217,7 +217,9 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
             || lower.contains("plugin bridge did not connect");
         return automation::Failure::new("timeout", message, waiting_for_connection, "studios");
     }
-    if message.contains(crate::studio::bridge::BUSY) {
+    if message.contains(crate::studio::bridge::BUSY)
+        || message.contains(crate::studio::bridge::SEND_AGAIN)
+    {
         return automation::Failure::new("busy", message, true, "retry");
     }
     if lower.contains("connection reset")
@@ -228,7 +230,8 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     {
         return automation::Failure::new("bridge_off", message, true, "studios");
     }
-    if lower.contains("no studio runtime")
+    if message.contains(crate::studio::diagnosis::NOT_CONNECTED)
+        || lower.contains("no studio runtime")
         || lower.contains("no connected")
         || lower.contains("no plugin bridge")
         || lower.contains("pinned studio runtime disconnected")
@@ -236,7 +239,9 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
     {
         return automation::Failure::new("no_studio", message, false, "studios");
     }
-    if lower.contains("only ") && lower.contains("bridge channel") {
+    if message.contains(crate::studio::bridge::NOT_YET)
+        || lower.contains("only ") && lower.contains("bridge channel")
+    {
         return automation::Failure::new("bridge_off", message, true, "studios");
     }
     if lower.contains("multiple studio") || lower.contains("ambiguous") {
@@ -1570,9 +1575,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         .collect::<Vec<_>>();
     let local_count = studios.iter().filter(|studio| studio.local).count();
     if local_action == "ask" && local_count > 0 {
-        bail!(
-            "{local_count} connected local Studio place(s) need a close choice before the plugin can be updated: add --local-places save-and-close, leave-open or terminate"
-        );
+        bail!(crate::app::update::local_places_need_a_choice(local_count));
     }
     // One order for every update, so that two never wait for each other.
     studios.sort_by(|one, other| one.runtime_id.cmp(&other.runtime_id));
@@ -2495,6 +2498,20 @@ fn studio_state_within(bridge: &BridgeServer, runtime_id: &str, seconds: f64) ->
     }
 }
 
+/// Studio tells every Edit window that the test ended when that of any Studio
+/// did. One whose windows still run goes on.
+fn keep_running(bridge: &BridgeServer, runtime_id: &str, clients: &[Value], state: &mut Value) {
+    let has_test_window = clients.iter().any(|client| {
+        client["role"] == "play-server" && client["launchEditRuntimeId"] == runtime_id
+    });
+    if state["playRunning"] == false
+        && has_test_window
+        && crate::studio::automation::test_goes_on(bridge, runtime_id)
+    {
+        state["playRunning"] = json!(true);
+    }
+}
+
 fn studio_status_result(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2583,7 +2600,10 @@ fn studio_status_result(
     let studio_state = if let Some(runtime_id) = context.runtime_id.as_deref().filter(|_| has_edit)
     {
         match studio_state_within(bridge, runtime_id, bridge_wait_seconds) {
-            Ok(state) => Some(state),
+            Ok(mut state) => {
+                keep_running(bridge, runtime_id, &clients, &mut state);
+                Some(state)
+            }
             Err(error) => {
                 result["stateError"] = json!(format!("{error:#}"));
                 None
@@ -2836,8 +2856,8 @@ fn luau_operation(
         reconcile::place_targets(&mut chunk.given, &synced, &Default::default())?;
         chunk.placed = Standing::All;
     }
-    let step =
-        parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
+    let step = parsed.runner.keep_alive.is_some()
+        && (parsed.server || parsed.client || parsed.player.is_some());
     let run = |chunk: Option<&StudioChunk>, tracking: Option<Value>| {
         let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
         let code = chunk.map_or(parsed.code, |chunk| Some(chunk.text()));
@@ -3381,8 +3401,20 @@ fn automation_retry_is_safe(
             && parameters.get("verify").and_then(Value::as_bool) == Some(true)))
 }
 
-fn operation_failure(operation: u16, error: anyhow::Error) -> automation::Failure {
+fn operation_failure(
+    operation: u16,
+    parameters: &Value,
+    error: anyhow::Error,
+) -> automation::Failure {
+    // It replaced nothing yet, and a second pull keeps the edit that came
+    // between, unless it was told to replace local work.
+    let starts_over = operation == op::PULL
+        && error.is::<crate::snapshot::export::ProjectFilesChanged>()
+        && parameters.get("replaceLocal").and_then(Value::as_bool) != Some(true);
     let mut failure = automation_failure(error);
+    if starts_over {
+        failure.0.rt = 1;
+    }
     if operation == op::PUSH && failure.0.c == "conflict" {
         // Successful rollback preserves the outside edit. Replaying a full
         // replacement against that new baseline would overwrite it again.
@@ -3395,6 +3427,7 @@ fn operation_failure(operation: u16, error: anyhow::Error) -> automation::Failur
 /// closed only follows from that.
 fn failure_with(
     operation: u16,
+    parameters: &Value,
     context: &automation::BoundContext,
     bridge: &BridgeServer,
 ) -> impl Fn(anyhow::Error) -> automation::Failure + Copy {
@@ -3408,7 +3441,7 @@ fn failure_with(
         } else {
             error
         };
-        operation_failure(operation, error)
+        operation_failure(operation, parameters, error)
     }
 }
 
@@ -3436,7 +3469,7 @@ fn automation_dispatch_with_retry(
         }
         Ok(result)
     };
-    let failed = failure_with(operation, context, bridge);
+    let failed = failure_with(operation, parameters, context, bridge);
     let first = automation_dispatch_operation(
         operation,
         context,
@@ -3723,7 +3756,7 @@ fn automation_dispatch_managed(
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     drop(selecting);
     let result = if operation == op::PULL {
-        let failed = failure_with(operation, context, bridge);
+        let failed = failure_with(operation, parameters, context, bridge);
         let live = state.live_sync().has_session(context.id);
         let pull = || {
             automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, live)
@@ -6356,6 +6389,9 @@ fn play_window(
     })
 }
 
+/// A request that waited longer for its turn had another command before it.
+const BEHIND_ANOTHER: Duration = Duration::from_millis(20);
+
 /// Runs one request behind its gate: `None` runs unqueued, `Some(None)`
 /// behind the Edit gate and `Some(Some(gate))` behind that play gate.
 fn execute_gated(
@@ -6390,12 +6426,11 @@ fn execute_gated(
     let cancelled = |error: anyhow::Error| {
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
-    if matches!(gate, Some(None))
-        && matches!(request.op, op::LUAU | op::WAIT | op::SHOT)
-        && let Some(context) = request.cx
-    {
+    let finds_files =
+        matches!(gate, Some(None)) && matches!(request.op, op::LUAU | op::WAIT | op::SHOT);
+    if finds_files && let Some(context) = request.cx {
         let _files = crate::app::profile::span("wait for the files saved before");
-        state.live_sync().wait_for_saved_files(context);
+        state.live_sync().wait_for_saved_files(context, None);
     }
     let queued = crate::daemon::memory::queue_request(
         served_name(request, state),
@@ -6456,13 +6491,23 @@ fn execute_gated(
             _edit: Some(bind_request_edit_runtime(&owner)),
             ..RequestGuard::default()
         }),
-        Some(None) => Some(edit_request_guard(
-            request,
-            state,
-            bridge,
-            bridge_wait_seconds,
-            request_lease.map(Arc::as_ref),
-        )?),
+        Some(None) => {
+            let lease = request_lease.map(Arc::as_ref);
+            let turn = || edit_request_guard(request, state, bridge, bridge_wait_seconds, lease);
+            let asked = Instant::now();
+            let mut guard = turn()?;
+            if finds_files
+                && asked.elapsed() > BEHIND_ANOTHER
+                && let Some(context) = request.cx
+                && state.live_sync().delivers_file_edits(context)
+            {
+                // Live Sync waited behind the other command as well.
+                drop(guard);
+                (state.live_sync()).wait_for_saved_files(context, Some(Instant::now()));
+                guard = turn()?;
+            }
+            Some(guard)
+        }
     };
     drop(gate_wait);
     let window = play_window(request, state, bridge);
@@ -6956,6 +7001,30 @@ pub(crate) fn oversized_automation_request_response() -> automation::Response {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_command_without_a_studio_says_so() {
+        for message in [
+            "No Studio runtime is bound to this context",
+            "Live Sync has no Studio runtime",
+            crate::studio::diagnosis::NOT_CONNECTED,
+        ] {
+            let failure = classify_failure(&anyhow!(message)).0;
+            assert_eq!((failure.c.as_str(), failure.rt), ("no_studio", 0));
+        }
+    }
+
+    #[test]
+    fn a_play_that_is_not_ready_can_be_asked_again() {
+        use crate::studio::bridge::{NOT_YET, SEND_AGAIN};
+        for (message, code) in [
+            (format!("The server of this Play {NOT_YET}"), "bridge_off"),
+            (format!("Player1 {SEND_AGAIN}"), "busy"),
+        ] {
+            let failure = classify_failure(&anyhow!(message)).0;
+            assert_eq!((failure.c.as_str(), failure.rt), (code, 1));
+        }
+    }
 
     #[test]
     fn a_push_says_unchanged_only_where_studio_holds_every_value() {
@@ -8942,6 +9011,7 @@ mod tests {
 
         let push = operation_failure(
             op::PUSH,
+            &json!({}),
             anyhow::anyhow!(
                 "Studio rolled the transaction back before its commit response was received: Studio changed ReplicatedStorage while the filesystem transaction was staged; retry the sync"
             ),
@@ -8949,6 +9019,18 @@ mod tests {
         assert_eq!(push.0.c, "conflict");
         assert_eq!(push.0.rt, 0);
         assert!(!automation_retry_is_safe(op::PUSH, &json!({}), &push));
+
+        let edited_meanwhile = |operation, parameters: Value| {
+            let edited = crate::snapshot::export::ProjectFilesChanged("src/A.luau".into());
+            let error = anyhow::Error::new(edited).context("Failed to publish");
+            operation_failure(operation, &parameters, error).0.rt
+        };
+        assert_eq!(edited_meanwhile(op::PULL, json!({})), 1);
+        assert_eq!(
+            edited_meanwhile(op::PULL, json!({ "replaceLocal": true })),
+            0
+        );
+        assert_eq!(edited_meanwhile(op::PUSH, json!({})), 0);
     }
 
     #[test]
