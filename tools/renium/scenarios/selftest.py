@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -184,6 +185,18 @@ def isolated_rows(first_reason: str) -> list[str]:
         run.ABORT_FILE.unlink(missing_ok=True)
 
 
+# What a program started by a run without a console says of its own: whether it has one, and one with a window.
+OWN_CONSOLE = "import ctypes; w = ctypes.windll; print(w.kernel32.GetConsoleCP() != 0, bool(w.user32.IsWindowVisible(w.kernel32.GetConsoleWindow())))"
+WITHOUT_CONSOLE = "import sys; sys.path.insert(0, sys.argv[1]); import run, subprocess; subprocess.run([sys.executable, '-I', '-c', sys.argv[2]], stdout=sys.stdout)"
+
+
+def programs_open_no_window():
+    if os.name == "nt":
+        argv = [sys.executable, "-I", "-c", WITHOUT_CONSOLE, str(Path(run.__file__).parent), OWN_CONSOLE]
+        said = subprocess.run(argv, capture_output=True, text=True, timeout=60, creationflags=subprocess.DETACHED_PROCESS)
+        assert said.stdout.split() == ["True", "False"], (said.stdout, said.stderr)
+
+
 def main() -> int:
     child_dir = WORK / "child"
     child_dir.mkdir(parents=True)
@@ -255,6 +268,8 @@ def main() -> int:
     assert reset_after_a_failed_push("push failed") == "reopen"
     assert isolated_rows(HELD) == ["fail", "abort"]
     assert isolated_rows("Sign is missing") == ["fail", "pass"]
+
+    programs_open_no_window()
 
     shutil.rmtree(WORK, ignore_errors=True)
     print("scenario runner self-test passed")
