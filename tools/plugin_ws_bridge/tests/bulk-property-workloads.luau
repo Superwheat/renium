@@ -1248,6 +1248,19 @@ do
 	local listeners = #scored.AttributeChanged.listeners
 	assert(listeners == 0, `N4: stopping tracking after lazy promote + native import must leave 0 attribute listeners (got {listeners})`)
 
+	-- "Syncback properties" holds attributes back while Studio tells of them.
+	w, tracker = harness()
+	scored = part("HeldAttr", w.roots.Workspace, "dbg-held", { Score = 1 })
+	w.roots.Workspace.children[1] = scored
+	relayed(w, tracker, "held-guard", WS, LAZY_RELAY, { "lazyTracking" })
+	for _, sent in { false, true } do
+		tracker.setOptions({ syncbackProperties = sent })
+		w.relayChanged.fire(scored)
+		local dirty = #tracker.getState({ start = false }).dirtyServices
+		assert(dirty == (if sent then 1 else 0), `an attribute with syncbackProperties = {sent} left {dirty} dirty services`)
+	end
+	tracker.stop()
+
 	w, tracker = harness()
 	local flags = { Flag = false }
 	local stored = part("RepAttr", w.roots.ReplicatedStorage, "dbg-n6-rep", flags)
