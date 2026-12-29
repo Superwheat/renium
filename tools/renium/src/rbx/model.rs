@@ -69,7 +69,7 @@ use crate::system::files::{
     service_settings_path, validate_filesystem_instance_name, write_bytes_if_changed,
     write_json_file,
 };
-use crate::system::listing::{Kind, link_refusal};
+use crate::system::listing::{Kind, is_apple_double, link_refusal};
 use crate::system::text::few;
 
 /// Service roots are addressed by class, even when their saved Name differs.
@@ -1244,7 +1244,7 @@ fn directory_entries(directory: &Path) -> Result<Vec<Entry>> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        if !lent.contains(&name) {
+        if !lent.contains(&name) && !is_apple_double(&entry.path()) {
             entries.push(Entry {
                 path: entry.path(),
                 name,

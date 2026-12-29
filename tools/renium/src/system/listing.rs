@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::cell::{LazyCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::marker::PhantomData;
@@ -547,7 +547,7 @@ fn entries_of(folder: &Path) -> std::io::Result<Entries> {
             continue;
         };
         let name = entry.file_name();
-        if name != ".renium" && !is_apple_double(folder, &name) {
+        if name != ".renium" && !is_apple_double(&entry.path()) {
             let behind = (kind == Kind::Link).then(|| around.behind(&entry.path()));
             let is_link = behind.is_some();
             found.push((name, behind.flatten().unwrap_or(kind), is_link));
@@ -562,12 +562,12 @@ fn entries_of(folder: &Path) -> std::io::Result<Entries> {
     Ok(found)
 }
 
-/// Whether macOS made the file `name` for what a disk cannot keep with a file:
-/// one stands beside each on some drives, and in archives made on a Mac.
-fn is_apple_double(folder: &Path, name: &OsStr) -> bool {
+/// Whether macOS made this file for what a disk cannot keep with a file: one
+/// stands beside each on some drives, and in archives made on a Mac.
+pub(crate) fn is_apple_double(file: &Path) -> bool {
     let mut start = [0; 4];
-    name.as_encoded_bytes().starts_with(b"._")
-        && fs::File::open(folder.join(name))
+    (file.file_name()).is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+        && fs::File::open(file)
             .and_then(|mut file| file.read_exact(&mut start))
             .is_ok()
         && start == [0, 5, 22, 7]
