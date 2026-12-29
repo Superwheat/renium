@@ -739,7 +739,8 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     search.check(matched > 0)?;
     let hint = (matched == 0).then(|| {
         let of_source = || "script source is searched with -s TEXT".to_string();
-        search.hint().or_else(|| is_words.then(of_source))
+        let below = || args.search.service_hint();
+        (search.hint().or_else(below)).or_else(|| is_words.then(of_source))
     });
     let hint = hint.flatten();
     let hint = hint.or_else(|| search.case_note().map(str::to_string));

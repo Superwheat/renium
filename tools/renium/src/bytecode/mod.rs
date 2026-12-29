@@ -1764,6 +1764,7 @@ fn find(mut args: FindArgs, lines: bool) -> Result<(Find, FindArgs, Option<Strin
         let path = quoted(path);
         format!("`--parent {path}` searches below the nearest to that name")
     });
+    let below = below.or_else(|| args.search.service_hint());
     let hints = Vec::from_iter(search.hint().into_iter().chain(below));
     let left_out = match (find.matched, find.printed) {
         (0, _) => Some(hints.join("; ")).filter(|hints| !hints.is_empty()),

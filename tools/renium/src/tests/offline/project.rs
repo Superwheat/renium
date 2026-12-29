@@ -406,6 +406,27 @@ end
                 "local n = game:GetService(\"ReplicatedStorage\").Prices\nassert(n:IsA(\"ModuleScript\"))\n",
             ),
             (
+                "checks/Values.luau",
+                r#"local frame = CFrame.fromOrientation(0.4, -1.1, 2.3) + Vector3.new(1, 2, 3)
+local x, y, z = frame:ToOrientation()
+print(string.format("%.1f %.1f %.1f", x, y, z))
+local other = CFrame.fromAxisAngle(Vector3.new(1, 2, -3), 1.2) * CFrame.Angles(0.3, 0.5, -0.7)
+local half = frame:Lerp(other, 0.5)
+assert(half:Lerp(other, 1):FuzzyEq(other, 0.001) and frame:Lerp(other, 0):FuzzyEq(frame, 0.001))
+assert(math.abs(frame:AngleBetween(half) * 2 - frame:AngleBetween(other)) < 0.001)
+for _, order in Enum.RotationOrder:GetEnumItems() do
+    local a, b, c = other:ToEulerAngles(order)
+    assert(CFrame.fromEulerAngles(a, b, c, order):FuzzyEq(other, 0.001), order.Name)
+end
+local from, to = Vector3.new(1, 2, 3).Unit, Vector3.new(-2, 0, 1).Unit
+assert((CFrame.fromRotationBetweenVectors(from, to) * from):FuzzyEq(to, 0.001))
+assert(math.abs(Random.new(5):NextUnitVector().Magnitude - 1) < 0.001)
+assert(frame.lookVector == frame.LookVector and Vector2.new(5, 7) // 2 == Vector2.new(2, 3))
+return true, { near = Ray.new(Vector3.zero, Vector3.xAxis):Distance(Vector3.new(9, 3.5, 0)) }
+"#,
+            ),
+            ("checks/Missing.luau", "CFrame.fromNothing(1)\n"),
+            (
                 "checks/Thread.luau",
                 "task.spawn(function() error(\"lost\") end)\ntask.defer(function() error(\"later\") end)\ngame:GetService(\"RunService\").Heartbeat:Once(function() error(\"frame\") end)\ntask.wait()\n",
             ),
@@ -430,6 +451,17 @@ end
     assert_eq!(
         run(&["src/ServerStorage/Other.test.luau"]).ok()["passed"],
         1
+    );
+    // A script asked for by name tells what it prints and returns, wherever it
+    // lies and however it ends.
+    let values = run(&["checks/Values.luau"]).ok();
+    assert_eq!(values["returned"], "true, {near = 3.5}", "{values}");
+    assert_eq!(values["printed"], json!(["0.4 -1.1 2.3"]));
+    let missing = run(&["checks/Missing.luau"]).value;
+    let told = missing["failures"].to_string();
+    assert!(
+        told.contains("CFrame.fromNothing does not exist in a test without Studio"),
+        "{missing}"
     );
     let threads = run(&["checks/Thread.luau"]).value;
     assert_eq!(

@@ -3627,7 +3627,7 @@ fn same_but_for_returns(one: &[u8], other: &[u8]) -> bool {
 }
 
 const EMBEDDED_AGENT_INSTRUCTIONS: &str = include_str!("../../../renium-agents.md");
-const EMBEDDED_AGENT_GUIDES: &[(&str, &str)] = &[
+pub(crate) const EMBEDDED_AGENT_GUIDES: &[(&str, &str)] = &[
     (
         "best-practices/debugging.md",
         include_str!("../../../renium-guides/best-practices/debugging.md"),
@@ -4172,14 +4172,14 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
         && !topic.contains(' ')
         && rbx_reflection_database::get()
             .is_ok_and(|database| database.classes.contains_key(topic));
-    let (commands, whole) = if roblox_class || topic.is_empty() {
-        (String::new(), false)
-    } else {
-        docs_for_job(topic)
-    };
-    if whole {
-        return Ok(commands);
+    let mut own = DocsAnswer::default();
+    if !roblox_class && !topic.is_empty() {
+        own = docs_for_job(topic);
     }
+    if own.is_whole {
+        return Ok(own.commands + &own.section);
+    }
+    let commands = own.commands + &own.pointer;
     let lines = CLI_DOCS.lines().collect::<Vec<_>>();
     let Some(start) = lines
         .iter()
@@ -4189,7 +4189,9 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
         .filter(|_| !roblox_class)
     else {
         return match roblox(topic) {
-            Err(_) if !commands.is_empty() => Ok(commands),
+            Err(_) if !(commands.is_empty() && own.section.is_empty()) => {
+                Ok(commands + &own.section)
+            }
             found => Ok(commands + &found?),
         };
     };
@@ -4206,33 +4208,60 @@ fn docs_topic(topic: &str, roblox: impl FnOnce(&str) -> Result<String>) -> Resul
     Ok(commands + &lines[start..end].join("\n") + "\n")
 }
 
-/// The commands for the job `topic` names, a line each, and whether that and
-/// the part of the guides on them is the whole answer.
-fn docs_for_job(topic: &str) -> (String, bool) {
+/// What Renium says itself on a question to `rbx docs`.
+#[derive(Default)]
+struct DocsAnswer {
+    /// The commands for the job, a line each.
+    commands: String,
+    /// The section of the guides on it and the commands that print more.
+    section: String,
+    /// A line that only names the sections, for a question that is more likely
+    /// about Roblox.
+    pointer: String,
+    /// Whether the commands and the section are the whole answer.
+    is_whole: bool,
+}
+
+fn docs_for_job(topic: &str) -> DocsAnswer {
     let root = crate::cli::command();
     let (lines, whole) = crate::cli::jobs::asked(&root, topic);
     let kind = crate::cli::jobs::kind_of_work(topic)
         .filter(|_| topic.split_whitespace().nth(1).is_some())
         .map(|kind| format!("rbx docs best-practices/{kind}: how to do this kind of work well\n"));
-    if lines.is_empty() {
-        return (kind.map(|kind| kind + "\n").unwrap_or_default(), false);
+    let mut answer = DocsAnswer {
+        commands: lines
+            .iter()
+            .map(|line| format!("rbx {line}: {}\n", crate::cli::jobs::about(&root, line)))
+            .chain(kind)
+            .collect(),
+        is_whole: whole,
+        ..DocsAnswer::default()
+    };
+    if !answer.commands.is_empty() {
+        answer.commands.push('\n');
     }
-    let mut told = lines
-        .iter()
-        .map(|line| format!("rbx {line}: {}\n", crate::cli::jobs::about(&root, line)))
-        .chain(kind)
-        .collect::<String>();
-    told.push('\n');
-    if whole {
-        let guides = EMBEDDED_AGENT_GUIDES;
-        if let Some(section) = crate::cloud::docs::section_on(topic, &lines, guides) {
-            told.push_str(&format!("{section}\n\n"));
+    let one_name = !topic.contains(' ') && topic.starts_with(|first: char| first.is_uppercase());
+    let found = Some(topic)
+        .filter(|_| !one_name && !crate::cli::jobs::names_an_api(topic))
+        .and_then(|topic| crate::cli::guides::find(topic, (&lines, whole), EMBEDDED_AGENT_GUIDES));
+    if let Some(found) = found {
+        answer.is_whole |= found.by_name || crate::cli::guides::is_ours(topic);
+        let (first, others) = found.calls.split_first().expect("the section found is one");
+        answer.section = format!("rbx docs {first}\n{}\n", found.text);
+        if !others.is_empty() {
+            let others = others.iter().map(|call| format!("`rbx docs {call}`"));
+            let others = others.collect::<Vec<_>>().join(", ");
+            answer.section.push_str(&format!("Also: {others}\n"));
         }
-        told.push_str(&format!(
-            "Roblox's own pages on this: rbx docs roblox {topic}\n"
-        ));
+        if found.sure {
+            answer.pointer = format!("Renium's guide on this: `rbx docs {first}`\n\n");
+        }
     }
-    (told, whole)
+    if answer.is_whole {
+        let more = format!("Roblox's own pages on this: rbx docs roblox {topic}\n");
+        answer.section.push_str(&more);
+    }
+    answer
 }
 
 fn html_escape(text: &str) -> String {
@@ -4812,7 +4841,7 @@ mod tests {
             ("walk to a point", "rbx go: ", "Roblox: walk to"),
             ("go", "rbx go: ", "rbx docs "),
             ("switch device", "rbx dev: ", "rbx docs "),
-            ("memory leak", "rbx perf: ", "rbx docs "),
+            ("memory leak", "rbx perf --repeat: ", "## Memory leaks"),
             ("frame rate", "rbx perf: ", "rbx docs "),
             ("wait for something", "rbx wait: ", "Roblox: wait"),
             ("RENIUM/playtest.md", "# Play", "rbx play -r"),
@@ -4824,7 +4853,11 @@ mod tests {
             ("import a model", "rbx mip: ", "Roblox: import a model"),
             ("turn a place file into files", "rbx pi: ", "rbx docs "),
             ("git merge conflict", "rbx vcm: ", "rbx docs "),
-            ("why does studio not connect", "rbx status: ", "Roblox: why"),
+            (
+                "why does studio not connect",
+                "rbx status: ",
+                "## Studio is busy, frozen or not connected",
+            ),
             (
                 "save player data",
                 "rbx docs best-practices/saves: ",
@@ -4833,9 +4866,34 @@ mod tests {
             (
                 "lag on phones",
                 "rbx docs best-practices/performance: ",
-                "Roblox: lag",
+                "rbx docs roblox lag",
             ),
-            ("test with two players", "rbx play -p 2: ", "Roblox: "),
+            (
+                "test with two players",
+                "rbx play -p 2: ",
+                "## Several players",
+            ),
+            (
+                "what costs most fps",
+                "rbx perf scene: milliseconds",
+                "## What costs",
+            ),
+            (
+                "switch things off one by one and measure the frame time",
+                "rbx perf --variant: ",
+                "## Is it faster",
+            ),
+            (
+                "run a script without Studio",
+                "rbx test --offline: ",
+                "## Tests without Studio",
+            ),
+            (
+                "my listener stops after two minutes",
+                "rbx docs runtime listeners",
+                "## Listeners",
+            ),
+            ("playtest kept checks", "", "## Kept checks"),
             (
                 "rejoin and read the save",
                 "rbx test --rejoin: ",
@@ -4851,10 +4909,14 @@ mod tests {
                 "rbx bs --where: ",
                 "Roblox: ",
             ),
-            ("undo my last push", "rbx rev: ", "Roblox: "),
+            ("undo my last push", "rbx rev: ", "## File-backed undo"),
             ("push one script", "rbx ps: ", "rbx docs "),
             ("pull changes from studio", "rbx pl: ", "rbx docs "),
-            ("compare two versions of a place", "rbx cmp: ", "Roblox: "),
+            (
+                "compare two versions of a place",
+                "rbx cmp: ",
+                "data-inspect compare",
+            ),
             ("set up a new project", "rbx init: ", ""),
             ("simulate slow internet", "rbx net: ", "rbx docs "),
             ("stop the running test", "rbx play -x: ", "rbx docs "),
@@ -4932,9 +4994,13 @@ mod tests {
             }
         }
         for (line, ..) in crate::cli::jobs::ONLINE {
-            let lines = [line.to_string()];
-            let shown = crate::cloud::docs::section_on("", &lines, EMBEDDED_AGENT_GUIDES);
-            if shown.is_none() {
+            let shown = [
+                format!("rbx {line} "),
+                format!("`{line}"),
+                format!("rbx {line}`"),
+            ];
+            let mut guides = EMBEDDED_AGENT_GUIDES.iter();
+            if !guides.any(|(_, text)| shown.iter().any(|shown| text.contains(shown))) {
                 wrong.push(format!("no guide shows rbx {line}"));
             }
         }
@@ -4945,15 +5011,27 @@ mod tests {
             "Focus",
             "Humanoid.MoveTo",
             "string.find",
+        ] {
+            let text = docs(topic);
+            if text != format!("Roblox: {topic}") {
+                wrong.push(format!("{topic}: {text}"));
+            }
+        }
+        // How a game is made is for Roblox to say; a section of Renium that has
+        // all the words is only named.
+        for topic in [
             "touch a part to give coins",
             "walk speed",
             "point light",
             "award a badge",
             "kick a player",
             "a private server",
+            "tween a part",
+            "memory store queue",
         ] {
             let text = docs(topic);
-            if text != format!("Roblox: {topic}") {
+            let named = text.strip_suffix(&format!("Roblox: {topic}"));
+            if named.is_none_or(|named| named.lines().count() > 2 || named.contains("\n#")) {
                 wrong.push(format!("{topic}: {text}"));
             }
         }
