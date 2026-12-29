@@ -874,8 +874,6 @@ class Session:
 
     def __init__(self, size: str, label: str):
         source = FIXTURES[size]
-        if not source.is_dir():
-            raise RuntimeError(f"fixture missing: {source}")
         self.size = size
         self.source = source
         self.root = SESSION_ROOT / f"{label}-{int(time.time())}-{os.getpid()}"
@@ -1015,6 +1013,9 @@ class Session:
 
 def run_session(scenarios: list[Scenario], size: str, label: str, keep: bool, order_seed: int, progress: Path | None = None, earlier: list[dict] | None = None) -> list[dict]:
     outcomes = []
+    if not FIXTURES[size].is_dir():
+        print(f"SKIP {len(scenarios)} {size} row(s): no project at {FIXTURES[size]}", flush=True)
+        return [{"id": row.id, "title": row.title, "size": row.size, "status": "skip", "reason": f"no project at {FIXTURES[size]}", "seconds": 0, "log": []} for row in scenarios]
     session = Session(size, label)
     ctx = session.context(scenarios[0])
     failed_any = False
