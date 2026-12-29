@@ -477,6 +477,12 @@ pub(crate) struct Caller {
     /// Whether it passes on what is told beside the answer.
     #[serde(default)]
     pub(crate) hears: bool,
+    /// The name of the turn in Studio it belongs to.
+    #[serde(default)]
+    pub(crate) turn: String,
+    /// Whether it is an agent's, which waits while Studio is another's.
+    #[serde(default)]
+    pub(crate) is_agent: bool,
 }
 
 static COMMAND_LINE: Mutex<String> = Mutex::new(String::new());
@@ -530,7 +536,14 @@ fn this_caller() -> Caller {
         process: std::process::id(),
         command: COMMAND_LINE.lock_recover().clone(),
         hears: HEARS.get() && !crate::system::is_stderr_discarded(),
+        turn: crate::app::context::turn(),
+        is_agent: crate::project::workflows::an_agent_runs_this(),
     }
+}
+
+/// The command line this process runs.
+pub(crate) fn command_line() -> String {
+    COMMAND_LINE.lock_recover().clone()
 }
 
 /// Who sent the request this thread is serving.
@@ -1924,11 +1937,11 @@ fn ask_daemon(
         .get("id")
         .and_then(Value::as_u64)
         .context("Daemon bind response omitted the context ID")?;
-    if presence::waits_for_turn(bridge_wait_seconds)
-        && presence::edits_studio_directly(operation, &parameters)
-    {
-        presence::wait_for_play_to_end(project_root, bridge_wait_seconds)?;
-    }
+    let waits = presence::waits_for_turn(bridge_wait_seconds)
+        && presence::edits_studio_directly(operation, &parameters);
+    let _turn = waits
+        .then(|| automation::turn::for_this_command(project_root, bridge_wait_seconds))
+        .transpose()?;
     let requires_review = opcode.requires_review(&parameters, approved);
     let response = send_operation_requests(
         operation,

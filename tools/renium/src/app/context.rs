@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static CLI_PROJECT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PERSISTENT_PLACE: Mutex<Option<String>> = Mutex::new(None);
+static TURN: Mutex<Option<String>> = Mutex::new(None);
 static STEP_STDIN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 #[derive(Clone, Default)]
 pub(crate) struct SelectedContext {
@@ -237,6 +238,20 @@ pub(crate) fn persistent_place_selector() -> Option<String> {
     PERSISTENT_PLACE.lock_recover().clone()
 }
 
+/// Names the turn in Studio that this command belongs to.
+pub(crate) fn set_turn(name: Option<String>) {
+    *TURN.lock_recover() = name;
+}
+
+/// The name of the turn in Studio that this command belongs to: `--turn`, else
+/// RENIUM_TURN, else none.
+pub(crate) fn turn() -> String {
+    let given = TURN.lock_recover().clone();
+    given
+        .or_else(|| std::env::var("RENIUM_TURN").ok())
+        .unwrap_or_default()
+}
+
 /// Whether this command opens places without a window, where it is told.
 pub(crate) fn set_headless(headless: Option<bool>) {
     *HEADLESS.lock_recover() = headless;
@@ -257,6 +272,7 @@ pub(crate) fn automation_stdio() -> bool {
 pub(crate) fn reset_for_step() {
     *CLI_PROJECT.lock_recover() = None;
     *PERSISTENT_PLACE.lock_recover() = None;
+    *TURN.lock_recover() = None;
     *SELECTED.lock_recover() = SelectedContext::default();
     AUTOMATION_STDIO.store(false, Ordering::Relaxed);
 }

@@ -19,6 +19,7 @@ pub(crate) mod processes;
 pub(crate) mod project_access;
 pub(crate) mod text;
 pub(crate) mod tools;
+pub(crate) mod vector;
 pub(crate) mod watch;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

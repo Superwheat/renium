@@ -136,7 +136,8 @@ rbx do buy item=Cat price=80                 # with other values
 - What `l --edit` steps change is in the Play that starts after them, and `do` undoes it when the check ends.
 - `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures.
 - An error that did not come when the check was kept fails it, whichever step it came in. Errors known then stand in its file as `# error:` lines. When a check fails, the reply names the scripts that changed since it last passed.
-- Values that vary between two sessions become `<varies>` and are no longer checked. When that hits the value you test, let it settle first (`--until`), or start with `--saves fresh` when the check changes saved data.
+- When something differs, `do` runs the check once more. What was as kept in one of the two runs is told and stays checked. A number that is a little different every time gets a range (`<0.4..0.66s>`), and only long ids and times become `<varies>`, which is not checked; the reply names both. Anything else fails with the old and both new values until you `--accept` it: that gives numbers a range and leaves other parts open. Let the value you test settle first (`--until`), and start with `--saves fresh` when the check changes saved data.
+- `rbx ps`, `rbx se` and `rbx ck` list `brokenChecks`: kept checks that use a function or module no script has any more, also in script files their steps run. `rbx ck --types` also finds arguments that no longer fit. `rbx sg` searches the checks and those files too.
 - It starts Play when the check needs it, leaves a session that was open running, and restarts one that is older than the place. It does not touch a Play someone started in Studio. Steps with `--saves copy` get a new copy of the real data on every run.
 
 ## Tests without Studio: unit tests, or any Luau script on the files
@@ -158,6 +159,6 @@ What only computes is tried this way in a second, also while Studio is busy: `re
 
 ## Shared sessions and leftover windows
 
-- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone.
+- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone. Agents that each need a Play of their own take turns with `rbx turn` ([links](links.md)).
 - When Studio closes, its Play is gone too. `play -r` starts the same session again.
 - The windows of a test you started close with their Edit window. Any that stayed (`orphans` in `status`) are closed by `rbx sx` or `rbx play -x` for this place, by `rbx play --kill-orphans` for every place.

@@ -914,15 +914,21 @@ def pi_project_pulls_once_then_syncs(ctx: Context):
 
 
 def pi_project_push_without_pull_makes_no_duplicates(ctx: Context):
-    """SYNC-252: a store push from a pi-imported project that skipped the pull matches instances
-    by path instead of duplicating them."""
+    """SYNC-252: store pushes from a project imported from the place that this Studio saved, without a
+    pull before, send what is new and what was edited since, and double nothing."""
     _offline(ctx)
+    ctx.rbx("save", timeout=120)
     ctx.rbx("pi", ctx.place, "-r", "imported", timeout=120)
     other = ctx.root / "imported"
+    alone = 'local n = 0 for _, c in ipairs(workspace:GetChildren()) do if c.Name == "Props" then n += 1 end end return n'
+    ctx.rbx("ba", "Workspace", "-n", "Pi252", "-c", "Folder", "-I", "Props", timeout=60, cwd=other)
+    pushed = ctx.rbx("ps", WORKSPACE, "-u", "--yes", timeout=120, cwd=other)
+    ctx.expect(pushed.pointer("/instances/created") == 1, f"only the new folder is made: {pushed.json}")
+    ctx.expect(_count(ctx, "workspace.Props") == 4 and ctx.luau(alone) == 1, "no duplicate instances")
     ctx.rbx("bs", "Workspace", "Props.Sign", "-p", "Value", "--str", "pi 252", cwd=other)
     pushed = ctx.rbx("ps", WORKSPACE, "-u", "--yes", timeout=120, cwd=other)
-    ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "pi 252", f"value pushed (N11: the push answered {pushed.json} and applied nothing)")
-    ctx.expect(_count(ctx, "workspace.Props") == 3 and ctx.luau('local n = 0 for _, c in ipairs(workspace:GetChildren()) do if c.Name == "Props" then n += 1 end end return n') == 1, "no duplicate instances")
+    ctx.expect(ctx.luau("return workspace.Props.Sign.Value") == "pi 252", f"value pushed: {pushed.json}")
+    ctx.expect(_count(ctx, "workspace.Props") == 4 and ctx.luau(alone) == 1, "no duplicate instances after the edit")
 
 
 def studio_instance_without_identity_matches_store_by_path(ctx: Context):

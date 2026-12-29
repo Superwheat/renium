@@ -22,6 +22,10 @@ const JOBS: &[(&str, &str)] = &[
     ("test --rejoin", "rejoin"),
     ("cs", "players"),
     ("status", "connect connection disconnect"),
+    (
+        "turn",
+        "turns queue line reserve lock claim share sharing agents busy",
+    ),
     ("so", "open launch published"),
     ("ro", "restart"),
     ("rs", "record recording recordings video film clip"),
