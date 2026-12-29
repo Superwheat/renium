@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer leaves it in Studio twice after `rbx ps`, nor renames it to `Name_2` there after `rbx lon`. It keeps its name in Studio, and its file takes the name it has in the new folder.
+- **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 
 ## 0.7.9 - 2026-12-29
 
