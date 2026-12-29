@@ -1653,6 +1653,9 @@ impl ExportProjectStage {
                     }
                     self.active = false;
                 }
+                if cfg!(target_os = "linux") && replaces && destination.is_dir() {
+                    tell_watchers(project_root, relative, &current);
+                }
                 // The replacement goes where the path it replaces is kept, and
                 // the two change places in one step: a Git command that found
                 // the path missing would take it for deleted.
@@ -1692,7 +1695,7 @@ impl ExportProjectStage {
                     if let Some(swap) = swaps.last_mut() {
                         swap.placed = true;
                     }
-                    if replaces && destination.is_dir() {
+                    if cfg!(not(target_os = "linux")) && replaces && destination.is_dir() {
                         tell_watchers(project_root, relative, &current);
                     }
                     #[cfg(test)]
@@ -2156,6 +2159,7 @@ impl ExportProjectStage {
         let both = SyncedFiles {
             path: files.path.clone(),
             hashes: Arc::new(both.collect()),
+            ..Default::default()
         };
         // Without work of their own the files say the same another way.
         let same = pulled.own.is_empty() && pulled.conflicts.is_empty();
@@ -3104,6 +3108,8 @@ pub(crate) type SettledFiles = PathMap<Option<String>>;
 pub(crate) struct SyncedFiles {
     pub(crate) path: PathBuf,
     pub(crate) hashes: Arc<PathMap<String>>,
+    /// Those of the folders lost since that Live Sync had there.
+    pub(crate) folders: HashSet<PathBuf>,
 }
 
 pub(crate) fn publish_digest(entry: Option<&PublishEntryState>) -> Option<&str> {
@@ -3330,14 +3336,22 @@ impl SyncedFiles {
             Err(error) => return Err(error.into()),
         };
         if let Some(hashes) = Notes::of(&bytes) {
-            return Ok(Some(Self { path, hashes }));
+            return Ok(Some(Self {
+                path,
+                hashes,
+                folders: HashSet::new(),
+            }));
         }
         let hashes = rmp_serde::from_slice::<PathMap<_>>(&bytes).or_else(|_| {
             rmp_serde::from_slice::<(BTreeSet<PathBuf>, _)>(&bytes).map(|(_, hashes)| hashes)
         });
         Ok(hashes.ok().map(Arc::new).map(|hashes| {
             Notes::keep(bytes, &hashes);
-            Self { path, hashes }
+            Self {
+                path,
+                hashes,
+                folders: HashSet::new(),
+            }
         }))
     }
 
@@ -3460,6 +3474,7 @@ impl SyncedFiles {
         let synced = Self {
             path: self.path,
             hashes: Arc::new(files),
+            ..Default::default()
         };
         synced.write()?;
         if aside != known {
@@ -3606,6 +3621,7 @@ impl SyncedFiles {
         let copy = Self {
             path: path.to_path_buf(),
             hashes: Arc::clone(&self.hashes),
+            ..Default::default()
         };
         copy.write()?;
         let nothing = sha256_hex(b"{}");
@@ -3722,6 +3738,7 @@ fn a_pull_keeps_every_local_file_that_differs_from_the_last_sync() {
                     .map(|path| (PathBuf::from(path), digest.clone()))
                     .collect(),
             ),
+            ..Default::default()
         }
         .guard()
     };
@@ -4563,27 +4580,33 @@ fn copy_isolated_file(source: &Path, destination: &Path) -> Result<()> {
         .with_context(|| format!("Failed to stage {}", source.display()))
 }
 
-/// Sets the last write of each file at `relative` that was there before to
-/// what it is. A watcher is told of a folder that took the place of another,
-/// but not of the files in it, and an editor would go on showing the old text
-/// of one it has open.
+/// Sets what each file at `relative` that was there before has already, its
+/// permissions on Linux and its last write elsewhere. A watcher is told of a
+/// folder that took the place of another, but not of the files in it, and an
+/// editor would go on showing the old text of one it has open. On Linux this
+/// comes before the exchange: a watcher follows the new folder only later.
 fn tell_watchers(root: &Path, relative: &Path, before: &PathMap<PublishEntryState>) {
     let files = (before.at_and_below(relative))
         .filter(|(_, state)| matches!(state, PublishEntryState::File { .. }))
-        .map(|(path, _)| path)
+        .map(|(path, _)| root.join(path))
         .collect::<Vec<_>>();
     files.par_iter().for_each(|path| {
-        let mut options = fs::File::options();
-        options.read(true);
-        #[cfg(windows)]
+        #[cfg(target_os = "linux")]
+        let _ = fs::metadata(path).and_then(|about| fs::set_permissions(path, about.permissions()));
+        #[cfg(not(target_os = "linux"))]
         {
-            use std::os::windows::fs::OpenOptionsExt;
-            const READ_AND_WRITE_ATTRIBUTES: u32 = 0x180;
-            options.access_mode(READ_AND_WRITE_ATTRIBUTES);
-        }
-        if let Ok(file) = options.open(root.join(path)) {
-            let _ = (file.metadata().and_then(|about| about.modified()))
-                .and_then(|written| file.set_modified(written));
+            let mut options = fs::File::options();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const READ_AND_WRITE_ATTRIBUTES: u32 = 0x180;
+                options.access_mode(READ_AND_WRITE_ATTRIBUTES);
+            }
+            if let Ok(file) = options.open(path) {
+                let _ = (file.metadata().and_then(|about| about.modified()))
+                    .and_then(|written| file.set_modified(written));
+            }
         }
     });
 }
@@ -7368,6 +7391,7 @@ mod publication_tests {
                 ]
                 .into(),
             ),
+            ..Default::default()
         };
         stage.pull_guard = Some(files.guard());
         let published = stage.publish(&fixture.root, false).unwrap();
@@ -7396,6 +7420,7 @@ mod publication_tests {
         let lost = SyncedFiles {
             path: PathBuf::new(),
             hashes: Arc::new([(store.clone(), sha256_hex(b"store"))].into()),
+            ..Default::default()
         };
         let incoming = [(store.clone(), file_publish_state(b"store"))].into();
         for (guard, left) in [

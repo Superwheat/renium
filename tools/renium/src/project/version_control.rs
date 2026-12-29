@@ -3221,6 +3221,29 @@ impl VcResolve for VcSides {
     }
 }
 
+/// Merges the bytes of three stores: the merged file, and the conflicts that
+/// `resolver` left open, with which there is none.
+pub(crate) fn merge_store_bytes(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    resolver: &mut dyn VcResolve,
+) -> Result<std::result::Result<Vec<u8>, Vec<VcMergeConflict>>> {
+    if let Ok(Some((file, _, conflicts))) = merge_stores_by_rows(base, ours, theirs, resolver) {
+        return Ok(if conflicts.is_empty() {
+            Ok(file)
+        } else {
+            Err(conflicts)
+        });
+    }
+    let [base, ours, theirs] = [base, ours, theirs].map(decode_settings_bytecode);
+    let (merged, conflicts) = merge_settings_documents(&base?, &ours?, &theirs?, resolver);
+    if !conflicts.is_empty() {
+        return Ok(Err(conflicts));
+    }
+    encode_settings_bytecode(&merged).map(Ok)
+}
+
 /// Merges the three versions of a file of links or places by its entries.
 /// What both sides changed is a conflict, which stands in the file as Git
 /// marks one, unless `prefer` (`true` ours) decides it.

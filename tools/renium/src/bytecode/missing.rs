@@ -399,6 +399,8 @@ pub(crate) fn edit_answer(
         json!({
             "code": code()?,
             "edit": true,
+            "queues": pushes,
+            "timeout": if pushes { super::add_batch::LONGEST_PUSH_SECONDS } else { 60 },
             "bridgeWaitSeconds": if pushes { 8.0 } else { 1.0 },
             "bridgePorts": "8781,8782",
         }),

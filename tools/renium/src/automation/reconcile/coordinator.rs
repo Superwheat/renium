@@ -2845,7 +2845,11 @@ impl Coordinator {
             !path.exists() || paths.len() > 1 && is_spelled_otherwise(root, &path)
         };
         if paths.iter().any(is_gone) {
-            let synced = synced_files(context, bridge)?;
+            let mut synced = synced_files(context, bridge)?;
+            let folders = paths.iter().filter(|path| is_gone(path));
+            let folders = folders.map(|path| absolutize_under(root, path));
+            let folders = folders.filter_map(|path| Some(path.strip_prefix(root).ok()?.to_owned()));
+            synced.folders = folders.filter(|path| baseline.holds_folder(path)).collect();
             let chosen = Chosen::new(root, &paths);
             let followed = follow_moved_files(context, bridge, &synced, Reach::Some(&chosen))?;
             let too = with_moved(context, &synced, followed, &chosen)?;

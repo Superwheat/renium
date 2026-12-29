@@ -187,6 +187,9 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     crate::project::config::note_since();
     drop(turn);
 
+    let resuming = Arc::clone(&automation_state);
+    thread::spawn(move || resuming.collab().resume_all());
+
     println!(
         "[renium] daemon ready: channels={}/{}, bind_ms={:.1}, warmup_handshake_ms={:.1}",
         bridge.channel_count(),

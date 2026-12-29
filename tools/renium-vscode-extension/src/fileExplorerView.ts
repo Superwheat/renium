@@ -365,6 +365,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   public dispose(): void {
+    this.projectGeneration += 1;
     this.stopPackageCursorPolling();
     this.backend.dispose();
   }
