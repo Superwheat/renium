@@ -795,7 +795,7 @@ impl Settled {
     }
 
     /// What there is to know beside whether the check passed.
-    fn notes(&self, name: &str, steps: &[Line]) -> String {
+    fn notes(&self, name: &str, steps: &[Line], accept: bool) -> String {
         let mut notes = String::new();
         if !self.once.is_empty() {
             notes += &format!("\nDiffered in one of two runs: {}", some(&self.once));
@@ -806,7 +806,9 @@ impl Settled {
                 some(&self.news)
             );
         }
-        if !self.left_open.is_empty() {
+        if accept && !self.left_open.is_empty() {
+            notes += &format!("\nCompared from now on: {}", some(&self.left_open));
+        } else if !self.left_open.is_empty() {
             notes += &format!(
                 "\nNot compared, an earlier version of Renium left it open: {}. If it is right now: [\"do\",\"{name}\",\"--accept\"]",
                 some(&self.left_open)
@@ -1253,7 +1255,7 @@ impl Server {
             self.memory.seen.lock_recover().extend(seen);
         }
         replayed.text += &unpushed;
-        replayed.text += &settled.notes(&name, &steps);
+        replayed.text += &settled.notes(&name, &steps, accept);
         if known {
             for sound in &settled.sounds {
                 replayed.text += &format!("\n{sound}");
