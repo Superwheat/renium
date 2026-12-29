@@ -24,6 +24,10 @@
 
 ### Bug fixes
 
+- **A command that is cut off leaves no half edit.** When `rbx` was ended, the computer went off or the terminal was closed while a command moved, renamed, copied or removed something, some files were changed and others not, and repeating the command made a second copy beside the first (`Box_2`). The next command now takes back what the stopped one had written and says so. Files you edited in between stay as they are. The same holds for `rbx pl` and `rbx pi`, whose replaced files stayed in a hidden folder before, and for `rbx rev` and `rbx init --with baseplate`.
+- **A full disk changes nothing.** A command that ran out of room while it wrote several files could not take back the first ones either, because that needs room too. Now everything is written before the first file changes, so it stops with the project as it was.
+- **Damaged files after a power cut.** A command that cannot read a store in `instances/` names the damaged file and how to get it back. A damaged note of Renium's own no longer stops `rbx pi` and `rbx bep`.
+- **A background process that ends while it starts.** The command says so after a second instead of waiting 12 seconds and advising to stop a process that is not there.
 - **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.
 - **Slow stops.** Renium no longer blames a slow end of a test on the game's `BindToClose` when Studio itself or a loaded computer took the time.

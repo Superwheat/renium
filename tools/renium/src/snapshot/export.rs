@@ -17,6 +17,7 @@ use crate::app::output::{compact_text_output, log_global, print_json_result};
 use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
+use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
     KeptOrder, KnownUnkept, LastSync, PlacesTaken, ProjectSnapshot, PulledEdits, ScopeSet,
     SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
@@ -1507,13 +1508,23 @@ impl ExportProjectStage {
         let phase = Instant::now();
         crate::project::version_control::wait_while_git_reads(project_root);
         let mut exchanges = cfg!(unix);
+        let destination_of = |relative: &PathBuf| {
+            let destination = project_root.join(relative);
+            match self.project_root.join(relative).is_file() {
+                true => written_place(&destination).into_owned(),
+                false => destination,
+            }
+        };
+        let begun = history::Swaps::of(
+            &self.container,
+            [&self.project_root, &backup_root],
+            (write_paths.iter()).map(|relative| (relative.clone(), destination_of(relative))),
+        );
+        let begun = history::begin_swaps(project_root, begun)?;
         let publish_result = (|| -> Result<()> {
             for relative in &write_paths {
                 let staged = self.project_root.join(relative);
-                let mut destination = project_root.join(relative);
-                if staged.is_file() {
-                    destination = written_place(&destination).into_owned();
-                }
+                let destination = destination_of(relative);
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)
                         .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -1597,9 +1608,11 @@ impl ExportProjectStage {
                 }
                 .into());
             }
+            begun.into_iter().for_each(history::Unfinished::done);
             self.active = true;
             return Err(error);
         }
+        begun.into_iter().for_each(history::Unfinished::done);
         log_phase("file swaps", phase);
         drop(swapping);
         self.active = false;

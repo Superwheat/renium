@@ -3114,8 +3114,14 @@ pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, Strin
             return Err(error).with_context(|| format!("Could not read {}", path.display()));
         }
     };
-    let record: Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    // As a power cut leaves a file.
+    let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+        eprintln!(
+            "[renium] {} cannot be read, so the services that only the imported place has are left out; `rbx pi PLACE` writes it again",
+            path.display()
+        );
+        return Ok(None);
+    };
     if let Some(others) = other_services(root)
         && record["otherServices"].as_str() != Some(&file_sha256_hex(&others)?)
     {

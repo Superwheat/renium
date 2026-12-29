@@ -2,7 +2,7 @@
 //! arbitrary code already running as the OS user. Keys never enter Studio.
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,82 @@ pub(crate) fn encode_request(request: &Request, port: u16) -> Result<String> {
     )?)?)
 }
 
+fn make_private(directory: &Path) -> Result<()> {
+    fs::create_dir_all(directory)
+        .with_context(|| format!("Could not create {}", directory.display()))?;
+    if fs::symlink_metadata(directory)?.file_type().is_symlink() {
+        bail!("Renium private credential directory must not be a symbolic link");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The key of the notes that this user's Renium leaves in projects.
+fn note_key(path: &Path) -> Result<SigningKey> {
+    let seed = unprotect(&fs::read(path)?)?;
+    let seed = <[u8; 32]>::try_from(seed).map_err(|_| anyhow::anyhow!("Invalid key"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn note_key_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    return Ok(std::env::temp_dir().join(format!("renium-notes-{}.key", std::process::id())));
+    #[cfg(not(test))]
+    Ok(crate::app::update::user_data_dir()?
+        .join("private")
+        .join("notes.key"))
+}
+
+fn note_message(project: &Path, note: &[u8]) -> Vec<u8> {
+    let project = project.as_os_str().as_encoded_bytes();
+    let mut bytes = b"renium/project-note/v1\0".to_vec();
+    bytes.extend((project.len() as u64).to_le_bytes());
+    bytes.extend(project);
+    bytes.extend(note);
+    bytes
+}
+
+/// Signs a `note` that Renium leaves in the folder of `project`, so that one
+/// which came with a downloaded project is not taken for its own.
+pub(crate) fn sign_note(project: &Path, note: &[u8]) -> Result<[u8; Signature::BYTE_SIZE]> {
+    let path = note_key_path()?;
+    let key = match note_key(&path) {
+        Ok(key) => key,
+        Err(_) => {
+            make_private(path.parent().context("Missing private directory")?)?;
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed)
+                .map_err(|e| anyhow::anyhow!("OS random source failed: {e}"))?;
+            let new = path.with_file_name(format!("notes-{}.new", random_id()?));
+            fs::write(&new, protect(&seed)?)?;
+            // Of two commands that make the first key, both use the one that
+            // came first. A damaged one is replaced.
+            if fs::symlink_metadata(&path).is_ok() && note_key(&path).is_err() {
+                let _ = fs::remove_file(&path);
+            }
+            let placed = crate::system::files::move_no_replace(&new, &path);
+            let _ = fs::remove_file(&new);
+            note_key(&path).or_else(|error| placed.map_err(Into::into).and(Err(error)))?
+        }
+    };
+    Ok(key.sign(&note_message(project, note)).to_bytes())
+}
+
+/// Whether this user's Renium signed the `note` for this `project`.
+pub(crate) fn is_own_note(project: &Path, note: &[u8], signature: &[u8]) -> bool {
+    let key = note_key_path().and_then(|path| note_key(&path));
+    let (Ok(key), Ok(signature)) = (key, Signature::from_slice(signature)) else {
+        return false;
+    };
+    (key.verifying_key())
+        .verify_strict(&note_message(project, note), &signature)
+        .is_ok()
+}
+
 pub(crate) struct Authority {
     key: VerifyingKey,
     seen: Mutex<HashMap<[u8; 64], Instant>>,
@@ -124,29 +200,25 @@ impl Authority {
         let directory = path
             .parent()
             .context("Missing private credential directory")?;
-        fs::create_dir_all(directory)
-            .with_context(|| format!("Could not create {}", directory.display()))?;
-        if fs::symlink_metadata(directory)?.file_type().is_symlink() {
-            bail!("Renium private credential directory must not be a symbolic link");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-        }
-        let kept = protect(&seed)?;
+        Self::written(&seed, &path, directory, port)
+            .with_context(|| format!("Could not keep a key in {}", directory.display()))
+    }
+
+    fn written(seed: &[u8; 32], path: &Path, directory: &Path, port: u16) -> Result<Self> {
+        make_private(directory)?;
+        let kept = protect(seed)?;
         // A daemon that starts beside this one must not take the key written
         // here for the one the port had before.
         let mut turn = fs::File::options();
         let turn = turn.create(true).truncate(false).write(true);
         let turn = turn.open(directory.join("keys.lock"))?;
         let _ = turn.lock_shared();
-        crate::system::files::atomic_write_note(&path, &kept)?;
+        crate::system::files::atomic_write_note(path, &kept)?;
         let _ = turn.unlock();
         if turn.try_lock().is_ok() {
             prune_stale_keys(directory, port);
         }
-        Ok(Self::new(SigningKey::from_bytes(&seed).verifying_key()))
+        Ok(Self::new(SigningKey::from_bytes(seed).verifying_key()))
     }
 
     fn new(key: VerifyingKey) -> Self {
