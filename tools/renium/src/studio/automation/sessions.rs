@@ -198,8 +198,12 @@ impl Session {
         })
     }
 
-    /// How a session no command ended did, by the `status` of its Edit window.
-    fn how_it_ended_itself(&self, status: &Value) -> String {
+    /// How it ended by the `status` of its Edit window, which came after any
+    /// earlier look: a command may have noted its stop meanwhile.
+    fn how_it_ended_by(&self, status: &Value) -> String {
+        if let Some(told) = self.how_it_ended() {
+            return told;
+        }
         if let Some((how, event)) = &self.stopping {
             return format!("Play was {how} {}", event.told());
         }
@@ -238,7 +242,7 @@ pub(crate) fn how_it_ended(bridge: &BridgeServer, edit_runtime_id: &str) -> Opti
     told.or_else(|| {
         let status = super::ended_play_status(bridge, edit_runtime_id)?;
         let sessions = session();
-        Some(sessions.get(edit_runtime_id)?.how_it_ended_itself(&status))
+        Some(sessions.get(edit_runtime_id)?.how_it_ended_by(&status))
     })
 }
 
@@ -267,8 +271,7 @@ pub(super) fn over(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<Strin
     let Some(session) = sessions.get(edit_runtime_id) else {
         return Some("The Play that was started in Studio has ended".to_string());
     };
-    let told = session.how_it_ended();
-    Some(told.unwrap_or_else(|| session.how_it_ended_itself(&status)))
+    Some(session.how_it_ended_by(&status))
 }
 
 /// The answer to a request for a client of a window that has no Play.

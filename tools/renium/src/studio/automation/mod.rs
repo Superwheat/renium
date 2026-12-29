@@ -9939,6 +9939,14 @@ mod play_state_tests {
             sessions::began(Instant::now(), 0, window, plan, saves, None);
             sessions::ended(window, false);
             assert!(sessions::over(&bridge, window).is_none());
+            let window = "stopped-meanwhile";
+            data_model(&bridge, edit_info(window, 20), move |_| {
+                sessions::ended(window, false);
+                json!({ "ok": true, "running": false, "lastResult": true })
+            });
+            sessions::began(Instant::now(), 0, window, plan, saves, None);
+            let stopped = sessions::how_it_ended(&bridge, window).unwrap();
+            assert_eq!(stopped, "Play was stopped 0 s ago by `rbx `");
             let window = "ends-itself";
             let stopping = sessions::stopping(window, false);
             let stopped = sessions::over(&bridge, window).unwrap();
