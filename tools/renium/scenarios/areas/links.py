@@ -385,7 +385,7 @@ def break_and_remove_targets(ctx: Context):
     missing = ctx.rbx("lkb", "--service", RS, "--path", '["ReplicatedStorage","Nope"]', ok=False, timeout=60)
     ctx.expect_in("Nope is not a renium-link target; nothing to break.", missing.error, "unknown target")
     unknown = ctx.rbx("lkb", "--link", "nope", ok=False, timeout=60)
-    ctx.expect_in("No link with id nope", unknown.error, "unknown link id")
+    ctx.expect_in("No link is called nope", unknown.error, "unknown link id")
 
 
 def git_source_offline(ctx: Context):
