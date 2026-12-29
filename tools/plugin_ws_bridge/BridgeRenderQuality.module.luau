@@ -167,6 +167,23 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum }
 	end
 
+	-- Gives what puts the present levels back after Studio changed them itself.
+	function api.noted()
+		local service = getSettings()
+		local levels = {}
+		for _, property in properties do
+			local name = property[2]
+			levels[name] = if lent and name == "QualityLevel" then levelsByValue[0] else service[name]
+		end
+		return function()
+			for name, level in levels do
+				if service[name] ~= level then
+					service[name] = level
+				end
+			end
+		end
+	end
+
 	-- Gives back what `guard` raised for a view in a size of its own, once before
 	-- Studio's simulator ends, which keeps for good a level it finds raised, and
 	-- once after, since that puts back what it noted itself.

@@ -2666,7 +2666,9 @@ impl BridgeServer {
                 }
                 (|| -> Result<()> {
                     let pid = Self::studio_pid_for_peer(&peer, channel.port)?;
-                    input_inject::close_device_emulator_toolbar_when_visible(pid)?;
+                    if input_inject::close_device_emulator_toolbar_when_visible(pid)? {
+                        call_device(&json!({ "action": "closed" }))?;
+                    }
                     Ok(())
                 })()
             });

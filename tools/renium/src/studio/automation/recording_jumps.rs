@@ -366,7 +366,7 @@ impl Jumps {
             // or, unless it is the camera, more than on the other side of this moment.
             let passes = |blocks: &[usize]| {
                 let beside = beside(blocks);
-                let [one, two] = [0, 1].map(|side: usize| mean(&beside, &sides[side]));
+                let [one, two] = [0, 1].map(|side: usize| mean(&beside, sides[side]));
                 let (less, more) = (one.min(two), one.max(two));
                 more >= PASSES * strength || !is_camera && more > LEAST + STANDS_OUT * less
             };

@@ -92,7 +92,10 @@ pub(super) fn close_toolbar(
     target: BridgeTarget,
     runtime: &str,
 ) -> Result<()> {
-    input_inject::close_device_emulator_toolbar(bridge.studio_pid_for_runtime(target, runtime)?)?;
+    let pid = bridge.studio_pid_for_runtime(target, runtime)?;
+    if input_inject::close_device_emulator_toolbar(pid)? {
+        call(bridge, target, runtime, json!({ "action": "closed" }))?;
+    }
     Ok(())
 }
 

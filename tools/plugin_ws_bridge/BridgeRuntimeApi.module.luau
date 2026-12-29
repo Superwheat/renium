@@ -456,6 +456,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local deviceSimulatorReadyAt = os.clock() + 4
 	local editDevice = nil
 	local deviceSession = nil
+	-- Puts back the graphics levels from before the last change of the device.
+	local deviceLevelsBack = nil
 	local endDeviceSession = nil
 	local captureProbeGui = nil
 	local captureProbeFrame = nil
@@ -5912,19 +5914,24 @@ updateMouse()
 				table.insert(names[device.form], device.name)
 			end
 			return { ok = true, action = action, count = #devices, devices = names }
+		elseif action == "closed" then
+			-- As its device bar closes, Studio puts every graphics level on automatic.
+			deviceLevelsBack()
+			return { ok = true, action = action }
 		elseif action == "restore" then
 			local session = deviceSession
+			local quality = session and session.quality
+			if quality then
+				runtimeContext.renderQuality.putBack(quality)
+			end
+			deviceLevelsBack = runtimeContext.renderQuality.noted()
 			if session then
 				local before, size = configuration(), viewportSize()
-				local quality = session.quality
-				if quality then
-					runtimeContext.renderQuality.putBack(quality)
-				end
 				apply(session.restore)
 				if quality then
 					settleViewport(before, session.restore, size, 2)
-					runtimeContext.renderQuality.putBack(quality)
 				end
+				deviceLevelsBack()
 				if deviceSession == session then
 					deviceSession = nil
 				end
@@ -5961,6 +5968,7 @@ updateMouse()
 			end
 		end
 		local size = viewportSize()
+		deviceLevelsBack = runtimeContext.renderQuality.noted()
 		local pendingSession = deviceSession
 		if not isClient then
 			deviceSession = if params.session == true then pendingSession or { restore = before } else nil
@@ -5969,6 +5977,7 @@ updateMouse()
 		if not applied then
 			assertDeviceActive()
 			local restored, restoreProblem = pcall(apply, before)
+			deviceLevelsBack()
 			if not restored then
 				error(`{problem}; device simulator rollback failed: {restoreProblem}`, 0)
 			end
@@ -5981,6 +5990,7 @@ updateMouse()
 		else
 			settleViewport(before, after, size, 2)
 		end
+		deviceLevelsBack()
 		local result = report(after, info)
 		if orientation and not after.orientation then
 			local fixed = `{info.name} does not rotate`

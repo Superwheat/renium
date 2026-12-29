@@ -139,7 +139,7 @@ for value = 0, 21 do
 	levels[value] = { Value = value }
 end
 local renderSettings = { QualityLevel = levels[0], EditQualityLevel = levels[0] }
-local levelFound, levelNoted = nil, nil
+local levelFound, levelNoted, levelKept = nil, nil, nil
 local function change(values)
 	levelFound = levelFound or renderSettings.QualityLevel.Value
 	renderSettings.QualityLevel = levelNoted or renderSettings.QualityLevel
@@ -184,7 +184,11 @@ local simulatorService = {
 	GetPixelDensityAsync = function()
 		return simulator.density
 	end,
+	-- Studio keeps the level of the last device it showed for the next one.
 	SetDeviceAsync = function(_, id)
+		if simulator.device == "default" and levelKept then
+			renderSettings.QualityLevel, renderSettings.EditQualityLevel = levelKept, levelKept
+		end
 		change({ device = id, width = catalog[id].width, height = catalog[id].height, density = 400 })
 	end,
 	SetOrientationAsync = function(_, value)
@@ -202,6 +206,9 @@ local simulatorService = {
 		change({ density = value })
 	end,
 	StopSimulationAsync = function()
+		if simulator.device ~= "default" then
+			levelKept = renderSettings.QualityLevel
+		end
 		change({ device = "default" })
 	end,
 }
@@ -556,6 +563,40 @@ levelNoted = nil
 ownDeviceIsBack("a Play somebody else ended while it was recorded")
 same(renderSettings.QualityLevel.Value, 4, "its graphics level")
 same(levelFound, 4, "the level that Studio finds as its simulator ends")
+
+do
+	local function closeBar()
+		renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+		device(edit, { action = "closed" })
+	end
+	local function hasLevels(moment)
+		same(`{renderSettings.EditQualityLevel.Value} {renderSettings.QualityLevel.Value}`, "12 9", moment)
+	end
+	device(edit, { action = "stop" })
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[12], levels[9]
+	device(edit, { action = "set", device = "iPhone 11" })
+	hasLevels("the levels on a device")
+	device(edit, { action = "stop" })
+	closeBar()
+	hasLevels("the levels after `rbx dev stop`")
+	levelKept = levels[3]
+	device(edit, { action = "set", device = "iPhone 11" })
+	hasLevels("the levels where Studio kept others for its devices")
+	device(edit, { action = "stop" })
+	device(edit, { action = "set", device = "iPhone 11", session = true })
+	startPlay()
+	stopPlay()
+	device(edit, { action = "restore" })
+	closeBar()
+	hasLevels("the levels after a Play on a device")
+	local undo = {}
+	edit.api.enlarge(undo, { 1920, 1080 })
+	undo[1]()
+	closeBar()
+	hasLevels("the levels after a picture in a size of its own")
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+	own({ device = "iPhone 7", pixelDensity = 326 })
+end
 
 do
 	local function frames()
