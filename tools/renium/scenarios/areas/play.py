@@ -2014,8 +2014,8 @@ def scene_thing_by_thing(ctx: Context):
         names = [thing.get("name") for thing in json.loads(saved)["things"]]
         ctx.expect("Workspace.Thing*" in names and "Workspace.Props" in names, f"every thing in the file, those alike as one: {names}")
         ctx.expect("--resume" not in str(again.pointer("/drawing/measured")), f"--resume finishes the list: {again.pointer('/drawing/measured')}")
-        both = ctx.rbx("perf", "scene", "--all", "--server", ok=False, timeout=60)
-        ctx.expect(both.error, "--all on the server is refused")
+        server = ctx.rbx("perf", "scene", "--all", "--server", timeout=60)
+        ctx.expect(server.get("physics") and not server.get("drawing"), f"the server has physics alone: {str(server.json)[:400]}")
     finally:
         _stop(ctx)
 
