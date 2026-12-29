@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -1117,6 +1118,8 @@ pub(crate) fn projected_settings_writes(
     let apart = stage.made_targets();
     let before = reverse_parts(loaded, (&owners, &fields, apart.clone()), &staged, &staged)?;
     let after = reverse_parts(loaded, (&owners, &fields, apart), &documents, &staged)?;
+    // Each reads every script of its service, which many libraries can be in.
+    let mut sources = HashMap::new();
     let mut stores = Vec::new();
     for after in after {
         let record = &stage.services[&after.service];
@@ -1137,12 +1140,20 @@ pub(crate) fn projected_settings_writes(
         };
         if is_nested_project_path(&after.place.folder) {
             let mut plan = ReversePlan::default();
+            let [now, held] = match sources.entry(after.service.clone()) {
+                Entry::Occupied(read) => read.into_mut(),
+                Entry::Vacant(unread) => {
+                    let sides = [&documents, &staged].map(|side| &side[&after.service]);
+                    let [now, held] = sides.map(|side| projection_sources(stage.root(), side));
+                    unread.insert([now?, held?])
+                }
+            };
             syncback_nested_owner(
                 &after.place.folder,
                 &after.document,
                 (after.baseline.as_ref()).context("Nested project has no staged document")?,
-                &projection_sources(stage.root(), &documents[&after.service])?,
-                &projection_sources(stage.root(), &staged[&after.service])?,
+                now,
+                held,
                 &fields_below(&fields, &after.target),
                 &mut plan,
             )?;

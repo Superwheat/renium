@@ -2145,6 +2145,7 @@ struct WatchProject {
     roots: BTreeSet<PathBuf>,
     files: BTreeSet<PathBuf>,
     full_push: BTreeSet<PathBuf>,
+    shares_with_rojo: bool,
 }
 
 /// A project and what tells of changes to its files.
@@ -2206,18 +2207,25 @@ fn read_watch_project(context: &BoundContext) -> Result<WatchProject> {
         roots,
         files,
         full_push,
+        shares_with_rojo: loaded.shares_with_rojo(),
     })
 }
 
 impl WatchProject {
+    /// Whether the files are those of a commit from before Renium: no store is
+    /// left of those the last sync had, in a project shared with Rojo.
+    fn is_from_before_renium(&self, synced: &PathMap<FileStamp>) -> bool {
+        self.shares_with_rojo && !(synced.keys()).any(|path| is_store_path(path) && path.exists())
+    }
+
     fn lost_with_a_store(&self, synced: &PathMap<FileStamp>, path: &Path) -> bool {
         let held = || synced.below(path).filter(|(_, was)| !was.directory);
         let held_only_stores =
             held().next().is_some() && held().all(|(path, _)| is_store_path(path));
+        let had = |store: &Path| synced.contains_key(self.root.join(store));
         held_only_stores
-            || lost_with_a_store([&self.root, &self.source], path, |store| {
-                synced.contains_key(self.root.join(store))
-            })
+            || lost_with_a_store([&self.root, &self.source], path, had)
+                && (is_store_path(path) || !self.is_from_before_renium(synced))
     }
 }
 
@@ -3776,6 +3784,11 @@ impl LiveLoop {
             self.last_event = Instant::now();
         }
         let (project, baseline) = (&self.project, &self.baseline);
+        if !missing.is_empty() && project.is_from_before_renium(baseline) {
+            // While a store was left, what was gone seemed lost with its own.
+            self.rescan_pending = true;
+            self.push_ready = true;
+        }
         (self.pending).retain(|path| path.exists() || !project.lost_with_a_store(baseline, path));
         let shown = (missing.iter())
             .map(|path| path.strip_prefix(&project.root).unwrap_or(path))
@@ -4869,6 +4882,41 @@ mod tests {
             roots: BTreeSet::from([root.join("src"), root.join("instances")]),
             files: BTreeSet::new(),
             full_push: BTreeSet::new(),
+            shares_with_rojo: false,
+        }
+    }
+
+    #[test]
+    fn a_script_gone_with_every_store_of_a_rojo_project_is_deleted() {
+        let root = crate::tests::support::project_dir("live-before-renium");
+        let [script, store, other] = [
+            "src/ReplicatedStorage/Main.luau",
+            "instances/ReplicatedStorage.renium",
+            "instances/Lighting.renium",
+        ]
+        .map(|path| root.join(path));
+        for path in [&script, &store, &other] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "1").unwrap();
+        }
+        let mut project = project_at(&root);
+        let baseline = scan(&project).unwrap();
+        fs::remove_file(&script).unwrap();
+        fs::remove_file(&store).unwrap();
+        for (shares, is_other_left, goes) in [
+            (true, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            project.shares_with_rojo = shares;
+            if !is_other_left {
+                let _ = fs::remove_file(&other);
+            }
+            let current = scan(&project).unwrap();
+            let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
+            queue_scan_changes(&project, &baseline, &current, &mut pending, &mut blocked);
+            assert_eq!(pending.contains(&script), goes, "{shares} {is_other_left}");
+            assert!(!pending.contains(&store) && blocked.contains_key(&store));
         }
     }
 

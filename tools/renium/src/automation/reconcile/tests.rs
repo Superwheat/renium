@@ -3921,6 +3921,61 @@ fn scripts_beside_a_lost_store_merge_in_either_form_of_their_file() -> Result<()
     Ok(())
 }
 
+/// At a commit from before Renium no store is left, and the files alone say
+/// which scripts there are.
+#[test]
+fn a_script_gone_with_every_store_of_a_rojo_project_is_removed() -> Result<()> {
+    let root = crate::tests::support::temp_dir("before-renium");
+    let _cleanup = OnDrop::new(|| _ = fs::remove_dir_all(&root));
+    let project = root.join("renium.project.jsonc");
+    fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
+    let held_beside = Path::new("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let mut synced = scripts_snapshot(
+        &[
+            ("main", "Main", "ModuleScript"),
+            ("new", "New", "ModuleScript"),
+        ],
+        &[("Main.luau", "one"), ("New.luau", "two")],
+    );
+    let held = synced.entries.remove(held_beside).unwrap();
+    synced.entries.insert(store.clone(), held);
+    let mut files = scripts_snapshot(&[], &[("Main.luau", "one")]);
+    files.entries.remove(held_beside);
+    let tree = r#""tree":{"ReplicatedStorage":{"$path":"src/ReplicatedStorage"}}"#;
+    fs::write(
+        root.join("default.project.json"),
+        format!(r#"{{"name":"g",{tree}}}"#),
+    )?;
+    for (text, stays) in [
+        (r#"{"schemaVersion":1}"#, true),
+        (
+            r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#,
+            false,
+        ),
+    ] {
+        fs::write(&project, text)?;
+        let _selection =
+            crate::app::context::select_automation_for_thread(None, project.clone(), None);
+        let (merged, conflicts, _) = merge_snapshots_with_changes(
+            Some(&synced),
+            &files,
+            &synced,
+            ConflictPreference::None,
+            None,
+        )?;
+        // Without Rojo the missing store is told of.
+        assert_eq!(conflicts.is_empty(), !stays, "{conflicts:?}");
+        let rows = settings_document(merged.entries.get(&store))?.instances;
+        let has = |id: &str| rows.iter().any(|row| row.settings_id == id);
+        assert!(has("main"));
+        assert_eq!(has("new"), stays, "{text}");
+        let new = Path::new("src/ReplicatedStorage/New.luau");
+        assert_eq!(merged.entries.contains_key(new), stays, "{text}");
+    }
+    Ok(())
+}
+
 /// Studio gives a script with children the file `Main/init.luau`, whichever form
 /// the files have; one the files have in neither form has to be gone.
 #[test]
