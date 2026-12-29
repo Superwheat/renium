@@ -1,11 +1,13 @@
 pub(crate) mod command;
 pub(crate) mod document;
+mod merge;
 pub(crate) mod mirror;
 pub(crate) mod relay;
 pub(crate) mod room;
 pub(crate) mod tunnel;
+mod versions;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use yrs::sync::Awareness;
 
+use crate::app::output::log_global;
 use crate::system::LockRecover;
-use crate::system::files::atomic_write_file;
+use crate::system::files::{atomic_write_file, atomic_write_note};
 use mirror::{Mirror, MirrorStats};
 use room::{Link, Room, UpstreamStatus};
 use tunnel::Tunnel;
@@ -29,6 +32,10 @@ const SYNC_WAIT: Duration = Duration::from_secs(20);
 const AWARENESS_RENEWAL: Duration = Duration::from_secs(15);
 const AWARENESS_STALE_MS: u64 = 45_000;
 const TUNNEL_WAIT: Duration = Duration::from_secs(45);
+const TUNNEL_LOOK: Duration = Duration::from_secs(2);
+/// How long joining waits for the room to answer.
+const ANSWER_WAIT: Duration = Duration::from_secs(15);
+const WORK_AGAIN: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,12 +58,18 @@ pub(crate) struct Session {
     root: PathBuf,
     role: Role,
     name: String,
-    invite: String,
+    invite: Mutex<String>,
     token: String,
     local_port: u16,
     room: Arc<Room>,
     upstream: Option<Arc<UpstreamStatus>>,
-    tunnel: Option<Arc<Tunnel>>,
+    /// Whether guests come through a tunnel, and the present one.
+    is_exposed: bool,
+    tunnel: Mutex<Option<Arc<Tunnel>>>,
+    tunnel_error: Mutex<Option<String>>,
+    /// It goes on after an end of this Renium, so files deleted meanwhile were
+    /// deleted for everybody.
+    is_resumed: bool,
     stats: Arc<MirrorStats>,
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -68,6 +81,26 @@ pub(crate) struct Session {
 #[derive(Default)]
 pub(crate) struct Manager {
     sessions: Mutex<HashMap<PathBuf, Arc<Session>>>,
+    /// The folders whose session is being started.
+    starting: Mutex<BTreeSet<PathBuf>>,
+}
+
+/// A folder no other request starts a session in meanwhile.
+struct Starting<'a>(&'a Manager, PathBuf);
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.starting.lock_recover().remove(&self.1);
+    }
+}
+
+struct Launch {
+    root: PathBuf,
+    role: Role,
+    name: String,
+    upstream: Option<String>,
+    expose: bool,
+    is_resumed: bool,
 }
 
 pub(crate) struct StartOptions {
@@ -84,7 +117,7 @@ fn canonical_root(root: &Path) -> Result<PathBuf> {
     ))
 }
 
-fn random_hex(bytes: usize) -> Result<String> {
+pub(super) fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
     getrandom::fill(&mut buffer)
         .map_err(|error| anyhow::anyhow!("OS random source failed: {error}"))?;
@@ -137,6 +170,38 @@ fn persist(root: &Path, session: &PersistedSession) -> Result<()> {
 
 fn forget(root: &Path) {
     let _ = std::fs::remove_file(state_path(root));
+    list_folder(root, false);
+}
+
+/// The folders whose sessions this background process goes on with when it
+/// starts again.
+fn listed_path() -> Option<PathBuf> {
+    let name = std::env::var("RENIUM_DAEMON_NAME").unwrap_or_default();
+    let name = name.replace(|letter: char| !letter.is_ascii_alphanumeric(), "-");
+    let folder = crate::app::update::lifecycle_state_dir().ok()?;
+    Some(folder.join(format!("collab-sessions-{name}.json")))
+}
+
+fn listed_folders() -> BTreeSet<PathBuf> {
+    let bytes = listed_path().and_then(|path| std::fs::read(path).ok());
+    bytes
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn list_folder(root: &Path, runs: bool) {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock_recover();
+    let mut folders = listed_folders();
+    let changed = match runs {
+        true => folders.insert(root.to_path_buf()),
+        false => folders.remove(root),
+    };
+    if let (true, Some(path), Ok(bytes)) =
+        (changed, listed_path(), serde_json::to_vec_pretty(&folders))
+    {
+        let _ = atomic_write_note(&path, &bytes);
+    }
 }
 
 fn persisted(root: &Path) -> Option<PersistedSession> {
@@ -150,14 +215,39 @@ impl Manager {
         self.sessions.lock_recover().is_empty()
     }
 
+    /// Goes on with every session that was running when this background
+    /// process, or the computer, ended.
+    pub(crate) fn resume_all(&self) {
+        for root in listed_folders() {
+            if persisted(&root).is_none() {
+                list_folder(&root, false);
+            } else if let Err(error) = self.restore(&root) {
+                log_global(
+                    1,
+                    format_args!(
+                        "[renium] the collaboration in {} could not go on: {error:#}",
+                        root.display()
+                    ),
+                );
+            }
+        }
+    }
+
+    fn begin(&self, root: &Path) -> Option<Starting<'_>> {
+        let mut starting = self.starting.lock_recover();
+        let is_free =
+            !self.sessions.lock_recover().contains_key(root) && starting.insert(root.to_path_buf());
+        is_free.then(|| Starting(self, root.to_path_buf()))
+    }
+
     pub(crate) fn start(&self, root: &Path, options: StartOptions) -> Result<Value> {
         let root = canonical_root(root)?;
-        if self.sessions.lock_recover().contains_key(&root) {
-            bail!(
-                "A collaboration session is already running for {}",
+        let _starting = self.begin(&root).with_context(|| {
+            format!(
+                "A collaboration session is already running for {}. `rbx collab invite` prints its invite, `rbx collab stop` ends it",
                 root.display()
-            );
-        }
+            )
+        })?;
         if !root.join("renium.project.jsonc").is_file() {
             bail!(
                 "{} has no renium.project.jsonc; start from a project or join an invite",
@@ -171,50 +261,92 @@ impl Manager {
             )?),
             other => other,
         };
-        let session = match relay {
+        let upstream = match relay {
             Some(relay) => {
                 let relay = relay.trim().trim_end_matches('/').to_string();
                 let base = websocket_url(&format!("{relay}/?token=x"))?;
                 let base = base.trim_end_matches("/?token=x").to_string();
-                let invite = format!("{base}/rooms/{}?token={}", random_hex(12)?, random_hex(16)?);
-                self.launch(root.clone(), Role::Host, name, Some(invite), false)?
+                Some(format!(
+                    "{base}/rooms/{}?token={}",
+                    random_hex(12)?,
+                    random_hex(16)?
+                ))
             }
-            None => self.launch(root.clone(), Role::Host, name, None, options.tunnel)?,
+            None => None,
         };
-        Ok(session.status())
+        let session = self.launch(Launch {
+            root,
+            role: Role::Host,
+            name,
+            expose: upstream.is_none() && options.tunnel,
+            upstream,
+            is_resumed: false,
+        })?;
+        self.wait_for_answer(&session)
     }
 
     pub(crate) fn join(&self, root: &Path, invite: &str, name: Option<String>) -> Result<Value> {
         let root = canonical_root(root)?;
-        if self.sessions.lock_recover().contains_key(&root) {
-            bail!(
-                "A collaboration session is already running for {}",
-                root.display()
-            );
-        }
         let invite = websocket_url(invite)?;
-        let session = self.launch(
+        // With the invite of a host that started again, the session that
+        // waits for the old one gives way.
+        let old = self.sessions.lock_recover().get(&root).cloned();
+        if old.is_some_and(|old| old.is_cut_off() && old.invite() != invite) {
+            self.stop(&root)?;
+        }
+        let _starting = self.begin(&root).with_context(|| {
+            format!(
+                "A collaboration session is already running for {}. `rbx collab stop` ends it",
+                root.display()
+            )
+        })?;
+        let session = self.launch(Launch {
             root,
-            Role::Guest,
-            name.unwrap_or_else(default_name),
-            Some(invite),
-            false,
-        )?;
+            role: Role::Guest,
+            name: name.unwrap_or_else(default_name),
+            upstream: Some(invite),
+            expose: false,
+            is_resumed: false,
+        })?;
+        self.wait_for_answer(&session)
+    }
+
+    /// Waits until the room lets a new session in. One it refuses, or that
+    /// reaches nobody, ends again, and nothing was changed.
+    fn wait_for_answer(&self, session: &Arc<Session>) -> Result<Value> {
+        let Some(upstream) = &session.upstream else {
+            return Ok(session.status());
+        };
+        let started = Instant::now();
+        while !session.room.synced_upstream() {
+            let is_refused = upstream.refused.load(Ordering::Acquire);
+            let is_late = started.elapsed() >= ANSWER_WAIT;
+            if is_refused || is_late && !upstream.connected.load(Ordering::Acquire) {
+                let error = upstream.error.lock_recover().clone();
+                self.stop(&session.root)?;
+                bail!(error.unwrap_or_else(|| "The room does not answer".to_string()));
+            }
+            if is_late {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         Ok(session.status())
     }
 
-    fn launch(
-        &self,
-        root: PathBuf,
-        role: Role,
-        name: String,
-        upstream: Option<String>,
-        expose: bool,
-    ) -> Result<Arc<Session>> {
+    fn launch(&self, launch: Launch) -> Result<Arc<Session>> {
+        let Launch {
+            root,
+            role,
+            name,
+            upstream,
+            expose,
+            is_resumed,
+        } = launch;
         let awareness = Arc::new(Mutex::new(Awareness::new(document::new_doc())));
         {
             let mut guard = awareness.lock_recover();
-            guard.set_local_state(json!({ "user": name, "color": color_for(&name) }))?;
+            guard.set_local_state(json!({ "user": name, "color": color_for(&name), "renium": env!("CARGO_PKG_VERSION") }))?;
         }
         let room = Room::new(awareness)?;
         let token = random_hex(16)?;
@@ -225,7 +357,8 @@ impl Manager {
         if let (Some(url), Some(status)) = (&upstream, &upstream_status) {
             room::connect_upstream(room.clone(), url.clone(), status.clone())?;
         }
-        let tunnel = if expose {
+        // A session that goes on has no one who waits for the invite.
+        let tunnel = if expose && !is_resumed {
             let tunnel = tunnel::open(listener.port, TUNNEL_WAIT).inspect_err(|_| room.stop())?;
             Some(tunnel)
         } else {
@@ -233,22 +366,22 @@ impl Manager {
         };
         let invite = match (&upstream, &tunnel) {
             (Some(url), _) => url.clone(),
-            (None, Some(tunnel)) => format!(
-                "{}/?token={token}",
-                tunnel.url.replacen("https://", "wss://", 1)
-            ),
+            (None, Some(tunnel)) => tunnel_invite(tunnel, &token),
             (None, None) => format!("ws://127.0.0.1:{}/?token={token}", listener.port),
         };
         let session = Arc::new(Session {
             root: root.clone(),
             role,
             name: name.clone(),
-            invite: invite.clone(),
+            invite: Mutex::new(invite),
             token,
             local_port: listener.port,
             room: room.clone(),
             upstream: upstream_status.clone(),
-            tunnel: tunnel.clone(),
+            is_exposed: expose,
+            tunnel: Mutex::new(tunnel),
+            tunnel_error: Mutex::new(None),
+            is_resumed,
             stats: Arc::new(MirrorStats::default()),
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
@@ -278,16 +411,15 @@ impl Manager {
             .spawn(move || worker_session.run())
             .context("Could not start the collaboration worker")?;
         *session.worker.lock_recover() = Some(handle);
-        persist(
-            &root,
-            &PersistedSession {
-                version: STATE_VERSION,
-                role,
-                invite,
-                name,
-                tunnel: expose,
-            },
-        )?;
+        if expose {
+            let session = session.clone();
+            thread::Builder::new()
+                .name("renium-collab-tunnel".to_string())
+                .spawn(move || session.keep_tunnel())
+                .context("Could not watch the tunnel")?;
+        }
+        session.persist()?;
+        list_folder(&root, true);
         self.sessions.lock_recover().insert(root, session.clone());
         Ok(session)
     }
@@ -295,32 +427,35 @@ impl Manager {
     pub(crate) fn stop(&self, root: &Path) -> Result<Value> {
         let root = canonical_root(root)?;
         let session = self.sessions.lock_recover().remove(&root);
+        let was_kept = persisted(&root).is_some();
         forget(&root);
         match session {
             Some(session) => {
                 session.shutdown();
                 Ok(json!({ "stopped": true, "role": session.role }))
             }
-            None => Ok(json!({ "stopped": false })),
+            None => Ok(json!({ "stopped": was_kept })),
         }
     }
 
     pub(crate) fn restore(&self, root: &Path) -> Result<Option<Value>> {
         let root = canonical_root(root)?;
-        if self.sessions.lock_recover().contains_key(&root) {
+        let Some(_starting) = self.begin(&root) else {
             return Ok(None);
-        }
+        };
         let Some(saved) = persisted(&root) else {
             return Ok(None);
         };
-        let session = match saved.role {
-            Role::Guest => self.launch(root, Role::Guest, saved.name, Some(saved.invite), false)?,
-            Role::Host if saved.invite.starts_with("ws://127.0.0.1") => {
-                self.launch(root, Role::Host, saved.name, None, saved.tunnel)?
-            }
-            Role::Host if saved.tunnel => self.launch(root, Role::Host, saved.name, None, true)?,
-            Role::Host => self.launch(root, Role::Host, saved.name, Some(saved.invite), false)?,
-        };
+        let is_own_room = saved.role == Role::Host
+            && (saved.tunnel || saved.invite.starts_with("ws://127.0.0.1"));
+        let session = self.launch(Launch {
+            root,
+            role: saved.role,
+            name: saved.name,
+            upstream: (!is_own_room).then_some(saved.invite),
+            expose: is_own_room && saved.tunnel,
+            is_resumed: true,
+        })?;
         Ok(Some(session.status()))
     }
 
@@ -329,6 +464,9 @@ impl Manager {
         let session = self.sessions.lock_recover().get(&root).cloned();
         let mut status = match session {
             Some(session) => session.status(),
+            None if self.starting.lock_recover().contains(&root) => {
+                json!({ "running": false, "starting": true })
+            }
             None => json!({ "running": false }),
         };
         if let Some(relay) = relay::default_relay() {
@@ -350,69 +488,173 @@ impl Manager {
     }
 }
 
+fn tunnel_invite(tunnel: &Tunnel, token: &str) -> String {
+    let url = tunnel.url.replacen("https://", "wss://", 1);
+    format!("{url}/?token={token}")
+}
+
 impl Session {
-    fn run(self: Arc<Self>) {
-        if let Err(error) = self.run_inner() {
-            *self.error.lock_recover() = Some(format!("{error:#}"));
+    fn invite(&self) -> String {
+        self.invite.lock_recover().clone()
+    }
+
+    fn persist(&self) -> Result<()> {
+        let session = PersistedSession {
+            version: STATE_VERSION,
+            role: self.role,
+            invite: self.invite(),
+            name: self.name.clone(),
+            tunnel: self.is_exposed,
+        };
+        persist(&self.root, &session)
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Whether the room is out of reach or ended.
+    fn is_cut_off(&self) -> bool {
+        (self.upstream.as_ref()).is_some_and(|upstream| !upstream.connected.load(Ordering::Acquire))
+    }
+
+    /// Opens another tunnel when the present one is over.
+    fn keep_tunnel(&self) {
+        let mut wait = TUNNEL_LOOK;
+        while !self.stopping() {
+            let is_over =
+                (self.tunnel.lock_recover().as_ref()).is_none_or(|tunnel| tunnel.is_over());
+            if is_over {
+                *self.tunnel.lock_recover() = None;
+                (self.tunnel_error.lock_recover()).get_or_insert_with(|| {
+                    "The tunnel is being opened; it has a new invite then".into()
+                });
+                match tunnel::open(self.local_port, TUNNEL_WAIT) {
+                    Ok(tunnel) => {
+                        *self.invite.lock_recover() = tunnel_invite(&tunnel, &self.token);
+                        let mut held = self.tunnel.lock_recover();
+                        if self.stopping() {
+                            return;
+                        }
+                        *held = Some(tunnel);
+                        *self.tunnel_error.lock_recover() = None;
+                        wait = TUNNEL_LOOK;
+                        let _ = self.persist();
+                    }
+                    Err(error) => {
+                        *self.tunnel_error.lock_recover() = Some(format!(
+                            "Nobody can join at the moment, and Renium keeps trying: {error:#}"
+                        ));
+                        wait = (wait * 2).min(Duration::from_secs(60));
+                    }
+                }
+            }
+            let waited = Instant::now();
+            while waited.elapsed() < wait && !self.stopping() {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
-    fn run_inner(&self) -> Result<()> {
-        if let Some(status) = &self.upstream {
-            let started = Instant::now();
-            while !self.room.synced_upstream() {
-                if self.stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if started.elapsed() >= SYNC_WAIT {
-                    let detail = status
-                        .error
-                        .lock_recover()
-                        .clone()
-                        .unwrap_or_else(|| "no response from the room".to_string());
-                    *self.error.lock_recover() =
-                        Some(format!("Still trying to reach the room: {detail}"));
-                }
+    fn run(self: Arc<Self>) {
+        while !self.stopping() {
+            let Err(error) = self.work() else {
+                continue;
+            };
+            *self.error.lock_recover() = Some(format!("{error:#}"));
+            let failed = Instant::now();
+            while failed.elapsed() < WORK_AGAIN && !self.stopping() {
                 thread::sleep(Duration::from_millis(50));
             }
-            *self.error.lock_recover() = None;
         }
+    }
+
+    /// Waits until `is_there`; false when the session was stopped before.
+    fn wait_until(&self, is_there: impl Fn() -> bool, missing: impl Fn() -> String) -> bool {
+        let started = Instant::now();
+        while !is_there() {
+            if self.stopping() {
+                return false;
+            }
+            if started.elapsed() >= SYNC_WAIT {
+                *self.error.lock_recover() = Some(missing());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    fn work(&self) -> Result<()> {
+        let awareness = self.room.awareness();
+        let is_empty = || room::document_is_empty(awareness);
+        if let Some(status) = &self.upstream {
+            let reached = self.wait_until(
+                || self.room.synced_upstream(),
+                || {
+                    (status.error.lock_recover().clone())
+                        .unwrap_or_else(|| "The project is on its way".to_string())
+                },
+            );
+            let is_filled = self.role == Role::Host || is_empty();
+            if !reached
+                || !is_filled
+                    && !self.wait_until(
+                        || document::is_complete(awareness),
+                        || "The host has not sent the whole project yet".to_string(),
+                    )
+            {
+                return Ok(());
+            }
+        }
+        let invite = self.invite();
         let project_access = crate::system::project_access::acquire(&self.root, || {
-            anyhow::ensure!(!self.stop.load(Ordering::Acquire), "Collaboration stopped");
+            anyhow::ensure!(!self.stopping(), "Collaboration stopped");
             Ok(())
         })?;
         let mut mirror = Mirror::open(
             &self.root,
             &self.name,
-            self.room.awareness().clone(),
+            awareness.clone(),
             self.stats.clone(),
         )?;
-        if room::document_is_empty(self.room.awareness()) {
+        let was_ready = self.ready.load(Ordering::Acquire);
+        if is_empty() {
             if !self.root.join("renium.project.jsonc").is_file() {
                 bail!(
                     "The room is empty and {} has no project to share",
                     self.root.display()
                 );
             }
-            mirror.seed_from_disk()?;
+            mirror.seed_from_disk(&invite)?;
         } else {
-            mirror.materialize()?;
-            mirror.refresh_inputs()?;
+            // What a host that was cut off while sharing has here is what
+            // the room still lacks.
+            let is_half = !document::is_complete(awareness);
+            let belongs = was_ready || is_half || mirror.was_in(&invite);
+            mirror.materialize(belongs, was_ready || self.is_resumed, &invite)?;
+            if is_half {
+                mirror.complete();
+            }
         }
+        mirror.follow_inputs();
+        *self.error.lock_recover() = None;
         self.ready.store(true, Ordering::Release);
         drop(project_access);
-        mirror.run(&self.stop);
-        Ok(())
+        mirror.run(&self.stop)
     }
 
     fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
-        self.room.stop();
-        if let Some(tunnel) = &self.tunnel {
-            tunnel.stop();
-        }
         if let Some(handle) = self.worker.lock_recover().take() {
             let _ = handle.join();
+        }
+        self.room.awareness().lock_recover().clean_local_state();
+        if self.upstream.is_none() {
+            self.room.say_ended();
+        }
+        self.room.stop();
+        if let Some(tunnel) = self.tunnel.lock_recover().take() {
+            tunnel.stop();
         }
     }
 
@@ -468,41 +710,70 @@ impl Session {
         participants
     }
 
+    fn error(&self, connected: bool) -> Option<String> {
+        let upstream = (self.upstream.as_ref()).filter(|_| !connected);
+        upstream
+            .and_then(|status| status.error.lock_recover().clone())
+            .or_else(|| self.error.lock_recover().clone())
+            .or_else(|| self.stats.trouble())
+            .or_else(|| self.tunnel_error.lock_recover().clone())
+    }
+
     fn status(&self) -> Value {
-        let connected = match &self.upstream {
-            Some(status) => status.connected.load(Ordering::Acquire),
-            None => true,
+        let is = |flag: fn(&UpstreamStatus) -> &AtomicBool| {
+            (self.upstream.as_ref()).is_some_and(|status| flag(status).load(Ordering::Acquire))
         };
-        let error = self
-            .error
-            .lock_recover()
-            .clone()
-            .or_else(|| self.stats.error.lock_recover().clone())
-            .or_else(|| {
-                self.upstream
-                    .as_ref()
-                    .and_then(|status| status.error.lock_recover().clone())
-                    .filter(|_| !connected)
-            });
+        let connected = self.upstream.is_none() || is(|status| &status.connected);
+        let participants = self.participants();
         let mut value = json!({
             "running": true,
             "role": self.role,
             "name": self.name,
-            "invite": self.invite,
             "localUrl": format!("ws://127.0.0.1:{}/?token={}", self.local_port, self.token),
             "connected": connected,
             "ready": self.ready.load(Ordering::Acquire),
-            "tunnel": self.tunnel.is_some(),
+            "tunnel": self.is_exposed,
             "peers": self.room.peer_count(Link::Local),
-            "participants": self.participants(),
+            "participants": participants,
             "files": self.stats.files.load(Ordering::Acquire),
             "localChanges": self.stats.local_changes.load(Ordering::Acquire),
             "remoteChanges": self.stats.remote_changes.load(Ordering::Acquire),
             "uptimeSeconds": self.started.elapsed().as_secs(),
             "root": self.root.display().to_string(),
         });
-        if let Some(error) = error {
+        // Until its tunnel is open nobody can come in from elsewhere.
+        if !self.is_exposed || self.tunnel.lock_recover().is_some() {
+            value["invite"] = json!(self.invite());
+        }
+        if let Some(error) = self.error(connected) {
             value["error"] = json!(error);
+        }
+        if is(|status| &status.ended) {
+            value["ended"] = json!(true);
+        }
+        let conflicts = self.stats.conflicts.lock_recover();
+        if !conflicts.is_empty() {
+            value["conflicts"] = json!(*conflicts);
+        }
+        let overruled = self.stats.overruled.lock_recover();
+        if !overruled.is_empty() {
+            value["overruled"] = json!(*overruled);
+        }
+        // Those before 0.8.0 do not say what they run.
+        let old = (value["participants"].as_array().into_iter().flatten())
+            .filter(|participant| participant["renium"].is_null())
+            .filter_map(|participant| participant["user"].as_str())
+            .collect::<Vec<_>>();
+        if !old.is_empty() {
+            value["note"] = json!(format!(
+                "{} uses a Renium before 0.8.0, which can lose changes two people make at once. `rbx update` there ends that",
+                old.join(", ")
+            ));
+        }
+        if self.role == Role::Host && is(|status| &status.old_relay) {
+            value["note"] = json!(
+                "This relay is from an earlier Renium and can lose a room above 2 MB. `rbx collab relay deploy` brings it up to date, and the invite stays"
+            );
         }
         value
     }

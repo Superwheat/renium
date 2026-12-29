@@ -36,6 +36,13 @@ export type CollabStatus = {
   localChanges?: number;
   remoteChanges?: number;
   error?: string;
+  /** The host ended the room. */
+  ended?: boolean;
+  /** Files in which two versions of some lines stand between markers. */
+  conflicts?: string[];
+  /** Changes that gave way to another participant's. */
+  overruled?: string[];
+  note?: string;
   defaultRelay?: string;
 };
 
@@ -61,6 +68,7 @@ type TreeNode =
   | { kind: "session" }
   | { kind: "invite" }
   | { kind: "participant"; participant: CollabParticipant }
+  | { kind: "conflict"; file: string }
   | { kind: "empty" };
 
 export function relativeProjectPath(root: string, file: string): string | undefined {
@@ -74,6 +82,9 @@ export function relativeProjectPath(root: string, file: string): string | undefi
 export function summarizeStatus(status: CollabStatus): string {
   if (!status.running) {
     return "Not collaborating";
+  }
+  if (status.ended) {
+    return "The host ended the session";
   }
   const others = (status.participants ?? []).filter((participant) => !participant.self).length;
   const link = status.connected ? (status.ready ? "synced" : "syncing") : "reconnecting";
@@ -93,6 +104,7 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
   private disposed = false;
   private lastAwareness = "";
   private lastInvite: string | undefined;
+  private toldEnd = false;
   private sessionRoot: string | undefined;
 
   public readonly onDidChangeTreeData = this.treeEmitter.event;
@@ -254,7 +266,8 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
   }
 
   public async join(): Promise<void> {
-    if (this.status.running) {
+    // A guest whose host is gone joins again with the host's new invite.
+    if (this.status.running && (this.status.role !== "guest" || this.status.connected)) {
       void vscode.window.showInformationMessage("Leave the current collaboration session before joining another.");
       return;
     }
@@ -282,13 +295,13 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
       (found) => found.filter(([name]) => !name.startsWith(".")),
       () => [],
     );
-    if (entries.length > 0) {
+    if (entries.length > 0 && !this.status.running) {
       const choice = await vscode.window.showWarningMessage(
-        `${path.basename(folder)} already has files. Joining replaces its project files with the room's copy.`,
+        `${path.basename(folder)} already has files. If it was in this session before, your changes since are merged. Otherwise its project files are replaced with the room's; \`rbx rev\` brings them back.`,
         { modal: true },
-        "Join and Replace",
+        "Join",
       );
-      if (choice !== "Join and Replace") {
+      if (choice !== "Join") {
         return;
       }
     }
@@ -441,6 +454,12 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
           if (status.running && status.invite) {
             this.lastInvite = status.invite;
           }
+          if (status.ended && !this.toldEnd) {
+            void vscode.window.showInformationMessage(
+              "The host ended the collaboration. Your files stay as they are, and you can join again with a new invite.",
+            );
+          }
+          this.toldEnd = status.ended === true;
         } else if (result.code !== 0) {
           this.status = { running: false };
         }
@@ -463,19 +482,22 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
       this.statusItem.hide();
     } else {
       const others = (status.participants ?? []).filter((participant) => !participant.self).length;
-      const icon = status.connected ? "$(broadcast)" : "$(sync~spin)";
+      const icon = status.ended ? "$(debug-disconnect)" : status.connected ? "$(broadcast)" : "$(sync~spin)";
       this.statusItem.text = `${icon} ${others}`;
       this.statusItem.tooltip = new vscode.MarkdownString(
         [
           `**Renium Collaboration**`,
           summarizeStatus(status),
           status.invite ? `Invite: ${status.invite}` : "",
-          status.error ? `Error: ${status.error}` : "",
+          status.error && !status.ended ? `Error: ${status.error}` : "",
+          status.conflicts?.length ? `Both versions stand between markers in ${status.conflicts.join(", ")}` : "",
+          status.overruled?.length ? `Gave way to another change: ${status.overruled.join("; ")}` : "",
+          status.note ?? "",
         ]
           .filter((line) => line.length > 0)
           .join("\n\n"),
       );
-      this.statusItem.backgroundColor = status.error
+      this.statusItem.backgroundColor = status.error || status.conflicts?.length
         ? new vscode.ThemeColor("statusBarItem.warningBackground")
         : undefined;
       this.statusItem.show();
@@ -488,7 +510,9 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
     switch (node.kind) {
       case "session": {
         const item = new vscode.TreeItem(summarizeStatus(this.status));
-        item.iconPath = new vscode.ThemeIcon(this.status.connected ? "broadcast" : "sync~spin");
+        item.iconPath = new vscode.ThemeIcon(
+          this.status.ended ? "debug-disconnect" : this.status.connected ? "broadcast" : "sync~spin",
+        );
         item.description = this.status.files !== undefined ? `${this.status.files} files` : undefined;
         item.tooltip = this.status.error ?? undefined;
         item.contextValue = "collabSession";
@@ -515,6 +539,18 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
         }
         return item;
       }
+      case "conflict": {
+        const item = new vscode.TreeItem(node.file);
+        item.iconPath = new vscode.ThemeIcon("git-merge");
+        item.description = "two versions";
+        item.tooltip = "Two people changed the same lines. Both versions stand between markers; keep one and save.";
+        const root = this.root();
+        if (root) {
+          const uri = vscode.Uri.file(path.join(root, ...node.file.split("/")));
+          item.command = { command: "vscode.open", title: "Open", arguments: [uri] };
+        }
+        return item;
+      }
       default: {
         const item = new vscode.TreeItem("Not collaborating");
         item.iconPath = new vscode.ThemeIcon("circle-slash");
@@ -533,6 +569,9 @@ export class CollaborationController implements vscode.Disposable, vscode.TreeDa
     }
     for (const participant of this.status.participants ?? []) {
       nodes.push({ kind: "participant", participant });
+    }
+    for (const file of this.status.conflicts ?? []) {
+      nodes.push({ kind: "conflict", file });
     }
     return nodes;
   }

@@ -1050,7 +1050,17 @@ pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
 /// for what Renium noted of a sync, whose reader takes a file that a power
 /// cut left torn for no note, and for what only counts while a process runs.
 pub(crate) fn atomic_write_note(path: &Path, content: &[u8]) -> Result<()> {
-    replace_with_parts(path, [content], false)
+    replace_with_parts(path, [content], false, || Ok(()))
+}
+
+/// `atomic_write_file` that asks `may_replace` once the new content is on the
+/// disk, right before that takes the place of the old one.
+pub(crate) fn atomic_write_file_if(
+    path: &Path,
+    content: &[u8],
+    may_replace: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    replace_with_parts(path, [content], true, may_replace)
 }
 
 /// `atomic_write_file` of `parts` one after another, without joining them.
@@ -1058,13 +1068,14 @@ pub(crate) fn atomic_write_parts<'a>(
     path: &Path,
     parts: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
-    replace_with_parts(path, parts, true)
+    replace_with_parts(path, parts, true, || Ok(()))
 }
 
 fn replace_with_parts<'a>(
     path: &Path,
     parts: impl IntoIterator<Item = &'a [u8]>,
     durable: bool,
+    may_replace: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let make_folder = || match path.parent() {
         Some(parent) => fs::create_dir_all(parent)
@@ -1089,7 +1100,8 @@ fn replace_with_parts<'a>(
             force_to_disk(&file)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
-        Ok(())
+        drop(file);
+        may_replace()
     })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);

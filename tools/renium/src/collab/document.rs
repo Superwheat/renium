@@ -1,16 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use similar::{DiffOp, TextDiff};
-use yrs::{
-    Any, ClientID, Doc, GetString, In, Map, MapRef, Out, ReadTxn, Text, TextPrelim, Transact,
-    TransactionMut,
-};
+use yrs::sync::Awareness;
+use yrs::{Any, ClientID, Doc, GetString, In, Map, MapRef, Out, ReadTxn, Transact, TransactionMut};
+
+use super::versions::Lineage;
+use crate::system::LockRecover;
 
 pub(crate) const FILES: &str = "files";
 pub(crate) const META: &str = "meta";
 pub(crate) const BASES: &str = "bases";
+pub(crate) const LINES: &str = "lines";
 pub(crate) const LOCAL_ORIGIN: &str = "local";
 
 const TEXT_EXTENSIONS: &[&str] = &[
@@ -78,9 +80,14 @@ pub(crate) fn meta_map(doc: &Doc) -> MapRef {
     doc.get_or_insert_map(META)
 }
 
-/// Per participant and file, the hash of the shared text its last save was
-/// folded into: the common base a receiver needs to tell two saves made from
-/// one text apart from an edit made after the other arrived.
+/// Per participant and file, the versions its last change was made from
+/// (`Lineage`), which tell a receiver whether that change knew of its own.
+pub(crate) fn lines_map(doc: &Doc) -> MapRef {
+    doc.get_or_insert_map(LINES)
+}
+
+/// What Renium before 0.8.0 has in place of `lines_map`: the hash of the
+/// shared text a save was folded into.
 pub(crate) fn bases_map(doc: &Doc) -> MapRef {
     doc.get_or_insert_map(BASES)
 }
@@ -115,6 +122,45 @@ pub(crate) fn recorded_base<T: ReadTxn>(
     }
 }
 
+pub(crate) fn publish_line(
+    txn: &mut TransactionMut,
+    lines: &MapRef,
+    client: ClientID,
+    key: &str,
+    line: &Lineage,
+) {
+    let line = Any::String(Arc::from(line.text()));
+    lines.insert(txn, base_key(client, key), In::Any(line));
+}
+
+pub(crate) fn published_line<T: ReadTxn>(
+    txn: &T,
+    lines: &MapRef,
+    client: ClientID,
+    key: &str,
+) -> Option<Lineage> {
+    match lines.get(txn, &base_key(client, key))? {
+        Out::Any(Any::String(line)) => Lineage::read(&line),
+        _ => None,
+    }
+}
+
+/// The published lines of every file.
+pub(crate) fn published_lines<T: ReadTxn>(
+    txn: &T,
+    lines: &MapRef,
+) -> HashMap<String, Vec<Lineage>> {
+    let mut published = HashMap::<_, Vec<_>>::new();
+    for (name, line) in lines.iter(txn) {
+        if let (Some((_, key)), Out::Any(Any::String(line))) = (name.split_once(' '), line)
+            && let Some(line) = Lineage::read(&line)
+        {
+            published.entry(key.to_string()).or_default().push(line);
+        }
+    }
+    published
+}
+
 pub(crate) fn read_entry<T: ReadTxn>(txn: &T, files: &MapRef, key: &str) -> Option<Content> {
     match files.get(txn, key)? {
         Out::YText(text) => Some(Content::Text(text.get_string(txn))),
@@ -139,86 +185,19 @@ pub(crate) fn remove_entry(txn: &mut TransactionMut, files: &MapRef, key: &str) 
     files.remove(txn, key).is_some()
 }
 
-pub(crate) fn write_entry(
-    txn: &mut TransactionMut,
-    files: &MapRef,
-    key: &str,
-    content: &Content,
-) -> bool {
-    match content {
-        Content::Binary(bytes) => {
-            let current = files.get(txn, key);
-            if let Some(Out::Any(Any::Buffer(existing))) = &current
-                && existing.as_ref() == bytes.as_slice()
-            {
-                return false;
-            }
-            files.insert(txn, key, In::Any(Any::Buffer(Arc::from(bytes.as_slice()))));
-            true
-        }
-        Content::Text(text) => {
-            if let Some(Out::YText(existing)) = files.get(txn, key) {
-                return apply_text_diff(txn, &existing, text);
-            }
-            files.insert(txn, key, TextPrelim::new(text.clone()));
-            true
-        }
-    }
-}
-
-fn apply_text_diff(txn: &mut TransactionMut, target: &yrs::TextRef, wanted: &str) -> bool {
-    let current = target.get_string(txn);
-    if current == wanted {
-        return false;
-    }
-    let diff = TextDiff::from_lines(current.as_str(), wanted);
-    let old_lines = split_lines(&current);
-    let new_lines = split_lines(wanted);
-    let old_offsets = line_offsets(&old_lines);
-    let mut shift: i64 = 0;
-    for op in diff.ops() {
-        match *op {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => {
-                let start = old_offsets[old_index];
-                let length = old_offsets[old_index + old_len] - start;
-                target.remove_range(txn, offset(start, shift), length as u32);
-                shift -= length as i64;
-            }
-            DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
-            } => {
-                let inserted = new_lines[new_index..new_index + new_len].concat();
-                target.insert(txn, offset(old_offsets[old_index], shift), &inserted);
-                shift += inserted.len() as i64;
-            }
-            DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
-                let start = old_offsets[old_index];
-                let length = old_offsets[old_index + old_len] - start;
-                let at = offset(start, shift);
-                target.remove_range(txn, at, length as u32);
-                let inserted = new_lines[new_index..new_index + new_len].concat();
-                target.insert(txn, at, &inserted);
-                shift += inserted.len() as i64 - length as i64;
-            }
-        }
-    }
-    true
+/// Puts the whole content in place. Of two written apart from each other one
+/// stands, and whoever sees theirs gone merges it in (see `Mirror`).
+pub(crate) fn write_entry(txn: &mut TransactionMut, files: &MapRef, key: &str, content: &Content) {
+    let content = match content {
+        Content::Binary(bytes) => Any::Buffer(Arc::from(bytes.as_slice())),
+        Content::Text(text) => Any::String(Arc::from(text.as_str())),
+    };
+    files.insert(txn, key, In::Any(content));
 }
 
 struct Hunk {
     old_index: usize,
     old_len: usize,
-    new_index: usize,
     lines: Vec<String>,
 }
 
@@ -236,13 +215,10 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
         .filter_map(|op| match *op {
             DiffOp::Equal { .. } => None,
             DiffOp::Delete {
-                old_index,
-                old_len,
-                new_index,
+                old_index, old_len, ..
             } => Some(Hunk {
                 old_index,
                 old_len,
-                new_index,
                 lines: Vec::new(),
             }),
             DiffOp::Insert {
@@ -252,7 +228,6 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
             } => Some(Hunk {
                 old_index,
                 old_len: 0,
-                new_index,
                 lines: replacement(new_index, new_len),
             }),
             DiffOp::Replace {
@@ -263,7 +238,6 @@ fn hunks(base: &str, side: &str) -> Vec<Hunk> {
             } => Some(Hunk {
                 old_index,
                 old_len,
-                new_index,
                 lines: replacement(new_index, new_len),
             }),
         })
@@ -318,6 +292,9 @@ impl Span {
 pub(crate) struct MergeLabels<'a> {
     pub(crate) local: &'a str,
     pub(crate) remote: &'a str,
+    /// Whether the base is the very text both sides come from. With another
+    /// one, lines both have added at one place can be versions of each other.
+    pub(crate) is_sure: bool,
 }
 
 /// Three-way merge by line: every local and remote change since `base` is
@@ -329,6 +306,10 @@ pub(crate) fn merge_lines(
     remote: &str,
     labels: &MergeLabels<'_>,
 ) -> String {
+    let meets = |one: Span, other: Span| match labels.is_sure {
+        true => one.overlaps(other),
+        false => one.start <= other.end() && other.start <= one.end(),
+    };
     let base_lines = split_lines(base);
     let local_hunks = hunks(base, local);
     let remote_hunks = hunks(base, remote);
@@ -351,13 +332,13 @@ pub(crate) fn merge_lines(
         loop {
             if let Some(hunk) = local_hunks
                 .get(next_local)
-                .filter(|hunk| span.overlaps(hunk.span()))
+                .filter(|hunk| meets(span, hunk.span()))
             {
                 span = span.union(hunk.span());
                 next_local += 1;
             } else if let Some(hunk) = remote_hunks
                 .get(next_remote)
-                .filter(|hunk| span.overlaps(hunk.span()))
+                .filter(|hunk| meets(span, hunk.span()))
             {
                 span = span.union(hunk.span());
                 next_remote += 1;
@@ -374,9 +355,13 @@ pub(crate) fn merge_lines(
             merged.push_str(&theirs);
         } else if remote_start == next_remote {
             merged.push_str(&mine);
-        } else if span.len == 0 {
-            push_terminated(&mut merged, &mine);
-            merged.push_str(&theirs);
+        } else if span.len == 0 && labels.is_sure {
+            // In the same order whoever merges, so that two merges of the same
+            // versions do not differ.
+            let mut both = [mine, theirs];
+            both.sort_unstable();
+            push_terminated(&mut merged, &both[0]);
+            merged.push_str(&both[1]);
         } else {
             push_conflict(&mut merged, labels, &mine, &theirs);
         }
@@ -386,6 +371,37 @@ pub(crate) fn merge_lines(
         merged.push_str(&base_lines[cursor..].concat());
     }
     merged
+}
+
+/// Joins two texts that come from no common one: the lines both have stand
+/// once, and where they differ both versions stay between markers.
+pub(crate) fn merge_unrelated(local: &str, remote: &str, labels: &MergeLabels<'_>) -> String {
+    let (local_lines, remote_lines) = (split_lines(local), split_lines(remote));
+    let mut merged = String::new();
+    for op in TextDiff::from_lines(local, remote).ops() {
+        let mine = local_lines[op.old_range()].concat();
+        let theirs = remote_lines[op.new_range()].concat();
+        match op {
+            DiffOp::Equal { .. } => merged.push_str(&mine),
+            DiffOp::Delete { .. } => push_terminated(&mut merged, &mine),
+            DiffOp::Insert { .. } => push_terminated(&mut merged, &theirs),
+            DiffOp::Replace { .. } => push_conflict(&mut merged, labels, &mine, &theirs),
+        }
+    }
+    merged
+}
+
+/// Whether two versions of some lines still stand between markers.
+pub(crate) fn has_conflict_marks(text: &str, remote: &str) -> bool {
+    let mut open = false;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<< ") {
+            open = true;
+        } else if open && line.strip_prefix(">>>>>>> ") == Some(remote) {
+            return true;
+        }
+    }
+    false
 }
 
 fn apply_hunks(base_lines: &[&str], span: Span, hunks: &[Hunk]) -> String {
@@ -413,50 +429,6 @@ fn push_conflict(merged: &mut String, labels: &MergeLabels<'_>, mine: &str, thei
     merged.push_str("=======\n");
     push_terminated(merged, theirs);
     merged.push_str(&format!(">>>>>>> {}\n", labels.remote));
-}
-
-/// Marks the lines two saves made from the same text replaced differently
-/// after the room merged them side by side. `local` is what this side wrote
-/// from `base`; `merged` is the shared text once the other side's save from
-/// that same base arrived. Lines the other side inserted next to lines this
-/// side changed, replacing nothing of `local`, are its version of those lines:
-/// the side whose lines lead puts both versions between markers, and a copy
-/// identical to this side's lines collapses into one. None when the merged
-/// text stays as it is.
-pub(crate) fn mark_merged_conflicts(
-    base: &str,
-    local: &str,
-    merged: &str,
-    labels: &MergeLabels<'_>,
-) -> Option<String> {
-    let merged_lines = split_lines(merged);
-    let mine = hunks(base, local);
-    let mut text = String::new();
-    let mut cursor = 0;
-    let mut marked = false;
-    for theirs in hunks(local, merged) {
-        if theirs.old_len > 0 {
-            continue;
-        }
-        let Some(own) = mine.iter().find(|own| {
-            own.new_index + own.lines.len() == theirs.old_index
-                || own.new_index == theirs.old_index && own.lines == theirs.lines
-        }) else {
-            continue;
-        };
-        let (ours, others) = (own.lines.concat(), theirs.lines.concat());
-        if ours == others {
-            text.push_str(&merged_lines[cursor..theirs.new_index].concat());
-        } else {
-            let start = theirs.new_index.saturating_sub(own.lines.len()).max(cursor);
-            text.push_str(&merged_lines[cursor..start].concat());
-            push_conflict(&mut text, labels, &ours, &others);
-        }
-        cursor = theirs.new_index + theirs.lines.len();
-        marked = true;
-    }
-    text.push_str(&merged_lines[cursor..].concat());
-    marked.then_some(text)
 }
 
 /// Lines added plus lines removed between two texts.
@@ -504,10 +476,6 @@ pub(crate) fn with_line_endings_of(text: String, shared: &str) -> String {
     }
 }
 
-fn offset(start: usize, shift: i64) -> u32 {
-    (start as i64 + shift).max(0) as u32
-}
-
 fn split_lines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut rest = text;
@@ -526,17 +494,6 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-fn line_offsets(lines: &[&str]) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(lines.len() + 1);
-    let mut total = 0;
-    offsets.push(0);
-    for line in lines {
-        total += line.len();
-        offsets.push(total);
-    }
-    offsets
-}
-
 pub(crate) fn set_meta(txn: &mut TransactionMut, meta: &MapRef, key: &str, value: &str) {
     meta.insert(txn, key, In::Any(Any::String(Arc::from(value))));
 }
@@ -546,6 +503,29 @@ pub(crate) fn meta_value<T: ReadTxn>(txn: &T, meta: &MapRef, key: &str) -> Optio
         Out::Any(Any::String(value)) => Some(value.to_string()),
         _ => None,
     }
+}
+
+/// What names the shared project over all the rooms it is in.
+pub(crate) const ROOM: &str = "room";
+/// Stands in `meta` once every file of the project is in the room.
+pub(crate) const COMPLETE: &str = "complete";
+
+/// The name of the shared project; `None` for a room of a Renium before 0.8.0.
+pub(crate) fn room_name(awareness: &Mutex<Awareness>) -> Option<String> {
+    let awareness = awareness.lock_recover();
+    let doc = awareness.doc();
+    let meta = meta_map(doc);
+    meta_value(&doc.transact(), &meta, ROOM)
+}
+
+/// Whether the room has the project, or only the part of it its host has sent
+/// so far.
+pub(crate) fn is_complete(awareness: &Mutex<Awareness>) -> bool {
+    let awareness = awareness.lock_recover();
+    let doc = awareness.doc();
+    let meta = meta_map(doc);
+    let txn = doc.transact();
+    meta_value(&txn, &meta, ROOM).is_none() || meta_value(&txn, &meta, COMPLETE).is_some()
 }
 
 pub(crate) fn new_doc() -> Doc {
@@ -597,6 +577,7 @@ mod tests {
         let labels = MergeLabels {
             local: "host",
             remote: "room",
+            is_sure: true,
         };
         let base = "local=0\nremote=0\n";
         let cases = [
@@ -667,6 +648,7 @@ mod tests {
         let labels = MergeLabels {
             local: "guest",
             remote: "room",
+            is_sure: true,
         };
         let base = "line 1\nline 2\nline 3\nline 4\nline 5\n";
         let remote = "line 1 host\nline 2\nline 3\nline 4\nline 5\n";

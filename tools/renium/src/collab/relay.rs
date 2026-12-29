@@ -135,12 +135,16 @@ pub(crate) fn deploy() -> Result<Value> {
     let root = relay_workspace()?;
     write_sources(&root)?;
     eprintln!("[renium] preparing the relay in {}", root.display());
-    if !root.join("node_modules").is_dir() {
+    // The tools are installed again when the ones this Renium wants are others,
+    // or an installation before was cut off.
+    let installed = root.join("installed.json");
+    if !std::fs::read(&installed).is_ok_and(|bytes| bytes == WORKER_MANIFEST.as_bytes()) {
         run_streaming(
             &tool("npm"),
             &["install", "--no-audit", "--no-fund", "--loglevel=error"],
             &root,
         )?;
+        atomic_write_file(&installed, WORKER_MANIFEST.as_bytes())?;
     }
     eprintln!(
         "[renium] deploying with wrangler; a browser window opens if Cloudflare needs you to sign in"
