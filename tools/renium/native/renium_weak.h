@@ -245,24 +245,27 @@ public:
     double Times() const { return std::max(1.0, times_.load()); }
 
 private:
-    static constexpr double kWorks = 0.0015, kMostOwed = 0.1, kAtOnce = 0.0002;
+    static constexpr double kWorks = 0.0015, kLongest = 0.006, kMostOwed = 0.1;
     static constexpr int kFindsAgain = 40;
 
     /// Stops and goes on like every other thread, and counts how long it really
     /// ran: stopping many takes a while, and none runs at once when it may. It
     /// works only while the thread of `Run` does not, so both need one processor.
     void Gauge() {
-        for (auto last = Clock::now(); runs_; Awake()) {
-            const auto now = Clock::now();
-            if (const double ran = Seconds(now - last).count(); ran < kAtOnce) worked_ = worked_ + ran;
-            last = now;
+        auto last = Clock::now();
+        for (int turn = turns_; runs_; Awake()) {
+            const int now = turns_;
+            const auto at = Clock::now();
+            if (now == turn && turns_ == now) worked_ = worked_ + Seconds(at - last).count();
+            turn = now;
+            last = at;
         }
         gauges_ = false;
     }
 
     void Run() {
         Others others;
-        double owed = 0, worked = worked_;
+        double owed = 0, worked = worked_, works = kWorks;
         auto last = Clock::now();
         gauges_ = true;
         for (int at = 0;; ++at) {
@@ -275,8 +278,12 @@ private:
                 return;
             }
             if (at % kFindsAgain == 0) others.Find();
-            others.Sleep(kWorks);
+            others.Sleep(works);
+            const double could = Seconds(Clock::now() - last).count();
+            ++turns_;
             others.Stop();
+            // Where they are slow to go on, that is a smaller part of a longer turn.
+            works = std::clamp(works * (worked_ - worked < 0.8 * could ? 1.2 : 0.95), kWorks, kLongest);
             // A processor that sleeps meanwhile is much slower at first.
             for (;; Awake()) {
                 const auto now = Clock::now();
@@ -287,12 +294,14 @@ private:
                 if (owed <= 0) break;
             }
             owed = std::max(owed, -kMostOwed);
+            ++turns_;
             others.Go();
         }
     }
 
     std::mutex mutex_;
     std::atomic<double> times_{1}, worked_{0};
+    std::atomic<int> turns_{0};
     std::atomic<bool> runs_{false}, gauges_{false};
 };
 inline Processor& processor = *new Processor;
