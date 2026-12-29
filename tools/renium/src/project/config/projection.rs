@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -29,9 +29,9 @@ use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
     FILES_PER_TASK, FOLDERS_PER_TASK, KEPT_STAGE_PREFIX, atomic_write_file, canonical_path,
-    clear_directory, create_unique_directory, exact_path_key, hex, normalized_child_stem_key,
-    path_extension_is, sanitize_name, service_settings_path, sha256_hex, sweep_abandoned,
-    unless_gone, validate_filesystem_instance_name,
+    clear_directory, create_unique_directory, exact_path_key, hex, is_spelled_otherwise,
+    normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
+    sweep_abandoned, unless_gone, validate_filesystem_instance_name,
 };
 use crate::system::listing::{Listing, held_once, is_folder, link_refusal, list_again};
 use crate::system::text::few;
@@ -983,31 +983,29 @@ impl CachedProjection {
         changed.dedup();
         let mut touched = Touched::default();
         let is_text = |path: &Path| path_extension_is(path, &["lua", "luau"]);
-        // Windows and the Mac find a file renamed in case only by both names.
         let mut spellings = HashMap::<String, usize>::new();
         let in_any_case = |path: &Path| path.to_string_lossy().to_lowercase();
         for source in &changed {
             *spellings.entry(in_any_case(source)).or_default() += 1;
         }
-        let mut names = NamesOnDisk::default();
         for source in changed {
             let has_twin = spellings[&in_any_case(&source)] > 1;
+            let stands = |root: &Path, at: &Path| match has_twin && is_spelled_otherwise(root, at) {
+                true => Stands::Nowhere,
+                false => Stands::at(at),
+            };
             let relatives = project_source_to_staged_relatives(loaded, &source)?;
             if relatives.is_empty() {
                 return Ok(None);
             }
-            let is = match has_twin && !names.spell(&loaded.root, &source) {
-                true => Stands::Nowhere,
-                false => Stands::at(&source),
-            };
+            let root = (inputs.roots.values())
+                .filter(|root| source.starts_with(root))
+                .max_by_key(|root| root.components().count());
+            let is = stands(root.unwrap_or(&source), &source);
             let below_a_root = !inputs.roots.values().any(|root| *root == source);
             let goes_by_its_name = below_a_root && loaded.project.sync_rules.is_empty();
             for relative in relatives {
-                let staged = self.copy.0.join(&relative);
-                let staged = match has_twin && !names.spell(&self.copy.0, &staged) {
-                    true => Stands::Nowhere,
-                    false => Stands::at(&staged),
-                };
+                let staged = stands(&self.copy.0, &self.copy.0.join(&relative));
                 let depth = relative.components().count();
                 let service = match relative.components().next() {
                     Some(Component::Normal(service)) => service.to_str().unwrap_or_default(),
@@ -1237,28 +1235,6 @@ impl Stands {
             Ok(_) => Self::File,
             Err(_) => Self::Nowhere,
         }
-    }
-}
-
-/// The names in the folders asked about, as the disk spells them.
-#[derive(Default)]
-struct NamesOnDisk(HashMap<PathBuf, HashSet<OsString>>);
-
-impl NamesOnDisk {
-    /// Whether `path` and the folders it is in below `root` have these very
-    /// names there.
-    fn spell(&mut self, root: &Path, path: &Path) -> bool {
-        let mut below = path.ancestors().take_while(|entry| *entry != root);
-        below.all(|entry| {
-            let (Some(folder), Some(name)) = (entry.parent(), entry.file_name()) else {
-                return true;
-            };
-            let names = self.0.entry(folder.to_path_buf()).or_insert_with(|| {
-                let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-                entries.map(|entry| entry.file_name()).collect()
-            });
-            names.contains(name)
-        })
     }
 }
 

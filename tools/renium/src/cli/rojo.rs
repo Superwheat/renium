@@ -1014,12 +1014,14 @@ mod tests {
         let _clean = OnDrop::new(|| {
             let _ = fs::remove_dir_all(&root);
         });
-        let project =
-            r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
+        // Windows finds the folder in any case, so a project file may spell it so.
+        let folder = if cfg!(windows) { "SRC" } else { "src" };
+        let project = r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"FOLDER"}}}"#
+            .replace("FOLDER", folder);
         put(
             &root,
             &[
-                ("default.project.json", project),
+                ("default.project.json", &project),
                 ("src/Config.luau", "return 1"),
                 ("src/Kit/Tool.luau", "return 2"),
             ],

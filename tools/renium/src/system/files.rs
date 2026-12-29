@@ -134,6 +134,28 @@ pub(crate) fn path_key(path: &Path) -> String {
     key
 }
 
+/// Whether what `path` finds has another name below `root` that differs in upper
+/// and lower case alone: Windows and the Mac find what was renamed so by its
+/// old name too.
+pub(crate) fn is_spelled_otherwise(root: &Path, path: &Path) -> bool {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return false;
+    }
+    let (Ok(below), Ok(real)) = (path.strip_prefix(root), fs::canonicalize(path)) else {
+        return false;
+    };
+    let mut is_otherwise = false;
+    let names = (below.components().rev()).take_while(|part| matches!(part, Component::Normal(_)));
+    for (name, real) in names.zip(real.components().rev()) {
+        let [name, real] = [name, real].map(|part| part.as_os_str().to_string_lossy());
+        if name.to_lowercase() != real.to_lowercase() {
+            return false;
+        }
+        is_otherwise |= name != real;
+    }
+    is_otherwise
+}
+
 pub(crate) fn exact_path_key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
