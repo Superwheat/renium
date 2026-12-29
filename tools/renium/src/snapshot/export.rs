@@ -5408,7 +5408,7 @@ pub(crate) fn drop_bridge_text_payload_cache() -> usize {
     dropped
 }
 
-fn bridge_text_payload_known(slot: &str) -> Option<(String, Arc<str>)> {
+pub(crate) fn bridge_text_payload_known(slot: &str) -> Option<(String, Arc<str>)> {
     let cache = bridge_text_payload_cache().lock_recover();
     let hash = cache.last_hash_by_slot.get(slot)?;
     cache.entries.iter().find_map(|(entry_hash, text)| {

@@ -404,7 +404,9 @@ local function world(options: { [string]: any }?): any
 				return name
 			end,
 		}) },
-		os = if opts.clock then { clock = opts.clock, time = os.time } else os,
+		-- By the real clock a busy computer would use up a work budget, whose pause
+		-- needs a scheduler.
+		os = { clock = opts.clock or function() return 100 end, time = os.time },
 		task = {
 			wait = noop,
 			delay = noop,
