@@ -1038,41 +1038,53 @@ pub struct AdaptersArgs {
 
 #[derive(Subcommand)]
 pub enum AdaptersCommand {
+    #[command(about = "Check `adapters` in the project file")]
     Validate(AdapterProjectArgs),
+    #[command(about = "Write what the adapters make of their source files")]
     Build(AdapterBuildArgs),
+    #[command(about = "Write instance edits back into the source files of two-way adapters")]
     Syncback(AdapterSyncbackArgs),
+    #[command(about = "Build again whenever a source file changes")]
     Watch(AdapterWatchArgs),
 }
 
 #[derive(Args)]
 pub struct AdapterProjectArgs {
-    #[arg(long)]
+    #[arg(long, help = "Project file or folder [default: the current one]")]
     pub project: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub struct AdapterBuildArgs {
-    #[arg(long)]
+    #[arg(long, help = "Project file or folder [default: the current one]")]
     pub project: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, help = "Write nothing, and fail when something is out of date")]
     pub check: bool,
 }
 
 #[derive(Args)]
 pub struct AdapterSyncbackArgs {
-    #[arg(long)]
+    #[arg(long, help = "Project file or folder [default: the current one]")]
     pub project: Option<PathBuf>,
-    #[arg(long, conflicts_with = "preview")]
+    #[arg(
+        long,
+        conflicts_with = "preview",
+        help = "Write nothing, and fail when a source is out of date"
+    )]
     pub check: bool,
-    #[arg(long)]
+    #[arg(long, help = "Show what would change")]
     pub preview: bool,
 }
 
 #[derive(Args)]
 pub struct AdapterWatchArgs {
-    #[arg(long)]
+    #[arg(long, help = "Project file or folder [default: the current one]")]
     pub project: Option<PathBuf>,
-    #[arg(long, default_value_t = 250)]
+    #[arg(
+        long,
+        default_value_t = 250,
+        help = "Milliseconds between two looks at the files"
+    )]
     pub interval_ms: u64,
 }
 

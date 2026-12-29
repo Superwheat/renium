@@ -102,4 +102,14 @@ A setting goes to the place you stand in or name with `--place`; `--scope user`,
 ## Import files, build adapters
 
 - `rbx ip ./Shared.server.luau --path-json ServerScriptService.Shared` brings a script from elsewhere into the project, `rbx ip ./Folder --destination src/ReplicatedStorage/Folder` a folder. `--dry-run` shows it first. Place and model files go through `pi` and `mip` ([projects](projects.md)).
-- `rbx ad build` generates the output of `adapters` in the project file and `--check` tells whether it is stale. `rbx ad syncback` writes instance edits back into their sources; look at `--preview` first.
+- `adapters` in `renium.project.jsonc` make instances of data files, so that prices or texts live in a file that a spreadsheet or another tool can write:
+
+```jsonc
+"adapters": [
+  { "source": "data/prices.json", "target": "ReplicatedStorage.Prices", "generated": true },
+  { "source": "data/texts.csv", "target": "LocalizationService.Texts", "direction": "two-way" }
+]
+```
+
+- JSON, TOML, YAML and MessagePack become a ModuleScript that returns the table, Markdown one that returns RichText. They need `"generated": true`: edit the source, never the script. CSV becomes a LocalizationTable, `.txt` a StringValue, and `.model.json`, `.rbxm` and `.rbxmx` what they hold.
+- A push, Live Sync and `rbx build` read the source itself, so an edit of it reaches Studio without another command. `rbx ad build` (or `rbx ad watch`, which stays running) also brings what lies under `src/` and in the stores up to date, for `sg`, `sr` and Git; `--check` fails when that is behind. With `"direction": "two-way"` (CSV, `.txt`, `.model.json`) a pull writes Studio's edits into the source, and so does `rbx ad syncback`; look at `--preview` first.
