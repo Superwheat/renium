@@ -183,8 +183,16 @@ fn executable(directory: &Path, manifest: &Manifest) -> Result<(PathBuf, Vec<Str
     ))
 }
 
+fn ensure_installed(registration: &Path, name: &str) -> Result<()> {
+    if !registration.try_exists()? {
+        bail!("Plugin '{name}' is not installed; see rbx plugin list");
+    }
+    Ok(())
+}
+
 fn installed(home: &Path, name: &str) -> Result<(Registration, Manifest)> {
     let path = registration_path(home, name)?;
+    ensure_installed(&path, name)?;
     let registration: Registration = serde_json::from_slice(&bounded_read(&path, 65536)?)
         .with_context(|| format!("Invalid registration for {name}; reinstall it"))?;
     let (manifest, bytes) = load(&registration.directory)?;
@@ -298,9 +306,7 @@ pub(crate) fn manage(args: PluginArgs) -> Result<()> {
         }
         PluginCommand::Remove { name } => {
             let path = registration_path(&plugin_home()?, &name)?;
-            if !path.try_exists()? {
-                bail!("Plugin '{name}' is not installed; see rbx plugin list");
-            }
+            ensure_installed(&path, &name)?;
             fs::remove_file(path)?;
             json!({"removed":name,"statePreserved":true})
         }

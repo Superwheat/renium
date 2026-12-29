@@ -1898,6 +1898,8 @@ pub fn launch_studio(
     refuse_test_launch()?;
     let file = resolve_studio_file(file, project, true)?
         .context("No Studio file exists and one could not be built")?;
+    let place = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+    let _turn = place_turn(&file_target(&place))?;
     if let Some(pid) = studio_pid_with_file_open(&file) {
         return Ok(json!({
             "ok": true,
@@ -2032,18 +2034,29 @@ fn take_turn(dir: &Path, name: &str) -> Result<Option<fs::File>> {
 /// file. A test that starts before that server has opened it would give it the
 /// other place, so the tests of several Studios start one after the other.
 pub(crate) fn test_server_turn(wait: PollWait<'_>) -> Result<fs::File> {
-    test_server_turn_in(&launch_dir()?, wait)
+    let why = "Waiting for the test of another Studio to start: Studio opens the server of every test from the same file";
+    wait_for_turn(&launch_dir()?, "test-server.lock", why, wait)
 }
 
-fn test_server_turn_in(dir: &Path, wait: PollWait<'_>) -> Result<fs::File> {
+/// The turn to open a place, for as long as that takes: whoever wants to open
+/// the same one meanwhile then finds it open.
+pub(crate) fn place_turn(target: &StudioReopenTarget) -> Result<fs::File> {
+    let place = serde_json::to_vec(target)?;
+    let name = format!(
+        "place-{}.lock",
+        &crate::system::files::sha256_hex(&place)[..8]
+    );
+    let why = "Waiting for another command that is opening this place";
+    wait_for_turn(&launch_dir()?, &name, why, &thread::sleep)
+}
+
+fn wait_for_turn(dir: &Path, name: &str, why: &str, wait: PollWait<'_>) -> Result<fs::File> {
     let mut note = WaitNote::new();
     loop {
-        if let Some(turn) = take_turn(dir, "test-server.lock")? {
+        if let Some(turn) = take_turn(dir, name)? {
             return Ok(turn);
         }
-        note.tell(|| {
-            "Waiting for the test of another Studio to start: Studio opens the server of every test from the same file".to_owned()
-        });
+        note.tell(|| why.to_owned());
         wait(Duration::from_millis(50));
     }
 }
@@ -3809,7 +3822,8 @@ pub(crate) fn build_once(
         false => config::unbuilt_sources_note(loaded, &projection)?,
     };
     let folders = projection.service_folders()?;
-    if folders.is_empty() {
+    let is_empty_place = folders.is_empty() && !model_output && loaded.shares_with_rojo();
+    if folders.is_empty() && !is_empty_place {
         bail!(config::nothing_to_build(
             &loaded.root.join(&loaded.project.source_root),
             unbuilt
@@ -3819,6 +3833,11 @@ pub(crate) fn build_once(
         "rbxm" | "rbxmx" => {
             let target = build_target.context("The build target is missing")?;
             crate::rbx::model::build_project_model(projection.stores(), target, output)?
+        }
+        "rbxl" | "rbxlx" if is_empty_place => {
+            let place = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+            RbxPlaceFormat::from_path(output)?.write(output, &place, &[])?;
+            (0, None)
         }
         "rbxl" | "rbxlx" => {
             let format = RbxPlaceFormat::from_path(output)?;
@@ -4193,9 +4212,12 @@ mod daemon_record_tests {
     #[test]
     fn a_test_starts_once_the_server_of_the_one_before_has_its_place() {
         let dir = crate::tests::support::temp_dir("test-server-turn");
-        let starting = test_server_turn_in(&dir, &|_| panic!("no other test starts")).unwrap();
+        let turn = |name, wait: PollWait<'_>| wait_for_turn(&dir, name, "Waiting", wait);
+        let starting = turn("test-server.lock", &|_| panic!("no other test starts")).unwrap();
+        let other = turn("place-1.lock", &|_| panic!("a turn of its own"));
+        assert!(other.is_ok());
         let (starting, waits) = (Cell::new(Some(starting)), Cell::new(0));
-        let next = test_server_turn_in(&dir, &|_| {
+        let next = turn("test-server.lock", &|_| {
             waits.set(waits.get() + 1);
             if waits.get() == 3 {
                 starting.take();
@@ -4607,6 +4629,7 @@ mod tests {
         assert!(docs("readme").starts_with("# Renium CLI"));
         assert!(docs("RENIUM.md").contains("# Renium for agents"));
         assert!(docs("sync").starts_with("# Sync"));
+        let mut wrong = Vec::new();
         for (topic, command, section) in [
             ("live sync", "rbx lon: ", "## Live Sync"),
             ("undo", "rbx rev: ", "## File-backed undo"),
@@ -4681,12 +4704,87 @@ mod tests {
                 "rbx bs --where: ",
                 "Roblox: ",
             ),
+            ("undo my last push", "rbx rev: ", "Roblox: "),
+            ("push one script", "rbx ps: ", "rbx docs "),
+            ("pull changes from studio", "rbx pl: ", "rbx docs "),
+            ("compare two versions of a place", "rbx cmp: ", "Roblox: "),
+            ("set up a new project", "rbx init: ", ""),
+            ("simulate slow internet", "rbx net: ", "rbx docs "),
+            ("stop the running test", "rbx play -x: ", "rbx docs "),
+            (
+                "run a test with a phone",
+                "rbx play --device: ",
+                "rbx docs ",
+            ),
+            ("open a published place", "rbx so: ", "rbx docs "),
+            ("insert a free model", "rbx ai: ", "rbx docs "),
+            ("work with a friend on one project", "rbx collab: ", ""),
+            ("move the character", "rbx go: ", "Roblox: "),
+            ("find where a function is used", "rbx sg: ", ""),
+            // What `rbx oc` does with the published game.
+            ("download a game", "rbx oc fetch: ", "rbx docs "),
+            ("ban a player", "rbx oc restriction ban: ", "## Bans"),
+            (
+                "restart servers",
+                "rbx oc universe migrate: ",
+                "## Restart servers",
+            ),
+            (
+                "restart servers after an update",
+                "rbx oc universe migrate: ",
+                "Roblox: ",
+            ),
+            (
+                "message all servers",
+                "rbx oc universe message: ",
+                "Roblox: ",
+            ),
+            (
+                "live server logs",
+                "rbx oc server logs: ",
+                "## Live servers",
+            ),
+            (
+                "what does the game earn",
+                "rbx oc analytics metrics: ",
+                "## Analytics",
+            ),
+            ("make a game pass", "rbx oc pass create: ", "Roblox: "),
+            (
+                "sell a pass in the shop",
+                "rbx docs best-practices/ui: ",
+                "Roblox: ",
+            ),
+            (
+                "restore an old version of a player's save",
+                "rbx oc data revisions: ",
+                "Roblox: ",
+            ),
+            (
+                "change a value in a data store",
+                "rbx oc data upsert: ",
+                "Roblox: ",
+            ),
+            (
+                "which permissions does the key need",
+                "rbx oc key: ",
+                "Roblox: ",
+            ),
         ] {
             let text = docs(topic);
-            assert!(
-                text.starts_with(command) && text.contains(section),
-                "{topic}: {text}"
-            );
+            if !(text.starts_with(command) && text.contains(section)) {
+                wrong.push(format!(
+                    "{topic}: {}",
+                    text.lines().take(5).collect::<Vec<_>>().join(" | ")
+                ));
+            }
+        }
+        for (line, ..) in crate::cli::jobs::ONLINE {
+            let lines = [line.to_string()];
+            let shown = crate::cloud::docs::section_on("", &lines, EMBEDDED_AGENT_GUIDES);
+            if shown.is_none() {
+                wrong.push(format!("no guide shows rbx {line}"));
+            }
         }
         assert_eq!(docs("roblox undo"), "Roblox: undo");
         for topic in [
@@ -4698,9 +4796,15 @@ mod tests {
             "touch a part to give coins",
             "walk speed",
             "point light",
+            "award a badge",
+            "kick a player",
         ] {
-            assert_eq!(docs(topic), format!("Roblox: {topic}"));
+            let text = docs(topic);
+            if text != format!("Roblox: {topic}") {
+                wrong.push(format!("{topic}: {text}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

@@ -776,6 +776,18 @@ fn append_editor_property_changes_with_paths(
             properties.insert("CollisionFidelity".to_string(), fidelity);
         }
 
+        // A store of a place that Rojo built can hold the hour as ClockTime
+        // alone, which Studio takes as TimeOfDay.
+        if instance.class_name == "Lighting"
+            && import.is_none()
+            && filter.includes_property("TimeOfDay")
+            && !properties.contains_key("TimeOfDay")
+            && let Some(hours) = instance.properties.get("ClockTime")
+            && let Ok(time) = crate::bytecode::edit::time_of_day_from_hours(hours)
+        {
+            properties.insert("TimeOfDay".to_string(), time);
+        }
+
         let attributes_complete = filter.property_names.is_empty() && import.is_none();
         let attributes = if attributes_complete {
             normalized_editor_attributes(

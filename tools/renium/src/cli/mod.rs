@@ -1018,7 +1018,11 @@ pub(super) enum Commands {
     GenerateModel(GenerateModelArgs),
     #[command(name = "js", alias = "job-status", about = "Read a creator job")]
     JobStatus(JobStatusArgs),
-    #[command(name = "iu", alias = "image-upload", about = "Upload images to Roblox")]
+    #[command(
+        name = "iu",
+        alias = "image-upload",
+        about = "Upload pictures, sounds and models to Roblox"
+    )]
     ImageUpload(ImageUploadArgs),
     #[command(
         name = "ss",
@@ -2264,19 +2268,22 @@ pub(super) struct GenerateModelArgs {
     )]
     pub(super) name: String,
     #[arg(
-        help = "Target size",
+        help = "Size in studs",
         long,
         value_name = "X,Y,Z",
         allow_hyphen_values = true
     )]
     pub(super) size: Option<String>,
-    #[arg(help = "Triangle budget", long)]
+    #[arg(help = "At most this many triangles, 12 to 20000", long)]
     pub(super) max_triangles: Option<u32>,
-    #[arg(help = "Generate textures", long)]
+    #[arg(help = "Whether it gets textures", long)]
     pub(super) generate_textures: Option<bool>,
-    #[arg(help = "Part description (repeatable)", long = "part")]
+    #[arg(
+        help = "A part the model is to consist of, such as Lid; repeat it for up to 8",
+        long = "part"
+    )]
     pub(super) parts: Vec<String>,
-    #[arg(help = "Segmentation mode", long)]
+    #[arg(help = "`explicit` refuses a request without --part", long)]
     pub(super) segmentation: Option<String>,
     #[arg(help = "Leave parts unanchored", long)]
     pub(super) unanchored: bool,

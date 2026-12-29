@@ -609,7 +609,13 @@ impl<'a> Line<'a> {
             }),
             ErrorKind::InvalidSubcommand => {
                 let word = named(error, ContextKind::InvalidSubcommand);
-                format!("`{names}` has no {word}; it takes {}", self.takes())
+                let commands = self.command.get_subcommands();
+                let shown = commands.filter(|command| !command.is_hide_set());
+                let told = match nearest(&word, shown.map(|command| command.get_name())) {
+                    Some(near) => format!("did you mean `{names} {near}`?"),
+                    None => format!("it takes {}", self.takes()),
+                };
+                format!("`{names}` has no {word}; {told}")
             }
             ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
                 format!("`{names}` also needs one of {}", self.takes())
@@ -673,9 +679,7 @@ impl<'a> Line<'a> {
             .command
             .get_arguments()
             .filter(|arg| !arg.is_hide_set());
-        let names = shown.filter_map(Arg::get_long);
-        let (distance, name) = names.map(|name| (edit_distance(typed, name), name)).min()?;
-        (distance * 3 <= typed.len()).then_some(name)
+        nearest(typed, shown.filter_map(Arg::get_long))
     }
 
     fn takes(&self) -> String {
@@ -702,6 +706,12 @@ impl<'a> Line<'a> {
             false => arguments.join(", "),
         }
     }
+}
+
+/// The one of `names` that a misspelled one stands for.
+fn nearest<'a>(typed: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let (distance, name) = names.map(|name| (edit_distance(typed, name), name)).min()?;
+    (distance * 3 <= typed.len()).then_some(name)
 }
 
 /// An argument as a refusal repeats it: quoted where the shell needs it, and
@@ -1000,6 +1010,10 @@ mod tests {
             (
                 &["dm", "begin"],
                 "`rbx dm` has no begin; it takes list, status, ",
+            ),
+            (
+                &["oc", "dat", "stores"],
+                "`rbx oc` has no dat; did you mean `rbx oc data`?",
             ),
             (
                 &["oc", "--universe", "5", "ban", "1", "x", "--dry-run"],
