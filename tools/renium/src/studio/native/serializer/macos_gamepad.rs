@@ -1,21 +1,36 @@
-//! The gamepad, keys and mouse buttons of a Play client of headless Studio,
-//! which plays them itself.
+//! The gamepad, keys and mouse buttons of a Play client. Headless Studio plays
+//! them itself, and in a Studio with a window its VirtualInputManager does.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use super::super::functions::{self, Played};
 use super::super::gamepad::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, HeldControls,
     NativeInput,
 };
+use super::properties::input::InputManager;
 use crate::studio::headless::{self, View};
 use crate::system::LockRecover;
 
+const LIMIT: Duration = Duration::from_secs(3);
+const RELEASE_LIMIT: Duration = Duration::from_secs(1);
+const CLEANUP_LIMIT: Duration = Duration::from_millis(400);
+
+#[derive(Clone)]
+enum Player {
+    View(View),
+    Manager(Arc<Mutex<InputManager>>),
+}
+
 struct Client {
-    view: View,
+    player: Player,
+    /// Whether this process connected a gamepad to a `Manager`.
+    connected: bool,
     slot: Option<String>,
     held: HeldControls,
     native_held: Vec<NativeInput>,
@@ -28,18 +43,78 @@ fn with<T>(runtime: &str, act: impl FnOnce(&mut Client) -> T) -> Option<T> {
     CLIENTS.lock_recover().get_mut(runtime).map(act)
 }
 
-fn view_of(runtime: &str) -> Result<View> {
-    with(runtime, |client| client.view.clone()).context("The Play client has no gamepad yet")
+fn player_of(runtime: &str) -> Result<Player> {
+    with(runtime, |client| client.player.clone()).context("The Play client has no gamepad yet")
+}
+
+fn play(manager: &Mutex<InputManager>, played: Played, limit: Duration) -> Result<()> {
+    manager.lock_recover().play(played, limit)
+}
+
+impl Player {
+    fn connect(&self, connect: bool, limit: Duration) -> Result<()> {
+        match self {
+            // It connects with its first event.
+            Self::View(view) if connect => view.play(&[json!({ "key": "Thumbstick1" })]),
+            Self::View(_) => bail!("Headless Studio's gamepad stays connected until the test ends"),
+            Self::Manager(manager) => play(manager, functions::gamepad_connection(connect), limit),
+        }
+    }
+
+    /// An error comes with the number of its action.
+    fn act(
+        &self,
+        actions: &[(usize, GamepadAction)],
+        limit: Duration,
+    ) -> std::result::Result<(), (usize, anyhow::Error)> {
+        let manager = match self {
+            Self::Manager(manager) => manager,
+            Self::View(view) => {
+                let first = actions.first().map_or(0, |(step, _)| *step);
+                let events = actions.iter().map(|(_, action)| event(*action));
+                let played = view.play(&events.collect::<Vec<_>>());
+                return played.map_err(|error| (first, error));
+            }
+        };
+        for (step, action) in actions {
+            if let GamepadAction::Wait { ms } = action {
+                std::thread::sleep(Duration::from_millis(*ms));
+            }
+            if let Some(played) = functions::gamepad_action(*action) {
+                play(manager, played, limit).map_err(|error| (*step, error))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn press(&self, inputs: &[NativeInput], down: bool, limit: Duration) -> Result<()> {
+        match self {
+            Self::View(view) => {
+                let events = inputs.iter().map(|input| native_event(input, down));
+                view.play(&events.collect::<Vec<_>>())
+            }
+            Self::Manager(manager) => inputs
+                .iter()
+                .try_for_each(|input| play(manager, functions::native_input(input, down), limit)),
+        }
+    }
 }
 
 pub(crate) fn live_gamepad(_: u32, runtime: &str) -> Result<Option<String>> {
     Ok(with(runtime, |client| client.slot.clone()).flatten())
 }
 
-pub(crate) fn open_native_input(pid: u32, runtime: &str, _: &GamepadInitialState) -> Result<()> {
-    let session = headless::of(pid).context("This Studio is not headless")?;
+pub(crate) fn open_native_input(pid: u32, runtime: &str, init: &GamepadInitialState) -> Result<()> {
+    let player = match headless::of(pid) {
+        Some(session) => Player::View(session.view(pid, true)?),
+        None => {
+            let manager = InputManager::of(pid, &init.place_name, &init.nonce)?;
+            Player::Manager(Arc::new(Mutex::new(manager)))
+        }
+    };
     let client = Client {
-        view: session.view(pid, true)?,
+        player,
+        connected: false,
         slot: None,
         held: HeldControls::default(),
         native_held: Vec::new(),
@@ -55,16 +130,21 @@ pub(crate) fn connect_gamepad_session(
     runtime: &str,
     init: &GamepadInitialState,
 ) -> Result<GamepadSessionReady> {
-    open_native_input(pid, runtime, init)?;
+    if player_of(runtime).is_err() {
+        open_native_input(pid, runtime, init)?;
+    }
+    if let Some(slot) = live_gamepad(pid, runtime)? {
+        return Ok(GamepadSessionReady::Connected(slot));
+    }
     if let Some(slot) = &init.existing_slot {
         with(runtime, |client| {
+            client.connected = true;
             client.slot = Some(slot.clone());
             init.held.iter().for_each(|held| client.held.note(*held));
         });
         return Ok(GamepadSessionReady::Connected(slot.clone()));
     }
-    // It connects with its first event.
-    view_of(runtime)?.play(&[json!({ "key": "Thumbstick1" })])?;
+    set_gamepad_connected(pid, runtime, true)?;
     Ok(GamepadSessionReady::NeedsSlotDetection)
 }
 
@@ -73,8 +153,14 @@ pub(crate) fn set_gamepad_slot(_: u32, runtime: &str, slot: &str) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn set_gamepad_connected(_: u32, _: &str, _: bool) -> Result<()> {
-    bail!("Headless Studio's gamepad stays connected until the test ends")
+pub(crate) fn set_gamepad_connected(_: u32, runtime: &str, connected: bool) -> Result<()> {
+    player_of(runtime)?.connect(connected, LIMIT)?;
+    with(runtime, |client| {
+        client.connected = connected;
+        client.slot = None;
+        client.held = HeldControls::default();
+    });
+    Ok(())
 }
 
 fn event(action: GamepadAction) -> Value {
@@ -94,31 +180,31 @@ pub(crate) fn execute_gamepad_actions(
     actions: &[(usize, GamepadAction)],
 ) -> std::result::Result<GamepadStateReport, (usize, anyhow::Error)> {
     let first = actions.first().map_or(0, |(step, _)| *step);
-    let events: Vec<Value> = actions.iter().map(|(_, action)| event(*action)).collect();
-    let played = view_of(runtime).and_then(|view| view.play(&events));
-    played.map_err(|error| (first, error))?;
+    let player = player_of(runtime).map_err(|error| (first, error))?;
+    let played = player.act(actions, LIMIT);
+    let failed = played.as_ref().err().map(|(step, _)| *step);
     let report = with(runtime, |client| {
-        for (_, action) in actions {
-            client.held.note(*action);
+        for (step, action) in actions {
+            if failed.is_none_or(|failed| *step < failed) {
+                client.held.note(*action);
+            }
         }
         client.held.report(client.slot.as_deref())
     });
-    Ok(report.unwrap_or_default())
+    played.map(|()| report.unwrap_or_default())
 }
 
 pub(crate) fn release_gamepad_inputs(_: u32, runtime: &str) -> Result<bool> {
     let held = with(runtime, |client| {
         let releases = std::mem::take(&mut client.held).releases();
-        client
-            .slot
-            .as_ref()
-            .map(|_| (client.view.clone(), releases))
+        (client.slot.is_some()).then(|| (client.player.clone(), releases))
     });
-    let Some((view, releases)) = held.flatten() else {
+    let Some((player, releases)) = held.flatten() else {
         return Ok(false);
     };
     if !releases.is_empty() {
-        view.play(&releases.into_iter().map(event).collect::<Vec<_>>())?;
+        let releases = releases.into_iter().map(|action| (0, action));
+        (player.act(&releases.collect::<Vec<_>>(), RELEASE_LIMIT)).map_err(|(_, error)| error)?;
     }
     Ok(true)
 }
@@ -144,27 +230,28 @@ pub(crate) fn send_native_input(
     input: &NativeInput,
     down: bool,
 ) -> Result<bool> {
-    let Ok(view) = view_of(runtime) else {
+    let Ok(player) = player_of(runtime) else {
         return Ok(false);
     };
-    let event = native_event(input, down);
     with(runtime, |client| {
         client.native_held.retain(|held| held.name != input.name);
         if down {
             client.native_held.push(input.clone());
         }
     });
-    view.play(&[event])?;
+    player.press(std::slice::from_ref(input), down, LIMIT)?;
     Ok(true)
 }
 
 pub(crate) fn release_native_inputs(runtime: &str) {
     let held = with(runtime, |client| {
-        (client.view.clone(), std::mem::take(&mut client.native_held))
+        (
+            client.player.clone(),
+            std::mem::take(&mut client.native_held),
+        )
     });
-    if let Some((view, held)) = held.filter(|(_, held)| !held.is_empty()) {
-        let ups = held.iter().map(|input| native_event(input, false));
-        let _ = view.play(&ups.collect::<Vec<_>>());
+    if let Some((player, held)) = held.filter(|(_, held)| !held.is_empty()) {
+        let _ = player.press(&held, false, RELEASE_LIMIT);
     }
 }
 
@@ -172,7 +259,18 @@ pub(crate) fn prune_gamepad_sessions(active: &[String]) {
     (CLIENTS.lock_recover()).retain(|runtime, _| active.contains(runtime));
 }
 
-/// The gamepad goes with its test.
+/// Headless Studio's gamepad goes with its test. A Studio with a window keeps
+/// it for the next one unless it is taken away.
 pub(crate) fn disconnect_gamepad_runtimes(runtimes: &[String]) {
-    (CLIENTS.lock_recover()).retain(|runtime, _| !runtimes.contains(runtime));
+    let mut clients = CLIENTS.lock_recover();
+    let ended = runtimes
+        .iter()
+        .filter_map(|runtime| clients.remove(runtime));
+    let ended = ended.collect::<Vec<_>>();
+    drop(clients);
+    for client in ended {
+        if client.connected && matches!(client.player, Player::Manager(_)) {
+            let _ = client.player.connect(false, CLEANUP_LIMIT);
+        }
+    }
 }

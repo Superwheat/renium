@@ -1234,7 +1234,7 @@ do
 	result = input(click)
 	assert(
 		lines(result)
-			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, in a Studio with a window on a Mac only Escape there|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
+			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
 		lines(result)
 	)
 	readScreen({ watch = {} })

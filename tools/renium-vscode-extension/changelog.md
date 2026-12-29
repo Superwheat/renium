@@ -6,6 +6,7 @@
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
 - **Pictures on a Mac without the Screen Recording permission.** `rbx sc` and the pictures of `rbx inp` take what Studio draws straight from Studio, as recordings do. They no longer need the permission, show every client of a test with several players, and have Roblox's own menu, chat and player list in them. A picture takes about a quarter of a second instead of 0.7 to 1.0.
+- **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
 
 ### Bug fixes
 
