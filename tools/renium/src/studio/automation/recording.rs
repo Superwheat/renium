@@ -1012,7 +1012,9 @@ fn start_audio_tap(options: &RecordingOptions) -> (Option<AudioSourceRx>, Option
         None => (
             None,
             Some(match cfg!(target_os = "macos") {
-                true => "Renium records sound on Windows and Linux only".into(),
+                true => {
+                    "On a Mac only a Studio without a window (`--headless`) records sound".into()
+                }
                 false => "No target process is available for audio capture".into(),
             }),
         ),
