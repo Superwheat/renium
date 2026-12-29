@@ -259,9 +259,9 @@ static int YieldCalls() {
         input.field = 8; input.function = function; input.mode = mode;
         input.enums[0] = 1; input.enums[1] = mode == 1 ? 2 : 3; input.enums[2] = 2;
         auto owner = std::make_shared<int>(1); std::weak_ptr<int> weak = owner;
-        // A post reaches its receiver from the instance through the live
-        // DataModel reference, sixteen bytes under the instance here.
-        std::uintptr_t live[2]{reinterpret_cast<std::uintptr_t>(&calls), reinterpret_cast<std::uintptr_t>(owner.get())};
+        // A post reaches its receiver, sixteen bytes under the instance here,
+        // where the DataModel still names itself and its owner.
+        std::uintptr_t live[2]{reinterpret_cast<std::uintptr_t>(&calls) + 16, reinterpret_cast<std::uintptr_t>(owner.get())};
         void* target = &calls;
         if (mode == 5) {
             const auto reference = reinterpret_cast<std::uintptr_t>(live);
@@ -275,15 +275,15 @@ static int YieldCalls() {
             std::memcpy(out, reinterpret_cast<void*>(at), size); return true;
         };
         if (mode == 5 && !outcome) {
-            // No body, a receiver that is not the live DataModel, another owner.
+            // No body, a target that is not the live DataModel, another owner.
             for (unsigned wrong = 0; wrong < 3; ++wrong) {
                 auto changed = input;
-                if (wrong == 1) changed.enums[2] = 8;
                 auto other = std::make_shared<int>(2);
                 bool refused = false;
                 try {
                     const auto request = Request(changed, url, body);
-                    renium_functions::Begin(target, wrong == 2 ? other : owner, request.data(), request.size(), readable,
+                    renium_functions::Begin(static_cast<char*>(target) + (wrong == 1 ? 8 : 0),
+                        wrong == 2 ? other : owner, request.data(), request.size(), readable,
                         wrong ? std::string(200000, 'b') : std::string());
                 } catch (const std::runtime_error&) { refused = true; }
                 Check(refused && renium_functions::completions.empty() && !pending[0].tagged);
