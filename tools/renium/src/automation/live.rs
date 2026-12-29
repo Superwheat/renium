@@ -115,6 +115,10 @@ struct Status {
     /// Which stores the project lost, as long as they are missing.
     #[serde(skip)]
     missing_stores: Option<String>,
+    /// Where Studio's changes stood at a pull that left only what waits for the
+    /// stores of a project from before Renium: Live Sync is settled there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_for_stores: Option<u64>,
     /// What Studio changed that no file of the project can say.
     #[serde(skip)]
     unheld: Vec<config::Unheld>,
@@ -806,7 +810,8 @@ impl Control {
         loop {
             let status = self.status.lock_recover();
             let plugin = self.plugin_state.lock_recover();
-            let plugin_pending = studio_has_pending_changes(&plugin);
+            let plugin_pending = studio_has_pending_changes(&plugin)
+                && !waits_for_stores(status.left_for_stores, &plugin);
             let settled = !*active
                 && !status.paused
                 && status.pending_paths.is_empty()
@@ -1099,6 +1104,12 @@ fn studio_has_pending_changes(state: &Value) -> bool {
             .is_some_and(|services| !services.is_empty())
 }
 
+/// Whether all that Studio has pending was `left` there until the project has
+/// its stores again.
+fn waits_for_stores(left: Option<u64>, studio: &Value) -> bool {
+    left.is_some() && left == studio["seq"].as_u64()
+}
+
 /// Why Live Sync is not settled, from its daemon status and the Studio change
 /// state (`Value::Null` ignores Studio-side changes); None when nothing is
 /// pending and no pass is running.
@@ -1137,7 +1148,9 @@ pub(crate) fn unsettled_reason(daemon: &Value, studio: &Value) -> Option<String>
             }
         }
         reason
-    } else if studio_has_pending_changes(studio) {
+    } else if studio_has_pending_changes(studio)
+        && !waits_for_stores(daemon["leftForStores"].as_u64(), studio)
+    {
         if daemon["pullChanges"].as_bool() == Some(false) {
             "Studio has changes that Live Sync does not pull into files".to_string()
         } else {
@@ -3798,6 +3811,18 @@ impl LiveLoop {
         !self.missing.is_empty() && self.studio.pulled_seq == Some(guard.change_seq)
     }
 
+    /// Whether a pull left in Studio only what goes into the stores of a project
+    /// that is from before Renium now.
+    fn left_only_for_stores(&self, preserved: &[PathBuf]) -> bool {
+        self.project.is_from_before_renium(&self.baseline)
+            && preserved.iter().all(|path| {
+                let path = self.project.root.join(path);
+                !path.exists()
+                    && (is_store_path(&path)
+                        || self.missing.iter().any(|store| store.starts_with(&path)))
+            })
+    }
+
     /// Whether Git is moving files or stopped halfway for a conflict. The
     /// files are then neither read nor written.
     fn git_works(&mut self) -> bool {
@@ -3847,6 +3872,7 @@ impl LiveLoop {
             // What waited for a store that is back is looked at again.
             self.blocked.retain(|path, _| missing.contains(path));
             self.studio.pulled_seq = None;
+            self.control.status.lock_recover().left_for_stores = None;
             self.rescan_pending = true;
             self.push_ready = true;
             self.last_event = Instant::now();
@@ -4551,7 +4577,11 @@ impl LiveLoop {
         }
         // The undo entry is written; the replaced files need not outlive it.
         pulled.published.previous = None;
+        let preserved = &pulled.published.preserved;
+        let preserved_any = !preserved.is_empty();
+        let for_stores = preserved_any && self.left_only_for_stores(preserved);
         let mut status = self.control.status.lock_recover();
+        status.left_for_stores = for_stores.then_some(pulled.seq);
         status.pulls = status.pulls.saturating_add(1);
         status.note = None;
         status.read_only_links_restored = pulled.published.read_only_links_restored.clone();
@@ -4564,16 +4594,15 @@ impl LiveLoop {
         drop(status);
         self.control.update_pending(&self.pending);
         self.push_ready = !self.pending_push_paths().is_empty();
-        let preserved_any = !pulled.published.preserved.is_empty();
         self.studio.pulled_seq = preserved_any.then_some(pulled.seq);
-        self.studio.retry_delay = if preserved_any {
+        self.studio.retry_delay = if preserved_any && !for_stores {
             PRESERVED_PULL_RETRY_DELAY
         } else {
             Duration::ZERO
         };
         self.acknowledge_pull(&mut pulled)?;
         self.finish_studio_wait();
-        if preserved_any {
+        if preserved_any && !for_stores {
             // The unwritten Studio changes are still pending on the plugin
             // side; look again after the delay instead of waiting for a new
             // Studio edit to announce them.
@@ -4857,6 +4886,14 @@ mod tests {
         control.set_plugin_state(json!({"runtimeId": "a", "seq": 2, "pendingChanges": 1}));
         *control.last_activity.lock_recover() = asked;
         assert!(!settled());
+        let unsettled = || unsettled_reason(&control.snapshot(), &control.plugin_snapshot());
+        control.status.lock_recover().running = true;
+        assert!(unsettled().is_some());
+        for (left, waits) in [(1, false), (2, true)] {
+            control.status.lock_recover().left_for_stores = Some(left);
+            *control.last_activity.lock_recover() = asked;
+            assert_eq!((settled(), unsettled().is_none()), (waits, waits), "{left}");
+        }
     }
 
     #[test]

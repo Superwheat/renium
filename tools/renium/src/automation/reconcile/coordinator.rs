@@ -1720,6 +1720,12 @@ impl Coordinator {
                 setup.resolution_required = false;
                 return Ok(Some(false));
             }
+            // No push takes a store that is gone; the comparison knows it.
+            if (differences.iter())
+                .any(|path| is_store_path(path) && !editor.entries.contains_key(path))
+            {
+                return Ok(None);
+            }
             let confirmed = read_studio_change_state(context, bridge)?;
             if checkpoint.matches_state(context, &confirmed) && setup.mode.writes() {
                 let mut paths = differences.into_iter().collect::<Vec<_>>();
@@ -2013,7 +2019,15 @@ impl Coordinator {
             record.baseline.as_ref(),
             (root, &setup.key),
         )?;
-        let is_left_out = |path: &Path| left_out.is_some() && is_store_path(path);
+        // A folder is published with all it holds.
+        let holds_stores = (left_out.iter())
+            .flat_map(|left_out| left_out.entries.keys().chain(merged.entries.keys()))
+            .filter(|path| is_store_path(path))
+            .flat_map(|store| store.ancestors().skip(1).map(Path::to_path_buf))
+            .collect::<HashSet<_>>();
+        let is_left_out = |path: &Path| {
+            left_out.is_some() && (is_store_path(path) || holds_stores.contains(path))
+        };
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
         setup.note = changes.preferred.take();
         if record.baseline.is_none() && crate::automation::runtime::shares_with_rojo(context) {

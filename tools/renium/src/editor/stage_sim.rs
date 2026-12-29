@@ -26,18 +26,23 @@ use super::sync::{EditorSettingsTransaction, collect_project_editor_changes};
 use super::types::EditorChangeSet;
 use crate::automation::tools::script_files;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
+use crate::project::config::lent::read_script;
 use crate::project::config::{
     LoadedProject, forget_projection, leave_projection, load_project, stage_one_service,
-    stage_project, stage_project_cached, stage_pushed, stage_to_read,
+    stage_project, stage_project_cached, stage_pushed, stage_to_build, stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
 };
-use crate::system::files::service_settings_path;
-use crate::tests::support::{SimRng, run_seeds};
+use crate::system::files::{exact_path_key, path_extension_is, service_settings_path};
+use crate::system::listing::Listing;
+use crate::tests::support::{SimRng, run_seeds_and};
 
 const DEFAULT_SEEDS: u64 = 8;
 const STEPS: usize = 10;
+/// Others write a store during a push that sends new scripts of it, before a
+/// file that makes instances comes to the service or goes.
+const OTHER_STORES: [u64; 2] = [1883, 1919];
 const PROJECT: &str = r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/Shared"}},"ServerScriptService":{"Server":{"$path":"src/Server"}}}}"#;
 /// Of every second seed, whose folders also hold files that make instances.
 const RULES: &str = r#""syncRules":[{"pattern":"**/*.json","use":"json","suffix":".json"},{"pattern":"**/*.txt","use":"txt","suffix":".txt"}],"tree""#;
@@ -277,7 +282,7 @@ impl Project {
 
     /// Writes the stores of a push as it ends.
     fn finish(&mut self, mut changes: EditorChangeSet) -> Result<(), String> {
-        EditorSettingsTransaction::apply(&mut changes)
+        EditorSettingsTransaction::apply(&mut changes, (&self.root, &self.root))
             .map_err(text)?
             .commit();
         for script in (changes.source_changes.iter()).filter(|change| !change.deleted) {
@@ -423,8 +428,8 @@ fn first_difference(
 }
 
 /// Reads some services, each composed alone, and then all in the copy that
-/// leaves services in their own files, and fails where one differs from the
-/// same one in the `whole` project.
+/// leaves services in their own files, with a build now and then, and fails
+/// where one differs from the same one in the `whole` project.
 fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> Result<(), String> {
     let mut services = Vec::new();
     for service in fs::read_dir(whole).map_err(text_of)? {
@@ -432,6 +437,16 @@ fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> R
         services.push(service.to_string_lossy().into_owned());
     }
     services.sort();
+    let builds = [rng.below(2) == 0, rng.below(2) == 0];
+    let build = || {
+        let built = stage_to_build(loaded).map_err(text)?;
+        for service in &services {
+            let folder = built.stores().folder(service);
+            same_service(service, "to build", (&folder, whole))?;
+        }
+        Ok::<_, String>(())
+    };
+    builds[0].then(build).transpose()?;
     for service in services.iter().filter(|_| rng.below(2) == 0) {
         let alone = stage_one_service(loaded, service).map_err(text)?;
         same_service(service, "alone", (&alone.root().join(service), whole))?;
@@ -441,16 +456,19 @@ fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> R
         let folder = to_read.stores().folder(service);
         same_service(service, "to read", (&folder, whole))?;
     }
+    builds[1].then(build).transpose()?;
     Ok(())
 }
 
 fn same_service(service: &str, how: &str, (folder, whole): (&Path, &Path)) -> Result<(), String> {
     let read = |folder: &Path| {
-        let mut files = match folder.is_dir() {
-            true => staged_files(folder)?,
-            false => BTreeMap::new(),
-        };
-        files.retain(|path, _| path.ends_with(".luau"));
+        let mut files = BTreeMap::new();
+        for file in Listing::anew(folder).under(folder) {
+            if path_extension_is(file, &["luau"]) {
+                let name = exact_path_key(file.strip_prefix(folder).unwrap());
+                files.insert(name, read_script(file).map_err(text_of)?.into_bytes());
+            }
+        }
         let store = service_settings_path(folder);
         if store.is_file() {
             files.insert("store.renium".into(), fs::read(store).map_err(text_of)?);
@@ -569,5 +587,5 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn a_kept_staged_copy_pushes_what_a_fresh_one_does_after_seeded_edits() {
-    run_seeds(DEFAULT_SEEDS, run_seed);
+    run_seeds_and(DEFAULT_SEEDS, &OTHER_STORES, run_seed);
 }

@@ -1249,10 +1249,10 @@ pub(crate) fn read_with_referring<'p>(
     let root = |instance: &SettingsBytecodeInstance| instance.parent_index.is_none();
     let root = document.instances.iter().position(root);
     std::thread::scope(|scope| {
-        let own = scope.spawn(|| {
+        let own = scope.spawn(crate::studio::bridge::for_request(|| {
             stored.materialize(document, root.as_slice())?;
             materialize_referrers(document, stored, names)
-        });
+        }));
         let others = read_referring_stores(others, names, &[]);
         own.join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;

@@ -721,6 +721,7 @@ mod tests {
     use super::*;
     use crate::project::sourcemap::{is_left_to_rojo, rojo_sourcemap_command};
     use crate::project::workflows::run_build;
+    use crate::system::listing::Listing;
     use crate::tests::support::temp_dir;
     use std::fs;
 
@@ -955,31 +956,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_staged_script_reads_as_it_was_copied() -> Result<()> {
-        let root = temp_dir("rojo-copied");
-        let _clean = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let project =
-            r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
-        let scripts = ["Kept", "Edited", "Deleted"];
-        put(&root, &[("default.project.json", project)]);
-        for name in scripts {
-            put(&root, &[(&format!("src/{name}.luau"), "return 1\r\n")]);
-        }
-        let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
-        let stage = config::stage_to_read(&loaded, None)?;
-        put(&root, &[("src/Edited.luau", "return 2\r\n")]);
-        fs::remove_file(root.join("src/Deleted.luau"))?;
-        let folders = stage.service_folders()?;
-        for name in scripts {
-            let staged = folders[0].join(format!("{name}.luau"));
-            assert_eq!(config::read_script(&staged)?, "return 1\r\n", "{name}");
-        }
-        Ok(())
-    }
-
     /// Perforce keeps files read-only that nobody edits.
     #[test]
     fn a_read_only_script_that_changed_is_taken_into_the_kept_copy() -> Result<()> {
@@ -1003,96 +979,68 @@ mod tests {
             fs::set_permissions(&script, rights)?;
             let stage = config::stage_to_read(&loaded, None)?;
             let staged = stage.service_folders()?[0].join("A.luau");
-            assert_eq!(config::read_script(&staged)?, text);
+            assert_eq!(fs::read_to_string(&staged)?, text);
         }
         Ok(())
     }
 
     #[test]
     fn a_rename_in_case_only_arrives_there_and_back() -> Result<()> {
-        let root = temp_dir("rojo-case");
-        let _clean = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        // Windows finds the folder in any case, so a project file may spell it so.
-        let folder = if cfg!(windows) { "SRC" } else { "src" };
-        let project = r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"FOLDER"}}}"#
-            .replace("FOLDER", folder);
-        put(
-            &root,
-            &[
-                ("default.project.json", &project),
-                ("src/Config.luau", "return 1"),
-                ("src/Kit/Tool.luau", "return 2"),
-            ],
-        );
-        let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
-        let names = || -> Result<Vec<String>> {
-            let stage = config::stage_to_read(&loaded, None)?;
-            let service = stage.service_folders()?[0].clone();
-            let mut names = Vec::new();
-            for entry in walkdir::WalkDir::new(&service).min_depth(1) {
-                let entry = entry?;
-                let below = entry.path().strip_prefix(&service)?.to_string_lossy();
-                if !below.ends_with(".renium") {
-                    names.push(below.replace('\\', "/"));
-                }
+        // A build leaves the scripts at their sources, a push copies them.
+        for builds in [false, true] {
+            let root = temp_dir("rojo-case");
+            let _clean = OnDrop::new(|| {
+                let _ = fs::remove_dir_all(&root);
+            });
+            // Windows finds the folder in any case, so a project file may spell it so.
+            let folder = if cfg!(windows) { "SRC" } else { "src" };
+            let project = r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"FOLDER"}}}"#
+                .replace("FOLDER", folder);
+            put(
+                &root,
+                &[
+                    ("default.project.json", &project),
+                    ("src/Config.luau", "return 1"),
+                    ("src/Kit/Tool.luau", "return 2"),
+                ],
+            );
+            let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+            let names = || -> Result<Vec<String>> {
+                let stage = match builds {
+                    true => config::stage_to_build(&loaded)?,
+                    false => config::stage_to_read(&loaded, None)?,
+                };
+                let service = stage.service_folders()?[0].clone();
+                let listing = Listing::anew(&service);
+                let below = |path: &PathBuf| {
+                    let below = path.strip_prefix(&service).unwrap().to_string_lossy();
+                    below.replace('\\', "/")
+                };
+                let all = (listing.folders_under(&service).iter()).chain(listing.under(&service));
+                let mut names = all.map(below).collect::<Vec<_>>();
+                names.retain(|name| !name.is_empty() && !name.ends_with(".renium"));
+                names.sort_by_key(|name| name.to_lowercase());
+                Ok(names)
+            };
+            assert_eq!(names()?, ["Config.luau", "Kit", "Kit/Tool.luau"]);
+            // Wine leaves a file as it is where only the case of its name changes.
+            let rename = |from: &str, to: &str| -> Result<()> {
+                fs::rename(root.join("src").join(from), root.join("aside"))?;
+                Ok(fs::rename(root.join("aside"), root.join("src").join(to))?)
+            };
+            for (from, to) in [
+                ("Config.luau", "config.luau"),
+                ("config.luau", "Config.luau"),
+            ] {
+                rename(from, to)?;
+                assert_eq!(names()?, [to, "Kit", "Kit/Tool.luau"], "{builds}");
             }
-            names.sort_by_key(|name| name.to_lowercase());
-            Ok(names)
-        };
-        assert_eq!(names()?, ["Config.luau", "Kit", "Kit/Tool.luau"]);
-        // Wine leaves a file as it is where only the case of its name changes.
-        let rename = |from: &str, to: &str| -> Result<()> {
-            fs::rename(root.join("src").join(from), root.join("aside"))?;
-            Ok(fs::rename(root.join("aside"), root.join("src").join(to))?)
-        };
-        for (from, to) in [
-            ("Config.luau", "config.luau"),
-            ("config.luau", "Config.luau"),
-        ] {
-            rename(from, to)?;
-            assert_eq!(names()?, [to, "Kit", "Kit/Tool.luau"]);
+            for (from, to) in [("Kit", "kit"), ("kit", "Kit")] {
+                rename(from, to)?;
+                let tool = format!("{to}/Tool.luau");
+                assert_eq!(names()?, ["Config.luau", to, tool.as_str()], "{builds}");
+            }
         }
-        for (from, to) in [("Kit", "kit"), ("kit", "Kit")] {
-            rename(from, to)?;
-            let tool = format!("{to}/Tool.luau");
-            assert_eq!(names()?, ["Config.luau", to, tool.as_str()]);
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_next_process_reads_the_scripts_of_a_left_copy_where_the_project_has_them() -> Result<()>
-    {
-        let root = temp_dir("rojo-left");
-        let _clean = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
-        let project =
-            r#"{"name":"L","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
-        put(
-            &root,
-            &[
-                ("default.project.json", project),
-                ("src/A.luau", "return 1"),
-            ],
-        );
-        let file = root.join("default.project.json");
-        let loaded = config::load_project(Some(&file), None)?;
-        drop(config::stage_to_read(&loaded, None)?);
-        assert!(config::leave_projection(&loaded.path).is_dir());
-        let stage = config::stage_to_read(&loaded, None)?;
-        let staged = stage.service_folders()?[0].join("A.luau");
-        // Windows copies the time along, Wine does not.
-        let written = fs::metadata(root.join("src/A.luau"))?.modified()?;
-        fs::write(&staged, "return 2")?;
-        fs::File::options()
-            .write(true)
-            .open(&staged)?
-            .set_modified(written)?;
-        assert_eq!(config::read_script(&staged)?, "return 1");
         Ok(())
     }
 

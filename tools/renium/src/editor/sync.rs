@@ -33,7 +33,7 @@ use crate::editor::diff::{
 use crate::editor::document::{
     EditorDocumentIndex, change_class, document_instance_index_by_settings_id,
     ensure_editor_source_target_with_index, read_editor_service_settings,
-    read_editor_service_settings_cached,
+    read_editor_service_settings_cached, take_scripts,
 };
 use crate::editor::history::save_editor_history_entries;
 use crate::editor::paths::{
@@ -7057,7 +7057,12 @@ fn push_with_reader_platform(
                 finalize_settings(&mut changes)?;
             }
         }
-        let mut settings_transaction = Some(EditorSettingsTransaction::apply(&mut changes)?);
+        let read_at = args.project.project_root.as_path();
+        let on_disk = args.link_project_root.as_deref().unwrap_or(read_at);
+        let mut settings_transaction = Some(EditorSettingsTransaction::apply(
+            &mut changes,
+            (read_at, on_disk),
+        )?);
         if let Some(written) = &args.written_stores {
             written.lock_recover().extend(store_writes(&changes)?);
         }
@@ -8560,14 +8565,25 @@ fn script_files_of<'a>(
     changes: &'a EditorChangeSet,
     root: &Path,
 ) -> Vec<(&'a EditorHistoryEntry, &'a Path)> {
+    let mut scripts = project_scripts(changes, root);
+    scripts.retain(|(_, file)| file.is_relative());
+    scripts
+}
+
+/// The scripts of `changes`, each with its file: from `root`, or whole where
+/// the project maps it from elsewhere.
+fn project_scripts<'a>(
+    changes: &'a EditorChangeSet,
+    root: &Path,
+) -> Vec<(&'a EditorHistoryEntry, &'a Path)> {
     let canonical = canonical_path(root).map(strip_extended_prefix);
     let entries = changes.history_entries.iter().filter_map(|entry| {
         let path = entry.source_path.as_deref()?;
         let staged = changes.staged_scripts.get(&path_key(path));
         let path = staged.map_or(path, PathBuf::as_path);
         let file = (path.strip_prefix(root).ok())
-            .or_else(|| path.strip_prefix(canonical.as_deref().ok()?).ok())?;
-        Some((entry, file))
+            .or_else(|| path.strip_prefix(canonical.as_deref().ok()?).ok());
+        Some((entry, file.unwrap_or(path)))
     });
     entries.collect()
 }
@@ -8915,6 +8931,36 @@ fn collect_editor_full_paths(src_root: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Those of the `writes` whose stores, as they are now, lack scripts that the
+/// push sent and whose files are still there: with these and nothing else. A
+/// store that is gone or cannot be read stays so.
+fn with_sent_scripts(
+    changes: &EditorChangeSet,
+    writes: Vec<EditorSettingsWrite>,
+    (root, files): (&Path, &Path),
+) -> Result<Vec<EditorSettingsWrite>> {
+    if writes.is_empty() {
+        return Ok(writes);
+    }
+    let scripts = project_scripts(changes, root)
+        .into_iter()
+        .filter(|(_, file)| files.join(file).is_file())
+        .filter_map(|(entry, _)| Some((entry.settings_id.as_deref()?, &*entry.path_segments)))
+        .collect::<Vec<_>>();
+    let mut filled = Vec::new();
+    for mut write in writes {
+        let Ok(mut held) = SettingsBytecode::read_file(&write.path) else {
+            continue;
+        };
+        let sent = crate::settings::bytecode::decode_settings_bytecode(write.store_bytes()?)?;
+        if take_scripts(&mut held, &sent, scripts.iter().copied())? {
+            write.take_store(crate::settings::bytecode::encode_settings_bytecode(&held)?);
+            filled.push(write);
+        }
+    }
+    Ok(filled)
+}
+
 pub(crate) struct EditorSettingsTransaction {
     _locks: Vec<SettingsFileLock>,
     published: Vec<(PathBuf, Option<PathBuf>)>,
@@ -8924,9 +8970,10 @@ pub(crate) struct EditorSettingsTransaction {
 
 impl EditorSettingsTransaction {
     /// Writes the stores of a push. One that somebody else wrote since it was
-    /// read stays as it is and is taken out of `changes`: the instances it
-    /// lacks are made again, with the same ids, by the next push.
-    pub(crate) fn apply(changes: &mut EditorChangeSet) -> Result<Self> {
+    /// read is taken out of `changes` and only gets the scripts it lacks, with
+    /// the ids they were sent with: the next push may not make the same ones
+    /// again. `folders` are the project as it was read and as it is on disk.
+    pub(crate) fn apply(changes: &mut EditorChangeSet, folders: (&Path, &Path)) -> Result<Self> {
         let mut transaction = Self {
             _locks: Vec::with_capacity(changes.settings_writes.len()),
             published: Vec::new(),
@@ -8940,6 +8987,7 @@ impl EditorSettingsTransaction {
                     .iter()
                     .map(|write| write.path.as_path()),
             )?;
+            let mut others = Vec::new();
             for write in std::mem::take(&mut changes.settings_writes) {
                 if settings_file_hash(&write.path)? == write.expected_hash {
                     changes.settings_writes.push(write);
@@ -8947,13 +8995,18 @@ impl EditorSettingsTransaction {
                     log_global(
                         5,
                         format_args!(
-                            "[renium] {} was written during the push and stays as it is",
+                            "[renium] {} was written during the push and keeps what it holds",
                             write.path.display()
                         ),
                     );
+                    others.push(write);
                 }
             }
-            for write in &changes.settings_writes {
+            let others = with_sent_scripts(changes, others, folders)?;
+            let writes = (changes.settings_writes.iter())
+                .chain(&others)
+                .collect::<Vec<_>>();
+            for write in &writes {
                 let temporary = temp_path_for(&write.path);
                 if let Some(parent) = temporary.parent() {
                     fs::create_dir_all(parent)?;
@@ -8962,7 +9015,7 @@ impl EditorSettingsTransaction {
                     .with_context(|| format!("Failed to write {}", temporary.display()))?;
                 transaction.temporary.push(temporary);
             }
-            for (index, write) in changes.settings_writes.iter().enumerate() {
+            for (index, write) in writes.into_iter().enumerate() {
                 let temporary = transaction.temporary[index].clone();
                 let backup = if write.path.exists() {
                     let backup = temp_path_for(&write.path);
@@ -12691,7 +12744,7 @@ pub(crate) mod sync_tests {
             .unwrap()
             .settings_id
             .clone();
-        let transaction = EditorSettingsTransaction::apply(&mut created).unwrap();
+        let transaction = EditorSettingsTransaction::apply(&mut created, (&root, &root)).unwrap();
         transaction.commit();
         fs::remove_file(&source).unwrap();
         let (deleted, _) = collect_project_editor_changes(&args).unwrap();

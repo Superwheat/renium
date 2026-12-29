@@ -177,20 +177,10 @@ fn build_worker_threads() {
         let threads = std::thread::available_parallelism().map_or(MAX_WORKER_THREADS, |threads| {
             threads.get().min(MAX_WORKER_THREADS)
         });
-        let start = |thread: rayon::ThreadBuilder| {
-            std::thread::Builder::new()
-                .name(format!("pool {}", thread.index()))
-                .stack_size(studio::automation::LUAU_PARSER_STACK)
-                .spawn(|| {
-                    studio::automation::note_luau_parser_stack();
-                    thread.run();
-                })
-                .map(drop)
-        };
         let (others, waiting) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(3));
-            let _ = waiting.into_iter().try_for_each(start);
+            let _ = waiting.into_iter().try_for_each(start_worker);
         });
         // A pool that something built already keeps its size.
         let _ = rayon::ThreadPoolBuilder::new()
@@ -198,7 +188,7 @@ fn build_worker_threads() {
             .spawn_handler(|thread| {
                 BUILDING_WORKER_THREADS.get_or_init(|| ());
                 if thread.index() < FIRST_WORKER_THREADS {
-                    return start(thread);
+                    return start_worker(thread);
                 }
                 let _ = others.send(thread);
                 Ok(())
@@ -206,6 +196,18 @@ fn build_worker_threads() {
             .build_global();
     }
     BUILDING_WORKER_THREADS.get_or_init(|| ());
+    rayon_core::choose_pools(system::pools::choose);
+}
+
+pub(crate) fn start_worker(thread: rayon::ThreadBuilder) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(format!("pool {}", thread.index()))
+        .stack_size(studio::automation::LUAU_PARSER_STACK)
+        .spawn(|| {
+            studio::automation::note_luau_parser_stack();
+            thread.run();
+        })
+        .map(drop)
 }
 
 /// What the caller has open besides the three streams, such as a lock of its

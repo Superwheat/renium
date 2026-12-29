@@ -35,7 +35,7 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::target::path_texts;
 use crate::editor::sync::is_lua_source_class;
-use crate::project::config::read_script;
+use crate::project::config::lent::{read_script, stands};
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
@@ -1441,7 +1441,7 @@ fn studio_line_ends(text: String) -> String {
 /// The text of a script's file, where it has one.
 fn read_source_file(path: &Path) -> Result<Option<String>> {
     match read_script(path) {
-        Err(_) if !path.is_file() => Ok(None),
+        Err(_) if !stands(path) => Ok(None),
         read => read.map(Some).with_context(|| {
             let file = crate::project::config::project_file_of(path);
             format!("Failed to read source {}", file.display())

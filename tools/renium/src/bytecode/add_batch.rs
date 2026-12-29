@@ -2079,14 +2079,14 @@ impl BatchState<'_> {
             .collect::<Result<Vec<_>>>()?;
         let stores = &mut self.stores;
         let (own, referring) = std::thread::scope(|scope| {
-            let own = scope.spawn(|| {
+            let own = scope.spawn(crate::studio::bridge::for_request(|| {
                 stores.par_iter_mut().try_for_each(|store| {
                     if store.restructured {
                         store.read_values(&[store.root()?])?;
                     }
                     materialize_referrers(&mut store.document, &mut store.stored, &names)
                 })
-            });
+            }));
             let referring = (unread.iter())
                 .map(|files| read_referring_stores(files.iter(), &names, &removed))
                 .collect::<Result<Vec<_>>>();

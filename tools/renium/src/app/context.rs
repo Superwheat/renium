@@ -12,6 +12,8 @@ static PERSISTENT_PLACE: Mutex<Option<String>> = Mutex::new(None);
 static STEP_STDIN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 #[derive(Clone, Default)]
 pub(crate) struct SelectedContext {
+    /// Tells the work of one command from that of another.
+    command: u64,
     named_root: Option<PathBuf>,
     project: Option<PathBuf>,
     runtime: Option<String>,
@@ -19,6 +21,7 @@ pub(crate) struct SelectedContext {
 }
 
 static SELECTED: Mutex<SelectedContext> = Mutex::new(SelectedContext {
+    command: 0,
     named_root: None,
     project: None,
     runtime: None,
@@ -166,6 +169,11 @@ impl Drop for Selection {
     }
 }
 
+/// None on a thread that works for no selection of its own.
+pub(crate) fn command_of_thread() -> Option<u64> {
+    THREAD_SELECTED.with(|selected| selected.borrow().as_ref().map(|selected| selected.command))
+}
+
 pub(crate) fn thread_selection() -> Option<SelectedContext> {
     THREAD_SELECTED.with(|selected| selected.borrow().clone())
 }
@@ -183,7 +191,10 @@ pub(crate) fn select_automation_for_thread(
     project: PathBuf,
     place: Option<String>,
 ) -> Selection {
+    static SELECTIONS: AtomicU64 = AtomicU64::new(0);
+    let new = || SELECTIONS.fetch_add(1, Ordering::Relaxed);
     select_as(Some(SelectedContext {
+        command: command_of_thread().unwrap_or_else(new),
         named_root: named_root(),
         runtime,
         project: Some(project),

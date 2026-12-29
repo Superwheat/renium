@@ -215,7 +215,8 @@ impl Staged {
 
     fn stage(&mut self, service: &str) -> Result<&config::ProjectionStage> {
         if !self.stages.contains_key(service) {
-            let stage = config::stage_some(&self.loaded, self.own.as_ref().as_ref(), &[service])?;
+            let stage =
+                config::stage_some(&self.loaded, self.own.as_ref().as_ref(), &[service], false)?;
             self.stages.insert(service.to_string(), stage);
         }
         Ok(&self.stages[service])

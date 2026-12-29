@@ -314,7 +314,7 @@ impl AskedFiles {
         let mut folders = self.folders.borrow_mut();
         let Some(files) = folders.get_mut(folder) else {
             folders.insert(folder.to_path_buf(), None);
-            return path.is_file();
+            return config::lent::stands(path);
         };
         let files = files.get_or_insert_with(|| {
             Listing::level(folder).map_or_else(
@@ -922,7 +922,7 @@ pub(crate) fn selected_editor_source_paths(
     let listed = AskedFiles::of(service_dir);
     let is_file: &dyn Fn(&Path) -> bool = match selected.len() > ASKED_ALONE {
         true => &|path| listed.has(path),
-        false => &|path| path.is_file(),
+        false => &config::lent::stands,
     };
     source_paths_among(document, service, service_dir, selected, is_file)
 }

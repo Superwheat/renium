@@ -37,6 +37,7 @@ use crate::system::files::{
 mod adapter_format;
 mod jsonc;
 mod left_copy;
+pub(crate) mod lent;
 mod model_json;
 mod parts;
 mod projection;
@@ -67,7 +68,7 @@ pub(crate) use write_back::{
 pub(crate) use projection::{
     OwnFiles, ToldPlace, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
     own_files, projection_source_owner_paths, rewrite_staged_stores, services_of_source,
-    services_of_sources, stage_pushed, stage_some, stage_to_read,
+    services_of_sources, stage_pushed, stage_some, stage_to_build, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -1237,6 +1238,9 @@ struct StageRecord {
     /// The scripts that stand in the copy already.
     #[serde(skip)]
     standing: HashSet<PathBuf>,
+    /// Whether its scripts are left at their sources (`lent`).
+    #[serde(skip)]
+    lends: bool,
 }
 
 impl StageRecord {
@@ -1266,33 +1270,6 @@ struct StageRoot(PathBuf);
 /// of which there is one.
 static STAGED_PROJECTS: Mutex<BTreeMap<OsString, PathBuf>> = Mutex::new(BTreeMap::new());
 
-/// What the scripts in the staged copies were copied from.
-#[cfg(windows)]
-static COPIED_FROM: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
-
-/// The text of a script. One in a staged copy is read where the project has it
-/// as long as both are the same: Windows lets its virus scanner look through a
-/// file that was just written before anybody can read it, and copies the time
-/// of a file with it.
-pub(crate) fn read_script(path: &Path) -> io::Result<String> {
-    #[cfg(windows)]
-    {
-        let state = |file: &Path| {
-            let file = fs::metadata(file).ok()?;
-            Some((file.len(), file.modified().ok()?))
-        };
-        let own = COPIED_FROM.lock_recover().get(path).cloned();
-        if let Some(own) = own
-            && let Some(copied) = state(path)
-            && let Ok(text) = fs::read_to_string(&own)
-            && state(&own) == Some(copied)
-        {
-            return Ok(text);
-        }
-    }
-    fs::read_to_string(path)
-}
-
 impl StageRoot {
     fn of(loaded: &LoadedProject, folder: PathBuf) -> Self {
         let copy = Self(folder);
@@ -1311,8 +1288,7 @@ impl Drop for StageRoot {
     fn drop(&mut self) {
         let name = self.0.file_name().unwrap_or_default();
         STAGED_PROJECTS.lock_recover().remove(name);
-        #[cfg(windows)]
-        (COPIED_FROM.lock_recover()).retain(|copy, _| !copy.starts_with(&self.0));
+        lent::take_back_below(&self.0);
         remove_cached_script_naming(&self.0);
         if self.0.exists() {
             discard_directory(&self.0);
@@ -1358,6 +1334,8 @@ struct CachedProjection {
     standing: BTreeMap<String, HashSet<PathBuf>>,
     /// The files of the copy as another process left it, until one changes.
     left_files: Option<Vec<(PathBuf, ProjectionInputStamp)>>,
+    /// Whether scripts that come into the copy are left at their sources.
+    lends: bool,
 }
 
 impl ProjectionStage {
@@ -3063,7 +3041,7 @@ pub fn run_explain_path(args: ExplainPathArgs, global_project: Option<&Path>) ->
     let ignored_by_path = path_is_ignored(&loaded, &absolute)?;
     let services = services_of_source(&loaded, &absolute)?;
     let named = services.iter().map(String::as_str).collect::<Vec<_>>();
-    let projection = stage_some(&loaded, own.as_ref().as_ref(), &named)?;
+    let projection = stage_some(&loaded, own.as_ref().as_ref(), &named, false)?;
     let staged_absolute = project_source_to_staged_paths(&loaded, &absolute, projection.root())?;
     let staged_paths = staged_absolute
         .iter()

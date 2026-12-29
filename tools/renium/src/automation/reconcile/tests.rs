@@ -923,7 +923,7 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                 let is_held = existed && with_snapshot;
                 assert_eq!(same.settings_writes.is_empty(), is_held);
                 assert_eq!(generated.entries.is_empty(), is_held);
-                EditorSettingsTransaction::apply(&mut changes).unwrap();
+                EditorSettingsTransaction::apply(&mut changes, (&stage, &root)).unwrap();
                 if concurrent_edit {
                     assert!(changes.settings_writes.is_empty());
                     assert_eq!(fs::read(&destination).unwrap(), b"newer editor data");
