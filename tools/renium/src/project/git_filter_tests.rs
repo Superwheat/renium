@@ -114,19 +114,22 @@ fn what_git_holds_stays_while_the_store_says_the_same() {
     // One branch renamed the folder another one added a part to.
     let merged = "# Renium store\nWorkspace [Workspace] 1\nWorkspace/World [Folder] 3\n\
         Workspace/Map/Lamp [Part] 4\n";
+    let mut index = HeldFiles::default();
     for held in [&bytes[..], merged.as_bytes()] {
         fs::write(root.join("a.renium"), held).unwrap();
         git(&["add", "a.renium"]);
         let file = checked_out(held.to_vec(), "a.renium", "HEAD");
         assert!(!is_text_store(&file));
-        assert_eq!(cleaned(file.clone(), "a.renium", &root), held);
+        assert_eq!(cleaned(file.clone(), "a.renium", &root, &mut index), held);
         let mut changed = decode_settings_bytecode(&file).unwrap();
         changed.instances[0].name = "Other".to_string();
         let changed = encode_settings_bytecode(&changed).unwrap();
-        let text = cleaned(changed, "a.renium", &root);
+        let text = cleaned(changed, "a.renium", &root, &mut index);
         assert!(text.starts_with(b"# Renium store\nOther [Workspace] 1\n"));
         assert!(!text.windows(4).any(|part| part == b"/Map"));
+        assert!(index.file(&root, "b.renium").is_none());
     }
+    drop(index);
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -355,4 +358,46 @@ fn a_merge_of_texts_gives_text_and_one_of_files_a_file() {
         assert_eq!(names, ["CanTouch", "Locked", "Transparency"]);
     }
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_comparison_copies_the_stores_nobody_changed_and_turns_the_others() {
+    let (root, git) = repository_at("same-stores");
+    let project = root.join("game");
+    let store = |name: &str| project.join("instances").join(name);
+    fs::create_dir_all(store("")).unwrap();
+    fs::write(root.join(".gitattributes"), STORES).unwrap();
+    fs::write(project.join("a.luau"), "return 1").unwrap();
+    let text = |name: &str| format!("# Renium store\n{name} [{name}] 1\n");
+    for name in ["Same", "Changed", "Gone"] {
+        fs::write(store(&format!("{name}.renium")), text(name)).unwrap();
+    }
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "a"]);
+    // What the filter tells Git of a file that says what Git holds.
+    git(&[
+        "update-index",
+        "--assume-unchanged",
+        "game/instances/Same.renium",
+    ]);
+    fs::write(store("Same.renium"), "its own form").unwrap();
+    fs::write(store("Changed.renium"), "since then").unwrap();
+    fs::write(store("New.renium"), "New").unwrap();
+    fs::remove_file(store("Gone.renium")).unwrap();
+
+    let copy = temp_dir("same-stores-copy");
+    crate::project::version_control::Repository::of(&project)
+        .unwrap()
+        .checkout("HEAD", &copy)
+        .unwrap();
+    let copied = |name: &str| fs::read(copy.join(name)).unwrap();
+    assert_eq!(copied("instances/Same.renium"), b"its own form");
+    for name in ["Changed", "Gone"] {
+        let file = copied(&format!("instances/{name}.renium"));
+        assert!(!is_text_store(&file));
+        let service = &decode_settings_bytecode(&file).unwrap().instances[0];
+        assert_eq!(service.name, name);
+    }
+    assert_eq!(copied("a.luau"), b"return 1");
+    assert!(!copy.join("instances/New.renium").exists());
 }

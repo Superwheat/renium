@@ -1199,6 +1199,21 @@ pub(crate) fn for_request<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     }
 }
 
+/// Does `work` while `ask` waits for Studio on a thread of its own: one of the
+/// shared pool that waits is missing to the commands of every other project.
+pub(crate) fn while_asking<W, A: Send>(
+    work: impl FnOnce() -> W,
+    ask: impl FnOnce() -> A + Send,
+) -> (W, A) {
+    thread::scope(|threads| {
+        let asked = threads.spawn(for_request(ask));
+        let worked = work();
+        let answer = asked.join();
+        let answer = answer.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (worked, answer)
+    })
+}
+
 fn request_play_runtime(key: &RuntimePinKey) -> Option<String> {
     REQUEST_PLAY_RUNTIME.with(|bound| {
         bound

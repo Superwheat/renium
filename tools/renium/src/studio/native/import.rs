@@ -41,7 +41,7 @@ use crate::settings::equivalence::{
 };
 use crate::settings::held::stands_unchanged;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
-use crate::studio::bridge::{BridgeServer, for_request};
+use crate::studio::bridge::{BridgeServer, while_asking};
 use crate::studio::native::editor::{
     EditorBinaryExportFinishGuard, begin_editor_binary_export, rbx_variant_referent,
     receive_editor_binary_export_bytes, serialized_service_roots,
@@ -3356,12 +3356,9 @@ fn build_editor_binary_import_for_services(
     };
     let (build, live_preflight) = if properties.unread_rows.is_empty() {
         // Without supplemental readers, no conversion policy depends on Studio.
-        rayon::join(
-            for_request(|| prepare()?(properties)),
-            for_request(|| capture(first_generation)),
-        )
+        while_asking(|| prepare()?(properties), || capture(first_generation))
     } else {
-        let first = for_request(|| {
+        let first = || {
             first_generation.map_or_else(
                 || {
                     let services = &ordered_services;
@@ -3369,8 +3366,8 @@ fn build_editor_binary_import_for_services(
                 },
                 Ok,
             )
-        });
-        let (prepared, first) = rayon::join(for_request(prepare), first);
+        };
+        let (prepared, first) = while_asking(prepare, first);
         let prepared = prepared?;
         let first = first?;
         if first
@@ -3381,10 +3378,7 @@ fn build_editor_binary_import_for_services(
             properties.reference_subtree_limit = Some(payload::NATIVE_IMPORT_BATCH_INSTANCES);
             properties.native_reader = fallback_reason.is_none();
         }
-        rayon::join(
-            for_request(|| prepared(properties)),
-            for_request(|| capture(Some(first))),
-        )
+        while_asking(|| prepared(properties), || capture(Some(first)))
     };
     let mut build = build?;
     let mut live_preflight = live_preflight?;

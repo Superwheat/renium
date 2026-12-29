@@ -230,7 +230,7 @@ enum Source {
     /// The engine of a Studio without a window, which draws them for it.
     Film(Film),
     /// Studio's graphics card, at the size the engine draws them in.
-    Tap(Tap),
+    Tap(Box<Tap>),
     /// The window as the desktop has it, and why it is not the graphics card.
     Window(String),
 }
@@ -481,7 +481,9 @@ trait Video {
     fn add_audio(&mut self, pcm: &[i16]) -> Result<()>;
     /// Its planes in NV12, and when it is shown.
     fn add(&mut self, planes: &[u8], at: Duration) -> Result<()>;
-    fn end(self: Box<Self>, duration: Duration) -> Result<()>;
+    /// No other picture comes, and the last one is shown until then.
+    fn last(&mut self, until: Duration) -> Result<()>;
+    fn end(self: Box<Self>) -> Result<()>;
 }
 
 /// The sound track beside a `Software` video.
@@ -819,11 +821,14 @@ impl Video for Written {
         }
     }
 
-    fn end(mut self: Box<Self>, duration: Duration) -> Result<()> {
+    fn last(&mut self, until: Duration) -> Result<()> {
         while let Some(coded) = self.coder.rest()? {
             self.take(&coded)?;
         }
-        self.write(duration)?;
+        self.write(until)
+    }
+
+    fn end(self: Box<Self>) -> Result<()> {
         let Self {
             coder,
             writer,
@@ -872,8 +877,12 @@ impl Video for super::recording_media::MediaFile {
         Self::add(self, planes, at)
     }
 
-    fn end(self: Box<Self>, duration: Duration) -> Result<()> {
-        Self::end(*self, duration)
+    fn last(&mut self, until: Duration) -> Result<()> {
+        self.write(until)
+    }
+
+    fn end(self: Box<Self>) -> Result<()> {
+        Self::end(*self)
     }
 }
 
@@ -1235,7 +1244,7 @@ fn drive_recording(
             first
         }
     };
-    let mut capture = |take| match kept.pop_front() {
+    let mut capture = move |take| match kept.pop_front() {
         Some(picture) => Ok(Some(picture)),
         None => capture(take),
     };
@@ -1309,11 +1318,15 @@ fn drive_recording(
         frames += 1;
         next_frame += interval;
     }
+    // Studio is free while the file is finished, which may take long.
+    drop(capture);
     let duration = (ended.unwrap_or_else(|| started.elapsed())).max(shown(last_step + 1));
     let duration_ms = millis_u64(duration);
+    // Windows holds up each bit of sound that is far ahead of the pictures.
+    video.last(duration)?;
     let (audio, audio_error, heard) = audio_track.finish(duration_ms, video.as_mut());
     let encoder = video.name();
-    video.end(duration)?;
+    video.end()?;
     let notes = Notes {
         server_time: began + options.ahead,
         jumps: jumps.end(),
@@ -1384,17 +1397,19 @@ fn record_shown(
         }
         Source::Tap(mut tap) => {
             let mut begun = false;
-            let next = |take| {
+            let mut told = (0, Duration::ZERO);
+            let tell = &mut told;
+            let next = move |take| {
                 if take == Take::Next && !std::mem::replace(&mut begun, true) {
                     tap.begin();
                 }
                 let limit = Duration::from_millis(if take == Take::Held { 0 } else { 100 });
-                let drawn = tap.next(&window, limit)?;
-                Ok(drawn.map(|(picture, at)| (Picture::Drawn(picture), at)))
+                let drawn = tap.next(&window, limit);
+                *tell = (tap.lost(), tap.still());
+                Ok(drawn?.map(|(picture, at)| (Picture::Drawn(picture), at)))
             };
             let mut finished = record_file(next, first, &options, stop, ready, temp_path)?;
-            finished.captured.lost = tap.lost();
-            finished.captured.hidden = tap.still();
+            (finished.captured.lost, finished.captured.hidden) = told;
             finished.captured.refusal = Some("Studio drew none".into());
             Ok(finished)
         }
@@ -1458,7 +1473,7 @@ fn first_picture(
         Ok((tap, first))
     });
     match tapped {
-        Ok((tap, (first, at))) => Ok((Source::Tap(tap), (Picture::Drawn(first), at))),
+        Ok((tap, (first, at))) => Ok((Source::Tap(Box::new(tap)), (Picture::Drawn(first), at))),
         Err(why) => {
             let why = refuse(format!("{why:#}"))?;
             let copied = input_inject::capture_window_rgba(window, drawn_size);
@@ -2484,7 +2499,8 @@ mod tests {
             let at = Duration::from_secs_f64(f64::from(at) / 90_000.0);
             video.add(&vec![128; 64 * 32 * 3 / 2], at)?;
         }
-        video.end(Duration::from_secs(1))?;
+        video.last(Duration::from_secs(1))?;
+        video.end()?;
         let file = File::open(&path)?;
         let length = file.metadata()?.len();
         let mut read = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), length)?;
@@ -2721,29 +2737,48 @@ mod tests {
         }
     }
 
+    /// A video that looks at how it is written.
+    struct Checked {
+        inner: Written,
+        sound_fails: bool,
+        studio: std::sync::Weak<()>,
+        sound_after_last: Option<usize>,
+    }
+
+    impl Video for Checked {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn has_audio(&self) -> bool {
+            true
+        }
+        fn add_audio(&mut self, pcm: &[i16]) -> Result<()> {
+            ensure!(!self.sound_fails, "simulated AAC encoder failure");
+            if let Some(sound) = &mut self.sound_after_last {
+                *sound += pcm.len();
+            }
+            self.inner.add_audio(pcm)
+        }
+        fn add(&mut self, planes: &[u8], at: Duration) -> Result<()> {
+            self.inner.add(planes, at)
+        }
+        fn last(&mut self, until: Duration) -> Result<()> {
+            self.sound_after_last = Some(0);
+            self.inner.last(until)
+        }
+        fn end(self: Box<Self>) -> Result<()> {
+            ensure!(self.studio.upgrade().is_none(), "Studio still draws for it");
+            let in_order = self.sound_fails || self.sound_after_last > Some(0);
+            ensure!(
+                in_order,
+                "The last picture came after the rest of the sound"
+            );
+            Box::new(self.inner).end()
+        }
+    }
+
     #[test]
     fn audio_write_failure_preserves_video_mp4_and_reports_reason() -> Result<()> {
-        struct FailingAudioVideo {
-            inner: Written,
-        }
-        impl Video for FailingAudioVideo {
-            fn name(&self) -> &'static str {
-                self.inner.name()
-            }
-            fn has_audio(&self) -> bool {
-                true
-            }
-            fn add_audio(&mut self, _pcm: &[i16]) -> Result<()> {
-                bail!("simulated AAC encoder failure")
-            }
-            fn add(&mut self, planes: &[u8], at: Duration) -> Result<()> {
-                self.inner.add(planes, at)
-            }
-            fn end(self: Box<Self>, duration: Duration) -> Result<()> {
-                Box::new(self.inner).end(duration)
-            }
-        }
-
         let root = std::env::temp_dir().join(automation_token("recording-audio-fail"));
         fs::create_dir_all(&root)?;
         let output = root.join("video-preserved.mp4");
@@ -2758,17 +2793,22 @@ mod tests {
         let _ = tap_tx.send(Ok(
             Box::new(SyntheticToneSource::new()) as Box<dyn AudioSource>
         ));
-        let video = Box::new(FailingAudioVideo {
+        let studio = Arc::new(());
+        let video = Box::new(Checked {
             inner: written(&options, &temp, false)?,
+            sound_fails: true,
+            studio: Arc::downgrade(&studio),
+            sound_after_last: None,
         });
         let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 17) % 255) as u8, x as u8, 200, 255]);
         let mut n = 0u32;
-        let stop = AtomicBool::new(false);
+        let stop = &AtomicBool::new(false);
         let res = drive_recording(
             video,
             (Some(tap_rx), None, None),
-            |t| {
+            move |t| {
+                let _draws = &studio;
                 if t == Take::Held {
                     Ok(None)
                 } else {
@@ -2779,7 +2819,7 @@ mod tests {
             },
             (frame(0), Instant::now()),
             &options,
-            (&stop, ready_tx, &temp),
+            (stop, ready_tx, &temp),
         )?;
         assert!(output.is_file());
         assert!(res.frames > 1);
@@ -2817,7 +2857,12 @@ mod tests {
                 Box::new(SyntheticToneSource::new()) as Box<dyn AudioSource>
             ));
         });
-        let video = Box::new(written(&options, &temp, true)?);
+        let video = Box::new(Checked {
+            inner: written(&options, &temp, true)?,
+            sound_fails: false,
+            studio: std::sync::Weak::new(),
+            sound_after_last: None,
+        });
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 11) % 255) as u8, x as u8, 120, 255]);
         let mut n = 0u32;
