@@ -155,6 +155,7 @@ This release lets Renium work natively inside Rojo projects without replacing th
 - **New scripts beside a missing store file.** After `rbx ps --replace-studio` sent a new script into a service with a missing store file, later pushes no longer delete it in Studio or fail with "Studio did not retain pushed project changes".
 - **References when both sides moved.** When Studio renamed an instance and files renamed or moved an ancestor folder, `rbx ps` and `rbx lon` no longer ask which reference to keep when both point to the same instance. Cross-service file moves also no longer leave references empty after an unsaved reopen or written with the old path during `rbx lon`.
 - **New scripts keep their ID.** When Git or another tool rewrote a `.renium` store during a push in a mapped-file project, a later push could send the new script with another ID. The same push now adds the script to the store with the ID Studio got and leaves the rest of the store intact.
+- **Case-only renames.** On Windows and macOS, renaming a script or folder in case alone (such as `config` to `Config`) now arrives under its new name in both Live Sync and builds. Previously, renaming back could leave the old name in Studio.
 
 **Studio, tests, and multi-agent workflows**
 
