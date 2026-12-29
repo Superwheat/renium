@@ -5440,12 +5440,20 @@ fn admission_limit(operation: u16, wait_seconds: f64) -> Option<Duration> {
 
 /// A probe waits behind a holder that just started, such as a Live Sync
 /// pass. A holder that has already run past the limit is answered at once,
-/// unless the request asked for its turn.
+/// unless the request asked for its turn. What an edit asks for its push
+/// queues as other pushes do.
 fn runtime_admission_limit(
     operation: u16,
-    wait_seconds: f64,
+    parameters: &Value,
     held: Option<Duration>,
 ) -> Option<Duration> {
+    if parameters["changesPlace"] == true || parameters["queues"] == true {
+        return None;
+    }
+    let wait_seconds = parameters["bridgeWaitSeconds"]
+        .as_f64()
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
     admission_limit(operation, wait_seconds).map(|limit| {
         if !waits_for_turn(wait_seconds) && held.is_some_and(|age| age >= limit) {
             Duration::ZERO
@@ -5459,7 +5467,7 @@ fn request_runtime_gate<'a>(
     bridge: &'a BridgeServer,
     runtime_id: &str,
     operation: u16,
-    wait_seconds: f64,
+    parameters: &Value,
     lease: Option<&BridgeRequestLease>,
 ) -> std::result::Result<RuntimeGateGuard<'a>, automation::Failure> {
     bridge
@@ -5469,7 +5477,7 @@ fn request_runtime_gate<'a>(
             lease,
             runtime_admission_limit(
                 operation,
-                wait_seconds,
+                parameters,
                 bridge.runtime_gate_holder(runtime_id).map(|(_, age)| age),
             ),
         )
@@ -6742,15 +6750,11 @@ fn edit_request_guard<'a>(
     // creatorJob only reads the plugin's job table, so nothing is held
     // between its polls for up to 120s.
     if operation != op::JOB_STATUS {
-        let wait_seconds = request.p["bridgeWaitSeconds"]
-            .as_f64()
-            .unwrap_or(DEFAULT_WAIT_SECONDS)
-            .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
         guard._runtime_gate = Some(request_runtime_gate(
             bridge,
             &runtime_id,
             operation,
-            wait_seconds,
+            &request.p,
             lease,
         )?);
     }
@@ -8832,7 +8836,7 @@ mod tests {
         let (a, b) = (contexts[0], contexts[1]);
         let limit = admission_limit(op::SHOT, DEFAULT_WAIT_SECONDS).unwrap();
         let runtime_admission_limit =
-            |operation, held| runtime_admission_limit(operation, DEFAULT_WAIT_SECONDS, held);
+            |operation, held| runtime_admission_limit(operation, &json!({}), held);
         assert_eq!(runtime_admission_limit(op::SHOT, None), Some(limit));
         assert_eq!(
             runtime_admission_limit(op::LUAU, Some(Duration::from_millis(200))),
@@ -8844,10 +8848,19 @@ mod tests {
         );
         assert_eq!(runtime_admission_limit(op::MULTI_EDIT, Some(limit)), None);
         assert_eq!(
-            super::runtime_admission_limit(op::SHOT, 60.0, Some(limit)),
+            super::runtime_admission_limit(
+                op::SHOT,
+                &json!({ "bridgeWaitSeconds": 60.0 }),
+                Some(limit)
+            ),
             Some(Duration::from_secs(60)),
             "-w 60 waits for its turn"
         );
+        for of_an_edit in ["changesPlace", "queues"] {
+            let parameters = json!({ of_an_edit: true, "bridgeWaitSeconds": 8.0 });
+            let limit = super::runtime_admission_limit(op::LUAU, &parameters, Some(limit));
+            assert_eq!(limit, None, "an edit queues for its push");
+        }
         let slow = {
             let (bridge, state) = (Arc::clone(&bridge), Arc::clone(&state));
             std::thread::spawn(move || {
