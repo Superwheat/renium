@@ -19,10 +19,10 @@ use crate::app::timing::{
 };
 use crate::automation::reconcile::history;
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, PlacesTaken, ProjectSnapshot, PulledEdits, ScopeSet,
-    SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
-    entry_publish_state, keep_order, kept_order, last_synced_store, places_in_files, pulled_edits,
-    script_folders, sync_services,
+    KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken, ProjectSnapshot, PulledEdits,
+    ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths,
+    capture_snapshot, entry_publish_state, keep_order, kept_order, last_synced_store,
+    places_in_files, pulled_edits, script_folders, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1236,6 +1236,46 @@ impl ExportProjectStage {
         Ok(referred)
     }
 
+    /// Has the references of the pulled `stores` into those that a pull of some
+    /// services leaves name what these hold, and answers the stores that
+    /// changes.
+    fn refer_into_left_stores(
+        &self,
+        project_root: &Path,
+        stores: &[PathBuf],
+        staged: &PathMap<PublishEntryState>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut named = Vec::new();
+        if self.pull_guard.is_none() || stores.is_empty() {
+            return Ok(named);
+        }
+        let mut left = BTreeMap::new();
+        for source_root in self.source_roots(project_root)? {
+            left.extend(store_paths(&source_root)?);
+        }
+        left.retain(|_, file| {
+            let store = file.strip_prefix(project_root);
+            store.is_ok_and(|store| !staged.contains_key(store))
+        });
+        let Some(mut left) = LeftStores::of(left) else {
+            return Ok(named);
+        };
+        for store in stores {
+            let (path, file) = (self.project_root.join(store), project_root.join(store));
+            let (pulled, files) = (fs::read(&path)?, fs::read(file)?);
+            let Some(now) = left.as_the_files_name(&pulled, &files)? else {
+                continue;
+            };
+            let now = match align_settings_bytes_to_reference(&files, &now)? {
+                SettingsAlignment::Equivalent => files,
+                SettingsAlignment::Changed(_) => now,
+            };
+            write_bytes_if_changed(&path, &now)?;
+            named.push(store.clone());
+        }
+        Ok(named)
+    }
+
     /// Makes the publication keep each file `guard` finds changed, or, with
     /// `stops`, fail with nothing written where it would overwrite or delete
     /// one.
@@ -1349,6 +1389,8 @@ impl ExportProjectStage {
             }
         }
         refresh_publish_hashes(&self.project_root, &mut staged, alignments)?;
+        let named = self.refer_into_left_stores(project_root, &settings_candidates, &staged)?;
+        refresh_publish_hashes(&self.project_root, &mut staged, &named)?;
         log_phase("settings alignment", phase);
         let phase = Instant::now();
         let same_text: Vec<PathBuf> = current

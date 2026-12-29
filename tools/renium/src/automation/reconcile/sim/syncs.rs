@@ -729,6 +729,12 @@ impl Sides {
         let Some(held) = both_hold(&sides, id) else {
             return Ok(false);
         };
+        // Studio moves nothing below itself.
+        if let Op::Move(_, parent) = op
+            && sides.iter().any(|side| side.subtree(id).contains(parent))
+        {
+            return Ok(false);
+        }
         let later = pushed.first().map(|(id, _)| self.store(id));
         if held {
             if let Op::Move(_, parent) = op
@@ -1077,7 +1083,8 @@ fn push_after(op: &mut Op, files: &mut Tree, counter: &mut u64, rng: &mut Rng) -
 }
 
 fn run_sync_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
-    in_project(|root| sync_steps(root, seed, log)).map_err(|error| format!("{error:#}"))
+    in_project(|root| sync_steps(root, seed, log))
+        .map_err(|error| crate::tests::support::told(&error))
 }
 
 fn in_project(run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
@@ -1272,7 +1279,7 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
         DEFAULT_SEEDS,
         &[
             90, 147, 4505, 4559, 995003702, 996020969, 998028104, 999023255, 1000018722,
-            1000019496, 1000025164, 1022003934, 1032002767,
+            1000019496, 1000025164, 1022003934, 1032002767, 1231000541,
         ],
         run_sync_seed,
     );

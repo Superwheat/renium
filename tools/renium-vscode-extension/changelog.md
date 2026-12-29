@@ -60,6 +60,14 @@
 - **`rbx vci` names every store that stays binary.** `storesKeptBinary` listed those Git held already, so it was empty in a new repository, whatever the size of the stores.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
 - **`rbx me` with a misspelled script.** It answered `Creating a script takes its className`. Now it says that the script was not found, or which scripts share the name.
+- **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
+- **Removing a folder that Studio just moved something into.** When the files removed a folder and somebody had moved an instance into it in Studio since the last sync, a plain `rbx ps` deleted both, without a word. It now sends nothing and asks which side counts, as `rbx ps FILE` already did.
+- **Going back to an older commit.** When Git went back to a commit from before a script was first synced, and the script had been renamed or moved in Studio since, `rbx pl` deleted its file and did not write the new one. The next push then took the script out of Studio, too. The file now follows the script.
+- **A folder that Git brings back where it was.** When a folder had moved to another service and its old script files came back as well, `rbx ps` and `rbx lon` could put that folder into Studio twice at the old place. It now stands there once.
+- **Renaming a script and changing all of it.** When a script with others inside was renamed in the files, and its text and theirs changed before the next sync, Renium could take it for a new one. What it held besides scripts, such as values and folders, was then missing from both sides. It now stays the same instance.
+- **`rbx pl -s SERVICE` and references.** A pull of one service no longer writes a reference to something in another service under a name the files do not have yet, after which it led nowhere. References whose stored path is out of date no longer stop a pull with `Ref selectors mix local and nonlocal targets`.
+- **References to a renamed script.** When both sides had renamed a script, the files then deleted it, and you decided for Studio, the script stayed but references to it were cleared. They stay now.
+- **Syncs that stopped with `Settings bytecode must contain exactly one root`.** This happened after the files moved something into an instance that was then removed in Studio, and it came back with every sync.
 
 ## 0.7.9 - 2026-12-29
 

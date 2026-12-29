@@ -1792,6 +1792,7 @@ impl Stores<'_> {
             known.extend(texts.filter_map(|(script, text)| text.map(|_| script)));
         }
         paired.by_name();
+        paired.by_folder();
         // It can have gone to a service whose files are away as well.
         if self.away.is_empty() {
             paired.by_folder_left(&known);

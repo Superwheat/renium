@@ -4955,6 +4955,7 @@ fn resolve_ref_index(
     let mut resolved = None;
     let mut unresolved = false;
     let mut explicit_instance_index = None;
+    let mut found_by_id = false;
     let mut accept = |label: &str, candidate: usize| -> Result<()> {
         if let Some(existing) = resolved
             && existing != candidate
@@ -4995,6 +4996,7 @@ fn resolve_ref_index(
             .as_str()
             .context("Ref settingsId must be a string")?;
         let held = lookup.at_settings_id(settings_id, explicit_instance_index);
+        found_by_id = held.is_some();
         // What went and came back at the same path has another id.
         if held.is_some() || at_path.is_none() || explicit_instance_index.is_some() {
             accept_stable("settingsId", held)?;
@@ -5028,7 +5030,8 @@ fn resolve_ref_index(
             accept_stable("debugId", held)?;
         }
     }
-    if path.is_some() {
+    // What moved or got another name since still has its id.
+    if path.is_some() && !found_by_id {
         accept_stable("pathSegments", at_path)?;
     }
     if let Some(raw_path) = ref_value.get("path") {
