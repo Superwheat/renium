@@ -918,7 +918,7 @@ def pi_project_push_without_pull_makes_no_duplicates(ctx: Context):
     by path instead of duplicating them."""
     _offline(ctx)
     # An earlier row can have saved another value there, which would be a conflict.
-    ctx.rbx("sv", timeout=120)
+    ctx.rbx("save", timeout=120)
     ctx.rbx("pi", ctx.place, "-r", "imported", timeout=120)
     other = ctx.root / "imported"
     ctx.rbx("bs", "Workspace", "Props.Sign", "-p", "Value", "--str", "pi 252", cwd=other)
