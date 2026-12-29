@@ -5472,9 +5472,9 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 9] = [
+    const FAILED: [u64; 10] = [
         8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153,
-        8900000282, 8900000914,
+        8900000282, 8900000303, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
