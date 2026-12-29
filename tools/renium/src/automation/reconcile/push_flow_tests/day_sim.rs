@@ -3947,6 +3947,36 @@ fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() ->
 }
 
 #[test]
+fn a_renamed_script_stays_itself_with_all_its_scripts_edited_and_one_deleted() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("grip", "Grip", "ModuleScript", "tool"),
+                ("value", "Value", "StringValue", "tool"),
+                ("box", "Box", "Folder", "value"),
+                ("part", "Part", "ModuleScript", "box"),
+            ],
+        )?;
+        let scripts = day.root.join(&day.scopes["ReplicatedStorage"][1]);
+        fs::write(scripts.join("Tool/init.luau"), "return 'new tool'\n")?;
+        fs::write(scripts.join("Tool/Grip.luau"), "return 'new grip'\n")?;
+        fs::remove_file(scripts.join("Tool/Value/Box/Part.luau"))?;
+        fs::rename(scripts.join("Tool"), scripts.join("Named"))?;
+        let answer = day.run(command)?;
+        let named = ["Named", "Named/Grip", "Named/Value", "Named/Value/Box"];
+        let named = named.map(|name| format!("ReplicatedStorage/{name}"));
+        for side in day.stand()? {
+            assert_eq!(side, BTreeSet::from(named.clone()), "{command}: {answer}");
+        }
+        assert_eq!(day.studio.borrow().nodes["tool"].name, "Named");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_folder_keeps_its_place_when_its_script_leaves_and_the_one_above_takes_another_name()
 -> Result<()> {
     for (command, emptied) in [("ps", false), ("ps", true), ("lon", false), ("lon", true)] {
