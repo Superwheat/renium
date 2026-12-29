@@ -230,7 +230,7 @@ enum Source {
     /// The engine of a Studio without a window, which draws them for it.
     Film(Film),
     /// Studio's graphics card, at the size the engine draws them in.
-    Tap(Tap),
+    Tap(Box<Tap>),
     /// The window as the desktop has it, and why it is not the graphics card.
     Window(String),
 }
@@ -1458,7 +1458,7 @@ fn first_picture(
         Ok((tap, first))
     });
     match tapped {
-        Ok((tap, (first, at))) => Ok((Source::Tap(tap), (Picture::Drawn(first), at))),
+        Ok((tap, (first, at))) => Ok((Source::Tap(Box::new(tap)), (Picture::Drawn(first), at))),
         Err(why) => {
             let why = refuse(format!("{why:#}"))?;
             let copied = input_inject::capture_window_rgba(window, drawn_size);

@@ -59,7 +59,7 @@ use crate::snapshot::types::{
 };
 use crate::studio::bridge::{
     BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
-    MAX_BRIDGE_CHUNK_BYTES, SourceBatchMap, for_request,
+    MAX_BRIDGE_CHUNK_BYTES, SourceBatchMap, for_request, while_asking,
 };
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
@@ -637,6 +637,7 @@ fn receive_editor_binary_export_bytes_for_runtime(
         service,
         serialization_complete,
         &cache_slot,
+        bridge.channel_count(),
         |parameters| {
             if let Some(runtime_id) = runtime_id {
                 bridge.call_chunk_for_runtime(
@@ -657,6 +658,7 @@ fn receive_editor_binary_export_bytes_with_cache(
     service: Option<&str>,
     serialization_complete: Option<&AtomicBool>,
     cache_slot: &str,
+    channels: usize,
     read: impl Fn(Value) -> Result<BridgeChunk> + Sync,
 ) -> Result<Vec<u8>> {
     let service_label = service.map_or(String::new(), |value| format!("{value} "));
@@ -724,38 +726,17 @@ fn receive_editor_binary_export_bytes_with_cache(
             "Studio native export first chunk has {first_decoded} bytes; expected {first_length}"
         );
     }
-    let request = crate::studio::bridge::RequestBinding::of_this_thread();
-    bytes[first_length..]
-        .par_chunks_mut(raw_chunk_bytes)
-        .enumerate()
-        .map(|(chunk_index, target)| -> Result<()> {
-            let _request = request.enter();
-            let offset = first_length + chunk_index * raw_chunk_bytes;
-            let length = target.len();
-            let parameters = json!({
-                "exportId": export_id,
-                "service": service,
-                "offset": offset,
-                "length": length,
-                "rawBase64": true,
-            });
-            let response = read(parameters)?;
-            observe_native_serialization_complete(&response, serialization_complete);
-            if response.start != offset + 1
-                || response.next_start != offset + length + 1
-                || response.total != total_bytes
-            {
-                bail!("Studio native export chunk returned an invalid range");
-            }
-            let decoded =
-                base64::decode_config_slice(response.chunk.as_bytes(), base64::STANDARD, target)
-                    .context("Studio native export chunk is not valid base64")?;
-            if decoded != length {
-                bail!("Studio native export chunk has {decoded} bytes; expected {length}");
-            }
-            Ok(())
-        })
-        .collect::<Result<()>>()?;
+    let read_chunk = |offset, length| {
+        read(json!({
+            "exportId": export_id,
+            "service": service,
+            "offset": offset,
+            "length": length,
+            "rawBase64": true,
+        }))
+    };
+    let rest = (&mut bytes[..], first_length);
+    receive_rest_of_export(rest, channels, serialization_complete, read_chunk)?;
     if let Some(payload_hash) = first.payload_hash {
         native_payload_cache_insert(cache_slot.to_owned(), payload_hash, &bytes);
     }
@@ -774,6 +755,51 @@ struct NativeBinaryBatchPart {
 
 struct NativeBinaryBatches {
     parts: HashMap<String, NativeBinaryBatchPart>,
+}
+
+/// Reads what an export holds behind its first chunk, on threads of its own:
+/// they wait for Studio, and the shared pool has the work of every project.
+fn receive_rest_of_export(
+    (bytes, first_length): (&mut [u8], usize),
+    channels: usize,
+    serialization_complete: Option<&AtomicBool>,
+    read: impl Fn(usize, usize) -> Result<BridgeChunk> + Sync,
+) -> Result<()> {
+    let total_bytes = bytes.len();
+    let rest = &mut bytes[first_length..];
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let request = crate::studio::bridge::RequestBinding::of_this_thread();
+    let receive = |(chunk_index, target): (usize, &mut [u8])| -> Result<()> {
+        let _request = request.enter();
+        let offset = first_length + chunk_index * NATIVE_BINARY_CHUNK_BYTES;
+        let length = target.len();
+        let response = read(offset, length)?;
+        observe_native_serialization_complete(&response, serialization_complete);
+        if response.start != offset + 1
+            || response.next_start != offset + length + 1
+            || response.total != total_bytes
+        {
+            bail!("Studio native export chunk returned an invalid range");
+        }
+        let decoded =
+            base64::decode_config_slice(response.chunk.as_bytes(), base64::STANDARD, target)
+                .context("Studio native export chunk is not valid base64")?;
+        if decoded != length {
+            bail!("Studio native export chunk has {decoded} bytes; expected {length}");
+        }
+        Ok(())
+    };
+    let chunks = rest.len().div_ceil(NATIVE_BINARY_CHUNK_BYTES);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(channels.clamp(1, chunks))
+        .build()
+        .context("Failed to start the readers of a native export")?
+        .install(|| {
+            let chunks = rest.par_chunks_mut(NATIVE_BINARY_CHUNK_BYTES).enumerate();
+            chunks.try_for_each(receive)
+        })
 }
 
 fn receive_editor_binary_export_batch_payload(
@@ -815,39 +841,19 @@ fn receive_editor_binary_export_batch_payload(
             "Studio native export batch first chunk has {decoded} bytes; expected {first_length}"
         );
     }
-    let request = crate::studio::bridge::RequestBinding::of_this_thread();
-    bytes[first_length..]
-        .par_chunks_mut(raw_chunk_bytes)
-        .enumerate()
-        .map(|(chunk_index, target)| -> Result<()> {
-            let _request = request.enter();
-            let offset = first_length + chunk_index * raw_chunk_bytes;
-            let length = target.len();
-            let response = bridge.call_chunk(
-                "readEditorBinaryExportBatch",
-                json!({
-                    "exportId": export_id,
-                    "services": services,
-                    "offset": offset,
-                    "length": length,
-                }),
-            )?;
-            observe_native_serialization_complete(&response, serialization_complete);
-            if response.start != offset + 1
-                || response.next_start != offset + length + 1
-                || response.total != total_bytes
-            {
-                bail!("Studio native export batch chunk returned an invalid range");
-            }
-            let decoded =
-                base64::decode_config_slice(response.chunk.as_bytes(), base64::STANDARD, target)
-                    .context("Studio native export batch chunk is not valid base64")?;
-            if decoded != length {
-                bail!("Studio native export batch chunk has {decoded} bytes; expected {length}");
-            }
-            Ok(())
-        })
-        .collect::<Result<()>>()?;
+    let read_chunk = |offset, length| {
+        bridge.call_chunk(
+            "readEditorBinaryExportBatch",
+            json!({
+                "exportId": export_id,
+                "services": services,
+                "offset": offset,
+                "length": length,
+            }),
+        )
+    };
+    let (rest, channels) = ((&mut bytes[..], first_length), bridge.channel_count());
+    receive_rest_of_export(rest, channels, serialization_complete, read_chunk)?;
     Ok(bytes)
 }
 
@@ -4575,7 +4581,7 @@ fn finish_native_service_export(
         )
     };
     let (output, native_index_by_overlay_index) = if has_reference_work {
-        let fetch = for_request(|| {
+        let fetch = || {
             if let Some(receiver) = reference_prefetch {
                 return receiver
                     .recv()
@@ -4588,8 +4594,8 @@ fn finish_native_service_export(
                 dependencies.enum_value_names_by_type,
                 reference_request.context("Native conditional-reference request is missing")?,
             )
-        });
-        let (output, reference_overlay) = rayon::join(convert, fetch);
+        };
+        let (output, reference_overlay) = while_asking(convert, fetch);
         let (mut output, native_index_by_overlay_index) = output?;
         if let Some(reference_fetch) = reference_overlay? {
             let reference_overlay = reference_fetch.overlay;
@@ -7720,6 +7726,7 @@ mod source_change_tests {
             Some("Workspace"),
             Some(&complete),
             slot,
+            1,
             |request| {
                 assert_eq!(request["knownPayloadHash"], hash);
                 assert_eq!(request["offset"], 0);
