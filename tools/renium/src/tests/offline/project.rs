@@ -1672,6 +1672,64 @@ fn a_rojo_project_builds_no_more_than_its_tree_names() {
     );
 }
 
+/// The instances of a model that `rbx build` makes of a Rojo project with this
+/// tree and these scripts, in the order of the file: each name and text.
+fn built_scripts(tag: &str, tree: &str, scripts: &[&str]) -> Vec<(String, String)> {
+    let fx = empty_folder(tag);
+    let project = format!(r#"{{"name": "Lib", "tree": {tree}}}"#);
+    let texts = scripts.iter().map(|script| format!("return '{script}'"));
+    let texts = texts.collect::<Vec<_>>();
+    let mut files = vec![("default.project.json", project.as_str())];
+    files.extend((scripts.iter().zip(&texts)).map(|(script, text)| (*script, text.as_str())));
+    write_files(&fx, &files);
+    let (project, model) = (fx.path("default.project.json"), fx.path("Lib.rbxm"));
+    fx.text(&["build", "--project", &project, "-o", &model])
+        .ok();
+    let model = rbx_binary::from_reader(&*fs::read(model).unwrap()).unwrap();
+    let source = rbx_dom_weak::ustr("Source");
+    (model.descendants().skip(1))
+        .map(|instance| {
+            let text = match instance.properties.get(&source) {
+                Some(rbx_dom_weak::types::Variant::String(text)) => text.clone(),
+                _ => String::new(),
+            };
+            (instance.name.clone(), text)
+        })
+        .collect()
+}
+
+#[test]
+fn a_library_is_built_with_the_text_of_each_script() {
+    let lib = r#"{"$path": "src"}"#;
+    let lone = |file: &str| vec![("Lib".to_string(), format!("return '{file}'"))];
+    for file in [
+        "src/init.lua",
+        "src/init.luau",
+        "src/init.server.lua",
+        "src/init.client.lua",
+    ] {
+        assert_eq!(built_scripts("library", lib, &[file]), lone(file));
+    }
+    let named = |name: &str, file: &str| (name.to_string(), format!("return '{file}'"));
+    assert_eq!(
+        built_scripts("library", lib, &["src/a/init.lua", "src/b/init.lua"]),
+        [
+            ("Lib".to_string(), String::new()),
+            named("a", "src/a/init.lua"),
+            named("b", "src/b/init.lua"),
+        ]
+    );
+    let mapped = r#"{"$path": "run.client.lua", "Sub": {"$path": "sub"}}"#;
+    assert_eq!(
+        built_scripts("library", mapped, &["run.client.lua", "sub/A.lua"]),
+        [
+            named("Lib", "run.client.lua"),
+            ("Sub".to_string(), String::new()),
+            named("A", "sub/A.lua"),
+        ]
+    );
+}
+
 /// The tests and tools of a package are no part of the instance its project
 /// file describes.
 #[test]

@@ -112,6 +112,8 @@ struct Settled {
     round: Round,
     /// The errors of the runs, also of one before the last, each once.
     errors: Vec<String>,
+    /// What the runs said is wrong with sounds.
+    sounds: Vec<String>,
     differences: Vec<(usize, String)>,
     varied: Vec<String>,
     /// The kept answers and the new ones, each open where the runs varied.
@@ -663,6 +665,11 @@ impl Round {
             .flat_map(|answer| checks::errors(&answer.text))
             .collect()
     }
+
+    fn sounds(&self) -> impl Iterator<Item = String> {
+        let answers = self.answers.iter();
+        answers.flat_map(|answer| checks::sounds(&answer.text))
+    }
 }
 
 fn error_keys(errors: &[String]) -> Vec<String> {
@@ -694,11 +701,13 @@ fn settled(
 ) -> Result<Settled, String> {
     let compared = steps.iter().any(|step| step.answer.is_some());
     let mut round = play_round(steps, fresh, exec, owned)?;
+    let mut sounds = round.sounds().collect::<Vec<_>>();
     if round.joined
         && compared
         && (round.failed.is_some() || differs(steps, &round.facts(steps.len())))
     {
         round = play_round(steps, true, exec, owned)?;
+        sounds.extend(round.sounds());
     }
     let mut facts = round.facts(steps.len());
     let mut runs = vec![facts.clone()];
@@ -707,6 +716,7 @@ fn settled(
         let first = facts;
         round = play_round(steps, true, exec, owned)?;
         errors.extend(round.errors());
+        sounds.extend(round.sounds());
         facts = round.facts(steps.len());
         runs.push(facts.clone());
         if round.failed.is_none() {
@@ -722,6 +732,7 @@ fn settled(
     let mut settled = Settled {
         round,
         errors,
+        sounds,
         differences: Vec::new(),
         varied: Vec::new(),
         kept: steps.to_vec(),
@@ -1158,6 +1169,11 @@ impl Server {
         }
         replayed.text += &unpushed;
         replayed.text += &varying_note(&settled.varied, &steps);
+        if known {
+            for sound in &settled.sounds {
+                replayed.text += &format!("\n{sound}");
+            }
+        }
         let kept = if accept { &settled.seen } else { &settled.kept };
         let errors = (accept || !known).then_some(&*settled.errors);
         if (*kept != steps || accept)

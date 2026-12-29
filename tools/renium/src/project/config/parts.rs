@@ -415,6 +415,7 @@ impl DescribedFiles {
         files
             .filter(|path| {
                 path.is_file()
+                    && !crate::system::listing::is_apple_double(path)
                     && !crate::automation::tools::has_script_extension(path)
                     && self.holds(path)
             })

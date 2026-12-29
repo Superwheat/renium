@@ -312,7 +312,9 @@ local function standAndTell(tell)
 			else nil
 		if happened then
 			local place = if typeof(where) == "Instance" then where.Name else tostring(where)
-			tell(`on {place}: {happened[1]}{happened[2]}; it took {rounded(seconds)} s`, happened[2])
+			local took = `{rounded(seconds)} s`
+			local ending = if string.sub(happened[2], -#took) == took then "" else `; it took {took}`
+			tell(`on {place}: {happened[1]}{happened[2]}{ending}`, happened[2])
 		end
 		return report
 	end
