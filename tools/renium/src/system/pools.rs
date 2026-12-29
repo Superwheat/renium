@@ -8,12 +8,22 @@ use rayon_core::Chosen;
 use crate::app::context::command_of_thread;
 use crate::system::LockRecover;
 
-/// As many as keep a command as fast as alone while others work beside it.
-const THREADS: usize = 4;
+struct Pool {
+    /// None for the shared one. It works for a command while others hold it.
+    threads: Chosen,
+    command: u64,
+    /// Since the last look for pools that nobody needs.
+    used: bool,
+}
 
-/// Each pool with the command it works for: first the shared one, then those
-/// that commands got while it was taken. A free one is held only here.
-static POOLS: Mutex<Vec<(u64, Chosen)>> = Mutex::new(Vec::new());
+impl Pool {
+    fn is_free(&self) -> bool {
+        Arc::strong_count(&self.threads) == 1
+    }
+}
+
+/// The shared pool, and after it one for each command that found all taken.
+static POOLS: Mutex<Vec<Pool>> = Mutex::new(Vec::new());
 
 /// The pool for work that this thread hands in: the one that does other work of
 /// its command already, or else the first free one.
@@ -22,53 +32,60 @@ pub(crate) fn choose() -> Chosen {
         return Chosen::default();
     };
     let mut pools = POOLS.lock_recover();
-    let taken = |pool: &Chosen| Arc::strong_count(pool) > 1;
-    let own = (pools.iter()).position(|(of, pool)| *of == command && taken(pool));
-    let at = own.or_else(|| pools.iter().position(|(_, pool)| !taken(pool)));
+    let own = |pool: &Pool| pool.command == command && !pool.is_free();
+    let at = (pools.iter().position(own)).or_else(|| pools.iter().position(Pool::is_free));
     let at = at.unwrap_or_else(|| {
-        let more = (!pools.is_empty()).then(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(rayon::current_num_threads().min(THREADS))
-                .spawn_handler(crate::start_worker)
-                .build()
-                .ok()
+        let threads = (!pools.is_empty()).then(|| another(pools.len())).flatten();
+        pools.push(Pool {
+            threads: Arc::new(threads),
+            command,
+            used: true,
         });
-        pools.push((command, Arc::new(more.flatten())));
         pools.len() - 1
     });
-    pools[at].0 = command;
-    Arc::clone(&pools[at].1)
+    (pools[at].command, pools[at].used) = (command, true);
+    Arc::clone(&pools[at].threads)
 }
 
-/// Ends the threads of the pools that no command works on.
+/// With as many threads as a command has of the shared ones when so many work
+/// `beside` it: every thread keeps memory of its own.
+fn another(beside: usize) -> Option<rayon::ThreadPool> {
+    let shared = rayon::current_num_threads();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads((shared / (beside + 1)).max(shared.min(2)))
+        .spawn_handler(crate::start_worker)
+        .build()
+        .ok()
+}
+
+/// Ends the threads of the pools that no command used since the last call.
 pub(crate) fn let_go() {
-    (POOLS.lock_recover()).retain(|(_, pool)| pool.is_none() || Arc::strong_count(pool) > 1);
+    POOLS.lock_recover().retain_mut(|pool| {
+        std::mem::take(&mut pool.used) || pool.threads.is_none() || !pool.is_free()
+    });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn commands_beside_each_other_work_on_threads_of_their_own() {
     use crate::app::context::select_automation_for_thread;
-
-    #[test]
-    fn commands_beside_each_other_work_on_threads_of_their_own() {
-        let command = || select_automation_for_thread(None, "project".into(), None);
-        let first = command();
-        let (shared, again) = (choose(), choose());
-        assert!(shared.is_none() && Arc::ptr_eq(&shared, &again));
-        let beside = std::thread::spawn(move || {
-            let _second = command();
-            let own = choose();
-            let pool = own.as_ref().as_ref().expect("a pool of its own");
-            assert!(pool.current_num_threads() <= THREADS);
-            pool.install(|| assert!(rayon::current_num_threads() <= THREADS));
-        });
-        beside.join().unwrap();
-        drop((shared, again));
-        assert!(choose().is_none());
-        let_go();
-        assert_eq!(POOLS.lock_recover().len(), 1);
-        drop(first);
-        assert!(choose().is_none());
-    }
+    let command = || select_automation_for_thread(None, "project".into(), None);
+    let _first = command();
+    let (shared, again) = (choose(), choose());
+    assert!(shared.is_none() && Arc::ptr_eq(&shared, &again));
+    let beside = std::thread::spawn(move || {
+        let _second = command();
+        let own = choose();
+        let threads = own
+            .as_ref()
+            .as_ref()
+            .map(rayon::ThreadPool::current_num_threads);
+        assert!(threads.is_some_and(|threads| threads <= rayon::current_num_threads()));
+    });
+    beside.join().unwrap();
+    drop((shared, again));
+    assert!(choose().is_none());
+    let_go();
+    assert_eq!(POOLS.lock_recover().len(), 2);
+    let_go();
+    assert_eq!(POOLS.lock_recover().len(), 1);
 }

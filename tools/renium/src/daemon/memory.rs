@@ -190,6 +190,7 @@ fn note_work_finished() {
 }
 
 pub(crate) fn release_when_idle() {
+    crate::system::pools::let_go();
     if !ACTIVE_REQUESTS.lock_recover().is_empty() {
         return;
     }
@@ -329,7 +330,6 @@ pub(crate) fn uptime() -> Duration {
 }
 
 fn release_now() {
-    crate::system::pools::let_go();
     serde_json::let_go_of_dropped();
     rayon::spawn_broadcast(|_| collect_thread_heap());
     collect_thread_heap();
