@@ -671,8 +671,9 @@ pub(super) fn verified_code(
         })
         .context("Property function is outside Studio's executable section")?;
     let start = layout.text.raw_offset + offset;
-    let expected = KNOWN.keyed(&studio.path, (start, len), |image| {
-        slice(image.bytes, start, len).map(<[u8]>::to_vec)
+    let expected = KNOWN.known(&studio.path, (start, len), |_| {
+        let file = memory.image(&studio.path)?;
+        Ok(Ok(slice(file.bytes(), start, len)?.to_vec()))
     })?;
     if memory.read_vec(address, len)? != expected {
         bail!("Studio property function differs from its executable; refusing an unverified call");
@@ -1033,7 +1034,7 @@ pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Va
     let descriptor =
         find_class_member_descriptor(&prepared.memory, instance, model.layout, "FinishRecording")?;
     let kind = read_rtti_type(&prepared.memory, descriptor, studio.base, studio.size);
-    let mapped = ImageView::open(&studio.path)?;
+    let mapped = prepared.memory.image(&studio.path)?;
     let image = PeImage::parse(mapped.bytes())?;
     let fields = prepared.memory.read_vec(descriptor, 512)?;
     let mut slots = Vec::new();

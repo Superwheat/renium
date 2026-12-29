@@ -1277,9 +1277,6 @@ mod platform {
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while std::time::Instant::now() < deadline {
-                if process_executable_path(pid).is_err() {
-                    break;
-                }
                 dismiss_auto_recovery_dialogs(Some(pid));
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }

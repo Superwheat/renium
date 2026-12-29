@@ -9,6 +9,7 @@ fn unopened(verified: bool) -> std::mem::ManuallyDrop<ProcessMemory> {
         verified: Cell::new(verified),
         task_abi: Cell::new(None),
         seen: RefCell::default(),
+        files: RefCell::default(),
         file: None,
     })
 }
@@ -76,6 +77,49 @@ fn libraries_are_listed_again_only_after_one_was_loaded() {
     let loaded = memory.modules().unwrap();
     let listed = find_module(&loaded, "sfc.dll").unwrap();
     assert_eq!(listed.base, library as usize);
+}
+
+#[test]
+fn libraries_are_listed_as_windows_lists_them() {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    };
+    let text =
+        |text: &[u16]| String::from_utf16_lossy(text.split(|unit| *unit == 0).next().unwrap());
+    let windows = || unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, std::process::id());
+        let mut entry: MODULEENTRY32W = zeroed();
+        entry.dwSize = size_of_val(&entry) as u32;
+        let mut listed = Vec::new();
+        let mut is_there = Module32FirstW(snapshot, &mut entry);
+        while is_there != 0 {
+            let names = [&entry.szModule[..], &entry.szExePath].map(text);
+            listed.push((
+                entry.modBaseAddr as usize,
+                entry.modBaseSize as usize,
+                names,
+            ));
+            is_there = Module32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        listed
+    };
+    let memory = ProcessMemory::open_read_only(std::process::id()).unwrap();
+    let own = || {
+        let listed = memory.modules().unwrap();
+        let entry = |module: &ModuleEntry| {
+            let names = [module.name.clone(), module.path.display().to_string()];
+            (module.base, module.size, names)
+        };
+        listed.iter().map(entry).collect::<Vec<_>>()
+    };
+    // Other tests may load libraries meanwhile.
+    assert!(
+        (0..20).any(|_| own() == windows()),
+        "{:?}\n{:?}",
+        own(),
+        windows()
+    );
 }
 
 #[test]
