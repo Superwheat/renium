@@ -343,19 +343,20 @@ def force_target_recreates_one_target(ctx: Context):
 
 def unowned_file_under_a_target(ctx: Context):
     """LINK-022 (D-L9): lk refuses to delete a file it does not own under a package target and keeps it.
-    It does when a package change re-applies the target; with the package unchanged lk and lk --check
-    do not see the unowned script at all (D-L9)."""
+    Once a store edit has taken the file in, lk puts the package in its place, says so, and rev brings the file back."""
     _package_copy(ctx)
     extra = ctx.write("src/ReplicatedStorage/SharedCopy/Extra.luau", "return 1\n")
     checked = ctx.rbx("lk", "--check", ok=None, timeout=60)
     applied = ctx.rbx("lk", ok=None, timeout=60)
-    _override_bs(ctx, RS, "Shared", "-p", "Mark", "--scope", "attribute", "--str", "v2")
-    _pack_shared(ctx)
-    repacked = ctx.rbx("lk", ok=False, timeout=60)
-    ctx.expect_in("Package target contains an unowned file that Renium will not delete", repacked.error, "refusal after a package change")
     ctx.expect(extra.read_text(encoding="utf-8") == "return 1\n", "file kept")
     ctx.expect((checked.get("differenceCount") or 0) >= 1, f"lk --check missed the unowned script inside the read-only copy (D-L9): {checked.json}")
     ctx.expect(not applied.ok and "unowned file" in applied.error, f"plain lk ignored the unowned script inside the read-only copy (D-L9): {(applied.stdout or applied.error)[:300]}")
+    _override_bs(ctx, RS, "Shared", "-p", "Mark", "--scope", "attribute", "--str", "v2")
+    _pack_shared(ctx)
+    replaced = ctx.rbx("lk", timeout=60)
+    ctx.expect_in("held changes that did not come from the link", str(replaced.get("warnings")), "warning about the replaced file")
+    ctx.rbx("rev", "--sync", "latest", timeout=60)
+    ctx.expect(extra.is_file() and extra.read_text(encoding="utf-8") == "return 1\n", "rev brings the file back")
 
 
 def break_and_remove_targets(ctx: Context):
@@ -379,7 +380,7 @@ def break_and_remove_targets(ctx: Context):
     ctx.expect(removed.get("manifestRemoved") is True, f"lkb --remove: {removed.json}")
     ctx.expect((ctx.root / LOGGER_MIRROR).exists() and os.access(ctx.root / LOGGER_MIRROR, os.W_OK), "mirror kept and writable")
     nothing = ctx.rbx("lkb", ok=False, timeout=60)
-    ctx.expect_in("Specify --link <id>", nothing.error, "lkb needs a selector")
+    ctx.expect_in("Say which: --link ID", nothing.error, "lkb needs a selector")
     _mirror_link(ctx)
     missing = ctx.rbx("lkb", "--service", RS, "--path", '["ReplicatedStorage","Nope"]', ok=False, timeout=60)
     ctx.expect_in("Nope is not a renium-link target; nothing to break.", missing.error, "unknown target")
@@ -857,7 +858,7 @@ def wally_fake_installer(ctx: Context):
     finally:
         os.environ.pop("FAKE_RC", None)
     absent = ctx.rbx("wally", "--wally-path", "nowally-xyz", "--force", ok=False, timeout=120)
-    ctx.expect_in("Failed to launch wally install using command", absent.error, "missing installer (D-L10 on Windows)")
+    ctx.expect_in("Wally is not installed", absent.error, "missing installer (D-L10 on Windows)")
 
 
 def wally_overlap_with_a_link(ctx: Context):
