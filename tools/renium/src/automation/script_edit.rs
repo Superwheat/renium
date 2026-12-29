@@ -266,6 +266,10 @@ fn halves(text: &str) -> Option<Pair> {
 
 /// Puts the blocks piped in for a lone `-` in its place.
 fn read_blocks(args: &mut ScriptEditArgs, stdin: &mut dyn Read) -> Result<()> {
+    // `se FILE -f -` means the same.
+    if args.edits.is_empty() && args.more_files == ["-"] {
+        args.edits.append(&mut args.more_files);
+    }
     let mut edits = args.edits.iter();
     let lone = edits.next().is_some_and(|value| value == "-")
         && edits.next().is_none_or(|next| option_named(next).is_some());
@@ -1565,7 +1569,7 @@ fn live_sync_watches(root: &Path, target: &PushTarget) -> bool {
 pub(crate) fn no_studio(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_lowercase();
     [
-        "no studio runtime",
+        "studio did not connect",
         "no connected",
         "no plugin bridge",
         "is not open in studio",
@@ -1579,7 +1583,7 @@ pub(crate) fn no_studio(error: &anyhow::Error) -> bool {
 /// open, or its Studio did not connect. Nothing for a push that failed.
 pub(crate) fn why_not_asked(error: &anyhow::Error) -> Option<String> {
     let text = format!("{error:#}");
-    if text.contains("No Studio runtime connected") {
+    if text.contains(crate::studio::diagnosis::NOT_CONNECTED) {
         return Some(text);
     }
     let closed = [crate::studio::diagnosis::NOT_OPEN, "Studio is not running"];
@@ -2410,11 +2414,18 @@ mod tests {
         );
         assert_eq!(project.read("A.luau"), "local a = 2\nreturn a\n");
 
-        let mut piped = parsed(&["src/B.luau", "-", "--no-push"]).unwrap();
-        read_blocks(&mut piped, &mut BLOCKS.as_bytes()).unwrap();
-        let request = edit_request(piped).unwrap();
-        assert!(request.no_push);
-        assert_eq!(request.targets[0].pairs.len(), 2);
+        for given in [
+            &["src/B.luau", "-", "--no-push"][..],
+            &["src/B.luau", "--no-push", "-f", "-"],
+        ] {
+            let mut piped = parsed(given).unwrap();
+            read_blocks(&mut piped, &mut BLOCKS.as_bytes()).unwrap();
+            let request = edit_request(piped).unwrap();
+            assert!(request.no_push);
+            assert_eq!(request.targets.len(), 1);
+            assert_eq!(request.targets[0].file, "src/B.luau");
+            assert_eq!(request.targets[0].pairs.len(), 2);
+        }
 
         let project = Project::new("se-halves", &[("A.luau", A), ("B.luau", B)]);
         let ran = project.text(&[

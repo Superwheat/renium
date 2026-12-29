@@ -401,3 +401,51 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::queue::{asks_for_help, read};
+
+    /// The commands a guide shows, in its code blocks and between backticks,
+    /// each with the number of its line.
+    fn examples(guide: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let mut in_block = false;
+        for (at, line) in guide.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                in_block = !in_block;
+            } else if in_block {
+                let line = line.trim();
+                found.extend(line.starts_with("rbx ").then(|| (at + 1, line.to_string())));
+            } else {
+                let quoted = line.split('`').skip(1).step_by(2);
+                let commands = quoted.filter(|text| text.starts_with("rbx "));
+                found.extend(commands.map(|text| (at + 1, text.to_string())));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_command_in_the_guides_is_one_renium_takes() {
+        let mut refused = Vec::new();
+        for (guide, text) in crate::project::workflows::guide_texts() {
+            for (line, command) in examples(text) {
+                let whole = match command.contains("<<'EOF'") {
+                    true => format!("{command}\nx\nEOF"),
+                    false => command.clone(),
+                };
+                let wrong = match lines(&whole) {
+                    Err(wrong) => Some(wrong),
+                    Ok(commands) => commands.iter().find_map(|(args, _)| {
+                        let error = read(args).err()?;
+                        (!asks_for_help(&error)).then(|| format!("{error:#}"))
+                    }),
+                };
+                refused.extend(wrong.map(|wrong| format!("{guide}:{line} `{command}`: {wrong}")));
+            }
+        }
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
+    }
+}
