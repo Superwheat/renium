@@ -243,22 +243,28 @@ fn move_of(entry: &Value) -> Option<(Step, bool)> {
     Some((step, alone))
 }
 
-/// Puts an entry that moved with the others the same move took, one that
-/// changed in more than its place only where there are such others.
-fn gather_move(moves: &mut Vec<Move>, ((turn, by), alone): (Step, bool), path: &str) -> bool {
+/// Puts an entry that moved with the others the same move took, and tells
+/// where; `begins` says whether it may be the first of its move.
+fn gather_move(moves: &mut Vec<Move>, (turn, by): Step, path: &str, begins: bool) -> Option<usize> {
     let near = |one: &[f64], other: &[f64], tolerance: f64| {
         (one.iter().zip(other)).all(|(one, other)| (one - other).abs() <= tolerance)
     };
-    let known = moves.iter_mut().rev().take(64).find(|known| {
+    let mut known = moves.iter_mut().enumerate().rev().take(64);
+    let known = known.find(|(_, known)| {
         near(&known.turn, &turn, SAME_MOVE_TURN) && near(&known.by, &by, SAME_MOVE_STUDS)
     });
     let paths = vec![path.to_string()];
     match known {
-        Some(known) => known.paths.extend(paths),
-        None if alone => moves.push(Move { turn, by, paths }),
-        None => return false,
+        Some((at, known)) => {
+            known.paths.extend(paths);
+            Some(at)
+        }
+        None if begins => {
+            moves.push(Move { turn, by, paths });
+            Some(moves.len() - 1)
+        }
+        None => None,
     }
-    true
 }
 
 /// `Workspace.Map.Tree and 33 more moved by 10,0,5`: of what moved together
@@ -495,13 +501,9 @@ impl Parts {
         self.instances.push(line);
     }
 
-    fn both(&mut self, entry: &Value) {
+    /// `moved` says that its new place is told with the others of its move.
+    fn both(&mut self, entry: &Value, moved: bool) {
         let (path, class) = at(entry, "after").unwrap_or_default();
-        let one = move_of(entry);
-        let moved = one.is_some_and(|one| gather_move(&mut self.moves, one, &path));
-        if moved && one.is_some_and(|(_, alone)| alone) {
-            return;
-        }
         let (was, was_class) = at(entry, "before").unwrap_or_default();
         let mut words = Vec::new();
         let mut told = Told::Changed;
@@ -592,6 +594,10 @@ fn changed_words(before: &str, after: &str) -> Vec<(String, String)> {
     };
     let (before, after) = (words(before), words(after));
     let changes = similar::capture_diff_slices(similar::Algorithm::Myers, &before, &after);
+    let is_name = |at: usize| {
+        let word = before.get(at);
+        word.is_some_and(|word| word.contains(char::is_alphanumeric))
+    };
     let mut found = Vec::<(std::ops::Range<usize>, std::ops::Range<usize>)>::new();
     for change in changes {
         let (mut old, mut new) = (change.old_range(), change.new_range());
@@ -599,7 +605,12 @@ fn changed_words(before: &str, after: &str) -> Vec<(String, String)> {
             continue;
         }
         if old.is_empty() || new.is_empty() {
-            (old.end, new.end) = (old.end + 1, new.end + 1);
+            // It is told with the name beside it.
+            if !is_name(old.end) && old.start > 0 && is_name(old.start - 1) {
+                (old.start, new.start) = (old.start - 1, new.start - 1);
+            } else {
+                (old.end, new.end) = (old.end + 1, new.end + 1);
+            }
         }
         match found.last_mut() {
             // One word between two changes belongs to both.
@@ -734,13 +745,32 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
     let entries = result["differences"].as_array().into_iter().flatten();
     let (moved, others): (Vec<_>, Vec<_>) =
         entries.partition(|entry| move_of(entry).is_some_and(|(_, alone)| alone));
-    for entry in moved.into_iter().chain(others) {
+    let step_of = |entry: &Value| Some((move_of(entry)?.0, at(entry, "after")?.0));
+    for (step, path) in moved.into_iter().filter_map(step_of) {
+        gather_move(&mut parts.moves, step, &path, true);
+    }
+    // Those that changed in more than their place join such a move, or make one
+    // where they are several.
+    let mut joint = Vec::new();
+    let mut joined = Vec::with_capacity(others.len());
+    for entry in &others {
+        joined.push(step_of(entry).map(|(step, path)| {
+            match gather_move(&mut parts.moves, step, &path, false) {
+                Some(_) => None,
+                None => gather_move(&mut joint, step, &path, true),
+            }
+        }));
+    }
+    let are_several = |one: &Move| one.paths.len() >= FOLDED;
+    for (entry, joined) in others.into_iter().zip(joined) {
+        let moved = joined.is_some_and(|new| new.is_none_or(|at| are_several(&joint[at])));
         match entry["kind"].as_str() {
             Some("added") => parts.one_sided(entry, "after", after),
             Some("removed") => parts.one_sided(entry, "before", before),
-            _ => parts.both(entry),
+            _ => parts.both(entry, moved),
         }
     }
+    parts.moves.extend(joint.into_iter().filter(are_several));
     let mut text = format!("- {before}  + {after}\n");
     if limit.is_some() {
         take_repeated(&mut parts.scripts, &mut text);

@@ -1,0 +1,273 @@
+//! Pairs what one place holds under another name or parent than the other. A
+//! place file and the files of a project name an instance by its place alone.
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+use super::*;
+
+/// How many pairs of instances that differ are weighed against each other.
+const MOST_WEIGHED: usize = 2_500;
+/// How many instances that hold the same are looked at for one.
+const MOST_ALIKE: usize = 50;
+
+struct Side<'a> {
+    document: &'a SettingsBytecode,
+    children: Vec<Vec<usize>>,
+    /// The rows the other place lacks and that have no pair yet.
+    alone: Vec<bool>,
+    /// What each of those holds, without its name.
+    own: Vec<u64>,
+    /// The same with everything under it.
+    whole: Vec<u64>,
+}
+
+impl<'a> Side<'a> {
+    fn of(document: &'a SettingsBytecode, other: &SettingsBytecode) -> Self {
+        let other = (other.instances.iter())
+            .map(|instance| instance.settings_id.as_str())
+            .collect::<AHashSet<_>>();
+        let alone = |instance: &SettingsBytecodeInstance| {
+            instance.parent_index.is_some() && !other.contains(instance.settings_id.as_str())
+        };
+        let alone = document.instances.iter().map(alone).collect::<Vec<_>>();
+        let own = (document.instances.par_iter().zip(&alone))
+            .map(|(instance, alone)| if *alone { held(instance) } else { 0 })
+            .collect::<Vec<_>>();
+        Self {
+            document,
+            children: settings_children_by_parent(document),
+            alone,
+            whole: own.clone(),
+            own,
+        }
+    }
+
+    fn add_what_is_inside(&mut self) {
+        for row in (0..self.alone.len()).rev().filter(|row| self.alone[*row]) {
+            let mut inside = (self.children[row].iter())
+                .filter(|child| self.alone[**child])
+                .map(|child| (&self.document.instances[*child].name, self.whole[*child]))
+                .collect::<Vec<_>>();
+            if inside.is_empty() {
+                continue;
+            }
+            inside.sort_unstable();
+            let mut hash = DefaultHasher::new();
+            (self.own[row], inside).hash(&mut hash);
+            self.whole[row] = hash.finish();
+        }
+    }
+
+    fn instance(&self, row: usize) -> &'a SettingsBytecodeInstance {
+        &self.document.instances[row]
+    }
+
+    /// The rows without a pair whose parent has one, but for scripts, which
+    /// `pair_moved_scripts` weighs by their texts.
+    fn roots(&self) -> Vec<usize> {
+        let parent = |row: usize| self.instance(row).parent_index;
+        (0..self.alone.len())
+            .filter(|row| self.alone[*row] && parent(*row).is_none_or(|at| !self.alone[at]))
+            .filter(|row| !is_lua_source_class(&self.instance(*row).class_name))
+            .collect()
+    }
+
+    /// What everything under a row holds, each with its name.
+    fn inside(&self, row: usize) -> AHashMap<(&'a str, u64), usize> {
+        let mut inside = AHashMap::new();
+        let mut open = self.children[row].clone();
+        while let Some(row) = open.pop() {
+            if self.alone[row] {
+                *(inside.entry((self.instance(row).name.as_str(), self.own[row]))).or_default() +=
+                    1;
+                open.extend(&self.children[row]);
+            }
+        }
+        inside
+    }
+}
+
+/// What an instance holds, but for its name and what it refers to.
+fn held(instance: &SettingsBytecodeInstance) -> u64 {
+    let mut hash = DefaultHasher::new();
+    instance.class_name.hash(&mut hash);
+    for fields in [&instance.properties, &instance.attributes] {
+        let mut fields = (fields.iter())
+            .filter(|(_, value)| !reconciliation_value_contains_reference(value))
+            .map(|(name, value)| (name, value.to_string()))
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        fields.hash(&mut hash);
+    }
+    hash.finish()
+}
+
+struct Moves<'a> {
+    sides: [Side<'a>; 2],
+    /// The row of the first each row of the second is.
+    pairs: Vec<Option<usize>>,
+}
+
+impl Moves<'_> {
+    fn id(&self, side: usize, row: usize) -> &str {
+        let [first, second] = &self.sides;
+        match self.pairs.get(row).copied().flatten() {
+            Some(at) if side == 1 => &first.instance(at).settings_id,
+            _ if side == 1 => &second.instance(row).settings_id,
+            _ => &first.instance(row).settings_id,
+        }
+    }
+
+    /// How many of its name and its parent an instance of the second kept, or
+    /// `None` where it is of another class or kept neither.
+    fn kept(&self, [one, other]: [usize; 2]) -> Option<usize> {
+        let (before, after) = (self.sides[0].instance(one), self.sides[1].instance(other));
+        let parent = |side: usize, at: Option<usize>| at.map(|at| self.id(side, at));
+        let named = before.name == after.name;
+        let beside = parent(0, before.parent_index) == parent(1, after.parent_index);
+        let kept = usize::from(named) + usize::from(beside);
+        (before.class_name == after.class_name && kept > 0).then_some(kept)
+    }
+
+    /// Pairs two rows and what stands at the same place under them, first what
+    /// holds the same there.
+    fn pair(&mut self, one: usize, other: usize) {
+        let mut open = vec![(one, other)];
+        while let Some((one, other)) = open.pop() {
+            self.pairs[other] = Some(one);
+            self.sides[0].alone[one] = false;
+            self.sides[1].alone[other] = false;
+            for same in [true, false] {
+                let key = |side: &Side, row: usize| {
+                    let whole = if same { side.whole[row] } else { 0 };
+                    let instance = side.instance(row);
+                    (whole, instance.name.clone(), instance.class_name.clone())
+                };
+                let [first, second] = &self.sides;
+                let mut under = AHashMap::<_, VecDeque<usize>>::new();
+                for row in first.children[one].iter().filter(|row| first.alone[**row]) {
+                    under.entry(key(first, *row)).or_default().push_back(*row);
+                }
+                let rows = second.children[other].iter().copied();
+                let found = rows.filter(|row| second.alone[*row]).filter_map(|row| {
+                    let one = under.get_mut(&key(second, row))?.pop_front()?;
+                    Some((one, row))
+                });
+                let found = found.collect::<Vec<_>>();
+                for (one, other) in &found {
+                    self.sides[0].alone[*one] = false;
+                    self.sides[1].alone[*other] = false;
+                }
+                open.extend(found);
+            }
+        }
+    }
+
+    /// Pairs what holds the same, from the top down.
+    fn pair_same(&mut self) {
+        let mut same = AHashMap::<u64, VecDeque<usize>>::new();
+        let first = &self.sides[0];
+        for row in (0..first.alone.len()).filter(|row| first.alone[*row]) {
+            same.entry(first.whole[row]).or_default().push_back(row);
+        }
+        for other in 0..self.pairs.len() {
+            if !self.sides[1].alone[other] {
+                continue;
+            }
+            let Some(rows) = same.get_mut(&self.sides[1].whole[other]) else {
+                continue;
+            };
+            while (rows.front()).is_some_and(|row| !self.sides[0].alone[*row]) {
+                rows.pop_front();
+            }
+            let best = (rows.iter().take(MOST_ALIKE))
+                .filter(|row| self.sides[0].alone[**row])
+                .filter_map(|row| Some((self.kept([*row, other])?, std::cmp::Reverse(*row))))
+                .max();
+            if let Some((_, std::cmp::Reverse(one))) = best {
+                self.pair(one, other);
+            }
+        }
+    }
+
+    /// Pairs what holds mostly the same. False where nothing does.
+    fn pair_like(&mut self) -> bool {
+        let [gone, new] = self.sides.each_ref().map(Side::roots);
+        if gone.is_empty() || gone.len() * new.len() > MOST_WEIGHED {
+            return false;
+        }
+        let mut found = Vec::new();
+        for one in gone {
+            for other in new.iter().copied() {
+                if let Some(kept) = self.kept([one, other]) {
+                    let likeness = self.likeness(one, other);
+                    if likeness > 0.0 {
+                        found.push((likeness + kept as f32, one, other));
+                    }
+                }
+            }
+        }
+        found.sort_by(|one, other| other.0.total_cmp(&one.0));
+        let any = !found.is_empty();
+        for (_, one, other) in found {
+            if self.sides[0].alone[one] && self.sides[1].alone[other] {
+                self.pair(one, other);
+            }
+        }
+        any
+    }
+
+    /// The part of two instances and what is under them that is the same, or 0
+    /// where they are rather two.
+    fn likeness(&self, one: usize, other: usize) -> f32 {
+        let [first, second] = &self.sides;
+        let (before, after) = (first.instance(one), second.instance(other));
+        let fields = |instance: &SettingsBytecodeInstance| {
+            instance.properties.len() + instance.attributes.len()
+        };
+        let changed = changed_fields_of(
+            Some(&before.class_name),
+            &before.properties,
+            &after.properties,
+            false,
+        )
+        .len()
+            + changed_fields(&before.attributes, &after.attributes, false).len();
+        let most = fields(before).max(fields(after)).max(1);
+        let own = 1.0 - changed as f32 / most.max(changed) as f32;
+        let [inside, there] = [first.inside(one), second.inside(other)];
+        let count = |inside: &AHashMap<_, usize>| inside.values().sum::<usize>();
+        let most = count(&inside).max(count(&there));
+        if most == 0 {
+            return if own >= 0.75 { own } else { 0.0 };
+        }
+        let same = (inside.iter())
+            .map(|(key, count)| there.get(key).copied().unwrap_or(0).min(*count))
+            .sum::<usize>();
+        let part = (own + same as f32) / (1 + most) as f32;
+        if part >= 0.5 { part } else { 0.0 }
+    }
+}
+
+/// Gives each instance only `after` holds the identity of the one only
+/// `before` holds that it was: of its class, under the same name or parent,
+/// with the same values or most of them.
+pub(super) fn pair_moved(before: &SettingsBytecode, after: &mut SettingsBytecode) {
+    let mut sides = [Side::of(before, after), Side::of(after, before)];
+    if sides.iter().any(|side| !side.alone.contains(&true)) {
+        return;
+    }
+    sides.iter_mut().for_each(Side::add_what_is_inside);
+    let pairs = vec![None; after.instances.len()];
+    let mut moves = Moves { sides, pairs };
+    moves.pair_same();
+    // A pair opens what is under it.
+    for _ in 0..4 {
+        if !moves.pair_like() {
+            break;
+        }
+    }
+    let ids = (0..moves.pairs.len()).map(|row| moves.id(1, row).to_string());
+    let ids = ids.collect();
+    take_settings_ids(after, ids);
+}
