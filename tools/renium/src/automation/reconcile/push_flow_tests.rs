@@ -735,6 +735,42 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     Ok(())
 }
 
+/// `git clean` takes the record of the last sync while Renium runs on.
+#[test]
+fn a_push_of_unchanged_files_writes_a_lost_record_again() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let paths: Vec<PathBuf> = vec!["src".into(), "instances".into()];
+    remember_pushed(context, bridge, &paths, &fixture.desired)?;
+    let services = std::slice::from_ref(&fixture.service);
+    let mut args = fixture.push_args();
+    args.yes = true;
+    let push = || {
+        bridge.verified_full_pushes.lock_recover().insert(
+            "push-fixture".into(),
+            VerifiedFullPush {
+                connections: bridge.runtime_connection_signature("push-fixture"),
+                input: full_push_cache_input(&args, services)?,
+                project: fixture.desired.clone(),
+                paths: paths.clone(),
+                proof: json!({"test": true}),
+                expires: Instant::now() + Duration::from_secs(60),
+                sourcemap: None,
+                pulled: None,
+                left: LeftAlone::default(),
+                relay: None,
+            },
+        );
+        push_project_replacement(context, bridge, services, args.clone())
+    };
+    let hashes = synced_files(context, bridge)?.hashes;
+    fs::remove_dir_all(Path::new(&context.root).join(".renium"))?;
+    assert_eq!(push()?["unchanged"], true);
+    assert!(!hashes.is_empty());
+    assert_eq!(synced_files(context, bridge)?.hashes, hashes);
+    Ok(())
+}
+
 /// The store may hold more than Studio when a script goes out by itself: work
 /// of the files' own, and that script already, of a push that was refused.
 #[test]
