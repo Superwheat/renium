@@ -4551,7 +4551,8 @@ fn tool_install_action(tool: &str) -> String {
     match tool {
         "git" => "Install Git and restart the terminal".to_string(),
         "node" => "Install Node.js when TypeScript is used".to_string(),
-        "wally" | "lune" => format!("Install {tool} through Aftman or add it to PATH"),
+        "wally" => "Not needed: `rbx wally` downloads it".to_string(),
+        "lune" => "Install lune through Rokit or add it to PATH".to_string(),
         "rbxtsc" => "Install roblox-ts in the project when TypeScript is used".to_string(),
         _ => format!("Install {tool} or add it to PATH"),
     }
