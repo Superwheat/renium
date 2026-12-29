@@ -744,8 +744,24 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
 /// `git clean` takes the record of the last sync while Renium runs on.
 #[test]
 fn a_push_of_unchanged_files_writes_a_lost_record_again() -> Result<()> {
-    let fixture = Fixture::new()?;
+    let mut fixture = Fixture::new()?;
+    (fixture.context.game_id, fixture.context.place_id) = (None, None);
     let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let place = root.join("Place.rbxl");
+    fs::write(&place, "saved")?;
+    let identity = PairIdentity {
+        local_file: Some(canonical_string(&place)?),
+        ..PairIdentity::from_context(context, bridge)?
+    };
+    let pair = || {
+        write_record(
+            context,
+            &identity.pair_key(),
+            &day_sim::no_record(&identity),
+        )
+    };
+    pair()?;
     let paths: Vec<PathBuf> = vec!["src".into(), "instances".into()];
     remember_pushed(context, bridge, &paths, &fixture.desired)?;
     let services = std::slice::from_ref(&fixture.service);
@@ -770,10 +786,13 @@ fn a_push_of_unchanged_files_writes_a_lost_record_again() -> Result<()> {
         push_project_replacement(context, bridge, services, args.clone())
     };
     let hashes = synced_files(context, bridge)?.hashes;
-    fs::remove_dir_all(Path::new(&context.root).join(".renium"))?;
+    fs::remove_dir_all(root.join(".renium"))?;
+    pair()?;
     assert_eq!(push()?["unchanged"], true);
     assert!(!hashes.is_empty());
     assert_eq!(synced_files(context, bridge)?.hashes, hashes);
+    let held = SyncedFiles::read(place_state_path(root, &place)?)?;
+    assert_eq!(held.map(|held| held.hashes), Some(hashes));
     Ok(())
 }
 

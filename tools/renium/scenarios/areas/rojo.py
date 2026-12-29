@@ -96,7 +96,7 @@ def sourcemap_for_the_language_server(ctx: Context):
     ctx.rbx("sourcemap", "default.project.json", "-o", "sourcemap.json", "--include-non-scripts", cwd=folder, timeout=60)
     ctx.expect("demo/Workspace/Pad" in _names(json.loads((folder / "sourcemap.json").read_text(encoding="utf-8"))), "--include-non-scripts")
     whole = json.dumps(ctx.rbx("sourcemap", "default.project.json", "--absolute", cwd=folder, timeout=60).json)
-    ctx.expect_in(json.dumps(str((folder / "src/shared/Lib.luau").resolve()))[1:-1], whole, "--absolute")
+    ctx.expect_in((folder / "src/shared/Lib.luau").resolve().as_posix(), whole.replace("\\\\", "/"), "--absolute")
 
 
 def syncback_takes_a_place(ctx: Context):
