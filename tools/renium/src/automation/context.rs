@@ -41,9 +41,9 @@ fn fingerprint(project: &Path, experience: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(project.as_os_str().to_string_lossy().as_bytes());
     if project.is_file() {
-        let text =
-            fs::read(project).with_context(|| format!("Failed to read {}", project.display()))?;
-        hash.update(config::identity_of(text));
+        let identity = config::identity_of(project)
+            .with_context(|| format!("Failed to read {}", project.display()))?;
+        hash.update(identity);
     } else {
         hash.update(b"missing-project");
     }
@@ -1191,6 +1191,18 @@ mod tests {
         assert_eq!(first, of(night, "src"));
         assert_ne!(first, of(sun, "src"));
         assert_ne!(first, of(noon, "other"));
+
+        of(noon, "src");
+        let whole = fs::read(&file).unwrap();
+        fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+        let saved = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                fs::write(&file, &whole).unwrap();
+            });
+            fingerprint(&file, &root).unwrap()
+        });
+        assert_eq!(first, saved, "a file that is being saved");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -195,6 +195,10 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
         let text = text.split(". ").take(2).collect::<String>();
         text.replace(|letter: char| letter.is_ascii_digit(), "")
     };
+    let waits = |error: anyhow::Error| match config::load_project(Some(&loaded.path), None) {
+        Ok(_) => format!("Waiting for Studio: {error:#}"),
+        Err(error) => format!("The project cannot be read, it syncs again once it can: {error:#}"),
+    };
     let mut tell = |now: String| {
         if words(&now) != told {
             println!("{now}");
@@ -242,10 +246,10 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
                         rest = REST_AT_MOST.min(LOOK_AGAIN + rest * 2);
                         said(&status, own)
                     }
-                    Err(error) => format!("Waiting for Studio: {error:#}"),
+                    Err(error) => waits(error),
                 }
             }
-            Err(error) => format!("Waiting for Studio: {error:#}"),
+            Err(error) => waits(error),
         });
         thread::sleep(LOOK_AGAIN);
     }

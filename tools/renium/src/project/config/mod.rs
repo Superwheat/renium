@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
@@ -4517,9 +4517,37 @@ fn filter_matches(
 }
 
 fn read_jsonc(path: &Path) -> Result<Value> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    parse_jsonc_value(&text).with_context(|| format!("Invalid JSONC in {}", path.display()))
+    let (_, value) =
+        read_saved(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    value.with_context(|| format!("Invalid JSONC in {}", path.display()))
+}
+
+/// How long the save of a project file may take, which is empty or half there
+/// meanwhile, and which Windows may not let others read.
+const ONE_SAVE: Duration = Duration::from_millis(100);
+
+/// The text of the project file `path` and what it says, once a save that is
+/// under way has ended.
+pub(super) fn read_saved(path: &Path) -> std::io::Result<(Vec<u8>, Result<Value>)> {
+    let started = Instant::now();
+    loop {
+        let read = fs::read(path).map(|text| {
+            let value = std::str::from_utf8(&text).map_err(anyhow::Error::from);
+            let value = value.and_then(parse_jsonc_value);
+            (text, value)
+        });
+        let is_whole = matches!(&read, Ok((_, Ok(_))));
+        if is_whole || started.elapsed() > ONE_SAVE || !is_just_written(path) {
+            return read;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn is_just_written(path: &Path) -> bool {
+    let written = fs::metadata(path).and_then(|file| file.modified());
+    // The clock of a file can be ahead of ours.
+    written.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < ONE_SAVE) || at.elapsed().is_err())
 }
 
 fn rojo_project_value(value: Value) -> Result<Value> {
