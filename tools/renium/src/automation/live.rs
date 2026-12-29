@@ -1493,7 +1493,17 @@ impl Manager {
         // Files edited since the startup reconcile read them start out pending.
         let left = (&setup.key[..], &setup.unsynced_paths[..]);
         for path in unsynced_files(&self.coordinator, &context, left, (&project, &current))? {
-            baseline.remove(&path);
+            if is_store_path(&path) && !path.exists() {
+                let gone = FileStamp {
+                    directory: false,
+                    link: false,
+                    length: 0,
+                    hash: 0,
+                };
+                baseline.insert(path, gone);
+            } else {
+                baseline.remove(&path);
+            }
         }
         log_live_timing("startup baseline clone", phase);
         let control = Arc::new(Control::new(

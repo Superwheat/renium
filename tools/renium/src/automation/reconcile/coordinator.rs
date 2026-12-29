@@ -3,6 +3,7 @@ use super::*;
 use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
 use crate::settings::bytecode::blocks::instance_count;
+use crate::snapshot::export::is_store_path;
 
 /// A failed push can leave the pair record holding its conflicts; the next
 /// write names the ways out instead of stopping at the state.
@@ -2011,6 +2012,12 @@ impl Coordinator {
             return Ok(());
         }
         changes.editor.extend(placed_otherwise);
+        let left_out = super::lost_stores::stores_left_out(
+            &editor,
+            record.baseline.as_ref(),
+            (root, &setup.key),
+        )?;
+        let is_left_out = |path: &Path| left_out.is_some() && is_store_path(path);
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
         setup.note = changes.preferred.take();
         if record.baseline.is_none() && crate::automation::runtime::shares_with_rojo(context) {
@@ -2018,8 +2025,13 @@ impl Coordinator {
             setup.note = joined([setup.note.take(), gained]);
         }
         let compared = Some((&publish_paths[..], &changes));
+        let mut files = std::borrow::Cow::Borrowed(&merged);
+        if left_out.is_some() {
+            files.to_mut().entries.retain(|path, _| !is_left_out(path));
+        }
         let learned =
-            super::open_place::learn_studio(context, bridge, (&studio, &merged), compared)?;
+            super::open_place::learn_studio(context, bridge, (&studio, &files), compared)?;
+        drop(files);
 
         let mut sync_history = None;
         let phase = Instant::now();
@@ -2035,6 +2047,7 @@ impl Coordinator {
         )?;
         let named = places.name_in(&mut merged)?;
         changes.editor.extend(named.iter().cloned());
+        changes.editor.retain(|path| !is_left_out(path));
         let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
             super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
         };
@@ -2102,7 +2115,10 @@ impl Coordinator {
                     guard: Some(&studio_guard),
                     args,
                     expected_project: Some(&editor),
-                    kept_stores: changes.editor.clone(),
+                    kept_stores: (merged.entries.keys().filter(|path| is_left_out(path)))
+                        .chain(&changes.editor)
+                        .cloned()
+                        .collect(),
                     merged: None,
                 },
             )?;
@@ -2212,7 +2228,10 @@ impl Coordinator {
                     apply_snapshot_paths(&stage.project_root, &overlap, &merged)?;
                     publish_studio_paths(context, stage, &changes.editor, &editor)?;
                 }
-                let synchronized = changes.studio.union(&changes.editor).cloned().collect();
+                let synchronized = (changes.studio.union(&changes.editor))
+                    .filter(|path| !is_left_out(path))
+                    .cloned()
+                    .collect();
                 if record.baseline.is_none() {
                     // A pairing that had no baseline takes the merged project
                     // with Studio as it stands, so the pending values stay
@@ -2260,6 +2279,10 @@ impl Coordinator {
 
         let phase = Instant::now();
         overlay_snapshot_paths(&mut merged, &readback, &changes.editor);
+        if let Some(stores) = left_out {
+            merged.entries.retain(|path, _| !is_store_path(path));
+            merged.entries.extend(stores.entries);
+        }
         let (baseline, edited) = synchronized_baseline(context, &publish_paths, &merged)?;
         setup.unsynced_paths = edited.0;
         if let Some(mut history) = sync_history {
