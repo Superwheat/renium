@@ -11,25 +11,38 @@ const JOBS: &[(&str, &str)] = &[
     ("init", "setup up project"),
     ("save", "unsaved persist"),
     ("sx", "close quit exit x"),
-    ("play -x", "stop end x game running test"),
+    ("play -x", "stop end x running"),
     ("play -s", "start game"),
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
     ("play --seed", "seed"),
-    ("play --saves", "datastore datastores"),
-    ("play --device", "phone tablet mobile device run start test"),
+    ("play --saves", "datastore datastores reset fresh"),
+    ("play --device", "phone tablet mobile device run start"),
+    ("test --device", "phone tablet mobile device run"),
     ("test --rejoin", "rejoin"),
     ("cs", "players"),
     ("status", "connect connection disconnect"),
+    (
+        "turn",
+        "turns queue line reserve lock claim share sharing agents busy",
+    ),
     ("so", "open launch published"),
     ("ro", "restart"),
-    ("rs", "record recording video clip"),
-    ("rf", "sound sounds loudness listen hear"),
+    ("rs", "record recording recordings video film clip"),
+    (
+        "rs --when",
+        "start begin begins event fires happens when recording",
+    ),
+    (
+        "rf",
+        "sound sounds loudness listen hear films videos recordings frames compare",
+    ),
     ("audio", "mute unmute silence"),
     ("access", "protected"),
     ("ui", "screen visible"),
     ("sc --size", "thumbnail icon"),
-    ("f", "query locate lookup"),
+    ("f", "query locate lookup class count list"),
+    ("f --count-by", "count many each"),
     ("sg", "search grep rg find text string word function"),
     (
         "sg --requires",
@@ -66,7 +79,18 @@ const JOBS: &[(&str, &str)] = &[
     ("sc --preview", "preview"),
     ("sc --play", "animate animation walk cycle pose motion"),
     ("sc --like", "design mockup compare"),
-    ("l", "run ex exec eval e"),
+    (
+        "sc --same-as",
+        "same identical unchanged before compare pictures screenshots",
+    ),
+    ("sc --levels", "levels graphics quality several"),
+    ("l", "run ex exec eval e code luau chunk"),
+    ("l -a", "argument arguments pass"),
+    ("l -o", "result answer output write long cut truncated"),
+    (
+        "lc --detach",
+        "detach background long keep listener listeners connection connections loop minutes",
+    ),
     ("lon", "sync live conflict"),
     ("ps", "push sync conflict"),
     ("pl", "pull sync conflict"),
@@ -90,6 +114,7 @@ const JOBS: &[(&str, &str)] = &[
     ("ba --batch", "figma animate animation walk cycle keyframe"),
     ("cp", "duplicate copy"),
     ("mv", "reparent"),
+    ("se --to", "move function another module"),
     ("rn", "rename"),
     ("cmp", "diff compare changed difference two"),
     (
@@ -102,10 +127,47 @@ const JOBS: &[(&str, &str)] = &[
     ),
     ("go", "walk jump point move character"),
     ("do", "check kept again"),
+    ("do --keep", "keep"),
+    (
+        "test --offline",
+        "offline unit spec specs pure module without luau files",
+    ),
+    (
+        "play -w",
+        "another agent take turn turns busy done finished",
+    ),
     ("dev", "phone tablet mobile device switch"),
     (
         "perf",
-        "profile memory leak lag laggy slow frame rate fps traffic bandwidth",
+        "profile lag laggy slow frame rate fps limits spike spikes stutter",
+    ),
+    (
+        "perf scene",
+        "cost costs expensive heavy fps gpu every each thing model effect light lights shadow shadows \
+         drawing triangles tanks",
+    ),
+    (
+        "perf --variant",
+        "cost costs fps every each thing benchmark switch off variant variants faster measure",
+    ),
+    (
+        "perf assets",
+        "memory asset assets texture textures mesh meshes sound sounds animations loaded most",
+    ),
+    (
+        "perf network",
+        "traffic bandwidth remote remotes busiest replication",
+    ),
+    ("perf --repeat", "memory leak leaks grow grows growing"),
+    ("perf heap", "memory leak leaks holds held luau"),
+    (
+        "perf analyze",
+        "microprofiler scope profiler single recording capture",
+    ),
+    ("perf compare", "compare builds recordings captures"),
+    (
+        "perf --since",
+        "explosion explodes effect event after drops",
     ),
     (
         "net",
@@ -114,7 +176,7 @@ const JOBS: &[(&str, &str)] = &[
     ("publish", "publish deploy release"),
     ("as", "toolbox marketplace"),
     ("ai", "insert free model"),
-    ("gm", "generate"),
+    ("gm", "generate ai model text"),
     ("collab", "share friend teammate together work"),
     ("upd", "upgrade"),
     ("upd auto", "automatic updates"),
@@ -266,20 +328,49 @@ pub(crate) fn kind_of_work(text: &str) -> Option<&'static str> {
 
 /// Words that say nothing about the job.
 const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
-    is as it by that this what which where who why when one take make get show go use studio place game \
-    file files code script scripts source instance instances part parts object objects change \
-    changes changing image images";
+    is as it by that this what which where who why when one take make get show see go use";
+
+/// Words for what nearly every job is done to.
+const THINGS: &str = "studio place game file files code script scripts source instance instances part parts \
+    object objects change changes changing image images";
+
+/// What commands do to `THINGS`. How a game does the same is another question,
+/// so it takes the word for an instance or a script as well.
+const DONE: &str = "create write edit find list count run search rename delete remove duplicate";
 
 /// Words for a job that Roblox's documentation has pages on as well.
 const SHARED: &str = "automatic updates start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
     pass product move character new create import export players color text point animation cycle motion \
-    sound gamepad controller screen thumbnail icon";
+    sound gamepad controller screen thumbnail icon every each thing model effect light lights shadow \
+    asset texture mesh sounds animations loaded most remote remotes event after fires begin begins \
+    happens count list class many several long keep connection connections loop minutes module without \
+    another turn turns before same result answer write pass off switch luau scope single drawing";
 
 /// The most commands a misspelled name or a job is answered with.
 const SHOWN: usize = 4;
 
-fn words(text: &str) -> impl Iterator<Item = &str> {
+/// Whether a word says nothing about the job.
+pub(super) fn is_plain(word: &str) -> bool {
+    words(PLAIN).any(|plain| plain == word)
+}
+
+/// Whether a word names what nearly every job is done to.
+pub(super) fn is_thing(word: &str) -> bool {
+    words(THINGS).any(|thing| thing == word)
+}
+
+/// Whether a text has the name of an API in it, such as `Humanoid.MoveTo`.
+pub(crate) fn names_an_api(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        let inner = word.trim_matches(|letter: char| !letter.is_ascii_alphanumeric());
+        let mut pairs = inner.as_bytes().windows(2);
+        inner.contains(['.', ':'])
+            || pairs.any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+    })
+}
+
+pub(super) fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|letter: char| !letter.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
 }
@@ -288,6 +379,8 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 fn stem(word: &str) -> &str {
     let mut endings = ["ing", "ed", "es", "s", "e"].iter();
     let stem = endings.find_map(|end| word.strip_suffix(end).filter(|stem| stem.len() > 2));
+    // The service is not one light.
+    let stem = stem.filter(|_| !word.eq_ignore_ascii_case("lighting"));
     stem.unwrap_or(word)
 }
 
@@ -300,19 +393,13 @@ fn holds(text: &str, word: &str) -> bool {
 /// pages on as well, does not, unless a short command's own name stands beside
 /// it. A name of an API is no job.
 pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
-    let api = |word: &str| {
-        let inner = word.trim_matches(|letter: char| !letter.is_ascii_alphanumeric());
-        let mut pairs = inner.as_bytes().windows(2);
-        inner.contains(['.', ':'])
-            || pairs.any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
-    };
-    if text.split_whitespace().any(api) {
+    if names_an_api(text) {
         return (Vec::new(), false);
     }
     let text = text.to_ascii_lowercase();
     let all = words(&text).collect::<Vec<_>>();
-    let plain = words(PLAIN).collect::<Vec<_>>();
-    let job = all.iter().copied().filter(|word| !plain.contains(word));
+    let job = all.iter().copied();
+    let job = job.filter(|word| !is_plain(word) && !is_thing(word));
     let mut job = job.collect::<Vec<_>>();
     if job.is_empty() && all.len() == 1 {
         job.clone_from(&all);
@@ -362,6 +449,8 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
             .iter()
             .any(|word| holds(asks, word) && !holds(SHARED, word));
     }
+    let any = |list: &str| words(list).any(|word| all.contains(&word));
+    ours |= any("instance instances") || any("script scripts code luau") && any(DONE);
     let whole = best.0 == job.len();
     let mostly = (ours || named) && best.0 * 2 >= job.len();
     if !(whole || mostly) {
@@ -408,11 +497,29 @@ fn near(parent: &Command, top: bool, name: &str) -> Vec<String> {
     lines
 }
 
+/// What the examples of a command say beside `rbx perf scene`, an action
+/// that is no command of its own.
+fn example_of(parent: &Command, line: &str) -> Option<String> {
+    let command = parent.find_subcommand(line.split(' ').next()?)?;
+    let examples = command.get_after_help()?.to_string();
+    let shown = format!("rbx {line}");
+    let mut lines = examples.lines().map(str::trim);
+    let line = lines.find(|example| {
+        let rest = example.strip_prefix(&shown);
+        rest.is_some_and(|rest| rest.starts_with(' ') && rest.trim().contains("  "))
+    })?;
+    line.rsplit_once("  ")
+        .map(|(_, text)| text.trim().to_owned())
+}
+
 /// What a command line does, as its help says: the start of the option's where
 /// it has one.
 pub(crate) fn about(parent: &Command, line: &str) -> String {
     if let Some((_, about, _)) = ONLINE.iter().find(|(online, ..)| *online == line) {
         return (*about).to_string();
+    }
+    if line == "--version" {
+        return "The version of rbx".to_owned();
     }
     let (command, option) = match line.strip_prefix('-') {
         Some(option) => (Some(parent), Some(option)),
@@ -430,6 +537,11 @@ pub(crate) fn about(parent: &Command, line: &str) -> String {
             None => arg.get_short() == option.chars().next(),
         })
     });
+    if command.is_none()
+        && let Some(text) = example_of(parent, line)
+    {
+        return text;
+    }
     let Some(option) = option else {
         let text = command.and_then(Command::get_about);
         return text.map(ToString::to_string).unwrap_or_default();

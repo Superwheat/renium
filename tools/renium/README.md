@@ -260,7 +260,7 @@ rbx dev set "iPhone 16 Pro" "iPad 10th Generation" --shot ui.png   # in Edit or 
 ```
 
 - A capture gets a file in your project only when you name one (`sc menu.png`, `--shot menu.png`, `rs -o jump.mp4`). Without a name it goes to Renium's own data folder, the answer says where, and Renium removes it after a week or once newer captures pass 1 GB. Review images follow the same rule.
-- `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--look-at PATH` from a free side, also of stored models and effects (`--from`, `--fov`, `--no-ui`, `--lit`), `--frames-ms 0,100,250` for the moments after an effect plays or `--run LUAU` starts, `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
+- `sc` captures Edit (`--studio`) or a play client (`-p 1`), supporting `--look-at PATH` from a free side or with `--around` from all sides, also of stored models and effects (`--from`, `--fov`, `--no-ui`, `--lit`), `--frames-ms 0,100,250` for the moments after an effect plays or `--run LUAU` starts, `--crop`, `--annotate`, `--wait-assets`, and Edit-only `--preview` clones.
 - `rs` records up to 60 FPS H.264 MP4 (`--fps 1..60`, `--max-seconds 1..300`). On Windows it also captures synced AAC game audio even while `rbx audio mute` or `rbx audio auto` keeps your speakers silent (`--no-audio` for video only). `re` finalizes the clip and renders a review contact sheet or selected frames (`--at-ms`, `--frames`, `--page`, `--frame`, `--no-review`); `rf` reviews any saved MP4 offline.
 - `re` also lists the sounds that played (when, how loud at the player's ear, how far away) and, with an audio track, the loudness over time; `soundsWrong` names clicks, sounds that never loaded, play twice or are cut off. `rf SoundService`, `rf SCRIPT.luau`, `rf ID` and `rf FILE.ogg` tell what sounds are like without Studio.
 
@@ -274,13 +274,14 @@ rbx perf --player 1 --seconds 5   # what limits the frame, slowest frames, scope
 rbx perf --player 1 --seconds 20 --a 'LUAU' --b 'LUAU'   # is B faster than A
 rbx perf scene --player 1         # what of the view costs drawing (assets, network)
 rbx perf heap --server
-rbx perf analyze FILE.gprx --frame 84 --scope '*Script*'
+rbx perf analyze FILE.gprx --worst game   # the worst frames by the game's own work (--scope, --each frame, --during 2..4.5)
+rbx perf means updatePerform      # what a scope of the engine does
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
 - `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `assets` and `network` name what costs drawing, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline.
+- `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `assets` and `network` name what costs drawing, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline: its worst frames with their contents, a scope frame by frame, or one moment beside the rest.
 
 ## Packages, publishing, Open Cloud, and Git
 

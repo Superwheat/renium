@@ -159,6 +159,43 @@ pub(super) fn is_own(edit_runtime_id: &str, server: &str) -> bool {
     })
 }
 
+/// A Play that runs.
+pub(crate) struct Playing {
+    pub(crate) told: String,
+    /// The name of the turn it was started in.
+    pub(crate) turn: String,
+}
+
+impl Playing {
+    /// Whether the turn it was started in is over, when nobody has one now.
+    pub(crate) fn is_left(&self) -> bool {
+        !self.turn.is_empty() && !self.turn.starts_with('#')
+    }
+}
+
+pub(crate) fn playing(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<Playing> {
+    let runs = |target| bridge.play_runtimes(target, Some(edit_runtime_id));
+    let servers = runs(BridgeTarget::Server);
+    if servers.is_empty() && runs(BridgeTarget::Client).is_empty() {
+        return None;
+    }
+    let sessions = SESSIONS.lock_recover();
+    let own = sessions.get(edit_runtime_id).filter(|session| {
+        let mut servers = servers.iter();
+        servers.any(|server| session.servers.contains(&server.id))
+    });
+    Some(match own {
+        Some(session) => Playing {
+            told: format!("The Play started {}", session.began.told()),
+            turn: session.began.by.turn.clone(),
+        },
+        None => Playing {
+            told: "A Play that is starting or was started in Studio".to_string(),
+            turn: String::new(),
+        },
+    })
+}
+
 /// While it lives, a session that is gone was ended by this command: Studio
 /// takes seconds to answer a stop, and others miss their test at once.
 pub(super) struct Stopping(String);
@@ -466,6 +503,7 @@ mod tests {
             process,
             command: command.to_string(),
             hears: true,
+            ..Caller::default()
         });
         let result = act();
         done();

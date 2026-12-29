@@ -522,6 +522,19 @@ pub(crate) struct FolderScript {
     pub(crate) run_context: Option<String>,
 }
 
+impl FolderScript {
+    /// The place of its instance in the folder.
+    pub(crate) fn instance(&self) -> PathBuf {
+        match &self.leaf_name {
+            Some(name) => self.place.with_file_name(name),
+            None => self
+                .place
+                .parent()
+                .map_or_else(PathBuf::new, Path::to_path_buf),
+        }
+    }
+}
+
 /// What `folder` holds as the instance `name` of `service`.
 pub(crate) fn read_folder(
     project_root: &Path,

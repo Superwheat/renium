@@ -52,6 +52,7 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, EditGateGuard, RequestEditRuntime,
     RuntimeGateGuard, bind_request_edit_runtime, ended_text, request_edit_runtime,
 };
+use crate::studio::line::{self, Starts};
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use crate::system::listing::ListedOnce;
@@ -3676,6 +3677,9 @@ fn automation_dispatch_managed(
         if let Some(summary) = live_sync_summary(&state.live_sync().status(context.id)) {
             result["liveSync"] = summary;
         }
+        if let Some(turn) = in_its_studio(context, bridge, line::told) {
+            result["turn"] = json!(turn);
+        }
         return Ok(result);
     }
     if operation == op::PLACE_PUBLISH
@@ -4334,16 +4338,18 @@ fn handle_managed_live_status_command(
 /// Claims Live Sync of the Edit window's Team Create place for this session,
 /// without a word where the place is not in Team Create, and has Studio track
 /// its changes from now on: Studio's status, and all it said to the claim. A
-/// place that a collaborator's Renium holds is left as it is.
+/// place that a collaborator's Renium holds is left as it is. A session that
+/// `runs` still has to pull what Studio changed before.
 fn begin_live_tracking(
     context: &automation::BoundContext,
     parameters: &Value,
+    runs: bool,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<(Value, Value), automation::Failure> {
     let phase = Instant::now();
     let mut parameters = parameters.clone();
-    parameters["reset"] = json!(true);
+    parameters["reset"] = json!(!runs);
     parameters["replaceServices"] = json!(true);
     parameters["sharesWithRojo"] = json!(shares_with_rojo(context));
     let mut plugin = {
@@ -4356,7 +4362,11 @@ fn begin_live_tracking(
             bridge_wait_seconds,
             false,
         )
-        .inspect_err(|_| release_live_sync_claim(context, bridge))?
+        .inspect_err(|_| {
+            if !runs {
+                release_live_sync_claim(context, bridge);
+            }
+        })?
     };
     automation::live::log_live_timing("startup Studio tracking", phase);
     let begun = plugin["begun"].take();
@@ -4378,10 +4388,14 @@ fn start_managed_live_operation(
     options: &LiveOperationOptions,
 ) -> std::result::Result<(Value, Value, Instant), automation::Failure> {
     state.live_sync().clear_restore_failure(context);
+    let runs = || state.live_sync().runs(context);
     let (initial_plugin, begun) =
-        begin_live_tracking(context, parameters, bridge, bridge_wait_seconds)?;
+        begin_live_tracking(context, parameters, runs(), bridge, bridge_wait_seconds)?;
     let older = automation::live::older_sessions(&begun["liveSyncLock"]);
     let cleanup_failed_start = |mut failure: automation::Failure| {
+        if runs() {
+            return failure;
+        }
         let cleanup = {
             let _gate = acquire_context_gate(bridge, context, op::LIVE_STOP);
             automation_dispatch_with_retry(
@@ -4834,7 +4848,8 @@ fn automation_live_operation_result(
         let begun = if plugin["tracking"] == true {
             claim_live_sync(context, bridge)
         } else {
-            begin_live_tracking(context, parameters, bridge, bridge_wait_seconds).map(
+            let runs = state.live_sync().runs(context);
+            begin_live_tracking(context, parameters, runs, bridge, bridge_wait_seconds).map(
                 |(started, begun)| {
                     plugin = started;
                     begun
@@ -5640,7 +5655,11 @@ fn automation_execute_request(
         |operation| operation.name.to_string(),
     );
     let elapsed = started.elapsed().as_millis();
-    let level = if request.op == op::BIND { 4 } else { 3 };
+    let level = if matches!(request.op, op::BIND | op::TURN) {
+        4
+    } else {
+        3
+    };
     if let Some(profile) = crate::app::profile::report(&name, started) {
         log_global(4, format_args!("{}", profile.trim_end()));
     }
@@ -5891,6 +5910,10 @@ fn automation_execute_request_inner(
                     bridge,
                     bridge_wait_seconds,
                 );
+            }
+            if operation.id == op::TURN {
+                let context = bound_context::resolve(state, bridge, context_id)?;
+                return in_its_studio(&context, bridge, |studio| line::serve(studio, &request.p));
             }
             let disconnected_open = operation.id == op::STUDIO_OPEN
                 || studio_pid_request(request, state)
@@ -6267,7 +6290,7 @@ fn automation_response(
         // Such a push need not wait behind what Live Sync sends now.
         if request.op == op::REVIEW_APPLY
             && let Some(id) = request.p["reviewId"].as_str()
-            && let Some(push) = state.reviewed_push(id)
+            && let Some((op::PUSH, push)) = state.reviewed(id)
             && let Some(context) = request.cx.and_then(|id| state.context(id))
             && let Some(result) = left_to_live_sync(&context, &push, state, bridge)
         {
@@ -6417,6 +6440,61 @@ fn play_window(
     })
 }
 
+/// Does `act` with the Studio that a request of this context works in.
+fn in_its_studio<T>(
+    context: &automation::BoundContext,
+    bridge: &BridgeServer,
+    act: impl FnOnce(&line::Studio) -> T,
+) -> T {
+    let window = context.runtime_id.as_deref();
+    act(&line::Studio {
+        root: &context.root,
+        window,
+        is_open: &|window| bridge.is_connected(window),
+        playing: &|| sessions::playing(bridge, window?),
+    })
+}
+
+/// Lets a request that works in Studio in when it is its agent's turn there.
+fn enter_studio(
+    request: &automation::Request,
+    context: &automation::BoundContext,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    lease: Option<&BridgeRequestLease>,
+) -> std::result::Result<Option<line::Inside>, automation::Failure> {
+    let reviewed = (request.op == op::REVIEW_APPLY)
+        .then(|| state.reviewed(request.p["reviewId"].as_str()?))
+        .flatten();
+    let (operation, parameters) = match &reviewed {
+        Some((operation, parameters)) => (*operation, parameters),
+        None => (request.op, &request.p),
+    };
+    if operation != op::STUDIO_OPEN && !automation_requires_runtime(operation, parameters) {
+        return Ok(None);
+    }
+    let starts = match operation {
+        op::PLAY_START
+            if parameters["probe"] != true
+                && parameters["leave"] != true
+                && parameters["addPlayers"].is_null() =>
+        {
+            Starts::Play
+        }
+        op::PLAY_STOP if parameters["restart"] == true => Starts::PlayAgain,
+        _ => Starts::Nothing,
+    };
+    let seconds = parameters["bridgeWaitSeconds"]
+        .as_f64()
+        .unwrap_or(DEFAULT_WAIT_SECONDS)
+        .clamp(20.0, automation::client::MAX_BRIDGE_WAIT_SECONDS);
+    let command = || crate::cli::command_of(operation_name(operation));
+    let limit = Duration::from_secs_f64(seconds);
+    in_its_studio(context, bridge, |studio| {
+        line::enter(studio, &command, starts, limit, lease).map(Some)
+    })
+}
+
 /// A request that waited longer for its turn had another command before it.
 const BEHIND_ANOTHER: Duration = Duration::from_millis(20);
 
@@ -6453,6 +6531,25 @@ fn execute_gated(
     }
     let cancelled = |error: anyhow::Error| {
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
+    };
+    let context = request.cx.and_then(|id| state.context(id));
+    let _inside = match context.filter(|_| gate.is_some()) {
+        Some(context) => {
+            match enter_studio(
+                request,
+                &context,
+                state,
+                bridge,
+                request_lease.map(Arc::as_ref),
+            ) {
+                // Live Sync sends these files whosever turn it is.
+                Err(busy) if request.op == op::PUSH => {
+                    return left_to_live_sync(&context, &request.p, state, bridge).ok_or(busy);
+                }
+                inside => inside?,
+            }
+        }
+        None => None,
     };
     let finds_files =
         matches!(gate, Some(None)) && matches!(request.op, op::LUAU | op::WAIT | op::SHOT);
@@ -8134,6 +8231,55 @@ mod tests {
     }
 
     #[test]
+    fn a_start_under_a_running_live_sync_keeps_what_studio_changed() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info};
+        use tungstenite::{Message, WebSocket, protocol::Role};
+        let name = "a_start_under_a_running_live_sync_keeps_what_studio_changed";
+        if !runs_in_its_own_process(name) {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let peer = connect(&studios.bridge, 0, edit_info("live", 21));
+        let (asked, resets) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut peer = WebSocket::from_raw_socket(peer, Role::Client, None);
+            while let Ok(message) = peer.read() {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request["method"] == "getStudioChangeState" {
+                    let _ = asked.send(request["params"]["reset"] == true);
+                }
+                let answer = json!({ "id": request["id"], "ok": true, "result": { "ok": true } });
+                if peer.send(Message::Text(answer.to_string().into())).is_err() {
+                    break;
+                }
+            }
+        });
+        let context = (studios.state)
+            .attach_context_runtime(studios.a, "live".into(), None)
+            .unwrap();
+        let live = studios.state.live_sync();
+        for runs in [false, true] {
+            if runs {
+                live.fixture_writing(context.id, Path::new(&context.root), Some("live"));
+            }
+            assert_eq!(live.runs(&context), runs);
+            let begun = begin_live_tracking(
+                &context,
+                &json!({}),
+                live.runs(&context),
+                &studios.bridge,
+                1.,
+            );
+            assert!(begun.is_ok(), "{}", begun.unwrap_err().0.m);
+            assert_eq!(resets.try_iter().collect::<Vec<_>>(), [!runs]);
+        }
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
     fn a_push_after_its_studio_closed_names_the_way_on() {
         use crate::automation::authorization::signed_fixture_request;
         if !runs_in_its_own_process("a_push_after_its_studio_closed_names_the_way_on") {
@@ -8421,7 +8567,7 @@ mod tests {
         let context = studios.state.context(studios.a).unwrap();
         let approved = |push: Value| approved_by_live_sync(&context, &push, &studios.state);
         assert!(approved(json!({})).is_none());
-        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        (studios.state.live_sync()).fixture_writing(studios.a, &studios.root, None);
         assert_eq!(approved(json!({ "yes": false })).unwrap()["yes"], true);
         assert!(approved(json!({ "replaceStudio": true })).is_none());
         let gate = acquire_context_gate(&studios.bridge, &context, op::PUSH);
@@ -8438,7 +8584,7 @@ mod tests {
                 0.1,
                 None,
             );
-            let _ = done.send((response, worker.state.reviewed_push(&review)));
+            let _ = done.send((response, worker.state.reviewed(&review)));
         });
         let (response, kept) = answer
             .recv_timeout(Duration::from_secs(5))
@@ -8450,6 +8596,52 @@ mod tests {
             (&json!(true), &json!(false))
         );
         assert!(kept.is_none(), "a review counts once");
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_request_stays_out_of_studio_in_the_turn_of_another_agent() {
+        if !runs_in_its_own_process("a_request_stays_out_of_studio_in_the_turn_of_another_agent") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        let context = studios.state.context(studios.a).unwrap();
+        let other = studios.state.context(studios.b).unwrap();
+        let ask = json!({ "action": "ask", "name": "lamps", "minutes": 5 });
+        let begun = in_its_studio(&context, &studios.bridge, |studio| {
+            line::serve(studio, &ask)
+        });
+        assert!(begun.is_ok_and(|begun| begun["yours"] == true));
+        let review = |operation, parameters| json!({ "reviewId": studios.state.prepare_review(&context, operation, parameters) });
+        let enters = |turn: &str, context: &automation::BoundContext, op: u16, p: &Value| {
+            let request = json!({ "v": 1, "id": 1, "op": op, "cx": context.id, "p": p });
+            let request = serde_json::from_value(request).unwrap();
+            let done = crate::daemon::fixture_request_notices(crate::daemon::Caller {
+                turn: turn.to_string(),
+                is_agent: true,
+                ..Default::default()
+            });
+            let entered = enter_studio(&request, context, &studios.state, &studios.bridge, None);
+            done();
+            entered.is_ok()
+        };
+        let edited = json!({ "editor": true });
+        for (op, parameters, works) in [
+            (op::LUAU, json!({}), true),
+            (op::SHOT, json!({ "player": "1" }), true),
+            (op::PLAY_START, json!({}), true),
+            (op::STUDIO_OPEN, json!({}), true),
+            (op::REMOVE, edited.clone(), true),
+            (op::REVIEW_APPLY, review(op::PUSH, json!({})), true),
+            (op::REVIEW_APPLY, review(op::REMOVE, edited), true),
+            (op::REVIEW_APPLY, review(op::REMOVE, json!({})), false),
+            (op::REMOVE, json!({}), false),
+            (op::FIND, json!({}), false),
+        ] {
+            assert_eq!(enters("", &context, op, &parameters), !works, "{op}");
+            assert!(enters("lamps", &context, op, &parameters), "{op}");
+            assert!(enters("", &other, op, &parameters), "{op}");
+        }
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

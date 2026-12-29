@@ -16,6 +16,7 @@ use crate::app::output::{
 };
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
+use crate::automation::turn::for_this_command;
 use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
@@ -49,6 +50,7 @@ pub(crate) mod monitor;
 mod movers;
 pub(crate) mod network;
 mod own_lines;
+mod own_tools;
 pub(crate) mod play_edits;
 mod play_names;
 pub(crate) mod play_news;
@@ -73,6 +75,7 @@ pub(crate) mod result_text;
 mod samples;
 pub(crate) mod saves;
 pub(crate) mod sessions;
+mod shape;
 mod start_memory;
 pub(crate) mod studio_login;
 pub(crate) mod test_processes;
@@ -699,13 +702,8 @@ fn runs_on_server(bridge: &BridgeServer, target: BridgeTarget) -> bool {
 }
 
 fn runner_name(name: &str) -> Result<&str> {
-    let valid = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-    if !valid {
-        bail!("Runner names use up to 64 letters, digits, '_' or '-'");
+    if name.trim().is_empty() || name.chars().count() > 64 || name.contains(char::is_control) {
+        bail!("A runner's name is one line of up to 64 characters");
     }
     Ok(name)
 }
@@ -1083,6 +1081,8 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
                 .long_floats(&result)
                 .then(|| LONG_FLOATS_HINT.to_string())
         });
+        let has_it = own_tools::advice(&written, kept.is_some() && result["runner"] == true);
+        let hint = has_it.map(ToString::to_string).or(hint);
         if let Some(hint) = hint {
             result["hint"] = json!(hint);
         }
@@ -1615,6 +1615,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         .then(|| play_errors_to_report(&args, &mut before_stop))
         .flatten();
     let push_summary;
+    let _turn;
     if args.stop {
         finish_fixture(fixture.as_ref(), &args, &mut before_stop);
     }
@@ -1666,23 +1667,10 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
             }
         }
         result
-    } else if starts && args.bridge.waits_for_turn() {
-        let seconds = args.bridge.wait_seconds;
-        let asked = Instant::now();
-        presence::wait_for_play_to_end(None, seconds)?;
-        push_summary = push_before_play(&args)?;
-        loop {
-            let result = launch(parameters.clone())?;
-            if result["alreadyRunning"] != true {
-                break result;
-            }
-            anyhow::ensure!(
-                asked.elapsed().as_secs_f64() < seconds,
-                "Another Play took every turn in the {seconds:.0} s wait, so this did not start"
-            );
-            presence::wait_for_play_to_end(None, seconds)?;
-        }
     } else {
+        _turn = (starts && args.bridge.waits_for_turn())
+            .then(|| for_this_command(None, args.bridge.wait_seconds))
+            .transpose()?;
         push_summary = push_before_play(&args)?;
         launch(parameters)?
     };
@@ -6431,7 +6419,7 @@ pub(crate) fn ui_result(args: &UiArgs, bridge: &BridgeServer) -> Result<Value> {
     result["looksWrong"] = json!(looks::told(
         bridge,
         wrong,
-        path.as_deref() != Some("PlayerGui")
+        (path.as_deref() != Some("PlayerGui")).then_some(looks::MOST_LINES)
     ));
     Ok(compact_json(result))
 }
@@ -7577,6 +7565,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     };
     let mut wanted = taken_from.unwrap_or_else(|| args.view.clone());
     wanted.level = args.view.level.or(wanted.level);
+    wanted.around = args.around;
     let size = args.size.as_deref().map(device::resolution).transpose()?;
     wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
     let in_studio = || use_studio || client_is_in_studio();
@@ -7640,10 +7629,22 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "token": token,
             "world": args.preview.is_none() && (args.view.look_at.is_none() || thing.is_some() && args.view.play.is_empty()),
             "target": thing,
+            "shaped": args.around,
         });
         let mut seen = looks::ask(bridge, gui_target, player, look);
+        if let (Some(first), Some(thing)) = (args.around, thing) {
+            shape::judge(
+                bridge,
+                (gui_target, player),
+                thing,
+                first as usize,
+                &mut seen,
+            );
+        }
         looked.set(seen["looked"].take());
-        if !args.view.lit {
+        if args.around.is_some() {
+            seen["shown"] = json!(false);
+        } else if !args.view.lit {
             seen["shown"] = json!(thing.or(args.view.look_at.as_deref()));
         }
         if play_running && args.preview.is_none() && args.view.look_at.is_none() {
@@ -7669,7 +7670,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         view.map(|view| view.give_back(bridge, None)).transpose()?;
         return compared;
     }
-    let taken_from = view.as_ref().map(|view| view.exact.as_str());
+    let taken_from = view.as_ref().filter(|_| args.around.is_none());
+    let taken_from = taken_from.map(|view| view.exact.as_str());
     let moved = args.view.look_at.is_some() || args.view.from.is_some();
     let picture = (taken_from.filter(|_| args.output.is_some() && moved))
         .map(|_| still_view(look))
@@ -7681,7 +7683,10 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let said = view.map(|view| view.give_back(bridge, None)).transpose();
     let mut picture = picture?;
     picture.wrong.extend(lacks);
-    let named = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
+    let asked = args.view.look_at.is_some() || args.crop.is_some() || args.preview.is_some();
+    let most = args
+        .around
+        .map_or(looks::MOST_LINES, |_| looks::MOST_AROUND);
     let mut result = json!({
         "ok": true,
         "action": "shot",
@@ -7724,7 +7729,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             result["view"] = said;
         }
     }
-    if let Some(wrong) = looks::told(bridge, picture.wrong, named) {
+    if let Some(wrong) = looks::told(bridge, picture.wrong, asked.then_some(most)) {
         result["looksWrong"] = json!(wrong);
     }
     let looked = looked.take();
@@ -7863,6 +7868,7 @@ impl View {
                 "level": args.level,
                 "clear": args.clear,
                 "aspect": args.aspect,
+                "around": args.around,
                 "seconds": watched.map(|watched| watched.seconds),
             }),
             target,
@@ -7949,7 +7955,7 @@ impl View {
         let thing = self.said["lookAt"].as_str()?;
         let look = json!({ "world": true, "target": thing });
         let seen = looks::ask(bridge, self.target, self.player.as_deref(), look);
-        looks::told(bridge, looks::lines(&seen, None), true)
+        looks::told(bridge, looks::lines(&seen, None), Some(looks::MOST_LINES))
     }
 
     /// Puts the camera and the interface back and tells where it looked from,
@@ -8338,6 +8344,7 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
             "studio": args.studio,
             "client": args.client,
             "view": args.view,
+            "around": args.around,
             "preview":args.preview,"previewSet":args.preview_set,"languages":args.languages,"crop":args.crop,"size":args.size,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.clone().map(absolute_from_cwd),
             "noSettle": args.no_settle,
         });
@@ -11424,6 +11431,7 @@ mod wait_condition_tests {
             let name = match operation {
                 op::STUDIO_STATUS => "status",
                 op::PLAY_START => "start",
+                op::TURN => "turn",
                 _ => return json!({ "ok": true, "entries": [] }),
             };
             let first = ASKED.with_borrow_mut(|asked| {
@@ -11431,7 +11439,7 @@ mod wait_condition_tests {
                 asked.iter().filter(|other| **other == name).count() == 1
             });
             json!({
-                "ok": true, "action": "start", "alreadyRunning": first,
+                "ok": true, "action": "start", "alreadyRunning": first, "yours": !first,
                 "playState": if first { "running" } else { "stopped" },
             })
         }));
@@ -11443,7 +11451,7 @@ mod wait_condition_tests {
             outcome.unwrap();
             ASKED.take().join(" ")
         };
-        assert_eq!(start("play -s -w 60"), "status status start status start");
+        assert_eq!(start("play -s -w 60"), "turn turn status status start turn");
         assert_eq!(start("play -s"), "start", "it joins the running one");
 
         thread_local!(static RUNNING: Cell<bool> = const { Cell::new(true) });

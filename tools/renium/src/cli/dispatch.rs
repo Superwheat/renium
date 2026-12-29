@@ -163,6 +163,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::Type(args) => type_command(args),
         Commands::WaitUntil(args) => wait_until_command(args),
         Commands::Goto(args) => goto_command(args),
+        Commands::Turn(args) => crate::automation::turn::command(args, project),
         Commands::Shot(args) => shot_command(args),
         Commands::Input(args) => commands::input(args, project),
         Commands::StudioPlugins(args) => crate::studio::automation::plugins::command(args, project),

@@ -40,6 +40,7 @@ mod stdio_proxy;
 pub(crate) mod studio_args;
 mod texts;
 pub(crate) mod tools;
+pub(crate) mod turn;
 
 pub mod op {
     include!(concat!(env!("OUT_DIR"), "/operations.rs"));
@@ -916,11 +917,11 @@ impl State {
         (review.created.elapsed() <= REVIEW_TTL).then_some(review)
     }
 
-    /// What the push under review asks for. The review stays.
-    pub fn reviewed_push(&self, id: &str) -> Option<Value> {
+    /// What a review decides on. The review stays.
+    pub fn reviewed(&self, id: &str) -> Option<(u16, Value)> {
         let reviews = self.reviews.lock_recover();
         let review = reviews.get(id)?;
-        (review.operation == op::PUSH).then(|| review.parameters.clone())
+        Some((review.operation, review.parameters.clone()))
     }
 
     pub fn review_operation(&self, id: &str) -> Option<u16> {

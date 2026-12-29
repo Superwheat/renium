@@ -13,6 +13,7 @@ pub(crate) mod args;
 pub(crate) mod config;
 pub(crate) mod dispatch;
 mod examples;
+pub(crate) mod guides;
 pub(crate) mod jobs;
 pub(crate) mod performance;
 pub(crate) mod queue;
@@ -20,6 +21,7 @@ pub(crate) mod respell;
 pub(crate) mod rojo;
 pub(crate) mod syntax;
 
+use crate::app::mcp::checks::quoted;
 use crate::app::update;
 use crate::automation::commands::{
     ImageUploadArgs, InputArgs, MultiEditArgs, PlaceAddArgs, PlaceRenameArgs, PlaceReorderArgs,
@@ -345,7 +347,7 @@ fn names() -> clap::Command {
     command.term_width(0).before_help(
         "New here? Run `rbx init` once in a folder for your game, open the place in Studio, and `rbx lon` keeps the two in sync. `rbx docs` lists the guides; an agent reads the RENIUM.md that init writes for it.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --turn <NAME>                 Run as part of your turn in a shared Studio (env: RENIUM_TURN)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -360,6 +362,14 @@ pub(super) struct Line<C: Subcommand> {
         value_name = "NAME|ID|GAME:PLACE"
     )]
     pub(super) place: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        hide = true,
+        value_name = "NAME",
+        help = "Run as part of the turn of this name in a shared Studio (env: RENIUM_TURN)"
+    )]
+    pub(super) turn: Option<String>,
     #[arg(
         long,
         global = true,
@@ -533,6 +543,18 @@ pub(super) struct SearchArgs {
     pub(super) all: bool,
     #[arg(help = "Maximum matches", short, long, default_value_t = 20)]
     pub(super) limit: usize,
+}
+
+impl SearchArgs {
+    /// Where nothing matched: how to search below a service that was given as
+    /// a class.
+    pub(super) fn service_hint(&self) -> Option<String> {
+        let mut classes = self.class_name.iter();
+        let service = classes.find(|class| crate::rbx::model::is_service_class(class))?;
+        Some(format!(
+            "`-c {service}` asks for the service itself; `{service} --where QUERY` searches below it"
+        ))
+    }
 }
 
 #[derive(Clone, Parser)]
@@ -1098,6 +1120,11 @@ pub(super) enum Commands {
         about = "Walk and jump the character to parts or positions in order; without Play, plan that way in Edit"
     )]
     Goto(GotoArgs),
+    #[command(
+        name = "turn",
+        about = "Take turns in one Studio with other agents: get in line, see who has it, give it back"
+    )]
+    Turn(TurnArgs),
     #[command(
         name = "sc",
         alias = "shot",
@@ -1854,7 +1881,7 @@ pub(super) struct ExecuteLuauArgs {
     )]
     pub(super) timeout: Option<f64>,
     #[arg(
-        help = "A value the code reads from `...`: JSON, or any other text as a string (repeat for more)",
+        help = "A value the code reads from `...`: JSON, so 5 is a number, or any other text as a string (repeat for more)",
         short,
         long,
         value_name = "VALUE",
@@ -1916,7 +1943,7 @@ pub(super) struct ExecuteClientLuauArgs {
     )]
     pub(super) timeout: Option<f64>,
     #[arg(
-        help = "A value the code reads from `...`: JSON, or any other text as a string (repeat for more)",
+        help = "A value the code reads from `...`: JSON, so 5 is a number, or any other text as a string (repeat for more)",
         short,
         long,
         value_name = "VALUE",
@@ -2002,18 +2029,22 @@ impl ExecuteClientLuauArgs {
         } else if let Some(name) = self.runner.collect.as_deref() {
             if self.player.is_some() || !self.unexpected.is_empty() {
                 anyhow::bail!(
-                    "--collect takes no code, only NAME and an optional PLAYER: rbx lc --collect {name} {player_hint}"
+                    "--collect takes no code, only NAME and an optional PLAYER: rbx lc --collect {} {player_hint}",
+                    quoted(name)
                 );
             }
             if self.player_flag.is_some() && self.code.is_some() {
                 anyhow::bail!(
-                    "Specify the client player once (either -p PLAYER or positional PLAYER): rbx lc --collect {name} {player_hint}"
+                    "Specify the client player once (either -p PLAYER or positional PLAYER): rbx lc --collect {} {player_hint}",
+                    quoted(name)
                 );
             }
             self.player = self.player_flag.take().or_else(|| self.code.take());
         } else {
             let example = match self.runner.detach.as_deref() {
-                Some(name) => format!("rbx lc --detach {name} \"CODE\" {player_hint}"),
+                Some(name) => {
+                    format!("rbx lc --detach {} \"CODE\" {player_hint}", quoted(name))
+                }
                 None => format!("rbx lc \"CODE\" {player_hint}"),
             };
             if self.code.as_deref().is_some_and(is_player_index) {
@@ -2879,7 +2910,7 @@ pub(super) struct TestPlayArgs {
         num_args = 0..,
         value_name = "PATH",
         conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
-        help = "Run test scripts without Studio, as CI does: these files or folders, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), read the project's instances and wait in no time; what a running game makes needs Studio"
+        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read its instances and wait in no time; scripts asked for by name also tell what they print and return. What a running game makes needs Studio"
     )]
     pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]
@@ -3573,6 +3604,38 @@ pub(crate) struct ScreenReadArgs {
 }
 
 #[derive(Parser)]
+pub(crate) struct TurnArgs {
+    #[arg(
+        help = "A name of your own, which your commands carry as --turn; alone it waits at the place you have. Without it: who has Studio and who waits"
+    )]
+    pub(crate) name: Option<String>,
+    #[arg(help = "How long you need Studio")]
+    pub(crate) minutes: Option<f64>,
+    #[arg(help = "What for, which the others see")]
+    pub(crate) why: Vec<String>,
+    #[arg(
+        help = "Give Studio back, or leave the line; ends the Play you started in the turn",
+        short = 'x',
+        long,
+        conflicts_with_all = ["minutes", "command"]
+    )]
+    pub(crate) end: bool,
+    #[arg(
+        help = "Stop waiting after this long; the place in line stays yours for 5 minutes",
+        short,
+        long,
+        value_name = "SECONDS"
+    )]
+    pub(crate) wait: Option<f64>,
+    #[arg(
+        help = "Run this once it is your turn: its rbx commands belong to the turn, which ends with it",
+        last = true,
+        value_name = "COMMAND"
+    )]
+    pub(crate) command: Vec<std::ffi::OsString>,
+}
+
+#[derive(Parser)]
 pub(super) struct WaitUntilArgs {
     #[arg(long, help = "End at the first expression error")]
     pub(super) strict: bool,
@@ -3806,6 +3869,17 @@ pub(super) struct ShotArgs {
         conflicts_with_all = ["frames_ms", "same_as", "like", "level"]
     )]
     pub(super) levels: Vec<u8>,
+    #[arg(
+        help = "Show the thing that --look-at names from eight sides in one picture, from below too, and name what is wrong with its shape: holes, faces drawn on the wrong side, faces in one plane, loose pieces. Of a folder all things are judged and six shown, from the one with this number on",
+        long,
+        value_name = "NUMBER",
+        num_args = 0..=1,
+        default_missing_value = "1",
+        value_parser = clap::value_parser!(u32).range(1..),
+        requires = "look_at",
+        conflicts_with_all = ["from", "fov", "play", "preview", "like", "same_as", "size", "crop", "annotate", "frames_ms"]
+    )]
+    pub(super) around: Option<u32>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
@@ -3867,6 +3941,10 @@ pub(super) struct CameraArgs {
     #[arg(skip)]
     #[serde(skip)]
     pub(super) aspect: Option<f64>,
+    /// The number of the first thing to show from all sides.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub(super) around: Option<u32>,
 }
 
 #[derive(Parser)]
