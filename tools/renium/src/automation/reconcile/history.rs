@@ -495,8 +495,8 @@ impl SyncHistory {
     }
 
     /// Notes what `files` hold before and after, and keeps the pieces that
-    /// are gone after, and of a changed script both texts: what edits it
-    /// later is told apart from the change by them.
+    /// are gone after, and both texts of a changed script or part of a project
+    /// file: what edits it later is told apart from the change by them.
     fn note(&mut self, files: Vec<Noted<'_>>) -> Result<()> {
         let SyncHistoryRecord {
             files: noted,
@@ -514,7 +514,8 @@ impl SyncHistory {
         for (path, sides) in files {
             let [(before, gone), (after, there)] =
                 sides.map(|side| side.map_or((None, Vec::new()), |(held, of)| (Some(held), of)));
-            let both = matches!(before, Some(Held::File(_)));
+            let both =
+                matches!(before, Some(Held::File(_))) || config::project_part(&path).is_some();
             let still = (there.iter().map(|(id, _)| *id)).collect::<HashSet<_>>();
             let gone = gone.into_iter().filter(|(id, _)| !still.contains(id));
             for (id, bytes) in gone.chain(there.iter().copied().filter(|_| both)) {
@@ -574,7 +575,11 @@ impl SyncHistory {
             let was = after.entries.get(path).and_then(held_entry);
             (path.clone(), [was, held_entry(entry)])
         });
-        let noted = self.note(beside.collect());
+        let parts = after.entries.iter().filter(|(path, _)| {
+            config::project_part(path).is_some() && selected(path, &self.record.scopes)
+        });
+        let parts = parts.map(|(path, entry)| (path.clone(), [None, held_entry(entry)]));
+        let noted = self.note(beside.chain(parts).collect());
         let SyncHistoryRecord { files, scopes, .. } = &mut self.record;
         let entries = after.entries.iter().chain(&generated.entries);
         let held = entries
@@ -1500,6 +1505,21 @@ type Changes = (
     BTreeMap<PathBuf, PathBuf>,
 );
 
+/// What `path` holds, which can be a part of a project file, by what `file`
+/// gives for the files.
+fn held_by(
+    root: &Path,
+    path: &Path,
+    file: impl Fn(&Path) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<Vec<u8>>> {
+    let Some((project, service)) = config::project_part(path) else {
+        return file(path);
+    };
+    let text = file(project)?.with_context(|| format!("{} is gone", project.display()))?;
+    let text = std::str::from_utf8(&text)?;
+    config::part_of_text(&root.join(project), text, service).map(Some)
+}
+
 impl<'a> Undo<'a> {
     fn of(root: &'a Path, entries: &'a [SyncHistory]) -> Self {
         Self {
@@ -1513,6 +1533,52 @@ impl<'a> Undo<'a> {
 
     fn into_changes(self) -> (Changes, Vec<PathBuf>) {
         ((self.state, self.links), self.kept_edits)
+    }
+
+    fn on_disk(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        held_by(self.root, path, |path| {
+            read_file_if_present(&self.root.join(path))
+                .with_context(|| format!("Failed to read {}", path.display()))
+        })
+    }
+
+    /// What `path` holds after the entries that are taken back already.
+    fn held_now(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        held_by(self.root, path, |path| match self.state.get(path) {
+            Some(bytes) => Ok(bytes.clone()),
+            None => self.on_disk(path),
+        })
+    }
+
+    /// Puts the project files in place of their parts in `back`.
+    fn with_project_files(&self, back: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) -> Result<()> {
+        let parts = back
+            .keys()
+            .filter(|path| config::project_part(path).is_some());
+        let mut files = BTreeMap::<PathBuf, Vec<(String, Option<Value>)>>::new();
+        for path in parts.cloned().collect::<Vec<_>>() {
+            let part = back.remove(&path).flatten();
+            let part = part.map(|part| serde_json::from_slice(&part)).transpose()?;
+            if let Some((file, service)) = config::project_part(&path) {
+                let parts = files.entry(file.to_path_buf()).or_default();
+                parts.push((service.to_string(), part));
+            }
+        }
+        for (file, parts) in files {
+            let now = match back.get(&file) {
+                Some(bytes) => bytes.clone(),
+                None => self.held_now(&file)?,
+            };
+            let now = now.with_context(|| format!("{} is gone", file.display()))?;
+            let parts = parts.iter().map(|(name, part)| (&**name, part.clone()));
+            let text = std::str::from_utf8(&now)?;
+            let place = self.root.join(&file);
+            let then = config::text_with_parts(&place, text, &parts.collect::<Vec<_>>(), true)?;
+            if then != text {
+                back.insert(file, Some(then.into_bytes()));
+            }
+        }
+        Ok(())
     }
 
     fn take_back(&mut self, at: usize) -> Result<()> {
@@ -1555,32 +1621,37 @@ impl<'a> Undo<'a> {
                     conflict_path(path)
                 );
             }
-            let [before, after] = sides;
+            // A part of a project file that gives nothing is no part.
+            let nothing = config::project_part(path).map(|_| held(b"{}").0);
+            let [before, after] = [0, 1].map(|side| sides[side].clone().or(nothing.clone()));
             let now = if after.is_none() && written.contains(&case_folded_path_key(path)) {
                 None
-            } else if let Some(bytes) = self.state.get(path) {
-                bytes.clone()
             } else {
-                read_file_if_present(&self.root.join(path))
-                    .with_context(|| format!("Failed to read {}", path.display()))?
+                self.held_now(path)?
             };
             let holds = now.as_deref().map(|bytes| held(bytes).0);
-            if holds == *after {
+            if holds == after {
                 beside |= entry.record.studio.contains_key(path);
                 let bytes = self.found(at, path, now.as_deref(), now.as_deref())?;
                 back.insert(path.clone(), bytes);
-            } else if holds != *before && !self.is_emptied(entry, path, now.as_deref())? {
+            } else if holds != before && !self.is_emptied(entry, path, now.as_deref())? {
                 edited.push(path.clone());
             }
         }
         if !edited.is_empty() || beside {
             back = self.taken_from_under_edits(at, &edited)?;
-            let named = edited.iter().map(|path| match entry.moved(path, 1) {
-                Some(from) => from.clone(),
-                None => present_name(self.kept.entries, at, path),
-            });
-            self.kept_edits.extend(named);
+            for path in &edited {
+                let file = config::project_part(path).map_or(&**path, |(file, _)| file);
+                let named = match entry.moved(path, 1) {
+                    Some(from) => from.clone(),
+                    None => present_name(self.kept.entries, at, file),
+                };
+                if !self.kept_edits.contains(&named) {
+                    self.kept_edits.push(named);
+                }
+            }
         }
+        self.with_project_files(&mut back)?;
         self.state.extend(back);
         Ok(())
     }
@@ -1681,16 +1752,17 @@ impl<'a> Undo<'a> {
         now: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
         // What a push left is on the disk, also once the push is taken back.
-        let taken_back = self.state.contains_key(path);
-        let disk = taken_back.then(|| read_file_if_present(&self.root.join(path)));
+        let file = config::project_part(path).map_or(path, |(file, _)| file);
+        let taken_back = self.state.contains_key(file);
+        let disk = taken_back.then(|| self.on_disk(path));
         let disk = disk.transpose()?.flatten();
         let there = now.into_iter().chain(disk.as_deref());
         self.kept.whole(held, there).with_context(|| {
-            let shown = conflict_path(path);
+            let shown = conflict_path(file);
             format!(
                 "{} was not taken back: {shown} was changed outside rbx since, and the history does not hold all of what the command left there. {}",
                 entry.name(),
-                if is_store_path(path) {
+                if is_store_path(path) || file != path {
                     format!("`git log -- {shown}` lists its committed versions")
                 } else {
                     format!(
@@ -1712,7 +1784,9 @@ impl<'a> Undo<'a> {
     ) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
         let entry = &self.kept.entries[at];
         let created = |path: &&PathBuf| {
-            matches!(entry.record.files[*path], [None, _]) && entry.moved(path, 1).is_none()
+            matches!(entry.record.files[*path], [None, _])
+                && entry.moved(path, 1).is_none()
+                && config::project_part(path).is_none()
         };
         if let Some(path) = edited.iter().find(created) {
             let shown = conflict_path(path);
@@ -1766,6 +1840,11 @@ impl<'a> Undo<'a> {
                 set(&mut now, path, bytes.clone());
             }
         }
+        for (path, _) in entry.changed() {
+            if config::project_part(path).is_some() {
+                set(&mut now, path, self.held_now(path)?);
+            }
+        }
         let bytes_now = |path: &Path| match now.entries.get(path) {
             Some(SnapshotEntry::File(bytes)) => Some(bytes.as_slice()),
             _ => None,
@@ -1814,8 +1893,12 @@ impl<'a> Undo<'a> {
                     script.path
                 ),
                 None => {
-                    let store = &conflicts[0].path;
-                    format!("`git log -- {store}` lists its committed versions")
+                    let path = Path::new(&conflicts[0].path);
+                    let file = config::project_part(path).map_or(path, |(file, _)| file);
+                    format!(
+                        "`git log -- {}` lists its committed versions",
+                        conflict_path(file)
+                    )
                 }
             };
             let lines = conflicts.iter().map(changed_again).collect::<Vec<_>>();
@@ -1966,8 +2049,10 @@ fn apply_undo(
             None => removals.push(path),
         }
     }
+    let gives_instances =
+        |path: &PathBuf| !path.exists() || config::project_part(&path.join("Service")).is_some();
     let mapped = root.join("sourcemap.json").is_file()
-        && (writes.keys().any(|path| !path.exists())
+        && (writes.keys().any(gives_instances)
             || removals.iter().any(|path| path.exists())
             || !links.is_empty());
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
@@ -2840,6 +2925,123 @@ mod tests {
         );
         undo(&undone.replaced.unwrap())?;
         assert_eq!(read(), ["Studio's", "Studio's"]);
+        Ok(())
+    }
+
+    /// A push sends what the project file gives by services; an undo writes
+    /// that into the project file, and leaves what was edited there since.
+    #[test]
+    fn an_undo_writes_what_the_project_file_gave() -> Result<()> {
+        let own = |tree: &str| format!("{{\"schemaVersion\":1, // game\n\"tree\":{tree}}}");
+        let rojo = |tree: &str| {
+            format!("{{\"name\":\"Game\",\"tree\":{{\"$className\":\"DataModel\"{tree}}}}}")
+        };
+        let light = |values: &str| own(&format!("{{\"Lighting\":{{\"$properties\":{values}}}}}"));
+        let kit = |more: &str| {
+            rojo(&format!(
+                r#","ReplicatedStorage":{{"Kit":{{"$className":"Folder","Inner":{{"$path":"src/inner"}}{more}}}}}"#
+            ))
+        };
+        let dim = light(r#"{"Brightness":2}"#);
+        let bright = light(r#"{"Brightness":3}"#);
+        let brightest = light(r#"{"Brightness":4}"#);
+        let bare = kit(r#","Bare":{"$className":"Folder"}"#);
+        let named = rojo(r#","Lighting":{"$properties":{"Brightness":3}}"#);
+        let own_file = "renium.project.jsonc";
+        let of_rojo = "default.project.json";
+        let rows = [
+            (own_file, vec![&dim, &bright], None, Some(dim.clone())),
+            (
+                own_file,
+                vec![&dim, &bright, &brightest],
+                None,
+                Some(dim.clone()),
+            ),
+            (
+                own_file,
+                vec![&dim, &bright],
+                Some(light(r#"{"Brightness":3,"ClockTime":5}"#)),
+                Some(light(r#"{"Brightness":2,"ClockTime":5}"#)),
+            ),
+            (own_file, vec![&dim, &bright], Some(brightest.clone()), None),
+            (own_file, vec![&own("{}"), &bright], None, Some(own("{}"))),
+            (of_rojo, vec![&rojo(""), &named], None, Some(rojo(""))),
+            (of_rojo, vec![&rojo(""), &bare], None, Some(kit(""))),
+            (of_rojo, vec![&kit(""), &bare], None, Some(kit(""))),
+        ]
+        .map(|(file, texts, later, back)| {
+            let texts = texts.into_iter().cloned().collect::<Vec<_>>();
+            (file, texts, later, back)
+        });
+        let source = Path::new("src");
+        for (name, texts, later, back) in rows {
+            let case = format!("{texts:?} {later:?}");
+            let root = temp_dir("undo-project-file");
+            let _cleanup = OnDrop::new(|| {
+                crate::project::storage::forget(&root);
+                let _ = fs::remove_dir_all(&root);
+            });
+            let file = root.join(name);
+            fs::create_dir_all(root.join("src/inner"))?;
+            let parts =
+                ["Lighting", "ReplicatedStorage"].map(|service| Path::new(name).join(service));
+            let paths = HashSet::from(parts.clone());
+            let holds = |text: &str| -> Result<ProjectSnapshot> {
+                fs::write(&file, text)?;
+                config::load_project(Some(&file), None)?;
+                capture_snapshot(&root, &parts)
+            };
+            let mut studio = holds(&texts[0])?;
+            let mut ids = Vec::new();
+            for text in &texts[1..] {
+                let files = holds(text)?;
+                let mut push = SyncHistory::begin(&root, source, &studio, &paths)?;
+                push.record.operation = "ps".into();
+                ids.push(push.commit(&files, &ProjectSnapshot::default())?);
+                studio = files;
+            }
+            let left = later.as_ref().unwrap_or(&texts[texts.len() - 1]);
+            fs::write(&file, left)?;
+            let first = &ids[0];
+            let undo = |id: &str| -> Result<String> {
+                let _running = context::run_as("rev");
+                if ids.len() > 1 && id == first {
+                    assert_eq!(undo_through(&root, source, id, false)?.0["ok"], json!(true));
+                    let (output, _) = undo_through(&root, source, id, true)?;
+                    let again = output["undo"]
+                        .as_str()
+                        .and_then(|undo| undo.split(' ').next_back());
+                    Ok(again.context("The undo names no entry")?.to_string())
+                } else {
+                    let undone = revert_sync(&root, source, id)?;
+                    assert_eq!(undone.paths, std::slice::from_ref(&file), "{case}");
+                    let kept = later
+                        .iter()
+                        .filter(|_| id == first)
+                        .map(|_| PathBuf::from(name));
+                    assert_eq!(undone.kept_edits, kept.collect::<Vec<_>>(), "{case}");
+                    undone.replaced.context("The undo names no entry")
+                }
+            };
+            let now = || fs::read_to_string(&file);
+            let Some(back) = back else {
+                let refused = undo(first).unwrap_err().to_string();
+                assert!(refused.contains("jsonc/Lighting"), "{case}: {refused}");
+                assert_eq!(&now()?, left, "{case}");
+                continue;
+            };
+            let again = undo(first).with_context(|| case.clone())?;
+            let [now_says, back_says] =
+                [&now()?, &back].map(|text| config::parse_jsonc_value(text).unwrap());
+            assert_eq!(now_says, back_says, "{case}");
+            assert_eq!(
+                now()?.contains("// game"),
+                left.contains("// game"),
+                "{case}"
+            );
+            undo(&again).with_context(|| case.clone())?;
+            assert_eq!(&now()?, left, "{case}");
+        }
         Ok(())
     }
 

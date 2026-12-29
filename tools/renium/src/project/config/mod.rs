@@ -59,8 +59,8 @@ use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
     DescribedFiles, ProjectParts, identity_of, is_described_json, note_project_file,
-    note_some_services, only_gives_values, project_part, remembered_files, services_given_values,
-    syncs_parts, without_values, write_project_parts,
+    note_some_services, only_gives_values, part_of_text, project_part, remembered_files,
+    services_given_values, syncs_parts, text_with_parts, without_values, write_project_parts,
 };
 pub(crate) use reach::{distrust, ensure_reachable, is_of_git, may_change, note_since};
 pub(crate) use write_back::{
@@ -4018,11 +4018,19 @@ fn load_project_schema(
     path: &Path,
     convert_rojo: fn(&Path, Value) -> Result<ReniumProject>,
 ) -> Result<ReniumProject> {
+    schema_of(path, read_jsonc(path)?, convert_rojo)
+}
+
+/// The project that the file at `path` says with `value`.
+fn schema_of(
+    path: &Path,
+    value: Value,
+    convert_rojo: fn(&Path, Value) -> Result<ReniumProject>,
+) -> Result<ReniumProject> {
     let of_rojo = |path: &Path, value| {
         convert_rojo(path, value)
             .with_context(|| format!("Invalid Rojo project schema in {}", path.display()))
     };
-    let value = read_jsonc(path)?;
     if value.get("schemaVersion").is_none() {
         return of_rojo(path, value);
     }
