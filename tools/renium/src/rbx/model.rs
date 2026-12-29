@@ -3837,7 +3837,7 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     });
     if !links.is_empty() {
         result["warning"] = json!(format!(
-            "{} of its instances were linked to a Roblox package. They are here without the link, so they get no updates of it",
+            "Linked Roblox packages in the model: {}. Their instances are here without the link, so they get no updates",
             links.len()
         ));
     }

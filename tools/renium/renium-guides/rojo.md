@@ -66,7 +66,7 @@ Nothing changes in a workflow that installs its tools from `rokit.toml` or `aftm
 
 ## Packages, sourcemap and editor
 
-- **Wally:** `wally install`, `wally-package-types --sourcemap sourcemap.json Packages/` and the tree's `Packages` paths work unchanged. Renium never runs Wally in a Rojo project unasked.
+- **Wally:** `wally install`, `wally-package-types --sourcemap sourcemap.json Packages/` and the tree's `Packages` paths work unchanged. Renium never runs Wally in a Rojo project unasked. `rbx wally` installs there as `wally install` does and names what changed, `rbx wally --update` takes newer versions.
 - **Luau Language Server** goes on calling `rojo sourcemap --watch`. Without a `rojo` command set `"luau-lsp.sourcemap.generatorCommand": "rbx sourcemap default.project.json --watch -o sourcemap.json"`, or install Renium's extension, which keeps the sourcemap itself.
 - A `sourcemap.json` that was made of another project file, such as `dev.project.json` for darklua, stays as it is, and so does the one of a library, which begins with the library itself. Any other `sourcemap.json` follows the files while Studio or VS Code is connected.
 - **Rojo's editor extension** builds and serves with whatever `rojo` is. Renium's own extension takes a folder with only `default.project.json` too.

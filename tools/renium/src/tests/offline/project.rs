@@ -1262,6 +1262,12 @@ fn a_place_comes_back_into_folders_that_a_rojo_project_maps() {
     );
 }
 
+/// Copies of one file give the same id, and Rojo takes both.
+const SAME_IDS: &str = r#"{"className": "Folder", "children": [
+  {"name": "Twin", "className": "Part", "id": "twin"},
+  {"name": "Which", "className": "ObjectValue", "attributes": {"Rojo_Target_Value": "twin"}}
+]}"#;
+
 /// Rojo's file stays the only one with a tree: `rbx init` names it, and what
 /// changes in the place is written into it as Rojo reads it.
 #[test]
@@ -1283,6 +1289,8 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
   {"name": "Nobody", "className": "ObjectValue", "attributes": {"Rojo_Target_Value": "gone"}}
 ]}"#,
             ),
+            ("src/server/One.model.json", SAME_IDS),
+            ("src/server/Two.model.json", SAME_IDS),
             ("src/server/Main.server.luau", "print('main')\n"),
             (
                 "src/server/Main.meta.json",
@@ -1324,6 +1332,8 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
         assert!(text.contains(&written), "{written}");
     }
 
+    assert_eq!(text.matches(">Twin</string>").count(), 2);
+
     let changed = text
         .replace("name=\"Brightness\">2<", "name=\"Brightness\">5<")
         .replace("name=\"Transparency\">0.5<", "name=\"Transparency\">0.25<");
@@ -1336,6 +1346,8 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
         read("default.project.json"),
         SHARED_WITH_ROJO.replace("\"Brightness\": 2", "\"Brightness\": 5")
     );
+    assert_eq!(read("src/server/One.model.json"), SAME_IDS);
+    assert_eq!(read("src/server/Two.model.json"), SAME_IDS);
     let door: Value = serde_json::from_str(&read("src/Door.model.json")).unwrap();
     assert_eq!(
         door["children"][0]["properties"],

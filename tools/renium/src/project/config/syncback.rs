@@ -48,7 +48,7 @@ use super::projection::{
     projection_field_owners, projection_source_owner_paths, refresh_stage_service_settings,
     stage_adapter, stage_mount, stage_project, target_segments,
 };
-use super::projection_references::{canonicalize_projection_references, way_to};
+use super::projection_references::{canonicalize_projection_references, id_in_file, way_to};
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
     Composed, Lookups, Studio, cannot_say, described_as_held, documents_alike, files_of, lookups,
@@ -3357,7 +3357,7 @@ fn export_hierarchical_model_json_node(
     let mut output = Map::from_iter([
         (
             "id".to_string(),
-            Value::String(instance.settings_id.clone()),
+            Value::String(id_in_file(&instance.settings_id).to_string()),
         ),
         (
             "className".to_string(),

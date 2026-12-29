@@ -24,7 +24,9 @@
 ### Bug fixes
 
 - **Whole Wally packages.** `rbx wally` took only the scripts of a package. JSON and text modules, models, sounds, interfaces and the properties beside them were left out without a word, and a package that needs them failed in the game. Everything now arrives as Rojo builds it. Run `rbx wally` once to add what is missing.
-- **One Wally package no longer stops all others.** Packages with a model file under some names, or with tags in their project file, ended the import with an error.
+- **One Wally package no longer stops all others.** Packages whose project file names a model, a license or tags, ended the import with an error.
+- **Copied `.model.json` files.** Two files that give the same `id`, as a copy of one does, ended every build and push with an error. Both are now taken, as in Rojo.
+- **Several `rbx wally` at once.** Wally fails while another install uses its package index. Renium now waits for it.
 - **React in roblox-ts projects.** With npm and yarn, `rbx build` left out `ReactLua`, on which `@rbxts/react` stands, because its project file names a model.
 - **`rbx init --with roblox-ts` and `--with wally` make projects that work.** The first could not be compiled, and the `wally.toml` of the second lacked the registry that Wally asks for.
 - **Wally packages in VS Code.** `Sync Wally Packages` always put the packages into `ReplicatedStorage.Packages`, also where the project maps its `Packages` folder elsewhere or `rbx wally` had put them under another name. It now goes by the project and the last sync, unless you set a target in the settings.

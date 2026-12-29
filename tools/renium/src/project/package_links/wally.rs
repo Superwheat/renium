@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -806,8 +807,24 @@ fn run_wally_install(
 }
 
 pub(super) fn install_packages(wally_path: &str, project_root: &Path) -> Result<Value> {
-    let install =
+    let run =
         |wally: &str| run_checked_external_tool("wally install", wally, &["install"], project_root);
+    // All projects share one package index, and Wally fails while another
+    // install has it.
+    let started = Instant::now();
+    let install = |wally: &str| {
+        loop {
+            match run(wally) {
+                Err(error)
+                    if started.elapsed() < Duration::from_secs(20)
+                        && format!("{error:#}").contains("index is locked") =>
+                {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                result => return result,
+            }
+        }
+    };
     let is_missing = |error: &anyhow::Error| {
         let cause = error.downcast_ref::<std::io::Error>();
         cause.is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
@@ -1003,6 +1020,8 @@ impl WallySyncReport {
                 compact
             })
             .collect::<Vec<_>>();
+        let is_removed = |realm: &&Value| realm.get("removed").is_some();
+        let removed = self.realm_results.iter().filter(is_removed).count();
         let mut result = json!({
             "ok": true,
             "projectRoot": self.project_root,
@@ -1011,7 +1030,7 @@ impl WallySyncReport {
             "skippedRealms": self.skipped,
             "processedPathCount": self.changed_paths.len(),
             "importedInstanceCount": self.target_settings_ids.len(),
-            "removedTargetCount": self.removed_targets.len(),
+            "removedTargetCount": removed,
             "realms": compact_realms,
             "wallyInstall": self.wally_result,
         });

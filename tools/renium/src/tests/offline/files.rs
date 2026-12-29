@@ -323,7 +323,10 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
         .text(&["bim", "-f", &store, "--model", &linked.to_string_lossy()])
         .ok();
     let told = imported["warning"].as_str().unwrap();
-    assert!(told.starts_with("1 of its instances"), "{told}");
+    assert!(
+        told.starts_with("Linked Roblox packages in the model: 1."),
+        "{told}"
+    );
     let is_link = |instance: &SettingsBytecodeInstance| instance.class_name == "PackageLink";
     assert!(!fx.read_store("Workspace").instances.iter().any(is_link));
 }
