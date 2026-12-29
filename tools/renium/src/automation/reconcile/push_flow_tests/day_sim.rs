@@ -3467,6 +3467,50 @@ fn a_reference_out_of_the_service_that_is_pulled_keeps_the_name_the_files_have()
 }
 
 #[test]
+fn what_studio_moved_into_a_folder_the_files_removed_stays_until_it_is_decided() -> Result<()> {
+    let mut lost = Vec::new();
+    let by_service = "ps instances/ReplicatedStorage.renium src/ReplicatedStorage";
+    for counter in 0..12 {
+        for (first, edited) in ["", by_service, "ps", "pl"]
+            .into_iter()
+            .flat_map(|first| [false, true].map(|edited| (first, edited)))
+        {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("tool", "Tool", "StringValue", "root"),
+                    ("shelf", "Shelf", "StringValue", "root"),
+                    ("box", "Box", "Folder", "shelf"),
+                    ("early", "Early", "ObjectValue", "box"),
+                ],
+            )?;
+            day.run_next("ps")?;
+            day.counter = counter;
+            day.edit_row(json!({"op": "remove", "service": "ReplicatedStorage", "path": "box"}))?;
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("tool").unwrap().parent = Some("box".into());
+            drop(studio);
+            let mut answers = Vec::new();
+            if !first.is_empty() {
+                answers.push(day.run_next(first)?);
+            }
+            if edited {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut("shelf").unwrap().value = Some("v1".into());
+            }
+            answers.push(day.run_next("ps")?);
+            if !day.studio.borrow().nodes.contains_key("tool") {
+                lost.push(format!("{counter} {first:?} {edited}: {answers:?}"));
+            }
+        }
+    }
+    let all = lost.len();
+    assert!(lost.is_empty(), "{all}: {}", lost.join("\n"));
+    Ok(())
+}
+
+#[test]
 fn a_reference_of_an_older_store_leads_to_its_target() -> Result<()> {
     for pushes in [false, true] {
         let fixture = day_fixture()?;

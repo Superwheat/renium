@@ -2219,7 +2219,7 @@ pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<O
         .collect::<AHashSet<_>>();
     let is_there = |id: &String| has.at.contains_key(id) || !then.at.contains_key(id);
     let gone = gone_between(then, is);
-    let is_clear = |own: &String| {
+    let is_clear = |own: &&String| {
         let [name, _, parent] = has.place(own).unwrap_or_default();
         let mut above = std::iter::successors(parent, |id| has.parent(id));
         !taken.contains(&(parent, name)) && !above.any(|id| gone.contains(id))
@@ -2233,10 +2233,11 @@ pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<O
         let mut above = AHashSet::new();
         std::iter::successors(Some(id), |id| parent_after(id)).all(|id| above.insert(id))
     };
+    let mut of_studio = (has.at.keys()).filter(|id| then.place(id) != has.place(id));
     let is_apart = ids.iter().all(alike)
         && ids.iter().all(has_place)
         && (taken.iter().filter_map(|(parent, _)| *parent)).all(is_there)
-        && gone_between(has, then).iter().all(is_clear);
+        && (taken.is_empty() && gone.is_empty() || of_studio.all(|own| is_clear(&own)));
     if !is_apart {
         return Ok(None);
     }
