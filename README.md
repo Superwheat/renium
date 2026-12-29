@@ -178,7 +178,7 @@ From 0.7.9, Renium runs directly inside a Rojo project. Run `rbx init` in the fo
 
 ```toml
 [tools]
-rojo = "Superwheat/renium@0.7.9"
+rojo = "Superwheat/renium@0.8.0"
 ```
 
 - **Rojo's commands work:** `init --kind`, `serve`, `build`, `sourcemap`, `syncback`, `upload` (with an Open Cloud key or `--cookie`), `fmt-project`, and `plugin install`, with no port to enter (the plugin connects on its own). Tested with Rokit, Aftman, and Foreman on Linux; mise also installs Renium.
