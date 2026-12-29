@@ -4675,12 +4675,78 @@ mod tests {
                 "rbx bs --where: ",
                 "Roblox: ",
             ),
+            ("undo my last push", "rbx rev: ", "Roblox: "),
+            ("push one script", "rbx ps: ", "rbx docs "),
+            ("pull changes from studio", "rbx pl: ", "rbx docs "),
+            ("compare two versions of a place", "rbx cmp: ", "Roblox: "),
+            ("set up a new project", "rbx init: ", ""),
+            ("simulate slow internet", "rbx net: ", "rbx docs "),
+            ("stop the running test", "rbx play -x: ", "rbx docs "),
+            (
+                "run a test with a phone",
+                "rbx play --device: ",
+                "rbx docs ",
+            ),
+            ("open a published place", "rbx so: ", "rbx docs "),
+            ("insert a free model", "rbx ai: ", "rbx docs "),
+            ("work with a friend on one project", "rbx collab: ", ""),
+            ("move the character", "rbx go: ", "Roblox: "),
+            ("find where a function is used", "rbx sg: ", ""),
+            // What `rbx oc` does with the published game.
+            ("download a game", "rbx oc fetch: ", "rbx docs "),
+            ("ban a player", "rbx oc restriction ban: ", "## Bans"),
+            (
+                "restart servers",
+                "rbx oc universe migrate: ",
+                "## Restart servers",
+            ),
+            (
+                "restart servers after an update",
+                "rbx oc universe migrate: ",
+                "Roblox: ",
+            ),
+            (
+                "message all servers",
+                "rbx oc universe message: ",
+                "Roblox: ",
+            ),
+            (
+                "live server logs",
+                "rbx oc server logs: ",
+                "## Live servers",
+            ),
+            (
+                "what does the game earn",
+                "rbx oc analytics metrics: ",
+                "## Analytics",
+            ),
+            ("make a game pass", "rbx oc pass create: ", "Roblox: "),
+            (
+                "restore an old version of a player's save",
+                "rbx oc data revisions: ",
+                "Roblox: ",
+            ),
+            (
+                "change a value in a data store",
+                "rbx oc data upsert: ",
+                "Roblox: ",
+            ),
+            (
+                "which permissions does the key need",
+                "rbx oc key: ",
+                "Roblox: ",
+            ),
         ] {
             let text = docs(topic);
             assert!(
                 text.starts_with(command) && text.contains(section),
                 "{topic}: {text}"
             );
+        }
+        for (line, ..) in crate::cli::jobs::ONLINE {
+            let lines = [line.to_string()];
+            let shown = crate::cloud::docs::section_on("", &lines, EMBEDDED_AGENT_GUIDES);
+            assert!(shown.is_some(), "no guide shows rbx {line}");
         }
         assert_eq!(docs("roblox undo"), "Roblox: undo");
         for topic in [

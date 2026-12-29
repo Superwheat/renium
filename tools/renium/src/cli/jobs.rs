@@ -7,18 +7,20 @@ use crate::bytecode::edit_distance;
 
 /// A command line and the words that ask for it, beside its names.
 const JOBS: &[(&str, &str)] = &[
-    ("rev", "undo redo rollback revert restore history"),
+    ("rev", "undo redo rollback revert restore history last"),
+    ("init", "setup up project"),
     ("save", "unsaved persist"),
     ("sx", "close quit exit x"),
-    ("play -x", "stop end x game"),
+    ("play -x", "stop end x game running test"),
     ("play -s", "start game"),
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
     ("play --seed", "seed"),
+    ("play --device", "phone tablet mobile device run start test"),
     ("test --rejoin", "rejoin"),
     ("cs", "players"),
     ("status", "connect connection disconnect"),
-    ("so", "open launch"),
+    ("so", "open launch published"),
     ("ro", "restart"),
     ("rs", "record recording video clip"),
     ("rf", "sound sounds loudness listen hear"),
@@ -27,7 +29,7 @@ const JOBS: &[(&str, &str)] = &[
     ("ui", "screen visible"),
     ("sc --size", "thumbnail icon"),
     ("f", "query locate lookup"),
-    ("sg", "search grep rg find text string word"),
+    ("sg", "search grep rg find text string word function"),
     (
         "sg --requires",
         "refs references requires requirers dependents dependencies usages used uses",
@@ -65,8 +67,8 @@ const JOBS: &[(&str, &str)] = &[
     ("sc --like", "design mockup compare"),
     ("l", "run ex exec eval e"),
     ("lon", "sync live conflict"),
-    ("ps", "sync conflict"),
-    ("pl", "sync conflict"),
+    ("ps", "push sync conflict"),
+    ("pl", "pull sync conflict"),
     ("br", "delete destroy remove"),
     ("rm", "delete destroy remove"),
     ("bs", "set property attribute color"),
@@ -88,7 +90,7 @@ const JOBS: &[(&str, &str)] = &[
     ("cp", "duplicate copy"),
     ("mv", "reparent"),
     ("rn", "rename"),
-    ("cmp", "diff compare changed difference"),
+    ("cmp", "diff compare changed difference two"),
     (
         "inp",
         "click tap press button drag key keyboard mouse touch finger pinch gamepad controller",
@@ -97,18 +99,22 @@ const JOBS: &[(&str, &str)] = &[
         "sp",
         "plugin plugins toolbar button panel widget menu dialog",
     ),
-    ("go", "walk jump point"),
+    ("go", "walk jump point move character"),
     ("do", "check kept again"),
     ("dev", "phone tablet mobile device switch"),
     (
         "perf",
         "profile memory leak lag laggy slow frame rate fps traffic bandwidth",
     ),
-    ("net", "simulate lag latency ping jitter"),
+    (
+        "net",
+        "simulate lag latency ping jitter slow bad internet network",
+    ),
     ("publish", "deploy release"),
     ("as", "toolbox marketplace"),
+    ("ai", "insert free model"),
     ("gm", "generate"),
-    ("collab", "share"),
+    ("collab", "share friend teammate together work"),
     ("upd", "upgrade"),
     ("cfg", "settings"),
     ("docs", "guide manual api documentation"),
@@ -125,6 +131,78 @@ const JOBS: &[(&str, &str)] = &[
         "heightmap height map world landscape ground voxel biome cave island mountain hill river scatter hole unreachable",
     ),
     ("--version", "version"),
+];
+
+/// Jobs around the published game, which `rbx oc` does: what each command does
+/// and the words that ask for it.
+pub(crate) const ONLINE: &[(&str, &str, &str)] = &[
+    (
+        "oc server logs",
+        "Logs and errors of the live servers",
+        "live",
+    ),
+    (
+        "oc server list",
+        "Live servers and their players by version",
+        "live online running",
+    ),
+    (
+        "oc universe migrate",
+        "Restart the live servers that run an older version",
+        "servers outdated",
+    ),
+    (
+        "oc universe message",
+        "Send a message to all live servers",
+        "announce announcement broadcast",
+    ),
+    (
+        "oc universe",
+        "How many play now, visits and votes",
+        "visits votes likes",
+    ),
+    (
+        "oc restriction ban",
+        "Ban a player; `unban` ends it",
+        "ban unban",
+    ),
+    (
+        "oc data get",
+        "Read a player's entry, or any other, of a live data store",
+        "entry",
+    ),
+    (
+        "oc data upsert",
+        "Write an entry of a live data store",
+        "entry value",
+    ),
+    (
+        "oc data revisions",
+        "Earlier versions of an entry of a live data store, such as a player's",
+        "old earlier previous revision",
+    ),
+    (
+        "oc fetch",
+        "Download a place that the API key reaches",
+        "download",
+    ),
+    (
+        "oc place history",
+        "Versions of the live place, with author and time",
+        "published older",
+    ),
+    ("oc pass create", "Make a game pass", "pass gamepass"),
+    ("oc product create", "Make a developer product", "product"),
+    (
+        "oc analytics metrics",
+        "Players, revenue, retention and other figures over time",
+        "analytics statistics metrics revenue earn earnings retention",
+    ),
+    (
+        "oc key",
+        "What the API key may do; `oc key add NAME` stores one",
+        "permission scope",
+    ),
 ];
 
 /// The guides on how to do a kind of work well, and the words it goes by.
@@ -181,14 +259,14 @@ pub(crate) fn kind_of_work(text: &str) -> Option<&'static str> {
 
 /// Words that say nothing about the job.
 const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
-    is as it by that this what which where who why when take make get show go use studio place game \
+    is as it by that this what which where who why when one take make get show go use studio place game \
     file files code script scripts source instance instances part parts object objects change \
     changes changing image images";
 
 /// Words for a job that Roblox's documentation has pages on as well.
 const SHARED: &str = "start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
-    new create import export players color text point animation cycle motion \
+    pass product value move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon";
 
 /// The most commands a misspelled name or a job is answered with.
@@ -237,16 +315,16 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
         .filter(|command| !command.is_hide_set())
         .map(Command::get_name)
         .filter(|name| JOBS.iter().all(|(line, _)| line != name));
-    let lines = JOBS.iter().copied().chain(others.map(|name| (name, "")));
+    let online = ONLINE.iter().map(|(line, _, asks)| (*line, *asks));
+    let others = others.map(|name| (name, ""));
+    let lines = JOBS.iter().copied().chain(online).chain(others);
     let (mut best, mut found) = ((1, 0, 0), Vec::new());
     let (mut ours, mut named) = (false, false);
     for (line, asks) in lines {
         let name = line.split(" -").next().unwrap_or(line);
         let command = root.find_subcommand(name);
-        let names = command
-            .into_iter()
-            .flat_map(|command| std::iter::once(name).chain(command.get_all_aliases()))
-            .collect::<Vec<_>>();
+        let aliases = command.into_iter().flat_map(Command::get_all_aliases);
+        let names = std::iter::once(name).chain(aliases).collect::<Vec<_>>();
         let help = about(root, line);
         let own = |word: &str| holds(asks, word) || name == line && names.contains(&word);
         let part = |word: &str| names.iter().any(|name| holds(name, word));
@@ -323,6 +401,9 @@ fn near(parent: &Command, top: bool, name: &str) -> Vec<String> {
 /// What a command line does, as its help says: the start of the option's where
 /// it has one.
 pub(crate) fn about(parent: &Command, line: &str) -> String {
+    if let Some((_, about, _)) = ONLINE.iter().find(|(online, ..)| *online == line) {
+        return (*about).to_string();
+    }
     let (command, option) = match line.strip_prefix('-') {
         Some(option) => (Some(parent), Some(option)),
         None => {

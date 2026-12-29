@@ -20,9 +20,10 @@
 - **Projects from other people.** When a project that is new on your computer maps, links, or caches a hidden or system folder, or all of `Documents`, Renium asks you to allow it once: `rbx cfg set trustedProjects PATH`. Folders beside the project, such as `"$path": "../shared"`, workflows, and projects you already had work as before.
 - **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 - **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
-
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
 - **Open Cloud calls wait out Roblox's rate limits.** A call that comes too early waits as long as Roblox says and then goes on, where it used to give up after 15 seconds. Refusals give Roblox's own sentence.
+- **`rbx docs` knows more jobs.** `rbx docs ban a player`, `restart servers` or `make a game pass` now names the `rbx oc` command that does it. Before, it only showed Roblox's instructions for its website. It also knows more everyday questions, such as `undo my last push` or `simulate slow internet`.
+- **Data files as instances, explained.** The configuration guide shows how prices in a JSON file or texts in a CSV file become instances of the game (`adapters`), and `rbx ad --help` says what each of its commands does.
 
 ### Bug fixes
 
