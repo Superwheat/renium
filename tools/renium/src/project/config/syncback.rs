@@ -1115,7 +1115,7 @@ pub(crate) fn projected_settings_writes(
     }
     let owners = reverse_owners(loaded)?;
     let fields = projection_field_owners(loaded, stage)?;
-    let apart = stage.made_targets();
+    let apart = made_outside_stores(loaded, stage, &staged)?;
     let before = reverse_parts(loaded, (&owners, &fields, apart.clone()), &staged, &staged)?;
     let after = reverse_parts(loaded, (&owners, &fields, apart), &documents, &staged)?;
     // Each reads every script of its service, which many libraries can be in.
@@ -1226,6 +1226,37 @@ fn tell_one_way_adapters(
     Ok(())
 }
 
+/// What the files of sync rules and of adapters make in the `staged` services
+/// and no store holds. `rbx ad build` writes what a file such as a text makes
+/// into the store as well.
+fn made_outside_stores(
+    loaded: &LoadedProject,
+    stage: &ProjectionStage,
+    staged: &HashMap<String, SettingsBytecode>,
+) -> Result<Vec<ProjectTarget>> {
+    let mut apart = stage.made_targets();
+    for adapter in &loaded.project.adapters {
+        if adapter.direction == AdapterDirection::FromProject {
+            continue;
+        }
+        let service = &adapter.target.segments()[0];
+        let stored = adapter_format(adapter)?.is_reversible()
+            && match (staged.get(service), stage.services.get(service)) {
+                (Some(document), Some(record)) => with_project_target(&adapter.target, |target| {
+                    find_document_target_optional(document, target)
+                })?
+                .is_some_and(|index| {
+                    !(record.adopted).contains(&document.instances[index].settings_id)
+                }),
+                _ => false,
+            };
+        if !stored {
+            apart.push(adapter.target.clone());
+        }
+    }
+    Ok(apart)
+}
+
 /// Takes the composed services apart into what each source of the project
 /// holds of them: of `owners` with the `fields` files give, without what
 /// stands `apart` from both.
@@ -1237,11 +1268,6 @@ fn reverse_parts(
 ) -> Result<Vec<ReversePart>> {
     let mut external_targets = apart;
     external_targets.extend(owners.iter().map(|owner| owner.place()));
-    for adapter in &loaded.project.adapters {
-        if adapter.direction != AdapterDirection::FromProject {
-            external_targets.push(adapter.target.clone());
-        }
-    }
     let keeps_unknown = (loaded.project.root.ignore_unknown_instances).unwrap_or(false);
     let mut parts = Vec::new();
     let mut services = documents.iter().collect::<Vec<_>>();
@@ -1380,7 +1406,11 @@ fn plan_composed_services(
         apart.extend(studio.places_of(&made, &unsaid.path));
     }
     plan.unheld.extend(unsaid);
-    apart.extend(made.stage.made_targets());
+    apart.extend(made_outside_stores(
+        loaded,
+        &made.stage,
+        &made.services.documents,
+    )?);
     drop(studio);
     let parts = reverse_parts(
         loaded,
