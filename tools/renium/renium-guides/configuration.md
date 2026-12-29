@@ -57,7 +57,7 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 - `mounts` add another folder of the project, such as a Git submodule. `ownership` is `exclusive` unless it says `overlay` or `read-only`; an `optional` source may be missing.
 - `syncRules` say what other files become; the last match wins and `exclude` takes files out of a rule. `use` is `serverScript`, `clientScript`, `moduleScript`, `json`, `toml`, `yaml`, `csv` (a LocalizationTable), `txt`, `markdown`, `model-json`, `rbxm`, `rbxmx`, `nested-project` or `ignore`.
 
-## Leave something out of the sync
+## Leave something out of the sync, exclude a folder
 
 ```jsonc
 "globIgnorePaths": ["src/generated/**"],

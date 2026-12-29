@@ -1258,9 +1258,21 @@ impl Session {
         self.call("stop", json!({}), CLOSE_LIMIT).map(drop)
     }
 
-    /// Ends the engine with the test it runs. The place is not saved.
+    /// Ends the engine with the test it runs. The place is not saved, but the
+    /// game gets the time in which it saves, which only a stop gives it.
     pub(crate) fn close(&self) -> Result<()> {
         wait_for_notes();
+        if self.in_test() == Some(true) {
+            let asked = Instant::now();
+            let mut note = WaitNote::new();
+            let _ = self.stop_test();
+            while self.in_test() == Some(true) && asked.elapsed() < CLOSE_LIMIT {
+                note.tell(|| {
+                    "Waiting for the game to save and end, before Studio closes".to_owned()
+                });
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
         self.call("close", json!({}), CLOSE_LIMIT)?;
         // Its process ends a little later, and nobody shall wait for it then.
         let _ = fs::remove_file(self.place_file());
@@ -1296,6 +1308,7 @@ mod tests {
             let path = format!("Z:{}", place.to_string_lossy().replace('/', "\\"));
             let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
             let engine = engine.trim().parse::<u32>().ok();
+            let stopped = place.with_file_name("stopped");
             let answer = match request["method"].as_str().unwrap() {
                 "status" if place.with_file_name("busy").exists() => json!({ "result": {} }),
                 method @ ("open" | "status") => {
@@ -1307,7 +1320,7 @@ mod tests {
                         "signed_in": !place.with_file_name("signed-out").exists(),
                         "unsaved": place.with_file_name("changed").exists(),
                         "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
-                        "play": "Running(Solo)",
+                        "play": if stopped.exists() { "Stopped" } else { "Running(Solo)" },
                         "ended": "it took 9 GB",
                         "processes": [
                             { "name": "edit", "pid": 32, "unix_pid": engine },
@@ -1367,7 +1380,14 @@ mod tests {
                     assert_eq!(request["params"], asked);
                     json!({ "result": {} })
                 }
-                "close" => json!({ "result": {} }),
+                "stop" => {
+                    fs::write(stopped, "").unwrap();
+                    json!({ "result": {} })
+                }
+                "close" => {
+                    assert!(stopped.exists(), "the game had no time to save");
+                    json!({ "result": {} })
+                }
                 method => json!({ "error": { "message": format!("no {method} here") } }),
             };
             // One that hung is no longer listened to.
@@ -1401,6 +1421,7 @@ mod tests {
             let says = [
                 json!({ "result": { "preparing": "fetches" } }),
                 json!({ "error": { "message": "no place is open" } }),
+                json!({ "error": { "message": "no place is open" } }),
                 json!({ "result": {} }),
             ];
             let asked = listener.incoming().flatten().zip(says);
@@ -1409,10 +1430,13 @@ mod tests {
                 writeln!(&stream, "{says}").unwrap();
                 serde_json::from_str::<Value>(&request).unwrap()["method"].take()
             });
-            asked.take(3).collect::<Vec<_>>()
+            asked.take(4).collect::<Vec<_>>()
         });
         let engine = open();
-        assert_eq!(asked.join().unwrap(), ["status", "status", "close"]);
+        assert_eq!(
+            asked.join().unwrap(),
+            ["status", "status", "status", "close"]
+        );
         assert!(!left.place_file().exists());
         fs::remove_file(&left.0).unwrap();
         assert_eq!(open(), engine, "a second one");

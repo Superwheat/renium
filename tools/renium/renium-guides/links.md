@@ -33,6 +33,8 @@ Nothing reserves a script or an instance for one agent. Choose by what the agent
 - Studio too: one Studio per agent. In the worktree run `rbx bep -o place.rbxl`, then `rbx so place.rbxl`, before the first command that writes to Studio. Until then `ps`, `l` and `lon` act on the window the other agent uses and overwrite its work. `rbx cs` lists each window with its file. `--base ORIGINAL.rbxl` on `bep` keeps what the files do not hold.
 - One Studio and one folder, where there is no Git or no memory for a Studio each: take turns, as below. File edits need no turn. They all go through one Live Sync, never started from a second folder, and of two edits of one value the later stays.
 
+When done, commit in each worktree and merge with Git. The result reaches the main Studio through Live Sync or `rbx ps`.
+
 A window does one thing at a time. Requests wait up to 20 seconds, then name the operation that holds it; `-w 60` waits longer.
 
 ### Taking turns in one Studio
@@ -50,8 +52,6 @@ rbx turn                                             # who has Studio, for how l
 - In another agent's turn, a command that needs Studio waits 20 s (`-w 600`: longer) or says at once whose turn it is and for how long. Editing, searching, checking and building files goes on. Run `rbx turn doors 10 WHY` in the background: it ends when it is your turn.
 - Nobody is cut off. A turn begins when the running command and the Play of the one before have ended. It goes on past its time while something runs in it, and as long as nobody else wants Studio; after that, 60 s without a command end it. A turn nobody uses for 2 minutes goes to the next one, and its place in line stays for 5 minutes.
 - For a single `play -s`, `test` or edit of an instance, `-w 300` takes a place in the same line.
-
-When done, commit in each worktree and merge with Git. The result reaches the main Studio through Live Sync or `rbx ps`.
 
 ## Links: one source, several copies
 

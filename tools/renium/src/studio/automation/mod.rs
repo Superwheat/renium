@@ -50,6 +50,7 @@ pub(crate) mod monitor;
 mod movers;
 pub(crate) mod network;
 mod own_lines;
+mod own_tools;
 pub(crate) mod play_edits;
 mod play_names;
 pub(crate) mod play_news;
@@ -1082,6 +1083,8 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
                 .long_floats(&result)
                 .then(|| LONG_FLOATS_HINT.to_string())
         });
+        let has_it = own_tools::advice(&written, kept.is_some() && result["runner"] == true);
+        let hint = has_it.map(ToString::to_string).or(hint);
         if let Some(hint) = hint {
             result["hint"] = json!(hint);
         }

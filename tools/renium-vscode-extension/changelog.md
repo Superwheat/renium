@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **`rbx docs` answers questions from Renium's own guides.** A question in your own words now finds the section that answers it: `rbx docs which model costs the most gpu time` names `rbx perf scene` and shows its part of the guide. Before, most such questions got an unrelated page of Roblox's documentation. `rbx docs GUIDE WORDS`, such as `rbx docs capture-device sound`, prints one section.
+- **Agents hear of a ready tool when they start to build their own.** When a Luau chunk measures what things cost by switching them off, counts memory by hand, or leaves listeners running, its answer names the command for it, once per agent. The performance guide begins with a table of questions and commands.
+- **`rbx test --offline` runs any script.** It takes files outside `src` and `-` for a script on stdin, and shows what they print and return, so a module that only computes can be tried in a second without Studio.
+- **More of Roblox's values in tests without Studio.** Added are the missing functions of `CFrame` (`fromOrientation`, `fromEulerAnglesYXZ`, `fromAxisAngle`, `lookAlong`, `Lerp`, `ToOrientation`, `ToAxisAngle` and others), `Vector2`, and `Vector3`, `Random:NextUnitVector`, `Rect`, and `Ray`. A function that does not exist there is named in the error instead of "attempt to call a nil value".
+- **`rbx f` and `rbx q` with a service as the class.** `-c ServerStorage` that finds nothing says how to search below that service.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.
@@ -75,6 +83,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 - **Case-only renames in `rbx collab`.** Renaming a file or folder in upper and lower case alone no longer deletes it on Windows and macOS.
 - **`rbx collab start` tunnels.** Reopens the tunnel when Cloudflare drops it, works alongside your own tunnel settings, and explains why a tunnel could not open. An interrupted `cloudflared` download is no longer treated as a working binary.
 - **Whole Wally packages.** `rbx wally` previously synced only scripts, silently dropping JSON and text modules, models, sounds, UI, and accompanying properties, causing packages that need them to fail in-game. Everything now arrives as Rojo builds it; run `rbx wally` once to fetch what was missing.
+- **`rbx wally` and a push name the same files.** `rbx wally` wrote a script without children as `NAME/init.luau`, and the next push made it `NAME.luau`. The two renamed these files back and forth, and each push led to a full import at the next `rbx wally`. It now writes `NAME.luau` at once. The first run renames the files that are left in the old form.
 - **One Wally package no longer stops the rest.** Packages whose project file names a model, license, or tags no longer fail the import.
 - **`Attributes` in `meta.json` and `model.json`.** Files setting `Attributes` under `properties` (as Satchel and some other Wally packages do) no longer break builds and pushes; they are now read as in Rojo.
 - **`RunContext` in Wally packages.** Package scripts configured in `meta.json` to run on clients, the server, or as a plugin keep their context instead of becoming `Legacy`. In Rojo projects, pulls also keep such a script in its own folder.

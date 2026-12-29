@@ -86,7 +86,7 @@ rbx go 745,40,510 -p 1                            # X,Y,Z; 1500,900 is X,Z on th
 rbx go Obby.Stage1 Obby.Finish                    # without Play: the way as planned in Edit
 ```
 
-- It walks and jumps at the character's own speed and jump height, so what it reaches a player can reach. The view turns along the way as a player's does and rests on the last target. `view` says what the middle of the screen shows then.
+- It moves the player there: it walks and jumps at the character's own speed and jump height, so what it reaches a player can reach. The view turns along the way as a player's does and rests on the last target. `view` says what the middle of the screen shows then.
 - It stops in front of a character (4 studs) and of something with a prompt (2 studs), and touches everything else. `--near STUDS` changes that. `--tp` teleports, to the same place in front of the target and with the view on it. When the game puts the player back after that, a `[player]` line says so.
 - It walks around people and lets those pass who come towards it. `stoodStill` names what it waited for, where and how long. Somebody who stays in the only way is jumped over. Where there is no room for that, it names them after a few seconds. `--through Workspace.Guard` walks through that one, `--through characters` through all.
 - When no way leads to a target, it names what closes it: the wall or the closed door, and the key that opens the door, or how wide the gap is and how wide the character. Do not turn or push the character by hand then: open the door, or name a place in between.
