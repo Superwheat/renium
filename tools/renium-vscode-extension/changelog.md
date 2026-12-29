@@ -191,6 +191,7 @@
 - **One file for each script.** Where Studio opened a place again that had not been saved since a script got its first child, `rbx lon` left that script in the files twice, as `Name.luau` and `Name/init.luau`.
 - **New scripts beside a missing store file.** After `rbx ps --replace-studio` had sent a new script into a service whose store file was missing, a later push could delete the script in Studio again or stop with "Studio did not retain pushed project changes".
 - **References to what both sides moved.** Where Studio had renamed an instance and the files a folder above it, `rbx ps` and `rbx lon` asked which of two references to it to keep, though both led to the same instance. And when the files had moved an instance to another service, a reference to it could end up empty after the place was opened again without having been saved, or `rbx lon` wrote it with the old place, which the next `rbx pl` had to correct.
+- **A moved script stands in Studio once.** After `rbx lon` had brought a new script from Studio, you moved its file to another service, and Studio put something into the script meanwhile, `rbx ps` left the old one in Studio beside the new one.
 - **Moves that cannot both happen are a question.** Where the files moved a folder into one that Studio had moved into something inside that folder, `rbx ps` failed with "Settings bytecode hierarchy contains a parent cycle". It now lists the two moves for you to decide.
 
 ## 0.7.8 - 2026-12-28

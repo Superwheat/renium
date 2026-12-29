@@ -2920,8 +2920,12 @@ fn push_compared_project(
             _ => None,
         })
         .collect::<studio_order::HeldNames>();
+    let last = synced_files(context, bridge)?;
+    let is_synced = |path: &Path, entry: Option<&SnapshotEntry>| {
+        super::file_edits::held_at_last_sync(&last, path, entry)
+    };
     let left = (left.filter(|_| left_counts).zip(moved))
-        .map(|(left, moved)| left.since(&moved, &mut studio, captured))
+        .map(|(left, moved)| left.since(&moved, &mut studio, captured, is_synced))
         .transpose()?
         .flatten();
     let (mut left, compared) = still_left(context, (&project, &studio), left)?;
@@ -2929,7 +2933,6 @@ fn push_compared_project(
         super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
-    let last = synced_files(context, bridge)?;
     let before = |path: &Path| {
         push_args
             .merged_from

@@ -356,12 +356,15 @@ impl LeftAlone {
     /// With what Studio changed itself where it held `moved` before, whose ids
     /// its stores take: those `captured` whole, as one that single instances
     /// were read into has them. `None` where nothing pairs the instances of a
-    /// store, or same-named ones changed their order.
+    /// store, or same-named ones changed their order, and where `moved` is not
+    /// what the last sync has there, as `is_synced` says: the files may have
+    /// taken from Studio since then.
     pub(super) fn since(
         mut self,
         moved: &HeldEntries,
         studio: &mut ProjectSnapshot,
         captured: impl Fn(&Path) -> bool,
+        is_synced: impl Fn(&Path, Option<&SnapshotEntry>) -> bool,
     ) -> Result<Option<Self>> {
         for (path, was) in moved {
             if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
@@ -384,6 +387,9 @@ impl LeftAlone {
                 continue;
             }
             if !matches!(now.or(was), Some(SnapshotEntry::Directory)) {
+                if !self.files.contains_key(path) && !is_synced(path, was) {
+                    return Ok(None);
+                }
                 self.changed.insert(path.clone());
                 self.new.insert(path.clone());
             }

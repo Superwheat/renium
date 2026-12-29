@@ -3137,6 +3137,60 @@ fn what_studio_put_into_a_folder_the_files_moved_stands_once() -> Result<()> {
 }
 
 #[test]
+fn what_studio_put_into_a_script_goes_with_it_to_another_service() -> Result<()> {
+    let mut wrong = Vec::new();
+    for command in ["ps", "lon"] {
+        for kind in 0..16 {
+            let [by_file, holds, refers, came] = [1, 2, 4, 8].map(|bit| kind & bit != 0);
+            let fixture = day_fixture()?;
+            let below = [
+                ("tool", "Tool", "ModuleScript", "root2"),
+                ("grip", "Grip", "ModuleScript", "tool"),
+            ];
+            let mut day = day_of(&fixture, &below[..1 + usize::from(holds)])?;
+            if came {
+                let nodes = day.studio.borrow().nodes.clone();
+                day = day_of(&fixture, &[])?;
+                day.studio.borrow_mut().nodes = nodes;
+                day.run_next("lon")?;
+            }
+            let new = Node {
+                name: "Late".into(),
+                class: ["Folder", "ObjectValue"][usize::from(refers)].into(),
+                parent: Some("tool".into()),
+                source: None,
+                value: refers.then(|| "tool".into()),
+                attributes: BTreeMap::new(),
+            };
+            (day.studio.borrow_mut().nodes).insert("late".into(), new);
+            if by_file {
+                let name = ["Tool.luau", "Tool"][usize::from(holds)];
+                let into = day.root.join("src/ReplicatedStorage");
+                fs::create_dir_all(&into)?;
+                fs::rename(
+                    day.root.join("src/ServerStorage").join(name),
+                    into.join(name),
+                )?;
+            } else {
+                day.move_row("tool", ["ServerStorage", "ReplicatedStorage"], "root")?;
+            }
+            let answer = day.run_next(command)?;
+            let there = day.places_there();
+            let tool = "ReplicatedStorage/Tool";
+            let mut expected = BTreeSet::from([tool.to_string(), format!("{tool}/Late")]);
+            expected.extend(holds.then(|| format!("{tool}/Grip")));
+            if there != expected {
+                wrong.push(format!(
+                    "{command}, by file: {by_file}, holds: {holds}, refers: {refers}, came: {came}: {there:?}: {answer}"
+                ));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
 fn moves_of_both_sides_that_put_two_instances_into_each_other_wait_for_a_decision() -> Result<()> {
     for (older, waits) in [(false, false), (true, false), (false, true), (true, true)] {
         let fixture = day_fixture()?;
@@ -4500,6 +4554,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384,
             6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303,
             7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181,
+            8312343,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
