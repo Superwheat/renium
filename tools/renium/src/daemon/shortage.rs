@@ -18,9 +18,8 @@ const GB: u64 = 1 << 30;
 /// Below this much free memory a Studio, or a test in it, can end at any
 /// moment. A small computer runs with less.
 const SHORT: u64 = 3 * GB / 2;
-/// What a Play takes beyond that: its server and its game in one window, or
-/// each window of a test with several players.
-const A_PLAY: u64 = GB;
+/// What each window of a Play takes beyond that, of an empty place.
+const A_PLAY: u64 = 5 * GB / 2;
 pub(crate) const A_STUDIO: u64 = 2 * GB;
 /// What a program has to have grown by to be told.
 const GREW: u64 = GB / 2;

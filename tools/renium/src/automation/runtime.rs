@@ -2534,8 +2534,9 @@ fn keep_running(bridge: &BridgeServer, runtime_id: &str, clients: &[Value], stat
 
 /// What the processes of a project's Studios hold, and what of them Renium can
 /// use natively.
-fn note_processes(result: &mut Value, pids: Vec<u32>) {
-    if let Some(memory) = crate::daemon::shortage::known(&pids) {
+/// `pids` are the Edit windows, `windows` also those of their Plays.
+fn note_processes(result: &mut Value, pids: Vec<u32>, windows: &[u32]) {
+    if let Some(memory) = crate::daemon::shortage::known(windows) {
         result["memory"] = json!(memory);
     }
     if pids.len() == 1 {
@@ -2666,18 +2667,17 @@ fn studio_status_result(
     if controller_play_running == Some(false) && controller_play_starting == Some(false) {
         clients.retain(|client| client["role"] == "edit");
     }
-    let mut pids = clients
-        .iter()
-        .filter(|client| client["role"] == "edit")
-        .filter_map(|client| {
-            client["pid"]
-                .as_u64()
-                .and_then(|pid| u32::try_from(pid).ok())
-        })
-        .collect::<Vec<_>>();
-    pids.sort_unstable();
-    pids.dedup();
-    note_processes(&mut result, pids);
+    let pids = |edit_only: bool| {
+        let clients = clients.iter();
+        let clients = clients.filter(|client| !edit_only || client["role"] == "edit");
+        let mut pids = clients
+            .filter_map(|client| u32::try_from(client["pid"].as_u64()?).ok())
+            .collect::<Vec<_>>();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    };
+    note_processes(&mut result, pids(true), &pids(false));
     note_busy(bridge, &mut clients);
     crate::studio::diagnosis::note_outdated(&mut clients);
     result["clients"] = json!(clients);
