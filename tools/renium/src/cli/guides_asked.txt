@@ -20,6 +20,8 @@ measure a list of things | performance#What costs
 which lamp redraws its shadows | performance#What costs
 what moves and makes shadows redraw | performance#What costs
 cost of a moving fan | performance#What costs
+why does this lamp redraw its shadows | performance#What costs
+what changed | data-inspect#Compare
 what do the scripts of each thing cost | performance#What costs
 go on with a measurement that was interrupted | performance#What costs
 what costs most fps | performance#What costs;performance#Is it faster

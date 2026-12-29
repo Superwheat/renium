@@ -158,7 +158,7 @@ const JOBS: &[(&str, &str)] = &[
     ),
     (
         "perf changing",
-        "moves moving change changes changing redraw redraws again lamp lamps shadow shadows cost costs",
+        "moves moving every frame redraw redraws lamp lamps shadow shadows cost costs",
     ),
     (
         "perf --variant",
@@ -352,7 +352,7 @@ pub(crate) fn kind_of_work(text: &str) -> Option<&'static str> {
 
 /// Words that say nothing about the job.
 const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
-    is as it by that this what which where who why when until now were was did one take make get show see go use";
+    is as it by that this what which where who why when its until now were was did one take make get show see go use";
 
 /// Words for what nearly every job is done to.
 const THINGS: &str = "studio place game file files code script scripts source instance instances part parts \
@@ -368,7 +368,7 @@ const SHARED: &str = "automatic updates start end run history property attribute
     pass product move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon every each thing model effect light lights shadow \
     asset texture mesh sounds animations loaded most remote remotes event after fires begin begins \
-    around behind below shape flicker faces z fighting wait moves moving again lamp lamps everything during names \
+    around behind below shape flicker faces z fighting wait moves moving lamp lamps everything during names \
     happens count list class many several long keep connection connections loop minutes module without \
     another turn turns before same result answer write pass off switch luau scope single drawing";
 
