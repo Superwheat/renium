@@ -10395,6 +10395,9 @@ pub(crate) fn reconciliation_property_is_always_engine_state(
         // Workspace.InsertPoint is transient editor insertion state: reflection
         // marks it DoesNotSerialize and pushes already leave it alone.
         || class_name == "Workspace" && name == "InsertPoint"
+        // Whether the chat has shown its hint about translation. Studio sets
+        // it by itself once a place is open.
+        || class_name == "TextChatService" && name == "ChatTranslationFTUXShown"
         // The deprecated numeric id is the engine's per-place index of the
         // CollisionGroup name; a copy placed in another place gets another id.
         || name == "CollisionGroupId"

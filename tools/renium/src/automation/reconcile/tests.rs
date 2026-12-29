@@ -1085,6 +1085,7 @@ fn studio_checkpoint_requires_uninterrupted_clean_tracking() {
 fn retention_checks_distinguish_editor_state_and_authored_attributes() {
     for (class, name) in [
         ("Workspace", "InsertPoint"),
+        ("TextChatService", "ChatTranslationFTUXShown"),
         ("WeldConstraint", "State"),
         ("GuiObject", "AbsoluteSize"),
         ("Sound", "TimeLength"),
