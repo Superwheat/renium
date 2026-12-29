@@ -31,7 +31,10 @@ pub(crate) fn choose() -> Chosen {
     let Some(command) = command_of_thread() else {
         return Chosen::default();
     };
-    let mut pools = POOLS.lock_recover();
+    choose_of(&mut POOLS.lock_recover(), command)
+}
+
+fn choose_of(pools: &mut Vec<Pool>, command: u64) -> Chosen {
     let own = |pool: &Pool| pool.command == command && !pool.is_free();
     let at = (pools.iter().position(own)).or_else(|| pools.iter().position(Pool::is_free));
     let at = at.unwrap_or_else(|| {
@@ -60,32 +63,26 @@ fn another(beside: usize) -> Option<rayon::ThreadPool> {
 
 /// Ends the threads of the pools that no command used since the last call.
 pub(crate) fn let_go() {
-    POOLS.lock_recover().retain_mut(|pool| {
+    let_go_of(&mut POOLS.lock_recover());
+}
+
+fn let_go_of(pools: &mut Vec<Pool>) {
+    pools.retain_mut(|pool| {
         std::mem::take(&mut pool.used) || pool.threads.is_none() || !pool.is_free()
     });
 }
 
 #[test]
 fn commands_beside_each_other_work_on_threads_of_their_own() {
-    use crate::app::context::select_automation_for_thread;
-    let command = || select_automation_for_thread(None, "project".into(), None);
-    let _first = command();
-    let (shared, again) = (choose(), choose());
+    let mut pools = Vec::new();
+    let [shared, again, own] = [1, 1, 2].map(|command| choose_of(&mut pools, command));
     assert!(shared.is_none() && Arc::ptr_eq(&shared, &again));
-    let beside = std::thread::spawn(move || {
-        let _second = command();
-        let own = choose();
-        let threads = own
-            .as_ref()
-            .as_ref()
-            .map(rayon::ThreadPool::current_num_threads);
-        assert!(threads.is_some_and(|threads| threads <= rayon::current_num_threads()));
-    });
-    beside.join().unwrap();
-    drop((shared, again));
-    assert!(choose().is_none());
-    let_go();
-    assert_eq!(POOLS.lock_recover().len(), 2);
-    let_go();
-    assert_eq!(POOLS.lock_recover().len(), 1);
+    let threads = (own.as_ref().as_ref()).map(rayon::ThreadPool::current_num_threads);
+    assert!(threads.is_some_and(|threads| threads <= rayon::current_num_threads()));
+    drop((shared, again, own));
+    assert!(choose_of(&mut pools, 3).is_none());
+    let_go_of(&mut pools);
+    assert_eq!(pools.len(), 2);
+    let_go_of(&mut pools);
+    assert_eq!(pools.len(), 1);
 }
