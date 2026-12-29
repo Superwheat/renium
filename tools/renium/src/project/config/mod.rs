@@ -67,8 +67,9 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, ToldPlace, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
-    own_files, projection_source_owner_paths, rewrite_staged_stores, services_of_source,
-    services_of_sources, stage_pushed, stage_some, stage_to_build, stage_to_read,
+    own_files, plain_stamps_below, projection_source_owner_paths, rewrite_staged_stores,
+    services_of_source, services_of_sources, stage_pushed, stage_some, stage_to_build,
+    stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -109,6 +110,8 @@ struct ProjectionInputs {
     taken: SystemTime,
     roots: HashMap<String, PathBuf>,
     stamps: HashMap<(String, PathBuf), ProjectionInputStamp, ahash::RandomState>,
+    /// The length and the time of each file whose stamp is its digest.
+    digested: HashMap<(String, PathBuf), ProjectionInputStamp, ahash::RandomState>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +127,7 @@ static PROJECTION_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectionCacheEntry>>>
 /// Ends what this process keeps of staged copies, and leaves those that no
 /// command reads to the next process.
 pub(crate) fn drop_projection_cache() -> usize {
+    crate::snapshot::export::drop_sent_stages();
     let Some(cache) = PROJECTION_CACHE.get() else {
         return 0;
     };

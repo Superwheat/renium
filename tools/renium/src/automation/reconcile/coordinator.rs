@@ -2745,6 +2745,7 @@ impl Coordinator {
         let pair_lock = self.pair_lock(key);
         let phase = Instant::now();
         let _pair = pair_lock.lock_recover();
+        let _listed = crate::system::listing::ListedOnce::begin();
         log_reconcile_timing("incremental pair lock", phase);
         let phase = Instant::now();
         let mut record = load_record(context, key)?.context("Reconciliation state is missing")?;
