@@ -10,7 +10,7 @@ from run import Context, Scenario
 PAD = (
     "local s = Instance.new('ScreenGui') s.Name = 'Pad' s.Parent = game.StarterGui "
     "local function button(name, x) local b = Instance.new('TextButton') b.Name = name b.Text = name b.Size = UDim2.fromOffset(120, 80) b.Position = UDim2.fromOffset(x, 200) b.Parent = s return b end "
-    "button('One', 200) button('Two', 400) local k = button('Knob', 600) "
+    "button('One', 500) button('Two', 650) local k = button('Knob', 800) "
     "local c = Instance.new('LocalScript') c.Name = 'Count' c.Source = [[local U = game:GetService('UserInputService') local s = script.Parent "
     "for _, n in { 'One', 'Two' } do s[n].Activated:Connect(function() s:SetAttribute(n, (s:GetAttribute(n) or 0) + 1) end) end "
     "U.InputBegan:Connect(function(i) if i.KeyCode ~= Enum.KeyCode.Unknown then s:SetAttribute('Key', i.KeyCode.Name) end end) "
@@ -99,7 +99,7 @@ def touch_drag_and_gamepad(ctx: Context):
         seen = ctx.rbx("lc", SEEN, "1", timeout=60).get("results")[0]
         ctx.expect(seen.get("One") == 1 and seen.get("Two") == 1, f"two fingers: {seen}")
         ctx.rbx("dev", "off", timeout=60)
-        ctx.rbx("inp", "-p", "1", "drag", "Pad.Knob", "760,240", timeout=60)
+        ctx.rbx("inp", "-p", "1", "drag", "Pad.Knob", "960,240", timeout=60)
         seen = ctx.rbx("lc", SEEN, "1", timeout=60).get("results")[0]
         ctx.expect(60 <= (seen.get("Dragged") or 0) <= 140, f"the drag: {seen}")
         ctx.rbx("inp", "-p", "1", "key", "ButtonX", "stick", "L", "0,1", "wait", "300", "stick", "L", "0,0", timeout=60)
