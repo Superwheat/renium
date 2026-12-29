@@ -5,11 +5,16 @@
 
 use std::ffi::OsString;
 use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 
-use super::{hold_start_turn, holds_ports, memory, spawn_shared_daemon};
+use super::{
+    hold_start_turn, holds_ports, is_default_daemon, memory, retire_daemon_record,
+    spawn_shared_daemon,
+};
 use crate::app::output::log_global;
 use crate::app::update;
 use crate::automation::State;
@@ -27,6 +32,8 @@ const BETWEEN: Duration = Duration::from_millis(250);
 /// A place that needs this much by itself must not renew its daemon in a row.
 const SETTLED: Duration = Duration::from_secs(300);
 pub(crate) const TAKES_TO_END: Duration = Duration::from_secs(20);
+/// How long nobody has asked anything of a daemon that nobody needs.
+pub(super) const LEFT_AFTER: Duration = Duration::from_secs(60);
 
 pub(super) struct Renewal {
     looked: Instant,
@@ -98,11 +105,62 @@ impl Renewal {
     }
 }
 
+/// Time for the commands that still find this daemon to ask it.
+const FOUND: Duration = Duration::from_millis(200);
+
+/// Whether this daemon has to end because nobody needs it: no record leads to
+/// it, or it has a name of its own and its projects are gone. The next command
+/// that asks for the name starts it again.
+pub(super) fn is_left(
+    bridge: &BridgeServer,
+    state: &State,
+    paths: &[PathBuf],
+    record: &dyn Fn(u32) -> Result<()>,
+) -> bool {
+    if memory::quiet_for().is_none_or(|passed| passed < LEFT_AFTER)
+        || bridge.works()
+        || recording::runs()
+        || !state.collab().is_idle()
+        || !bridge.list_bridge_clients().is_empty()
+    {
+        return false;
+    }
+    let is_found = paths.iter().any(|path| leads_here(path));
+    if is_found && (is_default_daemon() || !state.lost_its_projects()) {
+        return false;
+    }
+    if is_found {
+        for path in paths {
+            let _ = retire_daemon_record(path);
+        }
+        std::thread::sleep(FOUND);
+    }
+    if memory::stop_serving(LEFT_AFTER) {
+        return true;
+    }
+    if is_found {
+        let _ = record(std::process::id());
+    }
+    false
+}
+
+/// Whether the record at `path` is the one of this daemon.
+fn leads_here(path: &Path) -> bool {
+    let record = std::fs::read(path).ok();
+    let record = record.and_then(|text| serde_json::from_slice::<Value>(&text).ok());
+    record.is_some_and(|record| record["pid"] == std::process::id())
+}
+
 /// Ends once the commands that still found this daemon are told to wait for the
-/// next one, and without the cleanup of drivers and libraries, during which the
-/// system takes connections that nobody serves.
+/// next one.
+pub(super) fn end_for_another() -> ! {
+    std::thread::sleep(FOUND);
+    end()
+}
+
+/// Ends without the cleanup of drivers and libraries, during which the system
+/// takes connections that nobody serves.
 pub(super) fn end() -> ! {
-    std::thread::sleep(Duration::from_millis(200));
     // SAFETY: nothing of this process is used any more.
     #[cfg(unix)]
     unsafe {
@@ -160,6 +218,18 @@ pub(super) fn take_over_from(before: u32) -> Result<Option<File>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_record_with_its_pid_leads_to_a_daemon() {
+        let folder = crate::tests::support::temp_dir("leads-here");
+        let path = folder.join("daemon-left.json");
+        for (pid, here) in [(std::process::id(), true), (std::process::id() + 1, false)] {
+            std::fs::write(&path, format!("{{\"pid\":{pid}}}")).unwrap();
+            assert_eq!(leads_here(&path), here);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!leads_here(&path));
+    }
 
     #[test]
     fn a_successor_gets_the_command_line_of_the_first() {
