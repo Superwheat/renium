@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
@@ -63,14 +63,18 @@ pub(crate) use parts::{
     services_given_values, syncs_parts, text_with_parts, without_values, write_project_parts,
 };
 pub(crate) use reach::{distrust, ensure_reachable, is_of_git, may_change, note_since};
+#[cfg(test)]
+pub(crate) use write_back::composed_services;
 pub(crate) use write_back::{
-    Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,
+    Unheld, UnheldKind, absent_folders, files_of, retain_unmade, services_last_sent,
+    services_to_send, unheld_note,
 };
 
 pub(crate) use projection::{
-    OwnFiles, ToldPlace, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
-    own_files, projection_source_owner_paths, rewrite_staged_stores, services_of_source,
-    services_of_sources, stage_pushed, stage_some, stage_to_build, stage_to_read,
+    OwnFiles, PlainStamps, ToldPlace, files_of_service, goes_by_its_name, maps_into_service,
+    metadata_files_in, own_files, plain_stamps_below, projection_source_owner_paths,
+    rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed, stage_some,
+    stage_to_build, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -111,6 +115,8 @@ struct ProjectionInputs {
     taken: SystemTime,
     roots: HashMap<String, PathBuf>,
     stamps: HashMap<(String, PathBuf), ProjectionInputStamp, ahash::RandomState>,
+    /// The length and the time of each file whose stamp is its digest.
+    digested: HashMap<(String, PathBuf), ProjectionInputStamp, ahash::RandomState>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +132,7 @@ static PROJECTION_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectionCacheEntry>>>
 /// Ends what this process keeps of staged copies, and leaves those that no
 /// command reads to the next process.
 pub(crate) fn drop_projection_cache() -> usize {
+    crate::snapshot::export::drop_sent_stages();
     let Some(cache) = PROJECTION_CACHE.get() else {
         return 0;
     };
@@ -4781,9 +4788,37 @@ fn filter_matches(
 }
 
 fn read_jsonc(path: &Path) -> Result<Value> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    parse_jsonc_value(&text).with_context(|| format!("Invalid JSONC in {}", path.display()))
+    let (_, value) =
+        read_saved(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    value.with_context(|| format!("Invalid JSONC in {}", path.display()))
+}
+
+/// How long the save of a project file may take, which is empty or half there
+/// meanwhile, and which Windows may not let others read.
+const ONE_SAVE: Duration = Duration::from_millis(100);
+
+/// The text of the project file `path` and what it says, once a save that is
+/// under way has ended.
+pub(super) fn read_saved(path: &Path) -> std::io::Result<(Vec<u8>, Result<Value>)> {
+    let started = Instant::now();
+    loop {
+        let read = fs::read(path).map(|text| {
+            let value = std::str::from_utf8(&text).map_err(anyhow::Error::from);
+            let value = value.and_then(parse_jsonc_value);
+            (text, value)
+        });
+        let is_whole = matches!(&read, Ok((_, Ok(_))));
+        if is_whole || started.elapsed() > ONE_SAVE || !is_just_written(path) {
+            return read;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn is_just_written(path: &Path) -> bool {
+    let written = fs::metadata(path).and_then(|file| file.modified());
+    // The clock of a file can be ahead of ours.
+    written.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < ONE_SAVE) || at.elapsed().is_err())
 }
 
 fn rojo_project_value(value: Value) -> Result<Value> {

@@ -171,6 +171,7 @@ pub struct ProtocolError {
 /// structured detail the daemon attached for the command's JSON error.
 #[derive(Debug)]
 pub struct DaemonFailure {
+    pub code: String,
     pub message: String,
     pub detail: Option<Value>,
 }
@@ -186,6 +187,7 @@ impl std::error::Error for DaemonFailure {}
 impl From<ProtocolError> for DaemonFailure {
     fn from(error: ProtocolError) -> Self {
         Self {
+            code: error.c,
             message: error.m,
             detail: error.d,
         }

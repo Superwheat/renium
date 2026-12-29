@@ -124,7 +124,9 @@ pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use left_stores::LeftStores;
 pub(crate) use lost_stores::*;
-pub(crate) use mapped::{refuse_unmapped, remember_mapped};
+pub(crate) use mapped::{
+    Mapped, mapped_anew, refuse_unmapped, remember_mapped, unmapped_in_studio, unmapped_message,
+};
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
     Chosen, Followed, InLine, Reach, files_beside_unreadable, files_that_cannot_go,
