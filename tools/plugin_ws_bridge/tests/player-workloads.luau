@@ -292,6 +292,10 @@ do
 	assert(waiting == "has no character", "a character that Studio is about to spawn is waited for")
 	after = game.ready(10)
 	assert(after > 5 and after < 5.1, `a game that takes the character away is not waited for, took {after}`)
+	assert(game.watcher.playerState({}).isLate, "the server is asked whether one still comes")
+	game.spawn(0).Parent = nil
+	game.ready(20)
+	assert(not game.watcher.playerState({}).isLate, "a client that takes its character out of the world has it")
 	game = client()
 	after = game.ready(20, { [9] = function() game.spawn(0) end }, nil, 0.5)
 	assert(after > 9, `a slow computer's character is waited for, took {after}`)

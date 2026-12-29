@@ -54,6 +54,22 @@ pub(super) fn of(title: &str) -> Option<&'static str> {
     same.or(known.first()).map(|(.., meaning)| *meaning)
 }
 
+/// What `rbx perf means` says of the scopes of exactly this name, if it is a
+/// name that nobody takes for another word.
+pub(crate) fn named(name: &str) -> Option<String> {
+    let letters = name.as_bytes().windows(2);
+    let joined = |pair: &[u8]| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase();
+    if !name.contains('_') && !letters.into_iter().any(joined) {
+        return None;
+    }
+    let own = OWN.iter().filter(|(own, _)| *own == name);
+    let own = own.map(|(own, meaning)| format!("{own}: {meaning}"));
+    let known = entries().filter(|(_, known, _)| known.rsplit("::").next() == Some(name));
+    let known = known.map(|(page, known, meaning)| format!("{page}/{known}: {meaning}"));
+    let told = Vec::from_iter(own.chain(known).take(3));
+    (!told.is_empty()).then(|| told.join("\n"))
+}
+
 /// What every scope means whose name holds one of these words, those of just
 /// that name first.
 pub(in crate::studio::automation) fn find(words: &[String], top: usize) -> Value {
@@ -104,6 +120,13 @@ mod tests {
         assert!(of("Render/Scene2D").unwrap().contains("Not the game's"));
         assert!(of("Jobs/Heartbeat(Default;Game)").is_some());
         assert_eq!(of("Pets"), None);
+        assert!(
+            named("updatePerform")
+                .unwrap()
+                .contains("::updatePerform: ")
+        );
+        assert!(named("Id_Screen").is_some());
+        assert_eq!(named("Physics"), None);
         let found = find(&["scene2d".into(), "myLabel".into()], 5);
         let first = found["means"][0].as_str().unwrap();
         assert!(first.starts_with("Scene2D: "), "{found}");

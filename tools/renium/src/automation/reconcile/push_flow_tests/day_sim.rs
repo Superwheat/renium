@@ -5836,6 +5836,90 @@ fn a_moved_script_keeps_its_attributes_that_the_open_place_lacks() -> Result<()>
     Ok(())
 }
 
+/// A store another tool wrote can hold the text of a script itself.
+#[test]
+fn a_script_whose_text_is_in_the_store_alone_reaches_studio_and_gets_its_file() -> Result<()> {
+    for steps in [
+        &["ps"][..],
+        &["lon"],
+        &["ps", "pl"],
+        &["pl", "ps"],
+        &["ps", "lon", "pl"],
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("box", "Box", "Folder", "root")])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let above = document.instances.iter().position(|row| row.name == "Box");
+        let [id, name, class] = ["text1", "Text", "ModuleScript"].map(String::from);
+        let mut row = SettingsBytecodeInstance::new(id, name, class, above);
+        row.properties
+            .insert("Source".into(), json!("return 'text'\n"));
+        document.instances.push(row);
+        fs::write(&store, encode_settings_bytecode(&document)?)?;
+        let texts = |day: &Day| {
+            let studio = day.studio.borrow();
+            let named = studio.nodes.values().filter(|node| node.name == "Text");
+            named.map(|node| node.source.clone()).collect::<Vec<_>>()
+        };
+        for step in steps {
+            day.run(step)
+                .with_context(|| format!("{steps:?}: {step}"))?;
+        }
+        assert_eq!(texts(&day), [Some("return 'text'\n".into())], "{steps:?}");
+        let file = day.root.join("src/ReplicatedStorage/Box/Text.luau");
+        assert_eq!(fs::read_to_string(&file)?, "return 'text'\n", "{steps:?}");
+        let rows = SettingsBytecode::read_file(&store)?.instances;
+        let row = rows.iter().find(|row| row.name == "Text");
+        let row = row.context("The script lost its row")?;
+        assert!(!crate::editor::paths::has_own_text(row), "{steps:?}");
+        fs::remove_file(&file)?;
+        day.run("ps")?;
+        assert_eq!(texts(&day), [], "{steps:?}");
+        assert!(!file.exists(), "{steps:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replacing_push_finds_the_scripts_of_a_lost_store_where_studio_moved_them() -> Result<()> {
+    for renamed in ["box", "tool"] {
+        for next in ["lon", "pl"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("box", "Box", "Folder", "root"),
+                    ("level", "Level", "StringValue", "box"),
+                    ("tool", "Tool", "ModuleScript", "level"),
+                ],
+            )?;
+            let name = |day: &Day, id: &str| day.studio.borrow().nodes[id].name.clone();
+            let count = day.studio.borrow().nodes.len();
+            (day.studio.borrow_mut().nodes.get_mut(renamed).unwrap()).name = "Other".into();
+            let file = day.root.join("src/ReplicatedStorage/Box/Level/Tool.luau");
+            fs::write(&file, "return 'files'\n")?;
+            let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+            let held = fs::read(&store)?;
+            fs::remove_file(&store)?;
+            day.run("ps --replace-studio")?;
+            assert_eq!(day.studio.borrow().nodes.len(), count, "{renamed}");
+            let source = day.studio.borrow().nodes["tool"].source.clone();
+            assert_eq!(source.as_deref(), Some("return 'files'\n"), "{renamed}");
+            fs::write(&store, held)?;
+            day.run(next)?;
+            assert_eq!(day.studio.borrow().nodes.len(), count, "{renamed}, {next}");
+            assert_eq!(name(&day, renamed), "Other", "{next}");
+            assert!(!file.exists(), "{renamed}, {next}");
+            let texts = day.scripts()?;
+            assert_eq!(texts.len(), 1, "{renamed}, {next}: {texts:?}");
+            let text = fs::read_to_string(day.root.join(&texts[0]))?;
+            assert_eq!(text, "return 'files'\n", "{renamed}, {next}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -5890,7 +5974,7 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 3] = [8600000457, 8600002152, 1540000567];
+    const FAILED: [u64; 4] = [8600000457, 8600002152, 1540000567, 1540000163];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
     });

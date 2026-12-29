@@ -628,6 +628,8 @@ pub(super) fn edits_over_studio(
         };
         scripts = beside.settle(&settled, [both.to_mut(), &mut baseline])?;
     }
+    let stores = lost.iter().filter(|_| replace);
+    lost_stores::name_scripts_as_studio(&mut both, &files, aligned, stores)?;
     for (path, store) in &settled {
         let store = SnapshotEntry::file(store.clone());
         both.to_mut().entries.insert(path.clone(), store);

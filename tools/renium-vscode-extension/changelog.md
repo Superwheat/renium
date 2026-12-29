@@ -34,6 +34,7 @@
 - **Notes about pictures that were not true are gone.** Faces that flicker are named only where the camera of the picture sees them, not behind a wall. A character of its own build whose shoes stand on the floor is no longer called sunk into it.
 - **"No connected Studio found" with Studio connected.** `rbx lon` and other commands that need Studio's process could now and then say this while several commands ran at the same time.
 - **A single frame says what was unusual.** `--frame N` compares it with others from all over the recording. Before, it was compared with itself.
+- **Starts while Roblox is slow to send a character.** `rbx play -s` came back after 5 s with "has no character", and the interface and the tools a setup had given out were missing. A start now waits up to 30 s for a player's first character. Games that spawn nobody by themselves are still not waited for.
 
 ## 0.8.0 - 2026-12-29
 
@@ -52,6 +53,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 **Speed and macOS captures and input**
 
 - **Faster project startup.** Renium's background process is ready in about 0.2 s on Windows (was 0.3 to 0.7 s). When agents open 16 projects at the same moment, all of them are ready within 0.6 s; in 0.7.8 they started one after the other, and the last one took 6 to 18 s.
+- **Commands start sooner on Windows.** Every `rbx` command now begins about 7 ms earlier, because three more Windows libraries are loaded only when a command needs them. What is left takes hardly longer than starting an empty program.
 - **First pull or push in half the time in small places.** With a freshly started background process, `rbx pl` and `rbx ps` take about 0.45 s on macOS (was 0.9 s) and save 0.4 to 0.7 s on Windows by asking Studio for all small services' values in one request instead of one per each of the 18 services.
 - **Faster edits while the place is closed.** `rbx se`, `rbx ps`, and `rbx l` check running programs 3 times instead of 7 to confirm no Studio has the place open. On a Linux machine with 2,650 processes, that accounted for most of the 0.5 s of `rbx se`.
 - **Screenshots on macOS without Screen Recording permission.** `rbx sc` and `rbx inp` screenshots now capture directly from Studio, like recordings. They no longer ask for permission, cover every client of a multiplayer test, include Roblox's menu, chat, and player list, and take about a quarter of a second (was 0.7 to 1.0 s).
@@ -146,6 +148,8 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 
 **Sync, scripts, references, and crash safety**
 
+- **Scripts whose text is only in `instances/`.** When another tool or a merge had put the text of a new script into an `instances/` store instead of a file, `rbx ps` and `rbx lon` removed the script from the project without a word, and Studio never got it. It gets its file now and reaches Studio.
+- **`rbx ps --replace-studio` while a store is missing.** When a file in `instances/` was missing and Studio had renamed or moved a folder or script of that service, this push created its scripts a second time under the old name, and the next sync brought the copies into the files, too. It now sends their text to the scripts Studio has.
 - **Moving a script that an unsaved place lacks.** When Studio opened a place again that was not saved after the last sync, and the file of a script missing there was then moved or renamed, the script came to Studio without its attributes and other properties, which were gone from the project, too. It keeps them now.
 - **Interrupted commands leave no half edits.** If `rbx` is killed, the terminal closes, or power cuts out during a move, rename, copy, or remove, the next command rolls back what the stopped one wrote (keeping edits you made in between) instead of creating duplicates like `Box_2` on retry. Covers `rbx pl`, `rbx pi` (no leftover hidden folders), `rbx rev`, and `rbx init --with baseplate`.
 - **A full disk leaves the project unchanged.** All files are written before replacing the first project file, so running out of space cannot leave a partial edit.

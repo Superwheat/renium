@@ -86,6 +86,7 @@ pub(crate) use console::{
     console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
+pub(crate) use microprofiler::named_scope;
 pub(crate) use movers::attach_script_notes;
 use network::Preset;
 pub(crate) use pushed::PushedScripts;
@@ -3855,12 +3856,14 @@ fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String
 }
 
 /// Whether the play server runs its scripts, whether it spawns a character
-/// for each player by itself, the players it lists and those who left again.
+/// for each player by itself, whose client still gets one, the players it lists
+/// and those who left again.
 #[derive(Default)]
 struct ServerPlayers {
     running: bool,
     paused: Option<String>,
     spawns: bool,
+    comes: Vec<String>,
     names: Vec<String>,
     left: Vec<String>,
 }
@@ -3885,9 +3888,20 @@ fn server_players(bridge: &BridgeServer, server: &str, limit: Duration) -> Resul
         running: listed["running"] != false,
         paused: listed["paused"].as_str().map(str::to_string),
         spawns: listed["spawns"] != false,
+        comes: names("comes"),
         names: names("players"),
         left: names("left"),
     })
+}
+
+/// What the server of the test that `edit_runtime_id` runs says of its players.
+fn test_players(bridge: &BridgeServer, edit_runtime_id: &str) -> ServerPlayers {
+    studio_play_clients(bridge, edit_runtime_id)
+        .iter()
+        .find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
+        .and_then(|server| server["runtimeId"].as_str())
+        .and_then(|server| server_players(bridge, server, PLAYERS_USABLE_TIMEOUT).ok())
+        .unwrap_or_default()
 }
 
 fn wait_for_server_to_drop(
@@ -3929,6 +3943,8 @@ fn wait_for_channel_to_close(bridge: &BridgeServer, runtime_id: &str) -> bool {
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const PLAYERS_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const PLAYERS_USABLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Roblox answers slowly at times when it is asked what a character looks like.
+const FIRST_CHARACTER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The first player a check cannot use yet, why, and how long that is waited
 /// for: he has no character, does not stand, still gets stats, tools,
@@ -3953,7 +3969,16 @@ fn unusable_player(
                 client["runtimeId"].as_str()?,
                 Some(PLAYERS_USABLE_TIMEOUT),
             );
+            let name = client["playerName"].as_str().unwrap_or("The player");
+            let still_comes = || {
+                let comes = test_players(bridge, edit_runtime_id).comes;
+                comes.iter().any(|player| player == name)
+            };
             let (waiting, limit) = match &answer {
+                Ok(state) if state["isLate"] == true && still_comes() => {
+                    let late = "has no character: Roblox still loads it".to_string();
+                    (late, FIRST_CHARACTER_TIMEOUT)
+                }
                 Ok(state) => (
                     state["waiting"].as_str()?.to_string(),
                     match &state {
@@ -3967,7 +3992,6 @@ fn unusable_player(
                     PLAYERS_USABLE_TIMEOUT,
                 ),
             };
-            let name = client["playerName"].as_str().unwrap_or("The player");
             Some((format!("{name} {waiting}"), limit))
         })
 }
@@ -4019,12 +4043,7 @@ fn attach_play_readiness(
         // Each question takes a frame of the game, so both go out together.
         let (server, unready_yet) = thread::scope(|scope| {
             let player = (needed > 0).then(|| scope.spawn(for_request(|| unready(None))));
-            let server = studio_play_clients(bridge, edit_runtime_id)
-                .iter()
-                .find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
-                .and_then(|server| server["runtimeId"].as_str())
-                .and_then(|server| server_players(bridge, server, PLAYERS_USABLE_TIMEOUT).ok())
-                .unwrap_or_default();
+            let server = test_players(bridge, edit_runtime_id);
             let player = player.map(|player| player.join().expect("a question does not panic"));
             (server, player.flatten())
         });
@@ -4692,8 +4711,7 @@ fn start_play_with_retries(
     }
 }
 
-const ALREADY_RUNNING_NOTE: &str =
-    "nothing was started: state from earlier calls remains; rbx play -r starts fresh";
+const ALREADY_RUNNING_NOTE: &str = "nothing was started: state from earlier calls remains; rbx play -r starts fresh. When it is another agent's, `-w 300` waits for its end";
 
 /// The answer of a start that found a session running: the controller's
 /// status, marked so the caller does not take what follows for a fresh
@@ -9916,6 +9934,45 @@ mod play_state_tests {
             ready("play", false).1,
             "Player1 joined and left again; the console says why (a kick)"
         );
+    }
+
+    #[test]
+    fn a_start_waits_for_a_character_that_roblox_loads_slowly() {
+        let start = |known: usize, comes: usize| {
+            let bridge = fixture();
+            data_model(&bridge, edit_info("edit", 20), |_| json!({ "ok": true }));
+            let looks = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&looks);
+            data_model(
+                &bridge,
+                play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 20),
+                move |_| {
+                    let comes = if seen.load(Ordering::Relaxed) < known {
+                        vec!["Player1"]
+                    } else {
+                        Vec::new()
+                    };
+                    json!({
+                        "ok": true, "action": "players", "running": true, "players": ["Player1"],
+                        "spawns": true, "comes": comes,
+                    })
+                },
+            );
+            let seen = Arc::clone(&looks);
+            data_model(
+                &bridge,
+                play_info("client", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Player1", 20),
+                move |_| json!({ "ok": true, "isLate": seen.fetch_add(1, Ordering::Relaxed) < comes }),
+            );
+            let args = <StartStopPlayArgs as clap::Parser>::try_parse_from(["play", "-s"]).unwrap();
+            let mut result = json!({ "mode": "play" });
+            let plan = PlayLaunchPlan::Play;
+            attach_play_readiness(&bridge, "edit", plan, &args, &thread::sleep, &mut result);
+            assert_eq!(result["notReady"], Value::Null);
+            looks.load(Ordering::Relaxed)
+        };
+        assert_eq!(start(9, 4), 5, "it comes at last");
+        assert_eq!(start(0, 4), 1, "the game took it away");
     }
 
     #[test]

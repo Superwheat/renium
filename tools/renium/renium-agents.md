@@ -111,8 +111,9 @@ Without Live Sync, Studio's changes come with `rbx pl` and file changes go with 
 
 `rbx docs` takes a question in your own words and answers with the command and what its guide says: `rbx docs which model costs the most fps`, `rbx docs undo a change`. Ask it before you write a script that measures, compares, records, waits or repeats, and when a command falls short, because it may have an option for that. Its answers are short: do not cut them with `head` or `cut`. `rbx docs` alone lists the guides, `rbx docs sync` prints one. What agents built by hand though it was there:
 
-- Switching things off to see what each costs: `rbx perf scene -p 1`, `rbx perf -p 1 --variant NAME LUAU`. What fills the memory: `rbx perf assets -p 1`.
+- Switching things off to see what each costs: `rbx perf scene -p 1 --all`, or with the paths of some; `rbx perf -p 1 --variant NAME LUAU` for states of your own. What moving things make others cost: `rbx perf changing -p 1`. What fills the memory: `rbx perf assets -p 1`.
 - Waiting for Studio to run what only computes: `rbx test --offline FILE` runs any script with the project's modules, without Studio.
-- Loops that ask again and again: `rbx wait`, and `-w 300` while another agent has Studio.
-- Comparing pictures and films: `rbx sc --same-as before.png`, `rbx sc --levels 1,8,21`, `rbx rf A.mp4 B.mp4`.
+- Loops that ask again and again: `rbx wait`. Locks and loops for a Studio that several agents share: `rbx turn NAME MINUTES WHY`, or `-w 300` for one command.
+- Reading a recording frame by frame: `rbx perf analyze FILE --scope NAME --each frame`, `--worst game`, `--during 2..4.5`.
+- A picture from each side: `rbx sc --look-at PATH --around`, which also names holes and loose pieces. Comparing pictures and films: `rbx sc --same-as before.png`, `rbx sc --levels 1,8,21`, `rbx rf A.mp4 B.mp4`.
 - Sending one probe with other values: `rbx l -f FILE -a 5`. All of a long answer: `-o FILE`. A listener for more than 120 s: `rbx lc --detach NAME`.
