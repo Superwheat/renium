@@ -316,6 +316,14 @@ fn places_below(node: &Value, place: &str) -> BTreeSet<String> {
     places
 }
 
+/// Gives the siblings of a sourcemap an order that both sides share.
+fn sort_by_name(node: &mut Value) {
+    if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+        children.iter_mut().for_each(sort_by_name);
+        children.sort_by_cached_key(|child| child["name"].to_string());
+    }
+}
+
 /// Whether `left` has every service as `made` does or as Studio, which has its
 /// instances at the places `there`.
 fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>) -> bool {
@@ -1969,8 +1977,15 @@ impl<'a> Day<'a> {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
                         let made = made.context("the files make no sourcemap")?;
-                        let [left, made] = [left, made]
-                            .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
+                        let [left, made] = [left, made].map(|map| {
+                            let mut map = serde_json::from_slice(&map).unwrap_or_default();
+                            // A moved script stands elsewhere among its siblings
+                            // until its store is written.
+                            if unsent {
+                                sort_by_name(&mut map);
+                            }
+                            map
+                        });
                         // A service as Studio has it tells of no edit beside it.
                         let there = unsent.then(|| self.places_there());
                         let either = there.is_some_and(|there| is_of_either(&left, &made, &there));
