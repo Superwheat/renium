@@ -15,7 +15,7 @@
 
 ### Bug fixes
 
-- **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`. A test now runs every command of the guides through Renium's own reading.
+- **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.
 - **Slow stops.** Renium no longer blames a slow end of a test on the game's `BindToClose` when Studio itself or a loaded computer took the time.
 - **Errors that are not the game's.** The error of Roblox's own chat (`CoreGuiChatConnections`) is no longer in the answer to a start, and the kick by which `rbx play --leave` takes a player out is no longer reported as an error.
