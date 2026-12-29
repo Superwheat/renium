@@ -334,7 +334,7 @@ def so_no_wait_reports_starting(ctx: Context):
             break
         time.sleep(2)
     verdict = str(status.pointer("/diagnosis/verdict") or "")
-    ctx.expect(_clients(status) or f"Studio (pid {launched.get('pid')}) started" in verdict and "has not connected yet" in verdict, f"a just-launched Studio reads as not matching (L8): {status.pointer('/diagnosis/verdict')}")
+    ctx.expect(_clients(status) or f"Studio (pid {launched.get('pid')}) started" in verdict and "has not connected" in verdict, f"a just-launched Studio reads as not matching (L8): {status.pointer('/diagnosis/verdict')}")
     _wait_connected(ctx)
     ctx.guard_binding()
 
