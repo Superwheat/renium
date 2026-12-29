@@ -513,6 +513,19 @@ mod tests {
         Ok(())
     }
 
+    /// Leaves the notes as the end of their process does, which removes none. A
+    /// program that another test starts holds the locks too until it runs.
+    fn stop(notes: impl IntoIterator<Item = Unfinished>) {
+        for note in notes {
+            let path = note.path.clone();
+            drop(note);
+            let is_held = || File::open(&path).unwrap().try_lock().is_err();
+            while is_held() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
     /// An edit of `FILES` that got to the first `written` of them.
     fn begun(root: &Path, written: usize) -> Result<Vec<Unfinished>> {
         let paths = FILES.map(|(path, before, after)| (root.join(path), before, after));
@@ -545,8 +558,7 @@ mod tests {
             let running = begun(&root, written)?;
             assert!(take_back_unfinished(&root)?.is_empty(), "it still runs");
             assert!(written < FILES.len() || holds(&root, true));
-            // As the end of its process does, which removes no note.
-            drop(running);
+            stop(running);
             let named = take_back_unfinished(&root)?;
             assert_eq!(
                 named.len(),
@@ -566,7 +578,7 @@ mod tests {
     #[test]
     fn what_was_written_since_an_edit_stopped_stays() -> Result<()> {
         let (root, _cleanup) = project("unfinished-since")?;
-        drop(begun(&root, 2)?);
+        stop(begun(&root, 2)?);
         let edited = root.join(FILES[1].0);
         fs::write(&edited, "moved, and edited")?;
         take_back_unfinished(&root)?;
@@ -595,7 +607,7 @@ mod tests {
         for (path, [_, before]) in &back {
             put(path, *before)?;
         }
-        drop(notes);
+        stop(notes);
         assert!(take_back_unfinished(&root)?.is_empty());
         assert!(holds(&root, false));
         let entries = committed_entries(&root)?;
@@ -629,7 +641,7 @@ mod tests {
         fs::write(notes.join("a.0"), [foreign.as_slice(), &note].concat())?;
         let own = begin_swaps(&elsewhere, swaps())?.unwrap();
         let path = own.path.clone();
-        drop(own);
+        stop([own]);
         fs::rename(path, notes.join("b.0"))?;
         fs::write(notes.join("c.0"), &note)?;
         assert!(take_back_unfinished(&root)?.is_empty());
@@ -638,7 +650,7 @@ mod tests {
         assert_eq!(fs::read_to_string(folder.join("other.txt"))?, "kept");
         // Where it was written it does count.
         let own = begin_swaps(&mine, swaps())?.unwrap();
-        drop(own);
+        stop([own]);
         assert_eq!(take_back_unfinished(&mine)?.len(), 1);
         assert_eq!(fs::read_to_string(&taken)?, "kept");
         assert!(!folder.exists());
@@ -675,7 +687,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 fs::write(root.join(&paths[0]), "mine")?;
             }
-            drop(running);
+            stop([running]);
             assert_eq!(take_back_unfinished(&root)?.len(), usize::from(swapped > 0));
             let user = fs::read_to_string(root.join(&paths[0]))?;
             assert_eq!(user, if edited { "mine" } else { "old" });

@@ -791,7 +791,24 @@ pub(crate) fn replace_file(from: &Path, path: &Path, was_readonly: bool) -> Resu
     if was_readonly {
         let _ = set_path_readonly(path, true);
     }
-    Ok(renamed?)
+    renamed.map_err(|error| held_open(error, path))
+}
+
+/// The `error` of replacing or removing the file at `path`, with the programs
+/// that keep it open.
+fn held_open(error: io::Error, path: &Path) -> anyhow::Error {
+    #[cfg(windows)]
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        let holders = super::holders::holders(path).join(", ");
+        if !holders.is_empty() {
+            return anyhow::Error::from(error).context(format!(
+                "{holders} keeps the file open; close it there, then run this again"
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    error.into()
 }
 
 /// Windows refuses to replace a file another process holds open for a
