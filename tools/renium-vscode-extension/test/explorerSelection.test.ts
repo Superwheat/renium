@@ -253,6 +253,25 @@ test("A change outside the editor refreshes the selected instance, and clears on
   }
 });
 
+test("Closing the window while the Explorer reads a service again shows no error", async () => {
+  const reload = deferred<void>();
+  const shown: string[] = [];
+  Object.assign(vscode, { window: { showErrorMessage: (text: string) => { shown.push(text); } } });
+  const view = Object.assign(Object.create(FileExplorerViewProvider.prototype), {
+    projectGeneration: 0, propertyOnlyStaleServices: new Set(), pushError: (text: string) => { shown.push(text); },
+    stopPackageCursorPolling: () => {}, model: { invalidateServices: () => {} },
+    backend: { reloadServices: () => reload.promise, dispose: () => reload.reject(new Error("Explorer backend request 3 cancelled.")) },
+  });
+  Object.assign(workspace, {
+    workspaceFolders: [{ uri: { fsPath: os.tmpdir() } }],
+    getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback, inspect: () => undefined }),
+  });
+  const pending = view.refreshServices(["Workspace"]);
+  view.dispose();
+  await pending;
+  assert.deepEqual(shown, []);
+});
+
 test("Of several folders Renium works on the chosen one, else on the first that holds a project", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "renium-folders-"));
   const [web, a, b] = ["web", "a", "b"].map((name) => path.join(root, name));
