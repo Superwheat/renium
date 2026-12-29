@@ -24,7 +24,8 @@
 //!    and an edit that moves an instance to another row is refused. A block
 //!    that the files before and after a step hold alike has the same
 //!    instances in both, with the same values, and `rows_apart` finds those
-//!    that differ.
+//!    that differ. A search for references beside the file before leaves out
+//!    only rows whose references are the same there.
 //! 5. Each read of a truncated or damaged file refuses it or gives what the
 //!    intact file gives.
 //!
@@ -635,6 +636,9 @@ fn step(
     held_alike((file, whole), (&fresh, &got)).map_err(|row| {
         format!("law 4: step {kind} of rows {rows:?} left row {row} another in a block held alike")
     })?;
+    led_out_beside((file, whole), (&fresh, &got)).map_err(|row| {
+        format!("law 4: step {kind} of rows {rows:?}: row {row} is led out otherwise and not found")
+    })?;
     told_apart((file, whole), (&fresh, &got)).map_err(|row| {
         format!("law 4: step {kind} of rows {rows:?}: row {row} is told wrong by `rows_apart`")
     })?;
@@ -690,6 +694,53 @@ fn held_alike(
     Ok(())
 }
 
+/// The first row of the later store that a search beside the one before it
+/// leaves out though a path it refers by is another than that instance had.
+fn led_out_beside(
+    (before, was): (&[u8], &SettingsBytecode),
+    (after, now): (&[u8], &SettingsBytecode),
+) -> std::result::Result<(), usize> {
+    let paths = |document: &SettingsBytecode, row: usize| {
+        let instance = &document.instances[row];
+        let mut paths = Vec::new();
+        for value in (instance.properties.values()).chain(instance.attributes.values()) {
+            for_each_reference(value, &mut |reference| {
+                let named = ["pathSegments", "pathOrdinals", "debugId"];
+                paths.extend(
+                    (reference.contains_key("pathSegments"))
+                        .then(|| named.map(|selector| reference.get(selector).cloned())),
+                );
+            });
+        }
+        paths
+    };
+    let names = (0..now.instances.len())
+        .flat_map(|row| paths(now, row))
+        .filter_map(|[segments, ..]| segments)
+        .flat_map(|segments| segments.as_array().cloned().unwrap_or_default())
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    let names = || names.iter().map(String::as_str);
+    let sought = SoughtStrings::of([].into_iter(), names(), names());
+    let by_path = |reference: &Map<String, Value>| reference.contains_key("pathSegments");
+    let found = |beside| rows_led_out(after, beside, &sought, by_path).unwrap();
+    let (all, beside) = (found(None), found(Some(before)));
+    if let Some(row) = beside.iter().find(|row| !all.contains(row)) {
+        return Err(*row);
+    }
+    let rows = (was.instances.iter().enumerate())
+        .map(|(row, instance)| (instance.settings_id.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    for row in all.into_iter().filter(|row| !beside.contains(row)) {
+        LEFT_OUT_BESIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let before = rows.get(now.instances[row].settings_id.as_str());
+        if before.is_none_or(|before| paths(was, *before) != paths(now, row)) {
+            return Err(row);
+        }
+    }
+    Ok(())
+}
+
 /// Whether each instance stands at the same row in both.
 fn stand_alike(was: &SettingsBytecode, now: &SettingsBytecode) -> bool {
     let [was, now] = [was, now].map(|document| {
@@ -722,6 +773,9 @@ fn told_apart(
 /// How often two stores of other instances held a block alike.
 static HELD_BY_ANOTHER_TREE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// How many rows with a reference a search beside another store left out.
+static LEFT_OUT_BESIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The ids a record edit gives the rows at `rows`: another id; the id of
 /// another row of the same name and class, whose row takes the first one's
@@ -1087,7 +1141,8 @@ fn led_out_as_written(
     (sought, own): (&SoughtStrings, bool),
     leads: impl Fn(&Map<String, Value>) -> bool + Sync,
 ) -> Result<(), String> {
-    let found = rows_led_out(file, sought, &leads).map_err(failed("law 2: the led out rows"))?;
+    let found =
+        rows_led_out(file, None, sought, &leads).map_err(failed("law 2: the led out rows"))?;
     let leads_in = |document: &SettingsBytecode, row: usize| {
         let instance = &document.instances[row];
         let mut led = false;
@@ -1198,7 +1253,9 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 #[test]
 fn block_stores_keep_the_laws_against_v11() {
     if run_seeds(SEEDS, run_seed) >= SEEDS {
-        assert!(HELD_BY_ANOTHER_TREE.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        for reached in [&HELD_BY_ANOTHER_TREE, &LEFT_OUT_BESIDE] {
+            assert!(reached.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        }
     }
 }
 

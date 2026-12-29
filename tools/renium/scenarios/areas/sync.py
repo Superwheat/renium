@@ -296,7 +296,8 @@ def verify_sources_counts_unchanged_scripts(ctx: Context):
 
 
 def push_with_an_open_editor_tab(ctx: Context):
-    """SYNC-026: a script open in the Studio editor receives a pushed source and verifies."""
+    """SYNC-026: a script open in the Studio editor receives a pushed source and verifies, also
+    where Luau gave it another text that its tab does not show."""
     ctx.open_studio()
     ctx.luau('game:GetService("ScriptEditorService"):OpenScriptDocumentAsync(game.ServerScriptService.Main) return true', timeout=60)
     ctx.write(MAIN, 'print("main")\nreturn 26\n')
@@ -305,10 +306,15 @@ def push_with_an_open_editor_tab(ctx: Context):
     ctx.expect_in("return 26", _source(ctx, "game.ServerScriptService.Main"), "Main in Studio")
     editor_text = ctx.luau('local d = game:GetService("ScriptEditorService"):FindScriptDocument(game.ServerScriptService.Main) return d and d:GetText() or ""')
     ctx.expect_in("return 26", editor_text or "", "open tab shows the pushed text")
+    pushed = ctx.read(MAIN)
+    _studio_edit(ctx, 'game.ServerScriptService.Main.Source = "return 9"')
+    ctx.rbx("ps", MAIN, "--replace-studio", "--yes", timeout=120)
+    texts = ctx.luau('local m = game.ServerScriptService.Main return { m.Source, game:GetService("ScriptEditorService"):FindScriptDocument(m):GetText() }')
+    ctx.expect(texts == [pushed, pushed], f"the script and its tab after the push: {texts}")
 
 
 def push_right_after_reopen_with_a_restored_tab(ctx: Context):
-    """SYNC-027 (Drift Battles, Nov 1): a tab Studio restores on reopen lags the Source; a push right
+    """SYNC-027: a tab Studio restores on reopen lags the Source; a push right
     after the reopen must still verify against the Source, and a later --verify must pass."""
     ctx.open_studio()
     ctx.luau('game:GetService("ScriptEditorService"):OpenScriptDocumentAsync(game.ServerScriptService.Main) return true', timeout=60)
