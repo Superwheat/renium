@@ -353,7 +353,7 @@ for _, breaks in { false, true } do
 		UnbindFromRenderStep = function() first = nil end,
 		PreRender = { Wait = function()
 			frame += 1
-			assert(not breaks or frame < 90, "the round is over")
+			assert(not breaks or frame < 60, "the round is over")
 			if turns then
 				if told.changed then
 					told.changed(fan.children[1], "CFrame")
@@ -398,7 +398,7 @@ for _, breaks in { false, true } do
 				ItemChanged = signal("changed"), DescendantAdded = signal("new"),
 			}, workspace = place.Workspace, shared = shared,
 			typeof = function() return "Instance" end,
-			os = { clock = function() return now end }, Enum = { CameraType = { Scriptable = "Scriptable" }, HumanoidDisplayDistanceType = {} },
+			os = { clock = function() return now end, date = function() end }, Enum = { CameraType = { Scriptable = "Scriptable" }, HumanoidDisplayDistanceType = {} },
 			task = { defer = function(handler) table.insert(deferred, handler) end }, Instance = { new = function(class)
 				stills += if class == "Humanoid" then 1 else 0
 				return { Destroy = function() stills -= 1 end }

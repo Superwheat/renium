@@ -10,15 +10,22 @@ use std::ops::{Range, RangeInclusive};
 
 pub(super) const SCENE: &str = include_str!("scene.luau");
 const RUNNER: &str = "perf-scene";
-/// How long a look at the largest things takes without `--all`, and how much of
-/// it goes into finding them.
+/// How long a look at the largest things takes without `--all`, how much of it
+/// finds those of a list, and how often each is measured at least.
 const LOOK_SECONDS: f64 = 15.0;
-const FINDING: f64 = 0.4;
+const FINDING: f64 = 0.3;
+/// Into so many parts a list is taken apart to find what takes most.
+const PARTS: usize = 8;
+const LOOK_TURNS: usize = 2;
 /// A recording ends by itself after 120 s, so another begins before a request
 /// that could last longer than this.
 const PART_SECONDS: f64 = 105.0;
 /// How long one request to Studio measures, so that little is lost with it.
 const BATCH_SECONDS: f64 = 2.0;
+/// The same where the processor draws, and how long the largest of a list are
+/// looked for there: a frame can take a third of a second.
+const DRAWN_BATCH_SECONDS: f64 = 15.0;
+const DRAWN_FINDING_SECONDS: f64 = 30.0;
 /// The same for things that change: each waits until the lamps rest again.
 const CHANGING_SECONDS: f64 = 30.0;
 /// How long it is watched what changes by itself.
@@ -27,6 +34,8 @@ const WATCH_SECONDS: f64 = 2.0;
 /// apart for.
 const SMALL: f64 = 0.02;
 const LARGE: f64 = 0.1;
+/// The share for which a short look goes into what holds others.
+const HOLDS_MUCH: f64 = 0.2;
 /// Every thing is measured until its noise is this share of a frame or of its
 /// own time, or so many times.
 const PRECISE: f64 = 0.01;
@@ -98,7 +107,18 @@ impl Thing {
             _ => 0.0,
         };
         let noise = CERTAIN * OF_MIDDLE * spread[what].max(own) / count.sqrt();
-        (middle(values), noise)
+        (middle(values), noise.max(self.gap(what)))
+    }
+
+    /// How far the two values in the middle are from what is between them: with
+    /// two turns, of which something else disturbed one, that is much.
+    fn gap(&self, what: usize) -> f64 {
+        let mut values = Vec::from_iter(self.turns.iter().map(|turn| turn[what]));
+        values.sort_by(f64::total_cmp);
+        match values.len() {
+            0 => 0.0,
+            count => (values[count / 2] - values[(count - 1) / 2]) / 2.0,
+        }
     }
 
     /// The most it surely takes of a frame, on the CPU or the GPU.
@@ -194,9 +214,11 @@ impl Survey {
 
     /// What share of a frame this is, by its time or by what it draws.
     fn share(&self, cost: &Amounts, noise: f64) -> f64 {
-        let of = |what: usize| cost[what] / self.whole[what].max(1.0);
+        let calls = |of: &Amounts| of[DRAWS] + of[SHADOWS];
+        let drawn = calls(cost) / calls(&self.whole).max(1.0);
+        let triangles = cost[TRIANGLES] / self.whole[TRIANGLES].max(1.0);
         let time = (cost[CPU].max(cost[GPU]) - noise) / self.frame().max(0.1);
-        of(DRAWS).max(of(TRIANGLES)).max(time)
+        drawn.max(triangles).max(time)
     }
 
     /// How often a thing is measured. What is drawn is known after one look.
@@ -239,7 +261,7 @@ impl Survey {
         }
         let count = match self.things.first().map(|thing| thing.list) {
             Some(List::Changing) => 1,
-            _ => CONTROLS.min(1 + among / 4),
+            _ => CONTROLS.min(1 + among / 8),
         };
         let turns = stage.without(&vec![Vec::new(); count], false)?;
         self.nothing.extend(turns);
@@ -314,14 +336,18 @@ impl Survey {
             }
         }
     }
-    /// Finds what takes most of a list: halves of it are hidden first, which
+    /// Finds what takes most of a list: parts of it are hidden first, which
     /// lead to the things that matter. The others are measured together.
     fn largest(&mut self, stage: &mut impl Stage, all: Range<usize>, until: f64) -> Result<()> {
         let list = match self.things.get(all.start) {
             Some(first) => first.list,
             None => return Ok(()),
         };
-        let mut sets = VecDeque::from([Vec::from_iter(all)]);
+        let split = |set: Vec<usize>| {
+            let parts = set.chunks(set.len().div_ceil(PARTS).max(1));
+            Vec::from_iter(parts.map(<[usize]>::to_vec))
+        };
+        let mut sets = VecDeque::from(split(Vec::from_iter(all)));
         let mut small = Vec::new();
         while !sets.is_empty() && stage.seconds() < until {
             let now = Vec::from_iter(sets.drain(..sets.len().min(stage.at_once())));
@@ -333,18 +359,17 @@ impl Survey {
             let costs = stage.without(&hidden, true)?;
             self.whole = stage.whole();
             let spread = self.spread();
-            // A quarter as many frames stray twice as much.
-            let noise = 2.0 * CERTAIN * spread[CPU].max(spread[GPU]);
-            for (mut set, cost) in now.into_iter().zip(costs) {
+            // An eighth as many frames stray three times as much.
+            let noise = 3.0 * CERTAIN * spread[CPU].max(spread[GPU]);
+            for (set, cost) in now.into_iter().zip(costs) {
                 let share = self.share(&cost, noise);
                 if share < SMALL {
                     small.extend(set);
                 } else if set.len() > 1 {
-                    let half = set.split_off(set.len() / 2);
-                    sets.extend([set, half]);
+                    sets.extend(split(set));
                 } else {
                     let at = set[0];
-                    let inner = match share > LARGE {
+                    let inner = match self.things[at].holds && share > HOLDS_MUCH {
                         true => self.open(stage, at)?,
                         false => 0..0,
                     };
@@ -355,7 +380,7 @@ impl Survey {
                                 self.things[at].turns.push(cost);
                             }
                         }
-                        false => sets.push_back(inner.collect()),
+                        false => sets.extend(split(inner.collect())),
                     }
                 }
             }
@@ -387,16 +412,16 @@ impl Survey {
     /// Measures what was found to take most, again and again until the time is
     /// up.
     fn look(&mut self, stage: &mut impl Stage, seconds: f64, top: usize) -> Result<()> {
-        self.control(stage, usize::MAX - 1)?;
+        self.control(stage, 16)?;
         for list in [List::Things, List::Looks] {
             let from = self.things.iter().position(|thing| thing.list == list);
             let count = self.things.iter().filter(|thing| thing.list == list);
             let (from, count) = (from.unwrap_or(0), count.count());
-            let left = seconds * FINDING - stage.seconds();
-            let until = match list {
-                List::Things => stage.seconds() + left / 2.0,
-                _ => seconds * FINDING,
+            let finding = match self.timed {
+                true => seconds * FINDING,
+                false => DRAWN_FINDING_SECONDS,
             };
+            let until = stage.seconds() + finding;
             self.largest(stage, from..from + count, until)?;
         }
         self.things
@@ -411,7 +436,16 @@ impl Survey {
         });
         let mut backwards = false;
         loop {
-            let few = |thing: &Thing| thing.turns.len() < *self.turns(thing.list).start();
+            let spread = self.spread();
+            let few = |thing: &Thing| {
+                let turns = *self.turns(thing.list).start();
+                let disturbed = |what: &usize| {
+                    let (_, noise) = thing.cost(*what, &spread);
+                    noise > 0.0 && noise <= thing.gap(*what)
+                };
+                thing.turns.len() < LOOK_TURNS.min(turns)
+                    || thing.turns.len() < turns && [CPU, GPU].iter().any(disturbed)
+            };
             let goes_on = self.timed && stage.seconds() < seconds;
             let mut due = Vec::from_iter(0..self.things.len());
             if !goes_on {
@@ -536,6 +570,7 @@ impl Stage for Client<'_> {
     fn at_once(&self) -> usize {
         let seconds = match self.changing {
             true => CHANGING_SECONDS,
+            false if self.scripts.undrawn => DRAWN_BATCH_SECONDS,
             false => BATCH_SECONDS,
         };
         ((seconds / self.turn_seconds) as usize).clamp(1, 200)
@@ -664,7 +699,13 @@ impl Survey {
             (self.things.iter()).filter(|thing| thing.list == list && !thing.turns.is_empty()),
         );
         things.sort_by(|a, b| {
-            let size = |thing: &Thing| (thing.surely(&spread), thing.drawn(DRAWS));
+            let size = |thing: &Thing| {
+                let first = match self.timed {
+                    true => thing.surely(&spread),
+                    false => self.share(&thing.turns[0], f64::INFINITY),
+                };
+                (first, thing.drawn(DRAWS))
+            };
             let ((a, a_draws), (b, b_draws)) = (size(a), size(b));
             b.total_cmp(&a).then(b_draws.total_cmp(&a_draws))
         });
@@ -1144,11 +1185,7 @@ mod tests {
         let mut all = survey(&game);
         all.look(&mut game, 60.0, 5).unwrap();
         let names = Vec::from_iter(all.things.iter().map(|thing| thing.name.as_str()));
-        for name in [
-            "Workspace.Hall.Wall",
-            "Workspace.Hall.Lamps",
-            "Workspace.Dust",
-        ] {
+        for name in ["Workspace.Hall", "Workspace.Hall.Lamps", "Workspace.Dust"] {
             assert!(names.contains(&name), "{names:?}");
         }
         assert!(
@@ -1160,7 +1197,7 @@ mod tests {
         assert!(
             all.things
                 .iter()
-                .all(|thing| thing.turns.len() >= *TURNS.start())
+                .all(|thing| thing.turns.len() >= LOOK_TURNS)
         );
     }
 
@@ -1200,6 +1237,18 @@ mod tests {
                 "Workspace.Fans.Fan: GPU 0.9 ±0.01 ms, CPU 0.5 ±0.01 ms, 4 draw calls, 100 triangles, 62 draw calls of shadows (4 things; CFrame 240 a second)"
             ]
         );
+    }
+
+    #[test]
+    fn one_disturbed_turn_of_two_makes_a_cost_unsure() {
+        let mut thing = game(1).thing(2);
+        thing.turns = vec![[11.0, 2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0, 0.0]];
+        let spread = [0.1; 5];
+        assert_eq!(thing.cost(CPU, &spread), (5.5, 5.5));
+        assert!(thing.surely(&spread) > 1.0 && thing.cost(GPU, &spread).1 < 0.3);
+        thing.turns.push([0.1, 2.0, 0.0, 0.0, 0.0]);
+        let (cost, noise) = thing.cost(CPU, &spread);
+        assert!(cost < 0.2 && noise < 0.2, "{cost} ±{noise}");
     }
 
     #[test]

@@ -9,7 +9,9 @@ local RunService = game:GetService("RunService")
 local Stats = game:GetService("Stats")
 -- A change is drawn in the second or third frame, and the engine puts parts that
 -- changed together again: of many it does so many a frame.
-local SETTLE, SETTLED_A_FRAME, FRAMES, SHORT, ALONE = 4, 500, 8, 2, 40
+local SETTLE, SETTLED_A_FRAME, FRAMES, SHORT, ALONE = 4, 500, 8, 1, 40
+-- So many are compared with the same frames before and after them.
+local TOGETHER = 8
 -- How long the lamps are looked at to see whether they rest.
 local RESTED = 15
 -- Without a graphics card nothing is timed, and a frame can take a second. What
@@ -37,7 +39,11 @@ local view = camera.CFrame
 -- When the scripts of a frame begin, and what its simulation and scripts took.
 -- Between them the frame waits for the display.
 local began, stepped, worked = 0, 0, 0
+-- On a Mac a frame waits for the display while it is drawn, which would count.
+-- This asks Renium's helper in Studio to leave that out for the next second.
+local FREES_DISPLAY = 5e15 + 8e12 + 1e6
 local function frame()
+	local _ = os.date("!*t", FREES_DISPLAY)
 	RunService.PreRender:Wait()
 	stepped = os.clock() - began
 	moved = math.max(moved, (camera.CFrame.Position - view.Position).Magnitude)
@@ -278,36 +284,47 @@ function scene.list(paths)
 		end
 	end
 	settle(0)
-	return { things = told(things), looks = told(looks), kinds = told(kinds), now = look(ALONE) }
+	return { things = told(things), looks = told(looks), kinds = told(kinds), now = look(FRAMES) }
 end
 
 function scene.open(number)
 	return { things = told(childrenOf(nodes[number])) }
 end
 
--- What a frame takes less without each of these.
+-- What a frame takes less without each of these. Some follow each other at once
+-- and are compared with the frames before and after all of them, short looks only
+-- with those before the first. Lamps draw their shadows anew after anything near
+-- them was hidden, so that comes before the first look too.
 function scene.without(sets, short)
 	local count = if short then SHORT else FRAMES
 	local less, sums = {}, { 0, 0, 0, 0, 0 }
-	settle(0)
-	local from = look(count)
+	local before = hide(sets[1])
+	show()
+	settle(before)
+	local from, first = look(if short then 2 * SHORT else FRAMES), 1
 	for index, set in sets do
 		local changed = hide(set)
-		settle(changed)
-		local without = look(count)
+		settle(math.max(changed, before))
+		less[index] = look(count)
 		show()
+		before = changed
+		if index < #sets and (short or index % TOGETHER ~= 0) then
+			continue
+		end
 		local to = from
-		if TIMED then
-			settle(changed)
-			to = look(count)
+		if TIMED and not short then
+			settle(before)
+			to, before = look(count), 0
 		end
-		less[index] = {}
-		for what, value in without do
-			local whole = (from[what] + to[what]) / 2
-			less[index][what] = whole - value
-			sums[what] += whole / #sets
+		for at = first, index do
+			local passed = (at - first + 1) / (index - first + 2)
+			for what, value in less[at] do
+				local whole = from[what] + (to[what] - from[what]) * passed
+				less[at][what] = whole - value
+				sums[what] += whole / #sets
+			end
 		end
-		from = to
+		from, first = to, index + 1
 	end
 	return { less = less, whole = sums, moved = moved }
 end

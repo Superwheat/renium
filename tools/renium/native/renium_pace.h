@@ -176,7 +176,7 @@ inline void Answered(Shared& shared, std::uint64_t connection) {
 /// question here, and the date is the answer.
 constexpr std::int64_t kFirst = 5'000'000'000'000'000, kKind = 1'000'000'000'000, kArgument = 1'000'000;
 constexpr int kYear = 6200;
-enum class Ask { State, Wants, FrameBegins, FrameEnds, Learn, LearnEnd, Rests, KeepsDate, Count };
+enum class Ask { State, Wants, FrameBegins, FrameEnds, Learn, LearnEnd, Rests, KeepsDate, FreesDisplay, Count };
 
 struct Question {
     Ask ask;
