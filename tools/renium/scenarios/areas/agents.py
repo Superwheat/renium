@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from areas.lifecycle import NO_WINDOW, _kill_tree
+from areas.lifecycle import NO_WINDOW, _env, _kill_tree, _run
 from run import HEADLESS, RBX, Context, Scenario
 
 MAIN = "src/ServerScriptService/Main.server.luau"
@@ -201,7 +201,7 @@ def kept_checks_stay_true(ctx: Context):
 
 
 def turns_in_one_studio(ctx: Context):
-    """TOOL-013: agents get Studio in the order in which they asked; in a turn others are told whose it is and
+    """TOOL-013: agents get Studio in the order in which they asked; in a turn other agents are told whose it is and
     may still read files; -x and the end of `-- COMMAND` give Studio to the next one."""
     ctx.open_studio()
     names = ("doors", "lamps", "roofs")
@@ -209,9 +209,10 @@ def turns_in_one_studio(ctx: Context):
         ctx.expect(ctx.rbx("turn", timeout=60).get("free") is True, "nobody has Studio at first")
         ctx.rbx("turn", "doors", "5", "fit the doors", timeout=60)
         ctx.expect(ctx.rbx("l", "--turn", "doors", "return 7", timeout=60).get("results") == [7], "a command of the turn")
-        refused = ctx.rbx("l", "-w", "1", "return 1", ok=False, timeout=60)
+        agent = _env(ctx, CLAUDECODE="1")
+        refused = _run(ctx, "l", "-w", "1", "return 1", env=agent, ok=False, timeout=60)
         ctx.expect("doors" in refused.error and "fit the doors" in refused.error, f"whose turn it is: {refused.error}")
-        ctx.rbx("sg", "print", timeout=60)
+        _run(ctx, "sg", "print", env=agent, timeout=60)
 
         waiting = {}
         for name in names[1:]:
@@ -239,6 +240,7 @@ def turns_in_one_studio(ctx: Context):
         ctx.expect(ran.code == 0 and "in the turn" in ran.stdout, f"turn -- COMMAND: {ran.stdout}{ran.stderr}")
         ctx.expect(ctx.rbx("turn", timeout=60).get("free") is True, "Studio is free after the command")
         ctx.expect(ctx.rbx("l", "return 1", timeout=60).get("results") == [1], "a command without a turn")
+        ctx.expect(_run(ctx, "l", "return 1", env=agent, timeout=60).get("results") == [1], "an agent's command without a turn")
     finally:
         for name in names:
             ctx.rbx("turn", name, "-x", ok=None, timeout=60)

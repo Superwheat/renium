@@ -721,6 +721,23 @@ def named_daemon_isolation(ctx: Context):
         ctx.rbx("dm", "stop", "scratch30", ok=None, timeout=60)
 
 
+def little_memory_is_told(ctx: Context):
+    """LIFE-090: status says how much memory is free and what Studio holds; where little is left, the next
+    command says so beside its answer."""
+    ctx.open_studio()
+    memory = ctx.rbx("status", timeout=60).get("memory")
+    ctx.expect(memory, "status has the memory")
+    try:
+        # A limit that every computer is below stands in for a full one.
+        _run(ctx, "dm", "restart", env=_env(ctx, RENIUM_SHORT_MEMORY_MB=100_000_000), timeout=90)
+        time.sleep(3)
+        short = ctx.rbx("l", "return 2", timeout=90)
+        ctx.expect(short.get("results") == [2] and "[memory]" in short.stderr + short.stdout, f"told beside the answer: {short.stdout}{short.stderr}")
+    finally:
+        ctx.rbx("dm", "restart", timeout=90)
+        ctx.rbx("status", "-w", "30", ok=None, timeout=90)
+
+
 def named_daemon_auto_start(ctx: Context):
     """LIFE-031 (L2): --daemon NAME with no such daemon starts it on its own ports and leaves the default daemon
     alone. (`--daemon NAME dm status` without NAME reports the default daemon: the NAME argument defaults to
@@ -1598,5 +1615,6 @@ SCENARIOS = [
     Scenario("LIFE-076", "output modes and errors", "small", slotted(output_modes_and_errors)),
     Scenario("LIFE-077", "--fields projection", "small", slotted(fields_projection)),
     Scenario("LIFE-078", "log levels", "small", log_levels, needs_studio=False),
+    Scenario("LIFE-090", "little memory is told", "small", slotted(little_memory_is_told), default_daemon=True),
     Scenario("LIFE-079", "simultaneous named daemon starts", "small", simultaneous_named_daemon_starts, needs_studio=False, default_daemon=True),
 ]

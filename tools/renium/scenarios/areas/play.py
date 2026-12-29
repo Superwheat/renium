@@ -1965,6 +1965,25 @@ def microprofiler_capture(ctx: Context):
         _stop(ctx)
 
 
+def scene_thing_by_thing(ctx: Context):
+    """PLAY-137: perf scene --all lists every single thing of a client's view and keeps the list in a file, which
+    --resume goes on with; --top shortens the answer alone."""
+    _play(ctx)
+    try:
+        ctx.rbx("l", "--server", "for i = 1, 6 do local p = Instance.new('Part') p.Name = 'Thing' .. i p.Anchored = true p.Position = Vector3.new(i * 5, 8, 0) p.Parent = workspace end return true", timeout=60)
+        kept = ctx.root / "all.json"
+        first = ctx.rbx("perf", "scene", "--player", "1", "--all", "--seconds", "6", "--top", "2", "--out", str(kept), timeout=180)
+        ctx.expect(kept.is_file(), f"perf scene --all: {str(first.json)[:800]}")
+        saved = kept.read_text(encoding="utf-8")
+        ctx.expect(all(f"Thing{i}" in saved for i in range(1, 7)), f"every thing in the file: {saved[:800]}")
+        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--seconds", "4", timeout=180)
+        ctx.expect("Thing" in json.dumps(again.json), f"--resume: {str(again.json)[:800]}")
+        both = ctx.rbx("perf", "scene", "--all", "--server", ok=False, timeout=60)
+        ctx.expect(both.error, "--all on the server is refused")
+    finally:
+        _stop(ctx)
+
+
 def performance_profile(ctx: Context):
     """PLAY-124: pf ls lists tiers; pf use applies a profile to the Studio pid and again after a save and
     reopen; pf off clears it."""
@@ -2272,4 +2291,5 @@ SCENARIOS = [
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
     Scenario("PLAY-135", "walk past doors and people", "small", walk_past_doors_and_people),
     Scenario("PLAY-136", "client sees what the server changed", "small", client_sees_what_the_server_changed),
+    Scenario("PLAY-137", "scene thing by thing", "small", scene_thing_by_thing, exclusive=True),
 ]
