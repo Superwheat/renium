@@ -5108,6 +5108,9 @@ function BridgePluginRuntime.start(context)
 		elseif p.action ~= "show" then
 			assert(RunService:IsEdit(), "Use --player to change networking during Play")
 		end
+		if p.action == "set" then
+			renderQuality.expect()
+		end
 		local result = networkSimulation.handle(p)
 		result.runtimeId = Config.bridgeRuntimeId
 		result.scope = if isClient then "client-process" else "studio-settings"

@@ -93,13 +93,12 @@ pub(super) fn close_toolbar(
     runtime: &str,
 ) -> Result<()> {
     let pid = bridge.studio_pid_for_runtime(target, runtime)?;
-    if input_inject::close_device_emulator_toolbar(pid)? {
-        call(
-            bridge,
-            target,
-            runtime,
-            json!({ "action": "capture-status", "closed": true }),
-        )?;
+    let status = |closed: bool| {
+        let request = json!({ "action": "capture-status", "closed": closed });
+        call(bridge, target, runtime, request)
+    };
+    if status(false)?["keepsBar"] != true && input_inject::close_device_emulator_toolbar(pid)? {
+        status(true)?;
     }
     Ok(())
 }

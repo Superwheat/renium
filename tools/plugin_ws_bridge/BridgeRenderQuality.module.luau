@@ -168,8 +168,18 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum }
 	end
 
-	-- Whether Studio kept a level that the last test only had lent. Its games save
-	-- that one, and only the end of a simulated device makes it automatic again.
+	-- Studio can bring back a level of its own as it opens its bar of devices,
+	-- levels and network. Has that end with the bar where the level is automatic.
+	function api.expect()
+		local levels = read(getSettings())
+		if levels.play == 0 and (levels.game or 0) == 0 then
+			mark.write(true)
+		end
+	end
+
+	-- Whether Studio kept a level that a test only had lent or that its bar brought
+	-- back. Its games save that one, and only the end of a simulated device makes
+	-- it automatic again.
 	function api.isLeft()
 		if not mark.read() then
 			return false
@@ -184,6 +194,12 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 
 	function api.forgetLeft()
 		mark.write(nil)
+	end
+
+	function api.isManual()
+		local service = getSettings()
+		return not api.isLeft()
+			and (service.EditQualityLevel.Value ~= 0 or not lent and service.QualityLevel.Value ~= 0)
 	end
 
 	-- Gives what puts the present levels back after Studio changed them itself.

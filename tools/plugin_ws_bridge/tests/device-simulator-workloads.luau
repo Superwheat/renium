@@ -213,7 +213,7 @@ local simulatorService = {
 	end,
 }
 
-local lentMark, savedLevel = nil, 0
+local lentMark, savedLevel, lagged = nil, 0, false
 local function quality(frames)
 	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))().create(function()
 		return renderSettings
@@ -366,7 +366,12 @@ local function dataModel(role)
 		bridgeRole = role,
 		changedAt = function() end,
 		ownEdit = function() end,
-		networkSimulation = { restore = function() end },
+		networkSimulation = {
+			restore = function() end,
+			isActive = function()
+				return lagged
+			end,
+		},
 		renderQuality = quality(),
 		assertRequestLeaseActive = function()
 			assert(authorized, "cancelled lease")
@@ -562,9 +567,9 @@ authorized = true
 playRunning = true
 refused(edit, { action = "session" }, "Renium did not start this Play session")
 refused(edit, { action = "session", launchNonce = "somebody's" }, "Renium did not start this Play session")
+lentMark, renderSettings.QualityLevel = nil, levels[4]
 local seen = client.api.enlarge({}, { 3840, 2160 })
 same(simulator.device, "iphone_7", "a phone that is recorded in a size of its own")
-renderSettings.QualityLevel = levels[4]
 seen.quality = quality().handle({ action = "set", values = { play = 21 } })
 device(edit, { action = "session", restore = seen })
 playRunning = false
@@ -575,9 +580,14 @@ ownDeviceIsBack("a Play somebody else ended while it was recorded")
 same(renderSettings.QualityLevel.Value, 4, "its graphics level")
 same(levelFound, 4, "the level that Studio finds as its simulator ends")
 
+-- What the daemon does with Studio's bar once a device is off.
 local function closeBar()
-	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+	if device(edit, { action = "capture-status" }).keepsBar then
+		return false
+	end
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel, savedLevel = levels[0], levels[0], 0
 	device(edit, { action = "capture-status", closed = true })
+	return true
 end
 
 do
@@ -589,7 +599,7 @@ do
 	device(edit, { action = "set", device = "iPhone 11" })
 	hasLevels("the levels on a device")
 	device(edit, { action = "stop" })
-	closeBar()
+	assert(not closeBar(), "a bar that shows a level set by hand")
 	hasLevels("the levels after `rbx dev stop`")
 	levelKept = levels[3]
 	device(edit, { action = "set", device = "iPhone 11" })
@@ -673,8 +683,7 @@ do
 	local calls = #edit.calls
 	device(edit, { action = "restore" })
 	assert(table.find(edit.calls, "SetDeviceAsync", calls + 1), "a simulated device ends such a level")
-	closeBar()
-	savedLevel = 0
+	assert(closeBar())
 	same(renderSettings.QualityLevel.Value, 0, "the level of tests after that")
 	same(renderSettings.EditQualityLevel.Value, 12, "the level of Edit after that")
 	assert(not restoring())
@@ -684,6 +693,15 @@ do
 	device(edit, { action = "restore" })
 	assert(not table.find(edit.calls, "SetDeviceAsync", calls + 1), "no device without such a level")
 	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+	device(edit, { action = "set", device = "iPhone 11" })
+	savedLevel, renderSettings.QualityLevel = 3, levels[7]
+	device(edit, { action = "stop" })
+	lagged = true
+	assert(not closeBar(), "a bar that shows a network set by hand")
+	assert(not restoring(), "a level left stays as long as the network needs the bar")
+	lagged = false
+	assert(closeBar(), "a level that came with the bar goes with it")
+	same(renderSettings.QualityLevel.Value, 0, "the level once the bar is closed")
 	own({ device = "iPhone 7", pixelDensity = 326 })
 end
 

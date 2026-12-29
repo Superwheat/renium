@@ -459,6 +459,12 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	local deviceSession = nil
 	-- Puts back the graphics levels from before the last change of the device.
 	local deviceLevelsBack = nil
+	local levelEnds = false
+	-- Whether a level that nobody set is to end with a simulated device, which ends
+	-- the simulated network too.
+	local function hasLevelLeft()
+		return not runtimeContext.networkSimulation.isActive() and runtimeContext.renderQuality.isLeft()
+	end
 	local endDeviceSession = nil
 	local captureProbeGui = nil
 	local captureProbeFrame = nil
@@ -5889,15 +5895,20 @@ updateMouse()
 
 		if action == "status" or action == "capture-status" then
 			if params.closed and deviceLevelsBack then
-				-- As its device bar closes, Studio puts every graphics level on automatic.
 				deviceLevelsBack()
+				levelEnds = false
 			end
 			local configured, info = configuration()
 			if action == "status" and params.includeSettle == true then
 				settleViewport(configured, configured, viewportSize(), 1)
 			end
 			local result = report(configured, info)
-			if action == "status" and not playRunning then
+			if action == "capture-status" then
+				-- Studio's bar holds the graphics level and the network as well, and
+				-- both end as it closes.
+				result.keepsBar = not levelEnds
+					and (runtimeContext.networkSimulation.isActive() or runtimeContext.renderQuality.isManual())
+			elseif not playRunning then
 				local fields = {}
 				local available, emulator = pcall(function()
 					return game:FindService("PlayerEmulatorService")
@@ -5938,8 +5949,9 @@ updateMouse()
 				runtimeContext.renderQuality.putBack(quality)
 			end
 			deviceLevelsBack = runtimeContext.renderQuality.noted()
-			if not session and runtimeContext.renderQuality.isLeft() then
+			if not session and hasLevelLeft() then
 				runtimeContext.renderQuality.forgetLeft()
+				levelEnds = true
 				service:SetDeviceAsync("hd_1080")
 				apply({ action = "stop" })
 			elseif session then
@@ -5986,6 +5998,9 @@ updateMouse()
 		end
 		local size = viewportSize()
 		deviceLevelsBack = runtimeContext.renderQuality.noted()
+		if action == "set" then
+			runtimeContext.renderQuality.expect()
+		end
 		local pendingSession = deviceSession
 		if not isClient then
 			deviceSession = if params.session == true then pendingSession or { restore = before } else nil
@@ -6507,7 +6522,7 @@ updateMouse()
 				then deviceSession.ended
 				else not running
 					and not (editDevice and editDevice.action == "set")
-					and runtimeContext.renderQuality.isLeft(),
+					and hasLevelLeft(),
 			-- The daemon tells a start Studio ignored (the call returned or never
 			-- showed the test) from one that is still coming up.
 			engineRunning = engineRunning,
