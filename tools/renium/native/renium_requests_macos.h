@@ -59,6 +59,26 @@ inline void ActOnPackage(const Input& input, void* service, void* instance, void
         [result](const std::string& text, bool done) { result->Finish(text, done); });
 }
 
+// The modes and values of played input are the ones Windows has.
+inline void Play(const Input& input, void* manager, const std::string& position) {
+    int a[3];
+    float at[3]{};
+    std::memcpy(a, input.enums, sizeof(a));
+    if (position.size() != (input.mode == 9 ? sizeof(at) : 0)) throw std::runtime_error("Invalid function request");
+    std::memcpy(at, position.data(), position.size());
+    if (input.mode == 6 || input.mode == 7)
+        At<void(void*, int)>(input.function)(manager, a[0]);
+    else if (input.mode == 8)
+        At<void(void*, int, int, int)>(input.function)(manager, a[0], a[1], a[2]);
+    else if (input.mode == 9)
+        At<void(void*, int, int, float, float, float)>(input.function)(manager, a[0], a[1], at[0], at[1], at[2]);
+    else if (input.mode == 12)
+        At<void(void*, bool, int, bool, std::shared_ptr<void>)>(input.function)(manager, a[0] != 0, a[1], false, nullptr);
+    else
+        At<void(void*, int, int, int, bool, std::shared_ptr<void>, int)>(input.function)(
+            manager, a[0], a[1], a[2] >> 1, (a[2] & 1) != 0, nullptr, 0);
+}
+
 template<class Read>
 std::shared_ptr<Completion> Request(void* service, const std::shared_ptr<void>& hold, std::string_view request,
     const std::string& body, Read read) {
@@ -95,6 +115,11 @@ std::shared_ptr<Completion> Request(void* service, const std::shared_ptr<void>& 
         throw std::runtime_error("Function binding was replaced before execution");
     if (package) {
         ActOnPackage(input, receiver, service, hold.get(), result);
+        return result;
+    }
+    if ((input.mode >= 6 && input.mode <= 9) || input.mode == 12 || input.mode == 13) {
+        Play(input, service, first);
+        result->Finish("", true);
         return result;
     }
     // The last answer may come after the place was closed, on a thread where

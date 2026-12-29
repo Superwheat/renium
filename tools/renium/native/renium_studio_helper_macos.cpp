@@ -699,6 +699,19 @@ static bool FindDataModel(
     std::lock_guard lock(DataModelCacheMutex);
     if (timing) timing->lockUs = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - lockStart).count();
+    // The place kept is the one its title names. The clients and the server of
+    // a test can have the same title, and are named by their address.
+    if (expectedModel)
+    {
+        std::uint32_t rootMask = 0;
+        std::size_t rootCount = 0;
+        DataModelScanStats stats;
+        output = reinterpret_cast<void*>(expectedModel);
+        const bool open = FindDataModelInstanceOffset(
+            expectedModel, layout.instanceOffset, layout.childrenOffset, rootMask, rootCount, stats);
+        if (!open) error = "This place is no longer open in Studio";
+        return open;
+    }
     if (CachedDataModel)
     {
         const auto cached = reinterpret_cast<std::uintptr_t>(CachedDataModel);
@@ -709,7 +722,7 @@ static bool FindDataModel(
         // A place goes by its file, its window and its own name.
         const auto named = CachedDataModelTitle == title ||
             ReadExpectedInstanceName(instance, ExpectedDataModelNames(title), name);
-        if ((!expectedModel || cached == expectedModel) && named && CachedDataModelInstanceOffset &&
+        if (named && CachedDataModelInstanceOffset &&
             CachedDataModelChildrenOffset &&
             IsDataModelInstance(instance) &&
             ReadChildren(instance, CachedDataModelChildrenOffset, children) &&
@@ -735,11 +748,6 @@ static bool FindDataModel(
     DataModelScanStats stats;
     const auto scanStart = std::chrono::steady_clock::now();
     AddCandidates(header, slide, ExpectedDataModelNames(title), candidates, stats, timing && timing->detailed);
-    if (expectedModel) {
-        candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
-            return reinterpret_cast<std::uintptr_t>(candidate.outer) != expectedModel;
-        }), candidates.end());
-    }
     if (timing)
     {
         timing->scanUs = std::chrono::duration_cast<std::chrono::microseconds>(

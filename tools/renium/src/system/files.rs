@@ -648,15 +648,17 @@ impl PreparedFile {
         Ok(Some(prepared))
     }
 
-    pub(crate) fn publish(self) -> Result<()> {
-        let prepared = std::mem::ManuallyDrop::new(self);
-        publish_temp_with_permissions(&prepared.temp_path, &prepared.path, prepared.was_readonly)
+    pub(crate) fn publish(mut self) -> Result<()> {
+        let temp_path = std::mem::take(&mut self.temp_path);
+        publish_temp_with_permissions(&temp_path, &self.path, self.was_readonly)
     }
 }
 
 impl Drop for PreparedFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temp_path);
+        if !self.temp_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.temp_path);
+        }
     }
 }
 
@@ -1056,13 +1058,28 @@ pub(crate) fn write_staged_json_streaming<T: Serialize>(path: &Path, value: &T) 
 }
 
 fn write_json_streaming_inner<T: Serialize>(path: &Path, value: &T, durable: bool) -> Result<()> {
-    replace_with(path, durable, |file, temp_path| {
+    let temp_path = temp_path_for(path);
+    let result = (|| -> Result<()> {
+        let file = create_with_folder(&temp_path, path)?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, file);
         serde_json::to_writer(&mut writer, value).context("Failed to serialize JSON")?;
-        (writer.write_all(b"\n"))
-            .and_then(|()| writer.flush())
-            .with_context(|| format!("Failed to write {}", temp_path.display()))
-    })
+        writer
+            .write_all(b"\n")
+            .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        if durable {
+            force_to_disk(writer.get_ref())
+                .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    publish_temp(&temp_path, path)
 }
 
 pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
@@ -1084,48 +1101,41 @@ pub(crate) fn atomic_write_parts<'a>(
     replace_with_parts(path, parts, true)
 }
 
-fn replace_with_parts<'a>(
-    path: &Path,
-    parts: impl IntoIterator<Item = &'a [u8]>,
-    durable: bool,
-) -> Result<()> {
-    replace_with(path, durable, |file, temp_path| {
-        for part in parts {
-            file.write_all(part)
-                .with_context(|| format!("Failed to write {}", temp_path.display()))?;
-        }
-        Ok(())
-    })
-}
-
-fn replace_with(
-    path: &Path,
-    durable: bool,
-    write: impl FnOnce(&mut File, &Path) -> Result<()>,
-) -> Result<()> {
+/// Creates `temp_path`, which becomes `path`, and the folder of that. Another
+/// command removes a folder of `.renium` that it finds empty.
+fn create_with_folder(temp_path: &Path, path: &Path) -> Result<File> {
     let make_folder = || match path.parent() {
         Some(parent) => fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display())),
         None => Ok(()),
     };
     make_folder()?;
-    let mut temp_path = temp_path_for(path);
-    let mut file = File::create(&temp_path);
-    // The end of a stage takes an empty `.renium` along.
+    let mut file = File::create(temp_path);
     if (file.as_ref()).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
         make_folder()?;
-        temp_path = temp_path_for(path);
-        file = File::create(&temp_path);
+        file = File::create(temp_path);
     }
-    let mut file = file.with_context(|| format!("Failed to create {}", temp_path.display()))?;
-    let result = write(&mut file, &temp_path).and_then(|()| {
+    file.with_context(|| format!("Failed to create {}", temp_path.display()))
+}
+
+fn replace_with_parts<'a>(
+    path: &Path,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    durable: bool,
+) -> Result<()> {
+    let temp_path = temp_path_for(path);
+    let result = (|| -> Result<()> {
+        let mut file = create_with_folder(&temp_path, path)?;
+        for part in parts {
+            file.write_all(part)
+                .with_context(|| format!("Failed to write {}", temp_path.display()))?;
+        }
         if durable {
             force_to_disk(&file)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
         Ok(())
-    });
-    drop(file);
+    })();
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
         return Err(error);

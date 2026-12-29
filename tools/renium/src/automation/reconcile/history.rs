@@ -773,7 +773,16 @@ fn selected(path: &Path, scopes: &[PathBuf]) -> bool {
 fn validate_paths(root: &Path, paths: &[PathBuf]) -> Result<()> {
     let mut seen = HashSet::new();
     for path in paths {
-        if derived_project_path(path) || !is_within_reach(root, path) {
+        let folder = path.parent().filter(|folder| !folder.ends_with(".."));
+        let folder = folder.unwrap_or(path);
+        let leads_away = path.starts_with("..")
+            && seen.insert(folder.to_path_buf())
+            && !config::may_change(root, folder);
+        if derived_project_path(path)
+            || !is_within_reach(root, path)
+            || config::is_of_git(path)
+            || leads_away
+        {
             bail!("Invalid sync history path: {}", path.display());
         }
         // A saved symlink itself can be restored; one above it has to lead to
@@ -2840,6 +2849,7 @@ mod tests {
         for path in [
             PathBuf::from("../outside"),
             PathBuf::from(".renium/state"),
+            PathBuf::from(".git/hooks/post-checkout"),
             PathBuf::new(),
             root.join("outside"),
         ] {

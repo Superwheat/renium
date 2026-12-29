@@ -189,6 +189,23 @@ pub(crate) fn ensure_reachable(root: &Path, source: &Path, what: &str) -> Result
     }
 }
 
+/// Whether `path` leads into the folder of a Git repository, in any spelling
+/// that Windows takes for it: Git runs what lies there.
+pub(crate) fn is_of_git(path: &Path) -> bool {
+    path.iter().any(|part| {
+        let part = part.to_string_lossy().to_lowercase();
+        let name = part.split(':').next().unwrap_or_default();
+        matches!(name.trim_end_matches(['.', ' ']), ".git" | "git~1")
+    })
+}
+
+/// Whether a command may write or remove `path` because the project at `root`
+/// notes it in its own files.
+pub(crate) fn may_change(root: &Path, path: &Path) -> bool {
+    !is_of_git(path.strip_prefix(root).unwrap_or(path))
+        && ensure_reachable(root, &root.join(path), "").is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +263,27 @@ mod tests {
         assert!(stood(&folder, SystemTime::now() + Duration::from_secs(60)));
         let why = distrust(&folder).unwrap();
         assert!(why.contains("rbx cfg set trustedProjects"), "{why}");
+    }
+
+    #[test]
+    fn a_note_changes_neither_git_nor_the_system() {
+        let root = crate::tests::support::temp_dir("reach-note");
+        let system = if cfg!(windows) {
+            "C:/Windows/a"
+        } else {
+            "/etc/a"
+        };
+        for (path, may) in [
+            ("src/A.luau", true),
+            (".github/a.yml", true),
+            ("lib/.gitignore", true),
+            (".git/hooks/a", false),
+            ("lib/.GIT./config", false),
+            (".git::$INDEX_ALLOCATION/config", false),
+            (system, false),
+        ] {
+            assert_eq!(may_change(&root, Path::new(path)), may, "{path}");
+        }
     }
 
     #[cfg(unix)]
