@@ -635,6 +635,13 @@ fn a_studio_is_found_while_another_command_reads_the_connections() {
         drop(read);
         assert_eq!(found.join().unwrap(), (Some(std::process::id()), 1, 1));
     });
+    let read = bridge.channels[0].sockets.lock().unwrap();
+    thread::scope(|threads| {
+        threads.spawn(|| bridge.retire_runtime("own"));
+        thread::sleep(Duration::from_millis(50));
+        drop(read);
+    });
+    assert!(bridge.channels[0].sockets.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -3328,11 +3328,7 @@ impl BridgeServer {
             .insert(runtime_id.to_string());
         for channel in &self.channels {
             let mut retired = {
-                let mut sockets = match channel.sockets.try_lock() {
-                    Ok(sockets) => sockets,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => continue,
-                };
+                let mut sockets = channel.sockets.lock_recover();
                 let keys = sockets
                     .iter()
                     .filter(|(_, socket)| socket.bridge_info.runtime_id == runtime_id)
@@ -3397,64 +3393,48 @@ impl BridgeServer {
     }
 
     pub(crate) fn choose_runtime_pin(&self, target: BridgeTarget) -> Result<RuntimePin> {
-        let lock_deadline = Instant::now() + BRIDGE_CHANNEL_LOCK_TIMEOUT;
-        let matching_socket_count = loop {
-            let mut candidates: HashMap<String, RuntimePinCandidate> = HashMap::new();
-            let mut matching_socket_count = 0usize;
-            let mut busy = false;
+        let mut candidates: HashMap<String, RuntimePinCandidate> = HashMap::new();
+        let mut matching_socket_count = 0usize;
 
-            for channel in &self.channels {
-                let mut guard = match channel.sockets.try_lock() {
-                    Ok(guard) => guard,
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                    Err(TryLockError::WouldBlock) => {
-                        busy = true;
-                        continue;
-                    }
-                };
-                self.ensure_place_unambiguous(channel, &mut guard, target)?;
-                for (role_key, socket) in guard.iter() {
-                    if !self.socket_matches_selector(role_key, socket, target) {
-                        continue;
-                    }
-                    matching_socket_count += 1;
-                    let runtime_id = socket.bridge_info.runtime_id.trim();
-                    if runtime_id.is_empty() {
-                        continue;
-                    }
-                    let role_rank = Self::role_preference_rank(role_key, target);
-                    let candidate = candidates.entry(runtime_id.to_string()).or_insert_with(|| {
-                        RuntimePinCandidate {
-                            ports: HashSet::new(),
-                            role_rank,
-                            last_focused_at: socket.last_focused_at,
-                        }
-                    });
-                    candidate.ports.insert(channel.port);
-                    candidate.role_rank = candidate.role_rank.min(role_rank);
-                    candidate.last_focused_at =
-                        candidate.last_focused_at.max(socket.last_focused_at);
+        for channel in &self.channels {
+            let mut guard = channel.sockets.lock_recover();
+            self.ensure_place_unambiguous(channel, &mut guard, target)?;
+            for (role_key, socket) in guard.iter() {
+                if !self.socket_matches_selector(role_key, socket, target) {
+                    continue;
                 }
-            }
-
-            let candidate = candidates.into_iter().max_by(|(_, left), (_, right)| {
-                right
-                    .role_rank
-                    .cmp(&left.role_rank)
-                    .then_with(|| left.ports.len().cmp(&right.ports.len()))
-                    .then_with(|| left.last_focused_at.cmp(&right.last_focused_at))
-            });
-            if let Some((runtime_id, _)) = candidate {
-                return Ok(RuntimePin {
-                    runtime_id,
-                    exact: false,
+                matching_socket_count += 1;
+                let runtime_id = socket.bridge_info.runtime_id.trim();
+                if runtime_id.is_empty() {
+                    continue;
+                }
+                let role_rank = Self::role_preference_rank(role_key, target);
+                let candidate = candidates.entry(runtime_id.to_string()).or_insert_with(|| {
+                    RuntimePinCandidate {
+                        ports: HashSet::new(),
+                        role_rank,
+                        last_focused_at: socket.last_focused_at,
+                    }
                 });
+                candidate.ports.insert(channel.port);
+                candidate.role_rank = candidate.role_rank.min(role_rank);
+                candidate.last_focused_at = candidate.last_focused_at.max(socket.last_focused_at);
             }
-            if !busy || Instant::now() >= lock_deadline {
-                break matching_socket_count;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
+        }
+
+        let candidate = candidates.into_iter().max_by(|(_, left), (_, right)| {
+            right
+                .role_rank
+                .cmp(&left.role_rank)
+                .then_with(|| left.ports.len().cmp(&right.ports.len()))
+                .then_with(|| left.last_focused_at.cmp(&right.last_focused_at))
+        });
+        if let Some((runtime_id, _)) = candidate {
+            return Ok(RuntimePin {
+                runtime_id,
+                exact: false,
+            });
+        }
 
         if matching_socket_count == 0 {
             self.selected_studio_runs()?;
@@ -3641,10 +3621,13 @@ impl BridgeServer {
     ) -> Result<u32> {
         let runtime_pin = self.runtime_pin_for_selector(target, player)?;
         for channel in &self.channels {
-            let guard = channel.sockets.lock_recover();
-            if let Some(role) = self.select_role(&guard, target, Some(&runtime_pin))
-                && let Some(socket) = guard.get(&role)
-            {
+            let found = {
+                let guard = channel.sockets.lock_recover();
+                self.select_role(&guard, target, Some(&runtime_pin))
+                    .and_then(|role| guard.get(&role).cloned())
+            };
+            // Others need the list while the system looks for the process.
+            if let Some(socket) = found {
                 return socket
                     .studio_pid
                     .map_or_else(|| Self::studio_pid_for_peer(&socket.peer, socket.port), Ok);
