@@ -507,7 +507,11 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
         None => detect_init_source_root(&root)?,
     };
     let baseplate = args.with.contains(&InitFeature::Baseplate);
-    if baseplate && root.join("instances").exists() {
+    if baseplate {
+        crate::automation::reconcile::history::take_back_unfinished(&root)?;
+    }
+    let holds_instances = fs::read_dir(root.join("instances"));
+    if baseplate && holds_instances.is_ok_and(|mut held| held.next().is_some()) {
         bail!(
             "{} has instances of its own already, so it does not start as a new place",
             root.display()
@@ -694,27 +698,29 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
             }
             Ok((store, service))
         };
-        // The stores stand first: what is missing in them would be pulled from
-        // the Studio that happens to be open, which shows another place.
-        for service in [
-            "Workspace",
-            "Lighting",
-            "SoundService",
-            "StarterPlayer",
-            "TextChatService",
-        ] {
-            crate::bytecode::make_store(&resolve(service)?.0, service)?;
-        }
-        let ops = parse_batch_ops(include_str!("new_place.json"))?;
-        let mapped = crate::bytecode::target::MappedStores::default();
-        apply_store_batch(
-            ops,
-            &resolve,
-            crate::bytecode::ScriptFiles::TakenIn,
-            &mapped,
-            false,
-            false,
-        )?;
+        crate::automation::reconcile::history::as_one_edit(&root, || {
+            // The stores stand first: what is missing in them would be pulled from
+            // the Studio that happens to be open, which shows another place.
+            for service in [
+                "Workspace",
+                "Lighting",
+                "SoundService",
+                "StarterPlayer",
+                "TextChatService",
+            ] {
+                crate::bytecode::make_store(&resolve(service)?.0, service)?;
+            }
+            let ops = parse_batch_ops(include_str!("new_place.json"))?;
+            let mapped = crate::bytecode::target::MappedStores::default();
+            apply_store_batch(
+                ops,
+                &resolve,
+                crate::bytecode::ScriptFiles::TakenIn,
+                &mapped,
+                false,
+                false,
+            )
+        })?;
     }
     if !holds_places {
         let maps =

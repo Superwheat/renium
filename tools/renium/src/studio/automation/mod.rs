@@ -3721,9 +3721,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
             last_progress = Instant::now();
             watch.begun = true;
         }
-        if let Some(reason) = watch.check_windows(&clients)? {
-            bail!("{reason}, so it was closed. Run the command again.");
-        }
+        watch.check_windows(&clients, false)?;
         // An added client can be loading before its bridge exists. Check
         // once at the old deadline and give a real launch the usual time.
         let check_launch = !watch.begun && started.elapsed() >= MULTI_START_SIGN_TIMEOUT;
@@ -4134,6 +4132,7 @@ fn new_play_launch(
         ),
         edit_runtime_id: edit_runtime_id.to_string(),
         net,
+        first: true,
     })
 }
 
@@ -4600,7 +4599,8 @@ fn start_play_with_retries(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
+        let mut launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
+        launch.first = attempts == 1;
         let outcome = start_attempt(bridge, &launch, plan, args, saves, device, wait)?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => {
@@ -5002,7 +5002,7 @@ impl LaunchWatch {
     ///
     /// Says which one stands still for good, after closing them all: Studio then
     /// ends the test, and the start can be made again.
-    fn check_windows(&mut self, clients: &[Value]) -> Result<Option<String>> {
+    fn check_windows(&mut self, clients: &[Value], closes: bool) -> Result<Option<String>> {
         if self.looked.elapsed() < Duration::from_secs(1) {
             return Ok(None);
         }
@@ -5012,6 +5012,9 @@ impl LaunchWatch {
             self.last_test = None;
         }
         self.look()?;
+        if !closes {
+            return Ok(None);
+        }
         let Some((pid, role)) = self.standing_still(clients) else {
             return Ok(None);
         };
@@ -5370,7 +5373,10 @@ fn launch_play_session(
             }
         };
         watch.observe(status.as_ref().ok(), &clients);
-        if own_windows && let Some(reason) = watch.check_windows(&clients)? {
+        // A window that waits for a slow network or a busy computer looks the
+        // same as one that stands still, so the next try gets all its time.
+        let tries_again = launch.first && started.elapsed() < START_RETRY_WINDOW * 9 / 10;
+        if own_windows && let Some(reason) = watch.check_windows(&clients, tries_again)? {
             return Ok(LaunchOutcome::Ignored(reason));
         }
         if plan.start_was_ignored(unseen.elapsed(), watch.begun) {
@@ -9044,6 +9050,8 @@ pub(crate) struct TestLaunch {
     pub(crate) nonce: String,
     pub(crate) edit_runtime_id: String,
     pub(crate) net: Option<Preset>,
+    /// Whether this is the first try of its command.
+    pub(crate) first: bool,
 }
 
 #[cfg(test)]
@@ -9949,6 +9957,7 @@ mod play_state_tests {
             nonce: "launch".into(),
             edit_runtime_id: "edit".into(),
             net: None,
+            first: true,
         };
         let outcome = |status: Value, begun| {
             launch_status_outcome(&status, &launch, PlayLaunchPlan::Play, begun, false)
@@ -10001,6 +10010,7 @@ mod play_state_tests {
             nonce: "late".into(),
             edit_runtime_id: window.into(),
             net: None,
+            first: true,
         };
         let error = start_fixture_launch(&bridge, &launch, &thread::sleep).unwrap_err();
         assert!(

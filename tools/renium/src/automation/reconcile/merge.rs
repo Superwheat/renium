@@ -1,6 +1,6 @@
 use super::common_state::with_ids_since;
 use super::file_edits::is_lost_text;
-use super::kept_scripts::{with_kept_scripts, with_synced_scripts};
+use super::kept_scripts::{with_kept_scripts, with_moved_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
 use super::moves_across::{MovedAcross, studio_moved_what_the_files_removed};
 use super::unlike_rows::unlike_rows;
@@ -56,15 +56,19 @@ pub(crate) fn merge_snapshot_sides(
     let merge = merge_sides_with_scripts(sides, decisions.clone(), known_differences)?;
     let (merged, _, changes) = &merge;
     let (files, studio) = (&sides.editor.entries, &sides.studio.entries);
-    let drops_file = (changes.editor.iter()).any(|path| {
-        is_source_path(path)
-            && !merged.entries.contains_key(path)
-            && files.contains_key(path)
-            && studio.contains_key(path)
-    });
-    if !drops_file {
+    let is_dropped = |path: &&PathBuf| {
+        is_source_path(path) && !merged.entries.contains_key(*path) && files.contains_key(*path)
+    };
+    let dropped = (changes.editor.iter().filter(is_dropped)).collect::<HashSet<_>>();
+    if dropped.is_empty() {
         return Ok(merge);
     }
+    let given = with_moved_scripts(sides, &dropped)?;
+    let drops_file = dropped.iter().any(|path| studio.contains_key(*path));
+    if !drops_file && given.is_none() {
+        return Ok(merge);
+    }
+    let editor = given.as_ref().unwrap_or(sides.editor);
     let mut prepared = HashMap::new();
     // A store that the files lost would hold those scripts alone.
     let is_lost = |path: &PathBuf| {
@@ -72,15 +76,15 @@ pub(crate) fn merge_snapshot_sides(
         !files.contains_key(path) && held.is_some_and(|held| held.contains_key(path))
     };
     let stores = changes.studio.iter().filter(|path| is_store_path(path));
-    for path in stores.filter(|path| !is_lost(path)) {
-        let current = settings_document(files.get(path))?;
+    for path in stores.filter(|path| drops_file && !is_lost(path)) {
+        let current = settings_document(editor.entries.get(path))?;
         let mut previous = settings_document(studio.get(path))?;
         align_settings_ids_to_reference(&current, &mut previous);
         let change = PreparedEditorSettingsChange { previous, current };
         prepared.insert(path.clone(), change);
     }
     let has_file = |path: &Path| files.contains_key(path);
-    let Some(files) = with_kept_scripts(sides.editor, &prepared, &has_file)? else {
+    let Some(files) = with_kept_scripts(editor, &prepared, &has_file)?.or(given) else {
         return Ok(merge);
     };
     let sides = SnapshotSides {

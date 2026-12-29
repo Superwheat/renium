@@ -129,6 +129,9 @@ struct LostTargets {
     by_id: HashMap<String, usize>,
     by_exact_path: HashMap<String, usize>,
     by_segments: HashMap<String, usize>,
+    /// Those that the side which kept them has under another name or in
+    /// another place, by their exact path there.
+    by_path_since: HashMap<String, usize>,
     /// Read for a reference that names one of them by its path alone.
     kept: std::cell::OnceCell<KeptTargets>,
 }
@@ -194,9 +197,32 @@ impl LostTargets {
                 by_id,
                 by_exact_path,
                 by_segments,
+                by_path_since: HashMap::new(),
                 kept: std::cell::OnceCell::new(),
             },
         )))
+    }
+
+    /// Knows them by the paths that `side`, which kept them, has now too.
+    fn note_paths_of(&mut self, side: &SnapshotEntry) -> Result<()> {
+        let SnapshotEntry::File(store) = side else {
+            return Ok(());
+        };
+        let store = SettingsBytecode::held_structure(store)?;
+        let rows = rows_by_id(&self.base.instances, &store.instances);
+        let targets = (self.paths.keys())
+            .filter_map(|target| Some((rows[*target]?, *target)))
+            .collect::<HashMap<_, _>>();
+        let rows = targets.keys().copied().collect::<Vec<_>>();
+        let paths = build_editor_instance_paths_for_indices(&store, &self.service, &rows);
+        self.by_path_since = (paths.into_iter())
+            .map(|(row, path)| {
+                let key = instance_path_parts_key(&path.path_segments, &path.path_ordinals);
+                (key, targets[&row])
+            })
+            .filter(|(key, _)| !self.by_exact_path.contains_key(key))
+            .collect();
+        Ok(())
     }
 
     fn kept(&self) -> &KeptTargets {
@@ -232,6 +258,9 @@ impl LostTargets {
         let (key, index) = match &ordinals {
             Some(ordinals) => {
                 let key = instance_path_parts_key(&segments, ordinals);
+                if let Some(index) = self.by_path_since.get(&key).filter(|_| id.is_none()) {
+                    return Some(*index);
+                }
                 let index = *self.by_exact_path.get(&key)?;
                 (key, index)
             }
@@ -695,7 +724,10 @@ fn refer_to_what_stayed(
             if same_structure_frame(on_side, now) {
                 continue;
             }
-            if let Some((service, removed)) = LostTargets::find(path, base, there)? {
+            if let Some((service, mut removed)) = LostTargets::find(path, base, there)? {
+                if let Some(kept) = other.entries.get(path) {
+                    removed.note_paths_of(kept)?;
+                }
                 let now = SettingsBytecode::held_structure(now)?;
                 held.insert(
                     service.clone(),

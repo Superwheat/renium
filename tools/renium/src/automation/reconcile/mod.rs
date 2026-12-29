@@ -83,6 +83,7 @@ mod guards;
 mod identity;
 pub(crate) mod import_settle;
 mod kept_scripts;
+mod left_stores;
 mod lost_files;
 mod lost_stores;
 mod mapped;
@@ -121,6 +122,7 @@ pub(crate) use coordinator::*;
 pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
+pub(crate) use left_stores::LeftStores;
 pub(crate) use lost_stores::*;
 pub(crate) use mapped::{
     Mapped, refuse_unmapped, remember_mapped, unmapped_in_studio, unmapped_message,
