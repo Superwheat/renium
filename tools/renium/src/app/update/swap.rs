@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use crate::app::timing::current_millis;
 use crate::system::files::retry_while_denied;
 
-const NEXT: &str = ".renium-core-next-";
+pub(super) const NEXT: &str = ".renium-core-next-";
 const PREVIOUS: &str = ".renium-core-previous-";
 /// Renium 0.7.9 and older left programs that still ran under this name.
 const MAPPED: &str = ".renium-mapped_";
@@ -167,7 +167,7 @@ fn is_guide(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("md"))
 }
 
-fn beside(target: &Path, prefix: &str) -> PathBuf {
+pub(super) fn beside(target: &Path, prefix: &str) -> PathBuf {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     let (pid, now) = (std::process::id(), current_millis());
