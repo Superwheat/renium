@@ -4831,7 +4831,9 @@ fn live_sync_sends_that_an_empty_folder_is_gone() -> Result<()> {
         fs::create_dir_all(root.join(folder))?;
     }
     fs::write(root.join("src/shared/A.luau"), "return 1")?;
+    config::load_project(None, Some(root))?;
     let store = service_settings_path(&root.join("src/shared"));
+    assert!(store.ends_with("ReplicatedStorage/Shared.renium"));
     let rows = [
         ("Shared", "Folder", None),
         ("A", "ModuleScript", Some(0)),
