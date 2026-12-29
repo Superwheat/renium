@@ -9148,10 +9148,23 @@ pub(crate) fn collect_editor_changes(args: &PushEditorChangesArgs) -> Result<Edi
     collect_editor_changes_with_link_enforcement(args, &project_root, &src_root, &link_enforcement)
 }
 
+/// The place of `changed_path` as the disk spells it. What a link in the
+/// project leads to is part of it where the link stands.
 fn canonical_editor_changed_path(project_root: &Path, changed_path: &Path) -> PathBuf {
     let absolute_path = absolutize_under(project_root, changed_path);
     match canonical_path(&absolute_path) {
-        Ok(canonical) => strip_extended_prefix(canonical),
+        Ok(canonical) if canonical != absolute_path => {
+            let link = (absolute_path.ancestors())
+                .take_while(|at| at.starts_with(project_root) && *at != project_root)
+                .filter(|at| at.is_symlink())
+                .last();
+            let place = link.and_then(|link| {
+                let above = canonical_path(link.parent()?).ok()?;
+                Some(above.join(absolute_path.strip_prefix(link.parent()?).ok()?))
+            });
+            place.unwrap_or(canonical)
+        }
+        Ok(canonical) => canonical,
         Err(_) => absolute_path
             .parent()
             .and_then(|parent| canonical_path(parent).ok())
