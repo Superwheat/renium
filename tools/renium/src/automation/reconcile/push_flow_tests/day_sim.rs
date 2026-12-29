@@ -546,6 +546,7 @@ fn take_push(
         (scopes.get(service)).is_some_and(|[store, _]| whole(service, store))
     };
     studio.nodes.retain(|id, _| !replaced(id));
+    let mut found_by_place = HashMap::new();
     for (service, [store, folder]) in scopes {
         let path = stage.join(store);
         let prepared = (input.prepared.get(service))
@@ -584,6 +585,13 @@ fn take_push(
             let known = held_in(studio, service, id).or_else(|| {
                 held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
             });
+            // The plugin knows an instance by its place too, unless the push
+            // says that Studio has none there.
+            let is_found = known.is_none() && is_whole && !input.plan.recreates(service, id);
+            let there = (is_found.then(|| instance_at(&before, &names_down_to(&document, row))))
+                .flatten()
+                .filter(|at| before.nodes[*at].class == instance.class_name)
+                .filter(|at| document.instances.iter().all(|row| row.settings_id != **at));
             // What a push makes has the UniqueId of no row that moved here.
             let id = known.unwrap_or_else(|| {
                 let own = super::super::sim::unique_id(id);
@@ -593,6 +601,9 @@ fn take_push(
                     });
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
+            if let Some(there) = there {
+                found_by_place.insert(there.clone(), id.clone());
+            }
             let is_named = !is_whole
                 || input.plan.initial_native_services.contains(service)
                 || named.contains(&format!("{service}/{}", instance.settings_id));
@@ -645,7 +656,10 @@ fn take_push(
         } else {
             own
         };
-        *value = known.or_else(there).unwrap_or(own).to_string();
+        let target = known.or_else(there).unwrap_or(own);
+        *value = (found_by_place.get(target).map(String::as_str))
+            .unwrap_or(target)
+            .to_string();
     }
     for ((service, id), (source, path)) in sources {
         let held = held_in(studio, &service, &id);
