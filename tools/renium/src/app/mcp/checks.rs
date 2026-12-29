@@ -1,23 +1,25 @@
 //! Checks kept by name. `RENIUM/checks/NAME.txt` holds the steps of a batch
 //! that worked as command lines, each followed by what it answered.
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use anyhow::Result;
 use regex::Regex;
-use serde_json::Value;
-use similar::{Algorithm, DiffOp, DiffTag};
+use serde_json::{Map, Value};
+use similar::{Algorithm, DiffTag};
 
 use super::step_subcommand;
 use crate::project::config::try_resolve_project_path;
-use crate::project::experience::find_experience_root;
+use crate::project::experience::{find_experience_root, resolve_experience_place};
 use crate::system::captures::is_image_file_name;
 use crate::system::files::canonical_path;
 
-/// Stands in a kept answer for a part that differs between two runs of the
-/// same game, such as a time, an id or a position.
+/// Stands in a kept answer for a part that is another one in each run of the
+/// same game, such as an id.
 const VARIES: &str = "<varies>";
+pub(super) const RENIUM: &str = env!("CARGO_PKG_VERSION");
 const FOLDER: &str = "RENIUM/checks";
 const LONGEST_ANSWER: usize = 20_000;
 
@@ -38,6 +40,9 @@ pub(super) struct Check {
     /// The alias and the place id, for the day the alias is another one.
     pub(super) place: String,
     pub(super) folder: String,
+    /// The version of Renium that kept the answers; none before 0.8.0, which
+    /// left open what differed once without saying so.
+    pub(super) renium: String,
     /// The errors that came with the kept answers, by `error_key`.
     pub(super) errors: Vec<String>,
     pub(super) steps: Vec<Line>,
@@ -45,7 +50,7 @@ pub(super) struct Check {
 
 /// The project folder that keeps the checks for `cwd`: the experience, whose
 /// places share them, or the project.
-pub(super) fn root(cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn root(cwd: &Path) -> Option<PathBuf> {
     let project = try_resolve_project_path(None, Some(cwd)).ok().flatten();
     let folder = match find_experience_root(cwd) {
         Ok(Some(experience)) => experience,
@@ -240,6 +245,7 @@ pub(super) fn read_steps(text: &str) -> Result<Check, String> {
                 "proves" => check.proves = value.to_owned(),
                 "place" => check.place = value.to_owned(),
                 "folder" => check.folder = value.to_owned(),
+                "renium" => check.renium = value.to_owned(),
                 "error" => check.errors.push(value.to_owned()),
                 "values" => {
                     let mut left = value;
@@ -306,6 +312,7 @@ impl Check {
             ("values", &values.join(" ")),
             ("place", &self.place),
             ("folder", &self.folder),
+            ("renium", &self.renium),
         ] {
             if !value.is_empty() {
                 out.push_str(&format!("# {key}: {value}\n"));
@@ -355,6 +362,97 @@ fn all(root: &Path) -> Vec<Check> {
         .collect::<Vec<_>>();
     checks.sort_by(|a, b| a.name.cmp(&b.name));
     checks
+}
+
+/// Luau that the checks of a project run, and the file it stands in.
+pub(crate) struct Chunk {
+    pub(crate) file: PathBuf,
+    /// Each line is where the file has it.
+    pub(crate) text: String,
+}
+
+/// The Luau of the kept checks that run in this project: scripts their steps
+/// name, and what their steps hold themselves and has a `require`.
+pub(crate) fn chunks(project: &Path) -> Vec<Chunk> {
+    let mut chunks = Vec::new();
+    of_project(project, |check, file, written| {
+        let mut at = 0;
+        for step in &check.steps {
+            at += written[at..].find("\n> ").map_or(0, |found| found + 1);
+            for text in step.args.iter().chain(&step.stdin) {
+                if !text.contains("require") {
+                    continue;
+                }
+                let begins = text.trim_start();
+                let above = text[..text.len() - begins.len()].matches('\n').count();
+                let first = begins.lines().next().unwrap_or_default();
+                let place = at + written[at..].find(first).unwrap_or_default();
+                let lines = written[..place].matches('\n').count().saturating_sub(above);
+                chunks.push(Chunk {
+                    file: file.to_path_buf(),
+                    text: "\n".repeat(lines) + text,
+                });
+            }
+        }
+        chunks.extend(named_scripts(&check).map(|(file, text)| Chunk { file, text }));
+    });
+    chunks.dedup_by(|one, other| one.file == other.file && one.text == other.text);
+    chunks
+}
+
+/// The kept checks that run in this project, with empty lines for their
+/// answers, and the scripts outside of `source` that their steps name.
+pub(crate) fn texts(project: &Path, source: &Path) -> Vec<(PathBuf, String)> {
+    let mut texts = BTreeMap::new();
+    of_project(project, |check, file, written| {
+        let asked = written.split('\n');
+        let asked = asked.map(|line| if line.starts_with('|') { "" } else { line });
+        texts.insert(file.to_path_buf(), asked.collect::<Vec<_>>().join("\n"));
+        texts.extend(named_scripts(&check).filter(|(file, _)| !file.starts_with(source)));
+    });
+    texts.into_iter().collect()
+}
+
+/// The scripts the steps of a check name, which `folder` holds in whole here.
+fn named_scripts(check: &Check) -> impl Iterator<Item = (PathBuf, String)> {
+    let named = check.steps.iter().flat_map(|step| &step.args);
+    named.filter_map(|word| {
+        let file = word.split_once('=').map_or(&**word, |(_, file)| file);
+        let is_script = file.ends_with(".luau") || file.ends_with(".lua");
+        let file = canonical_path(&Path::new(&check.folder).join(file));
+        let file = file.ok().filter(|_| is_script)?;
+        let text = std::fs::read_to_string(&file).ok()?;
+        Some((file, text))
+    })
+}
+
+/// Gives each kept check that runs in this project with its file and what is
+/// written there. Its folder is the whole path here.
+fn of_project(project: &Path, mut take: impl FnMut(Check, &Path, &str)) {
+    let Ok(project) = canonical_path(project) else {
+        return;
+    };
+    let Some(root) = root(&project) else {
+        return;
+    };
+    let mut places = HashMap::new();
+    for mut check in all(&root) {
+        let folder = root.join(&check.folder);
+        let place = check.place.split(' ').next().unwrap_or_default();
+        let runs_here = if place.is_empty() || root == project {
+            folder.starts_with(&project) || project.starts_with(&folder)
+        } else {
+            *places.entry(place.to_owned()).or_insert_with(|| {
+                let place = resolve_experience_place(&root, Some(place)).ok().flatten();
+                place.is_some_and(|place| canonical_path(&place.root).ok() == Some(project.clone()))
+            })
+        };
+        let file = root.join(FOLDER).join(format!("{}.txt", check.name));
+        if runs_here && let Ok(written) = std::fs::read_to_string(&file) {
+            check.folder = folder.to_string_lossy().into_owned();
+            take(check, &file, &written.replace("\r\n", "\n"));
+        }
+    }
 }
 
 /// One line for each kept check: how to run it and what it proves.
@@ -435,6 +533,12 @@ pub(super) fn error_key(error: &str) -> Option<String> {
     (!again).then(|| ID.replace_all(key[2].trim(), "0").into_owned())
 }
 
+/// Whether an answer is what a chunk returned.
+fn returns_luau(args: &[String]) -> bool {
+    let command = step_subcommand(args).map_or("", |(_, command)| command);
+    matches!(command, "l" | "lc" | "exec-luau" | "exec-client-luau")
+}
+
 /// What an answer says about the game, without its errors and without the
 /// times, paths and session ids Renium adds to it.
 pub(super) fn facts(args: &[String], text: &str) -> String {
@@ -453,9 +557,9 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
     let lines = lines.map(|(_, line)| *line);
     let text = lines.collect::<Vec<_>>().join("\n");
     let mut values = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
-    let read = match command {
-        "l" | "lc" | "exec-luau" | "exec-client-luau" => None,
-        _ => values.next().and_then(Result::ok),
+    let read = match returns_luau(args) {
+        true => None,
+        false => values.next().and_then(Result::ok),
     };
     let told = match read {
         Some(Value::Object(mut answer)) => {
@@ -578,9 +682,20 @@ fn in_todays_words(args: &[String], answer: &str) -> String {
     if !step_subcommand(args).is_some_and(|(_, command)| ACTS.contains(&command)) {
         return without_notes(answer).to_owned();
     }
-    let quoted = format!("\"{VARIES}\"");
-    let answer = answer.replace(&format!(":{VARIES}"), &format!(":{quoted}"));
-    facts(args, &answer).replace(&quoted, VARIES)
+    without_quotes(&facts(args, &in_quotes(answer)))
+}
+
+/// A kept answer that reads as JSON where it has open places.
+fn in_quotes(answer: &str) -> String {
+    static OPEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"([:\[,])({VARIES}|{RANGE})")).unwrap());
+    OPEN.replace_all(answer, "$1\"$2\"").into_owned()
+}
+
+fn without_quotes(answer: &str) -> String {
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("\"({VARIES}|{RANGE})\"")).unwrap());
+    QUOTED.replace_all(answer, "$1").into_owned()
 }
 
 /// A key Renium adds about the run itself.
@@ -605,59 +720,146 @@ fn passing(key: &str, value: &Value) -> bool {
 
 fn tokens(text: &str) -> Vec<&str> {
     static TOKEN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)<varies>|[\w.+-]+|\s+|.").unwrap());
+        LazyLock::new(|| Regex::new(&format!(r"(?s){VARIES}|{RANGE}|[\w.+-]+|\s+|.")).unwrap());
     TOKEN.find_iter(text).map(|token| token.as_str()).collect()
+}
+
+const NUMBER: &str = r"[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?";
+
+/// Stands in a kept answer for a number that is another one in each run:
+/// `<12.4..14.1>`, with its unit where it has one.
+const RANGE: &str = r"<[+-]?\d+(?:\.\d+)?\.\.[+-]?\d+(?:\.\d+)?[a-z]{0,3}>";
+
+/// A number, or a range of them.
+struct Span<'a> {
+    low: f64,
+    high: f64,
+    whole: bool,
+    unit: &'a str,
+}
+
+impl<'a> Span<'a> {
+    fn of(token: &'a str) -> Option<Self> {
+        static SPAN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(&format!(
+                r"^<?({NUMBER})(?:\.\.({NUMBER}))?([a-z]{{0,3}})>?$"
+            ))
+            .unwrap()
+        });
+        let found = SPAN.captures(token)?;
+        let low = found[1].parse().ok()?;
+        let high = found.get(2).map(|high| high.as_str().parse());
+        Some(Self {
+            low,
+            high: high.transpose().ok()?.unwrap_or(low),
+            whole: !token.replace("..", "").contains('.') && !found[1].contains('e'),
+            unit: found.get(3)?.as_str(),
+        })
+    }
+}
+
+/// Whether a part of an answer is the kept one, or in its range.
+fn fits(kept: &str, seen: &str) -> bool {
+    kept == seen
+        || kept.starts_with('<')
+            && Span::of(kept)
+                .zip(Span::of(seen))
+                .is_some_and(|(range, seen)| {
+                    range.unit == seen.unit && (range.low..=range.high).contains(&seen.low)
+                })
 }
 
 /// Whether `text` is `pattern` with anything where the pattern varies.
 fn covers(pattern: &[&str], text: &[&str]) -> bool {
+    let fit = |part: &[&str], run: &[&str]| {
+        part.len() == run.len() && part.iter().zip(run).all(|(part, run)| fits(part, run))
+    };
     let parts = pattern.split(|token| *token == VARIES).collect::<Vec<_>>();
     let [first, between @ .., last] = parts.as_slice() else {
-        return pattern == text;
+        return fit(pattern, text);
     };
-    let Some(mut rest) = text.strip_prefix(*first) else {
+    let Some((start, mut rest)) = text.split_at_checked(first.len()) else {
         return false;
     };
     for part in between.iter().filter(|part| !part.is_empty()) {
-        let Some(at) = rest.windows(part.len()).position(|run| run == *part) else {
+        let Some(at) = rest.windows(part.len()).position(|run| fit(part, run)) else {
             return false;
         };
         rest = &rest[at + part.len()..];
     }
-    rest.ends_with(last)
+    let end = rest.len().checked_sub(last.len());
+    fit(first, start) && end.is_some_and(|end| fit(last, &rest[end..]))
 }
 
-fn differing<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp> {
-    similar::capture_diff_slices(Algorithm::Myers, old, new)
-}
-
-/// `first` with every part that `second` has otherwise left open.
-pub(super) fn varying(first: &str, second: &str) -> String {
-    let (old, new) = (tokens(first), tokens(second));
-    let mut out = Vec::new();
-    for op in differing(&old, &new) {
-        if op.tag() == DiffTag::Equal {
-            out.extend_from_slice(&old[op.old_range()]);
-        } else if out.last() != Some(&VARIES) {
-            out.push(VARIES);
+/// One place of an answer that is open from now on, from what stood there. A
+/// number becomes a range and anything else is left out. `by_nature` it is
+/// only opened where chance alone explains it: numbers close together, long
+/// ids and times.
+fn opened_place(parts: [&str; 3], by_nature: bool) -> Option<String> {
+    static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9a-fA-F-]{16,}|\d{9,}").unwrap());
+    let [kept, first, second] = parts;
+    if kept == first && first == second || kept == VARIES {
+        return Some(kept.to_owned());
+    }
+    if by_nature && (kept == first || first == second || second == kept) {
+        return None;
+    }
+    let spans = parts.iter().filter_map(|part| Span::of(part));
+    let spans = spans.collect::<Vec<_>>();
+    if spans.len() == parts.len() && spans.iter().all(|span| span.unit == spans[0].unit) {
+        let mut low = spans.iter().map(|span| span.low).fold(f64::MAX, f64::min);
+        let mut high = spans.iter().map(|span| span.high).fold(f64::MIN, f64::max);
+        let whole = spans.iter().all(|span| span.whole);
+        let size = low.abs().max(high.abs());
+        let close = (size / 10.0).max(0.1);
+        let is_measured = !whole || (100.0..1e8).contains(&size);
+        if !by_nature || is_measured && high - low <= close {
+            let margin = ((high - low) / 2.0).max(close);
+            let (margin, digits) = if whole {
+                (margin.floor(), 1.0)
+            } else {
+                (margin, 1e3)
+            };
+            low = ((low - margin) * digits).round() / digits;
+            high = ((high + margin) * digits).round() / digits;
+            return Some(format!("<{low}..{high}{}>", spans[0].unit));
         }
     }
-    out.concat()
+    let [kept, first, second] = parts.map(|part| ID.replace_all(part, "0"));
+    let ids = kept == first && first == second;
+    (ids || !by_nature).then(|| VARIES.to_owned())
+}
+
+fn opened(parts: [&[&str]; 3], by_nature: bool) -> Option<String> {
+    let [kept, first, second] = parts;
+    if kept.len() != first.len() || first.len() != second.len() {
+        return (!by_nature).then(|| VARIES.to_owned());
+    }
+    (0..kept.len())
+        .map(|at| opened_place(parts.map(|part| part[at]), by_nature))
+        .collect()
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Compared {
+    /// What neither run has as it was kept.
     pub(super) differences: Vec<String>,
-    /// What the kept answer held where the new one shows that it varies.
+    /// Some of that is not the same in both runs.
+    pub(super) unsteady: bool,
+    /// What one run had otherwise and the other as it was kept.
+    pub(super) once: Vec<String>,
+    /// What varies by nature, as it is kept from now on.
     pub(super) varied: Vec<String>,
-    /// The kept answer, and the new one, with those parts left open.
+    /// The kept answer, and the new one, with what varies left open.
     pub(super) kept: String,
     pub(super) seen: String,
 }
 
-pub(super) fn compare(kept: &str, seen: &str) -> Compared {
-    let (old, new) = (tokens(kept), tokens(seen));
-    if covers(&old, &new) {
+/// Compares a kept answer with those of two runs, or twice with the one there
+/// is.
+pub(super) fn compare(kept: &str, first: &str, second: &str) -> Compared {
+    let (old, one, two) = (tokens(kept), tokens(first), tokens(second));
+    if covers(&old, &one) && covers(&old, &two) {
         return Compared {
             kept: kept.to_owned(),
             seen: kept.to_owned(),
@@ -665,45 +867,130 @@ pub(super) fn compare(kept: &str, seen: &str) -> Compared {
         };
     }
     let mut compared = Compared::default();
-    for op in differing(&old, &new) {
-        let (before, after) = (&old[op.old_range()], &new[op.new_range()]);
-        let (mut left, mut right) = (before, after);
-        if op.tag() != DiffTag::Equal {
-            if covers(after, before) {
-                left = after;
-                compared.varied.push(described(&old, op.old_range(), None));
-            } else if covers(before, after) {
-                right = before;
-            } else {
-                let now = Some(after.concat());
-                compared
-                    .differences
-                    .push(described(&old, op.old_range(), now.as_deref()));
-            }
+    let (in_one, in_two) = (same_in(&old, &one), same_in(&old, &two));
+    let ends = [old.len(), one.len(), two.len()];
+    let mut from = [0; 3];
+    while from != ends {
+        let next = (from[0]..old.len()).find_map(|at| Some([at, in_one[at]?, in_two[at]?]));
+        let to = next.unwrap_or(ends);
+        if to == from {
+            compared.kept.push_str(old[from[0]]);
+            compared.seen.push_str(old[from[0]]);
+            from = from.map(|at| at + 1);
+            continue;
         }
-        compared.kept.push_str(&left.concat());
-        compared.seen.push_str(&right.concat());
+        let at = from[0]..to[0];
+        let runs = [&one[from[1]..to[1]], &two[from[2]..to[2]]];
+        let (kept, seen) = compared.place(&old, at, runs);
+        compared.kept.push_str(&kept);
+        compared.seen.push_str(&seen);
+        from = to;
     }
     compared
 }
 
+/// For each part of a kept answer where a run has it.
+fn same_in(old: &[&str], run: &[&str]) -> Vec<Option<usize>> {
+    let mut same = vec![None; old.len()];
+    for op in similar::capture_diff_slices(Algorithm::Myers, old, run) {
+        if op.tag() == DiffTag::Equal {
+            for (at, there) in op.old_range().zip(op.new_range()) {
+                same[at] = Some(there);
+            }
+        }
+    }
+    same
+}
+
+impl Compared {
+    /// Judges one place where the answers differ, and gives how it is kept
+    /// and how it would be if the runs are right.
+    fn place(&mut self, old: &[&str], at: Range<usize>, runs: [&[&str]; 2]) -> (String, String) {
+        let [first, second] = runs;
+        let before = &old[at.clone()];
+        let kept = before.concat();
+        match runs.map(|run| covers(before, run)) {
+            [true, true] => return (kept.clone(), kept),
+            [false, false] => {}
+            [as_kept, _] => {
+                let other = if as_kept { second } else { first };
+                self.once.push(described(old, at, &other.concat()));
+                return (kept.clone(), kept);
+            }
+        }
+        if first == second {
+            self.differences.push(described(old, at, &first.concat()));
+            return (kept, first.concat());
+        }
+        if let Some(open) = opened([before, first, second], true) {
+            self.varied.push(described(old, at, &open));
+            return (open.clone(), open);
+        }
+        self.unsteady = true;
+        let then = match second {
+            [] => "nothing".to_owned(),
+            _ => cut(&second.concat(), 80),
+        };
+        let told = described(old, at, &first.concat());
+        self.differences.push(format!("{told}, then {then}"));
+        let seen = opened([first, first, second], false).unwrap_or_default();
+        (kept, seen)
+    }
+}
+
+/// What a kept answer leaves open and how that is now, and the answer with it.
+/// What the two runs have each in another way stays open.
+pub(super) fn left_open(kept: &str, first: &str, second: &str) -> Option<(Vec<String>, String)> {
+    if !kept.contains(VARIES) {
+        return None;
+    }
+    let closed = compare(&kept.replace(VARIES, "?"), first, second);
+    Some((closed.differences, closed.seen))
+}
+
+/// A kept answer with the keys that only this version of Renium gives, and
+/// their names.
+pub(super) fn with_news(args: &[String], kept: &str, seen: &str) -> Option<(String, Vec<String>)> {
+    if returns_luau(args) {
+        return None;
+    }
+    let object = |text: &str| serde_json::from_str::<Map<String, Value>>(text).ok();
+    let mut answer = object(seen.lines().next()?)?;
+    let (line, rest) = kept.split_once('\n').unwrap_or((kept, ""));
+    let (mut had, rest) = match object(&in_quotes(line)) {
+        Some(had) => (had, rest),
+        None => (Map::new(), kept),
+    };
+    let news = answer.keys().filter(|key| !had.contains_key(*key));
+    let news = news.cloned().collect::<Vec<_>>();
+    for (key, value) in &mut answer {
+        if let Some(kept) = had.remove(key) {
+            *value = kept;
+        }
+    }
+    if news.is_empty() || !had.is_empty() {
+        return None;
+    }
+    let line = without_quotes(&Value::Object(answer).to_string());
+    let rest = (!rest.is_empty()).then(|| format!("\n{rest}"));
+    Some((line + &rest.unwrap_or_default(), news))
+}
+
 /// `Coins 40 -> 0`: the word the value stands behind, and the values.
-fn described(old: &[&str], at: Range<usize>, now: Option<&str>) -> String {
+fn described(old: &[&str], at: Range<usize>, now: &str) -> String {
     let word = |token: &str| token.chars().any(char::is_alphanumeric);
     let label = old[..at.start].iter().rposition(|token| word(token));
     let label = label.filter(|label| {
         let between = old[label + 1..at.start].concat();
         between.contains([':', '=', ' ']) && between.chars().all(|c| "\"':= ".contains(c))
     });
-    let before = cut(&old[at].concat(), 80);
-    let change = match now.map(|now| cut(now, 80)) {
-        None => before,
-        Some(now) if before.is_empty() => format!("+ {now}"),
-        Some(now) if now.is_empty() => format!("- {before}"),
-        Some(now) => format!("{before} -> {now}"),
+    let (before, now) = (cut(&old[at].concat(), 80), cut(now, 80));
+    let change = match (before.is_empty(), now.is_empty()) {
+        (true, _) => format!("+ {now}"),
+        (_, true) => format!("- {before}"),
+        _ => format!("{before} -> {now}"),
     };
     match label {
-        Some(label) if now.is_none() => old[label].to_owned(),
         Some(label) => format!("{} {change}", old[label]),
         None => change,
     }
@@ -733,6 +1020,7 @@ mod tests {
             ],
             place: "lobby 42".into(),
             folder: "places/lobby".into(),
+            renium: RENIUM.into(),
             errors: vec!["Shop:12: no `Coins`: nil".into()],
             steps: vec![
                 line(&["play", "-s"], None, Some("")),
@@ -836,53 +1124,177 @@ mod tests {
     }
 
     #[test]
-    fn only_what_two_runs_agree_on_is_a_difference() {
-        for (kept, first, second, differences, seen) in [
+    fn the_luau_of_kept_checks_stands_where_their_files_have_it() {
+        let root = canonical_path(&crate::tests::support::temp_dir("check-chunks")).unwrap();
+        let write = |file: &str, text: &str| {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), text).unwrap();
+        };
+        write("renium.project.jsonc", "{}");
+        write(
+            "tools/probe.luau",
+            "local Shop = require(game.Shop)\nShop.Open()",
+        );
+        let check = read_steps(
+            "l --server 'local x = 1\nrequire(game.A).B()'\nl 'return 1'\nlc -f tools/probe.luau\nlc -\n< '\nrequire(game.C)'",
+        );
+        let check = Check {
+            name: "shop".into(),
+            ..check.unwrap()
+        };
+        check.save(&root).unwrap();
+        let written = std::fs::read_to_string(root.join("RENIUM/checks/shop.txt")).unwrap();
+        let chunks = chunks(&root);
+        let of = |text: &str| {
+            let chunk = chunks.iter().find(|chunk| chunk.text.contains(text));
+            let chunk = chunk.unwrap();
+            let line = chunk.text.lines().position(|line| line.contains(text));
+            (chunk.file.strip_prefix(&root).unwrap(), line.unwrap())
+        };
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(of("Shop.Open"), (Path::new("tools/probe.luau"), 1));
+        for text in ["game.A", "game.C"] {
+            let line = written
+                .lines()
+                .position(|line| line.contains(text))
+                .unwrap();
+            assert_eq!(of(text), (Path::new("RENIUM/checks/shop.txt"), line));
+        }
+        std::fs::write(
+            root.join("RENIUM/checks/shop.txt"),
+            written.replace("return 1'\n", "return 1'\n| require\n"),
+        )
+        .unwrap();
+        let texts = texts(&root, &root.join("src"));
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].1.contains("require(game.A)") && !texts[0].1.contains("| require"));
+    }
+
+    #[test]
+    fn what_a_check_proves_is_never_left_open_by_itself() {
+        let kept = r#"{"doubled":0,"at":1.55}"#;
+        for (first, second, differences, once, varied, seen) in [
             (
-                r#"{"Coins":40,"at":1.5}"#,
-                r#"{"Coins":0,"at":2.5}"#,
-                r#"{"Coins":0,"at":3.5}"#,
-                &["Coins 40 -> 0"][..],
-                r#"{"Coins":0,"at":<varies>}"#,
+                r#"{"doubled":1,"at":1.52}"#,
+                r#"{"doubled":0,"at":1.61}"#,
+                &[][..],
+                &["doubled 0 -> 1"][..],
+                &["at 1.55 -> <1.359..1.771>"][..],
+                r#"{"doubled":0,"at":<1.359..1.771>}"#,
             ),
             (
-                r#"{"Coins":40,"at":<varies>}"#,
-                r#"{"Coins":40,"at":[1,2]}"#,
-                r#"{"Coins":40,"at":[3]}"#,
+                r#"{"doubled":1,"at":1.55}"#,
+                r#"{"doubled":1,"at":1.55}"#,
+                &["doubled 0 -> 1"],
                 &[],
-                r#"{"Coins":40,"at":<varies>}"#,
-            ),
-            ("40", "0", "0", &["40 -> 0"], "0"),
-            (
-                "[\"Dog\"]",
-                "[\"Dog\",\"Cat\"]",
-                "[\"Dog\",\"Cat\"]",
-                &["+ ,\"Cat\""],
-                "[\"Dog\",\"Cat\"]",
-            ),
-            (
-                "Coins 40 Pets 1",
-                "Coins 40 Pets 1",
-                "Coins 9 Pets 1",
                 &[],
-                "Coins <varies> Pets 1",
+                r#"{"doubled":1,"at":1.55}"#,
+            ),
+            (
+                r#"{"doubled":1,"at":0.2}"#,
+                r#"{"doubled":3,"at":9.4}"#,
+                &["doubled 0 -> 1, then 3", "at 1.55 -> 0.2, then 9.4"],
+                &[],
+                &[],
+                r#"{"doubled":<0..4>,"at":<-4.4..14>}"#,
+            ),
+            (
+                r#"{"doubled":"no","at":1.55}"#,
+                r#"{"doubled":[3,4],"at":1.55}"#,
+                &["doubled 0 -> \"no\", then [3,4]"],
+                &[],
+                &[],
+                r#"{"doubled":<varies>,"at":1.55}"#,
             ),
         ] {
-            let compared = compare(kept, &varying(first, second));
-            assert_eq!(compared.differences, differences, "{kept}");
-            assert_eq!(compared.seen, seen, "{kept}");
-            assert!(
-                compare(&compared.seen, first).differences.is_empty(),
-                "{kept}"
-            );
-            assert!(
-                compare(&compared.seen, second).differences.is_empty(),
-                "{kept}"
-            );
+            let compared = compare(kept, first, second);
+            assert_eq!(compared.differences, differences, "{first}");
+            assert_eq!(compared.once, once, "{first}");
+            assert_eq!(compared.varied, varied, "{first}");
+            assert_eq!(compared.seen, seen, "{first}");
+            let again = compare(&compared.seen, first, second);
+            assert!(again.differences.is_empty(), "{first}: {again:?}");
+            assert!(compared.kept.contains("\"doubled\":0,"), "{first}");
         }
-        let compared = compare("at <varies>, Coins 40", "at 3, Coins 50");
-        assert_eq!(compared.differences, ["Coins 40 -> 50"]);
-        assert_eq!(compare("Coins 40", "Coins <varies>").varied, ["Coins"]);
+    }
+
+    #[test]
+    fn what_varies_by_nature_is_told_and_stays_in_a_range() {
+        for (kept, first, second, varied) in [
+            (
+                "id 1234567890",
+                "id 9876543210",
+                "id 5555555555",
+                "id 1234567890 -> <varies>",
+            ),
+            (
+                "Round_1f3c9a7e-22b0-4c1d Done",
+                "Round_9b7de011-73aa-4f0e Done",
+                "Round_00ab31cc-5d10-4a77 Done",
+                "Round_1f3c9a7e-22b0-4c1d -> <varies>",
+            ),
+            (
+                "took 0.53s",
+                "took 0.5s",
+                "took 0.56s",
+                "took 0.53s -> <0.4..0.66s>",
+            ),
+            (
+                "tick 1000",
+                "tick 1010",
+                "tick 1040",
+                "tick 1000 -> <896..1144>",
+            ),
+        ] {
+            let compared = compare(kept, first, second);
+            assert_eq!(compared.varied, [varied]);
+            assert!(compared.differences.is_empty(), "{kept}");
+            for text in [kept, first, second] {
+                assert_eq!(compare(&compared.kept, text, text).kept, compared.kept);
+            }
+        }
+        let range = "took <0.4..0.66s>, 3 left";
+        let slow = compare(range, "took 2.1s, 3 left", "took 2.1s, 3 left");
+        assert_eq!(slow.differences, ["took <0.4..0.66s> -> 2.1s"]);
+        for (kept, first, second) in [
+            ("Coins 40", "Coins 41", "Coins 42"),
+            ("Dog", "Cat", "Cow"),
+            ("pets", "pets 1", "pets 1 2"),
+            (range, "took 0.7s, 3 left", "took 0.71s, 3 left"),
+        ] {
+            let compared = compare(kept, first, second);
+            assert_eq!(compared.differences.len(), 1, "{kept}");
+            assert_eq!((compared.kept.as_str(), compared.unsteady), (kept, true));
+        }
+    }
+
+    #[test]
+    fn what_earlier_versions_left_open_and_did_not_say_is_told() {
+        let kept = r#"{"at":<varies>,"doubled":<varies>,"n":3}"#;
+        let first = r#"{"at":[1,2],"doubled":0,"n":3}"#;
+        let (open, closed) = left_open(kept, first, first).unwrap();
+        assert_eq!(open, ["at ? -> [1,2]", "doubled ? -> 0"]);
+        assert_eq!(closed, first);
+        let (_, closed) = left_open(kept, first, r#"{"at":[1],"doubled":0,"n":3}"#).unwrap();
+        assert_eq!(closed, r#"{"at":<varies>,"doubled":0,"n":3}"#);
+        assert_eq!(left_open(first, first, first), None);
+        let news = |command: &str, kept: &str, seen: &str| with_news(&words(command), kept, seen);
+        let grown = news(
+            "inp key W",
+            "{\"changed\":<varies>,\"n\":<1..3>}\nclient console:\nhi",
+            "{\"changed\":\"no\",\"n\":2,\"played\":[\"Step\"]}\nclient console:\nhi",
+        );
+        assert_eq!(
+            grown.unwrap(),
+            (
+                "{\"changed\":<varies>,\"n\":<1..3>,\"played\":[\"Step\"]}\nclient console:\nhi"
+                    .to_owned(),
+                vec!["played".to_owned()]
+            )
+        );
+        assert_eq!(news("inp key W", "", "{\"a\":1}").unwrap().0, "{\"a\":1}");
+        assert_eq!(news("inp key W", "{\"b\":1}", "{\"a\":1}"), None);
+        assert_eq!(news("l --server x", "{\"b\":1}", "{\"a\":1,\"b\":1}"), None);
     }
 
     #[test]

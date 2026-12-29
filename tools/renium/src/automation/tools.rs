@@ -35,6 +35,7 @@ use crate::system::files::{
 use crate::system::listing::Listing;
 
 use super::commands::daemon_result;
+use super::requires::told_file;
 use super::script_query::{self, Query, Ranking};
 
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
@@ -1239,7 +1240,7 @@ fn ends_with(path: &str, wanted: &[String], any_case: bool) -> bool {
 }
 
 impl ScriptMapping<'_> {
-    fn tree(&self) -> &(Vec<PathBuf>, Vec<PathBuf>) {
+    pub(super) fn tree(&self) -> &(Vec<PathBuf>, Vec<PathBuf>) {
         self.tree.get_or_init(|| {
             let (mut scripts, mut folders) = source_tree(self.source);
             let mut mapped = self.mapped_sources().unwrap_or_default();
@@ -2478,7 +2479,11 @@ pub(crate) fn script_read(context: &BoundContext, parameters: &Value) -> Result<
     )
 }
 
-fn script_grep_at(root: &Path, source: &Path, parameters: &Value) -> Result<Value, Failure> {
+pub(super) fn script_grep_at(
+    root: &Path,
+    source: &Path,
+    parameters: &Value,
+) -> Result<Value, Failure> {
     script_grep_shaped(root, source, parameters, false)
 }
 
@@ -2645,7 +2650,14 @@ fn searched_scripts(
     request: &ScriptGrep,
 ) -> Result<Vec<(String, String)>, Failure> {
     let excluded = excluded_text(request);
-    mapping.texts(|path| scopes.holds(path) && !excluded(path))
+    let asked = |path: &str| scopes.holds(path) && !excluded(path);
+    let mut scripts = mapping.texts(asked)?;
+    if !request.query.is_empty() {
+        let checks = crate::app::mcp::checks::texts(mapping.root, mapping.source).into_iter();
+        let checks = checks.map(|(file, text)| (told_file(mapping.root, &file), text));
+        scripts.extend(checks.filter(|(file, _)| asked(file)));
+    }
+    Ok(scripts)
 }
 
 /// The numbers of the matching lines of each script a grep searches.

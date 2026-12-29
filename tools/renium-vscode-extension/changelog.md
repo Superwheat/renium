@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Kept checks no longer weaken themselves.** When a value differed once, `rbx do` stored it as `<varies>` and never checked it again, even if it was the value the check was made for. Now a difference in only one of two runs is reported and stays checked, numbers that are slightly different every time get a range that is still checked, and anything else fails with the old and new values until you accept it. For values that earlier versions left open, `rbx do` shows what they are now and how to check them again.
+- **Broken kept checks are reported right away.** `rbx ps`, `rbx se`, and `rbx ck` list kept checks that use a function or module no script has any more (`brokenChecks`), including the script files outside `src` that checks run. `rbx ck --types` also finds calls whose arguments no longer fit, and `rbx sg` searches these files as well.
+- **Updating Renium does not break kept checks.** Fields that a newer version adds to a command's answer are added to the check instead of failing it.
+- **`rbx lc` right after `rbx l --server` sees what the server changed.** Calls to a player's window wait until the changes of the last server chunk have arrived there. Before, a value that had just been set could still be missing.
+- **Names of background chunks can contain spaces.** `rbx lc --detach "with 30, walk 2"` was refused.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.

@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 
 use super::luau_constants::{Constant, Constants};
 use super::luau_names::{Names, with_names};
+use super::requires::{note_astray, told_file};
 use super::tools::{ScriptMapping, read_script, relative};
-use crate::app::mcp::checks::quoted;
+use crate::app::mcp::checks::{Chunk, quoted};
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
 use crate::project::unit_tests::is_test;
@@ -268,6 +269,9 @@ impl Head {
 /// A script to check: its file, the name an answer gives it and its text.
 pub(crate) struct Checked {
     file: PathBuf,
+    /// It is no script of the game but Luau that a kept check runs in it, so
+    /// it has Renium's names, such as `me`.
+    of_check: bool,
     pub(crate) name: String,
     pub(crate) text: String,
 }
@@ -404,7 +408,9 @@ fn read_told(printed: &str, scripts: &[Checked]) -> (Vec<Told>, BTreeSet<usize>)
             checked.insert(script);
         } else if script < scripts.len() && seen.insert(line) {
             // A test finds describe, it and expect where it runs.
-            goes_on = !(found[5].starts_with("Unknown global '") && is_test(&scripts[script].file));
+            let checked = &scripts[script];
+            goes_on = !(found[5].starts_with("Unknown global '")
+                && (checked.of_check || is_test(&checked.file)));
         }
         if goes_on {
             told.push(Told {
@@ -485,6 +491,20 @@ fn analyze(
         fs::write(proof, copy_of("--!strict\n", true))?;
         let mut map = map.clone();
         place_files(&mut map, root, &mut copies);
+        let of_checks = scripts.iter().filter(|script| script.of_check);
+        let of_checks = of_checks.filter_map(|script| copies.remove(&path_key(&script.file)));
+        map.children.extend(of_checks.map(|copy| {
+            SourcemapNode {
+                name: copy
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                class_name: "Script".into(),
+                file_paths: vec![copy.to_string_lossy().replace('\\', "/")],
+                children: Vec::new(),
+            }
+        }));
         // What a script that is not in the game requires is not known here.
         copies.into_values().try_for_each(fs::remove_file)?;
         let written = |name: &str, bytes: &[u8]| {
@@ -931,6 +951,8 @@ pub(crate) struct Analysis {
     pub(crate) olds: Vec<Old>,
     /// The scripts nothing is known of: the analyzer did not check them.
     pub(crate) unchecked: BTreeSet<usize>,
+    /// What kept checks use that the modules no longer have.
+    checks: Vec<String>,
 }
 
 /// Something told of a script: the script, what is told, and the line of the
@@ -1026,6 +1048,49 @@ fn is_warning(kind: &str) -> bool {
     !is_error(kind) && kind != "DeprecatedApi" && !STYLE.contains(&kind)
 }
 
+/// Adds the Luau of the kept checks that name one of the scripts. Those of it
+/// that were asked for stay where they are.
+fn add_checks(root: &Path, source: &Path, scripts: &mut Vec<Checked>) {
+    let chunks = crate::app::mcp::checks::chunks(root).into_iter();
+    let chunks = chunks.filter(|chunk| !chunk.file.starts_with(source));
+    let names = scripts.iter().filter_map(|script| {
+        let name = script.file.file_name()?.to_str()?.split('.').next()?;
+        let folder = || script.file.parent()?.file_name()?.to_str();
+        if name == "init" { folder() } else { Some(name) }
+    });
+    let names = names.map(str::to_owned).collect::<HashSet<_>>();
+    for (number, Chunk { file, text }) in chunks.enumerate() {
+        let is_same = |script: &&mut Checked| path_key(&script.file) == path_key(&file);
+        if let Some(asked) = scripts.iter_mut().find(is_same) {
+            asked.of_check = true;
+        } else if text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| names.contains(word))
+        {
+            scripts.push(Checked {
+                name: told_file(root, &file),
+                file: file.join(number.to_string()),
+                of_check: true,
+                text,
+            });
+        }
+    }
+}
+
+/// Of what is told of the Luau of kept checks the places that use what a
+/// module does not have, or otherwise than it takes it.
+fn broken_by(told: &[Told], scripts: &[Checked]) -> Vec<String> {
+    let broken = told.iter().filter(|told| {
+        let is_gone = told.text.starts_with("Key '") && !told.text.contains("external type");
+        is_gone || told.text.starts_with("Argument count mismatch")
+    });
+    let broken = broken.map(|told| {
+        let Checked { name, .. } = &scripts[told.script];
+        format!("{name}:{}: {}", told.line, ends(&told.text))
+    });
+    broken.collect()
+}
+
 impl Analysis {
     pub(crate) fn of(
         loaded: &config::LoadedProject,
@@ -1041,14 +1106,17 @@ impl Analysis {
             Ok(Checked {
                 file: file.clone(),
                 name: relative(root, file),
+                of_check: false,
                 text,
             })
         };
-        let scripts = files.par_iter().map(read).collect::<Result<Vec<_>>>()?;
+        let mut scripts = files.par_iter().map(read).collect::<Result<Vec<_>>>()?;
+        let asked_for = scripts.len();
+        add_checks(root, &source, &mut scripts);
         let (program, types) = tools()?;
         let map = mapping.built().map_err(failed)?;
         let all = mapping.texts(|_| true).map_err(failed)?;
-        let run = |reading| analyze(root, map, &scripts, reading, (&program, &types));
+        let run = |scripts, reading| analyze(root, map, scripts, reading, (&program, &types));
         // The new solver knows the most types where each script is strict, and
         // so tells the most old names.
         let most = Reading {
@@ -1060,8 +1128,8 @@ impl Analysis {
             old_solver: has_old_solver(&source)?,
         };
         let (of_types, as_asked) = rayon::join(
-            || run(most),
-            || (!strict || asked.old_solver).then(|| run(asked)),
+            || run(&scripts, most),
+            || (!strict || asked.old_solver).then(|| run(&scripts[..asked_for], asked)),
         );
         let with_olds = |told: &mut [Told]| {
             let of_scripts = told.par_chunk_by_mut(|one, other| one.script == other.script);
@@ -1074,9 +1142,11 @@ impl Analysis {
             });
         };
         let (mut of_types, read) = of_types?;
+        let in_checks = of_types.partition_point(|told| told.script < asked_for);
+        let checks = broken_by(&of_types.split_off(in_checks), &scripts);
         with_olds(&mut of_types);
         let own = own_names(&all);
-        let olds = scripts.par_iter().enumerate();
+        let olds = scripts[..asked_for].par_iter().enumerate();
         let olds = olds.flat_map_iter(|(at, script)| {
             let of_script = of_types.iter().filter(|told| told.script == at);
             olds_of(at, &script.text, &of_script.collect::<Vec<_>>(), &own)
@@ -1089,12 +1159,14 @@ impl Analysis {
             }
             None => (of_types, read),
         };
-        let unchecked = (0..scripts.len()).filter(|script| !read.contains(script));
+        let unchecked = (0..asked_for).filter(|script| !read.contains(script));
+        scripts.truncate(asked_for);
         Ok(Self {
             unchecked: unchecked.collect(),
             scripts,
             told,
             olds,
+            checks,
         })
     }
 
@@ -1223,6 +1295,9 @@ impl Analysis {
         if !warnings.is_empty() {
             result["warnings"] = self.rows(&warnings);
         }
+        if !self.checks.is_empty() {
+            note_astray(result, vec![("brokenChecks", self.checks.clone())]);
+        }
         if !self.olds.is_empty() {
             result["oldApi"] = json!(told_olds(self.olds.iter(), &self.scripts));
         }
@@ -1261,6 +1336,7 @@ mod tests {
     fn script(text: &str) -> Checked {
         Checked {
             file: "A.luau".into(),
+            of_check: false,
             name: "A".into(),
             text: text.into(),
         }

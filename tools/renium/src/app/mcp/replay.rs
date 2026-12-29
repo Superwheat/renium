@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::batch::{Queued, named};
-use super::checks::{self, Check, Line, compare, facts, varying};
+use super::checks::{self, Check, Compared, Line, compare, facts};
 use super::turns::{Stop, Turn};
 use super::{
     Images, OwnedSteps, Server, Step, collect_image_paths_from_json, extract_step_images,
@@ -115,7 +115,15 @@ struct Settled {
     /// What the runs said is wrong with sounds.
     sounds: Vec<String>,
     differences: Vec<(usize, String)>,
+    /// Some of them are not the same in both runs.
+    unsteady: bool,
+    /// What one run had otherwise and the other as it was kept.
+    once: Vec<String>,
     varied: Vec<String>,
+    /// What only this version of Renium tells.
+    news: Vec<String>,
+    /// What an earlier version left open without saying so.
+    left_open: Vec<String>,
     /// The kept answers and the new ones, each open where the runs varied.
     kept: Vec<Line>,
     seen: Vec<Line>,
@@ -686,15 +694,33 @@ fn differs(steps: &[Line], facts: &[Option<String>]) -> bool {
     let pairs = steps.iter().zip(facts);
     pairs
         .filter_map(|(step, facts)| Some((step.answer.as_ref()?, facts.as_ref()?)))
-        .any(|(kept, seen)| !compare(kept, seen).differences.is_empty())
+        .any(|(kept, seen)| !compare(kept, seen, seen).differences.is_empty())
+}
+
+/// Adds to the kept answers of another version of Renium what only this one
+/// tells, and names it.
+fn add_news(steps: &mut [Line], facts: &[Option<String>]) -> Vec<String> {
+    let mut news = Vec::new();
+    for (step, seen) in steps.iter_mut().zip(facts) {
+        if let (Some(kept), Some(seen)) = (&step.answer, seen)
+            && let Some((kept, named)) = checks::with_news(&step.args, kept, seen)
+        {
+            step.answer = Some(kept);
+            news.extend(named);
+        }
+    }
+    news.sort();
+    news.dedup();
+    news
 }
 
 /// Runs the check and compares. A session that was open may answer
-/// otherwise for what went on in it, and two runs of one game differ in
-/// times, ids and positions: what counts as a difference is the same in two
-/// sessions of their own.
+/// otherwise for what went on in it, so what counts are sessions of their
+/// own, and where the first differs a second shows what chance does. `renium`
+/// is the version that kept the answers.
 fn settled(
     steps: &[Line],
+    renium: &str,
     fresh: bool,
     exec: &mut Exec,
     owned: &mut OwnedSteps,
@@ -709,23 +735,19 @@ fn settled(
         round = play_round(steps, true, exec, owned)?;
         sounds.extend(round.sounds());
     }
-    let mut facts = round.facts(steps.len());
-    let mut runs = vec![facts.clone()];
+    let first = round.facts(steps.len());
+    let mut steps = steps.to_vec();
+    let news = match renium == checks::RENIUM {
+        true => Vec::new(),
+        false => add_news(&mut steps, &first),
+    };
     let mut errors = round.errors();
-    if round.failed.is_none() && differs(steps, &facts) {
-        let first = facts;
-        round = play_round(steps, true, exec, owned)?;
+    let mut last = first.clone();
+    if round.failed.is_none() && differs(&steps, &first) {
+        round = play_round(&steps, true, exec, owned)?;
         errors.extend(round.errors());
         sounds.extend(round.sounds());
-        facts = round.facts(steps.len());
-        runs.push(facts.clone());
-        if round.failed.is_none() {
-            for (fact, first) in facts.iter_mut().zip(first) {
-                if let (Some(fact), Some(first)) = (fact, first) {
-                    *fact = varying(&first, fact);
-                }
-            }
-        }
+        last = round.facts(steps.len());
     }
     let mut keys = HashSet::new();
     errors.retain(|error| checks::error_key(error).is_some_and(|key| keys.insert(key)));
@@ -734,32 +756,75 @@ fn settled(
         errors,
         sounds,
         differences: Vec::new(),
+        unsteady: false,
+        once: Vec::new(),
         varied: Vec::new(),
-        kept: steps.to_vec(),
-        seen: steps.to_vec(),
+        news,
+        left_open: Vec::new(),
+        kept: steps.clone(),
+        seen: steps.clone(),
     };
-    for (index, seen) in facts.into_iter().enumerate() {
-        let (Some(seen), kept) = (seen, &steps[index].answer) else {
+    for (index, (first, last)) in first.iter().zip(&last).enumerate() {
+        let (Some(first), Some(last)) = (first, last) else {
             continue;
         };
-        let kept = kept.as_ref().unwrap_or(&seen);
-        let mut found = compare(kept, &seen);
-        // What only one run said stands behind nothing in the kept answer.
-        for varied in found.varied.iter_mut().filter(|varied| varied.is_empty()) {
-            let mut runs = runs.iter().filter_map(|run| run[index].as_deref());
-            let more = runs.find_map(|run| compare(kept, run).differences.into_iter().next());
-            *varied = more.unwrap_or_default();
+        let kept = steps[index].answer.as_ref().unwrap_or(last);
+        let found = compare(kept, first, last);
+        let open = renium
+            .is_empty()
+            .then(|| checks::left_open(&found.kept, first, last));
+        settled.note(index, found);
+        if let Some((open, closed)) = open.flatten() {
+            settled.left_open.extend(open);
+            settled.seen[index].answer = Some(closed);
         }
-        let differences = found.differences.into_iter();
-        settled
-            .differences
-            .extend(differences.map(|text| (index, text)));
-        settled.varied.extend(found.varied);
-        settled.kept[index].answer = Some(found.kept);
-        settled.seen[index].answer = Some(found.seen);
     }
-    settled.varied.dedup();
     Ok(settled)
+}
+
+impl Settled {
+    fn note(&mut self, index: usize, found: Compared) {
+        let differences = found.differences.into_iter();
+        self.differences
+            .extend(differences.map(|text| (index, text)));
+        self.unsteady |= found.unsteady;
+        self.once.extend(found.once);
+        self.varied.extend(found.varied);
+        self.kept[index].answer = Some(found.kept);
+        self.seen[index].answer = Some(found.seen);
+    }
+
+    /// What there is to know beside whether the check passed.
+    fn notes(&self, name: &str, steps: &[Line]) -> String {
+        let mut notes = String::new();
+        if !self.once.is_empty() {
+            notes += &format!("\nDiffered in one of two runs: {}", some(&self.once));
+        }
+        if !self.news.is_empty() {
+            notes += &format!(
+                "\nNew in this version of Renium and kept: {}",
+                some(&self.news)
+            );
+        }
+        if !self.left_open.is_empty() {
+            notes += &format!(
+                "\nNot compared, an earlier version of Renium left it open: {}. If it is right now: [\"do\",\"{name}\",\"--accept\"]",
+                some(&self.left_open)
+            );
+        }
+        notes + &varying_note(&self.varied, steps)
+    }
+}
+
+/// The first of what is told, and how many more there are.
+fn some(told: &[String]) -> String {
+    const NAMED: usize = 6;
+    let more = told.len().saturating_sub(NAMED);
+    let told = told[..told.len() - more].join(", ");
+    match more {
+        0 => told,
+        more => format!("{told} and {more} more"),
+    }
 }
 
 fn varying_note(varied: &[String], steps: &[Line]) -> String {
@@ -769,15 +834,9 @@ fn varying_note(varied: &[String], steps: &[Line]) -> String {
     let saves = steps.iter().any(|line| {
         is_play_start_step(&line.args) && option_value(&line.args, &["--saves"]).is_empty()
     });
-    let more = varied.len().saturating_sub(6);
     format!(
-        "\nNot compared, these vary from run to run: {}{}{}",
-        varied[..varied.len() - more].join(", "),
-        if more > 0 {
-            format!(" and {more} more")
-        } else {
-            String::new()
-        },
+        "\nThese vary from run to run and are kept so: {}{}",
+        some(varied),
         if saves {
             ". If the check changes saved data, start it with play -s --saves fresh"
         } else {
@@ -804,6 +863,7 @@ fn prepared(mut check: Check, ran: &[Ran], open: &Open, cwd: &Path) -> Result<Pr
         "edits, pushes and source reads are left out of a check, and nothing else ran"
     );
     let count = ran.len();
+    check.renium = checks::RENIUM.to_owned();
     check.steps = with_start(ran.into_iter().map(|ran| ran.line).collect(), open, cwd);
     let (starts, ran) = check.steps.split_at(check.steps.len() - count);
     let unused = |start: &Line| {
@@ -971,6 +1031,7 @@ impl Server {
     fn settle(
         &self,
         steps: &[Line],
+        renium: &str,
         fresh: bool,
         cwd: &Path,
         running: &mut Running,
@@ -990,7 +1051,7 @@ impl Server {
             self.memory.note_session(args, &step);
             step
         };
-        settled(steps, fresh, &mut exec, owned)
+        settled(steps, renium, fresh, &mut exec, owned)
     }
 
     /// The scripts written in the last day that Studio holds otherwise: the
@@ -1049,10 +1110,14 @@ impl Server {
         let name = check.name.clone();
         let path = root.as_ref().map(|root| root.join(&name));
         let expected = check.errors.clone();
+        let renium = check.renium.clone();
         let mut keep_answers = |answers: &[Line], errors: Option<&[String]>| match &root {
             Some(root) => {
                 if let Some(errors) = errors {
                     check.errors = error_keys(errors);
+                }
+                if errors.is_some() || !renium.is_empty() {
+                    check.renium = checks::RENIUM.to_owned();
                 }
                 for (step, answered) in check.steps.iter_mut().zip(answers) {
                     step.answer.clone_from(&answered.answer);
@@ -1083,7 +1148,7 @@ impl Server {
         let began = Instant::now();
         let unpushed = self.unpushed(&steps, &cwd, running);
         let known = has_answers(&steps);
-        let settled = match self.settle(&steps, root.is_some() && !known, &cwd, running) {
+        let settled = match self.settle(&steps, &renium, root.is_some() && !known, &cwd, running) {
             Ok(settled) => settled,
             Err(error) => return refused(format!("{name}: {error}")),
         };
@@ -1142,7 +1207,7 @@ impl Server {
         if !same && !accept {
             replayed.failed = true;
             let ran = format!("({count}, {took})");
-            replayed.text = told_differences(&name, &steps, &settled.differences, &errors, &ran);
+            replayed.text = told_differences(&name, &steps, &settled, &errors, &ran);
             replayed.text += &changed();
             let mut pictures = Vec::new();
             for answer in answers {
@@ -1153,8 +1218,6 @@ impl Server {
             if !pictures.is_empty() {
                 replayed.text += &format!("\npictures: {}", pictures.join(", "));
             }
-            let seen = path.map(|path| (path, (settled.seen.clone(), settled.errors.clone())));
-            self.memory.seen.lock_recover().extend(seen);
         } else if root.is_some() {
             let verdict = if known && !accept {
                 "same as before"
@@ -1167,8 +1230,12 @@ impl Server {
             replayed.text += &format!("{name}: {verdict} ({count}, {took})");
             note_pass(&cwd, &steps, &name);
         }
+        if !accept && (!same || !settled.left_open.is_empty()) {
+            let seen = path.map(|path| (path, (settled.seen.clone(), settled.errors.clone())));
+            self.memory.seen.lock_recover().extend(seen);
+        }
         replayed.text += &unpushed;
-        replayed.text += &varying_note(&settled.varied, &steps);
+        replayed.text += &settled.notes(&name, &steps);
         if known {
             for sound in &settled.sounds {
                 replayed.text += &format!("\n{sound}");
@@ -1295,13 +1362,18 @@ fn typed(text: &str, step: &Queued, place: &str, left: &mut Vec<usize>) -> Resul
 fn told_differences(
     name: &str,
     steps: &[Line],
-    differences: &[(usize, String)],
+    settled: &Settled,
     errors: &[&String],
     ran: &str,
 ) -> String {
+    let differences = &settled.differences;
+    let twice = match settled.unsteady {
+        true => "and not every time alike",
+        false => "the same in two runs",
+    };
     let mut told = match differences.len() {
         0 => format!("{name}: its answers are the same, but the game raised new errors {ran}"),
-        count => format!("{name}: {count} changed, the same in two runs {ran}"),
+        count => format!("{name}: {count} changed, {twice} {ran}"),
     };
     for error in errors {
         told += &format!("\n{error}");
@@ -1317,7 +1389,13 @@ fn told_differences(
     if differences.len() > 8 {
         told += &format!("\nand {} more", differences.len() - 8);
     }
-    told + &format!("\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]")
+    let open = match settled.unsteady {
+        true => {
+            ", which gives numbers that differ between the runs a range and leaves other such parts open"
+        }
+        false => "",
+    };
+    told + &format!("\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]{open}")
 }
 
 fn counted(count: usize, what: &str) -> String {
@@ -1470,7 +1548,8 @@ mod tests {
                 "l" if command.contains("GetCanUndo") => format!("[{}]", self.changes),
                 "l" => {
                     let once = std::mem::take(&mut self.once);
-                    format!(r#"{{"Coins":{},"at":{}}}{once}"#, self.coins, self.clock)
+                    let at = 1_800_000_000 + self.clock;
+                    format!(r#"{{"Coins":{},"at":{at}}}{once}"#, self.coins)
                 }
                 _ => String::new(),
             };
@@ -1486,7 +1565,13 @@ mod tests {
         fn settled(&mut self, steps: &[Line], fresh: bool) -> Result<Settled, String> {
             self.log.clear();
             let mut exec = |args: &[String], _: Option<&str>, _: bool| self.run(args);
-            settled(steps, fresh, &mut exec, &mut OwnedSteps::default())
+            settled(
+                steps,
+                checks::RENIUM,
+                fresh,
+                &mut exec,
+                &mut OwnedSteps::default(),
+            )
         }
 
         fn starts(&self) -> usize {
@@ -1511,12 +1596,12 @@ mod tests {
         let steps = [
             line("play -s", Some("")),
             line("inp -p 1 click Shop.Buy", Some("")),
-            line("l --server coins", Some(r#"{"Coins":999,"at":0}"#)),
+            line("l --server coins", Some(r#"{"Coins":999,"at":1800000000}"#)),
             line("play -x", None),
         ];
         let kept = game.settled(&steps, true).unwrap();
         assert_eq!(differences(&kept), ["Coins 999 -> 40"]);
-        assert_eq!(kept.varied, ["at"]);
+        assert_eq!(kept.varied, ["at 1800000000 -> <varies>"]);
         assert_eq!(
             kept.seen[2].answer.as_deref(),
             Some(r#"{"Coins":40,"at":<varies>}"#)
@@ -1531,7 +1616,8 @@ mod tests {
         game.once = "\nlate";
         let once = game.settled(&kept.seen, false).unwrap();
         assert!(once.differences.is_empty(), "{:?}", once.differences);
-        assert_eq!(once.varied, ["+ late"]);
+        assert_eq!(once.once, ["+ late"]);
+        assert_eq!(once.kept, kept.seen);
 
         game.price = 100;
         let changed = game.settled(&kept.seen, false).unwrap();

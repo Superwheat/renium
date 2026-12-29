@@ -6109,6 +6109,21 @@ updateMouse()
 		return shown.before
 	end
 
+	-- What the server changes arrives at a client in the order of the changes, so
+	-- once this number is there, everything the chunks before it did is too.
+	local SERVER_CHUNKS = "__ReniumServerChunks"
+	local serverChunks = 0
+	function api.awaitServer(chunks: number)
+		if chunks <= serverChunks then
+			return
+		end
+		local deadline = os.clock() + 2
+		while (game:GetAttribute(SERVER_CHUNKS) or 0) < chunks and os.clock() < deadline do
+			task.wait()
+		end
+		serverChunks = chunks
+	end
+
 	function api.executeLuau(params)
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
@@ -6160,7 +6175,7 @@ updateMouse()
 		end
 
 		if RunService:IsRunning() and RunService:IsServer() then
-			return executeWithRunner(
+			local answer = executeWithRunner(
 				game:GetService("ServerScriptService"),
 				"Script",
 				SERVER_RUNNER_NAME,
@@ -6172,6 +6187,10 @@ updateMouse()
 				operationGeneration,
 				detach
 			)
+			serverChunks += 1
+			game:SetAttribute(SERVER_CHUNKS, serverChunks)
+			answer.serverChunks = serverChunks
+			return answer
 		end
 
 		if detach ~= nil then
