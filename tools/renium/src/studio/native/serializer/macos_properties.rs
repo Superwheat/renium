@@ -22,6 +22,8 @@ mod history;
 mod batch;
 pub(crate) use batch::NativePropertyBatch;
 
+#[path = "macos_input.rs"]
+pub(super) mod input;
 #[path = "macos_packages.rs"]
 mod packages;
 pub(in super::super) use packages::{platform_package_action, platform_package_status};
@@ -100,7 +102,7 @@ pub(super) fn probe_operation(
             .build
             .examine(operation, &mut |class, name| match class {
                 // A place need not hold one.
-                "RBX::ObjectValue" => memory.build.member(class, name),
+                "RBX::ObjectValue" | "RBX::VirtualInputManager" => memory.build.member(class, name),
                 _ => memory.reflected(memory.member(resolve()?, name)?),
             })?;
     memory.verified(&functions)?;
@@ -1062,17 +1064,24 @@ fn place_with_relay(memory: &mut Memory, title: &str, relay: &[String]) -> Resul
             return Ok(place);
         }
     }
+    place_that_holds(memory, title, relay)
+}
+
+/// The one of all places open in this Studio that holds an instance. `title`
+/// is what one of them is called, which shows where names are kept.
+fn place_that_holds(memory: &mut Memory, title: &str, path: &[String]) -> Result<Place> {
     let mut matches = Vec::new();
     for context in memory.request(5, &[0], title)?.chunks(64) {
         memory.place = Place::parse(context)?;
-        if resolve_path(memory, relay, &[]).is_ok() {
+        if resolve_path(memory, path, &[]).is_ok() {
             matches.push(memory.place);
         }
     }
     anyhow::ensure!(
         matches.len() == 1,
-        "A relay must identify exactly one Studio DataModel ({} matches)",
-        matches.len()
+        "{} of the places open in this Studio hold {}",
+        matches.len(),
+        path.join(".")
     );
     Ok(matches[0])
 }
@@ -1141,19 +1150,23 @@ pub(crate) fn studio_post(
     body: &[u8],
     declared: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let mut input = super::super::functions::post_input(url, content_type)?;
-    input.validate_enums(declared)?;
-    let service = ["HttpRbxApiService".to_string()];
-    let timeout = Duration::from_secs(3);
-    let mut native = prepare_property(pid, title, &service, &[], "Name", timeout)?;
-    let post = native.memory.build.post()?;
-    let functions = native.memory.verified(&post.functions)?;
-    for word in functions.into_iter().chain([post.response]) {
-        input.bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    native.put_input(&input.bytes);
-    native.parameters.extend_from_slice(body);
-    native.call_function_answer(Duration::from_secs(30))
+    let prepare = || {
+        let mut input = super::super::functions::post_input(url, content_type)?;
+        input.validate_enums(declared)?;
+        let service = ["HttpRbxApiService".to_string()];
+        let timeout = Duration::from_secs(3);
+        let mut native = prepare_property(pid, title, &service, &[], "Name", timeout)?;
+        let post = native.memory.build.post()?;
+        let functions = native.memory.verified(&post.functions)?;
+        for word in functions.into_iter().chain([post.response]) {
+            input.bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        native.put_input(&input.bytes);
+        native.parameters.extend_from_slice(body);
+        Ok(native)
+    };
+    let mut prepared = prepare().map_err(super::super::functions::not_sent)?;
+    prepared.call_function_answer(Duration::from_secs(30))
 }
 
 pub(crate) struct PreparedPublishAs {

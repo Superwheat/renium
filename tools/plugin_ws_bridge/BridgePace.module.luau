@@ -19,6 +19,7 @@ local SHORT_SOUND_SECONDS = 10
 local READING_SECONDS = 0.004
 local LOOK_SECONDS = 0.25
 local LOADING_SECONDS = 0.5
+local SPAWN_SECONDS = 30
 local REST_SECONDS = 0.25
 local SERVER_TIME_READS = 100
 local CHECKED_FRAMES = 60
@@ -150,6 +151,7 @@ function BridgePace.create()
 	local commands, realTime = 0, 0
 	local state, isPlaying = nil, nil
 	local queued, queuedAt = 0, 0
+	local noCharacterSince = setmetatable({}, { __mode = "k" })
 	local frames, counted, began = 0, 0, 0
 	local disagrees = false
 	local facts, factsKnown = 0, RunService:IsClient()
@@ -162,13 +164,28 @@ function BridgePace.create()
 		return size > 0 and now - queuedAt < LOADING_SECONDS
 	end
 
+	-- Whether the first character of a player still comes. Roblox sends what it
+	-- looks like, which takes real time.
+	local function spawns(now: number): boolean
+		if RunService:IsClient() or not Players.CharacterAutoLoads then
+			return false
+		end
+		local any = false
+		for _, player in Players:GetPlayers() do
+			local since = if player.Character then -math.huge else noCharacterSince[player] or now
+			noCharacterSince[player] = since
+			any = any or now - since < SPAWN_SECONDS
+		end
+		return any
+	end
+
 	local function wants(): number
 		local own = facts * FACT + SESSIONS * (1 + #Players:GetPlayers())
 		if commands > 0 then
 			own += WAITS
 		end
 		local now = os.clock() - state.min / 1000
-		local isReal = realTime > 0 or disagrees or not factsKnown or loads(now)
+		local isReal = realTime > 0 or disagrees or not factsKnown or loads(now) or spawns(now)
 		if not isReal and state.hour > 0 then
 			isPlaying = isPlaying or soundsPlaying()
 			isReal = isPlaying(state.hour, now)

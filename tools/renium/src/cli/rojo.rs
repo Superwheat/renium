@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{BridgeConnectionArgs, Commands};
 use crate::automation::commands::daemon_result;
-use crate::automation::{Failure, op};
+use crate::automation::{DaemonFailure, Failure, op};
 use crate::cloud;
 use crate::project::config::{self, LoadedProject};
 use crate::project::workflows::{BuildArgs, build_once};
@@ -195,6 +195,13 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
         let text = text.split(". ").take(2).collect::<String>();
         text.replace(|letter: char| letter.is_ascii_digit(), "")
     };
+    let waits = |error: anyhow::Error| match config::load_project(Some(&loaded.path), None) {
+        Ok(_) if is_of_the_project(&error) => {
+            format!("Not syncing, it goes on once this is repaired: {error:#}")
+        }
+        Ok(_) => format!("Waiting for Studio: {error:#}"),
+        Err(error) => format!("The project cannot be read, it syncs again once it can: {error:#}"),
+    };
     let mut tell = |now: String| {
         if words(&now) != told {
             println!("{now}");
@@ -242,13 +249,21 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
                         rest = REST_AT_MOST.min(LOOK_AGAIN + rest * 2);
                         said(&status, own)
                     }
-                    Err(error) => format!("Waiting for Studio: {error:#}"),
+                    Err(error) => waits(error),
                 }
             }
-            Err(error) => format!("Waiting for Studio: {error:#}"),
+            Err(error) => waits(error),
         });
         thread::sleep(LOOK_AGAIN);
     }
+}
+
+/// Whether Studio is there and something of the project holds up Live Sync.
+fn is_of_the_project(error: &anyhow::Error) -> bool {
+    let failure = error.downcast_ref::<DaemonFailure>();
+    failure.is_some_and(|failure| {
+        ["bad_req", "conflict", "disk_full", "internal", "rejected"].contains(&&*failure.code)
+    })
 }
 
 /// What a Live Sync status means for somebody who looks at it.
@@ -735,6 +750,19 @@ mod tests {
             let path = root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_fault_of_the_files_is_no_wait_for_studio() {
+        for (code, of_the_project) in [("internal", true), ("no_studio", false), ("busy", false)] {
+            let failure = Failure::new(code, "x", false, "context");
+            let error = anyhow::Error::from(DaemonFailure::from(failure.0));
+            assert_eq!(
+                is_of_the_project(&error.context("y")),
+                of_the_project,
+                "{code}"
+            );
         }
     }
 

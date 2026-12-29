@@ -1,3 +1,5 @@
+local BridgeGaze = require(script.Parent.BridgeGaze)
+
 local BridgePlayer = {}
 
 local QUIET_SECONDS = 0.3
@@ -176,8 +178,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		player:GetAttributeChangedSignal("_ReniumFacing"):Connect(function()
 			local facing, camera = player:GetAttribute("_ReniumFacing"), workspace.CurrentCamera
 			if facing and camera.CameraType == Enum.CameraType.Custom then
-				local place = camera.CFrame.Position
-				camera.CFrame = CFrame.lookAt(place, place + facing - Vector3.yAxis * 0.25)
+				BridgeGaze.turn(camera, facing - Vector3.yAxis * 0.25)
 			end
 		end)
 		if player.Character then

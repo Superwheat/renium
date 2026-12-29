@@ -252,27 +252,14 @@ fn api_key(env_name: &str, next: &str) -> Result<(String, String), Failure> {
 
 /// A public Roblox endpoint (no credentials), parsed as JSON.
 pub(crate) fn fetch_public_json(url: &str, next: &str) -> Result<Value, Failure> {
-    let mut attempt = 0;
-    let response = loop {
-        let response = match agent().get(url).call() {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(error)) => {
+    let response = match patiently(false, || agent().get(url).call().map_err(Box::new)) {
+        Ok(response) => response,
+        Err(error) => match *error {
+            ureq::Error::Status(_, response) => response,
+            ureq::Error::Transport(error) => {
                 return Err(Failure::new("cloud_http", unreachable(&error), true, next));
             }
-        };
-        // Public endpoints rate-limit bursts; wait as told, then a little longer.
-        if response.status() == 429 && attempt < 3 {
-            let wait = response
-                .header("retry-after")
-                .or_else(|| response.header("x-ratelimit-reset"))
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .unwrap_or(1 << attempt)
-                .clamp(1, 15);
-            std::thread::sleep(Duration::from_secs(wait));
-            attempt += 1;
-            continue;
-        }
-        break response;
+        },
     };
     let response = read_response(response)
         .map_err(|message| Failure::new("cloud_http", message, false, next))?;
@@ -288,33 +275,32 @@ pub(crate) fn fetch_public_json(url: &str, next: &str) -> Result<Value, Failure>
     Ok(response.body)
 }
 
-/// Streams a download location to a file and returns its size.
+/// Writes what a download location holds to a file and returns its size. A
+/// download that breaks off leaves the file as it was.
 pub(crate) fn download_to_file(url: &str, path: &Path, next: &str) -> Result<u64, Failure> {
-    let response = agent().get(url).call().map_err(|error| {
-        Failure::new(
-            "cloud_http",
-            format!("Download from {url} failed: {error}"),
-            true,
-            next,
-        )
+    // Whoever has what follows the `?` can download the file.
+    let shown = url.split('?').next().unwrap_or(url);
+    let failed = |reason: String| {
+        let text = format!("The download from {shown} failed: {reason}");
+        Failure::new("cloud_http", text, true, next)
+    };
+    let download = || {
+        let response = patiently(true, || agent().get(url).call().map_err(Box::new));
+        let response = response.map_err(|error| match *error {
+            ureq::Error::Status(status, _) => failed(format!("HTTP {status}")),
+            ureq::Error::Transport(error) => failed(unreachable(&error)),
+        })?;
+        Ok(read_response_bytes(response, MAX_RAW_FILE_BYTES))
+    };
+    let bytes = match download()? {
+        Ok(bytes) => bytes,
+        Err(_) => download()?.map_err(failed)?,
+    };
+    atomic_write_file(path, &bytes).map_err(|error| {
+        let text = format!("Failed to write {}: {error}", path.display());
+        Failure::new("io", text, false, next)
     })?;
-    let mut file = std::fs::File::create(path).map_err(|error| {
-        Failure::new(
-            "io",
-            format!("Failed to create {}: {error}", path.display()),
-            false,
-            next,
-        )
-    })?;
-    let mut reader = response.into_reader();
-    std::io::copy(&mut reader, &mut file).map_err(|error| {
-        Failure::new(
-            "io",
-            format!("Failed to write {}: {error}", path.display()),
-            false,
-            next,
-        )
-    })
+    Ok(bytes.len() as u64)
 }
 
 fn required_secret(env_name: &str, next: &str) -> Result<String, Failure> {
@@ -412,7 +398,7 @@ pub(crate) fn execute_with_identity(
     let batch: CloudBatch = serde_json::from_value(parameters.clone()).map_err(|error| {
         Failure::new(
             "bad_req",
-            format!("Invalid cloud payload: {error}"),
+            format!("The batch is not as `rbx oc batch --help` shows it: {error}"),
             false,
             "cloud",
         )
@@ -420,23 +406,38 @@ pub(crate) fn execute_with_identity(
     if batch.requests.is_empty() {
         return Err(Failure::new(
             "bad_req",
-            "cloud requires at least one request",
+            "The batch has no requests",
             false,
             "cloud",
         ));
     }
+    // A wrong address is told before a missing key.
+    for request in &batch.requests {
+        address(identity, request)?;
+    }
+    // Only Open Cloud itself is asked with a credential, so the public addresses
+    // of Roblox need none.
+    let public = |request: &CloudRequest| split_host(request.path.trim()).0 != API_ROOT;
     let auth = CloudAuth::from_env(
-        batch.anonymous,
+        batch.anonymous || batch.requests.iter().all(public),
         &batch.key_env,
         batch.oauth_env.as_deref(),
         "cloud",
     )?;
-    let responses = batch
-        .requests
-        .iter()
-        .enumerate()
-        .map(|(index, request)| execute_request(identity, &auth, index, request))
-        .collect::<Result<Vec<_>, _>>()?;
+    let total = batch.requests.len();
+    let mut responses = Vec::with_capacity(total);
+    for request in &batch.requests {
+        match execute_request(identity, &auth, request) {
+            Ok(response) => responses.push(response),
+            Err(failure) if total == 1 => return Err(failure),
+            Err(Failure(mut error)) => {
+                let (at, method, path) = (responses.len() + 1, &request.method, &request.path);
+                error.m = format!("Request {at} of {total}, {method} {path}: {}", error.m);
+                error.d.get_or_insert_default()["responses"] = json!(responses);
+                return Err(Failure(error));
+            }
+        }
+    }
     Ok(json!({ "responses": responses }))
 }
 
@@ -486,7 +487,7 @@ pub(crate) fn execute_authorized(
             "cloud",
         )
     })?;
-    execute_request(identity, auth, 0, &request)
+    execute_request(identity, auth, &request)
 }
 
 pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
@@ -531,7 +532,6 @@ pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
 fn execute_request(
     identity: CloudIdentity,
     auth: &CloudAuth,
-    index: usize,
     request: &CloudRequest,
 ) -> Result<Value, Failure> {
     let method = request.method.trim().to_ascii_uppercase();
@@ -539,29 +539,20 @@ fn execute_request(
         method.as_str(),
         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
     ) {
-        return Err(bad_request(format!(
-            "cloud request {index} has unsupported method {method}"
-        )));
+        return Err(bad_request(format!("Unsupported method {method}")));
     }
-    let (host, path) = split_host(request.path.trim());
+    let (host, path) = address(identity, request)?;
     // Only Open Cloud itself is sent the credential.
     let auth = match host {
         API_ROOT => auth,
         _ => &CloudAuth::Anonymous,
     };
-    let path = expand_path(identity, path, &request.path_params)
-        .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?;
-    let mut url = url::Url::parse(&format!("{host}{path}")).map_err(|error| {
-        bad_request(format!(
-            "cloud request {index} has an invalid path: {error}"
-        ))
-    })?;
+    let mut url = url::Url::parse(&format!("{host}{path}"))
+        .map_err(|error| bad_request(format!("Invalid path: {error}")))?;
     {
         let mut pairs = url.query_pairs_mut();
         for (name, value) in &request.query {
-            for value in query_values(name, value)
-                .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?
-            {
+            for value in query_values(name, value).map_err(bad_request)? {
                 pairs.append_pair(name, &value);
             }
         }
@@ -573,18 +564,18 @@ fn execute_request(
         + usize::from(!request.url_encoded.is_empty())
         + usize::from(request.raw_file.is_some());
     if body_count > 1 {
-        return Err(bad_request(format!(
-            "cloud request {index} has more than one body type"
-        )));
+        return Err(bad_request(
+            "The request has more than one body".to_string(),
+        ));
     }
     if request.content_type.is_some()
         && request.raw_file.is_none()
         && request.body.is_none()
         && request.files.is_empty()
     {
-        return Err(bad_request(format!(
-            "cloud request {index} uses contentType without a body or file"
-        )));
+        return Err(bad_request(
+            "The request has a contentType without a body or file".to_string(),
+        ));
     }
     let multipart =
         if request.form.is_empty() && request.json_parts.is_empty() && request.files.is_empty() {
@@ -597,16 +588,13 @@ fn execute_request(
                     &request.files,
                     request.content_type.as_deref(),
                 )
-                .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?,
+                .map_err(bad_request)?,
             )
         };
     let url_encoded = if request.url_encoded.is_empty() {
         None
     } else {
-        Some(
-            url_encoded_body(&request.url_encoded)
-                .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?,
-        )
+        Some(url_encoded_body(&request.url_encoded).map_err(bad_request)?)
     };
     let raw = upload_body(
         &method,
@@ -614,7 +602,7 @@ fn execute_request(
         request.raw_file.as_deref(),
         request.content_type.as_deref(),
     )
-    .map_err(|message| bad_request(format!("cloud request {index}: {message}")))?;
+    .map_err(bad_request)?;
     let url = url.to_string();
     let custom_json = request
         .body
@@ -623,7 +611,7 @@ fn execute_request(
         .map(|(body, content_type)| {
             serde_json::to_vec(body)
                 .map(|body| (content_type, body))
-                .map_err(|error| bad_request(format!("cloud request {index}: {error}")))
+                .map_err(|error| bad_request(error.to_string()))
         })
         .transpose()?;
     let headers = request
@@ -640,22 +628,18 @@ fn execute_request(
                     "authorization" | "content-length" | "content-type" | "host" | "x-api-key"
                 )
             {
-                return Err(bad_request(format!(
-                    "cloud request {index} has an invalid or reserved header {name}"
-                )));
+                return Err(bad_request(format!("Invalid or reserved header {name}")));
             }
             let value = scalar(value).ok_or_else(|| {
                 bad_request(format!(
-                    "cloud request {index} header {name} must be a string, number, or boolean"
+                    "Header {name} must be a string, number, or boolean"
                 ))
             })?;
             if value
                 .chars()
                 .any(|character| matches!(character, '\r' | '\n'))
             {
-                return Err(bad_request(format!(
-                    "cloud request {index} header {name} contains a line break"
-                )));
+                return Err(bad_request(format!("Header {name} contains a line break")));
             }
             Ok((name.as_str(), value))
         })
@@ -715,22 +699,8 @@ fn execute_request(
             _ => answer.map_err(Box::new),
         }
     };
-    let mut result = send();
-    // A rate-limited request was not carried out, so any method is sent
-    // again; a failure in transit or on the server only when it is a read.
     let reads = matches!(method.as_str(), "GET" | "HEAD");
-    for attempt in 0..RETRIES {
-        let rate_limited = matches!(
-            result.as_ref().err().map(Box::as_ref),
-            Some(ureq::Error::Status(429, _))
-        );
-        let Some(wait) = transient_wait(&result, attempt).filter(|_| reads || rate_limited) else {
-            break;
-        };
-        std::thread::sleep(wait);
-        result = send();
-    }
-    let response = match result {
+    let response = match patiently(reads, send) {
         Ok(response) => response,
         Err(error) => match *error {
             ureq::Error::Status(_, response) => response,
@@ -738,7 +708,7 @@ fn execute_request(
                 return Err(Failure::new(
                     "cloud_http",
                     format!(
-                        "Open Cloud request {index} failed: {}",
+                        "The request to Roblox failed: {}",
                         format_transport_error(&error, auth)
                     ),
                     transport_error_is_retryable(&error),
@@ -757,9 +727,7 @@ fn execute_request(
     } else {
         read_response(response)
     }
-    .map_err(|message| {
-        Failure::new("cloud_http", message, false, "cloud").detail(json!({ "index": index }))
-    })?;
+    .map_err(|message| Failure::new("cloud_http", message, false, "cloud"))?;
     if !(200..300).contains(&response.status) {
         let (code, retry) = match response.status {
             401 | 403 => ("cloud_auth", false),
@@ -769,15 +737,11 @@ fn execute_request(
         };
         return Err(Failure::new(
             code,
-            format!(
-                "Open Cloud request {index} returned HTTP {}",
-                response.status
-            ),
+            format!("Roblox returned HTTP {}", response.status),
             retry,
             "cloud",
         )
         .detail(json!({
-            "index": index,
             "status": response.status,
             "headers": response.headers,
             "body": response.body,
@@ -796,29 +760,54 @@ fn execute_request(
     Ok(value)
 }
 
-/// How long to wait before retrying a read that failed in transit, was rate
-/// limited or hit a server error; None when the failure is final.
-fn transient_wait(
-    result: &Result<ureq::Response, Box<ureq::Error>>,
-    attempt: u32,
-) -> Option<Duration> {
-    match result.as_ref().err()?.as_ref() {
-        ureq::Error::Transport(error) if transport_error_is_retryable(error) => {
-            Some(backoff(attempt, None))
+type Sent = Result<ureq::Response, Box<ureq::Error>>;
+
+/// Sends a request, and sends it again after a failure that passes. A
+/// rate-limited one was not carried out, so any is sent again; one that failed
+/// in transit or on the server only where it `reads`.
+pub(super) fn patiently(reads: bool, send: impl Fn() -> Sent) -> Sent {
+    let mut result = send();
+    for attempt in 0..RETRIES {
+        let Some(wait) = result
+            .as_ref()
+            .err()
+            .and_then(|error| transient_wait(error, reads, attempt))
+        else {
+            break;
+        };
+        if wait >= Duration::from_secs(5) {
+            let seconds = wait.as_secs();
+            crate::log_global(
+                3,
+                format_args!("[renium] Roblox is busy or limits requests; going on in {seconds} s"),
+            );
         }
-        ureq::Error::Transport(_) => None,
-        ureq::Error::Status(status, response) if *status == 429 || *status >= 500 => {
-            Some(backoff(attempt, response.header("retry-after")))
-        }
-        ureq::Error::Status(..) => None,
+        std::thread::sleep(wait);
+        result = send();
     }
+    result
 }
 
-pub(super) fn backoff(attempt: u32, retry_after: Option<&str>) -> Duration {
-    retry_after
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|seconds| Duration::from_secs(seconds.clamp(1, 10)))
-        .unwrap_or_else(|| Duration::from_millis(500 << attempt.min(4)))
+/// How long to wait before sending a request again that failed; None where the
+/// failure is final.
+fn transient_wait(error: &ureq::Error, reads: bool, attempt: u32) -> Option<Duration> {
+    let least = Duration::from_millis(500 << attempt);
+    let told = |response: &ureq::Response, most: u64| {
+        let seconds = |name| response.header(name)?.trim().parse::<u64>().ok();
+        let spent = seconds("x-ratelimit-remaining") == Some(0);
+        let reset = seconds("x-ratelimit-reset").filter(|_| spent);
+        let told = seconds("retry-after").max(reset)?;
+        Some(Duration::from_secs(told.clamp(1, most)))
+    };
+    match error {
+        ureq::Error::Transport(error) => {
+            (reads && transport_error_is_retryable(error)).then_some(least)
+        }
+        // Roblox counts requests by the minute.
+        ureq::Error::Status(429, response) => Some(told(response, 60).unwrap_or(least)),
+        ureq::Error::Status(500.., response) if reads => Some(told(response, 10).unwrap_or(least)),
+        ureq::Error::Status(..) => None,
+    }
 }
 
 pub(crate) fn placeholder_hint(name: &str) -> String {
@@ -1142,14 +1131,16 @@ fn compact_cloud_detail(detail: &Value) -> Option<String> {
     let body = detail.get("body")?;
     let mut parts = Vec::new();
     if let Some(body) = body.as_object() {
-        for key in ["title", "message", "error", "detail"] {
-            if let Some(text) = body.get(key).and_then(Value::as_str)
-                && !text.is_empty()
-            {
-                parts.push(text.trim_end_matches('.').to_string());
-                break;
-            }
-        }
+        let texts = ["title", "message", "error", "detail"].map(|key| body.get(key));
+        let listed = (body.get("errors").and_then(Value::as_array).into_iter())
+            .flatten()
+            .map(Some);
+        let said = texts.into_iter().chain(listed).flatten().find_map(|said| {
+            let text = said.as_str().or_else(|| said.get("message")?.as_str());
+            text.map(|text| text.trim_end_matches('.'))
+                .filter(|text| !text.is_empty())
+        });
+        parts.extend(said.map(str::to_string));
         for (field, messages) in body
             .get("errors")
             .and_then(Value::as_object)
@@ -1184,19 +1175,19 @@ fn compact_cloud_detail(detail: &Value) -> Option<String> {
     } else if let Some(text) = body.as_str() {
         parts.push(text.chars().take(200).collect());
     }
+    if detail["status"] == 429 {
+        let limit = detail["headers"]["x-ratelimit-limit"].as_str();
+        let limit = limit.map(|limit| format!(" ({limit})")).unwrap_or_default();
+        parts.push(format!(
+            "still over Roblox's rate limit{limit} after waiting"
+        ));
+    }
     if parts.is_empty() {
         return None;
     }
-    if let Some(retry) = detail
-        .get("headers")
-        .and_then(|headers| headers.get("retry-after"))
-        .and_then(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| value.as_u64().map(|seconds| seconds.to_string()))
-        })
-    {
+    let retry = &detail["headers"]["retry-after"];
+    let seconds = retry.as_str().map(str::to_string);
+    if let Some(retry) = seconds.or_else(|| retry.as_u64().map(|seconds| seconds.to_string())) {
         parts.push(format!("retry after {retry}s"));
     }
     Some(parts.join("; "))
@@ -1263,16 +1254,22 @@ fn split_host(address: &str) -> (&str, &str) {
     host.map_or((API_ROOT, address), |end| address.split_at(end))
 }
 
+/// The host that a request goes to and the path on it.
+fn address(identity: CloudIdentity, request: &CloudRequest) -> Result<(&str, String), Failure> {
+    let (host, path) = split_host(request.path.trim());
+    let path = expand_path(identity, path, &request.path_params).map_err(bad_request)?;
+    Ok((host, path))
+}
+
 fn expand_path(
     identity: CloudIdentity,
     template: &str,
     parameters: &Map<String, Value>,
 ) -> Result<String, String> {
     let mut path = template.to_string();
-    if !path.starts_with('/') || path.starts_with("//") || path.contains('?') || path.contains('#')
-    {
+    if !path.starts_with('/') || path.starts_with("//") || path.contains('#') {
         return Err(format!(
-            "{path} is not an API path; write it like /cloud/v2/universes/{{universe}} with the query as -q NAME=VALUE (Git Bash rewrites such a path unless MSYS_NO_PATHCONV=1 is set)"
+            "{path} is not an API path; write it like /cloud/v2/universes/{{universe}}, or as a whole address on roblox.com (Git Bash rewrites such a path unless MSYS_NO_PATHCONV=1 is set)"
         ));
     }
     for (name, value) in parameters {
@@ -1470,7 +1467,7 @@ mod tests {
             secret: "\u{feff}SUPER_SECRET_API_KEY_12345".to_string(),
             name: "the stored key test".to_string(),
         };
-        let err = execute_request(identity(), &auth, 0, &request).unwrap_err();
+        let err = execute_request(identity(), &auth, &request).unwrap_err();
         assert!(
             !err.0.m.contains("SUPER_SECRET_API_KEY_12345"),
             "API key leaked in error message: {}",
@@ -1482,7 +1479,7 @@ mod tests {
             token: "\u{feff}SUPER_SECRET_OAUTH_TOKEN_999".to_string(),
             name: "the OAuth token in ROBLOX_OAUTH_TOKEN".to_string(),
         };
-        let err = execute_request(identity(), &oauth, 0, &request).unwrap_err();
+        let err = execute_request(identity(), &oauth, &request).unwrap_err();
         assert!(
             !err.0.m.contains("SUPER_SECRET_OAUTH_TOKEN_999"),
             "OAuth token leaked in error message: {}",
@@ -1517,7 +1514,121 @@ mod tests {
     }
 
     #[test]
+    fn a_request_waits_as_long_as_roblox_says_and_is_sent_again_where_that_is_safe() {
+        let answer = |status: u16, headers: &str| {
+            let text = format!("HTTP/1.1 {status} X\r\n{headers}\r\n");
+            ureq::Error::Status(status, text.parse().unwrap())
+        };
+        for (status, headers, read, write) in [
+            (429, "retry-after: 5\r\n", Some(5000), Some(5000)),
+            (
+                429,
+                "retry-after: 5\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 25\r\n",
+                Some(25_000),
+                Some(25_000),
+            ),
+            (
+                429,
+                "retry-after: 5\r\nx-ratelimit-remaining: 3\r\nx-ratelimit-reset: 25\r\n",
+                Some(5000),
+                Some(5000),
+            ),
+            (429, "retry-after: 900\r\n", Some(60_000), Some(60_000)),
+            (429, "", Some(1000), Some(1000)),
+            (503, "retry-after: 30\r\n", Some(10_000), None),
+            (503, "", Some(1000), None),
+            (404, "", None, None),
+        ] {
+            let waits = |reads| {
+                let wait = transient_wait(&answer(status, headers), reads, 1);
+                wait.map(|wait| wait.as_millis())
+            };
+            assert_eq!(
+                (waits(true), waits(false)),
+                (read, write),
+                "{status} {headers}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_download_outlasts_a_bad_moment_and_never_shows_its_token() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/place?token=SECRET",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            for answer in [
+                "503 Busy\r\ncontent-length: 0\r\n\r\n",
+                "200 OK\r\ncontent-length: 9\r\n\r\nhalf",
+                "200 OK\r\ncontent-length: 5\r\n\r\nplace",
+                "404 Gone\r\ncontent-length: 0\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut asked = [0; 1024];
+                let _ = stream.read(&mut asked).unwrap();
+                let answer = format!(
+                    "HTTP/1.1 {}",
+                    answer.replacen("\r\n", "\r\nconnection: close\r\n", 1)
+                );
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let file = crate::tests::support::temp_dir("download").join("place.rbxl");
+        assert_eq!(download_to_file(&url, &file, "cloud fetch").ok(), Some(5));
+        let refused = download_to_file(&url, &file, "cloud fetch")
+            .unwrap_err()
+            .0
+            .m;
+        assert!(refused.ends_with("/place failed: HTTP 404"), "{refused}");
+        assert_eq!(fs::read(&file).unwrap(), b"place");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_request_of_a_batch_is_named() {
+        let batch = json!({ "anonymous": true, "requests": [
+            { "method": "LOOK", "path": "/cloud/v2/users/1" },
+            { "method": "GET", "path": "/cloud/v2/users/2" },
+        ] });
+        let failure = execute_with_identity(identity(), &batch).unwrap_err().0;
+        assert_eq!(
+            failure.m,
+            "Request 1 of 2, LOOK /cloud/v2/users/1: Unsupported method LOOK"
+        );
+        assert_eq!(failure.d, Some(json!({ "responses": [] })));
+    }
+
+    #[test]
+    fn a_refusal_says_what_roblox_said() {
+        for (detail, said) in [
+            (
+                json!({ "status": 400, "body": { "done": true, "error": { "code": 2001, "message": "No such metric." } } }),
+                "No such metric",
+            ),
+            (
+                json!({ "status": 404, "body": { "errors": [{ "code": 0, "message": "" }, { "code": 5, "message": "No such badge" }] } }),
+                "No such badge",
+            ),
+            (
+                json!({ "status": 429, "headers": { "retry-after": "5", "x-ratelimit-limit": "30;w=60" }, "body": { "errors": [{ "code": 0, "message": "" }] } }),
+                "still over Roblox's rate limit (30;w=60) after waiting; retry after 5s",
+            ),
+        ] {
+            assert_eq!(compact_cloud_detail(&detail).as_deref(), Some(said));
+        }
+    }
+
+    #[test]
     fn explicit_path_parameters_win_over_the_project_identity() {
+        let games = expand_path(
+            identity(),
+            "/v1/games?universeIds={universe}&a=%20",
+            &Map::new(),
+        );
+        assert_eq!(games.unwrap(), "/v1/games?universeIds=123&a=%20");
         let parameters = Map::from_iter([("place".to_string(), json!(789))]);
         assert_eq!(
             expand_path(

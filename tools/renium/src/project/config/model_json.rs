@@ -16,7 +16,7 @@ use super::projection::{
     projection_settings_id, set_stage_properties, take_service_document,
 };
 use super::projection_references::given_again;
-use super::{keep_stage_document, parse_jsonc_value, take_attributes_among};
+use super::{keep_stage_document, parse_jsonc_value, take_record_properties};
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
     let mut ids = Vec::with_capacity(instances.len());
@@ -184,6 +184,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
             })?,
             None => Map::new(),
         };
+        take_record_properties(&mut properties, &mut attributes);
         stabilize_model_json_reference_indices(&mut properties, &input_ids)?;
         stabilize_model_json_reference_indices(&mut attributes, &input_ids)?;
         let mut properties = normalize_property_map(Some(class_name), &properties)
@@ -347,7 +348,7 @@ fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Resu
             })?,
             None => Map::new(),
         };
-        take_attributes_among(&mut properties, &mut attributes);
+        take_record_properties(&mut properties, &mut attributes);
         let tags = match field(object, "tags", "Tags", path)? {
             Some(value) => value
                 .as_array()
@@ -387,7 +388,14 @@ fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Resu
                     .context("Model JSON children must be objects")?;
                 let child_path = format!("{path}/child[{index}]");
                 // One without a name is called by its class, as in Studio.
-                let child_name = match field(child, "name", "Name", &child_path)? {
+                let named = field(child, "name", "Name", &child_path)?.or(field(
+                    child,
+                    "properties",
+                    "Properties",
+                    &child_path,
+                )?
+                .and_then(|properties| properties.get("Name")));
+                let child_name = match named {
                     None => field(child, "className", "ClassName", &child_path)?
                         .and_then(Value::as_str)
                         .or(Some("Folder")),

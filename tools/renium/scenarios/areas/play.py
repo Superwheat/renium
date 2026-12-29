@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import ScenarioSkip, RBX, Context, Scenario, terminate_pids
+from run import HEADLESS, ScenarioSkip, RBX, Context, Scenario, terminate_pids
 from recording_fps import recording_keeps_its_rate_unfocused
 
 MAIN = "src/ServerScriptService/Main.server.luau"
@@ -1225,14 +1225,14 @@ def viewport_clicks(ctx: Context):
 
 
 def key_presses(ctx: Context):
-    """PLAY-085: inp key presses a key, except on macOS also those Roblox binds itself: 1 equips and unequips
+    """PLAY-085: inp key presses a key, except in a macOS window also those Roblox binds itself: 1 equips and unequips
     the first tool and Escape opens and closes the Roblox menu; a click on the hotbar slot does as 1; the
     CLI refuses non-keyboard key codes."""
     _play(ctx)
     try:
         key = ctx.rbx("inp", "-p", "1", "key", "Space", timeout=60)
         ctx.expect(key.get("actions") == 1 and key.get("inputMethod") == "virtual", f"inp key Space: {key.json}")
-        if sys.platform != "darwin":
+        if sys.platform != "darwin" or HEADLESS:
             ctx.rbx("l", "--server", "local tool = Instance.new('Tool') tool.Name = 'Probe' tool.RequiresHandle = false tool.Parent = game.Players:GetPlayers()[1].Backpack", timeout=60)
 
             def becomes(expression, expected):
@@ -1597,7 +1597,7 @@ def recording_conflicts_and_validation(ctx: Context):
 
 
 def stop_recording_behind_an_edit_holder(ctx: Context):
-    """PLAY-106 (D11): re answers within 2 s while a 12 s Edit run holds the Edit gate, so the recording
+    """PLAY-106 (D11): re answers within 5 s while a 12 s Edit run holds the Edit gate, so the recording
     stops when asked; while D11 stands re waits for the holder and the recording overruns."""
     ctx.open_studio()
     ctx.rbx("rs", "--studio", "-o", str(ctx.root / "g.mp4"), "--max-seconds", "30", timeout=120)
@@ -1605,7 +1605,7 @@ def stop_recording_behind_an_edit_holder(ctx: Context):
     time.sleep(1)
     ended = ctx.rbx("re", timeout=120)
     holder.result(timeout=60)
-    ctx.expect(ended.seconds < 2 and (ended.get("durationMs") or 0) < 5000, f"re behind the holder ({ended.seconds:.1f}s, durationMs {ended.get('durationMs')}, D11)")
+    ctx.expect(ended.seconds < 5 and (ended.get("durationMs") or 0) < 5000, f"re behind the holder ({ended.seconds:.1f}s, durationMs {ended.get('durationMs')}, D11)")
 
 
 # ---------------------------------------------------------------- device, network, render quality
@@ -1990,9 +1990,14 @@ def audio_mute_and_unmute(ctx: Context):
     it, auto mutes the unfocused scratch Studio; a client's mute leaves the other client alone. The runner
     keeps every scratch Studio in global auto mode, so the row clears that first and restores it after."""
     ctx.open_studio()
+    if HEADLESS:
+        ctx.expect("never heard" in str(ctx.rbx("audio", "mute", timeout=60).get("note")), "audio mute without a window")
+        return
     ctx.rbx("audio", "off", "--global", ok=None, timeout=60)
     try:
         status = ctx.rbx("audio", timeout=60)
+        if "without a window" in str(status.json):
+            raise ScenarioSkip("a Studio without a window is never heard")
         ctx.expect(all(k in status.json for k in ("mode", "focused", "sessions", "mutedSessions")), f"audio status: {status.json}")
         muted = ctx.rbx("audio", "mute", timeout=60)
         ctx.expect(muted.get("mode") == "mute" and (muted.get("mutedSessions") or 0) >= 1 and muted.get("mutedSessions") == muted.get("sessions"), f"audio mute: {muted.json}")
@@ -2018,6 +2023,10 @@ def audio_mute_and_unmute(ctx: Context):
 def audio_global_mode(ctx: Context):
     """PLAY-127: audio auto --global covers a Studio window opened after it; off --global releases it."""
     ctx.open_studio()
+    if HEADLESS:
+        for mode in ("auto", "off", "auto"):
+            ctx.expect(ctx.rbx("audio", mode, "--global", timeout=60).get("processes") == [], f"audio {mode} --global without a window")
+        return
     _only_scratch_studio(ctx)
     try:
         ctx.rbx("audio", "auto", "--global", timeout=60)

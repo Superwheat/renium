@@ -1016,6 +1016,18 @@ impl LastSync {
         self.files().filter(|_| !self.sent)?.kept(path)
     }
 
+    /// The instances of the store of `service` as it had them, where that is
+    /// not `store`.
+    pub(crate) fn store_beside(
+        &self,
+        service: &str,
+        store: &[u8],
+    ) -> Option<Arc<SettingsBytecode>> {
+        let (_, held) = self.files()?.store_of(service)?;
+        let is_other = &held[..] != store;
+        is_other.then(|| SettingsBytecode::held_structure(&held).ok())?
+    }
+
     /// What the place file holds of `service` itself, where it was saved
     /// after the sync.
     pub(crate) fn saved_root(&self, service: &str) -> Option<Map<String, Value>> {
@@ -1463,10 +1475,14 @@ pub(crate) fn capture_push_proof(
         &guard.runtime_id,
         json!({ "start": false, "capturePushProof": true }),
     )?;
-    Ok(state
-        .get("verifiedPushProof")
-        .filter(|value| !value.is_null())
-        .cloned())
+    Ok(told_proof(&state))
+}
+
+/// The proof that Studio's `state` was asked for with it, where it has one.
+pub(super) fn told_proof(state: &Value) -> Option<Value> {
+    (state.get("verifiedPushProof"))
+        .filter(|proof| !proof.is_null())
+        .cloned()
 }
 
 pub(crate) fn capture_push_proof_for_settlement(
@@ -1478,10 +1494,7 @@ pub(crate) fn capture_push_proof_for_settlement(
         &guard.runtime_id,
         json!({ "start": false, "capturePushProof": true, "keepForSettlement": true }),
     )?;
-    Ok(state
-        .get("verifiedPushProof")
-        .filter(|value| !value.is_null())
-        .cloned())
+    Ok(told_proof(&state))
 }
 
 /// Has the plugin keep Studio's proof of now for what was just `pulled`, where
@@ -1933,7 +1946,13 @@ pub(crate) fn pull_baseline<'a>(
     }
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    release.proof = capture_push_proof(bridge, &guard)?;
+    release.proof = told_proof(&state);
+    if release.proof.is_some() {
+        pending.told(state);
+    } else {
+        let asked = json!({ "start": false, "capturePushProof": true });
+        release.proof = told_proof(&pending.beside(bridge, &guard.runtime_id, asked)?);
+    }
     Ok(Some(PullBaseline::Capture(Box::new(PullLease {
         guard,
         release,

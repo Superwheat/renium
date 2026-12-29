@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -511,11 +511,7 @@ impl RbxPlaceFormat {
                 }
                 Ok(binary.deserialize(reader)?)
             }
-            Self::Xml => Ok(rbx_xml::from_reader(
-                reader,
-                rbx_xml::DecodeOptions::new()
-                    .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown),
-            )?),
+            Self::Xml => read_xml(reader),
         }
     }
 
@@ -547,6 +543,44 @@ impl RbxPlaceFormat {
         }
         crate::system::files::publish_temp(&temporary, path)
     }
+}
+
+/// The instances of a place or model saved as XML. Rojo writes there the
+/// Position that its project names, where Studio has a CFrame.
+pub(crate) fn read_xml(reader: impl Read) -> Result<RbxWeakDom> {
+    let options = rbx_xml::DecodeOptions::new()
+        .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+    let mut dom = rbx_xml::from_reader(reader, options)?;
+    let cframe = rbx_dom_weak::Ustr::from("CFrame");
+    let parts = ["Position", "Orientation", "Rotation"].map(rbx_dom_weak::Ustr::from);
+    let placed = dom.descendants().filter(|instance| {
+        let has = |name| instance.properties.contains_key(name);
+        !has(&cframe) && parts.iter().any(has)
+    });
+    let placed = placed.map(rbx_dom_weak::Instance::referent);
+    for referent in placed.collect::<Vec<_>>() {
+        let Some(instance) = dom.get_by_ref_mut(referent) else {
+            continue;
+        };
+        let mut place = None;
+        for name in parts {
+            if let Some(RbxVariant::Vector3(part)) = instance.properties.get(&name)
+                && crate::bytecode::property_derived_from(&instance.class, &name) == Some("CFrame")
+            {
+                let part = json!([part.x, part.y, part.z]);
+                let whole = crate::bytecode::edit::cframe_with_part(place.as_ref(), &name, &part)?;
+                place = Some(whole);
+                instance.properties.remove(&name);
+            }
+        }
+        let place = place.as_ref();
+        let place = place.and_then(crate::project::package_links::LinkCFrame::from_json);
+        let place = place.map(|place| RbxVariant::CFrame(place.into()));
+        instance
+            .properties
+            .extend(place.map(|place| (cframe, place)));
+    }
+    Ok(dom)
 }
 
 /// The exported instances of each service by settings id.
@@ -1139,14 +1173,19 @@ pub(crate) fn source_only_settings_document(
 
 /// `source_only_settings_document` without the texts of the scripts.
 pub(crate) fn source_rows_document(service_dir: &Path, service: &str) -> Result<SettingsBytecode> {
-    source_settings_document(service_dir, service, None, &[], &|_| true)
-        .map(|(document, _)| document)
+    source_rows(service_dir, service, None).map(|(document, _)| document)
 }
 
-/// `source_rows_document` with no other folders than those on the way to
-/// `target` and below it.
-pub(crate) fn source_rows_below(service_dir: &Path, target: &[String]) -> Result<SettingsBytecode> {
-    let (service, target) = (&target[0], target.join("/"));
+/// The rows of a service folder and their files, or only of what is on the
+/// way to `target` and below it.
+pub(crate) fn source_rows(
+    service_dir: &Path,
+    service: &str,
+    target: Option<&[String]>,
+) -> Result<SourceRows> {
+    let Some(target) = target.map(|target| target.join("/")) else {
+        return source_settings_document(service_dir, service, None, &[], &|_| true);
+    };
     let enters = |folder: &str| {
         let shared = folder.len().min(target.len());
         let ends = |path: &str| matches!(path.as_bytes().get(shared), None | Some(b'/'));
@@ -1154,7 +1193,7 @@ pub(crate) fn source_rows_below(service_dir: &Path, target: &[String]) -> Result
             && ends(folder)
             && ends(&target)
     };
-    source_settings_document(service_dir, service, None, &[], &enters).map(|(document, _)| document)
+    source_settings_document(service_dir, service, None, &[], &enters)
 }
 
 pub(crate) fn source_structure_settings_document(
@@ -1193,7 +1232,7 @@ pub(crate) fn source_structure_along(
 
 /// The instances of a service folder without a store, and the file of each
 /// that is a script.
-type SourceRows = (SettingsBytecode, Vec<Option<PathBuf>>);
+pub(crate) type SourceRows = (SettingsBytecode, Vec<Option<PathBuf>>);
 
 fn source_settings_document(
     service_dir: &Path,
@@ -3130,8 +3169,14 @@ pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, Strin
             return Err(error).with_context(|| format!("Could not read {}", path.display()));
         }
     };
-    let record: Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    // As a power cut leaves a file.
+    let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+        eprintln!(
+            "[renium] {} cannot be read, so the services that only the imported place has are left out; `rbx pi PLACE` writes it again",
+            path.display()
+        );
+        return Ok(None);
+    };
     if let Some(others) = other_services(root)
         && record["otherServices"].as_str() != Some(&file_sha256_hex(&others)?)
     {

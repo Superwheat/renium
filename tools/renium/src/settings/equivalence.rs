@@ -9244,7 +9244,8 @@ fn reconciliation_maps_equal_with_ids(
                     || byte_colors_match(class_name, name, value, other)
                     || studio_rewritten_values_match(class_name, name, value, other)
                     || cframes_match_when_rederived(value, other) => {}
-            None if reconciliation_property_value_is_default(class_name, name, value) => {}
+            None if reconciliation_property_value_is_default(class_name, name, value)
+                || clock_gives(class_name, name, value, right) => {}
             _ => return false,
         }
     }
@@ -9252,7 +9253,24 @@ fn reconciliation_maps_equal_with_ids(
         left.contains_key(name)
             || !stable(name, value)
             || reconciliation_property_value_is_default(class_name, name, value)
+            || clock_gives(class_name, name, value, left)
     })
+}
+
+/// Whether `value` is a `TimeOfDay` that `given` has as `ClockTime` alone, as
+/// a place that Rojo built does.
+pub(crate) fn clock_gives(
+    class_name: &str,
+    name: &str,
+    value: &Value,
+    given: &Map<String, Value>,
+) -> bool {
+    if (class_name, name) != ("Lighting", "TimeOfDay") || given.contains_key(name) {
+        return false;
+    }
+    let hours = given.get("ClockTime").map(typed_scalar);
+    let time = hours.and_then(|hours| crate::bytecode::edit::time_of_day_from_hours(hours).ok());
+    time.is_some_and(|time| studio_rewritten_values_match(class_name, name, value, &time))
 }
 
 /// Whether two SmoothGrid values hold the same voxels; none is all air.
@@ -10377,6 +10395,9 @@ pub(crate) fn reconciliation_property_is_always_engine_state(
         // Workspace.InsertPoint is transient editor insertion state: reflection
         // marks it DoesNotSerialize and pushes already leave it alone.
         || class_name == "Workspace" && name == "InsertPoint"
+        // Whether the chat has shown its hint about translation. Studio sets
+        // it by itself once a place is open.
+        || class_name == "TextChatService" && name == "ChatTranslationFTUXShown"
         // The deprecated numeric id is the engine's per-place index of the
         // CollisionGroup name; a copy placed in another place gets another id.
         || name == "CollisionGroupId"

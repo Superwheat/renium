@@ -18,11 +18,14 @@ mod batch;
 pub(crate) mod named;
 pub(crate) mod pictures;
 mod staged;
-pub(crate) use batch::{BatchOptions, prepare_batch};
+pub(crate) use batch::{BatchOptions, kind_of, prepare_batch};
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub(crate) use staged::{restage, staged_files};
 
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
+
+/// The code of a failure that came before the request left this computer.
+const UNSENT: &str = "unsent";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -96,8 +99,13 @@ fn checked_response(
         Ok(response) | Err(ureq::Error::Status(_, response)) => read_response(response)
             .map_err(|message| failure("cloud_http", message, false, next))?,
         Err(ureq::Error::Transport(error)) => {
+            use ureq::ErrorKind::{BadHeader, ConnectionFailed, Dns, InvalidUrl};
+            let unsent = matches!(
+                error.kind(),
+                BadHeader | ConnectionFailed | Dns | InvalidUrl
+            );
             return Err(failure(
-                "cloud_http",
+                if unsent { UNSENT } else { "cloud_http" },
                 format!(
                     "Roblox request failed: {}",
                     super::transport::format_transport_error(&error, auth)
@@ -170,12 +178,13 @@ fn studio_user_id(
     next: &str,
 ) -> Result<u64, Failure> {
     let bridge = bridge.ok_or_else(|| {
-        failure(
-            "no_studio",
-            "User inventory search needs a connected Studio or an explicit userId",
-            false,
-            "studios",
-        )
+        let text = match next {
+            "image-upload" => {
+                "No Studio is open to say who is signed in; name the creator with --user ID or --group ID"
+            }
+            _ => "User inventory search needs a connected Studio or an explicit userId",
+        };
+        failure("no_studio", text, false, "studios")
     })?;
     let result = match runtime {
         Some(runtime) => bridge.call_for_runtime_with_timeout(
@@ -499,6 +508,13 @@ fn operation_path(body: &Value) -> Option<&str> {
         .filter(|path| path.starts_with("operations/"))
 }
 
+/// Reads an address of Open Cloud's for an upload.
+fn read_with(auth: &CloudAuth, url: &str) -> Result<Value, Failure> {
+    let read = || auth.request("GET", url).call().map_err(Box::new);
+    let answer = super::transport::patiently(true, read);
+    checked_response(answer.map_err(|error| *error), auth, "image-upload")
+}
+
 /// How an upload reaches Roblox: with an Open Cloud credential, or without
 /// one under the login of the connected Studio.
 enum UploadRoute<'a> {
@@ -560,23 +576,13 @@ impl<'a> UploadRoute<'a> {
         let content_type = format!("multipart/form-data; boundary={boundary}");
         match self {
             Self::OpenCloud(auth) => {
-                let mut attempt = 0;
-                loop {
-                    let result = auth
-                        .request("POST", &format!("{API_ROOT}/assets/v1/assets"))
+                let created = super::transport::patiently(false, || {
+                    auth.request("POST", &format!("{API_ROOT}/assets/v1/assets"))
                         .set("Content-Type", &content_type)
-                        .send_bytes(body);
-                    match &result {
-                        Err(ureq::Error::Status(429, limited)) if attempt < 3 => {
-                            thread::sleep(super::transport::backoff(
-                                attempt,
-                                limited.header("retry-after"),
-                            ));
-                            attempt += 1;
-                        }
-                        _ => break checked_response(result, auth, "image-upload"),
-                    }
-                }
+                        .send_bytes(body)
+                        .map_err(Box::new)
+                });
+                checked_response(created.map_err(|error| *error), auth, "image-upload")
             }
             Self::Login(login) => login_answer(login.post(
                 &format!("{API_ROOT}/assets/user-auth/v1/assets"),
@@ -589,12 +595,9 @@ impl<'a> UploadRoute<'a> {
     /// Reads the upload operation `id`.
     fn operation(&self, id: &str) -> Result<Value, Failure> {
         match self {
-            Self::OpenCloud(auth) => checked_response(
-                auth.request("GET", &format!("{API_ROOT}/assets/v1/operations/{id}"))
-                    .call(),
-                auth,
-                "image-upload",
-            ),
+            Self::OpenCloud(auth) => {
+                read_with(auth, &format!("{API_ROOT}/assets/v1/operations/{id}"))
+            }
             Self::Login(login) => {
                 login_answer(login.get(&format!("{API_ROOT}/assets/user-auth/v1/operations/{id}")))
             }
@@ -689,6 +692,11 @@ fn login_answer(answer: anyhow::Result<String>) -> Result<Value, Failure> {
         let message = format!("{error:#}");
         let code = if message.contains("HTTP 401") || message.contains("HTTP 403") {
             "cloud_auth"
+        } else if error
+            .downcast_ref::<crate::studio::native::serializer::FunctionFailure>()
+            .is_some_and(|failure| failure.sent == Some(false))
+        {
+            UNSENT
         } else {
             "cloud_http"
         };
@@ -743,7 +751,7 @@ pub(crate) fn upload(
         options.remove("bridgePorts");
         options.remove("bridgeWaitSeconds");
     }
-    let request: ImageUpload = serde_json::from_value(parameters).map_err(|error| {
+    let mut request: ImageUpload = serde_json::from_value(parameters).map_err(|error| {
         failure(
             "bad_req",
             format!("Invalid image-upload payload: {error}"),
@@ -751,6 +759,9 @@ pub(crate) fn upload(
             "image-upload",
         )
     })?;
+    if let Some(batch) = &mut request.batch {
+        batch.name_creators(|| studio_user_id(bridge, None, "image-upload"))?;
+    }
     if let Some(batch) = &request.batch {
         let route = UploadRoute::choose(&request, bridge)?;
         return batch
@@ -909,6 +920,14 @@ fn is_web(source: &str) -> bool {
     source.starts_with("https://") || source.starts_with("http://")
 }
 
+/// Whether an upload says for whom it is; else it is for who is signed in to
+/// Studio.
+pub(crate) fn names_creator(parameters: &Value) -> bool {
+    let named = |of: &Value| !of["userId"].is_null() || !of["groupId"].is_null();
+    let files = parameters["batch"]["files"].as_array();
+    named(parameters) || files.is_some_and(|files| files.iter().all(named))
+}
+
 pub(crate) fn studio_upload(parameters: &Value) -> bool {
     let Some(images) = parameters
         .get("images")
@@ -920,6 +939,7 @@ pub(crate) fn studio_upload(parameters: &Value) -> bool {
     // The command line sends every option, the unset ones as null.
     let unset = |name: &str| parameters.get(name).is_none_or(Value::is_null);
     parameters.get("via").and_then(Value::as_str) != Some("open-cloud")
+        && unset("batch")
         && unset("userId")
         && unset("groupId")
         && images
@@ -1001,6 +1021,8 @@ fn only_a_request_that_names_no_credential_may_use_the_studio_login() {
     ] {
         assert_eq!(login_answer(answer).unwrap_err().0.c, "cloud_http");
     }
+    let unprepared = crate::studio::native::serializer::not_sent(anyhow::anyhow!("no place"));
+    assert_eq!(login_answer(Err(unprepared)).unwrap_err().0.c, UNSENT);
 }
 
 /// Whether an upload request finds an Open Cloud credential where it runs;

@@ -989,6 +989,7 @@ impl MergedEdits {
             &mut args,
             Some(guard),
         )?;
+        (plan.changed_paths).extend(stage.lacked_folders(studio, &merged)?);
         let state = pair_state(context, bridge)?.state;
         if plan.is_empty() {
             let (order, sides) = (

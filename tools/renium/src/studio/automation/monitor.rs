@@ -34,7 +34,12 @@ pub(crate) struct MonitorArgs {
         help = "Compare two variants while measuring: this Luau switches to A, --b to B; they take turns and A stays"
     )]
     a: Option<String>,
-    #[arg(long, value_name = "LUAU", requires = "a")]
+    #[arg(
+        long,
+        value_name = "LUAU",
+        requires = "a",
+        help = "Luau that switches to B, for --a"
+    )]
     b: Option<String>,
     #[arg(
         long,
@@ -524,7 +529,7 @@ fn take_turns(args: &MonitorArgs, seconds: f64, variants: &[(&str, &str)]) -> Re
     let switch = |variant: usize, then: &str| {
         let (name, code) = variants[variant];
         let code = turn_code(replace, code, then);
-        let parameters = json!({"code": code, "timeout": 10.0 + length, "keepAlive": true});
+        let parameters = json!({"code": code, "timeout": 10.0 + length, "keepAliveSeconds": super::LUAU_KEEP_ALIVE_SECONDS});
         run_with(args, args.server, parameters).with_context(|| format!("Variant {name}"))
     };
     for turn in 0..turns {
@@ -555,7 +560,7 @@ fn run_since(args: &MonitorArgs, code: &str, measured: Option<f64>) -> Result<()
     let before = (seconds * 0.2).clamp(0.1, 2.0);
     let code = since_code(code, before, args.every, measured);
     let timeout = measured.unwrap_or(before) + 10.0;
-    let parameters = json!({"code": code, "timeout": timeout, "keepAlive": true});
+    let parameters = json!({"code": code, "timeout": timeout, "keepAliveSeconds": super::LUAU_KEEP_ALIVE_SECONDS});
     run_with(args, args.server, parameters).map(|_| ())
 }
 

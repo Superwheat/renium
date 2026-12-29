@@ -1204,7 +1204,7 @@ fn recover(
     input: Option<Value>,
 ) -> Result<bool> {
     let mut attributes = None;
-    let (guard, _) =
+    let (guard, state) =
         current_studio_change_guard_verifying(context, bridge, Some(services), None, |state| {
             super::push_flow::arm_native_attribute_relay(
                 state,
@@ -1217,7 +1217,11 @@ fn recover(
         })?;
     let mut release =
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
-    let proof = capture_push_proof(bridge, &guard)?
+    let proof = match told_proof(&state) {
+        None => capture_push_proof(bridge, &guard)?,
+        told => told,
+    };
+    let proof = proof
         .context("Studio cannot prove a stable recovery capture; run rbx pl --replace-local")?;
     let settlement = settle(context, bridge, (services, None), &mut work, &proof)?;
     release.proof = Some(proof);
@@ -2103,6 +2107,15 @@ mod tests {
         put(&container, "accepted")?;
         put(&container.join("previous"), "original")?;
         fs::create_dir_all(around.join("shared"))?;
+        // Git's files are none that a publication moves.
+        let hooks = Path::new(name).join("shared/.git/hooks");
+        for folder in [&container, &container.join("previous")] {
+            fs::create_dir_all(folder.join(&hooks))?;
+            fs::write(folder.join(&hooks).join("post-checkout"), "")?;
+        }
+        assert!(restore_moved_aside(&root, &journal.record).is_err());
+        assert!(!around.join("shared/.git").exists());
+        fs::remove_dir_all(container.join("previous").join(name).join("shared/.git"))?;
         restore_moved_aside(&root, &journal.record)?;
         let shared = around.join("shared").join("A.luau");
         assert_eq!(fs::read_to_string(shared)?, "original");

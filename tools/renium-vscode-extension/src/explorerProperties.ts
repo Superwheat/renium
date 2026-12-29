@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 
+import { colorOfBrickColor, nearestBrickColor } from "./brickColors";
 import type { FileExplorerNode } from "./fileExplorerCore";
 import { MODEL_PIVOT_CLASSES, WORKSPACE_HIDDEN_STUDIO_PROPERTIES, WORKSPACE_VISIBLE_NON_SERIALIZED_PROPERTIES, WORKSPACE_VISIBLE_SERVICE_REF_PROPERTIES, WORKSPACE_SERVER_AUTHORITY_PROPERTIES } from "./propertyMetadata";
 import { recordValue } from "./utils";
@@ -1014,6 +1015,13 @@ export function propertyRowsForNode(node: FileExplorerNode): PropertyRow[] {
     });
   }
   ensureModelPivotRows(node, rows, classes, nextOrder);
+  // Studio saves only the Color of a part.
+  const brickColor = rows.get("BrickColor");
+  const color = rows.get("Color");
+  if (brickColor?.defaulted && color && !color.defaulted) {
+    const { R, G, B } = color3ToVerde(color.value);
+    brickColor.value = { _type: "BrickColor", number: nearestBrickColor([R, G, B]) };
+  }
   return withStudioDuplicatePropertyRows(sortPropertyRows(Array.from(rows.values())), node);
 }
 
@@ -1176,9 +1184,9 @@ export function verdeTypeForValue(value: unknown, dataType?: string): string {
       break;
   }
   const record = recordValue(value);
-  const typeName = record?._type;
+  const typeName = record?._type ?? sequenceKind(record);
   if (typeof typeName === "string") {
-    return typeName === "EnumItem" ? dataType ?? "string" : typeName;
+    return typeName === "EnumItem" ? dataType ?? `Enum.${String(record?.enumType ?? "").replace(/^Enum\./, "")}` : typeName;
   }
   if (typeof value === "boolean") {
     return "boolean";
@@ -1190,7 +1198,7 @@ export function verdeTypeForValue(value: unknown, dataType?: string): string {
 }
 
 function color3ToVerde(value: unknown): { R: number; G: number; B: number } {
-  const record = recordValue(value);
+  const record = Array.isArray(value) ? { r: value[0], g: value[1], b: value[2] } : recordValue(value);
   return {
     R: pascalNumberMember(record, "r", "R"),
     G: pascalNumberMember(record, "g", "G"),
@@ -1203,6 +1211,15 @@ function brickColorNumberFromValue(value: unknown, fallback = 194): number {
   const raw = record?.number ?? record?.Number ?? record?.BrickColor ?? value;
   const number = typeof raw === "number" ? raw : Number(raw);
   return Number.isFinite(number) ? Math.trunc(number) : fallback;
+}
+
+/** The Color that a BrickColor given to a part stands for. */
+export function colorFromBrickColor(value: unknown): { R: number; G: number; B: number } {
+  const color = colorOfBrickColor(brickColorNumberFromValue(value, NaN));
+  if (!color) {
+    throw new Error(`There is no BrickColor ${String(recordValue(value)?.Number ?? value)}.`);
+  }
+  return { R: color[0], G: color[1], B: color[2] };
 }
 
 function brickColorToVerde(value: unknown): { Number: number } {
@@ -1425,8 +1442,14 @@ function cframeToVerde(value: unknown): { Position: { X: number; Y: number; Z: n
   };
 }
 
+/** The store keeps a sequence attribute as `{ NumberSequence: { keypoints } }`. */
+function sequenceKind(record: Record<string, unknown> | undefined): string | undefined {
+  return ["NumberSequence", "ColorSequence"].find((kind) => recordValue(record?.[kind]));
+}
+
 function sequenceToVerde(value: unknown, valueKind: "number" | "color"): { Keypoints: unknown[] } {
-  const record = recordValue(value);
+  const outer = recordValue(value);
+  const record = recordValue(outer?.[sequenceKind(outer) ?? ""]) ?? outer;
   const keypoints = Array.isArray(record?.keypoints) ? record.keypoints : Array.isArray(record?.Keypoints) ? record.Keypoints : [];
   return {
     Keypoints: keypoints.map((raw) => {

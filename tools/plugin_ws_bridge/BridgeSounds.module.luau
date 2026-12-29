@@ -149,7 +149,9 @@ local function judge(play, last, wrong)
 	elseif play.ready > LATE and not play.before then
 		wrong(4, `set in {short(play.ready)} s late, still loading; preload it with ContentProvider:PreloadAsync`, play.at)
 	end
+	-- A loop that starts anew sounds once all the same.
 	if last and not play.before and play.at - last.at < AT_ONCE and play.loudest > AUDIBLE
+		and not (play.looped and play.sound == last.sound)
 		and (if play.place and last.place then (play.place - last.place).Magnitude < 4 else play.place == last.place)
 	then
 		wrong(3, `plays twice at once{if last.path == play.path then "" else `, also as {last.path}`}`, play.at)

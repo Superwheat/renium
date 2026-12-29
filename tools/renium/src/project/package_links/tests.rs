@@ -152,7 +152,7 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
     let status = test_link_status(&dir);
     assert_eq!(status["driftedTargets"], json!(0));
     assert_eq!(
-        commands::link_lines(&status),
+        commands::link_lines(&dir, &status),
         [
             "pkg from local:links/pkg.renium (read-only): ReplicatedStorage.First, ReplicatedStorage.Second"
         ]
@@ -186,7 +186,7 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
     assert_eq!(check()["differenceCount"], json!(1));
     let status = test_link_status(&dir);
     assert_eq!(status["driftedTargets"], json!(1));
-    let line = commands::link_lines(&status).concat();
+    let line = commands::link_lines(&dir, &status).concat();
     assert!(
         line.contains("ReplicatedStorage.First (differs: 1 of 3 instances differ; first: ")
             && line.ends_with("), ReplicatedStorage.Second"),
@@ -997,6 +997,99 @@ fn replacing_a_target_keeps_package_internal_references() {
         Some(base_index)
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+/// A renamed copy of a script goes on as the copy it is, as a renamed package
+/// does; one that is gone, and whose id stands on another script, does not.
+#[test]
+fn a_renamed_copy_of_a_script_keeps_its_link() {
+    let dir = project_dir("link-renamed-script");
+    let service_dir = dir.join("src").join("ReplicatedStorage");
+    write_link_test_service(&service_dir);
+    let store = service_settings_path(&service_dir);
+    fs::create_dir_all(dir.join("links")).unwrap();
+    let source = dir.join("links").join("Log.luau");
+    fs::write(&source, "return 1").unwrap();
+    let target = |name: &str| LinkTargetRef {
+        service: "ReplicatedStorage".into(),
+        path: vec!["ReplicatedStorage".into(), name.into()],
+        ords: Vec::new(),
+    };
+    let manifest_path = dir.join("renium-link.json");
+    let manifest = LinkManifest {
+        version: LINK_MANIFEST_VERSION,
+        cache_dir: None,
+        links: vec![LinkEntry {
+            id: "log".into(),
+            read_only: false,
+            source: LinkSource::Local {
+                path: "links/Log.luau".into(),
+            },
+            targets: vec![target("Log")],
+        }],
+        broken: Vec::new(),
+    };
+    write_link_manifest(&manifest_path, &manifest).unwrap();
+    let apply = || capture_json_output(|| link_apply(test_link_apply_args(&dir))).unwrap();
+    let rename = |from: &str, to: &str| {
+        let mut document = SettingsBytecode::read_file(&store).unwrap();
+        let mut rows = document.instances.iter_mut();
+        rows.find(|row| row.name == from).unwrap().name = to.into();
+        document.write_file(&store).unwrap();
+        let [from, to] = [from, to].map(|name| service_dir.join(format!("{name}.luau")));
+        fs::rename(from, to).unwrap();
+    };
+    let targets = || {
+        let manifest = read_link_manifest(&manifest_path).unwrap();
+        let targets = manifest.links[0].targets.iter();
+        let targets = targets.map(|target| target.path[1].clone());
+        (targets.collect::<Vec<_>>(), manifest.broken.len())
+    };
+    apply();
+    let copy = service_dir.join("Log.luau");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "return 1");
+
+    rename("Log", "Logger");
+    fs::write(&source, "return 2").unwrap();
+    let applied = apply();
+    assert_eq!(applied.get("warnings"), None, "{applied}");
+    assert_eq!(targets(), (vec!["Logger".to_string()], 0));
+    let moved = service_dir.join("Logger.luau");
+    assert_eq!(fs::read_to_string(&moved).unwrap(), "return 2");
+    assert!(!copy.exists());
+
+    // A merge brought the source and the copy, and the lock of one side.
+    fs::write(&source, "return 3").unwrap();
+    fs::write(&moved, "return 3").unwrap();
+    let applied = apply();
+    assert_eq!(applied.get("warnings"), None, "{applied}");
+    fs::write(&source, "return 4").unwrap();
+    apply();
+    assert_eq!(fs::read_to_string(&moved).unwrap(), "return 4");
+
+    rename("Logger", "Other");
+    let mut document = SettingsBytecode::read_file(&store).unwrap();
+    let mut rows = document.instances.iter_mut();
+    let row = rows.find(|row| row.name == "Other").unwrap();
+    row.settings_id = "numbered-anew".into();
+    document.write_file(&store).unwrap();
+    let mut lock = read_link_lock(&dir).unwrap();
+    for locked in lock.entries.get_mut("log").unwrap().targets.values_mut() {
+        locked.settings_id = Some("numbered-anew".into());
+    }
+    write_link_lock(&dir, &lock).unwrap();
+    let other = service_dir.join("Other.luau");
+    fs::write(&other, "return 'mine'").unwrap();
+    let applied = apply();
+    assert!(
+        applied["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("was deleted")
+    );
+    assert_eq!(targets(), (vec!["Logger".to_string()], 1));
+    assert_eq!(fs::read_to_string(&other).unwrap(), "return 'mine'");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The id a lock holds for a target can come to stand on another instance (a

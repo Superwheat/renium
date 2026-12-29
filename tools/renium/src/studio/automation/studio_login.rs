@@ -31,8 +31,9 @@ impl<'a> StudioLogin<'a> {
     /// Posts `body` to a Roblox address and returns the answer's text; an
     /// HTTP error is an error that carries what Roblox answered.
     pub(crate) fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<String> {
-        let title = self.window_title()?;
-        answered(&crate::studio::native::serializer::studio_post(
+        use crate::studio::native::serializer;
+        let title = self.window_title().map_err(serializer::not_sent)?;
+        answered(&serializer::studio_post(
             self.scope.pid,
             &title,
             (url, content_type),

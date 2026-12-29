@@ -1316,7 +1316,7 @@ fn a_script_keeps_the_run_context_of_its_metadata() {
         &fx,
         &[
             ("default.project.json", tree),
-            ("src/Work.server.luau", "print(1)\n"),
+            ("src/Work.server.lua", "print(1)\n"),
             ("src/Work.meta.json", meta),
             ("src/In/init.server.lua", "print(2)\n"),
             ("src/In/init.meta.json", meta),
@@ -1347,7 +1347,7 @@ fn a_script_keeps_the_run_context_of_its_metadata() {
     let names = [
         "Plain.server.luau",
         "Work.meta.json",
-        "Work.server.luau",
+        "Work.server.lua",
         "init.meta.json",
         "init.server.lua",
     ];
@@ -1357,7 +1357,7 @@ fn a_script_keeps_the_run_context_of_its_metadata() {
     let (told, files) = pull(&text.replace("print(1)", "print(4)"));
     assert_eq!(files, names, "{told}");
     let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
-    assert_eq!(read("src/Work.server.luau"), "print(4)\n");
+    assert_eq!(read("src/Work.server.lua"), "print(4)\n");
     assert_eq!(read("src/Work.meta.json"), meta);
     // What Studio changed is told where it was.
     let server = text.replace("RunContext\">2", "RunContext\">1");
@@ -1891,6 +1891,497 @@ fn a_library_is_built_with_the_text_of_each_script() {
             named("A", "sub/A.lua"),
         ]
     );
+}
+
+/// What `rbx build` makes of a Rojo project of a place with this tree, a line
+/// for each instance below ReplicatedStorage: its class, its path there, how a
+/// script runs and its text. Also the files that `rbx sourcemap` names.
+fn built_place(tag: &str, tree: &str, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    use rbx_dom_weak::types::Variant;
+    let fx = empty_folder(tag);
+    let project = format!(r#"{{"name": "Place", "tree": {tree}}}"#);
+    write_files(&fx, &[("default.project.json", project.as_str())]);
+    write_files(&fx, files);
+    let (project, place) = (fx.path("default.project.json"), fx.path("Place.rbxl"));
+    let map = fx.path("map.json");
+    fx.text(&["build", "--project", &project, "-o", &place])
+        .ok();
+    fx.text(&["sourcemap", &project, "-o", &map]).ok();
+    let place = rbx_binary::from_reader(&*fs::read(place).unwrap()).unwrap();
+    let mut lines = Vec::new();
+    let mut next = Vec::new();
+    for service in place.root().children() {
+        let service = place.get_by_ref(*service).unwrap();
+        if service.class == "ReplicatedStorage" {
+            next.extend(
+                service
+                    .children()
+                    .iter()
+                    .map(|child| (String::new(), *child)),
+            );
+        }
+    }
+    while let Some((above, instance)) = next.pop() {
+        let instance = place.get_by_ref(instance).unwrap();
+        let path = format!("{above}{}", instance.name);
+        let value = |name: &str| instance.properties.get(&rbx_dom_weak::ustr(name));
+        let runs = match value("RunContext") {
+            Some(Variant::Enum(context)) if context.to_u32() != 0 => {
+                format!(" ({})", context.to_u32())
+            }
+            _ => String::new(),
+        };
+        let text = match value("Source") {
+            Some(Variant::String(text)) => format!(": {text}"),
+            _ => String::new(),
+        };
+        lines.push(format!("{} {path}{runs}{text}", instance.class));
+        next.extend((instance.children().iter()).map(|child| (format!("{path}/"), *child)));
+    }
+    fn mapped(node: &Value, files: &mut Vec<String>) {
+        let own = node["filePaths"].as_array().into_iter().flatten();
+        files.extend(own.filter_map(Value::as_str).map(str::to_string));
+        for child in node["children"].as_array().into_iter().flatten() {
+            mapped(child, files);
+        }
+    }
+    let mut mapped_files = Vec::new();
+    let map = serde_json::from_str(&fs::read_to_string(map).unwrap()).unwrap();
+    mapped(&map, &mut mapped_files);
+    mapped_files.retain(|file| !file.ends_with(".json"));
+    lines.sort();
+    mapped_files.sort();
+    (lines, mapped_files)
+}
+
+const LIB: &str = r#"{"$className": "DataModel", "ReplicatedStorage": {"A": {"$path": "src"}}}"#;
+
+#[test]
+fn files_of_one_name_are_an_instance_each() {
+    type Case<'c> = (&'c [(&'c str, &'c str)], &'c [&'c str]);
+    let cases: [Case; 5] = [
+        (
+            &[("src/V.client.lua", "client"), ("src/V.lua", "module")],
+            &[
+                "Folder A",
+                "LocalScript A/V: client",
+                "ModuleScript A/V: module",
+            ],
+        ),
+        (
+            &[
+                ("src/Assets.lua", "upper"),
+                ("src/assets.server.lua", "lower"),
+            ],
+            &[
+                "Folder A",
+                "ModuleScript A/Assets: upper",
+                "Script A/assets: lower",
+            ],
+        ),
+        (
+            &[("src/B.lua", "lua"), ("src/B.luau", "luau")],
+            &[
+                "Folder A",
+                "ModuleScript A/B: lua",
+                "ModuleScript A/B: luau",
+            ],
+        ),
+        (
+            &[
+                ("src/Screens.luau", "file"),
+                ("src/Screens/Odds.luau", "in it"),
+            ],
+            &[
+                "Folder A",
+                "Folder A/Screens",
+                "ModuleScript A/Screens/Odds: in it",
+                "ModuleScript A/Screens: file",
+            ],
+        ),
+        (
+            &[
+                ("src/Gui.client.lua", "beside"),
+                ("src/Gui/init.meta.json", r#"{"className": "ScreenGui"}"#),
+                ("src/Gui/Exit.client.lua", "in it"),
+            ],
+            &[
+                "Folder A",
+                "LocalScript A/Gui/Exit: in it",
+                "LocalScript A/Gui: beside",
+                "ScreenGui A/Gui",
+            ],
+        ),
+    ];
+    // A value of its own has the project keep a store for the service.
+    let described = LIB.replace(
+        r#""$path": "src""#,
+        r#""$path": "src", "$attributes": {"Kept": true}"#,
+    );
+    for (files, built) in cases {
+        for tree in [LIB, &described] {
+            let (lines, mapped) = built_place("rojo-twins", tree, files);
+            assert_eq!(lines, built, "{tree}");
+            let mut scripts = (files.iter().map(|(file, _)| file.to_string()))
+                .filter(|file| !file.ends_with(".json"))
+                .collect::<Vec<_>>();
+            scripts.sort();
+            assert_eq!(mapped, scripts, "{tree}");
+        }
+    }
+}
+
+#[test]
+fn a_script_runs_where_its_project_says() {
+    let tree = |file: &str, context: &str| {
+        format!(
+            r#"{{"$className": "DataModel", "ReplicatedStorage": {{
+                "A": {{"$path": "{file}", "$properties": {{"RunContext": "{context}"}}}}
+            }}}}"#
+        )
+    };
+    let text = "text";
+    for (context, number) in [("Client", 2), ("Server", 1), ("Plugin", 3)] {
+        for (path, file) in [
+            ("a.server.luau", "a.server.luau"),
+            ("src", "src/init.server.luau"),
+        ] {
+            let (lines, mapped) =
+                built_place("rojo-context", &tree(path, context), &[(file, text)]);
+            assert_eq!(lines, [format!("Script A ({number}): {text}")]);
+            assert_eq!(mapped, [file]);
+        }
+        let meta = format!(r#"{{"properties": {{"RunContext": "{context}"}}}}"#);
+        let files = [("src/B.server.luau", text), ("src/B.meta.json", &meta)];
+        let (lines, mapped) = built_place("rojo-context", LIB, &files);
+        assert_eq!(
+            lines,
+            [
+                "Folder A".to_string(),
+                format!("Script A/B ({number}): {text}")
+            ]
+        );
+        assert_eq!(mapped, ["src/B.server.luau"]);
+    }
+}
+
+#[test]
+fn a_build_takes_what_the_rojo_tree_names_and_no_more() {
+    let tree = r#"{"$className": "DataModel",
+        "ReplicatedStorage": {"A": {"$path": "src/ReplicatedStorage/lib"}}}"#;
+    let files = [
+        ("src/ReplicatedStorage/lib/In.luau", "in"),
+        ("src/ReplicatedStorage/Out.luau", "out"),
+        ("src/ServerStorage/Out.luau", "out"),
+        ("src/init.meta.json", r#"{"ignoreUnknownInstances": true}"#),
+    ];
+    let (lines, mapped) = built_place("rojo-unnamed", tree, &files);
+    assert_eq!(lines, ["Folder A", "ModuleScript A/In: in"]);
+    assert_eq!(mapped, ["src/ReplicatedStorage/lib/In.luau"]);
+    let tree = r#"{"$className": "DataModel",
+        "ReplicatedStorage": {"$path": "src/ReplicatedStorage"},
+        "StarterPlayer": {"StarterPlayerScripts": {"$path": "src/StarterPlayer/StarterPlayerScripts"}}}"#;
+    let files = [
+        ("src/ReplicatedStorage/In.luau", "in"),
+        (
+            "src/StarterPlayer/StarterPlayerScripts/Run.client.luau",
+            "run",
+        ),
+        ("src/ServerStorage/Out.luau", "out"),
+    ];
+    let (lines, mapped) = built_place("rojo-named", tree, &files);
+    assert_eq!(lines, ["ModuleScript In: in"]);
+    assert_eq!(mapped, [files[0].0, files[1].0]);
+    let (lines, mapped) = built_place("rojo-empty", r#"{"$className": "DataModel"}"#, &[]);
+    assert_eq!((lines.len(), mapped.len()), (0, 0));
+}
+
+#[test]
+fn a_rojo_tree_names_instances_with_dots_in_their_names() {
+    let tree = r#"{"$className": "DataModel", "ReplicatedStorage": {
+        "Shop.story": {"$path": "demo/Shop.story.luau"},
+        "jest.config": {"$path": "jest.config.lua"},
+        "Data.v1": {"$path": "data.json"}}}"#;
+    let files = [
+        ("demo/Shop.story.luau", "story"),
+        ("jest.config.lua", "config"),
+        ("data.json", "[]"),
+    ];
+    let (lines, mapped) = built_place("rojo-dots", tree, &files);
+    assert!(lines[0].starts_with("ModuleScript Data.v1: "), "{lines:?}");
+    assert_eq!(
+        lines[1..],
+        [
+            "ModuleScript Shop.story: story",
+            "ModuleScript jest.config: config"
+        ]
+    );
+    assert_eq!(mapped, ["demo/Shop.story.luau", "jest.config.lua"]);
+}
+
+#[test]
+fn a_script_of_the_tree_takes_what_its_node_says() {
+    let tree = r#"{"$className": "DataModel", "ReplicatedStorage": {
+        "$className": "ReplicatedStorage",
+        "Client": {"$path": "src/Run.client.lua", "$properties": {"Disabled": false}},
+        "Lib": {"$path": "main.lua", "$attributes": {"Kept": true},
+            "Packages": {"$path": "Packages", "Own": {"$path": "src"}}}}}"#;
+    let files = [
+        ("src/Run.client.lua", "client"),
+        ("main.lua", "main"),
+        (
+            "Packages/_Index/kit/default.project.json",
+            r#"{"name": "kit", "tree": {"$path": "lib"}}"#,
+        ),
+        ("Packages/_Index/kit/lib/init.lua", "kit"),
+        ("Packages/Kit.lua", "link"),
+    ];
+    let (lines, mapped) = built_place("rojo-node", tree, &files);
+    assert_eq!(
+        lines,
+        [
+            "Folder Lib/Packages",
+            "Folder Lib/Packages/Own",
+            "Folder Lib/Packages/_Index",
+            "LocalScript Client: client",
+            "LocalScript Lib/Packages/Own/Run: client",
+            "ModuleScript Lib/Packages/Kit: link",
+            "ModuleScript Lib/Packages/_Index/kit: kit",
+            "ModuleScript Lib: main",
+        ]
+    );
+    assert_eq!(mapped.len(), 5, "{mapped:?}");
+    let tree = r#"{"$className": "DataModel", "ReplicatedStorage": {
+        "Run": {"$path": "src/Run.server.lua"}, "Note": {"$path": "Note.txt"}}}"#;
+    let context = r#"{"className": "Folder", "properties": {"RunContext": "Client"}}"#;
+    let files = [
+        ("src/Run.server.lua", "run"),
+        ("src/Run.meta.json", context),
+        ("Note.txt", "note"),
+        ("Note.meta.json", r#"{"attributes": {"Kept": true}}"#),
+    ];
+    let (lines, _) = built_place("rojo-beside", tree, &files);
+    assert_eq!(lines, ["Script Run (2): run", "StringValue Note"]);
+}
+
+#[test]
+fn a_file_of_the_tree_holds_what_the_tree_has_below_it() {
+    let tree = r#"{"$className": "DataModel", "ReplicatedStorage": {
+        "Main": {"$path": "main.server.lua",
+            "Data": {"$path": "data.json"}, "Sub": {"$path": "sub"}},
+        "Lib": {"$path": "lib/default.project.json", "Extra": {"$path": "extra.lua"}},
+        "Bare": {"$className": "Script", "$properties": {"RunContext": "Server"},
+            "In": {"$className": "ModuleScript"}},
+        "Links": {"$path": "links.model.json"}}}"#;
+    let files = [
+        (
+            "links.model.json",
+            r#"{"className": "Folder", "children": [
+                {"className": "Wire", "properties": {"Name": "1 - Wire"}}]}"#,
+        ),
+        ("main.server.lua", "main"),
+        ("data.json", "[]"),
+        ("sub/A.lua", "a"),
+        (
+            "lib/default.project.json",
+            r#"{"name": "Lib", "tree": {"$path": "./src"}}"#,
+        ),
+        ("lib/src/init.lua", "lib"),
+        (
+            "lib/src/init.meta.json",
+            r#"{"attributes": {"Kept": true}}"#,
+        ),
+        ("extra.lua", "extra"),
+    ];
+    let (mut lines, mapped) = built_place("rojo-below", tree, &files);
+    lines.retain(|line| !line.starts_with("ModuleScript Main/Data: "));
+    assert_eq!(
+        lines,
+        [
+            "Folder Links",
+            "Folder Main/Sub",
+            "ModuleScript Bare/In: ",
+            "ModuleScript Lib/Extra: extra",
+            "ModuleScript Lib: lib",
+            "ModuleScript Main/Sub/A: a",
+            "Script Bare (1): ",
+            "Script Main: main",
+            "Wire Links/1 - Wire",
+        ]
+    );
+    let scripts = [
+        "extra.lua",
+        "lib/src/init.lua",
+        "main.server.lua",
+        "sub/A.lua",
+    ];
+    assert_eq!(mapped, scripts);
+}
+
+#[test]
+fn a_rojo_project_is_built_past_what_rojo_passes_over() {
+    let tree = r#"{"$className": "DataModel",
+        "Lighting": {"$path": "Lighting.rbxmx"},
+        "ReplicatedStorage": {
+            "Hammer": {"$className": "Tool", "Look": {"$path": "Lighting.rbxmx"}},
+            "Rules": {"$className": "StringValue", "$path": ".luaurc"},
+            "Door": {"$className": "Part", "$properties": {"Tags": ["Door"]}},
+            "Note": {"$path": "note.txt", "More": {"$path": "more.txt"}},
+            "A": {"$path": "src"}}}"#;
+    let model = r#"<roblox version="4"><Item class="Lighting" referent="0"><Properties>
+        <string name="Name">Lighting</string><float name="ClockTime">9</float></Properties>
+        <Item class="Sky" referent="1"><Properties><string name="Name">Sky</string></Properties>
+        </Item><Item class="ObjectValue" referent="2"><Properties><string name="Name">Of</string>
+        <Ref name="Value">1</Ref></Properties></Item></Item></roblox>"#;
+    let files = [
+        ("Lighting.rbxmx", model),
+        (".luaurc", "{}"),
+        ("note.txt", "note"),
+        ("more.txt", "more"),
+        ("src/B.lua", "b"),
+        ("src/B.meta.json", r#"{"keepUnknowns": true}"#),
+        (
+            "src/C.model.json",
+            r#"{"Name": "Other", "ClassName": "Folder",
+                "Properties": {"Attributes": {"Kept": {"Bool": true}}}}"#,
+        ),
+    ];
+    let (lines, _) = built_place("rojo-passes", tree, &files);
+    assert_eq!(
+        lines,
+        [
+            "Folder A",
+            "Folder A/C",
+            "Lighting Hammer/Look",
+            "ModuleScript A/B: b",
+            "ObjectValue Hammer/Look/Of",
+            "Part Door",
+            "Sky Hammer/Look/Sky",
+            "StringValue Note",
+            "StringValue Note/More",
+            "StringValue Rules",
+            "Tool Hammer",
+        ]
+    );
+}
+
+#[test]
+fn a_rojo_project_is_formatted_as_rojo_does_it() {
+    let fx = empty_folder("rojo-format");
+    let given = r#"{"emitLegacyScripts": false, "tree": {"$path": "src", "b": {"$path": "b"},
+        "A": {"$properties": {"Attributes": {"E": {"Float64": 5}}, "Z": 1, "A": 2, "D": {"Int32": 4}, "C": {"UDim": [1, 2]},
+            "B": {"CFrame": {"position": [1, 0.10000000149011612, 3]}}}, "$className": "Part"}},
+        "servePlaceIds": null, "syncRules": [{"use": "json", "pattern": "*.a"}], "name": "Lib"}"#;
+    let formatted = r#"{
+  "name": "Lib",
+  "tree": {
+    "A": {
+      "$className": "Part",
+      "$properties": {
+        "A": 2.0,
+        "Attributes": {
+          "E": {
+            "Float64": 5.0
+          }
+        },
+        "B": {
+          "CFrame": {
+            "position": [
+              1.0,
+              0.1,
+              3.0
+            ]
+          }
+        },
+        "C": {
+          "UDim": [
+            1.0,
+            2
+          ]
+        },
+        "D": {
+          "Int32": 4
+        },
+        "Z": 1.0
+      }
+    },
+    "b": {
+      "$path": "b"
+    },
+    "$path": "src"
+  },
+  "emitLegacyScripts": false,
+  "syncRules": [
+    {
+      "pattern": "*.a",
+      "use": "json"
+    }
+  ]
+}"#;
+    write_files(&fx, &[("default.project.json", given)]);
+    let file = fx.path("default.project.json");
+    fx.text(&["fmt-project", &file]).ok();
+    assert_eq!(fs::read_to_string(&file).unwrap(), formatted);
+}
+
+/// A place that Rojo built has the Position of a part and no CFrame, and
+/// colors with the numbers of the project file.
+#[test]
+fn a_syncback_leaves_alone_what_a_rojo_tree_says_already() {
+    let fx = empty_folder("rojo-syncback");
+    let project = r#"{
+  "name": "Place",
+  "tree": {
+    "$className": "DataModel",
+    "Lighting": {
+      "$properties": {"OutdoorAmbient": [64, 64, 74]}
+    },
+    "Workspace": {
+      "Baseplate": {
+        "$className": "Part",
+        "$properties": {
+          "Anchored": true,
+          "Position": [0, -10, 0]
+        }
+      }
+    },
+    "ReplicatedStorage": {
+      "Shared": {
+        "$path": "src",
+        "$ignoreUnknownInstances": true
+      }
+    }
+  }
+}
+"#;
+    let place = r#"<roblox version="4">
+<Item class="Lighting" referent="1"><Properties><string name="Name">Lighting</string>
+<Color3 name="OutdoorAmbient"><R>64</R><G>64</G><B>74</B></Color3></Properties></Item>
+<Item class="Workspace" referent="2"><Properties><string name="Name">Workspace</string></Properties>
+<Item class="Part" referent="3"><Properties><string name="Name">Baseplate</string>
+<bool name="Anchored">true</bool>
+<Vector3 name="Position"><X>0</X><Y>-10</Y><Z>0</Z></Vector3></Properties></Item></Item>
+<Item class="ReplicatedStorage" referent="4"><Properties><string name="Name">ReplicatedStorage</string></Properties>
+<Item class="Folder" referent="5"><Properties><string name="Name">Shared</string></Properties>
+<Item class="ModuleScript" referent="6"><Properties><string name="Name">A</string>
+<ProtectedString name="Source">return 2</ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="7"><Properties><string name="Name">New</string>
+<ProtectedString name="Source">return 3</ProtectedString></Properties></Item></Item></Item>
+</roblox>"#;
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", project),
+            ("src/A.luau", "return 1"),
+            ("Place.rbxlx", place),
+        ],
+    );
+    let (file, input) = (fx.path("default.project.json"), fx.path("Place.rbxlx"));
+    fx.text(&["syncback", &file, "-i", &input, "-y"]).ok();
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert_eq!(read("src/A.luau"), "return 2");
+    assert_eq!(read("src/New.luau"), "return 3");
+    assert_eq!(read("default.project.json"), project);
 }
 
 /// The tests and tools of a package are no part of the instance its project

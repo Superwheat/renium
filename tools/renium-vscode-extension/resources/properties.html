@@ -61,6 +61,7 @@
     <script>
         const vscode = acquireVsCodeApi();
 
+        let filterText = "";
         let allProperties = [];
         let allTags = [];
         let allAttributes = [];
@@ -68,6 +69,7 @@
         const expandedProperties = new Set();
         let currentCurveProperty = null;
         let currentCurveNodes = [];
+        let curveRange = { low: 0, high: 1 };
         let curveCanvas = null;
         let curveCtx = null;
         let draggingNodeIndex = -1;
@@ -121,7 +123,18 @@
         }
 
         const container = document.getElementById("properties-container");
-        [[scriptElements]]
+        const filterInput = document.getElementById("filter");
+        filterInput.addEventListener("input", () => {
+            filterText = filterInput.value.trim().toLowerCase();
+            render();
+        });
+        filterInput.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+                filterInput.value = "";
+                filterText = "";
+                render();
+            }
+        });
 
         container.addEventListener("input", (event) => { typedInput = event.target; });
         for (const type of ["keydown", "change", "focusout"]) container.addEventListener(type, endTyping);
@@ -205,7 +218,8 @@
         }
 
         function matchesFilter(prop) {
-            [[filterLogic]]
+            return [prop.name, prop.category || "Other", prop.type]
+                .some((text) => String(text || "").toLowerCase().includes(filterText));
         }
 
         function render() {
@@ -1758,55 +1772,9 @@
                     return input;
                 }
 
-                case "NumberSequence": {
-                    const wrapper = document.createElement("div");
-                    wrapper.className = "sequence-wrapper";
-
-                    const display = document.createElement("div");
-                    display.className = "value-display sequence-display";
-                    if (prop.value && Array.isArray(prop.value.Keypoints)) {
-                        const keypoints = prop.value.Keypoints;
-                        display.textContent = `${keypoints.length} keypoint${keypoints.length !== 1 ? 's' : ''}`;
-                    } else {
-                        display.textContent = "0 keypoints";
-                    }
-
-                    const button = document.createElement("button");
-                    button.className = "sequence-button";
-                    button.textContent = "Edit";
-                    button.addEventListener("click", () => {
-                        openCurveEditor(prop);
-                    });
-
-                    wrapper.appendChild(display);
-                    wrapper.appendChild(button);
-                    return wrapper;
-                }
-
-                case "ColorSequence": {
-                    const wrapper = document.createElement("div");
-                    wrapper.className = "sequence-wrapper";
-
-                    const display = document.createElement("div");
-                    display.className = "value-display sequence-display";
-                    if (prop.value && Array.isArray(prop.value.Keypoints)) {
-                        const keypoints = prop.value.Keypoints;
-                        display.textContent = `${keypoints.length} keypoint${keypoints.length !== 1 ? 's' : ''}`;
-                    } else {
-                        display.textContent = "0 keypoints";
-                    }
-
-                    const button = document.createElement("button");
-                    button.className = "sequence-button";
-                    button.textContent = "Edit";
-                    button.addEventListener("click", () => {
-                        openColorSequenceEditor(prop);
-                    });
-
-                    wrapper.appendChild(display);
-                    wrapper.appendChild(button);
-                    return wrapper;
-                }
+                case "NumberSequence":
+                case "ColorSequence":
+                    return createSequenceEditor(prop, value => postSetProperty(prop.name, value));
 
                 case "Color3": {
                     const wrapper = document.createElement("div");
@@ -1941,6 +1909,27 @@
             }
         }
 
+        function createSequenceEditor({ name, type, value }, commit) {
+            const wrapper = document.createElement("div");
+            wrapper.className = "sequence-wrapper";
+
+            const display = document.createElement("div");
+            display.className = "value-display sequence-display";
+            const count = Array.isArray(value?.Keypoints) ? value.Keypoints.length : 0;
+            display.textContent = `${count} keypoint${count !== 1 ? "s" : ""}`;
+
+            const button = document.createElement("button");
+            button.className = "sequence-button";
+            button.textContent = "Edit";
+            button.addEventListener("click", () => {
+                const open = type === "NumberSequence" ? openCurveEditor : openColorSequenceEditor;
+                open({ name, value, commit });
+            });
+
+            wrapper.append(display, button);
+            return wrapper;
+        }
+
         function openCurveEditor(prop) {
             currentCurveProperty = prop;
             const modal = document.getElementById("curve-editor-modal");
@@ -1950,19 +1939,22 @@
             if (prop.value && Array.isArray(prop.value.Keypoints) && prop.value.Keypoints.length > 0) {
                 currentCurveNodes = prop.value.Keypoints.map(kp => ({
                     t: kp.Time ?? 0,
-                    v: kp.Value ?? 0
+                    v: kp.Value ?? 0,
+                    e: kp.Envelope ?? 0
                 })).sort((a, b) => a.t - b.t);
 
                 if (currentCurveNodes[0].t !== 0) {
-                    currentCurveNodes.unshift({ t: 0, v: currentCurveNodes[0].v });
+                    currentCurveNodes.unshift({ ...currentCurveNodes[0], t: 0 });
                 }
                 const lastIdx = currentCurveNodes.length - 1;
                 if (currentCurveNodes[lastIdx].t !== 1) {
-                    currentCurveNodes.push({ t: 1, v: currentCurveNodes[lastIdx].v });
+                    currentCurveNodes.push({ ...currentCurveNodes[lastIdx], t: 1 });
                 }
             } else {
-                currentCurveNodes = [{ t: 0, v: 0 }, { t: 1, v: 0 }];
+                currentCurveNodes = [{ t: 0, v: 0, e: 0 }, { t: 1, v: 0, e: 0 }];
             }
+            curveRange = { low: 0, high: 1 };
+            for (const node of currentCurveNodes) widenCurveRange(node.v);
 
             curveCanvas = document.getElementById("curve-canvas");
             curveCtx = curveCanvas.getContext("2d");
@@ -2167,7 +2159,7 @@
                 }
             }));
 
-            postSetProperty(currentGradientProperty.name, { Keypoints: keypoints });
+            currentGradientProperty.commit({ Keypoints: keypoints });
             closeGradientEditor();
         }
 
@@ -2180,6 +2172,19 @@
             currentGradientStops = [];
             selectedGradientStopIndex = -1;
             draggingGradientStopIndex = -1;
+        }
+
+        function widenCurveRange(value) {
+            curveRange = { low: Math.min(curveRange.low, value), high: Math.max(curveRange.high, value) };
+        }
+
+        /** Where a value is between the bottom and the top of the curve, from 0 to 1, and back. */
+        function curveHeight(value) {
+            return (value - curveRange.low) / (curveRange.high - curveRange.low);
+        }
+
+        function curveValue(height) {
+            return curveRange.low + Math.max(0, Math.min(1, height)) * (curveRange.high - curveRange.low);
         }
 
         function updateCurveEditor() {
@@ -2212,6 +2217,9 @@
                 curveCtx.lineTo(width - padding, y);
                 curveCtx.stroke();
             }
+            curveCtx.fillStyle = themeColor('--vscode-descriptionForeground', '--vscode-foreground');
+            curveCtx.fillText(formatNumber(curveRange.high), 4, padding + 4);
+            curveCtx.fillText(formatNumber(curveRange.low), 4, height - padding + 4);
 
             if (currentCurveNodes.length > 0) {
                 const sortedIndices = currentCurveNodes.map((_, i) => i).sort((a, b) => currentCurveNodes[a].t - currentCurveNodes[b].t);
@@ -2224,7 +2232,7 @@
                     const idx = sortedIndices[i];
                     const node = currentCurveNodes[idx];
                     const x = padding + node.t * drawWidth;
-                    const y = height - padding - node.v * drawHeight;
+                    const y = height - padding - curveHeight(node.v) * drawHeight;
 
                     if (i === 0) {
                         curveCtx.moveTo(x, y);
@@ -2239,7 +2247,7 @@
                     const idx = sortedIndices[i];
                     const node = currentCurveNodes[idx];
                     const x = padding + node.t * drawWidth;
-                    const y = height - padding - node.v * drawHeight;
+                    const y = height - padding - curveHeight(node.v) * drawHeight;
 
                     const isSelected = selectedNodeIndex === idx;
                     const nodeRadius = 7;
@@ -2300,14 +2308,13 @@
                 const vInput = document.createElement("input");
                 vInput.type = "number";
                 vInput.className = "curve-node-input";
-                vInput.min = "0";
-                vInput.max = "1";
                 vInput.step = "0.01";
-                vInput.value = node.v.toFixed(2);
+                vInput.value = String(Number(node.v.toFixed(3)));
                 vInput.addEventListener("change", () => {
                     const val = parseFloat(vInput.value);
                     if (!isNaN(val)) {
-                        node.v = Math.max(0, Math.min(1, val));
+                        node.v = val;
+                        widenCurveRange(val);
                         updateCurveEditor();
                     }
                 });
@@ -2349,7 +2356,7 @@
         }
 
         function addCurveNode() {
-            currentCurveNodes.push({ t: 0.5, v: 0.5 });
+            currentCurveNodes.push({ t: 0.5, v: curveValue(0.5), e: 0 });
             selectedNodeIndex = currentCurveNodes.length - 1;
             updateCurveEditor();
         }
@@ -2360,23 +2367,24 @@
             const sortedNodes = [...currentCurveNodes].sort((a, b) => a.t - b.t);
 
             if (sortedNodes.length === 0) {
-                sortedNodes.push({ t: 0, v: 0 }, { t: 1, v: 0 });
+                sortedNodes.push({ t: 0, v: 0, e: 0 }, { t: 1, v: 0, e: 0 });
             } else {
                 if (sortedNodes[0].t !== 0) {
-                    sortedNodes.unshift({ t: 0, v: sortedNodes[0].v });
+                    sortedNodes.unshift({ ...sortedNodes[0], t: 0 });
                 }
                 const lastIdx = sortedNodes.length - 1;
                 if (sortedNodes[lastIdx].t !== 1) {
-                    sortedNodes.push({ t: 1, v: sortedNodes[lastIdx].v });
+                    sortedNodes.push({ ...sortedNodes[lastIdx], t: 1 });
                 }
             }
 
             const keypoints = sortedNodes.map(node => ({
                 Time: node.t,
-                Value: node.v
+                Value: node.v,
+                Envelope: node.e
             }));
 
-            postSetProperty(currentCurveProperty.name, { Keypoints: keypoints });
+            currentCurveProperty.commit({ Keypoints: keypoints });
             closeCurveEditor();
         }
 
@@ -2415,7 +2423,7 @@
                 for (let i = 0; i < currentCurveNodes.length; i++) {
                     const node = currentCurveNodes[i];
                     const nodeX = padding + node.t * drawWidth;
-                    const nodeY = curveCanvas.height - padding - node.v * drawHeight;
+                    const nodeY = curveCanvas.height - padding - curveHeight(node.v) * drawHeight;
                     const dist = Math.sqrt(Math.pow(x - nodeX, 2) + Math.pow(y - nodeY, 2));
 
                     const hitRadius = 14;
@@ -2432,8 +2440,8 @@
                     updateCurveEditor();
                 } else {
                     const t = Math.max(0, Math.min(1, (x - padding) / drawWidth));
-                    const v = Math.max(0, Math.min(1, (curveCanvas.height - padding - y) / drawHeight));
-                    currentCurveNodes.push({ t, v });
+                    const v = curveValue((curveCanvas.height - padding - y) / drawHeight);
+                    currentCurveNodes.push({ t, v, e: 0 });
                     selectedNodeIndex = currentCurveNodes.length - 1;
                     updateCurveEditor();
                 }
@@ -2450,8 +2458,7 @@
                     const drawWidth = curveCanvas.width - padding * 2;
                     const drawHeight = curveCanvas.height - padding * 2;
 
-                    const v = Math.max(0, Math.min(1, (curveCanvas.height - padding - y) / drawHeight));
-                    currentCurveNodes[draggingNodeIndex].v = v;
+                    currentCurveNodes[draggingNodeIndex].v = curveValue((curveCanvas.height - padding - y) / drawHeight);
 
                     const sortedIndices = currentCurveNodes.map((_, i) => i).sort((a, b) => currentCurveNodes[a].t - currentCurveNodes[b].t);
                     const isFirst = sortedIndices[0] === draggingNodeIndex;
@@ -3163,7 +3170,8 @@
                     return checkbox;
                 }
 
-                case "number": {
+                case "number":
+                case "int": {
                     return createNumberStepperEditor({
                         value: attr.value,
                         onCommit: (numericValue) => postSetAttribute(attr.name, numericValue)
@@ -3359,6 +3367,10 @@
                     return input;
                 }
 
+                case "NumberSequence":
+                case "ColorSequence":
+                    return createSequenceEditor(attr, value => postSetAttribute(attr.name, value));
+
                 case "string": {
                     const input = document.createElement("input");
                     input.type = "text";
@@ -3371,14 +3383,10 @@
                 }
 
                 default: {
-                    const input = document.createElement("input");
-                    input.type = "text";
-                    input.className = "value-input";
-                    input.value = attr.value != null ? String(attr.value) : "";
-                    input.addEventListener("change", () => {
-                        postSetAttribute(attr.name, input.value);
-                    });
-                    return input;
+                    const display = document.createElement("div");
+                    display.className = "value-display readonly-value";
+                    display.textContent = formatPropertyValue(attr);
+                    return display;
                 }
             }
         }
@@ -3571,26 +3579,26 @@
 
         document.addEventListener("keydown", blurValueInputOnEnter);
 
+        function undoOrRedo(type, activeElement, propertyKey) {
+            if (propertyKey) {
+                requestEditorFocusRestore(activeElement);
+                activePropertyEdit = propertyKey;
+            }
+            vscode.postMessage({ type, propertyName: propertyKey });
+        }
+
         window.addEventListener("keydown", (event) => {
             const activeElement = document.activeElement;
             const activeRow = activeElement instanceof Element ? activeElement.closest(".property-row") : null;
             const propertyKey = activeRow?.dataset?.propertyKey;
-            if (!propertyKey) return;
+            // A row that was drawn anew after its edit has no focus: the last edit is meant.
+            if (!propertyKey && activeElement !== document.body) return;
             if ((event.ctrlKey || event.metaKey) && event.key === "z" && !event.shiftKey) {
                 event.preventDefault();
-                requestEditorFocusRestore(activeElement);
-                activePropertyEdit = propertyKey;
-                vscode.postMessage({ type: "undo", propertyName: propertyKey });
-            } else if ((event.ctrlKey || event.metaKey) && event.key === "z" && event.shiftKey) {
+                undoOrRedo("undo", activeElement, propertyKey);
+            } else if ((event.ctrlKey || event.metaKey) && (event.key.toLowerCase() === "z" || event.key === "y")) {
                 event.preventDefault();
-                requestEditorFocusRestore(activeElement);
-                activePropertyEdit = propertyKey;
-                vscode.postMessage({ type: "redo", propertyName: propertyKey });
-            } else if ((event.ctrlKey || event.metaKey) && event.key === "y") {
-                event.preventDefault();
-                requestEditorFocusRestore(activeElement);
-                activePropertyEdit = propertyKey;
-                vscode.postMessage({ type: "redo", propertyName: propertyKey });
+                undoOrRedo("redo", activeElement, propertyKey);
             }
         });
 

@@ -163,12 +163,12 @@ do
 	end })))
 end
 
-local function filmed(path)
+local function filmed(path, played)
 	local frames, lines = {}, {}
 	for number = 0, 120 do
 		local t = number / 60
 		local place, through = path(t, number)
-		frames[number + 1] = { t = t, place = place, scripted = true, through = through }
+		frames[number + 1] = { t = t, place = place, scripted = not played, through = through }
 	end
 	local shots, shake = Motion.camera(frames, function(_, text, other)
 		table.insert(lines, if other then text:format(other) else text)
@@ -178,6 +178,11 @@ end
 do
 	local function eased(t)
 		return t * t * (3 - 2 * t)
+	end
+	local function dragged(t, along)
+		local right, left = along(math.clamp((t - 0.4) / 0.4, 0, 1)), along(math.clamp((t - 1.1) / 0.4, 0, 1))
+		return CFrame.new(0, 5, -16 * t) * CFrame.Angles(0, 2.5 * left - 1.7 * right, 0) * CFrame.Angles(-0.3 - 0.2 * left, 0, 0)
+			* CFrame.new(0, 0, 13)
 	end
 	local text, shots, shake = filmed(function(t)
 		return CFrame.new(20 * eased(math.min(t, 1)), 5, if t > 1.5 then 300 else 0)
@@ -203,8 +208,16 @@ do
 		["a look around and back"] = { function(t)
 			return CFrame.Angles(0, 0.5 * math.sin(4 * t), 0) + Vector3.new(0, 0.1 * math.sin(12 * t), 0)
 		end },
+		["a player who runs and drags the view one way, then the other"] = { function(t)
+			return dragged(t, eased)
+		end },
+		["a drag that some frames see nothing of"] = { function(t)
+			return dragged(t, function(way)
+				return math.round(way * 12) / 12
+			end)
+		end },
 	} do
-		local told = select(3, filmed(row[1]))
+		local told = select(3, filmed(row[1], name:find("drag")))
 		assert(if row[2] then told and #told == 1 and told[1]:find(row[2]) else told == nil, `{name}: {table.concat(told or {}, " | ")}`)
 	end
 	holds("a move without easing", (filmed(function(t)

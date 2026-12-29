@@ -9636,9 +9636,8 @@ fn finish_editor_change_collection(
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     services: EditorChangedServices,
     property_filter: &EditorPropertyFilter,
-    project_root: &Path,
-    src_root: &Path,
-    link_enforcement: &LinkEnforcement,
+    (project_root, src_root): (&Path, &Path),
+    (link_enforcement, args): (&LinkEnforcement, &PushEditorChangesArgs),
 ) -> Result<EditorChangeSet> {
     let phase_started = Instant::now();
     if !link_enforcement.read_only_packages.is_empty() {
@@ -9712,7 +9711,7 @@ fn finish_editor_change_collection(
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     log_editor_collection_timing("property schema", phase_started);
     let phase_started = Instant::now();
-    let outside_references = outside_reference_paths(src_root, Some(documents));
+    let outside_references = outside_reference_paths(src_root, Some((documents, args)));
     for service in changed_services {
         if let Some(document) = documents.get(&service).and_then(Option::as_ref) {
             let deferred = changes.native_property_documents.contains_key(&service);
@@ -9760,28 +9759,45 @@ fn finish_editor_change_collection(
     Ok(changes)
 }
 
+/// The stores that a push reads, and what it was asked to do.
+type SentStores<'a> = (
+    &'a HashMap<String, Option<Arc<SettingsBytecode>>>,
+    &'a PushEditorChangesArgs,
+);
+
 /// The stores of the project as a push reads them for the references it
 /// sends into another service: the document the push already holds, or else
-/// the instances of the store on disk.
+/// the instances of the store on disk, and those of the `last` sync where
+/// that had others.
 fn outside_reference_paths<'a>(
     src_root: &'a Path,
-    documents: Option<&'a HashMap<String, Option<Arc<SettingsBytecode>>>>,
+    sent: Option<SentStores<'a>>,
 ) -> OutsideReferencePaths<'a> {
+    // A stage holds the stores alone that a push sends.
+    let elsewhere = sent.and_then(|(_, args)| {
+        let folder = src_root.strip_prefix(&args.project.project_root).ok()?;
+        Some(args.link_project_root.as_ref()?.join(folder))
+    });
     OutsideReferencePaths::new(move |service| {
-        if let Some(document) = documents
-            .and_then(|documents| documents.get(service))
+        if let Some(document) = sent
+            .and_then(|(documents, _)| documents.get(service))
             .and_then(Option::as_ref)
         {
-            return Some(Arc::clone(document));
+            return Some((Arc::clone(document), None));
         }
         if validate_filesystem_instance_name(service, "service").is_err() {
             return None;
         }
-        let path = service_settings_path(&src_root.join(service));
-        path.is_file()
-            .then(|| SettingsBytecode::read_structure_file(&path).ok())
+        let store = [Some(src_root), elsewhere.as_deref()]
+            .into_iter()
             .flatten()
-            .map(Arc::new)
+            .find_map(|root| fs::read(service_settings_path(&root.join(service))).ok())?;
+        let document = SettingsBytecode::held_structure(&store).ok()?;
+        let last = sent.and_then(|(_, args)| args.pair_state.as_ref());
+        Some((
+            document,
+            last.and_then(|last| last.store_beside(service, &store)),
+        ))
     })
 }
 
@@ -11212,9 +11228,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         &documents,
         changed_services,
         &property_filter,
-        project_root,
-        src_root,
-        link_enforcement,
+        (project_root, src_root),
+        (link_enforcement, args),
     )?;
     if !args.previous_class_names.is_empty() {
         let upserts = (changes.instance_changes.iter_mut())

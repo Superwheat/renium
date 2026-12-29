@@ -118,6 +118,8 @@ impl HeldControls {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct GamepadInitialState {
     pub(crate) player_name: String,
+    /// What the client's own place is called.
+    pub(crate) place_name: String,
     pub(crate) nonce: String,
     pub(crate) existing_slot: Option<String>,
     pub(crate) held: Vec<GamepadAction>,

@@ -1537,10 +1537,7 @@ impl<'a> BlockStore<'a> {
         }
         let (store, end) = Self::open_head(bytes)?;
         let held = store.bytes.len();
-        anyhow::ensure!(
-            end <= held,
-            "The frames of the block store run past its end"
-        );
+        anyhow::ensure!(end <= held, CUT_OFF);
         anyhow::ensure!(
             end == held,
             "The block store has {} bytes after its last frame",
@@ -1636,9 +1633,7 @@ impl<'a> BlockStore<'a> {
             .chain(blocks.iter_mut().map(|block| &mut block.frame))
         {
             frame.at = at;
-            at = at
-                .checked_add(frame.len)
-                .context("The frames of the block store run past its end")?;
+            at = at.checked_add(frame.len).context(CUT_OFF)?;
         }
         let read_pool = pool.iter().map(|_| Mutex::new(None)).collect();
         let budget = DecodeBudget::for_store(bytes.len());
@@ -4801,6 +4796,8 @@ pub(crate) fn rows_led_out(
     rows.dedup();
     Ok(rows)
 }
+
+pub(crate) const CUT_OFF: &str = "The frames of the block store run past its end";
 
 /// Whether a whole decode refuses the file at `path` where a read of some
 /// of its rows may not: a store in blocks with a frame that is not as its

@@ -211,6 +211,9 @@ fn told_by(
             let set = now[side]
                 .iter()
                 .filter(|(name, value)| match then[side].get(*name) {
+                    Some(was) if side == 0 && value["_type"] != "Ref" => {
+                        !reconciliation_property_values_equal(class, name, Some(was), Some(value))
+                    }
                     Some(was) => was != *value,
                     None => says(name) && !given(name, value),
                 });
@@ -381,6 +384,25 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             "ObjectValue",
             json!({ "Value": to("held") }),
             json!({ "Value": to("root") }),
+            true,
+        ),
+        // The hull is Studio's, and beside it nothing differs.
+        (
+            "MeshPart",
+            json!({ "Transparency": 0.7 }),
+            json!({ "Transparency": 0.7f32, "PhysicalConfigData": hull(1) }),
+            false,
+        ),
+        (
+            "Lighting",
+            json!({ "ClockTime": 14.5 }),
+            json!({ "ClockTime": 14.5, "TimeOfDay": "14:30:00" }),
+            false,
+        ),
+        (
+            "Lighting",
+            json!({ "ClockTime": 14.5 }),
+            json!({ "ClockTime": 10, "TimeOfDay": "10:00:00" }),
             true,
         ),
     ] {

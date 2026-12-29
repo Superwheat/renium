@@ -173,7 +173,15 @@ impl Staged {
             (config::own_files(&loaded), reading.join())
         });
         let read = read.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        let read = read.flatten().map(|read| (path_key(&store), read));
+        let mut read = read.flatten();
+        if read.as_ref().is_some_and(|(_, stored)| stored.is_none()) {
+            // A script file that moved gets its instance back first, whose id
+            // the edit then finds.
+            crate::automation::reconcile::locked_in_line(&store, || Ok(()))?;
+            list_again();
+            read = Some(read_store_ahead(&store)?);
+        }
+        let read = read.map(|read| (path_key(&store), read));
         let staged = Self {
             own: own?,
             loaded,

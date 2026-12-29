@@ -4,6 +4,7 @@ import * as vscode from "vscode";
 
 import {
   bytecodeValueFromVerde,
+  colorFromBrickColor,
   defaultAttributeValue,
   isMetadataPropertyName,
   isModelPivotCFrameProperty,
@@ -52,6 +53,12 @@ type PropertiesMessage = {
   nodeTreeId?: string;
   live?: boolean;
 };
+
+function requireFreeAttributeName(node: FileExplorerNode, name: string): void {
+  if (Object.prototype.hasOwnProperty.call(node.attributes, name)) {
+    throw new Error(`${node.name} already has an attribute named ${name}.`);
+  }
+}
 
 const MUTATION_MESSAGE_TYPES = new Set([
   "setProperty", "undo", "redo", "addTag", "removeTag", "addAttribute", "setAttribute", "removeAttribute",
@@ -146,7 +153,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     webviewView.onDidChangeVisibility(() => {
       this.onVisibilityChanged?.(FilePropertiesViewProvider.viewType, webviewView.visible);
     });
-    webviewView.webview.html = getPropertiesHtml(this.extensionUri, { showFilterInput: true });
+    webviewView.webview.html = getPropertiesHtml(this.extensionUri);
   }
 
   public async prepareProjectSwitch(): Promise<void> {
@@ -262,7 +269,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       properties: { ...(info.properties ?? {}) },
       attributes: { ...(info.attributes ?? {}) },
     };
-    const data = verdePropertyRowsForNode(node, "");
+    const data = verdePropertyRowsForNode(node, pathSegments.at(-2) ?? "");
     for (const property of data.properties) {
       property.isReadOnly = true;
     }
@@ -382,6 +389,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       }
     } catch (error) {
       vscode.window.showErrorMessage(`Failed to update property. ${error instanceof Error ? error.message : String(error)}`);
+      this.pushCurrent();
     } finally {
       if ((message.type === "setProperty" && message.live !== true) || message.type === "undo" || message.type === "redo") {
         this.webviewView?.webview.postMessage({ type: "propertyCommitDone", propertyName: message.propertyName });
@@ -463,15 +471,18 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     if (scope === "metadata" && name !== "Name") {
       return;
     }
-    const row = scope === "property"
-      ? propertyRowsForNode(node).find((candidate) => candidate.name === name)
-      : undefined;
+    const rows = scope === "property" ? propertyRowsForNode(node) : [];
+    if (name === "BrickColor" && rows.some((candidate) => candidate.name === "Color")) {
+      name = "Color";
+      value = colorFromBrickColor(value);
+    }
+    const row = rows.find((candidate) => candidate.name === name);
     const currentValue = scope === "property"
       ? isModelPivotCFrameProperty(node, name)
         ? modelPivotValue(node)
         : name === "Enabled" && usesDisabledProperty(node.className)
         ? !(node.properties.Disabled === true)
-        : node.properties[name]
+        : node.properties[name] ?? row?.value
       : node.name;
     const writePropertyName = scope === "property" && (name === "WorldPivotData" || name === "Origin") && isModelPivotClass(node.className)
       ? "WorldPivot"
@@ -530,13 +541,19 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     }
     const settingsBackup = await this.capturePropertyHistoryBackup(historyItem);
     this.applyLocalPropertyValue(node, scope, name, rawValue);
-    const changedPaths = await this.model.setValue(
-      node,
-      scope,
-      writePropertyName,
-      JSON.stringify(rawValue),
-      { skipStudioPush: true },
-    );
+    let changedPaths: string[];
+    try {
+      changedPaths = await this.model.setValue(
+        node,
+        scope,
+        writePropertyName,
+        JSON.stringify(rawValue),
+        { skipStudioPush: true },
+      );
+    } catch (error) {
+      this.applyLocalPropertyValue(node, scope, name, historyItem.beforeRawValue);
+      throw error;
+    }
     await this.rememberPropertyHistory(historyItem, settingsBackup);
     this.pushCurrent();
     this.queueFinalStudioPropertyPush(pushTarget, scope, studioPropertyName, studioRawValue, changedPaths);
@@ -830,6 +847,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     if (!name) {
       return;
     }
+    requireFreeAttributeName(node, name);
     await this.model.setValue(node, "attribute", name, JSON.stringify(defaultAttributeValue(type ?? "string")));
     await this.reloadCurrent();
   }
@@ -846,6 +864,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     if (!oldName || !newName || oldName === newName) {
       return;
     }
+    requireFreeAttributeName(node, newName);
     const currentValue = node.attributes[oldName];
     await this.model.setValue(node, "attribute", newName, JSON.stringify(currentValue ?? ""));
     await this.model.setValue(node, "attribute", oldName, "null");

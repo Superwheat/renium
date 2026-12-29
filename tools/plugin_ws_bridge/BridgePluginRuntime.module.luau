@@ -514,13 +514,24 @@ function BridgePluginRuntime.start(context)
 	local networkSimulation = requireChildModule("BridgeNetworkSimulation").create(function()
 		return settings():GetService("NetworkSettings")
 	end)
+	local lentLevel = SETTINGS_PREFIX .. "lentLevel"
+	if RunService:IsEdit() and plugin:GetSetting(lentLevel) then
+		plugin:SetSetting(lentLevel, nil)
+	end
 	local renderQuality = requireChildModule("BridgeRenderQuality").create(function()
 		return settings():GetService("RenderSettings")
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
 	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
 		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
-		else nil)
+		else nil, {
+		read = function()
+			return plugin:GetSetting(lentLevel)
+		end,
+		write = function(value)
+			plugin:SetSetting(lentLevel, value)
+		end,
+	})
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local BridgePace = requireChildModule("BridgePace")
 	local pace = if RunService:IsEdit() then nil else BridgePace.create()
@@ -3770,6 +3781,7 @@ function BridgePluginRuntime.start(context)
 			bulkPropertyPatch = true,
 			manyAtOnce = true,
 			countsCreated = true,
+			overlaysTogether = true,
 		}
 	end
 
@@ -5096,6 +5108,9 @@ function BridgePluginRuntime.start(context)
 		elseif p.action ~= "show" then
 			assert(RunService:IsEdit(), "Use --player to change networking during Play")
 		end
+		if p.action == "set" then
+			renderQuality.expect()
+		end
 		local result = networkSimulation.handle(p)
 		result.runtimeId = Config.bridgeRuntimeId
 		result.scope = if isClient then "client-process" else "studio-settings"
@@ -5266,30 +5281,42 @@ function BridgePluginRuntime.start(context)
 		if overlayId == "" or #overlayId > 128 then
 			error("Invalid native export overlay id")
 		end
-		local serviceName = tostring(p.service)
 		local overlayCacheKey = tostring(p.overlayCacheKey or "")
 		if #overlayCacheKey > 128 then
 			error("Invalid native export overlay cache key")
 		end
-		local state = editorSync.getBinaryExportState(overlayId, serviceName)
-		local result = Config.getInstanceBatchCompactChunk(
-			serviceName,
-			p.startIndex,
-			p.maxCount,
-			p.chunkStart,
-			p.maxLen,
-			p.supportsStableInstanceIds ~= false,
-			p.overlayPropertiesByClass,
-			overlayId,
-			tostring(p.overlayVariant or ""),
-			state,
-			p.supportsCompressedPayload == true,
-			tostring(p.knownPayloadHash or ""),
-			p.supportsPayloadCache == true,
-			overlayCacheKey
-		)
-		editorSync.validateBinaryExportState(overlayId, serviceName)
-		return result
+		local function overlayOf(asked)
+			local serviceName = tostring(asked.service)
+			local state = editorSync.getBinaryExportState(overlayId, serviceName)
+			local result = Config.getInstanceBatchCompactChunk(
+				serviceName,
+				asked.startIndex,
+				asked.maxCount,
+				asked.chunkStart,
+				p.maxLen,
+				p.supportsStableInstanceIds ~= false,
+				p.overlayPropertiesByClass,
+				overlayId,
+				tostring(p.overlayVariant or ""),
+				state,
+				p.supportsCompressedPayload == true,
+				tostring(asked.knownPayloadHash or ""),
+				p.supportsPayloadCache == true,
+				overlayCacheKey
+			)
+			editorSync.validateBinaryExportState(overlayId, serviceName)
+			return result
+		end
+		if p.services == nil then
+			return overlayOf(p)
+		end
+		local overlays = table.create(#p.services)
+		for index, asked in ipairs(p.services) do
+			-- A cut one may end within a character, which no JSON string can.
+			local overlay = overlayOf(asked)
+			overlays[index] = if overlay.payloadCacheHit or overlay.nextStart > overlay.total then overlay else false
+		end
+		return { ok = true, overlays = overlays }
 	end
 
 	Config.bridgeMethodHandlers.getSourceRangeBatchCompactChunk = function(p)

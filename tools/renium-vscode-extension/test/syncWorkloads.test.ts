@@ -132,6 +132,6 @@ test("An instance copied or moved into another service shows before it is pushed
   const lighting = { kind: "service", treeId: "service:Lighting", service: "Lighting", settingsId: "root" };
   assert.equal(await model.cloneInstance(door, lighting), "copied");
   assert.equal(await model.moveInstance(door, lighting), "moved");
-  assert.deepEqual(ran, ["clone Workspace -i a -I root --to-service Lighting", "mv Workspace -i a -I root --to-service Lighting"]);
+  assert.deepEqual(ran, ["clone Workspace -i a --to-service Lighting", "mv Workspace -i a --to-service Lighting"]);
   assert.deepEqual(steps, ["show copied", "push", "show moved", "push"]);
 });

@@ -274,6 +274,9 @@ function BridgeCreatorApi.create(runtimeContext)
 		local created = false
 		local createdParent = nil
 		if not found then
+			if type(edits[1]) == "table" and edits[1].oldString ~= "" then
+				return { ok = false, error = tostring(script) }
+			end
 			local className = tostring(params.className or "")
 			if className ~= "Script" and className ~= "LocalScript" and className ~= "ModuleScript" then
 				return { ok = false, error = "className must be Script, LocalScript, or ModuleScript for a new script" }
@@ -511,7 +514,10 @@ function BridgeCreatorApi.create(runtimeContext)
 		local id = tostring(params.jobId or "")
 		local job = jobs[id]
 		if job == nil then
-			return { ok = false, error = "Creator job wasn't found" }
+			return {
+				ok = false,
+				error = "This Studio knows no such job. It keeps the last 32 until the place closes; what a finished one made is in the place",
+			}
 		end
 		return {
 			ok = true,

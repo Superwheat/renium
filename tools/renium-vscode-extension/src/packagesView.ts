@@ -19,7 +19,6 @@ export type CliLinkStatusTarget = {
   linkId?: string;
   service?: string;
   path?: string[];
-  pathKey?: string;
   readOnly?: boolean;
   broken?: boolean;
   resolved?: boolean;

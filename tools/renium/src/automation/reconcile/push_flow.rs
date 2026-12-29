@@ -268,7 +268,11 @@ fn reuse_verified_full_push(
         super::common_state::wait_until_settled(&record);
         if left.changed.is_empty() && !record.exists() {
             let (paths, held) = (&candidate.cached.paths, &candidate.cached.project);
+            let same = MergeChanges::default();
+            let same = Some((&paths[..], &same));
+            let learned = super::open_place::learn_studio(context, bridge, (held, held), same)?;
             remember_pushed(context, bridge, paths, held)?;
+            learned.keep(context, bridge)?;
         }
         if let Some(runtime) = context.runtime_id.as_deref() {
             candidate.cached.renew();
@@ -2699,7 +2703,7 @@ fn push_compared_project(
             context,
             bridge,
             Some(services),
-            whole_project_push,
+            (whole_project_push, false),
             (
                 candidate_proof.as_ref(),
                 pulled.as_ref().map(|pulled| &pulled.proof),
@@ -2982,10 +2986,13 @@ fn push_compared_project(
         })
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| !externally_managed_only.contains(path));
+    let folders = empty_folders_apart(&root, &differences, (&project, &studio))?;
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
-        .filter(|path| !super::verify::only_a_folder(&compared, &studio, path))
+        .filter(|path| {
+            folders.contains(path) || !super::verify::only_a_folder(&compared, &studio, path)
+        })
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| differences.contains(path));
     log_reconcile_timing(
@@ -3072,12 +3079,15 @@ fn push_compared_project(
         &mut prepared_settings,
         bulk_patches,
     )?;
+    plan.changed_paths.extend(folders);
     extend_replaced_service_references(
         (&project, &studio),
         &mut prepared_settings,
         &promoted_services,
         &mut plan,
     )?;
+    let folders = stage.lacked_folders(&studio, &project)?;
+    plan.changed_paths.extend(folders.iter().cloned());
     log_reconcile_timing("full push plan", phase);
     log_full_push_plan(&plan);
     let mut order = plan.placed(context, order);
@@ -3100,7 +3110,7 @@ fn push_compared_project(
     order.extend(beside);
     plan.order.clone_from(&order);
     let pushed_services_for_scope: BTreeSet<String> =
-        services_for_snapshot_paths(context, &differences)
+        services_for_snapshot_paths(context, &(&differences | &folders))
             .into_iter()
             .chain(
                 plan.bulk_property_patches
@@ -3851,7 +3861,9 @@ fn push_named(
     if !args.replace_studio {
         args.last_sync = Some(Arc::clone(&synced.hashes));
     }
-    args.pair_state = Some(LastSync::with(synced.path.clone(), bridge));
+    let last = LastSync::with(synced.path.clone(), bridge);
+    _ = last.files.set(Some(synced.clone()));
+    args.pair_state = Some(last);
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     drop(reading);
     let edit = args.sent_edit.clone();
@@ -4277,8 +4289,8 @@ fn dropped_since_last_sync(
     let source = project_relative_source_root(root, &args.project.src_root)?;
     let services = services_for_snapshot_paths(context, &described);
     let stage = ExportProjectStage::create_to_send(root, &source, &services)?;
-    let changes =
-        super::push_plan::described_changes(context, (&stage, &source), &held, &described)?;
+    let files = (&described, &HashSet::new());
+    let changes = super::push_plan::described_changes(context, (&stage, &source), &held, files)?;
     Ok(Some(ReconcilePushPlan {
         instance_deletes: changes.instance_deletes,
         property_removals: changes.property_removals,

@@ -740,7 +740,7 @@ fn gamepad_init_luau(nonce: &str, slot_attr: &str) -> String {
              end \
            end \
          end \
-         return {{ player = p.Name, connectedBefore = before, savedSlot = slot, buttons = buttons, sticks = sticks, triggers = triggers }}"
+         return {{ player = p.Name, place = game.Name, connectedBefore = before, savedSlot = slot, buttons = buttons, sticks = sticks, triggers = triggers }}"
     )
 }
 
@@ -756,6 +756,7 @@ fn parse_gamepad_initial_state(value: &Value, nonce: String) -> Result<GamepadIn
         .filter(|name| !name.is_empty())
         .context("Play client has no LocalPlayer yet; retry once the client has loaded")?
         .to_string();
+    let place_name = value["place"].as_str().unwrap_or_default().to_owned();
     let connected_before = value
         .get("connectedBefore")
         .and_then(Value::as_array)
@@ -778,6 +779,7 @@ fn parse_gamepad_initial_state(value: &Value, nonce: String) -> Result<GamepadIn
     Ok(GamepadInitSnapshot {
         initial: GamepadInitialState {
             player_name,
+            place_name,
             nonce,
             existing_slot,
             held,
@@ -1069,13 +1071,6 @@ pub(super) fn play_natively(
     };
     let down = native["down"] == true;
     let (pid, runtime_id) = play_client(bridge, player)?;
-    #[cfg(target_os = "macos")]
-    if crate::studio::headless::of(pid).is_none() {
-        bail!(
-            "Roblox takes it from no plugin, and Renium has another way only in Studio on Windows and Linux{}",
-            what_does_the_same(native)
-        );
-    }
     if send_native_input(pid, &runtime_id, &input, down)? {
         return Ok(true);
     }
@@ -1095,17 +1090,6 @@ pub(super) fn play_natively(
         "the Play client closed"
     );
     Ok(true)
-}
-
-#[cfg(target_os = "macos")]
-fn what_does_the_same(native: &Value) -> &'static str {
-    match native["code"].as_u64() {
-        Some(27) => "; close an open Roblox menu in Studio's window, or `rbx play -r` starts anew",
-        code if native["slot"].is_string() || matches!(code, Some(48..58)) => {
-            "; `rbx lc 'hum(me):EquipTool(me.Backpack.NAME)'` takes a tool into the hand"
-        }
-        _ => "",
-    }
 }
 
 /// Lets go of what `play_natively` holds in the client. It makes no bridge
@@ -1516,11 +1500,6 @@ fn gamepad_input_result(request: &InputRequest, bridge: &BridgeServer) -> Result
     }
     let player = request.player.as_deref();
     let (pid, runtime_id) = play_client(bridge, player)?;
-    #[cfg(target_os = "macos")]
-    anyhow::ensure!(
-        crate::studio::headless::of(pid).is_some(),
-        "Renium plays no gamepad in Studio on macOS; press the key or click the button that does the same"
-    );
 
     let ctx = GamepadRunContext {
         request,
