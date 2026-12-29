@@ -54,7 +54,7 @@ Renium drives Studio only from the computer and the account Studio runs in. Let 
 ## Studio is busy, frozen or not connected
 
 - `rbx status` shows connection, Play state, `busy` (the command that holds the window) and in `diagnosis.verdict` why nothing connects.
-- `l`, `co`, `sc` and `ui` wait 20 s for their turn, `-w 60` longer. For `play -s`, `test` and direct edits `-w` also waits for the end of a Play that another session runs.
+- `l`, `co`, `sc` and `ui` wait 20 s for their turn, `-w 60` longer. For `play -s`, `test` and direct edits `-w` also waits for the end of a Play that another session runs, in the order of asking. `rbx turn` shows whose turn it is when agents share this Studio ([links](links.md)).
 - When Studio answers nothing, `rbx status -w 60` waits until it does. `rbx sx --terminate` closes a frozen or busy one at once, and its unsaved work is lost. Where Wine hangs (Linux, the answer says so), close every Studio with `rbx sx --pid PID --terminate`; `rbx so` then starts Wine anew.
 - If a command that changes something loses its answer, look at the state before you repeat it.
 - `rbx dm status` lists what the Renium daemon does and which requests wait.

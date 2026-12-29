@@ -5,6 +5,8 @@
 //! in github.com/Roblox/libmp.
 use ahash::HashMap;
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::io::Read;
 use std::ops::Range;
@@ -16,6 +18,9 @@ const HEADER: usize = 32;
 const CONTAINER_VERSION: u16 = 1;
 const MAX_BLOCK_BYTES: usize = 1 << 30;
 const DEFERRED_SIZE: u32 = u32::MAX;
+/// How many blocks are unpacked at once. More threads take longer to start than
+/// they save.
+const UNPACKERS: usize = 4;
 const TRAILER_STEP: usize = 512;
 const TRAILER: usize = 24;
 const TRAILER_ID: [u8; 16] = [
@@ -100,6 +105,13 @@ pub(super) struct Frame {
     logs: Vec<Log>,
 }
 
+impl Frame {
+    /// How much its threads logged.
+    pub fn logged(&self) -> usize {
+        self.logs.iter().map(|log| log.entries).sum()
+    }
+}
+
 pub(super) struct Segment {
     payloads: HashMap<u32, (usize, Vec<u8>)>,
     labels: Vec<(u64, u64, u32, usize)>,
@@ -113,6 +125,9 @@ pub(super) struct Segment {
     pub frames: Vec<Frame>,
 }
 
+/// Most calls of the engine have two, the member and the class.
+pub(super) type Labels = SmallVec<[u64; 2]>;
+
 /// One stay in a scope, cut to its frame. Times are ticks since the frame began.
 #[derive(Clone)]
 pub(super) struct Span {
@@ -120,7 +135,7 @@ pub(super) struct Span {
     pub parent: Option<u32>,
     pub begin: i64,
     pub end: i64,
-    pub labels: Vec<u64>,
+    pub labels: Labels,
 }
 
 pub(super) struct Event {
@@ -263,8 +278,13 @@ impl<'a> Capture<'a> {
     pub fn segment(&self, index: usize) -> Result<Segment> {
         let mut payloads = HashMap::default();
         let mut store = Store::default();
-        for block in &self.blocks[self.segments[index].clone()] {
-            let payload = self.payload(block)?;
+        let blocks = &self.blocks[self.segments[index].clone()];
+        let threads = rayon::ThreadPoolBuilder::new().num_threads(UNPACKERS);
+        let read = threads.build()?.install(|| {
+            let read = blocks.par_iter().map(|block| self.payload(block));
+            read.collect::<Result<Vec<_>>>()
+        })?;
+        for (block, payload) in blocks.iter().zip(read) {
             if block.kind == kind::STORE {
                 store.read(&payload, block.start)?;
             } else {
@@ -646,7 +666,7 @@ fn frame(id: u32, table: &Table) -> Result<Frame> {
 /// Follows the scopes of every thread from frame to frame.
 #[derive(Default)]
 pub(super) struct Walk {
-    open: HashMap<u32, Vec<(u32, Vec<u64>)>>,
+    open: HashMap<u32, Vec<(u32, Labels)>>,
     previous: Option<u32>,
     /// Whether the frame before this one was recorded.
     pub follows: bool,
@@ -715,7 +735,7 @@ fn thread_frame(
     entries: &[u8],
     begin: u64,
     length: i64,
-    open: &mut Vec<(u32, Vec<u64>)>,
+    open: &mut Vec<(u32, Labels)>,
     state: &mut ThreadFrame,
 ) -> i64 {
     let mut stack: Vec<u32> = Vec::new();
@@ -747,7 +767,7 @@ fn thread_frame(
         let at = since.clamp(0, length);
         let timer = (entry >> 48) as u32 & 0x1fff;
         match entry >> 61 {
-            1 => enter(spans, &mut stack, timer, at, Vec::new()),
+            1 => enter(spans, &mut stack, timer, at, Labels::new()),
             0 => {
                 if let Some(index) = stack.pop() {
                     spans[index as usize].end = at;
@@ -830,7 +850,7 @@ fn enclose(left: &[Left], state: &mut ThreadFrame) {
         parent: (index as u32).checked_sub(1),
         begin: 0,
         end: scope.at,
-        labels: Vec::new(),
+        labels: Labels::new(),
     });
     state.spans.splice(..0, scopes);
 }

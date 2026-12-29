@@ -272,15 +272,17 @@ rbx fps unlock --global        # Windows: keep unfocused Studio at full FPS (unl
 rbx net set --player 1 --preset mid
 rbx perf --player 1 --seconds 5   # what limits the frame, slowest frames, scopes and scripts, memory
 rbx perf --player 1 --seconds 20 --a 'LUAU' --b 'LUAU'   # is B faster than A
-rbx perf scene --player 1         # what of the view costs drawing (assets, network)
+rbx perf scene --player 1         # what of the view costs drawing (assets, network), --all: every single thing
+rbx perf changing --player 1      # what changes by itself, and which lamps redraw their shadows for it
 rbx perf heap --server
-rbx perf analyze FILE.gprx --frame 84 --scope '*Script*'
+rbx perf analyze FILE.gprx --worst game   # the worst frames by the game's own work (--scope, --each frame, --during 2..4.5)
+rbx perf means updatePerform      # what a scope of the engine does
 rbx pf use iphone-11           # Windows: constrain Studio CPU/cores/memory (ls|cal|use|show|off|adv)
 ```
 
 - `audio` and `fps` accept `-p N`, `--pid PID`, or `--global` (synced with user settings `studioAudioMode` and `studioFpsMode`).
 - `net` applies per-client latency, jitter, and packet loss (`normal`, `mid`, `high`, `poor`, or custom `--in-delay`/`--out-loss`/etc.) without restarting Play (`rbx net restore --player 1` reverts).
-- `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `assets` and `network` name what costs drawing, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline.
+- `perf --seconds N` (or `start` and `stop` while you act) records every frame with the MicroProfiler and says what limits it, with the time of scripts, physics, rendering and GPU, the slowest frames and what made them long. `--a`/`--b` and `compare` tell whether a change is faster, `scene`, `changing`, `assets` and `network` name what costs drawing, shadows, memory and traffic, `heap` finds what Luau keeps, and `analyze` reads a saved `.gprx` offline: its worst frames with their contents, a scope frame by frame, or one moment beside the rest.
 
 ## Packages, publishing, Open Cloud, and Git
 

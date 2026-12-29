@@ -6118,6 +6118,23 @@ updateMouse()
 		return shown.before
 	end
 
+	-- What the server changes arrives at a client in the order of the changes, so
+	-- once this number is there, everything the chunks before it did is too.
+	-- Games have no use for TestService, whose attributes clients get.
+	local SERVER_CHUNKS = "__ReniumServerChunks"
+	local TestService = game:GetService("TestService")
+	local serverChunks = 0
+	function api.awaitServer(chunks: number)
+		if chunks <= serverChunks then
+			return
+		end
+		local deadline = os.clock() + 2
+		while (TestService:GetAttribute(SERVER_CHUNKS) or 0) < chunks and os.clock() < deadline do
+			task.wait()
+		end
+		serverChunks = chunks
+	end
+
 	function api.executeLuau(params)
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
@@ -6169,7 +6186,7 @@ updateMouse()
 		end
 
 		if RunService:IsRunning() and RunService:IsServer() then
-			return executeWithRunner(
+			local answer = executeWithRunner(
 				game:GetService("ServerScriptService"),
 				"Script",
 				SERVER_RUNNER_NAME,
@@ -6181,6 +6198,10 @@ updateMouse()
 				operationGeneration,
 				detach
 			)
+			serverChunks += 1
+			TestService:SetAttribute(SERVER_CHUNKS, serverChunks)
+			answer.serverChunks = serverChunks
+			return answer
 		end
 
 		if detach ~= nil then
@@ -6611,6 +6632,20 @@ updateMouse()
 		return names
 	end
 
+	-- Those whose client gets a character by itself: Roblox still loads the first
+	-- one, or it stands here already and is on its way.
+	local function playersToSpawn()
+		local names = {}
+		local Players = game:GetService("Players")
+		for _, player in if Players.CharacterAutoLoads then Players:GetPlayers() else {} do
+			local character = player.Character
+			if BridgePace.isNew(player) or character and character:IsDescendantOf(workspace) then
+				table.insert(names, player.Name)
+			end
+		end
+		return names
+	end
+
 	local function addTestPlayers(count)
 		if runtimeContext.bridgeRole ~= "play-server" then
 			return { ok = false, error = "Clients can only be added from the play server of a running test" }
@@ -6692,6 +6727,7 @@ updateMouse()
 				players = testPlayerNames(),
 				left = leftNames,
 				spawns = game:GetService("Players").CharacterAutoLoads,
+				comes = playersToSpawn(),
 			}
 		end
 		local operationGeneration = cancellationGeneration

@@ -9,6 +9,7 @@
 #include "renium_panels_windows.h"
 #include "renium_players_windows.h"
 #include "renium_settings_wait.h"
+#include "renium_test_copy.h"
 #include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
 
@@ -842,8 +843,9 @@ static void startTest()
     static bool started = false;
     if (std::exchange(started, true))
         return;
-#if defined(_M_X64)
     const auto own = renium_players::parse(GetCommandLineW());
+    renium_test_copy::start(own);
+#if defined(_M_X64)
     renium_panels::start(renium_players::value(own, "-task"), renium_players::value(own, "-parentPid"));
     renium_mesh_wait::install();
     renium_settings_wait::install();

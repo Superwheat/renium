@@ -644,6 +644,7 @@ services = {
 	Players = players,
 	GuiService = guiService,
 	GamepadService = {},
+	TestService = {},
 	ProximityPromptService = { PromptButtonHoldBegan = newSignal(), PromptTriggered = newSignal() },
 	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720), CFrame = CFrame.new() } }),
 }

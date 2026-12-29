@@ -1,6 +1,9 @@
 mod repeat;
+mod scene;
 
+use super::microprofiler::{LISTED, TOP_TAKES};
 use super::*;
+use crate::daemon::shortage;
 use crate::studio::native::serializer::with_texture_memory;
 use crate::system::LockRecover;
 use crate::system::load::Load;
@@ -15,13 +18,25 @@ use crate::studio::{fps, headless};
 
 #[derive(Args)]
 pub(crate) struct MonitorArgs {
-    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "assets", "network", "heap", "analyze", "compare"])]
+    #[arg(default_value = "snapshot", value_parser = ["snapshot", "start", "stop", "scene", "changing", "assets", "network", "heap", "analyze", "compare", "means"])]
     action: String,
     #[arg(
         value_name = "FILE",
-        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze, or several for a line each; for compare two or more, in turns of A and B"
+        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze, or several for a line each; for compare two or more, in turns of A and B. For scene the paths to measure, - reads them from stdin: one with everything in it, several each as one. For means names of scopes"
     )]
     files: Vec<PathBuf>,
+    #[arg(
+        id = "every_thing",
+        long = "all",
+        help = "scene: measure every single thing, however long it takes, not only the largest"
+    )]
+    every_thing: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "scene: go on with the list that an earlier run saved, after it was interrupted or for surer numbers"
+    )]
+    resume: Option<PathBuf>,
     #[arg(
         long,
         help = "Measure for 0.1–120 seconds and answer; `start` returns at once instead (10 seconds by default)"
@@ -89,11 +104,34 @@ pub(crate) struct MonitorArgs {
     repeat: Vec<String>,
     #[arg(
         long,
-        help = "Entries in each list: 10 by default, 5 in heap and with --repeat"
+        help = "Entries in each list: 10 by default, 5 in heap and with --repeat and --worst"
     )]
     top: Option<usize>,
-    #[arg(long, help = "analyze: one frame, by the number the lists give")]
-    frame: Option<u32>,
+    #[arg(
+        long,
+        value_name = "N or N-M",
+        value_parser = frames,
+        help = "analyze: one frame, by the number the lists give, or several, as in 84-120"
+    )]
+    frame: Option<(u32, u32)>,
+    #[arg(
+        long,
+        value_name = "WHEN",
+        help = "analyze: the frames in which a scope or label ran (boom), or a time between two edges, each a label, seconds or nothing (2..4.5, boom..boomOver, boom..+2), beside the other frames"
+    )]
+    during: Option<String>,
+    #[arg(
+        long,
+        value_name = "WHAT",
+        help = "analyze: a table over time with a line for each frame (frame), for so many seconds (0.5) or for each label of a name ('MARK_*'); --scope gives it columns"
+    )]
+    each: Option<String>,
+    #[arg(
+        long,
+        value_name = "BY",
+        help = "analyze: the frames with the most of this and what was in them: game (without Studio's and Renium's own work), scripts, another part of splitMs, gpu, frame or the name of a scope"
+    )]
+    worst: Option<String>,
     #[arg(
         long,
         help = "analyze: scopes whose name holds this, with callers and contents; * wildcard, | alternatives"
@@ -176,10 +214,6 @@ const HEAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
 const ENDED_CAPTURE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Finding the users of every asset takes as long as the place is large.
 const ASSETS_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long `scene` hides one thing after the other, and how long all of it may
-/// take: a little more than the chunk gives itself.
-const SCENE_SECONDS: f64 = 15.0;
-const SCENE_LONGEST_SECONDS: f64 = 115.0;
 pub(super) const NO_CARD: &str = "this computer has no graphics card, and how long the processor takes to draw says nothing about a player's computer";
 const PAGE_BYTES: u64 = 3 * 1024 * 1024;
 const PAGES_AT_ONCE: usize = 4;
@@ -217,9 +251,10 @@ impl Parameters {
         {
             bail!("--capture takes the ID that start returned, and goes with stop");
         }
-        if self.top.is_some_and(|top| !(1..=50).contains(&top)) {
-            bail!("--top takes 1–50");
-        }
+        ensure!(
+            self.top.is_none_or(|top| LISTED.contains(&top)),
+            "{TOP_TAKES}"
+        );
         if self.player.is_some() && self.server
             || self
                 .player
@@ -238,10 +273,26 @@ impl Parameters {
     }
 }
 
+/// The first and the last frame of `84` or `84-120`.
+fn frames(text: &str) -> Result<(u32, u32), String> {
+    let (from, to) = text.split_once('-').unwrap_or((text, text));
+    match (from.trim().parse(), to.trim().parse()) {
+        (Ok(from), Ok(to)) if from <= to => Ok((from, to)),
+        _ => Err("a frame is a number, several are 84-120".into()),
+    }
+}
+
 pub(crate) fn command(args: MonitorArgs) -> Result<()> {
+    use super::microprofiler::{Each, Moment, Worst};
+    let during = args.during.as_deref().map(Moment::read).transpose()?;
+    let each = args.each.as_deref().map(Each::read).transpose()?;
+    let worst = args.worst.as_deref().map(Worst::read).transpose()?;
     let question = super::microprofiler::Question {
         frame: args.frame,
-        top: args.top.unwrap_or(10),
+        during: during.as_ref(),
+        each: each.as_ref(),
+        worst: worst.as_ref().zip(args.worst.as_deref()),
+        top: (args.top).unwrap_or(if worst.is_some() { 5 } else { 10 }),
         scope: args.scope.as_deref(),
         thread: args.thread.as_deref(),
         counter: args.counter.as_deref(),
@@ -266,8 +317,12 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
                 [path] => super::microprofiler::analyze(path, question, args.out.as_deref())?,
                 paths => {
                     ensure!(
-                        args.out.is_none() && args.frame.is_none() && args.counter.is_none(),
-                        "--out, --frame and --counter take one capture"
+                        args.out.is_none()
+                            && args.frame.is_none()
+                            && args.counter.is_none()
+                            && each.is_none()
+                            && worst.is_none(),
+                        "--out, --frame, --each, --worst and --counter take one capture"
                     );
                     super::microprofiler::overview(paths, question)?
                 }
@@ -275,12 +330,26 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         };
         return print_tables(&result);
     }
-    if !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
+    if args.action == "means" {
+        ensure!(
+            !args.files.is_empty(),
+            "means takes names of scopes, as in `rbx perf means updatePerform Id_Screen`"
+        );
+        let names = args.files.iter().map(|name| name.to_string_lossy());
+        let names = Vec::from_iter(names.map(|name| name.into_owned()));
+        return print_tables(&super::microprofiler::meanings(&names, question.top));
+    }
+    let scene = args.action == "scene";
+    ensure!(
+        scene || !args.every_thing && args.resume.is_none(),
+        "--all and --resume go with `rbx perf scene -p 1`"
+    );
+    if !scene && !args.files.is_empty() || !question.asks_all() || args.thread.is_some() {
         bail!(
-            "FILE, --frame, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`"
+            "FILE, --frame, --during, --each, --worst, --scope, --thread and --counter go with `rbx perf analyze FILE.gprx`"
         );
     }
-    let looks = matches!(args.action.as_str(), "scene" | "network");
+    let looks = matches!(args.action.as_str(), "scene" | "changing" | "network");
     let variants = match (&args.a, &args.b) {
         (Some(a), Some(b)) => vec![("A", a.as_str()), ("B", b)],
         _ => {
@@ -311,7 +380,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     let heap = args.action == "heap";
     let assets = args.action == "assets";
     let repeats = !args.repeat.is_empty();
-    if args.out.is_some() && !(stops || heap)
+    if args.out.is_some() && !(stops || heap || scene)
         || args.top.is_some() && !(stops || heap || looks || assets || repeats)
     {
         bail!(
@@ -574,7 +643,6 @@ fn since_code(code: &str, before: f64, every: Option<f64>, measured: Option<f64>
     )
 }
 
-const SCENE: &str = include_str!("monitor/scene.luau");
 const BODIES: &str = include_str!("monitor/bodies.luau");
 const TRAFFIC: &str = include_str!("monitor/traffic.luau");
 const SCRIPTS: &str = include_str!("monitor/scripts.luau");
@@ -591,10 +659,17 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
     }
     let code = |code: &str| format!("local TOP = {top} {code}");
     match args.action.as_str() {
+        "changing" => {
+            ensure!(
+                client,
+                "changing looks at what a player sees: `rbx perf changing -p 1`"
+            );
+            scene::command(args)
+        }
         "scene" => {
             let mut result = json!({});
             if client {
-                result["drawing"] = scene(args, top)?;
+                result["drawing"] = scene::command(args)?;
             }
             let physics = run(args, !client, &code(BODIES), 10.0)?;
             put_returned(&mut result, "physics", &physics);
@@ -635,42 +710,6 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
             })
         }
     }
-}
-
-/// What each thing in view takes the CPU and the GPU: the chunk hides one at a
-/// time while a recording runs, which knows the frames by what they are without.
-fn scene(args: &MonitorArgs, top: usize) -> Result<Value> {
-    let seconds = args.seconds.unwrap_or(SCENE_SECONDS);
-    ensure!(
-        (1.0..=60.0).contains(&seconds),
-        "scene takes --seconds 1 to 60, the time for its measured frames"
-    );
-    let ask = |action: &str, seconds, output_path| {
-        let parameters = Parameters {
-            action: action.into(),
-            seconds,
-            player: args.player.clone(),
-            output_path,
-            draw: Some(true),
-            stopped_by: Some(std::process::id()),
-            ..Default::default()
-        };
-        ask(&args.bridge, &parameters)
-    };
-    let timed = ask("start", Some(120.0), None)?["undrawn"].is_null();
-    let code = format!("local TOP, SECONDS, TIMED = {top}, {seconds}, {timed} {SCENE}");
-    let seen = run(args, false, &code, SCENE_LONGEST_SECONDS);
-    let recorded = ask("stop", None, Some(captures::file("scene.gprx")?))?;
-    let mut drawing = returned_value(&seen?);
-    let recording = match timed {
-        true => recorded_path(&recorded),
-        false => Err(anyhow!(NO_CARD)),
-    };
-    super::microprofiler::add_costs(recording.as_deref().ok(), &mut drawing)?;
-    if let Err(why) = recording {
-        drawing["times"] = json!(format!("left out: {why:#}"));
-    }
-    Ok(drawing)
 }
 
 // Edit diagnostics use an explicit bound runtime and never change place data or
@@ -813,12 +852,15 @@ pub(crate) fn result(
         "assets" if !parameters.server => with_texture_memory(pid, ask),
         _ => ask(),
     };
-    let mut others = None;
+    let mut beside = None;
     if parameters.action == "stop" {
         fps::put_back(&recording);
         let ended = RECORDING.lock_recover().remove(&runtime_id);
         let load = ended.and_then(|ended| ended.load);
-        others = load.map(|load| thread::spawn(move || load.join().ok()?.others(&of_game(pid))));
+        beside = Some(thread::spawn(move || Beside {
+            others: load.and_then(|load| load.join().ok()?.others(&of_game(pid))),
+            memory: shortage::summary(pid),
+        }));
     }
     let mut result = result?;
     if starts {
@@ -846,7 +888,7 @@ pub(crate) fn result(
         if undrawn.is_some() {
             measured["undrawn"] = json!(true);
         }
-        add_beside(measured, bridge, target, others);
+        add_beside(measured, bridge, target, beside);
         if parameters.join {
             let state = bridge.call_for_selector_runtime_with_timeout(
                 "playerState",
@@ -874,16 +916,26 @@ pub(crate) fn result(
     }
 }
 
+/// What the computer had to do beside the game.
+struct Beside {
+    others: Option<String>,
+    memory: Option<String>,
+}
+
 /// Adds what else can explain the numbers: what other programs took of the
-/// computer, and the errors of the game.
+/// computer, how much of its memory is free, and the errors of the game.
 fn add_beside(
     measured: &mut Value,
     bridge: &BridgeServer,
     target: BridgeTarget,
-    others: Option<thread::JoinHandle<Option<String>>>,
+    beside: Option<thread::JoinHandle<Beside>>,
 ) {
-    if let Some(others) = others.and_then(|others| others.join().ok().flatten()) {
-        measured["others"] = json!(others);
+    if let Some(beside) = beside.and_then(|beside| beside.join().ok()) {
+        for (key, told) in [("others", beside.others), ("memory", beside.memory)] {
+            if let Some(told) = told {
+                measured[key] = json!(told);
+            }
+        }
     }
     if target != BridgeTarget::Edit
         && let Ok(edit) = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)
@@ -896,14 +948,8 @@ fn add_beside(
 
 /// The processes of the Play that `pid` is part of: a window of a test, or the
 /// Edit window, with all windows of tests that it started.
-fn of_game(pid: u32) -> Vec<u32> {
-    let table = super::test_processes::studio_process_table();
-    let own = table.iter().find(|process| process.pid == pid);
-    let edit = own.and_then(|own| super::test_processes::launching_edit(&table, own));
-    let edit = edit.unwrap_or(pid);
-    let mut pids = Vec::from_iter(super::studio_child_pids(&table, edit));
-    pids.extend([pid, edit]);
-    pids
+pub(crate) fn of_game(pid: u32) -> Vec<u32> {
+    super::test_processes::with_its_windows(&super::test_processes::studio_process_table(), pid)
 }
 
 /// The capture or report an answer brought the first page of.
@@ -1064,11 +1110,11 @@ mod tests {
     #[test]
     fn the_scripts_a_look_runs_are_whole() {
         let lua = mlua::Lua::new();
-        for code in [SCENE, BODIES, TRAFFIC, SCRIPTS, repeat::INSTANCES] {
+        for code in [scene::SCENE, BODIES, TRAFFIC, SCRIPTS, repeat::INSTANCES] {
             lua.load(code).into_function().unwrap();
         }
         // What a held window draws cannot be told from what is hidden there.
-        assert!(super::super::frames::times_frames(SCENE));
+        assert!(super::super::frames::times_frames(scene::SCENE));
     }
 
     #[test]

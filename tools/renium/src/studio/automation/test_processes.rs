@@ -258,6 +258,18 @@ pub(super) fn launching_edit(processes: &[StudioProcess], process: &StudioProces
     Some(current.pid)
 }
 
+/// `pid`, the Edit window that started it and all windows of tests that this
+/// one started, each once.
+pub(super) fn with_its_windows(processes: &[StudioProcess], pid: u32) -> Vec<u32> {
+    let own = processes.iter().find(|process| process.pid == pid);
+    let edit = own.and_then(|own| launching_edit(processes, own));
+    let edit = edit.unwrap_or(pid);
+    let windows = studio_descendants(processes, edit).into_iter();
+    let mut pids = BTreeSet::from_iter(windows.map(|process| process.pid));
+    pids.extend([pid, edit]);
+    Vec::from_iter(pids)
+}
+
 /// Ends a window of a test Renium started once the Edit window it belongs to
 /// is gone: nothing else would.
 pub(crate) fn end_with_its_edit(pid: u32) {
@@ -411,6 +423,22 @@ mod tests {
             "placeName": "DTE",
             "playerName": if role == BRIDGE_ROLE_PLAY_CLIENT { "Player1" } else { "" },
         })
+    }
+
+    #[test]
+    fn the_windows_of_a_play_are_told_once_from_each_of_them() {
+        let processes = [
+            other(4, 1),
+            process(30, 4, None),
+            process(31, 30, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            process(32, 31, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+            process(40, 4, None),
+        ];
+        for pid in [30, 31, 32] {
+            assert_eq!(with_its_windows(&processes, pid), [30, 31, 32]);
+        }
+        assert_eq!(with_its_windows(&processes, 40), [40]);
+        assert_eq!(with_its_windows(&[], 50), [50]);
     }
 
     #[test]

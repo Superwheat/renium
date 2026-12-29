@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 mod control_reader;
 pub(crate) mod memory;
 pub(crate) mod renewal;
+pub(crate) mod shortage;
 pub(crate) mod transport;
 
 use crate::app::timing::current_millis;
@@ -175,6 +176,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let bridge = Arc::new(bridge);
     crate::studio::automation::saves::connect(&bridge);
     memory::mark_started();
+    shortage::watch(Arc::clone(&bridge));
     spawn_daemon_control_server(
         &bridge_host,
         args.control_port,
@@ -477,6 +479,12 @@ pub(crate) struct Caller {
     /// Whether it passes on what is told beside the answer.
     #[serde(default)]
     pub(crate) hears: bool,
+    /// The name of the turn in Studio it belongs to.
+    #[serde(default)]
+    pub(crate) turn: String,
+    /// Whether it is an agent's, which waits while Studio is another's.
+    #[serde(default)]
+    pub(crate) is_agent: bool,
 }
 
 static COMMAND_LINE: Mutex<String> = Mutex::new(String::new());
@@ -530,7 +538,14 @@ fn this_caller() -> Caller {
         process: std::process::id(),
         command: COMMAND_LINE.lock_recover().clone(),
         hears: HEARS.get() && !crate::system::is_stderr_discarded(),
+        turn: crate::app::context::turn(),
+        is_agent: crate::project::workflows::an_agent_runs_this(),
     }
+}
+
+/// The command line this process runs.
+pub(crate) fn command_line() -> String {
+    COMMAND_LINE.lock_recover().clone()
 }
 
 /// Who sent the request this thread is serving.
@@ -543,6 +558,40 @@ struct NoticeSink {
     stream: crate::system::net::SharedTcpStream,
     id: u64,
     caller: Caller,
+    /// Whether the answer is still to come. Another thread sends a notice too,
+    /// so whoever writes one holds this.
+    open: Arc<Mutex<bool>>,
+}
+
+impl NoticeSink {
+    fn is_open(&self) -> bool {
+        *self.open.lock_recover()
+    }
+
+    fn send(&self, notice: impl FnOnce(u64) -> automation::Response) {
+        let open = self.open.lock_recover();
+        let Ok(line) = serde_json::to_string(&notice(self.id)) else {
+            return;
+        };
+        if *open {
+            let mut stream = self.stream.clone();
+            let _ = stream
+                .write_all((line + "\n").as_bytes())
+                .and_then(|()| stream.flush());
+        }
+    }
+}
+
+/// Where the request of this thread hears of what is no part of its answer.
+fn request_sink() -> Option<NoticeSink> {
+    REQUEST_NOTICE_SINK.with(|sink| sink.borrow().clone())
+}
+
+/// Has nobody send a notice any more: the answer comes next.
+fn end_notices() {
+    if let Some(sink) = REQUEST_NOTICE_SINK.with(|sink| sink.borrow_mut().take()) {
+        *sink.open.lock_recover() = false;
+    }
 }
 
 thread_local! {
@@ -600,6 +649,7 @@ pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<St
         stream: stream.into(),
         id: 1,
         caller,
+        open: Arc::new(Mutex::new(true)),
     };
     REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = Some(sink));
     move || {
@@ -622,7 +672,7 @@ pub(crate) fn respond_before_settle(result: Value) {
             return;
         };
         reply.sent = true;
-        REQUEST_NOTICE_SINK.with(|sink| sink.borrow_mut().take());
+        end_notices();
         let response = automation::Response::success(reply.id, reply.started, result);
         let written = serde_json::to_string(&response)
             .map_err(io::Error::other)
@@ -654,14 +704,9 @@ pub(crate) fn emit_last_notice(text: &str) {
 }
 
 fn send_notice(notice: impl FnOnce(u64) -> automation::Response) {
-    let sink = REQUEST_NOTICE_SINK.with(|sink| sink.borrow().clone());
-    let Some(NoticeSink { mut stream, id, .. }) = sink else {
-        return;
-    };
-    let Ok(line) = serde_json::to_string(&notice(id)) else {
-        return;
-    };
-    let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());
+    if let Some(sink) = request_sink() {
+        sink.send(notice);
+    }
 }
 
 /// Tells `text` to the caller of the request this thread is serving, or to
@@ -696,6 +741,7 @@ fn request_notice_sink(
         stream: stream.clone(),
         id: envelope.id,
         caller,
+        open: Arc::new(Mutex::new(true)),
     })
 }
 
@@ -820,7 +866,7 @@ fn handle_daemon_control_connection(
             bridge_wait_seconds,
             Some(Arc::clone(&request_lease)),
         );
-        REQUEST_NOTICE_SINK.with(|sink| sink.borrow_mut().take());
+        end_notices();
         let sent =
             EARLY_RESPONSE.with(|slot| slot.borrow_mut().take().is_some_and(|reply| reply.sent));
         let mut write_result = Ok(());
@@ -1924,11 +1970,11 @@ fn ask_daemon(
         .get("id")
         .and_then(Value::as_u64)
         .context("Daemon bind response omitted the context ID")?;
-    if presence::waits_for_turn(bridge_wait_seconds)
-        && presence::edits_studio_directly(operation, &parameters)
-    {
-        presence::wait_for_play_to_end(project_root, bridge_wait_seconds)?;
-    }
+    let waits = presence::waits_for_turn(bridge_wait_seconds)
+        && presence::edits_studio_directly(operation, &parameters);
+    let _turn = waits
+        .then(|| automation::turn::for_this_command(project_root, bridge_wait_seconds))
+        .transpose()?;
     let requires_review = opcode.requires_review(&parameters, approved);
     let response = send_operation_requests(
         operation,

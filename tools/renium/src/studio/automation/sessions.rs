@@ -68,6 +68,10 @@ struct Session {
     network: BTreeMap<String, Value>,
     outdated: bool,
     changed: Vec<String>,
+    /// The scripts it tries in place of the project's.
+    trial: Option<(String, String)>,
+    /// The agents that know of them.
+    told_trial: HashSet<String>,
     /// The agents in it, each with how many of `changed` it was told of.
     agents: HashMap<String, usize>,
     /// The agents that were not told yet that the session they worked in, the
@@ -115,9 +119,27 @@ pub(super) fn began(
             network: BTreeMap::new(),
             outdated: false,
             changed: Vec::new(),
+            trial: None,
+            told_trial: HashSet::new(),
             lost,
         },
     );
+}
+
+/// Notes what the session that began last tries: what was `asked` for and the
+/// scripts it is.
+pub(super) fn tries(edit_runtime_id: &str, asked: &str, said: &str) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.trial = Some((asked.to_string(), said.to_string()));
+        session.told_trial.insert(session.began.by.agent.clone());
+    }
+}
+
+/// What the last session was asked to try.
+pub(super) fn tried(edit_runtime_id: &str) -> Option<String> {
+    let sessions = SESSIONS.lock_recover();
+    let (asked, _) = sessions.get(edit_runtime_id)?.trial.as_ref()?;
+    Some(asked.clone())
 }
 
 /// Notes the play servers of the session that began last.
@@ -134,6 +156,43 @@ pub(super) fn is_own(edit_runtime_id: &str, server: &str) -> bool {
     let sessions = SESSIONS.lock_recover();
     sessions.get(edit_runtime_id).is_some_and(|session| {
         session.began.by.agent == agent && session.servers.iter().any(|own| own == server)
+    })
+}
+
+/// A Play that runs.
+pub(crate) struct Playing {
+    pub(crate) told: String,
+    /// The name of the turn it was started in.
+    pub(crate) turn: String,
+}
+
+impl Playing {
+    /// Whether the turn it was started in is over, when nobody has one now.
+    pub(crate) fn is_left(&self) -> bool {
+        !self.turn.is_empty() && !self.turn.starts_with('#')
+    }
+}
+
+pub(crate) fn playing(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<Playing> {
+    let runs = |target| bridge.play_runtimes(target, Some(edit_runtime_id));
+    let servers = runs(BridgeTarget::Server);
+    if servers.is_empty() && runs(BridgeTarget::Client).is_empty() {
+        return None;
+    }
+    let sessions = SESSIONS.lock_recover();
+    let own = sessions.get(edit_runtime_id).filter(|session| {
+        let mut servers = servers.iter();
+        servers.any(|server| session.servers.contains(&server.id))
+    });
+    Some(match own {
+        Some(session) => Playing {
+            told: format!("The Play started {}", session.began.told()),
+            turn: session.began.by.turn.clone(),
+        },
+        None => Playing {
+            told: "A Play that is starting or was started in Studio".to_string(),
+            turn: String::new(),
+        },
     })
 }
 
@@ -412,6 +471,14 @@ pub(crate) fn news(edit_runtime_id: &str, tests: bool) -> Vec<String> {
             session.began.told()
         ));
     }
+    if let Some((asked, said)) = &session.trial
+        && (session.told_trial.insert(caller.agent.clone()) || tests)
+    {
+        news.push(format!(
+            "This Play, started {}, does not run the project's scripts but tries others, with {asked}: {said}. `rbx play -r` starts the project's",
+            session.began.told()
+        ));
+    }
     let told = session.agents.entry(caller.agent).or_default();
     if *told < session.changed.len() || tests && *told > 0 {
         *told = session.changed.len();
@@ -436,6 +503,7 @@ mod tests {
             process,
             command: command.to_string(),
             hears: true,
+            ..Caller::default()
         });
         let result = act();
         done();
