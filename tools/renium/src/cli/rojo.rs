@@ -811,7 +811,8 @@ mod tests {
         assert!(config::leave_projection(&loaded.path).is_dir());
         let stage = config::stage_to_read(&loaded, None)?;
         let staged = stage.service_folders()?[0].join("A.luau");
-        let written = fs::metadata(&staged)?.modified()?;
+        // Windows copies the time along, Wine does not.
+        let written = fs::metadata(root.join("src/A.luau"))?.modified()?;
         fs::write(&staged, "return 2")?;
         fs::File::options()
             .write(true)
