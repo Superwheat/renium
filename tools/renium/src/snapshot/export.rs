@@ -1664,6 +1664,9 @@ impl ExportProjectStage {
                     if let Some(swap) = swaps.last_mut() {
                         swap.placed = true;
                     }
+                    if replaces && destination.is_dir() {
+                        tell_watchers(project_root, relative, &current);
+                    }
                     #[cfg(test)]
                     publication_step(PublicationStep::PublishedIn(relative.clone()));
                 }
@@ -4390,6 +4393,24 @@ fn copy_isolated_file(source: &Path, destination: &Path) -> Result<()> {
     unless_gone(copy_file_contents(source, destination))
         .map(drop)
         .with_context(|| format!("Failed to stage {}", source.display()))
+}
+
+/// Sets the last write of each file at `relative` that was there before to
+/// what it is. A watcher on a Mac is told of a folder that took the place of
+/// another, but not of the files in it, and an editor would go on showing the
+/// old text of one it has open.
+fn tell_watchers(root: &Path, relative: &Path, before: &PathMap<PublishEntryState>) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let files = (before.at_and_below(relative))
+        .filter(|(_, state)| matches!(state, PublishEntryState::File { .. }));
+    for (path, _) in files {
+        if let Ok(file) = fs::File::open(root.join(path)) {
+            let _ = (file.metadata().and_then(|about| about.modified()))
+                .and_then(|written| file.set_modified(written));
+        }
+    }
 }
 
 /// `fs::copy` opens its source without write sharing on Windows, so a save
