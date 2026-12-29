@@ -237,48 +237,63 @@ public:
     void Slow(double times) {
         const std::lock_guard lock(mutex_);
         times_ = times;
-        if (times > 1 && !runs_.exchange(true)) std::thread([this] { Run(); }).detach();
+        if (times > 1 && !runs_.exchange(true)) {
+            std::thread([this] { Gauge(); }).detach();
+            std::thread([this] { Run(); }).detach();
+        }
     }
     double Times() const { return std::max(1.0, times_.load()); }
 
 private:
-    static constexpr double kWorks = 0.0015, kMostOwed = 0.1;
+    static constexpr double kWorks = 0.0015, kMostOwed = 0.1, kAtOnce = 0.0002;
     static constexpr int kFindsAgain = 40;
 
+    /// Stops and goes on like every other thread, and counts how long it really
+    /// ran: stopping many takes a while, and none runs at once when it may. It
+    /// works only while the thread of `Run` does not, so both need one processor.
+    void Gauge() {
+        for (auto last = Clock::now(); runs_; Awake()) {
+            const auto now = Clock::now();
+            if (const double ran = Seconds(now - last).count(); ran < kAtOnce) worked_ = worked_ + ran;
+            last = now;
+        }
+        gauges_ = false;
+    }
+
     void Run() {
-        // Stopping many threads takes a while itself, so each has worked from
-        // the middle of `Go` to the middle of `Stop`.
-        const auto middle = [](Clock::time_point from) { return from + (Clock::now() - from) / 2; };
         Others others;
-        double owed = 0, going = 0;
-        auto went = Clock::now();
+        double owed = 0, worked = worked_;
+        auto last = Clock::now();
+        gauges_ = true;
         for (int at = 0;; ++at) {
             const double times = times_;
             if (times <= 1) {
                 const std::lock_guard lock(mutex_);
                 if (times_ > 1) continue;
                 runs_ = false;
+                while (gauges_) std::this_thread::yield();
                 return;
             }
             if (at % kFindsAgain == 0) others.Find();
             others.Sleep(kWorks);
-            const auto stops = Clock::now();
             others.Stop();
-            const auto stopped = middle(stops);
-            owed += Seconds(stopped - went).count() * (times - 1);
             // A processor that sleeps meanwhile is much slower at first.
-            while (Seconds(Clock::now() - stopped).count() + going < owed) Awake();
-            const auto goes = Clock::now();
+            for (;; Awake()) {
+                const auto now = Clock::now();
+                const double ran = worked_;
+                owed += (ran - worked) * times - Seconds(now - last).count();
+                worked = ran;
+                last = now;
+                if (owed <= 0) break;
+            }
+            owed = std::max(owed, -kMostOwed);
             others.Go();
-            went = middle(goes);
-            going = Seconds(went - goes).count();
-            owed = std::clamp(owed - Seconds(went - stopped).count(), -kMostOwed, kMostOwed);
         }
     }
 
     std::mutex mutex_;
-    std::atomic<double> times_{1};
-    std::atomic<bool> runs_{false};
+    std::atomic<double> times_{1}, worked_{0};
+    std::atomic<bool> runs_{false}, gauges_{false};
 };
 inline Processor& processor = *new Processor;
 

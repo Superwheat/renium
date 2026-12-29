@@ -185,7 +185,7 @@ void Others::Find() {
     while (threadCount) CloseHandle(threads[--threadCount]);
     HANDLE last = nullptr, next = nullptr;
     while (threadCount < std::size(threads) && !NtGetNextThread(GetCurrentProcess(), last, THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &next)) {
-        if (threadCount && last != threads[threadCount - 1]) CloseHandle(last);
+        if (last && (!threadCount || last != threads[threadCount - 1])) CloseHandle(last);
         last = next;
         if (GetThreadId(next) != GetCurrentThreadId()) threads[threadCount++] = next;
     }

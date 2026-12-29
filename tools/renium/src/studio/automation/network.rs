@@ -331,8 +331,13 @@ fn seconds(result: &Value) -> BTreeMap<i64, Second> {
         let second = (at + game_begins - zero).round() as i64;
         seconds.insert(second, (received, false, Some(rest)));
     }
+    // The game tells of a second a moment later than the line does.
+    let told = seconds.keys().next_back().copied();
     for (at, received) in line.into_iter().flatten().enumerate() {
         let second = at as i64 + (line_begins - zero).round() as i64;
+        if told.is_some_and(|told| second > told) {
+            break;
+        }
         let second = seconds.entry(second).or_default();
         (second.0, second.1) = (received.as_f64().unwrap_or(0.0), true);
     }
@@ -344,7 +349,10 @@ fn seconds(result: &Value) -> BTreeMap<i64, Second> {
 fn received(result: &Value) -> Value {
     const QUIET_KB: f64 = 5.0;
     let mut spans = Vec::<Vec<(i64, Second)>>::new();
-    for (at, second) in seconds(result) {
+    let seconds = seconds(result);
+    let runs = seconds.iter().find(|(_, second)| second.2.is_some());
+    let runs = runs.map_or(i64::MAX, |(at, _)| *at);
+    for (at, second) in seconds {
         let last = spans.last().and_then(|span| span.last());
         let goes_on = last.is_some_and(|(_, last)| match (last.2, second.2) {
             (Some(before), Some(now)) => {
@@ -373,7 +381,12 @@ fn received(result: &Value) -> Value {
         let rows = span.iter().filter_map(|(_, second)| second.2);
         let rows = rows.collect::<Vec<_>>();
         let Some([_, instances, ..]) = rows.last() else {
-            return format!("{time}: {received:.0} KB/s, the game does not run there yet");
+            let what = if last < runs {
+                "the game does not run there yet"
+            } else {
+                "no frame came"
+            };
+            return format!("{time}: {received:.0} KB/s, {what}");
         };
         let most = |at: usize| rows.iter().map(|row| row[at]).fold(0.0, f64::max);
         let frames = rows.iter().map(|row| row[2]).sum::<f64>() / count;
@@ -824,7 +837,8 @@ mod tests {
         );
         // The line counts from the join on, and more exactly.
         let joined = json!({
-            "rows": rows[..2], "age": 2.4, "lineAge": 5.5, "lineSeconds": [120, 122, 121, 99, 3]
+            "rows": [row(0, 90.4, 500), row(1, 80.0, 900), row(3, 1.0, 900)],
+            "age": 4.4, "lineAge": 7.5, "lineSeconds": [120, 122, 121, 99, 3, 2, 1, 1]
         });
         assert_eq!(
             received(&joined),
@@ -832,6 +846,8 @@ mod tests {
                 "0-2 s: 121 KB/s, the game does not run there yet",
                 "3 s: 99 KB/s, ping 40 ms, 500 instances, 60 frames/s, longest 17 ms",
                 "4 s: 3 KB/s, ping 41 ms, 900 instances, 60 frames/s, longest 17 ms",
+                "5 s: 2 KB/s, no frame came",
+                "6 s: 1 KB/s, ping 43 ms, 900 instances, 60 frames/s, longest 17 ms",
             ]})
         );
         // It was limited while the game ran already.
