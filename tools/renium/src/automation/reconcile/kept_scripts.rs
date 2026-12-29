@@ -28,10 +28,15 @@ fn kept_scripts(
         .flatten()
         .collect::<HashSet<_>>();
     let files = source_paths_by_settings_index(&change.previous, store)?;
+    // Without what stood below it a script goes by the other form of its file.
+    let is_taken = |file: &PathBuf| {
+        let other = other_file_form(file).filter(|other| !has_file(other));
+        taken.contains(file) || other.is_some_and(|other| taken.contains(&other))
+    };
     Ok((change.previous.instances.iter().zip(files).enumerate())
         .filter(|(_, (instance, file))| {
-            let file = file.as_ref().filter(|file| !taken.contains(*file));
-            removed(instance) && file.is_some_and(|file| has_file(file))
+            let is_kept = |file: &PathBuf| has_file(file) && !is_taken(file);
+            removed(instance) && file.as_ref().is_some_and(is_kept)
         })
         .map(|(row, _)| row)
         .collect())

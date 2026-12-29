@@ -2755,6 +2755,15 @@ impl Day<'_> {
         let below = (studio.nodes.iter()).filter(|(_, node)| node.parent.is_some());
         below.map(|(id, _)| place(id)).collect()
     }
+
+    fn names_of_node(&self, id: &String) -> String {
+        let studio = self.studio.borrow();
+        let above = |id: &&String| studio.nodes[*id].parent.as_ref();
+        let names = std::iter::successors(Some(id), above);
+        let mut names = names.map(|id| &*studio.nodes[id].name).collect::<Vec<_>>();
+        names.reverse();
+        names.join("/")
+    }
 }
 
 #[test]
@@ -3507,6 +3516,90 @@ fn what_studio_moved_into_a_folder_the_files_removed_stays_until_it_is_decided()
     }
     let all = lost.len();
     assert!(lost.is_empty(), "{all}: {}", lost.join("\n"));
+    Ok(())
+}
+
+/// As Git does that brings the old place of a folder back beside the new one,
+/// or as somebody does who makes another folder of that name there.
+#[test]
+fn a_folder_that_is_back_where_it_moved_from_stands_once_at_each_place() -> Result<()> {
+    let mut wrong = Vec::new();
+    let backs = [
+        ("Tool/Kit/init.luau", "return 'kit'\n"),
+        ("Tool/Kit.luau", "return 'kit'\n"),
+        ("Tool/Kit.luau", "return 'another'\n"),
+        ("Tool/New.luau", "return 'new'\n"),
+    ];
+    let edits = ["", "attribute", "name", "source"];
+    let betweens = ["", "pl", "pl ReplicatedStorage", "pl ServerStorage"];
+    let mut cases = Vec::new();
+    for class in ["Folder", "StringValue"] {
+        for back in backs {
+            for edited in edits {
+                for between in betweens {
+                    cases.extend(["lon", "ps"].map(|last| (class, back, edited, between, last)));
+                }
+            }
+        }
+    }
+    for case in cases {
+        let (class, (back, text), edited, between, last) = case;
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", class, "root"),
+                ("kit", "Kit", "ModuleScript", "tool"),
+                ("ring", "Ring", "Folder", "kit"),
+            ],
+        )?;
+        let [from, to] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join(&day.scopes[service][1]));
+        fs::create_dir_all(&to)?;
+        fs::rename(from.join("Tool"), to.join("Tool"))?;
+        let mut studio = day.studio.borrow_mut();
+        let tool = studio.nodes.get_mut("tool").unwrap();
+        match edited {
+            "attribute" => drop(tool.attributes.insert("K0".into(), "a1".into())),
+            "name" => tool.name = "Named".into(),
+            "source" => {
+                studio.nodes.get_mut("kit").unwrap().source = Some("return 'studio'\n".into());
+            }
+            _ => {}
+        }
+        drop(studio);
+        let mut answers = Vec::new();
+        if !between.is_empty() {
+            answers.push(day.run(between)?);
+        }
+        crate::system::files::atomic_write_file(&from.join(back), text.as_bytes())?;
+        match last {
+            "lon" => day.start_deciding(ConflictSide::Studio)?,
+            _ => answers.push(day.run(last)?),
+        }
+        let mut there = BTreeMap::<_, usize>::new();
+        for id in day.studio.borrow().nodes.keys() {
+            *there.entry(day.names_of_node(id)).or_default() += 1;
+        }
+        let (files, [held, studio]) = (day.scripts()?, day.stand()?);
+        let numbered = files
+            .iter()
+            .any(|file| file.to_string_lossy().contains('_'));
+        let twice = there.into_values().any(|times| times > 1);
+        if twice || numbered || last == "lon" && held != studio {
+            let nodes = day.studio.borrow();
+            let nodes = nodes.nodes.keys().map(|id| {
+                let node = &nodes.nodes[id];
+                format!("{id} {} in {:?}", node.class, node.parent)
+            });
+            let nodes = nodes.collect::<Vec<_>>();
+            wrong.push(format!(
+                "{case:?}: files {files:?}, held {held:?}, Studio {studio:?} {nodes:?}, {answers:?}"
+            ));
+        }
+    }
+    let all = wrong.len();
+    assert!(wrong.is_empty(), "{all}: {}", wrong.join("\n"));
     Ok(())
 }
 
