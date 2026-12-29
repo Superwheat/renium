@@ -187,7 +187,9 @@ def _kill_tree(process: subprocess.Popen):
     if process.poll() is not None:
         return
     if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, timeout=30)
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, timeout=30, creationflags=NO_WINDOW)
+    elif os.getpgid(process.pid) == process.pid:
+        os.killpg(process.pid, 9)
     else:
         process.kill()
     try:

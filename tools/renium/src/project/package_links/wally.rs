@@ -681,6 +681,99 @@ fn wally_realm_is_fresh(
     Ok(current == Some(package_document_fingerprint(&packages.instances)?))
 }
 
+/// What an import read and what it left in the project, by which the next run
+/// knows both again without making the instances anew.
+type RealmState = BTreeMap<String, String>;
+
+fn digest_of(mut files: Vec<(String, Vec<u8>)>) -> String {
+    files.par_sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let lines = (files.par_iter())
+        .map(|(path, bytes)| format!("{path}\0{}\n", fnv1a_hex(bytes)))
+        .collect::<String>();
+    fnv1a_hex(lines.as_bytes())
+}
+
+fn relative_text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The digest of the files in a folder; none where one is a link.
+fn digest_of_folder(folder: &Path, passed: Option<&Path>) -> Result<Option<String>> {
+    let passed = passed.map(path_key);
+    let mut files = Vec::new();
+    for entry in (folder.is_dir().then(|| WalkDir::new(folder)).into_iter()).flatten() {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            return Ok(None);
+        }
+        if entry.file_type().is_file() && passed.as_ref() != Some(&path_key(entry.path())) {
+            files.push(entry.into_path());
+        }
+    }
+    let read = files.into_par_iter().map(|file| {
+        let bytes =
+            fs::read(&file).with_context(|| format!("Failed to read {}", file.display()))?;
+        Ok((relative_text(file.strip_prefix(folder)?), bytes))
+    });
+    Ok(Some(digest_of(read.collect::<Result<_>>()?)))
+}
+
+fn realm_state(
+    realm: &WallyRealm,
+    storage: &LinkTargetStorage,
+    (scripts, instances): (Option<String>, Option<String>),
+) -> Result<RealmState> {
+    let packages = digest_of_folder(&realm.packages_dir, None)?;
+    let (Some(packages), Some(scripts), Some(instances)) = (packages, scripts, instances) else {
+        return Ok(RealmState::new());
+    };
+    // Another version may read more of a package.
+    let reader = format!(
+        "{} {}",
+        env!("CARGO_PKG_VERSION"),
+        serde_json::to_string(&storage.naming)?
+    );
+    Ok(RealmState::from([
+        ("reader".to_string(), fnv1a_hex(reader.as_bytes())),
+        ("packages".to_string(), packages),
+        ("scripts".to_string(), scripts),
+        ("instances".to_string(), instances),
+    ]))
+}
+
+/// The state that importing `packages` leads to.
+fn state_after(
+    realm: &WallyRealm,
+    storage: &LinkTargetStorage,
+    packages: &RealmPackages,
+) -> Result<RealmState> {
+    let scripts = packages.scripts.iter().map(|(path, bytes)| {
+        let below = path.strip_prefix(&storage.target_path)?;
+        Ok((relative_text(below), bytes.clone()))
+    });
+    let scripts = digest_of(scripts.collect::<Result<_>>()?);
+    let instances = package_document_fingerprint(&packages.instances)?;
+    realm_state(realm, storage, (Some(scripts), Some(instances)))
+}
+
+fn state_now(
+    document: &SettingsBytecode,
+    realm: &WallyRealm,
+    storage: &LinkTargetStorage,
+) -> Result<RealmState> {
+    let target = wally_realm_target(realm);
+    let (service, segments, ordinals) = link_target_document_selector_parts(
+        &target.service,
+        &link_target_segments(&target),
+        &link_target_ordinals(&target),
+        storage,
+        document,
+    )?;
+    let instances = package_target_fingerprint(document, &service, &segments, &ordinals)?;
+    let scripts = digest_of_folder(&storage.target_path, storage.settings_file.as_deref())?;
+    realm_state(realm, storage, (scripts, instances))
+}
+
 fn resolve_wally_realm_storages(
     project_root: &Path,
     src_root: &Path,
@@ -709,6 +802,28 @@ fn resolve_wally_realm_storages(
     Ok(storages)
 }
 
+/// Which realms hold what their packages make, all of them or by their keys in
+/// the lock, and the states of those that the lock did not know by it.
+#[derive(Default)]
+struct RealmFreshness {
+    all: bool,
+    realms: HashMap<String, bool>,
+    learned: HashMap<String, RealmState>,
+}
+
+impl RealmFreshness {
+    /// Has the lock know what it did not, where no import writes it.
+    fn keep_learned(self, mut lock: LinkLock, project_root: &Path) -> Result<()> {
+        if self.learned.is_empty() {
+            return Ok(());
+        }
+        for (key, state) in self.learned {
+            lock.entries.entry(key).or_default().files = state;
+        }
+        atomic_write_file(&link_lock_path(project_root), &serialize_link_lock(&lock)?)
+    }
+}
+
 fn initial_wally_realm_freshness(
     project_root: &Path,
     force: bool,
@@ -717,11 +832,11 @@ fn initial_wally_realm_freshness(
     documents: &HashMap<PathBuf, SettingsBytecode>,
     lock: &LinkLock,
     input_hash: &str,
-) -> Result<(bool, HashMap<String, bool>)> {
+) -> Result<RealmFreshness> {
+    let mut freshness = RealmFreshness::default();
     if force {
-        return Ok((false, HashMap::new()));
+        return Ok(freshness);
     }
-    let mut freshness = HashMap::new();
     for realm in realms {
         let Some(storage) = storages.get(&realm.key()) else {
             continue;
@@ -730,30 +845,41 @@ fn initial_wally_realm_freshness(
         let settings_file = match (realm.is_installed(), storage.settings_file.as_ref()) {
             (true, Some(settings_file)) => settings_file,
             _ if realm.required || lock.entries.contains_key(&lock_key) => {
-                freshness.insert(lock_key, false);
-                return Ok((false, freshness));
+                freshness.realms.insert(lock_key, false);
+                return Ok(freshness);
             }
             _ => continue,
         };
-        let previous_hash = lock
-            .entries
-            .get(&lock_key)
-            .and_then(|entry| entry.resolved_ref.as_deref());
-        let fresh = previous_hash == Some(input_hash)
-            && wally_realm_is_fresh(
-                documents
-                    .get(settings_file)
-                    .context("Wally settings store was not loaded")?,
-                realm,
-                storage,
-                &read_packages(project_root, realm, storage)?,
-            )?;
-        freshness.insert(lock_key, fresh);
+        let document = documents
+            .get(settings_file)
+            .context("Wally settings store was not loaded")?;
+        let previous = lock.entries.get(&lock_key);
+        let previous = previous.filter(|entry| entry.resolved_ref.as_deref() == Some(input_hash));
+        let fresh = match previous {
+            None => false,
+            Some(entry) => {
+                let state = state_now(document, realm, storage)?;
+                let is_known = !state.is_empty() && entry.files == state;
+                let fresh = is_known
+                    || wally_realm_is_fresh(
+                        document,
+                        realm,
+                        storage,
+                        &read_packages(project_root, realm, storage)?,
+                    )?;
+                if fresh && !is_known && !state.is_empty() {
+                    freshness.learned.insert(lock_key.clone(), state);
+                }
+                fresh
+            }
+        };
+        freshness.realms.insert(lock_key, fresh);
         if !fresh {
-            return Ok((false, freshness));
+            return Ok(freshness);
         }
     }
-    Ok((true, freshness))
+    freshness.all = true;
+    Ok(freshness)
 }
 
 fn mapped_realm_lock_key(realm: &WallyRealm) -> String {
@@ -1142,7 +1268,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
     refuse_to_lose_own_instances(emptied, &realms, &realm_storages, &documents, &naming)?;
 
     let initial_lock_hash = wally_inputs_hash(&project_root, &manifest)?;
-    let (all_realms_fresh, initial_realm_fresh) = initial_wally_realm_freshness(
+    let initially = initial_wally_realm_freshness(
         &project_root,
         args.force,
         &realms,
@@ -1164,7 +1290,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         before: mapped.iter().flat_map(on_disk).collect(),
         now: BTreeSet::new(),
     };
-    let all_fresh = all_realms_fresh
+    let all_fresh = initially.all
         && mapped
             .iter()
             .all(|realm| mapped_is_fresh(realm, &initial_lock_hash));
@@ -1316,7 +1442,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         let may_be_fresh = !args.force && previous_hash.as_deref() == Some(lock_hash.as_str());
         let was_fresh = may_be_fresh
             && initial_lock_hash == lock_hash
-            && initial_realm_fresh.get(&lock_key) == Some(&true);
+            && initially.realms.get(&lock_key) == Some(&true);
         let read = match was_fresh {
             true => None,
             false => {
@@ -1340,6 +1466,7 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
             continue;
         };
 
+        let state = state_after(realm, storage, &read)?;
         let external_references = referenced_settings_ids_outside(&documents, settings_file);
         let document = documents
             .get_mut(settings_file)
@@ -1366,7 +1493,8 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
         }
         transaction_writes.extend(outcome.writes);
         transaction_removals.extend(outcome.removals);
-        record_wally_realm(&mut lock, realm, lock_key, &lock_hash);
+        record_wally_realm(&mut lock, realm, lock_key.clone(), &lock_hash);
+        lock.entries.entry(lock_key).or_default().files = state;
         realm_results.push(json!({
             "realm": realm.realm,
             "service": outcome.service,
@@ -1392,6 +1520,8 @@ pub(crate) fn sync_wally_packages_result(mut args: SyncWallyPackagesArgs) -> Res
             &mut transaction_writes,
             &mut transaction_removals,
         )?;
+    } else {
+        initially.keep_learned(lock, &project_root)?;
     }
     drop(guards);
 
@@ -1465,13 +1595,22 @@ mod tests {
         let is_fresh = |document: &SettingsBytecode, realm: &WallyRealm| {
             wally_realm_is_fresh(document, realm, &storage, &packages(realm)).unwrap()
         };
+        let state = state_after(&realm, &storage, &packages(&realm)).unwrap();
+        let is_known = |document: &SettingsBytecode| {
+            !state.is_empty() && state_now(document, &realm, &storage).unwrap() == state
+        };
         apply_file_mutations(&outcome.writes, &outcome.removals).unwrap();
         document = decode_settings_bytecode(&encode_settings_bytecode(&document).unwrap()).unwrap();
-        assert!(is_fresh(&document, &realm));
+        assert!(is_fresh(&document, &realm) && is_known(&document));
         let mirror = service_dir.join("Packages/Lib.luau");
         fs::write(&mirror, "return 2").unwrap();
-        assert!(!is_fresh(&document, &realm));
+        assert!(!is_fresh(&document, &realm) && !is_known(&document));
         fs::write(&mirror, linked).unwrap();
+        let data = realm.packages_dir.join("Data.json");
+        fs::write(&data, "{}").unwrap();
+        assert!(!is_known(&document));
+        fs::remove_file(&data).unwrap();
+        assert!(is_known(&document));
         document
             .instances
             .iter_mut()
@@ -1479,7 +1618,7 @@ mod tests {
             .unwrap()
             .attributes
             .insert("Authored".into(), json!(false));
-        assert!(!is_fresh(&document, &realm));
+        assert!(!is_fresh(&document, &realm) && !is_known(&document));
         let install = install_packages("no-such-wally", &root);
         assert!(install.unwrap_err().is::<WallyMissing>());
 

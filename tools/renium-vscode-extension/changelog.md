@@ -24,21 +24,6 @@
 - **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 - **Update Wally packages.** `rbx wally --update` takes the newest versions that `wally.toml` allows, and `rbx wally --update sleitnick/signal` those of one package. Wally's own `wally update` does not work in its current version.
 - **`rbx wally` names the packages.** The answer lists what was added, removed and updated (`evaera/promise 3.2.1 -> 4.0.0`), where it only gave counts before.
-
-### Bug fixes
-
-- **Whole Wally packages.** `rbx wally` took only the scripts of a package. JSON and text modules, models, sounds, interfaces and the properties beside them were left out without a word, and a package that needs them failed in the game. Everything now arrives as Rojo builds it. Run `rbx wally` once to add what is missing.
-- **One Wally package no longer stops all others.** Packages whose project file names a model, a license or tags, ended the import with an error.
-- **Attributes in the way Satchel gives them.** A `meta.json` or `model.json` that sets `Attributes` among its `properties`, as some Wally packages do, ended every build and push with an error. It is now read as in Rojo.
-- **`RunContext` from a `meta.json`.** A Script whose metadata file makes it run on clients or as a plugin was built and pushed as a Legacy one in Rojo projects and in Wally packages. It keeps its context now.
-- **Copied `.model.json` files.** Two files that give the same `id`, as a copy of one does, ended every build and push with an error. Both are now taken, as in Rojo.
-- **Several `rbx wally` at once.** Wally fails while another install uses its package index. Renium now waits for it.
-- **React in roblox-ts projects.** With npm and yarn, `rbx build` left out `ReactLua`, on which `@rbxts/react` stands, because its project file names a model.
-- **`rbx init --with roblox-ts` and `--with wally` make projects that work.** The first could not be compiled, and the `wally.toml` of the second lacked the registry that Wally asks for.
-- **Wally packages in VS Code.** `Sync Wally Packages` always put the packages into `ReplicatedStorage.Packages`, also where the project maps its `Packages` folder elsewhere or `rbx wally` had put them under another name. It now goes by the project and the last sync, unless you set a target in the settings.
-- **Errors of the TypeScript compiler are shown.** A failed compile always said "Install roblox-ts or add it to PATH". It now shows what the compiler said.
-- **Models with a linked Roblox package in them.** `rbx mip` and the import in VS Code refused such a model. It now comes in whole, without the link, and the answer says so.
-- **Another folder for the packages.** `rbx wally --target-name NAME` left the packages of the last run in the game as a second copy. They are now moved. Renium also tells when `[place]` in `wally.toml` names a folder where the packages are not.
 - **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
 - **Quicker edits in Rojo projects.** With Live Sync or `rbx serve`, changes to values in `default.project.json`, `.model.json` and `.meta.json` files reach Studio sooner, as do new scripts and edits that alternate between scripts.
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
@@ -53,6 +38,18 @@
 
 ### Bug fixes
 
+- **Whole Wally packages.** `rbx wally` took only the scripts of a package. JSON and text modules, models, sounds, interfaces and the properties beside them were left out without a word, and a package that needs them failed in the game. Everything now arrives as Rojo builds it. Run `rbx wally` once to add what is missing.
+- **One Wally package no longer stops all others.** Packages whose project file names a model, a license or tags, ended the import with an error.
+- **Attributes in the way Satchel gives them.** A `meta.json` or `model.json` that sets `Attributes` among its `properties`, as some Wally packages do, ended every build and push with an error. It is now read as in Rojo.
+- **`RunContext` in Wally packages.** A script of a package whose `meta.json` has it run on clients, on the server or as a plugin came in as a Legacy one. It keeps its context now. In Rojo projects, a pull also leaves such a script in the folder of its own that it has.
+- **Copied `.model.json` files.** Two files that give the same `id`, as a copy of one does, ended every build and push with an error. Both are now taken, as in Rojo.
+- **Several `rbx wally` at once.** Wally fails while another install uses its package index. Renium now waits for it.
+- **React in roblox-ts projects.** With npm and yarn, `rbx build` left out `ReactLua`, on which `@rbxts/react` stands, because its project file names a model.
+- **`rbx init --with roblox-ts` and `--with wally` make projects that work.** The first could not be compiled, and the `wally.toml` of the second lacked the registry that Wally asks for.
+- **Wally packages in VS Code.** `Sync Wally Packages` always put the packages into `ReplicatedStorage.Packages`, also where the project maps its `Packages` folder elsewhere or `rbx wally` had put them under another name. It now goes by the project and the last sync, unless you set a target in the settings.
+- **Errors of the TypeScript compiler are shown.** A failed compile always said "Install roblox-ts or add it to PATH". It now shows what the compiler said.
+- **Models with a linked Roblox package in them.** `rbx mip` and the import in VS Code refused such a model. It now comes in whole, without the link, and the answer says so.
+- **Another folder for the packages.** `rbx wally --target-name NAME` left the packages of the last run in the game as a second copy. They are now moved. Renium also tells when `[place]` in `wally.toml` names a folder where the packages are not.
 - **A new script with its `.meta.json`.** In Rojo projects, saving both at once, as a branch switch does, stopped Live Sync and `rbx serve` with `Could not identify the previous instance`. Now both arrive together. The same goes for a data file or model that is new in a folder with other files.
 - **Changed folder mappings in Rojo projects.** Renaming, moving or removing a folder's entry in `default.project.json` could turn Live Sync off, with a message that Studio still has the old folder. Studio now follows the change, unless something there was edited since the last sync.
 - **What holds up `rbx serve`.** When something in the project keeps it from syncing, such as two files for one instance, `rbx serve` says so and names your files. It used to say `Waiting for Studio` and name copies in Renium's own folder.
@@ -64,9 +61,10 @@
 - **Pull and push in VS Code say at once that no Studio is open.** They used to wait for one for up to 20 seconds, also when none was running. When a command of the menu fails, its reason comes as a normal message instead of VS Code's error window.
 - **Curves in the Properties view.** The editor for a `NumberSequence` set every value above 1 to 1 when it was touched, drew it outside the graph, and removed the envelopes. Attributes with a `NumberSequence`, a `ColorSequence` or an enum showed an empty text field that replaced the value with text. Sequences now open in the editor, and all values are kept.
 - **Attributes in the Properties view.** A new or renamed attribute no longer takes the place of another one with the same name, and the button that saves it can be reached in a low view.
-- **An open script on a Mac follows Studio.** When Live Sync or a pull replaced all files of a folder, for example the only script of a service, VS Code went on showing the old text of a script that was open.
+- **An open script follows Studio.** When Live Sync or a pull replaced all files of a folder, for example the only script of a service, VS Code went on showing the old text of a script that was open.
+- **"Open scripts externally" with other scripts open in Studio.** Opening one script also sent the others to your editor, one after another, and the last of them came to the front. Now only the script you open goes there.
 - **Undo in the Properties view** failed with `missing field value` for a property that had its default before. A value that Renium refuses no longer stays in the field either, and `BrickColor` shows the color of the part where it always said 194.
-- **Linked instances in the Explorer** carry their mark again, and Break Link, Save New Package Version and Relink are in their menu. They were missing for most links.
+- **Linked instances in the Explorer** now carry their mark, and Break Link, Save New Package Version and Relink are in their menu. None of these showed before.
 - **Duplicating right after a rename** in the Explorer of a big project could fail with `The selected instance no longer belongs to the active Renium project`.
 - **An open store in VS Code keeps its place.** When the file changed, the store viewer closed its folders, cleared the search, and took the Properties view away from the instance selected in the Explorer.
 - **A linked script that is renamed or moved stays linked.** After `rbx rn`, `rbx mv` or a move of the file, `rbx lk` took the copy for deleted and turned its link off, and the script went on without the changes of its source. The link now follows it, as it always did for `.renium` packages.
@@ -109,6 +107,7 @@
 - **Kept checks.** `rbx do NAME` no longer counts what Renium adds behind an answer, such as how long a Luau call held Studio or a `[sound]` line, as part of the game's answer, so a check no longer changes because another sound happened to play. What is wrong with a sound still stands under the check's result. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 - **Opening the same place several times at once.** When a few `rbx so` or `rbx ro` for one place ran at the same moment, each started a Studio of its own. Now the first one starts it and the others use that Studio.
 - **`look` and `click` on a phone.** In a test on a phone or tablet, `rbx inp -p 1 look TARGET` and a click on something beside or behind the player left the view where it was: Roblox's camera for touch screens turned it back at once, and the click was refused with `is not on screen`. The view now turns there and stays, as on a computer. When a look ends somewhere else, the refusal of the click after it says where.
+- **Saved places after a test with copied saves.** The first test with `--saves copy` in a Studio window made its place count as `unsaved` and added a step to undo, though nothing had changed. It no longer does.
 - **A test that somebody stops.** Other commands that ran in it said that it `ended by itself` while `rbx play -x` was still at work. They now name that command.
 - **Tests beside other Studios.** When a test in another Studio ended, Renium took this one's for ended too: `rbx dev set` refused with `Renium did not start this Play session`, `rbx status` said `stopped` and `rbx play -r` forgot the device. They now go on with the running test.
 - **Windows that never finish opening.** When the test server or a player's window stands still while it opens, `rbx play` and `rbx test` close the test after 20 seconds and start it once more by themselves. Before, the command ended after about 95 seconds with `Timed out waiting`.
@@ -120,6 +119,7 @@
 - **First sync of a project with a deleted script file.** `rbx lon` and `rbx status` refused to start with "Failed to read external source" when a project that was never synced with this place, such as a clone, a copy or a fresh `rbx pi`, still listed a script whose file was gone. They take such a script as deleted now, as `rbx ps` and `rbx build` do.
 - **First setup on a Mac.** Where macOS keeps `rbx setup` from changing Roblox Studio, it now names the App Management permission that is missing, and no failed rollback of a Studio that was never changed.
 - **Names that a disk takes for the same one.** A pull that stops because two scripts would be one file says so and what to do.
+- **Background processes of deleted projects.** An agent with a background process of its own (`--daemon NAME` or `RENIUM_DAEMON_NAME`) left it running for good after its project or worktree was deleted, with about 74 MB each. It now ends by itself within two minutes once its projects are gone and no Studio is connected to it.
 - **Several agents in Git worktrees of one project.** `rbx vci`, and the first command in a new clone or worktree, set up Git for the project's stores. When several did that at the same moment, most failed with "could not lock config file". Each now waits for its turn.
 - **A crash of Studio is told at once by `rbx play -x`.** It used to wait 40 s for the test to end.
 - **Rebasing a branch from before the stores were text.** With an older Git, such as the 2.34 of Ubuntu 22.04, `git rebase main` stopped at its first commit and named local changes that were none. It now goes through. A clone gets this with its next `rbx` command.

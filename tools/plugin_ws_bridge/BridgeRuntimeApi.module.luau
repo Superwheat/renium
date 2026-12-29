@@ -212,7 +212,8 @@ local function setRunnerSource(runner, code)
 end
 
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
--- What Renium's own changes stays out of it, as its pushes do. Studio also
+-- What Renium's own changes stays out of it, as its pushes do, and its own
+-- reads make no step: the first to ask for a service adds it. Studio also
 -- records changes of its own, as after its first save or picture of a place.
 -- They go into a step before the chunk, named after the one below it, unless
 -- the chunk undoes: Studio then takes them back with that step. Studio drops a
@@ -744,7 +745,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local collect = runner:FindFirstChild("__ReniumCollect")
 		local report: any = {}
 		if collect ~= nil then
-			local collected, answer = pcall(collect.Invoke, collect)
+			local collected, answer = pcall(collect.Invoke, collect, detach == nil)
 			report = if collected then answer else {}
 		end
 		if report.error and string.find(report.error, "Requested module", 1, true) then
@@ -6291,7 +6292,7 @@ updateMouse()
 			chunk = function()
 				return BridgeRun.withoutUndo(ownEdit)
 			end
-		else
+		elseif params.ownRead ~= true then
 			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"), runtimeContext.undoStep(), code)
 		end
 		local endLongRun = BridgeParallel.beginLongRun(timeoutSeconds)

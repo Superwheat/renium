@@ -204,6 +204,8 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let mut update_check = Instant::now();
     let mut update_install = Instant::now();
     let mut renewal = renewal::Renewal::new();
+    let mut left_check = Instant::now();
+    let records = daemon_discovery_write_paths(&name);
     while bridge.alive.load(Ordering::Relaxed) {
         if is_default_daemon() && studio_control_check.elapsed() >= Duration::from_secs(2) {
             let _ = crate::studio::audio::global::resume();
@@ -232,7 +234,13 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         automation::runtime::stop_unserved(&automation_state, &bridge);
         memory::release_when_idle();
         if renewal.done(&bridge, &automation_state, &record) {
-            renewal::end();
+            renewal::end_for_another();
+        }
+        if left_check.elapsed() >= renewal::LEFT_AFTER {
+            if renewal::is_left(&bridge, &automation_state, &records, &record) {
+                renewal::end();
+            }
+            left_check = Instant::now();
         }
         thread::sleep(Duration::from_millis(250));
     }

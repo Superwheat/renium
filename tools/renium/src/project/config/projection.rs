@@ -2591,19 +2591,31 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
         }
         document.instances[first].settings_id = settings_id;
     }
-    let source_paths = build_editor_source_paths_by_index(&document, service, &service_dir);
-    let mut writes = Vec::with_capacity(outcome.source_by_settings_id.len() + 1);
     let rows = document.instances.iter().enumerate().skip(first);
     let rows = rows.map(|(index, instance)| (instance.settings_id.as_str(), index));
     let rows = rows.collect::<HashMap<_, _>>();
+    let mut scripts = Vec::with_capacity(outcome.source_by_settings_id.len());
     for (settings_id, bytes) in outcome.source_by_settings_id {
         let index = (rows.get(&*settings_id).copied())
             .with_context(|| format!("Imported script id {settings_id} disappeared"))?;
-        let source_path = source_paths
-            .get(index)
-            .and_then(Option::as_ref)
-            .with_context(|| format!("Imported script {settings_id} has no source path"))?;
-        writes.push((source_path.clone(), bytes));
+        scripts.push((index, bytes));
+    }
+    let of_scripts = scripts.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+    let is_file = |path: &Path| lent::stands(path);
+    let source_paths = crate::editor::paths::source_paths_among(
+        &document,
+        service,
+        &service_dir,
+        &of_scripts,
+        &is_file,
+    );
+    let mut writes = Vec::with_capacity(scripts.len() + 1);
+    for ((index, bytes), source_path) in scripts.into_iter().zip(source_paths) {
+        let source_path = source_path.with_context(|| {
+            let id = &document.instances[index].settings_id;
+            format!("Imported script {id} has no source path")
+        })?;
+        writes.push((source_path, bytes));
     }
     write_file_transaction(&writes)?;
     keep_stage_document(settings_path, document)
