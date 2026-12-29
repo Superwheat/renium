@@ -933,6 +933,7 @@ pub(crate) fn discard_replaced_programs() {
     .flatten()
     {
         swap::discard_left_behind(folder);
+        swap::discard_left_behind(&folder.join(AGENT_GUIDES_DIRECTORY));
     }
 }
 
@@ -1573,12 +1574,15 @@ fn apply_update(manifest: SignedUpdateManifest, args: &UpdateApplyArgs) -> Resul
             return Err(error);
         }
     }
+    let held = swap.held().iter().map(|guide| still_old(guide));
+    let held = held.collect::<Vec<_>>();
     drop(swap);
     if owned_by_extension {
         reopen_studios(&plan.studio_reopen_targets);
     } else {
         told = finish_update(&plan);
     }
+    told.notices.extend(held);
     if !told.failed.is_empty()
         && (extension_root.is_some() || plan.components == [UpdateComponent::Extension])
     {
@@ -1966,11 +1970,12 @@ fn prepare_swap(plan: &UpdatePlan) -> Result<swap::Swap> {
     let mut swap = swap::Swap::default();
     if let Some(core) = plan.core_stage.as_deref() {
         if let Some(root) = managed_core_root(&plan.target) {
-            let next = swap.add(core, &root)?;
             #[cfg(windows)]
-            add_windows_commands(&mut swap, &next)?;
-            #[cfg(not(windows))]
-            let _ = next;
+            finish_windows_core(core)?;
+            swap.add(core, &root)?;
+            drop_old_guides(&mut swap, core, &root);
+            #[cfg(windows)]
+            add_windows_commands(&mut swap, core, &root)?;
         } else {
             add_shared_core_files(&mut swap, &plan.target, core)?;
         }
@@ -2001,23 +2006,52 @@ fn add_shared_core_files(swap: &mut swap::Swap, target: &Path, core: &Path) -> R
             swap.add(&source, &root.join(name))?;
         }
     }
+    drop_old_guides(swap, core, root);
     Ok(())
 }
 
-/// Git Bash resolves `rbx` to rbx.exe by itself; the POSIX launcher only
-/// doubled the cost of every call, so neither folder of commands keeps one.
-#[cfg(windows)]
-fn add_windows_commands(swap: &mut swap::Swap, core: &Path) -> Result<()> {
-    let program = core.join(PROGRAM);
-    let link = |command: &Path| {
-        fs::hard_link(&program, command).or_else(|_| fs::copy(&program, command).map(|_| ()))
-    };
-    let launcher = core.join("rbx");
-    if is_renium_launcher(&launcher) {
-        fs::remove_file(launcher)?;
+fn drop_old_guides(swap: &mut swap::Swap, core: &Path, root: &Path) {
+    let guides = core.join(AGENT_GUIDES_DIRECTORY);
+    if guides.is_dir() {
+        swap.drop_others(&guides, &root.join(AGENT_GUIDES_DIRECTORY));
     }
-    link(&core.join("rbx.exe"))?;
-    swap.add_with(&windows_commands()?.join("rbx.exe"), link)?;
+}
+
+#[cfg(windows)]
+fn finish_windows_core(core: &Path) -> Result<()> {
+    let _ = fs::remove_file(core.join("rbx"));
+    let (program, command) = (core.join(PROGRAM), core.join("rbx.exe"));
+    fs::hard_link(&program, &command).or_else(|_| fs::copy(&program, &command).map(|_| ()))?;
+    Ok(())
+}
+
+/// The folder of commands gets what people and agents use there. Git Bash
+/// resolves `rbx` to rbx.exe by itself; the POSIX launcher only doubled the cost
+/// of every call, so neither folder keeps one.
+#[cfg(windows)]
+fn add_windows_commands(swap: &mut swap::Swap, core: &Path, root: &Path) -> Result<()> {
+    let commands = windows_commands()?;
+    for name in [
+        "rbx.cmd",
+        AGENT_INSTRUCTIONS_FILE,
+        AGENT_GUIDES_DIRECTORY,
+        "rbx.exe",
+    ] {
+        if core.join(name).exists() {
+            swap.add(&core.join(name), &commands.join(name))?;
+        }
+    }
+    drop_old_guides(swap, core, &commands);
+    for stale in ["rbx-run.ps1", "renium.exe"].map(|name| commands.join(name)) {
+        if stale.is_file() {
+            swap.drop_file(stale);
+        }
+    }
+    for launcher in [root, &commands].map(|folder| folder.join("rbx")) {
+        if is_renium_launcher(&launcher) {
+            swap.drop_file(launcher);
+        }
+    }
     Ok(())
 }
 
@@ -2027,33 +2061,6 @@ fn windows_commands() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".renium").join("bin"))
 }
 
-/// The files beside the command that people and agents read.
-#[cfg(windows)]
-fn install_windows_command_files(core: &Path) -> Result<()> {
-    let commands = windows_commands()?;
-    for stale in ["rbx-run.ps1", "renium.exe", "rbx"].map(|name| commands.join(name)) {
-        if stale.is_file() && (!stale.ends_with("rbx") || is_renium_launcher(&stale)) {
-            fs::remove_file(stale)?;
-        }
-    }
-    for name in ["rbx.cmd", AGENT_INSTRUCTIONS_FILE] {
-        if core.join(name).is_file() {
-            fs::copy(core.join(name), commands.join(name))?;
-        }
-    }
-    let (guides, destination) = (
-        core.join(AGENT_GUIDES_DIRECTORY),
-        commands.join(AGENT_GUIDES_DIRECTORY),
-    );
-    if guides.is_dir() {
-        if destination.is_dir() {
-            fs::remove_dir_all(&destination)?;
-        }
-        swap::copy_directory(&guides, &destination)?;
-    }
-    Ok(())
-}
-
 /// The part of an update during which no daemon runs. What it replaced is back
 /// in its place when it fails.
 fn install(plan: &UpdatePlan, swap: &mut swap::Swap, lock: &LifecycleLock) -> Result<()> {
@@ -2061,19 +2068,10 @@ fn install(plan: &UpdatePlan, swap: &mut swap::Swap, lock: &LifecycleLock) -> Re
     crate::project::workflows::stop_all_daemons_for_update()?;
     let installed = (|| -> Result<()> {
         #[cfg(windows)]
-        let core = plan
-            .core_stage
-            .as_ref()
-            .and_then(|_| managed_core_root(&plan.target));
-        #[cfg(windows)]
-        if let Some(core) = &core {
-            stop_audio_and_fps_workers_under(core);
+        if let Some(core) = managed_core_root(&plan.target).filter(|_| plan.core_stage.is_some()) {
+            stop_audio_and_fps_workers_under(&core);
         }
         swap.put()?;
-        #[cfg(windows)]
-        if let Some(core) = &core {
-            install_windows_command_files(core)?;
-        }
         #[cfg(target_os = "macos")]
         set_up_updated_studio(plan, lock)?;
         #[cfg(not(target_os = "macos"))]
@@ -2132,6 +2130,13 @@ fn set_up_updated_studio(plan: &UpdatePlan, lock: &LifecycleLock) -> Result<()> 
     }
     serializer::keep_helper_of_update();
     Ok(())
+}
+
+fn still_old(guide: &Path) -> String {
+    format!(
+        "another program holds {}, so it is still the one of the version before; `rbx upd apply` replaces it once that has ended",
+        guide.display()
+    )
 }
 
 /// What needs no lock: other commands go on meanwhile.
@@ -2269,12 +2274,12 @@ pub fn run_update_helper(args: UpdateHelperArgs) -> Result<()> {
         install(&plan, &mut swap, &lock)?;
         reservation.phase = HELPER_INSTALLED.to_string();
         let _ = write_update_helper_reservation(&reservation);
-        Ok(())
+        Ok(swap.held().iter().map(|guide| still_old(guide)).collect())
     });
-    let (error, notices) = match installed {
-        Ok(()) => {
+    let (error, notices): (_, Vec<String>) = match installed {
+        Ok(held) => {
             let told = finish_update(&plan);
-            (None, [told.failed, told.notices].concat())
+            (None, [told.failed, told.notices, held].concat())
         }
         Err(error) => {
             reopen_studios(&plan.studio_reopen_targets);

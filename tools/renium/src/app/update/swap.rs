@@ -1,8 +1,11 @@
 //! Puts a new version in place of the old one. All of it is written beside
-//! what it replaces first, so the install itself is a few renames, and what was
-//! there lies aside until everything has worked. Windows renames a program that
-//! runs but does not remove it, so what is left then goes at a later start.
+//! what it replaces first, and every file then takes the place of the old one in
+//! one step: whenever an update is cut off, a whole program lies there. What was
+//! there lies aside until everything has worked. Folders stay, as a terminal may
+//! stand in one. Windows does not remove a program that runs, so what is left
+//! then goes at a later start.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,8 +25,12 @@ const MAPPED: &str = ".renium-mapped_";
 pub(super) struct Swap {
     /// What is written and where it goes.
     written: Vec<(PathBuf, PathBuf)>,
+    /// What the new version has no more.
+    dropped: Vec<PathBuf>,
     /// What was replaced and where the old one lies, None where none was.
     replaced: Vec<(PathBuf, Option<PathBuf>)>,
+    /// Guides that another program kept from being replaced.
+    held: Vec<PathBuf>,
 }
 
 impl Swap {
@@ -31,46 +38,78 @@ impl Swap {
         self.written.is_empty()
     }
 
-    /// Takes the file or folder `source` for `target` and returns where it
-    /// waits.
-    pub(super) fn add(&mut self, source: &Path, target: &Path) -> Result<PathBuf> {
-        self.add_with(target, |next| {
-            if move_path(source, next).is_ok() {
-                Ok(())
-            } else if source.is_dir() {
-                copy_directory(source, next)
-            } else {
-                fs::copy(source, next).map(|_| ())
-            }
-        })
+    pub(super) fn held(&self) -> &[PathBuf] {
+        &self.held
     }
 
-    pub(super) fn add_with(
-        &mut self,
-        target: &Path,
-        write: impl FnOnce(&Path) -> io::Result<()>,
-    ) -> Result<PathBuf> {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create {}", parent.display()))?;
+    /// Takes the file `source`, or every file of that folder, for `target`.
+    pub(super) fn add(&mut self, source: &Path, target: &Path) -> Result<()> {
+        if source.is_dir() {
+            for entry in fs::read_dir(source)? {
+                let name = entry?.file_name();
+                self.add(&source.join(&name), &target.join(&name))?;
+            }
+            return Ok(());
         }
+        let parent = target.parent().context("An update needs a folder")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
         let next = beside(target, NEXT);
         self.written.push((next.clone(), target.to_path_buf()));
-        write(&next).with_context(|| format!("Failed to write {}", next.display()))?;
-        Ok(next)
+        let written = if is_program(source) && fs::hard_link(source, &next).is_ok() {
+            Ok(())
+        } else {
+            fs::copy(source, &next).and_then(|_| {
+                if is_guide(source) {
+                    return Ok(());
+                }
+                fs::File::options().write(true).open(&next)?.sync_all()
+            })
+        };
+        written.with_context(|| format!("Failed to write {}", next.display()))
     }
 
-    pub(super) fn put(&mut self) -> Result<()> {
-        while let Some((next, target)) = self.written.first() {
-            let aside = target.exists().then(|| beside(target, PREVIOUS));
-            if let Some(aside) = &aside {
-                move_path(target, aside)
-                    .with_context(|| format!("Failed to move {} aside", target.display()))?;
+    /// Removes the file `target` with the update.
+    #[cfg(windows)]
+    pub(super) fn drop_file(&mut self, target: PathBuf) {
+        self.dropped.push(target);
+    }
+
+    /// Removes the files of the folder `target` that `source` does not have.
+    pub(super) fn drop_others(&mut self, source: &Path, target: &Path) {
+        for entry in fs::read_dir(target).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let ours = name.to_str().is_some_and(is_of_update);
+            if entry.path().is_file() && !ours && !source.join(&name).exists() {
+                self.dropped.push(entry.path());
             }
-            self.replaced.push((target.clone(), aside));
-            move_path(next, target)
-                .with_context(|| format!("Failed to install {}", target.display()))?;
+        }
+    }
+
+    /// The programs come last: until then the old one still applies the update
+    /// again after one that was cut off.
+    pub(super) fn put(&mut self) -> Result<()> {
+        self.written.sort_by_key(|(_, target)| is_program(target));
+        while let Some((next, target)) = self.written.first() {
+            let (next, target) = (next.clone(), target.clone());
+            match replace(&next, &target) {
+                Ok(aside) => self.replaced.push((target, aside)),
+                Err(_) if is_guide(&target) => {
+                    discard(&next);
+                    self.held.push(target);
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Failed to install {}", target.display()));
+                }
+            }
             self.written.remove(0);
+        }
+        for target in std::mem::take(&mut self.dropped) {
+            let aside = beside(&target, PREVIOUS);
+            if fs::rename(&target, &aside).is_ok() {
+                self.replaced.push((target, Some(aside)));
+            }
         }
         Ok(())
     }
@@ -79,23 +118,23 @@ impl Swap {
     pub(super) fn go_back(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         for (target, aside) in std::mem::take(&mut self.replaced).into_iter().rev() {
-            let spare = beside(&target, NEXT);
-            let restored = if target.exists() {
-                move_path(&target, &spare)
-            } else {
-                Ok(())
+            let restored = match &aside {
+                Some(aside) => replace(aside, &target),
+                None => {
+                    let spare = beside(&target, NEXT);
+                    move_path(&target, &spare).map(|()| Some(spare))
+                }
             };
-            let restored = restored.and_then(|()| match &aside {
-                Some(aside) => move_path(aside, &target),
-                None => Ok(()),
-            });
-            if let Err(error) = restored {
-                let lies = aside.map_or(String::new(), |aside| {
-                    format!(", the old one lies at {}", aside.display())
-                });
-                errors.push(format!("{}: {error}{lies}", target.display()));
+            match restored {
+                Ok(Some(new)) => self.written.push((new, target)),
+                Ok(None) => {}
+                Err(error) => {
+                    let lies = aside.map_or(String::new(), |aside| {
+                        format!(", the old one lies at {}", aside.display())
+                    });
+                    errors.push(format!("{}: {error}{lies}", target.display()));
+                }
             }
-            self.written.push((spare, target));
         }
         if !errors.is_empty() {
             bail!("Not everything could be put back: {}", errors.join("; "));
@@ -112,6 +151,15 @@ impl Drop for Swap {
     }
 }
 
+fn is_program(path: &Path) -> bool {
+    let name = path.file_name().and_then(OsStr::to_str);
+    name.is_some_and(|name| ["renium", "renium.exe", "rbx.exe"].contains(&name))
+}
+
+fn is_guide(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("md"))
+}
+
 fn beside(target: &Path, prefix: &str) -> PathBuf {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
@@ -119,33 +167,67 @@ fn beside(target: &Path, prefix: &str) -> PathBuf {
     target.with_file_name(format!("{prefix}{pid}-{now}-{number}"))
 }
 
-/// Moves programs once Windows no longer denies it: a virus scanner holds a new
-/// one while it asks its server, Defender for up to 10 s, and Studio the plugin
-/// while it reads it.
+/// Puts the file `new` at `target` in one step and returns where the one that
+/// lay there is now. Windows replaces a program that runs only while the old
+/// one has another name, too.
+fn replace(new: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
+    if !target.exists() {
+        return move_path(new, target).map(|()| None);
+    }
+    let aside = beside(target, PREVIOUS);
+    let kept = fs::hard_link(target, &aside).is_ok()
+        || (!cfg!(windows) && fs::copy(target, &aside).is_ok());
+    let tries = if is_guide(target) { 40 } else { 300 };
+    let replaced = while_held(tries, || {
+        let replaced = if kept {
+            fs::rename(new, target)
+        } else {
+            Err(io::Error::other("the old file could not be kept"))
+        };
+        match replaced {
+            Ok(()) => Ok(aside.clone()),
+            Err(_) if cfg!(windows) => replace_in_two_steps(new, target),
+            Err(error) => Err(error),
+        }
+    });
+    if replaced.as_ref().ok() != Some(&aside) {
+        discard(&aside);
+    }
+    replaced.map(Some)
+}
+
+/// For a disk without second names. `new` moves once before, so that nothing is
+/// missing at `target` while another program still holds it.
+fn replace_in_two_steps(new: &Path, target: &Path) -> io::Result<PathBuf> {
+    let free = beside(target, NEXT);
+    fs::rename(new, &free)?;
+    move_path(&free, new)?;
+    let aside = beside(target, PREVIOUS);
+    fs::rename(target, &aside)?;
+    if let Err(error) = fs::rename(new, target) {
+        move_path(&aside, target)?;
+        return Err(error);
+    }
+    Ok(aside)
+}
+
 fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+    while_held(300, || fs::rename(from, to))
+}
+
+/// Tries again while Windows denies it: a virus scanner holds a new program
+/// while it asks its server, Defender for up to 10 s, and Studio the plugin
+/// while it reads it.
+fn while_held<T>(tries: u32, mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     const SHARING_VIOLATION: i32 = 32;
-    retry_while_denied(300, || {
-        fs::rename(from, to).map_err(|error| match error.raw_os_error() {
+    retry_while_denied(tries, || {
+        act().map_err(|error| match error.raw_os_error() {
             Some(SHARING_VIOLATION) if cfg!(windows) => {
                 io::Error::new(io::ErrorKind::PermissionDenied, error)
             }
             _ => error,
         })
     })
-}
-
-pub(super) fn copy_directory(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let destination = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_directory(&entry.path(), &destination)?;
-        } else {
-            fs::copy(entry.path(), destination)?;
-        }
-    }
-    Ok(())
 }
 
 /// Removes what of `path` can be removed.
@@ -171,10 +253,7 @@ pub(super) fn discard_left_behind(folder: &Path) {
 }
 
 fn is_left_behind(name: &str) -> bool {
-    let of_update = [NEXT, PREVIOUS]
-        .iter()
-        .find_map(|prefix| name.strip_prefix(prefix));
-    match of_update {
+    match written_by(name) {
         Some(rest) => rest
             .split('-')
             .next()
@@ -184,10 +263,19 @@ fn is_left_behind(name: &str) -> bool {
     }
 }
 
+fn is_of_update(name: &str) -> bool {
+    written_by(name).is_some()
+}
+
+fn written_by(name: &str) -> Option<&str> {
+    let prefixes = [NEXT, PREVIOUS];
+    prefixes.iter().find_map(|prefix| name.strip_prefix(prefix))
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -227,6 +315,7 @@ mod tests {
         let mut swap = Swap::default();
         swap.add(&root.join("stage/core"), &root.join("bin"))
             .unwrap();
+        swap.drop_others(&root.join("stage/core/guides"), &root.join("bin/guides"));
         swap.add(&root.join("stage/Renium.rbxm"), &root.join("Renium.rbxm"))
             .unwrap();
         fs::remove_dir_all(root.join("stage")).unwrap();
@@ -249,7 +338,9 @@ mod tests {
     fn an_update_that_fails_puts_everything_back() {
         let root = folder("swap-back");
         let mut swap = swap(&root);
-        fs::remove_file(&swap.written[1].0).unwrap();
+        let program = root.join("bin/renium");
+        let waits = swap.written.iter().find(|(_, target)| *target == program);
+        fs::remove_file(&waits.unwrap().0).unwrap();
         assert!(swap.put().is_err());
         swap.go_back().unwrap();
         drop(swap);
@@ -264,19 +355,55 @@ mod tests {
     }
 
     #[test]
-    fn a_new_program_waits_for_one_that_reads_it() {
+    fn a_program_is_there_all_the_time_while_another_one_holds_the_new() {
         let root = folder("swap-held");
         let mut swap = swap(&root);
-        let held = fs::File::open(swap.written[0].0.join("renium")).unwrap();
-        let reader = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(200));
-            drop(held);
-        });
-        let put = swap.put();
-        reader.join().unwrap();
-        put.unwrap();
+        let program = root.join("bin/renium");
+        let waits = swap.written.iter().find(|(_, target)| *target == program);
+        let held = hold(&waits.unwrap().0);
+        let put = thread::spawn(move || swap.put().map(|()| swap));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(300) {
+            assert!(program.exists());
+        }
+        drop(held);
+        drop(put.join().unwrap().unwrap());
+        assert_eq!(fs::read_to_string(program).unwrap(), "new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_guide_that_another_program_holds_stays_and_the_rest_is_new() {
+        let root = folder("swap-guide");
+        fs::write(root.join("stage/core/guides/sync.md"), "new").unwrap();
+        let mut swap = swap(&root);
+        let guide = root.join("bin/guides/sync.md");
+        let held = hold(&guide);
+        swap.put().unwrap();
+        let stays = cfg!(windows);
+        assert_eq!(swap.held().contains(&guide), stays);
+        drop((held, swap));
+        let text = if stays { "old" } else { "new" };
+        assert_eq!(fs::read_to_string(&guide).unwrap(), text);
         assert_eq!(fs::read_to_string(root.join("bin/renium")).unwrap(), "new");
-        drop(swap);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Reads `path` as a program does that lets nobody move it meanwhile.
+    fn hold(path: &Path) -> fs::File {
+        let mut options = fs::File::options();
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+        options.read(true).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_disk_without_second_names_gets_the_new_program_too() {
+        let root = folder("swap-steps");
+        let (new, program) = (root.join("stage/core/renium"), root.join("bin/renium"));
+        let aside = replace_in_two_steps(&new, &program).unwrap();
+        assert_eq!(fs::read_to_string(program).unwrap(), "new");
+        assert_eq!(fs::read_to_string(aside).unwrap(), "old");
         fs::remove_dir_all(root).unwrap();
     }
 
