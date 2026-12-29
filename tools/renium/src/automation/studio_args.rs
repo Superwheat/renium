@@ -305,6 +305,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         frames_ms: None,
         run: None,
         levels: Vec::new(),
+        visit: Vec::new(),
         around: optional_number(object, "around")?,
         view: object
             .get("view")

@@ -672,6 +672,9 @@ function BridgePluginRuntime.start(context)
 		inTheWay = Config.looks.inTheWay,
 		effects = effects,
 		ground = whenNeeded("BridgeWalk").ground,
+		visit = whenNeeded("BridgeVisit", { all = RuntimeApi.worldInstances }),
+		sight = whenNeeded("BridgeVisit").sight,
+		inside = whenNeeded("BridgeVisit").inside,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		enlarge = function(undo, size, level)
@@ -5115,6 +5118,7 @@ function BridgePluginRuntime.start(context)
 	local walker = whenNeeded("BridgeWalk", {
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
+		all = RuntimeApi.worldInstances,
 		pathOf = RuntimeApi.pathOf,
 	})
 	RuntimeApi.walk = walker.walkCharacter
