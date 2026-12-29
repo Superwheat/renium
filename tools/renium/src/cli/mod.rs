@@ -976,7 +976,7 @@ pub(super) enum Commands {
     #[command(
         name = "net",
         alias = "network",
-        about = "Give a player or every later test lag, loss and a slow line, and tell what a player received"
+        about = "Give one client or every later test lag, loss and a slow line, and tell what it received"
     )]
     NetworkSimulation(crate::studio::automation::network::NetworkArgs),
     #[command(
