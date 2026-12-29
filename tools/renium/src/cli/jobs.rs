@@ -260,7 +260,7 @@ pub(crate) fn kind_of_work(text: &str) -> Option<&'static str> {
 }
 
 /// Words that say nothing about the job.
-const PLAIN: &str = "something off a an the all my of in into to from for on at with and or how do does can i \
+const PLAIN: &str = "something a an the all my of in into to from for on at with and or how do does can i \
     is as it by that this what which where who why when one take make get show go use studio place game \
     file files code script scripts source instance instances part parts object objects change \
     changes changing image images";
