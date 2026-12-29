@@ -62,7 +62,7 @@ pub(crate) use parts::{
     note_some_services, only_gives_values, project_part, remembered_files, services_given_values,
     syncs_parts, without_values, write_project_parts,
 };
-pub(crate) use reach::{distrust, ensure_reachable, note_since};
+pub(crate) use reach::{distrust, ensure_reachable, is_of_git, may_change, note_since};
 pub(crate) use write_back::{
     Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,
 };

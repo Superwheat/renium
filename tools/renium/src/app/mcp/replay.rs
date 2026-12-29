@@ -18,7 +18,7 @@ use super::{
 };
 use crate::cli::queue::{self, StepKind, step_kind};
 use crate::cli::{Commands, DoArgs};
-use crate::project::config::{distrust, ensure_reachable};
+use crate::project::config::{distrust, may_change};
 use crate::project::experience::resolve_experience_place;
 use crate::project::version_control::ensure_renium_local_state_ignored;
 use crate::project::workflows::project_scripts;
@@ -287,10 +287,8 @@ fn reaches_out(args: &[String], root: &Path) -> Option<String> {
             "It sets which programs Renium runs or which projects it trusts. {why}"
         ));
     }
-    let file = queue::named_files(args).into_iter().find(|file| {
-        file.iter().any(|part| part.eq_ignore_ascii_case(".git"))
-            || ensure_reachable(root, &root.join(file), "").is_err()
-    })?;
+    let mut files = queue::named_files(args).into_iter();
+    let file = files.find(|file| !may_change(root, file))?;
     Some(format!("It names {}. {why}", file.display()))
 }
 
