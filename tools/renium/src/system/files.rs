@@ -619,18 +619,47 @@ pub(crate) fn write_bytes_if_changed(path: &Path, content: &[u8]) -> Result<()> 
 }
 
 pub(crate) fn write_bytes_if_changed_in_existing_dir(path: &Path, content: &[u8]) -> Result<()> {
-    let (contents_match, was_readonly) = file_contents_match(path, content)?;
-    if contents_match {
-        return Ok(());
+    let prepared = PreparedFile::of(path, content)?;
+    prepared.map_or(Ok(()), PreparedFile::publish)
+}
+
+/// A file that is written, but not in its place yet. It goes again where it
+/// never gets there.
+pub(crate) struct PreparedFile {
+    temp_path: PathBuf,
+    path: PathBuf,
+    was_readonly: bool,
+}
+
+impl PreparedFile {
+    /// None where `path`, in a folder that exists, holds the `content` already.
+    pub(crate) fn of(path: &Path, content: &[u8]) -> Result<Option<Self>> {
+        let (contents_match, was_readonly) = file_contents_match(path, content)?;
+        if contents_match {
+            return Ok(None);
+        }
+        let prepared = Self {
+            temp_path: temp_path_for(path),
+            path: path.to_path_buf(),
+            was_readonly,
+        };
+        fs::write(&prepared.temp_path, content)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+        Ok(Some(prepared))
     }
 
-    let temp_path = temp_path_for(path);
-    if let Err(error) = fs::write(&temp_path, content) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error).with_context(|| format!("Failed to write {}", path.display()));
+    pub(crate) fn publish(mut self) -> Result<()> {
+        let temp_path = std::mem::take(&mut self.temp_path);
+        publish_temp_with_permissions(&temp_path, &self.path, self.was_readonly)
     }
+}
 
-    publish_temp_with_permissions(&temp_path, path, was_readonly)
+impl Drop for PreparedFile {
+    fn drop(&mut self) {
+        if !self.temp_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
 }
 
 /// The local state of the project `folder` is in, which Git leaves out, and
@@ -764,7 +793,24 @@ pub(crate) fn replace_file(from: &Path, path: &Path, was_readonly: bool) -> Resu
     if was_readonly {
         let _ = set_path_readonly(path, true);
     }
-    Ok(renamed?)
+    renamed.map_err(|error| held_open(error, path))
+}
+
+/// The `error` of replacing or removing the file at `path`, with the programs
+/// that keep it open.
+fn held_open(error: io::Error, path: &Path) -> anyhow::Error {
+    #[cfg(windows)]
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        let holders = super::holders::holders(path).join(", ");
+        if !holders.is_empty() {
+            return anyhow::Error::from(error).context(format!(
+                "{holders} keeps the file open; close it there, then run this again"
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    error.into()
 }
 
 /// Windows refuses to replace a file another process holds open for a

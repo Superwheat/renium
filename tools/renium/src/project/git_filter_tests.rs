@@ -451,3 +451,29 @@ fn a_comparison_copies_the_stores_nobody_changed_and_turns_the_others() {
     assert_eq!(copied("a.luau"), b"return 1");
     assert!(!copy.join("instances/New.renium").exists());
 }
+
+#[test]
+fn git_waits_for_another_one_that_writes_the_same_file() {
+    let (root, git) = repository_at("git-turns");
+    let hold = |lock: &str| {
+        let lock = root.join(".git").join(lock);
+        fs::write(&lock, "").unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            fs::remove_file(lock).unwrap();
+        })
+    };
+    let other = hold("config.lock");
+    configure("git", &root).unwrap();
+    other.join().unwrap();
+    assert_ne!(git(&["config", "filter.renium.process"]), "");
+
+    fs::write(root.join("a.txt"), "a").unwrap();
+    let id = git(&["hash-object", "-w", "a.txt"]);
+    let index = Index::of("git", &root).unwrap();
+    let other = hold("index.lock");
+    index.set(&[["100644", &id, "a.txt"]]).unwrap();
+    other.join().unwrap();
+    assert_eq!(git(&["ls-files"]), "a.txt");
+    fs::remove_dir_all(root).unwrap();
+}

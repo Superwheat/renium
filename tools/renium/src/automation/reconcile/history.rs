@@ -22,6 +22,12 @@ use crate::system::project_access;
 
 #[path = "older_history.rs"]
 mod older;
+#[path = "unfinished.rs"]
+mod unfinished;
+use unfinished::as_undo;
+pub(crate) use unfinished::{
+    Swaps, Unfinished, as_one_edit, begin_swaps, begin_writes, end_writes, take_back_unfinished,
+};
 
 const VERSION: u8 = 2;
 const FOLDER: &str = ".renium/editor-history/sync";
@@ -1966,34 +1972,40 @@ fn apply_undo(
             || !links.is_empty());
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let mut paths = folders.changed_paths(&writes, &removals);
-    folders.apply(&writes, &removals)?;
-    for folder in storage::source_folders(root) {
-        crate::bytecode::edit::prune_removed_source_dirs(&folder, &removals);
-    }
-    for (link, target) in &links {
-        let link = root.join(link);
-        let folder = link.parent().unwrap_or(root);
-        fs::create_dir_all(folder)?;
-        super::replacement::create_symlink(target, &link, folder.join(target).is_dir())?;
-        paths.push(link);
-    }
     let mut replaced = None;
-    if !paths.is_empty()
-        && let Some(directory) = context::running_entry(root)
-    {
-        let mut entry = SyncHistory::open(directory)?;
-        let links = links.into_iter();
-        let links = links.map(|(link, to)| (link, [None, Some((Held::Link(to), Vec::new()))]));
-        entry.note(links.collect())?;
-        entry.record.undid = undone.to_vec();
-        entry.save()?;
-        replaced = Some(entry.id()?);
-    }
-    for id in undone {
-        mark_undone(entries, id, true).context(
-            "Files were restored, but the history could not note it. Check `rbx rev --list`",
-        )?;
-    }
+    let note = || -> Result<()> {
+        for folder in storage::source_folders(root) {
+            crate::bytecode::edit::prune_removed_source_dirs(&folder, &removals);
+        }
+        for (link, target) in &links {
+            let link = root.join(link);
+            let folder = link.parent().unwrap_or(root);
+            fs::create_dir_all(folder)?;
+            super::replacement::create_symlink(target, &link, folder.join(target).is_dir())?;
+            paths.push(link);
+        }
+        if !paths.is_empty()
+            && let Some(directory) = context::running_entry(root)
+        {
+            let mut entry = SyncHistory::open(directory)?;
+            let links = links.into_iter();
+            let links = links.map(|(link, to)| (link, [None, Some((Held::Link(to), Vec::new()))]));
+            entry.note(links.collect())?;
+            entry.record.undid = undone.to_vec();
+            entry.save()?;
+            replaced = Some(entry.id()?);
+        }
+        for id in undone {
+            mark_undone(entries, id, true)?;
+        }
+        Ok(())
+    };
+    as_undo(undone, || {
+        folders.apply(&writes, &removals)?;
+        note().context(
+            "The undo is done and the files are restored, but the history could not note it. The next command does that; do not undo it again",
+        )
+    })?;
     if mapped {
         generate_project_sourcemap_at(root, &absolutize_under(root, source))?;
     }

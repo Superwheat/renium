@@ -1607,7 +1607,9 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
         &report,
     ]
     .map(OsStr::new);
-    spawn_shared_daemon(&executable, &arguments).context("Could not start the Renium daemon")?;
+    let started = spawn_shared_daemon(&executable, &arguments)
+        .context("Could not start the Renium daemon")?;
+    let mut ended = false;
     let mut deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
     let mut failure = format!("no answer within 15 s on control port {control_port}");
     // Another daemon may have the block or serve this name by now, and the
@@ -1627,6 +1629,12 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
             }
             // The one another command starts at this moment can still come.
             deadline = Instant::now() + Duration::from_secs(1);
+            ended = true;
+        } else if !ended && !is_process_alive(started) {
+            // What it reported as it ended is still to be read.
+            failure = "it ended before it could answer. Run the command again; `rbx report` collects its log if that does not help".to_string();
+            deadline = Instant::now() + Duration::from_secs(1);
+            ended = true;
         }
         thread::sleep(Duration::from_millis(25));
     }

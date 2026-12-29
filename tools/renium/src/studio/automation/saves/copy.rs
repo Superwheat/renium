@@ -7,15 +7,19 @@ use md5::{Digest, Md5};
 use regex::Regex;
 use serde_json::{Value, json};
 
+use super::READ_WAIT;
 use super::http::{Answer, Request};
 use super::memory::MemoryStores;
 use crate::app::timing::current_millis;
 use crate::cli::Seed;
 use crate::system::LockRecover;
 
+/// The longest wait of a save for the real value that it replaces.
+const REPLACED_WAIT: Duration = Duration::from_secs(5);
+
 pub(super) trait Real {
-    fn object(&self, key: &ObjectKey) -> Result<Object>;
-    fn number(&self, key: &NumberKey) -> Result<Value>;
+    fn object(&self, key: &ObjectKey, wait: Duration) -> Result<Object>;
+    fn number(&self, key: &NumberKey, wait: Duration) -> Result<Value>;
     fn get(&self, url: &str) -> Result<Value>;
 }
 
@@ -58,6 +62,7 @@ pub(super) struct NumberKey {
     pub(super) key: String,
 }
 
+#[derive(Default)]
 struct Number {
     value: Option<Value>,
     usn: Option<String>,
@@ -209,6 +214,9 @@ impl Stores {
             key: format!("global/{}", seed.key),
         };
         state.objects.insert(key, object);
+        let global = "global".to_string();
+        let used = (seed.store.clone(), global, seed.key.clone(), false);
+        state.used.insert(used);
     }
 
     fn key_of_user(&self, key: &str) -> String {
@@ -372,10 +380,11 @@ impl Stores {
         })
     }
 
-    fn touch_object(&self, key: &ObjectKey, real: Option<&dyn Real>) -> Result<()> {
+    fn touch_object(&self, key: &ObjectKey, real: Option<&dyn Real>, wait: Duration) -> Result<()> {
         let _one = self.loading.lock_recover();
         if !self.state.lock_recover().objects.contains_key(key) {
-            let object = real.map_or_else(|| Ok(Object::default()), |real| real.object(key))?;
+            let read = |real: &dyn Real| real.object(key, wait);
+            let object = real.map_or_else(|| Ok(Object::default()), read)?;
             self.state
                 .lock_recover()
                 .objects
@@ -387,7 +396,9 @@ impl Stores {
     fn set(&self, key: &ObjectKey, request: &Request, real: Option<&dyn Real>) -> Result<Reply> {
         serde_json::from_slice::<serde::de::IgnoredAny>(&request.body)
             .context("the value is not JSON")?;
-        self.touch_object(key, real)?;
+        // Where Studio does not tell in time what the save replaces, the game
+        // knows it best: it is saved all the same.
+        let known = self.touch_object(key, real, REPLACED_WAIT).is_ok();
         let mut state = self.state.lock_recover();
         let version = state.next_version(Some(request.body.clone()), request);
         let object = state.objects.entry(key.clone()).or_default();
@@ -395,8 +406,9 @@ impl Stores {
         let expected = request
             .header("if-match")
             .map(|tag| tag.trim_start_matches("W/").trim_matches('"'));
-        let conflict = expected.is_some_and(|tag| current.is_none_or(|current| current.id != tag))
-            || request.header("if-none-match").is_some() && current.is_some();
+        let conflict = known
+            && (expected.is_some_and(|tag| current.is_none_or(|current| current.id != tag))
+                || request.header("if-none-match").is_some() && current.is_some());
         if conflict {
             return Ok(Reply::Answer(current.map_or_else(
                 || Answer {
@@ -427,7 +439,7 @@ impl Stores {
         request: &Request,
         real: Option<&dyn Real>,
     ) -> Result<Reply> {
-        self.touch_object(key, real)?;
+        self.touch_object(key, real, READ_WAIT)?;
         let mut state = self.state.lock_recover();
         let current = state.objects[key]
             .current()
@@ -453,7 +465,7 @@ impl Stores {
         request: &Request,
         real: Option<&dyn Real>,
     ) -> Result<Reply> {
-        self.touch_object(key, real)?;
+        self.touch_object(key, real, READ_WAIT)?;
         let mut state = self.state.lock_recover();
         let removed = state.next_version(None, request);
         let object = state.objects.entry(key.clone()).or_default();
@@ -616,10 +628,14 @@ impl Stores {
         if !matches!((method, action), ("POST", [] | ["increment"] | ["remove"])) {
             return Ok(Reply::Refused);
         }
-        self.touch_number(&key, real)?;
+        if action.is_empty() {
+            let _ = self.touch_number(&key, real, REPLACED_WAIT);
+        } else {
+            self.touch_number(&key, real, READ_WAIT)?;
+        }
         let mut state = self.state.lock_recover();
         let usn = format!("renium-{}", state.next_id());
-        let number = state.numbers.get_mut(&key).context("the key is gone")?;
+        let number = state.numbers.entry(key).or_default();
         let answer = match action {
             ["remove"] => {
                 let answer = number.answer(200);
@@ -655,10 +671,10 @@ impl Stores {
         Ok(Reply::Answer(Answer::json(200, &answer)))
     }
 
-    fn touch_number(&self, key: &NumberKey, real: Option<&dyn Real>) -> Result<()> {
+    fn touch_number(&self, key: &NumberKey, real: Option<&dyn Real>, wait: Duration) -> Result<()> {
         let _one = self.loading.lock_recover();
         if !self.state.lock_recover().numbers.contains_key(key) {
-            let value = number(real.map_or(Ok(Value::Null), |real| real.number(key))?)?;
+            let value = number(real.map_or(Ok(Value::Null), |real| real.number(key, wait))?)?;
             self.state
                 .lock_recover()
                 .numbers
@@ -1019,12 +1035,12 @@ mod tests {
     }
 
     impl Real for Live {
-        fn object(&self, key: &ObjectKey) -> Result<Object> {
+        fn object(&self, key: &ObjectKey, _: Duration) -> Result<Object> {
             ensure!(!self.broken, "Studio is busy");
             Ok(self.objects.get(&key.key).cloned().unwrap_or_default())
         }
 
-        fn number(&self, key: &NumberKey) -> Result<Value> {
+        fn number(&self, key: &NumberKey, _: Duration) -> Result<Value> {
             ensure!(!self.broken, "Studio is busy");
             Ok(json!(self.numbers.get(&key.key)))
         }
@@ -1213,6 +1229,8 @@ mod tests {
             (store.to_string(), global, "7".to_string(), ordered)
         };
         assert_eq!(stores.used(), [key("Coins", false), key("Top", true)]);
+        stores.seed("5", &crate::cli::seed_argument("Pets/7=1").unwrap());
+        assert_eq!(stores.used()[1], key("Pets", false));
         let players = ["7".to_string(), "71".to_string()];
         assert_eq!(stores.unread(&players), ["71"]);
         stores.play_as(None);
@@ -1460,6 +1478,38 @@ mod tests {
         ] {
             let reply = send(&Stores::default(), Some(&live), ("GET", target), &[], "");
             assert_eq!(reply.unwrap().unwrap().0, 400);
+        }
+    }
+
+    #[test]
+    fn a_save_is_kept_where_studio_does_not_tell_what_it_replaces() {
+        let mut live = live();
+        live.broken = true;
+        let real: Option<&dyn Real> = Some(&live);
+        let target = format!("{OBJECT}{COINS}");
+        for given in [
+            None,
+            Some(("if-match", "real-2")),
+            Some(("if-none-match", "*")),
+        ] {
+            let stores = Stores::default();
+            let save = |given: &[_], text| send(&stores, real, ("POST", &target), given, text);
+            let given = given.into_iter().collect::<Vec<_>>();
+            assert_eq!(save(&given, "50").unwrap().unwrap().0, 200, "{given:?}");
+            assert_eq!(body(&stores, real, "GET", &target, ""), 50);
+            // From then on the copy knows what the game changes.
+            let late = save(&[("if-match", "real-2")], "60").unwrap().unwrap();
+            assert_eq!((late.0, late.2.as_str()), (412, "50"));
+        }
+        let stores = Stores::default();
+        let score = format!("{SORTED}{TOP}7");
+        body(&stores, real, "POST", &format!("{score}&usn=real"), "60");
+        assert_eq!(body(&stores, real, "GET", &score, ""), 60);
+        for change in [
+            format!("{OBJECT}/increment{COINS}&incrementBy=1"),
+            format!("{SORTED}/increment{TOP}8&by=1"),
+        ] {
+            assert!(send(&stores, real, ("POST", &change), &[], "").is_err());
         }
     }
 

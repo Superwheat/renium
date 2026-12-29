@@ -6,7 +6,7 @@
 
 - The user runs `rbx oc key add NAME` in a terminal, which reads the key from a hidden prompt; through MCP it goes below the command, as `oc key add NAME <<'EOF'`. Never put a key into arguments, project files or the chat.
 - `rbx oc key` shows what the key may do. `--key NAME` takes another stored one, `rbx oc key list` names them, `rbx oc key use NAME` changes the default. `ROBLOX_API_KEY`, `--key-env ENV` and `--oauth-env ENV` take it from the environment.
-- `badge list`, `badge get` and `place list` need no key, nor does any other public address: `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`. `--anonymous` sends no key.
+- `badge list`, `badge get` and `place list` need no key, nor does any other public address: `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`. Only `apis.roblox.com` gets the key, and nothing with `--anonymous`.
 
 ## Calls
 
@@ -20,7 +20,8 @@ rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 - The project gives universe and place. `--universe ID` and `--place-id ID` name others and go before the category.
 - `--field a.b=value` sets JSON fields, `-q NAME=VALUE` query parameters, `--form` and `--file` form fields. USER is an ID or a username.
 - Lists take `-l N`, `--pages N`, `--all`, `--filter EXPRESSION` and `--cursor TOKEN`; `"more": true` means there is more.
-- `--wait` waits for an operation that runs on. `rbx oc request METHOD PATH` calls an endpoint without a command of its own, with a large body from stdin.
+- Over Roblox's rate limit (30 analytics queries a minute) a call waits as long as Roblox says, up to a minute at a time, and goes on by itself. Do not add pauses or repeat it.
+- `--wait` waits for an operation that runs on. `rbx oc request METHOD PATH` calls an endpoint without a command of its own, with a large body from stdin; `rbx oc batch --json FILE` sends several in one go, and its `--help` shows the file.
 
 ## Find and download a game
 
@@ -35,7 +36,7 @@ rbx oc fetch --version 940 -o old.rbxl
 - `fetch` takes the newest published version. `-r DIR` over a project stops and lists changed files, as `rbx pi` does.
 - A private experience that the key was not made for needs `--universe ID` or `--place-id ID`.
 - Compare an old version with `rbx cmp old.rbxl` ([data-inspect](data-inspect.md)). Place files lying around on the disk are not versions of the project unless the user says so.
-- If a download fails, check which key and identity the answer names.
+- If Roblox refuses a download, check which key and identity the answer names.
 
 ## Data stores
 
@@ -50,5 +51,5 @@ rbx oc data get Counters 'day{00..15}' total --select profile.score --sum e,l --
 
 - One `get` reads up to 4096 keys, ranges included. `--select` returns only these fields, `--sum` adds up numbers below each named field (`'*'` for the whole value), `--group-by` groups keys such as `a|b|c` by their parts, and `--raw` keeps the entries beside the totals. Check `missing`, `errors` and `notInAnyEntry` in the answer.
 - The scope is `global` unless `--scope` names another. IDs in filters start with the scope.
-- `rbx oc data revisions STORE KEY` lists earlier values of an entry.
+- What did a player have before? `rbx oc data revisions STORE KEY` lists the versions of an entry, `rbx oc data get STORE KEY@REVISION` reads one of them, and `KEY@latest:2026-12-01T06:00:00Z` the one of that moment. `upsert` with that value brings it back. Do it only when the user asks for it and while the player is offline: a server they are in saves over it.
 - `rbx oc ordered list Wins -l 20` reads ordered stores, `rbx oc memory queue-add Matchmaking '{"userId":42}' --field ttl=60s` memory stores.

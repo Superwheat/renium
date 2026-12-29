@@ -61,7 +61,9 @@ pub struct UpdateArgs {
 
 #[derive(Subcommand)]
 pub enum UpdateCommand {
+    /// Tell whether a newer release is out.
     Check(UpdateCheckArgs),
+    /// Install the newest release, once no Play is running.
     Apply(UpdateApplyArgs),
     /// Show, or turn `on` or `off`, the installing of new releases while Renium is idle.
     Auto(UpdateAutoArgs),
@@ -79,10 +81,13 @@ pub enum UpdateAutoState {
     Off,
 }
 
+const MANIFEST_HELP: &str = "The signed file that describes the release, by address or path";
+
 #[derive(Args)]
 pub struct UpdateCheckArgs {
-    #[arg(long, default_value = DEFAULT_UPDATE_MANIFEST)]
+    #[arg(long, default_value = DEFAULT_UPDATE_MANIFEST, help = MANIFEST_HELP)]
     pub manifest: String,
+    /// Print the answer as JSON.
     #[arg(long)]
     pub json: bool,
     /// Record the latest release's version for later notices and print nothing.
@@ -92,18 +97,24 @@ pub struct UpdateCheckArgs {
 
 #[derive(Args)]
 pub struct UpdateApplyArgs {
-    #[arg(long, default_value = DEFAULT_UPDATE_MANIFEST)]
+    #[arg(long, default_value = DEFAULT_UPDATE_MANIFEST, help = MANIFEST_HELP)]
     pub manifest: String,
+    /// What to install: cli, plugin, extension or all; without it, what is installed here.
     #[arg(long, value_delimiter = ',')]
     pub component: Vec<String>,
+    /// Only say what would be installed.
     #[arg(long)]
     pub dry_run: bool,
+    /// Install the release even where it is older than this one.
     #[arg(long)]
     pub force: bool,
+    /// Folder of the editor extension to update, with --editor-cli.
     #[arg(long, requires = "editor_cli")]
     pub extension_root: Option<PathBuf>,
+    /// Command of the editor that has this extension.
     #[arg(long, requires = "extension_root")]
     pub editor_cli: Option<PathBuf>,
+    /// What to do with a Studio that has a place file open, when the plugin is updated; `ask` stops there.
     #[arg(long, value_enum, default_value = "ask")]
     pub local_places: LocalPlaceUpdateBehavior,
     /// Give up when a Studio is connected or another Renium process runs.
@@ -225,7 +236,7 @@ impl UpdateComponent {
             "cli" => Ok(Self::Cli),
             "plugin" => Ok(Self::Plugin),
             "extension" => Ok(Self::Extension),
-            _ => bail!("Unknown update component '{value}'"),
+            _ => bail!("Unknown update component '{value}': cli, plugin, extension or all"),
         }
     }
 

@@ -666,6 +666,11 @@ impl PendingChanges<'_> {
         Ok(answer)
     }
 
+    /// Takes them from `state`, Studio's of every synced service.
+    pub(crate) fn told(&mut self, state: Value) {
+        self.state.get_or_insert(state);
+    }
+
     fn seen(&mut self, bridge: &BridgeServer) -> Result<()> {
         if self.state.is_none() {
             let pending = json!({ "services": self.services, "start": false });
@@ -2192,6 +2197,10 @@ fn reuse_or_launch(
     own: bool,
     kind: Kind,
 ) -> Result<Value> {
+    // A place file has its turn in `launch_studio`.
+    let _turn = (target.file.is_none())
+        .then(|| workflows::place_turn(&target))
+        .transpose()?;
     let connected = connected_edit_studios(bridge);
     let opened = automation::opened_studio(Path::new(&context.root))
         .filter(|(place, _)| crate::studio::headless::same_place(place, &target))
@@ -7984,6 +7993,7 @@ mod tests {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
                     net: None,
+                    first: true,
                 };
                 crate::studio::automation::start_fixture_launch(
                     &self.bridge,

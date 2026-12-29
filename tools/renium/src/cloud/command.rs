@@ -219,9 +219,12 @@ enum OpenCloudCommand {
     Server(super::servers::ServerArgs),
     #[command(about = "Call any Roblox Open Cloud endpoint")]
     Request(Box<OpenCloudRequestArgs>),
-    #[command(about = "Run a batch from JSON on stdin or disk")]
+    #[command(
+        about = "Send several requests at once, given as JSON",
+        after_help = BATCH_HELP
+    )]
     Batch(OpenCloudBatchArgs),
-    #[command(about = "Upload images through Open Cloud")]
+    #[command(about = "Upload images under an API key; `rbx iu` takes sounds and models too")]
     ImageUpload(ImageUploadArgs),
 }
 
@@ -296,19 +299,19 @@ enum KeyAction {
         about = "Store a key read from stdin (hidden prompt on a terminal); the first key becomes the default"
     )]
     Add {
-        #[arg(value_name = "NAME")]
+        #[arg(value_name = "NAME", help = "Name to store it under")]
         name: String,
     },
     #[command(about = "List stored keys without their secrets")]
     List,
     #[command(about = "Remove a stored key")]
     Remove {
-        #[arg(value_name = "NAME")]
+        #[arg(value_name = "NAME", help = "Key to remove")]
         name: String,
     },
     #[command(about = "Make a stored key the default")]
     Use {
-        #[arg(value_name = "NAME")]
+        #[arg(value_name = "NAME", help = "Key to use from now on")]
         name: String,
     },
 }
@@ -369,60 +372,109 @@ impl CloudMethod {
     }
 }
 
+const BATCH_HELP: &str = r#"The requests run one after the other, up to the first that fails:
+  {"requests": [
+    {"method": "GET", "path": "/cloud/v2/users/1"},
+    {"method": "PATCH", "path": "/cloud/v2/universes/{universe}", "query": {"updateMask": "displayName"}, "body": {"displayName": "Name"}}
+  ]}
+A request also takes id, which its answer repeats, pathParams, form, files, headers, outputFile and timeoutSeconds."#;
+
 #[derive(Args)]
 struct OpenCloudRequestArgs {
-    #[arg(ignore_case = true)]
+    #[arg(help = "HTTP method", ignore_case = true)]
     method: CloudMethod,
+    #[arg(
+        help = "Path such as /cloud/v2/users/1, or a whole address; {universe} and {place} are those of the project"
+    )]
     path: String,
-    #[arg(long = "param", value_name = "NAME=VALUE")]
+    #[arg(
+        help = "Fill {NAME} in the path",
+        long = "param",
+        value_name = "NAME=VALUE"
+    )]
     path_params: Vec<String>,
-    #[arg(short, long, value_name = "NAME=VALUE")]
+    #[arg(help = "Add a query parameter", short, long, value_name = "NAME=VALUE")]
     query: Vec<String>,
-    #[arg(long, value_name = "NAME=VALUE")]
+    #[arg(
+        help = "Set a JSON body field; dotted names nest, values parse as JSON",
+        long,
+        value_name = "NAME=VALUE"
+    )]
     field: Vec<String>,
-    #[arg(long, value_name = "NAME=VALUE")]
+    #[arg(help = "Set a multipart form field", long, value_name = "NAME=VALUE")]
     form: Vec<String>,
-    #[arg(long = "json-part", value_name = "NAME=JSON")]
+    #[arg(
+        help = "Set a multipart form field that is JSON",
+        long = "json-part",
+        value_name = "NAME=JSON"
+    )]
     json_parts: Vec<String>,
-    #[arg(long = "url-field", value_name = "NAME=VALUE")]
+    #[arg(
+        help = "Set a field of a URL-encoded form",
+        long = "url-field",
+        value_name = "NAME=VALUE"
+    )]
     url_encoded: Vec<String>,
-    #[arg(long, value_name = "NAME=PATH")]
+    #[arg(help = "Attach a multipart file", long, value_name = "NAME=PATH")]
     file: Vec<String>,
-    #[arg(long, value_name = "PATH")]
+    #[arg(help = "Send this file as the body", long, value_name = "PATH")]
     body_file: Option<PathBuf>,
-    #[arg(long, value_name = "MIME")]
+    #[arg(
+        help = "Override the body or multipart file media type",
+        long,
+        value_name = "MIME"
+    )]
     content_type: Option<String>,
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(
+        help = "Write the response to this file",
+        short,
+        long,
+        value_name = "PATH"
+    )]
     output: Option<PathBuf>,
-    #[arg(long, value_name = "NAME=VALUE")]
+    #[arg(help = "Add a request header", long, value_name = "NAME=VALUE")]
     header: Vec<String>,
-    #[arg(short = 'J', long = "json", value_name = "FILE|-")]
+    #[arg(
+        help = "JSON body from this file, or - for stdin",
+        short = 'J',
+        long = "json",
+        value_name = "FILE|-"
+    )]
     json: Option<String>,
-    #[arg(long)]
+    #[arg(help = "Only change the resource when its etag matches", long)]
     if_match: Option<String>,
-    #[arg(long)]
+    #[arg(help = "Only answer when the etag is another one", long)]
     if_none_match: Option<String>,
 }
 
 #[derive(Args)]
 struct OpenCloudBatchArgs {
-    #[arg(short = 'J', long = "json", value_name = "FILE|-")]
+    #[arg(
+        help = "The requests, from this file or - for stdin",
+        short = 'J',
+        long = "json",
+        value_name = "FILE|-"
+    )]
     json: String,
 }
 
 #[derive(Args)]
 struct ImageUploadArgs {
-    #[arg(required = true, num_args = 1..)]
+    #[arg(help = "Picture files", required = true, num_args = 1..)]
     images: Vec<String>,
-    #[arg(long, value_name = "ID")]
+    #[arg(help = "User that owns them", long, value_name = "ID")]
     user: Option<u64>,
-    #[arg(long, value_name = "ID")]
+    #[arg(help = "Group that owns them", long, value_name = "ID")]
     group: Option<u64>,
-    #[arg(long)]
+    #[arg(help = "Name on Roblox (default: the file's)", long)]
     name: Option<String>,
-    #[arg(long, default_value = "")]
+    #[arg(help = "Description on Roblox", long, default_value = "")]
     description: String,
-    #[arg(long, default_value_t = 30.0)]
+    #[arg(
+        help = "Seconds to wait for Roblox to finish the upload",
+        long,
+        default_value_t = 30.0
+    )]
     wait_seconds: f64,
 }
 
@@ -502,6 +554,17 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
     let anonymous = args.anonymous;
     let access = |identity| Access::new(identity, &key_env, oauth_env.as_deref(), anonymous);
     let explained = |error: anyhow::Error, selected: CloudIdentity, fetch: bool| {
+        // No other key or place helps against a server that does not answer.
+        let text = format!("{error:#}");
+        let passing = [
+            "HTTP 429",
+            "HTTP 5",
+            "cannot be reached",
+            "The download from",
+        ];
+        if passing.iter().any(|sign| text.contains(sign)) {
+            return error;
+        }
         // Without a credential the error says itself what is missing.
         let Ok(credential) = super::transport::CloudAuth::from_env(
             anonymous,
@@ -582,7 +645,15 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                 let secret = super::keys::read_secret_from_stdin()?;
                 super::keys::add(&name, &secret)?
             }
-            Some(KeyAction::List) => super::keys::list()?,
+            Some(KeyAction::List) => {
+                let mut stored = super::keys::list()?;
+                if stored["keys"].as_array().is_some_and(Vec::is_empty) {
+                    stored["note"] = json!(format!(
+                        "no key is stored; `rbx oc key add NAME` stores one, and a key in {key_env} is used without that"
+                    ));
+                }
+                stored
+            }
             Some(KeyAction::Remove { name }) => super::keys::remove(&name)?,
             Some(KeyAction::Use { name }) => super::keys::set_default(&name)?,
         },

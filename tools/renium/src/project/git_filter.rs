@@ -21,7 +21,7 @@ use crate::settings::text::{
     data_in_text, is_text_store, says_the_same, store_of_text, text_of_store,
 };
 use crate::system::files::{atomic_write_file, strip_extended_prefix};
-use crate::system::tools::{git_command, run_git_bytes, run_git_checked};
+use crate::system::tools::{after_other_gits, git_command, run_git_bytes, run_git_checked};
 use crate::system::{LockRecover, project_access};
 
 /// A larger store stays the binary one in Git: its text would make each `git
@@ -169,10 +169,12 @@ fn checked_out(bytes: Vec<u8>, path: &str, commit: &str) -> Vec<u8> {
 /// wrong.
 pub(crate) fn feed(command: &mut Command, input: &[u8]) -> Result<()> {
     let command = command.stdin(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().context("Could not run git")?;
-    // Where Git ends early, its own words say why.
-    let _ = child.stdin.take().map(|mut to| to.write_all(input));
-    ended(child.wait_with_output())
+    ended(after_other_gits(|| {
+        let mut child = command.spawn()?;
+        // Where Git ends early, its own words say why.
+        let _ = child.stdin.take().map(|mut to| to.write_all(input));
+        child.wait_with_output()
+    }))
 }
 
 pub(crate) fn ended(output: io::Result<Output>) -> Result<()> {
