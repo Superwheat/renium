@@ -927,6 +927,20 @@ pub(crate) fn selected_editor_source_paths(
     source_paths_among(document, service, service_dir, selected, is_file)
 }
 
+/// `selected_editor_source_paths` where files also stand at the places
+/// `moved` names, whatever is there now.
+pub(crate) fn source_paths_with_moved(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    selected: &[usize],
+    moved: &HashMap<PathBuf, PathBuf>,
+) -> Vec<Option<PathBuf>> {
+    let listed = AskedFiles::of(service_dir);
+    let is_file = |path: &Path| moved.contains_key(path) || listed.has(path);
+    source_paths_among(document, service, service_dir, selected, &is_file)
+}
+
 /// `selected_editor_source_paths` where `is_file` says which files exist.
 fn source_paths_among(
     document: &SettingsBytecode,
