@@ -7,8 +7,9 @@ local properties = {
 
 -- RenderSettings are Studio-wide and persist when the Edit window closes, so
 -- every override is remembered for restore and undone when the plugin unloads.
--- `frames` has what fires before and after the player of a test draws one.
-function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frames)
+-- `frames` has what fires before and after the player of a test draws one, and
+-- `mark` keeps for Edit that a test had a level lent.
+function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frames, mark)
 	local baseline = {}
 	local written = {}
 	local lent = nil
@@ -37,11 +38,15 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return result
 	end
 
-	-- Draws the game at `level` though Studio's own level is automatic. Studio
-	-- copies a level that stays to the one its games save, and nothing makes that
-	-- automatic again, so this one is there only while a frame is drawn. 0 ends it.
+	-- Draws the game at `level` though Studio's own level is automatic, 0. Studio
+	-- copies a level that it finds a moment later to the one its games save and
+	-- goes on with that, so this one is there only while a frame is drawn, and
+	-- every frame after it is drawn at 0.
 	local function lend(service, level)
-		if level ~= 0 and lent then
+		if level ~= 0 then
+			mark.write(true)
+		end
+		if lent then
 			lent.level = level
 		elseif level ~= 0 then
 			local own = { level = level }
@@ -52,12 +57,8 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				service.QualityLevel = levelsByValue[0]
 			end)
 			lent = own
-		else
-			if lent then
-				lent.before:Disconnect()
-				lent.after:Disconnect()
-				lent = nil
-			end
+		end
+		if level == 0 then
 			service.QualityLevel = levelsByValue[0]
 		end
 	end
@@ -167,13 +168,31 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum }
 	end
 
+	-- Whether Studio kept a level that the last test only had lent. Its games save
+	-- that one, and only the end of a simulated device makes it automatic again.
+	function api.isLeft()
+		if not mark.read() then
+			return false
+		end
+		local levels = read(getSettings())
+		if levels.play == 0 and (levels.game or 0) == 0 then
+			mark.write(nil)
+			return false
+		end
+		return true
+	end
+
+	function api.forgetLeft()
+		mark.write(nil)
+	end
+
 	-- Gives what puts the present levels back after Studio changed them itself.
 	function api.noted()
 		local service = getSettings()
 		local levels = {}
 		for _, property in properties do
 			local name = property[2]
-			levels[name] = if lent and name == "QualityLevel" then levelsByValue[0] else service[name]
+			levels[name] = if name == "QualityLevel" and (lent or api.isLeft()) then levelsByValue[0] else service[name]
 		end
 		return function()
 			for name, level in levels do

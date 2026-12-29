@@ -5925,7 +5925,11 @@ updateMouse()
 				runtimeContext.renderQuality.putBack(quality)
 			end
 			deviceLevelsBack = runtimeContext.renderQuality.noted()
-			if session then
+			if not session and runtimeContext.renderQuality.isLeft() then
+				runtimeContext.renderQuality.forgetLeft()
+				service:SetDeviceAsync("hd_1080")
+				apply({ action = "stop" })
+			elseif session then
 				local before, size = configuration(), viewportSize()
 				apply(session.restore)
 				if quality then
@@ -6477,7 +6481,11 @@ updateMouse()
 			action = action,
 			running = running,
 			starting = playSession.starting,
-			restoringDevice = deviceSession and deviceSession.ended,
+			restoringDevice = if deviceSession
+				then deviceSession.ended
+				else not running
+					and not (editDevice and editDevice.action == "set")
+					and runtimeContext.renderQuality.isLeft(),
 			-- The daemon tells a start Studio ignored (the call returned or never
 			-- showed the test) from one that is still coming up.
 			engineRunning = engineRunning,

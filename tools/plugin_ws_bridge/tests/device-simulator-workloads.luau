@@ -213,10 +213,20 @@ local simulatorService = {
 	end,
 }
 
+local lentMark, savedLevel = nil, 0
 local function quality(frames)
 	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))().create(function()
 		return renderSettings
-	end, function() end, levels, frames)
+	end, function()
+		return { SavedQualityLevel = { Value = savedLevel } }
+	end, levels, frames, {
+		read = function()
+			return lentMark
+		end,
+		write = function(value)
+			lentMark = value
+		end,
+	})
 end
 
 local function dataModel(role)
@@ -564,11 +574,12 @@ ownDeviceIsBack("a Play somebody else ended while it was recorded")
 same(renderSettings.QualityLevel.Value, 4, "its graphics level")
 same(levelFound, 4, "the level that Studio finds as its simulator ends")
 
+local function closeBar()
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+	device(edit, { action = "closed" })
+end
+
 do
-	local function closeBar()
-		renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
-		device(edit, { action = "closed" })
-	end
 	local function hasLevels(moment)
 		same(`{renderSettings.EditQualityLevel.Value} {renderSettings.QualityLevel.Value}`, "12 9", moment)
 	end
@@ -646,11 +657,33 @@ do
 	begin()
 	same(renderSettings.QualityLevel.Value, 0, "the level of a frame after `rbx gfx restore`")
 	renderSettings.QualityLevel = levels[3]
+	player = quality({ before = before, after = after })
 	player.handle({ action = "set", values = { play = 7 } })
-	same(levelAt(over), 7, "a level over one that Studio keeps itself")
+	same(renderSettings.QualityLevel.Value, 7, "a level over one that Studio keeps itself")
 	player.handle({ action = "restore" })
 	same(renderSettings.QualityLevel.Value, 3, "the level that Studio kept itself")
-	renderSettings.QualityLevel = levels[0]
+
+	local function restoring()
+		return edit.api.startStopPlay({}).restoringDevice
+	end
+	device(edit, { action = "stop" })
+	savedLevel, renderSettings.QualityLevel, renderSettings.EditQualityLevel = 2, levels[3], levels[12]
+	assert(restoring(), "Studio kept a level that a test had lent")
+	local calls = #edit.calls
+	device(edit, { action = "restore" })
+	assert(table.find(edit.calls, "SetDeviceAsync", calls + 1), "a simulated device ends such a level")
+	closeBar()
+	savedLevel = 0
+	same(renderSettings.QualityLevel.Value, 0, "the level of tests after that")
+	same(renderSettings.EditQualityLevel.Value, 12, "the level of Edit after that")
+	assert(not restoring())
+	renderSettings.QualityLevel = levels[5]
+	assert(not restoring(), "a level that somebody set by hand")
+	calls = #edit.calls
+	device(edit, { action = "restore" })
+	assert(not table.find(edit.calls, "SetDeviceAsync", calls + 1), "no device without such a level")
+	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
+	own({ device = "iPhone 7", pixelDensity = 326 })
 end
 
 do
