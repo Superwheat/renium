@@ -368,7 +368,8 @@ environment = {
 			return assert(({
 				Players = players,
 				RunService = {
-					Heartbeat = { Wait = picture },
+					Heartbeat = { Wait = picture, Connect = function() return { Disconnect = function() end } end },
+					PreSimulation = { Connect = function() return { Disconnect = function() end } end },
 					IsServer = function() return false end,
 					BindToRenderStep = function(_, name, _, action) bound[name] = action end,
 					UnbindFromRenderStep = function(_, name) bound[name] = nil end,

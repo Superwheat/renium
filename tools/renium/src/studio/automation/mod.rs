@@ -5041,11 +5041,14 @@ impl LaunchWatch {
                 let started = crate::studio::diagnosis::studio_process_started_unix(pid);
                 idle.log = crate::studio::diagnosis::studio_log_for_process(pid, started);
             }
-            let length = (idle.log.as_ref()).and_then(|log| log.metadata().ok());
-            let Some((length, worked)) = length.zip(crate::daemon::worked(pid)) else {
+            let Some(worked) = crate::daemon::worked(pid) else {
                 continue;
             };
-            if idle.look(length.len(), worked) && !crate::studio::diagnosis::a_question_waits() {
+            // One that stopped before it named itself in its log has none here.
+            let log = (idle.log.as_ref()).and_then(|log| log.metadata().ok());
+            if idle.look(log.map_or(0, |log| log.len()), worked)
+                && !crate::studio::diagnosis::a_question_waits()
+            {
                 return Some((pid, role));
             }
         }
