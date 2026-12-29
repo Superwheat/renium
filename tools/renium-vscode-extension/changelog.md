@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- **Renium speaks up before the memory runs out.** When little memory is free, a Studio or a running test can end at any moment. Renium now says so beside the answer of the next command, also while a long one still runs, and before a Play or a Studio starts. It names what Studio holds, the programs that hold most, and the one that grew most, for example `[memory] Only 1.4 of 32 GB of memory are free`. `rbx status` and `rbx perf` have the numbers at any time. When a Studio is gone that Renium did not close, the next command says how much memory was free just before.
 ### New
 
+- **Renium speaks up before the memory runs out.** When little memory is free, a Studio or a running test can end at any moment. Renium now says so beside the answer of the next command, also while a long one still runs, and before a Play or a Studio starts. It names what Studio holds, the programs that hold most, and the one that grew most, for example `[memory] Only 1.4 of 32 GB of memory are free`. `rbx status` and `rbx perf` have the numbers at any time. When a Studio is gone that Renium did not close, the next command says how much memory was free just before.
 - **`rbx docs` answers questions from Renium's own guides.** A question in your own words now finds the section that answers it: `rbx docs which model costs the most gpu time` names `rbx perf scene` and shows its part of the guide. Before, most such questions got an unrelated page of Roblox's documentation. `rbx docs GUIDE WORDS`, such as `rbx docs capture-device sound`, prints one section.
 - **Agents hear of a ready tool when they start to build their own.** When a Luau chunk measures what things cost by switching them off, counts memory by hand, or leaves listeners running, its answer names the command for it, once per agent. The performance guide begins with a table of questions and commands.
 - **`rbx test --offline` runs any script.** It takes files outside `src` and `-` for a script on stdin, and shows what they print and return, so a module that only computes can be tried in a second without Studio.
