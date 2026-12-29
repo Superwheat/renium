@@ -3023,6 +3023,9 @@ pub(crate) struct MergeChanges {
     /// identity the merge gave it: a store may name another instance by an
     /// identity the merge had to give away.
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
+    /// The stores that name targets of references by their new places, which
+    /// is no difference to one that knows them by their ids.
+    pub(crate) named: HashSet<PathBuf>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
     /// The conflicts the preference settled, and what it overwrote as an

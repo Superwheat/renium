@@ -563,13 +563,21 @@ impl MergeOutcome<'_> {
                 continue;
             };
             for_each_reference_mut(value, &mut |held| {
-                if *held == reference.reference {
-                    for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
-                        held.remove(selector);
+                if *held != reference.reference {
+                    return;
+                }
+                match target {
+                    Some(target) => target.name_in(held),
+                    None => {
+                        for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
+                            held.remove(selector);
+                        }
                     }
-                    held.extend(target.into_iter().flat_map(MovedReference::selectors));
                 }
             });
+            if target.is_some() {
+                self.changes.named.insert(store.to_path_buf());
+            }
         }
         self.rewrite_store(store, before, document)
     }
@@ -723,6 +731,10 @@ fn refer_to_what_stayed(
                 of_store.push(reference);
             }
         }
+        let moved = match cleared.is_empty() {
+            true => HashMap::new(),
+            false => moved_since([baseline, sides.editor, studio], outcome.merged)?,
+        };
         for (store, references) in cleared {
             let holders = &holders[&store].instances;
             let read = |side: &PathMap<_>| settings_document(side.get(&store));
@@ -745,9 +757,19 @@ fn refer_to_what_stayed(
                 if value(&on_side, here).is_some() || value(&before, row).is_some() {
                     continue;
                 }
-                let Some(kept) = value(&on_other, there) else {
+                let Some(mut kept) = value(&on_other, there) else {
                     continue;
                 };
+                for_each_reference_mut(&mut kept, &mut |held| {
+                    let removed = reference_service(held).and_then(|to| stayed.get(to));
+                    let target = removed.and_then(|removed| {
+                        let target = &removed.base.instances[removed.named(held)?];
+                        moved.get(&target.settings_id)
+                    });
+                    if let Some(target) = target {
+                        target.name_in(held);
+                    }
+                });
                 let holder = &mut document.instances[row];
                 let record = if reference.attribute {
                     &mut holder.attributes
@@ -952,9 +974,9 @@ pub(super) fn settle_references_between_stores(
 
 /// A store of the files can be from another time, as one that Git brought back,
 /// or have been away while a target moved, and then names it where nothing
-/// stands any more. It takes the path of the last sync or of Studio, where one
-/// of these leads to something, and to the target where the files know its id.
-/// Without an id it takes that of what it led to in the `files`, if anything.
+/// stands any more. It takes the path of what it led to in the `files`, or else
+/// that of the last sync or of Studio, where one of these leads to something,
+/// and to the target where the files know its id.
 pub(super) fn refer_to_where_it_stands(
     files: &PathMap<SnapshotEntry>,
     merged: &mut PathMap<SnapshotEntry>,
@@ -981,10 +1003,8 @@ pub(super) fn refer_to_where_it_stands(
                     break;
                 }
             }
-            let target = match id {
-                None => standing_at(&named.held, files, &mut files_trees)?,
-                Some(_) => None,
-            };
+            let target = standing_at(&named.held, files, &mut files_trees)?;
+            let target = target.filter(|target| id.is_none_or(|id| id == *target));
             let there = target.and_then(|target| place_of(target, &named.held, &trees));
             if let Some(there) = there {
                 let [segments, ordinals] = PATH;
@@ -1020,6 +1040,7 @@ pub(super) fn refer_to_where_it_stands(
         if renamed {
             let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
             merged.insert(path.clone(), store);
+            changes.named.insert(path.clone());
             changes.editor.insert(path);
         }
     }

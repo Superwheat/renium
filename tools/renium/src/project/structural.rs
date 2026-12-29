@@ -25,13 +25,14 @@ pub(crate) struct MovedReference {
 }
 
 impl MovedReference {
-    /// What a reference to it says of its place.
-    pub(crate) fn selectors(&self) -> [(String, Value); 3] {
-        [
-            ("settingsId".to_string(), json!(self.settings_id)),
-            ("pathSegments".to_string(), json!(self.path_segments)),
-            ("pathOrdinals".to_string(), json!(self.path_ordinals)),
-        ]
+    /// Has `reference` lead to it, by its place.
+    pub(crate) fn name_in(&self, reference: &mut Map<String, Value>) {
+        for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
+            reference.remove(selector);
+        }
+        reference.insert("settingsId".to_string(), json!(self.settings_id));
+        reference.insert("pathSegments".to_string(), json!(self.path_segments));
+        reference.insert("pathOrdinals".to_string(), json!(self.path_ordinals));
     }
 }
 
@@ -88,10 +89,7 @@ pub(crate) fn rewrite_moved_references(
             return;
         };
         changed = true;
-        for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
-            object.remove(selector);
-        }
-        object.extend(target.selectors());
+        target.name_in(object);
     });
     changed
 }

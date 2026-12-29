@@ -2029,8 +2029,9 @@ impl Coordinator {
             [&editor, &studio, &merged],
             (&changes, &side_differences),
         )?;
-        let named = places.name_in(&mut merged)?;
+        let mut named = places.name_in(&mut merged)?;
         changes.editor.extend(named.iter().cloned());
+        named.extend(changes.named.iter().cloned());
         let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
             super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
         };

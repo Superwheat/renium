@@ -2928,6 +2928,37 @@ fn a_reference_whose_target_both_sides_renamed_is_no_conflict() -> Result<()> {
 }
 
 #[test]
+fn a_new_reference_of_studio_follows_what_the_files_moved_to_its_service() -> Result<()> {
+    for by_folder in [true, false] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("kit", "Kit", "ModuleScript", "root"),
+                ("tool", "Tool", "Folder", "kit"),
+                ("late", "Late", "ObjectValue", "root2"),
+            ],
+        )?;
+        day.pull(&[])?;
+        if by_folder {
+            let [from, into] = ["ReplicatedStorage", "ServerStorage"]
+                .map(|service| day.root.join("src").join(service).join("Kit"));
+            fs::create_dir_all(into.parent().context("a script has a folder")?)?;
+            fs::rename(from, into)?;
+        } else {
+            day.move_row("kit", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        }
+        (day.studio.borrow_mut().nodes.get_mut("late").unwrap()).value = Some("tool".into());
+        let answer = day.run("lon")?;
+        for side in day.references()? {
+            let target = side["late"].as_deref();
+            assert_eq!(target, Some("tool"), "by folder: {by_folder}: {answer}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_new_reference_of_the_files_follows_what_studio_moved() -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = day_of(
@@ -4401,12 +4432,12 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 46] = [
+    const FAILED: [u64; 48] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
         6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
-        1006014513, 1203000072, 8310189,
+        1006014513, 1203000072, 8310189, 8310333, 8310887,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
@@ -4430,7 +4461,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
             1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384,
             6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303,
-            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453,
+            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
