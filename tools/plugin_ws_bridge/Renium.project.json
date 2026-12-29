@@ -133,6 +133,12 @@
       "BridgeShape": {
         "$path": "BridgeShape.module.luau"
       },
+      "BridgeVisit": {
+        "$path": "BridgeVisit.module.luau"
+      },
+      "BridgeWhich": {
+        "$path": "BridgeWhich.module.luau"
+      },
       "BridgeView": {
         "$path": "BridgeView.module.luau"
       },

@@ -204,23 +204,34 @@ DWORD LastUsed() {
     GetCursorPos(&now);
     const auto before = std::exchange(pointer, now);
     const bool moved = before.x != LONG_MIN && (before.x != now.x || before.y != now.y);
-    if (AnyKeyPressed() || moved || !wine) used = said;
+    if (!wine || AnyKeyPressed() || moved) used = said;
     return used;
 }
 
-// Someone may play or look on while the window is in front and they are there.
-bool IsFront() {
-    static std::mutex looking;
-    static std::int64_t looked = 0;
-    static bool front = false;
-    const std::lock_guard lock(looking);
-    const auto now = Now();
-    if (now - looked < second / 20) return front;
-    looked = now;
+bool LooksFront() {
     DWORD owner = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &owner);
     const bool present = ::GetTickCount() - LastUsed() < kPresentMs;
-    return front = present && owner && (owner == GetCurrentProcessId() || owner == window);
+    return present && owner && (owner == GetCurrentProcessId() || owner == window);
+}
+
+// Someone may play or look on while the window is in front and they are there. A
+// frame does not wait to learn that: in Wine all programs ask one server, which
+// can take longer than the frame. While nothing recent is known the test runs in
+// real time.
+bool IsFront() {
+    static std::atomic<std::int64_t> looked{0};
+    static std::atomic<bool> looks{false}, front{true};
+    const auto now = Now();
+    if (now - looked > second) front = true;
+    if (now - looked < second / 20 || looks.exchange(true)) return front;
+    looked = now;
+    const auto look = [](PTP_CALLBACK_INSTANCE, void*) {
+        front = LooksFront();
+        looks = false;
+    };
+    if (!TrySubmitThreadpoolCallback(look, nullptr, nullptr)) look(nullptr, nullptr);
+    return front;
 }
 
 void Skipped() {
