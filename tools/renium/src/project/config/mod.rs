@@ -4294,7 +4294,7 @@ pub(crate) fn rojo_project_files(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut projects = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        if is_rojo_project(&path) {
+        if is_rojo_project(&path) && !crate::system::listing::is_apple_double(&path) {
             projects.push(path);
         }
     }

@@ -179,6 +179,6 @@ Pictures and recordings come from Studio's window on the desktop, also while it 
 - Recordings hear Studio through the desktop's sound server (PipeWire or PulseAudio); speakers it need not have. Without one there is video only, and `audioError` says so.
 - From ssh or a service set `DISPLAY` to that of the desktop (mostly `:0`) before the first command.
 
-## A Mac without Screen Recording permission
+## Mac
 
-There `sc` takes the 3D view with the game's interface but without Roblox's own, in Edit and in `play -s`. A picture of a test client in a window of its own cannot be taken. Recordings (`rs`) need no permission and show every client.
+Pictures and recordings come from Studio itself, so macOS asks for no Screen Recording permission. They show every client, also behind other windows. A minimized one draws nothing.

@@ -7389,6 +7389,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             });
             gui_capture::Source::View
         }
+        Err(refused) if cfg!(target_os = "macos") => return Err(refused),
         Err(refused) => bail!(
             "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         ),
@@ -8735,6 +8736,7 @@ pub(crate) fn stop_play_session(
                     state = current;
                     None
                 }
+                Err(error) if bridge.studio_ended(edit_runtime_id) => return Err(error),
                 Err(error) => Some(error),
             };
             if own_processes && frozen.is_none() {
@@ -9452,6 +9454,26 @@ mod play_state_tests {
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert_eq!(*asked.lock().unwrap(), ["server", "edit"]);
+    }
+
+    #[test]
+    fn a_stop_ends_when_studio_crashes() {
+        let mut studio = crate::tests::support::sleeper();
+        let bridge = fixture();
+        let running = |_: &Value| json!({ "ok": true, "running": true, "mode": "play" });
+        let window = data_model(&bridge, edit_info("edit", 20), running);
+        runs_in(&bridge, 0, "edit", studio.id());
+        let began = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                studio.kill().unwrap();
+                studio.wait().unwrap();
+                window.shutdown(std::net::Shutdown::Both).unwrap();
+            });
+            assert!(stop_play_session(&bridge, "edit", None, &thread::sleep).is_err());
+        });
+        assert!(began.elapsed() < STOP_TIMEOUT / 4);
     }
 
     #[test]
