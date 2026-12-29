@@ -55,8 +55,8 @@ fn file(id: u64) -> Result<Vec<u8>> {
     let Ok(key) = CloudAuth::from_env(false, DEFAULT_KEY_ENV, None, "rf") else {
         bail!("HTTP {refused}");
     };
-    let place = agent().get(&format!("{API_ROOT}/asset-delivery-api/v1/assetId/{id}"));
-    let place = read_response(key.apply(place).call().map_err(Box::new)?);
+    let place = format!("{API_ROOT}/asset-delivery-api/v1/assetId/{id}");
+    let place = read_response(CloudAuth::follow("GET", key.request("GET", &place).call())?);
     let place = place.map_err(anyhow::Error::msg)?.body;
     let place = place["location"]
         .as_str()

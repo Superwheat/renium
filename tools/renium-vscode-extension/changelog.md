@@ -16,6 +16,8 @@
 - **A joint move is one line in `rbx cmp`.** 400 trees raised by 2 studs and given another material are now `Workspace.Map.Trees.Tree0, … and 394 more moved by 0,2,0` and one line for the material. Before, instances that changed in more than their place were listed by where each had stood, 80 lines for those trees.
 - **The comment on a pull request names only the games it changes.** In a repository with several projects, those that stay the same are left out, and a pull request that touches no game says so in one line. Run `rbx vci --github` again to get this workflow. It has now also run on GitHub itself: on new, changed and removed instances, several projects in one repository, a Rojo project, a store too large for text, further pushes and all three merge buttons.
 - **A word added in many scripts** is told with the word beside it: `door -> door here: 7 times in 7 scripts`, not `, ->  here,`.
+- **Projects from other people.** When a project that is new on your computer maps, links, or caches a hidden or system folder, or all of `Documents`, Renium asks you to allow it once: `rbx cfg set trustedProjects PATH`. Folders beside the project, such as `"$path": "../shared"`, workflows, and projects you already had work as before.
+- **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 
 ### Bug fixes
 

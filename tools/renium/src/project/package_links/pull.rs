@@ -91,7 +91,7 @@ impl PullLinkRestore {
             return Ok(None);
         }
         let options = LinkResolveOptions {
-            cache_dir: resolve_link_cache_dir(project_root, &manifest, None),
+            cache_dir: resolve_link_cache_dir(project_root, &manifest, None)?,
             ..LinkResolveOptions::default()
         };
         let mut inputs = vec![(manifest_path, Some(sha256_hex(&manifest_bytes)))];

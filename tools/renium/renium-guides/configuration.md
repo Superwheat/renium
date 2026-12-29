@@ -24,6 +24,7 @@
 
 - A Renium project is one place. Give each place of a repository its own folder with its own project file. In a project that Rojo reads too, the tree can map code they share, as in `"$path": "../../shared"`: builds, pulls and Live Sync of each place read and write it there. A project of Renium's own links it with `rbx lka --source ../../shared --path ReplicatedStorage.Shared` and `rbx lk` ([links](links.md)).
 - Symlinks and Windows junctions, as pnpm makes them in `node_modules`, are followed within the repository or workspace: an edit goes to the file behind the link, and `rbx rm` takes only the link away. One that leads out of it is left alone and named by the sync. Give it a `$path` of its own in the project file to sync what is there, or list it in `globIgnorePaths`.
+- A project can be somebody else's. Where a new one maps, links or caches a hidden folder of the user, one of the system, or `Documents` and the like as a whole, Renium stops and names it. Folders beside the project and in `Documents` work, and a workflow (`CI`) is never stopped. When the user knows the project, `rbx cfg set trustedProjects PATH` allows it for good; do not do that for them unasked.
 - `emitLegacyScripts: false` counts as `"exportNaming": { "serverRunContext": "Server" }`: `.server` and `.client` files are then `Script`s with that RunContext.
 - Where the tree maps `src` itself to an instance, scripts of the other services go into `services/SERVICE` (`sourceRoot`).
 
@@ -95,7 +96,7 @@ rbx cfg set liveSync.changesThreshold 10
 rbx cfg unset liveSync.changesThreshold
 ```
 
-A setting goes to the place you stand in or name with `--place`; `--scope user`, `workspace` or `experience` reaches further. A list is written `services Workspace,Lighting`. `studioAudioMode`, `studioFpsMode`, `studioProgram` and `studioHeadlessProgram` hold for every place without `--scope` ([advanced](advanced.md), [performance](performance.md)).
+A setting goes to the place you stand in or name with `--place`; `--scope user`, `workspace` or `experience` reaches further. A list is written `services Workspace,Lighting`. `studioAudioMode`, `studioFpsMode`, `studioProgram`, `studioHeadlessProgram` and `trustedProjects` hold for every place without `--scope` ([advanced](advanced.md), [performance](performance.md)).
 
 `agentGuides` says whether Renium keeps `AGENTS.md`, `CLAUDE.md`, `RENIUM.md` and `RENIUM/` in a project: `auto` (where a coding agent runs `rbx` or is installed), `always` or `never`.
 

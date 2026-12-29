@@ -21,7 +21,7 @@ use crate::settings::text::{
     data_in_text, is_text_store, says_the_same, store_of_text, text_of_store,
 };
 use crate::system::files::{atomic_write_file, strip_extended_prefix};
-use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
+use crate::system::tools::{git_command, run_git_bytes, run_git_checked};
 use crate::system::{LockRecover, project_access};
 
 /// A larger store stays the binary one in Git: its text would make each `git
@@ -111,7 +111,7 @@ impl HeldFiles {
         };
         if self.asked.is_none() || self.index != index || index.is_none() {
             self.end();
-            let mut git = hidden_command("git");
+            let mut git = git_command("git");
             let git = git.args(["cat-file", "--batch"]).current_dir(top);
             let git = git.stdin(Stdio::piped()).stdout(Stdio::piped());
             let mut git = git.stderr(Stdio::null()).spawn().ok()?;
@@ -193,7 +193,7 @@ fn data_in_history(keys: &[&str], path: &str, commit: &str) -> Vec<Option<String
     };
     let name = name.to_string_lossy();
     let ask = |arguments: &[&str]| {
-        let mut command = hidden_command("git");
+        let mut command = git_command("git");
         command.args(arguments).current_dir(folder);
         if project.is_some() {
             for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
@@ -519,7 +519,7 @@ impl<'a> Index<'a> {
         let lines = entries
             .iter()
             .map(|[mode, id, path]| format!("{mode} {id}\t{path}\0"));
-        let mut update = hidden_command(self.git);
+        let mut update = git_command(self.git);
         update.args(["update-index", "-z", "--index-info"]);
         feed(
             update.current_dir(&self.top),

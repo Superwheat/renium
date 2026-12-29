@@ -1,6 +1,7 @@
 import * as childProcess from "child_process";
 import { StringDecoder } from "string_decoder";
 
+import { findExecutableOnPath } from "./cliResolution";
 import {
   projectProcessOwner,
   terminateProcess,
@@ -92,8 +93,19 @@ type GitStatusCounts = {
 
 const UNMERGED_STATUS_PAIRS = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 
+// A folder among the files of a repository that looks like one is none.
+const GIT_ENVIRONMENT = {
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "safe.bareRepository",
+  GIT_CONFIG_VALUE_0: "explicit",
+  ...process.env,
+};
+
 export function runGit(args: string[], options: GitRunOptions): Promise<GitRunResult> {
   const gitPath = options.gitPath?.trim() || "git";
+  // Windows would look in the folder of the project before PATH.
+  const isBareName = process.platform === "win32" && !/[\\/]/.test(gitPath);
+  const program = isBareName ? findExecutableOnPath(gitPath) ?? gitPath : gitPath;
   const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? 120_000));
   const outputLimit = 16 * 1024 * 1024;
 
@@ -110,9 +122,9 @@ export function runGit(args: string[], options: GitRunOptions): Promise<GitRunRe
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
 
-    const child = childProcess.spawn(gitPath, args, {
+    const child = childProcess.spawn(program, args, {
       cwd: options.cwd,
-      env: process.env,
+      env: GIT_ENVIRONMENT,
       shell: false,
       stdio: "pipe",
       windowsHide: true,
