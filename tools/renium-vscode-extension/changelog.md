@@ -21,8 +21,15 @@
 - **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 - **Gamepad, hotbar keys and Escape in Studio on a Mac.** `rbx inp` now plays a gamepad, the keys Roblox uses itself (`key 1`, Tab, Escape, F9) and clicks on hotbar slots in a Studio with a window too, without taking the focus. Until now that worked only in a Studio without one.
 
+- **The History tab of the VS Code Explorer has every change.** It listed property edits and pushes only. Now everything Renium changed in the files is there: added, moved, copied and deleted instances, script edits, pulls and Live Sync. Each can be compared with the present files and taken back, and what was taken back says so.
+- **The keyboard in the VS Code Explorer.** The arrow keys walk through the tree and open and close it, and on a Mac the delete key deletes. In the search, Enter goes to the next match, Shift+Enter to the one before, Escape clears it, and the down arrow leads into the tree.
+
 ### Bug fixes
 
+- **The filter of the Properties view in VS Code** filtered nothing. Undo there now also works right after a click on a checkbox or a list, and redo with Ctrl+Shift+Z.
+- **Comparing a store in older versions of VS Code, and in editors built on them, showed an empty page.** Source Control, the timeline and the Git tab now show its lines there too. While such a page was open, every change also gave the error `Cannot read properties of undefined (reading 'uri')`.
+- **The VS Code Explorer in small things.** An action that fails no longer puts its error in place of the whole tree. Instances can be moved, pasted and imported into a service that has nothing in the files yet. The context menu stays inside the view, and an edit made while the files are read again is no longer refused or lost.
+- **An open store in VS Code keeps its place.** When the file changed, the store viewer closed its folders, cleared the search, and took the Properties view away from the instance selected in the Explorer.
 - **Two commands in the guides that Renium refused.** The UI guide showed `lc ... --shot`, which does not exist, where `lc` and then `sc -p 1` was meant, and the audio section left out the `audio` of `audio status --global`.
 - **`rbx go` and a character that dies.** Dying and coming back during a walk could end the command with an error inside Renium. It now goes on or reports the death as usual. A planned course no longer looks for a way from the spawn to a first target more than 150 studs from it, and no longer reports a problem there.
 - **Slow stops.** Renium no longer blames a slow end of a test on the game's `BindToClose` when Studio itself or a loaded computer took the time.

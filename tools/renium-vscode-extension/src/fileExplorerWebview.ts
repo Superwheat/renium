@@ -25,10 +25,10 @@ export function fileExplorerWebviewHtml({
 <style>
 *{box-sizing:border-box}
 :root{--property-editor-focus-border:rgba(128,128,128,.45)}
-html,body{height:100%;margin:0;overflow:hidden;font-family:var(--vscode-font-family);font-size:var(--vscode-font-size);color:var(--vscode-sideBar-foreground);background:var(--vscode-sideBar-background)}
+html,body{height:100%;margin:0;padding:0;overflow:hidden;font-family:var(--vscode-font-family);font-size:var(--vscode-font-size);color:var(--vscode-sideBar-foreground);background:var(--vscode-sideBar-background)}
 body{position:relative;display:flex;flex-direction:column}
 #tabs{height:30px;display:flex;align-items:end;justify-content:center;padding:3px 4px 0;border-bottom:1px solid var(--vscode-sideBarSectionHeader-border,transparent);gap:2px}
-.tabBtn{height:26px;flex:1 1 0;min-width:0;max-width:110px;box-sizing:border-box;border:0;background:transparent;color:var(--vscode-descriptionForeground);padding:0 6px;cursor:pointer;font:inherit;border-radius:3px 3px 0 0;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tabBtn{height:26px;flex:1 1 auto;min-width:0;max-width:110px;box-sizing:border-box;border:0;background:transparent;color:var(--vscode-descriptionForeground);padding:0 6px;cursor:pointer;font:inherit;border-radius:3px 3px 0 0;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tabBtn:hover{background:var(--vscode-toolbar-hoverBackground,var(--vscode-list-hoverBackground));color:var(--vscode-foreground)}
 .tabBtn.active{background:var(--vscode-list-activeSelectionBackground);color:var(--vscode-list-activeSelectionForeground)}
 #explorerPane,#historyPane,#gitPane{flex:1;min-height:0;display:flex;flex-direction:column}
@@ -82,7 +82,7 @@ body{position:relative;display:flex;flex-direction:column}
 .row:hover .addBtn{opacity:1;pointer-events:auto;transform:scale(1)}
 .rename{height:20px;min-width:80px;width:160px;border:1px solid var(--vscode-input-border,transparent);background:var(--vscode-input-background);color:var(--vscode-input-foreground);font:inherit;line-height:18px;padding:1px 4px}
 .class{margin-left:6px;color:var(--vscode-descriptionForeground);overflow:hidden;text-overflow:ellipsis}
-#menu{position:fixed;z-index:10;min-width:150px;border:1px solid var(--vscode-menu-border);background:var(--vscode-menu-background);padding:4px 0}
+#menu{position:fixed;z-index:10;min-width:150px;max-height:calc(100% - 8px);box-sizing:border-box;overflow:auto;border:1px solid var(--vscode-menu-border);background:var(--vscode-menu-background);padding:4px 0}
 #menu.hidden{display:none}
 .mi{padding:4px 10px;cursor:pointer;color:var(--vscode-menu-foreground)}
 .mi:hover{background:var(--vscode-menu-selectionBackground);color:var(--vscode-menu-selectionForeground)}
@@ -259,7 +259,7 @@ function reniumBadgeHtml(state){
 }
 function canDesyncPackage(n){return !!n&&n.kind!=='service'&&(n.className==='PackageLink'||n.hasPackageLink===true)}
 var renameId=null,renameOriginal='',suppressRenameFocusoutRender=false,renamePointerStartedInside=false,renameSuppressFocusoutUntil=0,draggedId=null,dropId=null,lastPointerRowId=null,screenOffsetX=null,screenOffsetY=null,addParentId=null,classActive=0,loadingIds={},loadDelayUntil={},autoLoadIds=[],searchLoading=false,searchRequested=false,searchLoaded=0,searchTotal=0,searchMatchCount=0,searchRevealId=null,allMatchesSelected=false;
-var renderFrame=0,pendingRenderAnchor=null;
+var renderFrame=0,pendingRenderAnchor=null,selectTimer=0,selectionRevision=0;
 var ROW_HEIGHT=22,VIRTUAL_OVERSCAN=40,flatRows=[],visibleRenderFrame=0,currentEmptyHtml='',totalRows=0,rowWindowStart=0,lastRequestedStart=-1,lastRequestedCount=0,lastRequestMode='normal',searchDebounce=null,rowRequestPending=false,searchPointerOpenUntil=0,searchRetainFocusUntil=0,searchRestoringFocus=false,searchSuggestionsShownThisFocus=false,rowCache={},rowCacheCount=0,rowCacheMode='normal',rowCacheSnapshotVersion=null,rowCacheViewVersion=null,backendErrorRetryCount=0,searchRevision=0,searchInitialLoading=false,prefetchPending=false,prefetchTimer=null,lastScrollTop=0,lastScrollTime=0,scrollVelocityRows=0,scrollDirection=1;
 var dragAutoScrollFrame=0,dragAutoScrollDirection=0,dragAutoScrollPointerY=0;
 var tree=document.getElementById('tree'),search=document.getElementById('search'),searchMeta=document.getElementById('searchMeta'),suggestions=document.getElementById('suggestions'),menu=document.getElementById('menu');
@@ -320,10 +320,14 @@ var FREQUENT_CLASS_BY_PARENT={
 if(Array.isArray(saved.expanded))expanded=new Set(saved.expanded);
 if(saved.selectedId)selectedId=saved.selectedId;
 function save(){vscode.setState({expanded:Array.from(expanded),selectedId:selectedId,activeTab:activeTab,historyExpanded:Array.from(historyExpanded),gitChangesOpen:gitChangesOpen,gitAdvancedOpen:gitAdvancedOpen,screenOffsetX:screenOffsetX,screenOffsetY:screenOffsetY,screenOffsetWX:screenOffsetWX,screenOffsetWY:screenOffsetWY})}
+// The rows of a host that has not seen the newest selection yet do not change it back.
+function postSelection(id){
+  lastHostSelectionId=id;
+  vscode.postMessage({type:'selectNode',nodeId:id,revision:++selectionRevision});
+}
 function syncSelectionToHost(){
-  if(selectedId&&nodes[selectedId]&&selectedId!==lastHostSelectionId){
-    lastHostSelectionId=selectedId;
-    vscode.postMessage({type:'selectNode',nodeId:selectedId});
+  if(selectedId&&nodes[selectedId]&&selectedId!==lastHostSelectionId&&!selectTimer){
+    postSelection(selectedId);
   }
 }
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
@@ -354,7 +358,7 @@ function setActiveTab(tab, skipLoad){
   closeMenus();
   if(activeTab==='history'){
     renderHistory();
-    if(!skipLoad&&!historyLoaded&&!historyLoading)loadHistory();
+    if(!skipLoad&&!historyLoading)loadHistory();
   }else if(activeTab==='git'){
     renderGit();
     if(!skipLoad)vscode.postMessage({type:'gitReady'});
@@ -413,7 +417,7 @@ function renderHistory(){
   }
   var editTotal=0;
   for(var gCount=0;gCount<historyGroups.length;gCount++)editTotal+=historyGroups[gCount].entryCount||0;
-  historyTitle.textContent=historyGroups.length?('Editor History ('+historyGroups.length+' sessions, '+editTotal+' edits)'):'Editor History';
+  historyTitle.textContent=historyGroups.length?('Editor History ('+historyGroups.length+' changes, '+editTotal+' edits)'):'Editor History';
   if(historyGroups.length===0){
     historyList.innerHTML='<div id="treeEmpty">No editor history found.</div>';
     return;
@@ -429,11 +433,12 @@ function renderHistory(){
     html+='<div class="historyMain"><div class="historyTarget" title="'+esc(group.title||'')+'">'+esc(group.title||'History session')+'</div>';
     html+='<div class="historyMeta">'+esc(group.subtitle||'')+'</div></div>';
     html+='<div class="historyActions">';
-    if(primary&&primary.hasSourceBackup){
+    if(primary&&primary.hasSourceBackup&&group.id.indexOf('sync:')!==0){
       html+='<button class="historyAction" data-action="compareHistoryBackup" data-id="'+esc(primary.openId||primary.id)+'" title="Compare backup with current file">Diff</button>';
       html+='<button class="historyAction" data-action="openHistoryBackup" data-id="'+esc(primary.openId||primary.id)+'" title="Open source backup">Open</button>';
     }
-    html+='<button class="historyAction" data-action="restoreHistoryGroup" data-group-id="'+esc(group.id)+'" data-ids="'+esc(JSON.stringify(restoreIds))+'" '+(restoring?'disabled':'')+' title="Restore this edit session">'+(restoring?'Restoring':'Restore')+'</button>';
+    if(group.id.indexOf('sync:')===0)restoreIds=[group.id];
+    if(!group.undone)html+='<button class="historyAction" data-action="restoreHistoryGroup" data-group-id="'+esc(group.id)+'" data-ids="'+esc(JSON.stringify(restoreIds))+'" '+(restoring?'disabled':'')+' title="Take back everything this change did">'+(restoring?'Restoring':'Restore')+'</button>';
     html+='</div></div>';
     if(open){
       html+='<div class="historyChildren">';
@@ -446,7 +451,7 @@ function renderHistory(){
         html+='<div class="historyActions">';
         html+='<button class="historyAction" data-action="compareHistoryBackup" data-id="'+esc(entry.openId||entry.id)+'" '+(entry.hasSourceBackup?'':'disabled')+' title="Compare backup with current file">Diff</button>';
         html+='<button class="historyAction" data-action="openHistoryBackup" data-id="'+esc(entry.openId||entry.id)+'" '+(entry.hasSourceBackup?'':'disabled')+' title="Open source backup">Open</button>';
-        html+='<button class="historyAction" data-action="restoreHistory" data-id="'+esc(entry.restoreId||entry.id)+'" '+(entryRestoring?'disabled':'')+' title="Restore this item">'+(entryRestoring?'Restoring':'Restore')+'</button>';
+        if(!entry.wholeOnly)html+='<button class="historyAction" data-action="restoreHistory" data-id="'+esc(entry.restoreId||entry.id)+'" '+(entryRestoring?'disabled':'')+' title="Restore this item">'+(entryRestoring?'Restoring':'Restore')+'</button>';
         html+='</div></div>';
       }
       html+='</div>';
@@ -510,7 +515,7 @@ function renderGit(){
   var canRepo=trusted&&connected;
   var canSync=canRepo&&conflicts===0;
   var canSetup=trusted;
-  var dotClass=!trusted||!gitState.ok||conflicts?'err':(!connected||behind)?'warn':'ok';
+  var dotClass=!trusted||conflicts?'err':(!connected||behind)?'warn':gitState.ok?'ok':'err';
   var statusText=!trusted?'Workspace not trusted':!connected?'No remote connected':conflicts?(conflicts+' conflict'+(conflicts===1?'':'s')+' to resolve'):behind?(behind+' commit'+(behind===1?'':'s')+' to pull'):ahead?(ahead+' commit'+(ahead===1?'':'s')+' to push'):'Up to date';
   var repoMeta=connected?((gitState.upstream||remote)+(gitState.remoteUrl?' · '+gitState.remoteUrl:'')):'Not connected to a remote';
   var message=gitState.message||'';
@@ -1161,7 +1166,7 @@ function applySelection(id,post){
   var current=rowEl(id);
   if(current)current.classList.add('selected');else render();
   if(externalPackageDrag&&!draggedId)markDropTarget(id);
-  if(post){lastHostSelectionId=id;vscode.postMessage({type:'selectNode',nodeId:id})}
+  if(post){postSelection(id)}
 }
 function clearSelection(){
   var previous=selectedId,preview=referencePreviewId;
@@ -1344,7 +1349,7 @@ window.addEventListener('message',function(e){
     rowWindowStart=visibleStart();
     pruneRowCache(rowWindowStart,Math.max(lastRequestedCount,receivedRows.length));
     flatRows=cachedWindow(rowWindowStart,visibleCount());
-    if(m.selectedId)selectedId=m.selectedId;
+    if(m.selectedId&&!selectTimer&&m.selectionRevision>=selectionRevision)selectedId=m.selectedId;
     referencePreviewId=typeof m.referencePreviewId==='string'?m.referencePreviewId:null;
     if(typeof m.matchCount==='number')searchMatchCount=m.matchCount;
     if(filter){searchLoading=false;searchInitialLoading=false}
@@ -1386,7 +1391,7 @@ window.addEventListener('message',function(e){
     tree.scrollTop=Math.max(0,m.rowIndex*ROW_HEIGHT-Math.floor((tree.clientHeight||300)/2));
     lastRequestedStart=-1;
     requestRows(true);
-    vscode.postMessage({type:'selectNode',nodeId:m.nodeId});
+    postSelection(m.nodeId);
   }
 	  else if(m.type==='invalidateRows'){lastRequestedStart=-1;requestRows(true)}
 	  else if(m.type==='loadComplete'){var completeAnchor=captureScrollAnchor(m.nodeId);delete loadingIds[m.nodeId];if(m.ok===false)loadDelayUntil[m.nodeId]=Date.now()+1200;else delete loadDelayUntil[m.nodeId];render(completeAnchor)}
@@ -1442,6 +1447,13 @@ search.addEventListener('input',function(){
     if(hadFocus)setTimeout(function(){if(document.activeElement!==search)searchRestoringFocus=true;search.focus()},0);
   }
   updateSearchMeta();
+});
+search.addEventListener('keydown',function(e){
+  if(e.key==='Enter')jumpMatch(e.shiftKey?-1:1);
+  else if(e.key==='Escape'&&search.value){search.value='';search.dispatchEvent(new Event('input'))}
+  else if(e.key==='ArrowDown'){tree.focus();arrowKey(selectedId?'':'ArrowDown')}
+  else return;
+  e.preventDefault();hideSearchSuggestions();
 });
 tree.addEventListener('scroll',scheduleVisibleRows);
 tree.addEventListener('wheel',function(e){
@@ -1601,6 +1613,39 @@ historyList.addEventListener('click',function(e){
     vscode.postMessage({type:'compareHistoryBackup',historyId:child.dataset.openId});
   }
 });
+function toggleNode(id){
+  var n=nodes[id],anchor=captureScrollAnchor(id);
+  loadingIds[id]=true;
+  n.expanded=!n.expanded;
+  vscode.postMessage({type:n.expanded?'expandNode':'collapseNode',nodeId:id,mode:filter?'search':'normal',start:visibleStart(),count:visibleCount(),revision:searchRevision});
+  suppressRenameFocusoutRender=false;
+  render(anchor);
+}
+function rowIndexOf(id){
+  var index=flatRowIndex(id);
+  if(index>=0)return index;
+  for(var key in rowCache)if(rowCache[key].id===id)return Number(key);
+  return -1;
+}
+function selectRow(index){
+  var row=rowCache[index]||flatRows[index-rowWindowStart],top=index*ROW_HEIGHT;
+  if(!row||!row.id)return;
+  if(filter)searchRevealId=row.id;
+  applySelection(row.id,false);
+  if(top<tree.scrollTop)tree.scrollTop=top;
+  else if(top+ROW_HEIGHT>tree.scrollTop+tree.clientHeight)tree.scrollTop=top+ROW_HEIGHT-tree.clientHeight;
+  clearTimeout(selectTimer);
+  selectTimer=setTimeout(function(){selectTimer=0;syncSelectionToHost()},120);
+}
+function arrowKey(key){
+  var index=selectedId?rowIndexOf(selectedId):-1,n=nodes[selectedId];
+  if(index<0||!n)selectRow(0);
+  else if(key==='ArrowDown')selectRow(index+1);
+  else if(key==='ArrowUp')selectRow(index-1);
+  else if(n.hasChildren&&!!n.expanded===(key==='ArrowLeft'))toggleNode(selectedId);
+  else if(key==='ArrowLeft')selectRow(n.parentId?rowIndexOf(n.parentId):-1);
+  else if(n.hasChildren)selectRow(index+1);
+}
 tree.addEventListener('click',function(e){
   if(e.target.closest('.rename'))return;
   closeMenus();
@@ -1617,22 +1662,13 @@ tree.addEventListener('click',function(e){
     return;
   }
   if(e.target.closest('.twisty')&&!e.target.closest('.twisty').classList.contains('leaf')){
-    var anchor=captureScrollAnchor(id);
-    loadingIds[id]=true;
-    if(n.expanded){
-      n.expanded=false;
-      vscode.postMessage({type:'collapseNode',nodeId:id,mode:filter?'search':'normal',start:visibleStart(),count:visibleCount(),revision:searchRevision});
-    }else{
-      n.expanded=true;
-      vscode.postMessage({type:'expandNode',nodeId:id,mode:filter?'search':'normal',start:visibleStart(),count:visibleCount(),revision:searchRevision});
-    }
-    suppressRenameFocusoutRender=false;
-    render(anchor); return;
+    toggleNode(id); return;
   }
   selectNode(id);
   finishPointerRenameCleanup();
 });
 tree.addEventListener('mousedown',function(e){
+  searchRetainFocusUntil=0;
   if(!renameId)return;
   var r=e.target.closest('.row');
   if(!r||r.dataset.id===renameId)return;
@@ -1660,7 +1696,7 @@ tree.addEventListener('dblclick',function(e){
 tree.addEventListener('contextmenu',function(e){
   rememberPointerEvent(e);
   e.preventDefault(); var r=e.target.closest('.row'); if(!r)return;
-  menuNode=r.dataset.id; menuX=e.clientX; menuY=e.clientY; tree.focus(); applySelection(menuNode,false); vscode.postMessage({type:'selectNode',nodeId:menuNode});
+  menuNode=r.dataset.id; menuX=e.clientX; menuY=e.clientY; tree.focus(); applySelection(menuNode,false); postSelection(menuNode);
   var n=nodes[menuNode],html='';
   if(n&&n.isScript)html+='<div class="mi" data-c="openScript">Open Script</div>';
   if(n&&n.canRename!==false)html+='<div class="mi" data-c="renameInstance">Rename</div>';
@@ -1679,7 +1715,8 @@ tree.addEventListener('contextmenu',function(e){
   html+='<div class="mi" data-c="showHistory">Show History</div>';
   html+='<div class="mi" data-c="copyPath">Copy Roblox Path</div>';
   classPicker.classList.add('hidden');
-  menu.innerHTML=html; menu.style.left=e.clientX+'px'; menu.style.top=e.clientY+'px'; menu.classList.remove('hidden');
+  menu.innerHTML=html; menu.classList.remove('hidden');
+  menu.style.left=Math.max(4,Math.min(e.clientX,window.innerWidth-menu.offsetWidth-4))+'px'; menu.style.top=Math.max(4,Math.min(e.clientY,window.innerHeight-menu.offsetHeight-4))+'px';
 });
 menu.addEventListener('click',function(e){
   var i=e.target.closest('.mi');if(!i||!menuNode)return;
@@ -1706,10 +1743,11 @@ tree.addEventListener('pointermove',function(e){
 tree.addEventListener('keydown',function(e){
   var target=e.target;
   if(target&&(target.tagName==='INPUT'||target.tagName==='SELECT'||target.tagName==='TEXTAREA'||(target.classList&&target.classList.contains('rename'))))return;
+  if(/^Arrow/.test(e.key)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();closeMenus();arrowKey(e.key);return}
   if(!selectedId)return;
   var selected=nodes[selectedId],key=String(e.key||'').toLowerCase();
   if((e.key==='F2'||e.key==='Enter')&&selected&&selected.canRename!==false){e.preventDefault();startRename(selectedId)}
-  else if(e.key==='Delete'&&selected&&selected.kind!=='service'&&selected.canDelete!==false){e.preventDefault();vscode.postMessage({type:'deleteInstance',nodeId:selectedId})}
+  else if((e.key==='Delete'||(e.key==='Backspace'&&/^Mac/.test(navigator.platform)))&&selected&&selected.kind!=='service'&&selected.canDelete!==false){e.preventDefault();vscode.postMessage({type:'deleteInstance',nodeId:selectedId})}
   else if((e.ctrlKey||e.metaKey)&&e.shiftKey&&key==='a'){e.preventDefault();showClassPickerForNode(selectedId)}
   else if((e.ctrlKey||e.metaKey)&&key==='c'&&selected&&selected.kind!=='service'){e.preventDefault();vscode.postMessage({type:'copyInstance',nodeId:selectedId})}
   else if((e.ctrlKey||e.metaKey)&&key==='v'&&hasClipboardInstance){e.preventDefault();vscode.postMessage({type:'pasteInstance',nodeId:selectedId})}

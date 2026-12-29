@@ -235,7 +235,7 @@ export function samePathSegments(left: readonly string[], right: readonly string
 }
 
 export function tabInputUris(input: unknown, scheme?: string): vscode.Uri[] {
-  const candidate = input as { uri?: unknown; original?: unknown; modified?: unknown };
+  const candidate = (input ?? {}) as { uri?: unknown; original?: unknown; modified?: unknown };
   return [candidate.uri, candidate.original, candidate.modified].filter(
     (value): value is vscode.Uri => value instanceof vscode.Uri && (!scheme || value.scheme === scheme),
   );

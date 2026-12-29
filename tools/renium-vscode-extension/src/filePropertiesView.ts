@@ -146,7 +146,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
     webviewView.onDidChangeVisibility(() => {
       this.onVisibilityChanged?.(FilePropertiesViewProvider.viewType, webviewView.visible);
     });
-    webviewView.webview.html = getPropertiesHtml(this.extensionUri, { showFilterInput: true });
+    webviewView.webview.html = getPropertiesHtml(this.extensionUri);
   }
 
   public async prepareProjectSwitch(): Promise<void> {

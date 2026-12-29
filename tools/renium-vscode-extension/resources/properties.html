@@ -61,6 +61,7 @@
     <script>
         const vscode = acquireVsCodeApi();
 
+        let filterText = "";
         let allProperties = [];
         let allTags = [];
         let allAttributes = [];
@@ -121,7 +122,18 @@
         }
 
         const container = document.getElementById("properties-container");
-        [[scriptElements]]
+        const filterInput = document.getElementById("filter");
+        filterInput.addEventListener("input", () => {
+            filterText = filterInput.value.trim().toLowerCase();
+            render();
+        });
+        filterInput.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+                filterInput.value = "";
+                filterText = "";
+                render();
+            }
+        });
 
         container.addEventListener("input", (event) => { typedInput = event.target; });
         for (const type of ["keydown", "change", "focusout"]) container.addEventListener(type, endTyping);
@@ -205,7 +217,8 @@
         }
 
         function matchesFilter(prop) {
-            [[filterLogic]]
+            return [prop.name, prop.category || "Other", prop.type]
+                .some((text) => String(text || "").toLowerCase().includes(filterText));
         }
 
         function render() {
@@ -3571,26 +3584,26 @@
 
         document.addEventListener("keydown", blurValueInputOnEnter);
 
+        function undoOrRedo(type, activeElement, propertyKey) {
+            if (propertyKey) {
+                requestEditorFocusRestore(activeElement);
+                activePropertyEdit = propertyKey;
+            }
+            vscode.postMessage({ type, propertyName: propertyKey });
+        }
+
         window.addEventListener("keydown", (event) => {
             const activeElement = document.activeElement;
             const activeRow = activeElement instanceof Element ? activeElement.closest(".property-row") : null;
             const propertyKey = activeRow?.dataset?.propertyKey;
-            if (!propertyKey) return;
+            // A row that was drawn anew after its edit has no focus: the last edit is meant.
+            if (!propertyKey && activeElement !== document.body) return;
             if ((event.ctrlKey || event.metaKey) && event.key === "z" && !event.shiftKey) {
                 event.preventDefault();
-                requestEditorFocusRestore(activeElement);
-                activePropertyEdit = propertyKey;
-                vscode.postMessage({ type: "undo", propertyName: propertyKey });
-            } else if ((event.ctrlKey || event.metaKey) && event.key === "z" && event.shiftKey) {
+                undoOrRedo("undo", activeElement, propertyKey);
+            } else if ((event.ctrlKey || event.metaKey) && (event.key.toLowerCase() === "z" || event.key === "y")) {
                 event.preventDefault();
-                requestEditorFocusRestore(activeElement);
-                activePropertyEdit = propertyKey;
-                vscode.postMessage({ type: "redo", propertyName: propertyKey });
-            } else if ((event.ctrlKey || event.metaKey) && event.key === "y") {
-                event.preventDefault();
-                requestEditorFocusRestore(activeElement);
-                activePropertyEdit = propertyKey;
-                vscode.postMessage({ type: "redo", propertyName: propertyKey });
+                undoOrRedo("redo", activeElement, propertyKey);
             }
         });
 
