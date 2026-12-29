@@ -94,7 +94,12 @@ impl Surroundings {
     fn behind(&self, link: &Path) -> Option<Kind> {
         let real = (!self.above.is_empty()).then(|| canonical_path(link).ok())??;
         let is_within = (self.whole.as_ref()).is_some_and(|whole| real.starts_with(whole));
-        if self.above.contains(&real) || !is_within && !config::names_source(link) {
+        let is_reachable = |from: &Path| config::ensure_reachable(from, &real, "").is_ok();
+        let is_mapped = || {
+            config::names_source(link)
+                && (link.parent().into_iter().chain(self.whole.as_deref())).any(is_reachable)
+        };
+        if self.above.contains(&real) || !is_within && !is_mapped() {
             return None;
         }
         Kind::of(fs::metadata(real).ok()?.file_type())

@@ -5,6 +5,8 @@
 ### Improvements
 
 - **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+- **Projects from other people.** When a project that is new on your computer maps, links, or caches a hidden or system folder, or all of `Documents`, Renium asks you to allow it once: `rbx cfg set trustedProjects PATH`. Folders beside the project, such as `"$path": "../shared"`, workflows, and projects you already had work as before.
+- **Programs of the editor extension.** `renium.cliPath` and the paths of Git and Wally are taken from your User settings, not from those of a workspace.
 
 ### Bug fixes
 

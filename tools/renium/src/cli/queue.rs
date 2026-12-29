@@ -1,6 +1,7 @@
 //! What a queue asks about a step's command line: whether it can run at all,
 //! and what it leaves behind for the steps after it.
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use anyhow::Result;
 
@@ -92,6 +93,39 @@ fn play_kind(play: &StartStopPlayArgs) -> StepKind {
         StepKind::Session
     } else {
         StepKind::Start
+    }
+}
+
+/// The files and folders that a step names.
+pub(crate) fn named_files(args: &[String]) -> Vec<PathBuf> {
+    let Ok((_, matches)) = parse(args) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut given = Some(&matches);
+    while let Some(options) = given {
+        for id in options.ids().map(clap::Id::as_str) {
+            if let Ok(Some(paths)) = options.try_get_many::<PathBuf>(id) {
+                files.extend(paths.cloned());
+            } else if matches!(
+                id,
+                "file" | "more_files" | "out" | "output" | "path" | "shot"
+            ) {
+                let texts = options.try_get_many::<String>(id).ok().flatten();
+                files.extend(texts.into_iter().flatten().map(PathBuf::from));
+            }
+        }
+        given = options.subcommand().map(|(_, options)| options);
+    }
+    files
+}
+
+/// Whether a step chooses programs that Renium runs, or projects it trusts.
+pub(crate) fn chooses_programs(args: &[String]) -> bool {
+    match parse(args).map(|(cli, _)| cli.command) {
+        Ok(Commands::Config(config)) => config.chooses_programs(),
+        Ok(Commands::Plugin(plugin)) => plugin.installs(),
+        _ => false,
     }
 }
 

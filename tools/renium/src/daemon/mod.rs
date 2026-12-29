@@ -184,6 +184,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     )?;
     let record = |pid| write_daemon_record(pid, &name, &bridge_host, args.control_port, &ports);
     record(std::process::id())?;
+    crate::project::config::note_since();
     drop(turn);
 
     println!(

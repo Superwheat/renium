@@ -343,13 +343,15 @@ fn resolve_link_cache_dir(
     project_root: &Path,
     manifest: &LinkManifest,
     override_dir: Option<&Path>,
-) -> PathBuf {
+) -> Result<PathBuf> {
     if let Some(dir) = override_dir
         && !dir.as_os_str().is_empty()
     {
-        return absolutize_under(project_root, dir);
+        return Ok(absolutize_under(project_root, dir));
     }
-    link_cache_dir(project_root, manifest)
+    let dir = link_cache_dir(project_root, manifest);
+    config::ensure_reachable(project_root, &dir, "The cacheDir of the links")?;
+    Ok(dir)
 }
 
 fn read_link_manifest(path: &Path) -> Result<LinkManifest> {
@@ -476,6 +478,7 @@ fn validate_link_manifest(manifest: &LinkManifest) -> Result<()> {
                 link.id
             );
         }
+        validate_link_source(&link.source).with_context(|| format!("invalid link {}", link.id))?;
         for target in &link.targets {
             validate_link_target_ref(target)
                 .with_context(|| format!("invalid target for link {}", link.id))?;
@@ -514,6 +517,18 @@ fn validate_link_manifest(manifest: &LinkManifest) -> Result<()> {
                 }
             }
             active_targets.push((link.id.as_str(), target, segments, ordinals));
+        }
+    }
+    Ok(())
+}
+
+/// Git takes a value that begins with a dash for one of its options.
+fn validate_link_source(source: &LinkSource) -> Result<()> {
+    if let LinkSource::Git { url, git_ref, .. } = source {
+        for value in git_ref.iter().chain([url]) {
+            if value.trim_start().starts_with('-') {
+                bail!("{value:?} is no Git address or ref");
+            }
         }
     }
     Ok(())
@@ -960,6 +975,10 @@ fn resolve_link_source(
             let resolved = resolve_local_link_path(project_root, path);
             if !resolved.exists() {
                 bail!("local link source not found: {}", resolved.display());
+            }
+            if !is_global_link_path(path) || path.contains("..") {
+                let what = format!("Link source {path}");
+                config::ensure_reachable(project_root, &resolved, &what)?;
             }
             let is_dir = resolved.is_dir();
             Ok((resolved, is_dir, None))
@@ -4444,7 +4463,7 @@ pub(crate) fn read_only_link_inputs(
     }
     let src_root = absolutize_under(project_root, src_root);
     let options = LinkResolveOptions {
-        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override),
+        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override)?,
         ..LinkResolveOptions::default()
     };
     let mut packages = BTreeMap::<String, Option<String>>::new();
@@ -4625,7 +4644,7 @@ fn enforcement_of(
     }
     let src_root = absolutize_under(project_root, src_root);
     let options = LinkResolveOptions {
-        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override),
+        cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override)?,
         ..LinkResolveOptions::default()
     };
     let targets = resolve_link_targets(project_root, &src_root, &manifest, &options);
