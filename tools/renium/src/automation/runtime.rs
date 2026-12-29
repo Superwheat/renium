@@ -7977,6 +7977,7 @@ mod tests {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
                     net: None,
+                    first: true,
                 };
                 crate::studio::automation::start_fixture_launch(
                     &self.bridge,
