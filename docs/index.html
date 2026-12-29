@@ -154,11 +154,11 @@
     .bar b { float: right; font: 15px var(--mono); line-height: 1.5 }
     .bar::after { width: var(--width, 100%); content: ""; display: block; background: currentColor; height: 10px; margin-top: 9px; border-radius: 2px; transform: scaleX(var(--grow, 1)); transform-origin: left }
     .bar + .bar { color: var(--renium); margin-top: 16px }
-    .points { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--rule) }
-    .points li { padding: 12px 0; border-bottom: 1px solid var(--rule); font-size: 14px; color: var(--text) }
-    .points strong { display: block; color: var(--ink); font-weight: 550; margin-bottom: 2px }
-    .points code, #rojo p code, #rojo small code { font: .92em var(--mono); color: var(--ink) }
-    .rojo-note { margin-top: 16px; max-width: 44ch }
+    #rojo .pair { align-items: start }
+    #rojo p { margin-top: 20px; max-width: 38ch }
+    #rojo small { display: block; margin-top: 16px }
+    #rojo p code, #rojo small code { font: .92em var(--mono); color: var(--ink) }
+    #rojo small a { color: var(--text); text-decoration: underline; text-underline-offset: 3px }
     .rojo-cmd { display: inline-block; margin-top: 18px; padding: 10px 14px; border: 1px solid var(--rule); border-radius: 8px; font: 13.5px var(--mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere }
     footer { padding-bottom: 40px }
     a { transition: color .2s ease, opacity .2s ease, background-size .3s cubic-bezier(.2, .7, .2, 1), text-underline-offset .2s ease }
@@ -378,21 +378,24 @@
         <h2>Coming from Rojo</h2>
         <a href="https://github.com/Superwheat/renium/blob/main/tools/renium/renium-guides/rojo.md">Rojo guide</a>
       </div>
-      <div class="pair sync">
+      <div class="pair">
         <div>
-          <div class="metric"><strong class="leading-one">1</strong> line in rokit.toml, aftman.toml, or foreman.toml</div>
+          <div class="metric"><strong class="leading-one">1</strong> line to switch from Rojo</div>
           <code class="rojo-cmd">rojo = "Superwheat/renium@0.7.9"</code>
-          <p class="rojo-note">Scripts, tasks, and GitHub workflows calling <code>rojo</code> run Renium instead (tested with Rokit, Aftman, and Foreman on Linux; mise works too). Or run <code>rbx init</code> in a Rojo folder to add one short <code>renium.project.jsonc</code> pointing at <code>default.project.json</code> so teammates can stay on Rojo. Run <code>rbx ir --apply</code> when leaving Rojo for good.</p>
-          <small>Rojo’s commands work (<code>init --kind</code>, <code>serve</code>, <code>build</code>, <code>sourcemap</code>, <code>syncback</code>, <code>upload</code> with an Open Cloud key or <code>--cookie</code>, <code>fmt-project</code>, <code>plugin install</code>) with no port to enter. Agent guides are written only where a coding agent runs or is installed.</small>
+          <p>Keep <code>default.project.json</code> in Rokit, Aftman, or Foreman. Edits sync both ways in Rojo’s formats, and changed values show line by line in GitHub PRs.</p>
+          <small>Same instances wherever Rojo builds (25 public projects). Linux release builds, measured alone. <a href="https://github.com/Superwheat/renium#switching-from-rojo">Details and limits</a></small>
         </div>
-        <ul class="points">
-          <li><strong>Two-way sync in Rojo’s formats</strong>Edits in Studio pull back to scripts, <code>.meta.json</code>, <code>.model.json</code>, <code>.rbxm</code>, <code>.rbxmx</code>, <code>.txt</code>, <code>.csv</code>, and project values, so Rojo still builds the project. Symbolic links and Windows junctions (as pnpm makes them) are followed without an <code>.npmrc</code> setting. Renium-only data stays in <code>instances/</code>, which Rojo ignores.</li>
-          <li><strong>Checked across 25 public projects</strong>Across 50 project files, compared with Rojo 7.6.1 on Linux and Rojo 7.8.1 on Windows, Renium builds the same instances wherever Rojo builds, including linked package folders (plus <code>Lighting</code> and <code>TextChatService</code>). Every built place pulled back unchanged, every script edit landed in its own file (688 of 688 in the largest), and Rojo built it again.</li>
-          <li><strong>Speed vs Rojo 7.8.1 (Linux, release builds)</strong>Roblox’s game template rebuilds in 52 ms (Rojo 54 ms; Renium 0.7.8 151 ms), sourcemap in 47 ms (Rojo 53 ms), first build in 68 ms (Rojo 54 ms). A 4,800-script project rebuilds in 144 ms (Rojo 292 ms), first build in 199 ms (Rojo 338 ms), sourcemap in 133 ms (Rojo 290 ms). Against Rojo 7.6.1, <code>NevermoreEngine</code> builds in 0.29 s (Rojo 0.43 s) with a 0.24 s sourcemap (Rojo 0.40 s).</li>
-          <li><strong>Every changed value in Git, VS Code &amp; GitHub PRs</strong>After <code>rbx vci</code>, Git holds the whole place as text (one line per property) while project files stay small. Pull requests on GitHub show which value of which instance changed line by line, take comments on that line, and merge with GitHub’s own button, and <code>git blame</code> names who set it. Services over 50,000 instances or files over 8 MB stay binary there, shown in <code>git diff</code>, <code>git blame</code>, <code>rbx cmp</code>, VS Code, and the <code>rbx vci --github</code> PR comment. VS Code’s Source Control, timeline, Git tab, and Explorer Show History display them as lines. Everyone on an existing Git project needs 0.7.9 before running <code>rbx vci</code> again.</li>
-          <li><strong>Team Create lock sharing</strong>Respects the lock held by Rojo’s plugin and holds it too, so both do not sync into the same place at once.</li>
-          <li><strong>Limits to know</strong><code>rbx upload</code> does not look up Studio’s login when given neither an Open Cloud key nor <code>--cookie</code>; modules made from <code>.toml</code> and <code>.json</code> files do not pull edits back (the pull names them); Rojo 7.8.1 is still quicker at the first build of a small project (54 ms vs 68 ms).</li>
-        </ul>
+        <table aria-label="Build and sourcemap speed vs Rojo 7.8.1">
+          <thead><tr><th>Operation</th><th>Renium 0.7.9</th><th>Rojo 7.8.1</th></tr></thead>
+          <tbody>
+            <tr><th>Template rebuild</th><td>52 ms</td><td>54 ms</td></tr>
+            <tr><th>Template first build</th><td>68 ms</td><td>54 ms</td></tr>
+            <tr><th>Template sourcemap</th><td>47 ms</td><td>53 ms</td></tr>
+            <tr><th>4,800 scripts rebuild</th><td>144 ms</td><td>292 ms</td></tr>
+            <tr><th>4,800 scripts first build</th><td>199 ms</td><td>338 ms</td></tr>
+            <tr><th>4,800 scripts sourcemap</th><td>133 ms</td><td>290 ms</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
   </main>
