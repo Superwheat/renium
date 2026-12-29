@@ -737,6 +737,17 @@ fn studio_beside_scripts_differs_in_what_was_changed_there() {
         crate::project::place_diff_words::text(&result, &sides, None)
     };
     assert_eq!(words(196.2, 1.0), "Studio and files hold the same");
+    // Rojo writes the hour as the number, Studio as the text.
+    let hour = |name: &str, value: Variant| {
+        let lighting = InstanceBuilder::new("Lighting").with_property(name, value);
+        WeakDom::new(InstanceBuilder::new("DataModel").with_child(lighting))
+    };
+    for (text, same) in [("14:30:00", true), ("10:00:00", false)] {
+        let studio = hour("TimeOfDay", Variant::String(text.into()));
+        let files = hour("ClockTime", Variant::Float32(14.5));
+        let result = compare(studio, files, &services, &args).unwrap();
+        assert_eq!(result["matches"], same, "{result}");
+    }
     assert_eq!(
         words(100.0, 3.0),
         "- Studio  + files

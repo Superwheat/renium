@@ -38,8 +38,9 @@ use crate::settings::{
     bytecode::{SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance},
     equivalence::{
         align_settings_ids_to_reference, identity_value_is_stable,
-        reconciliation_property_is_derived, reconciliation_value_contains_reference,
-        stabilize_settings_reference_ids, take_settings_ids,
+        reconciliation_property_is_derived, reconciliation_property_value_is_default,
+        reconciliation_value_contains_reference, stabilize_settings_reference_ids,
+        take_settings_ids,
     },
 };
 use crate::snapshot::refs::{
@@ -892,6 +893,15 @@ fn record(
                 node.name
             );
         }
+    }
+    // Rojo writes the hour as ClockTime alone.
+    if record.class_name == "Lighting"
+        && !record.properties.contains_key("TimeOfDay")
+        && let Some(hours) = omitted.get("ClockTime")
+        && let Ok(time) = crate::bytecode::edit::time_of_day_from_hours(hours)
+        && !reconciliation_property_value_is_default("Lighting", "TimeOfDay", &time)
+    {
+        record.properties.insert("TimeOfDay".into(), time);
     }
     Ok((record, omitted))
 }
