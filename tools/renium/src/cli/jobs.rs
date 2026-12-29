@@ -21,7 +21,7 @@ const JOBS: &[(&str, &str)] = &[
     ("test --rejoin", "rejoin"),
     ("cs", "players"),
     ("status", "connect connection disconnect"),
-    ("so", "open launch"),
+    ("so", "open launch published"),
     ("ro", "restart"),
     ("rs", "record recording video clip"),
     ("rf", "sound sounds loudness listen hear"),
@@ -111,7 +111,7 @@ const JOBS: &[(&str, &str)] = &[
         "net",
         "simulate lag latency ping jitter slow bad internet network",
     ),
-    ("publish", "deploy release"),
+    ("publish", "publish deploy release"),
     ("as", "toolbox marketplace"),
     ("ai", "insert free model"),
     ("gm", "generate"),
@@ -171,7 +171,7 @@ pub(crate) const ONLINE: &[(&str, &str, &str)] = &[
     (
         "oc data get",
         "Read a player's entry, or any other, of a live data store",
-        "entry saved",
+        "entry",
     ),
     (
         "oc data upsert",
@@ -320,7 +320,7 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
     let online = ONLINE.iter().map(|(line, _, asks)| (*line, *asks));
     let others = others.map(|name| (name, ""));
     let lines = JOBS.iter().copied().chain(online).chain(others);
-    let (mut best, mut found) = ((1, 0, 0), Vec::new());
+    let (mut best, mut found) = ((1, 0, 0, 0), Vec::new());
     let (mut ours, mut named) = (false, false);
     for (line, asks) in lines {
         let name = line.split(" -").next().unwrap_or(line);
@@ -337,6 +337,7 @@ pub(crate) fn asked(root: &Command, text: &str) -> (Vec<String>, bool) {
         let rank = (
             count(&job, &told),
             count(&job, &own),
+            count(&job, &|word| name == line && names.contains(&word)),
             count(&all, &|word| word.len() > 3 && told(word)),
         );
         if rank < best {
@@ -493,7 +494,7 @@ mod tests {
         for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
             let choices = arg.get_action().takes_values() && !arg.get_possible_values().is_empty();
             if arg.get_help().is_none() && !choices {
-                found.push(format!("{line}: {arg}"));
+                found.push(format!("{line}: {}", arg.get_id()));
             }
         }
         for below in command.get_subcommands().filter(|one| !one.is_hide_set()) {

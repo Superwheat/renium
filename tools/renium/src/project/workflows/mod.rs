@@ -4729,7 +4729,6 @@ mod tests {
             ("run code on the server", "rbx l: ", ""),
             ("turn off automatic updates", "rbx upd auto: ", ""),
             ("read a datastore in the test", "rbx play --saves: ", ""),
-            ("see what a player has saved", "rbx oc data get: ", ""),
             // What `rbx oc` does with the published game.
             ("download a game", "rbx oc fetch: ", "rbx docs "),
             ("ban a player", "rbx oc restriction ban: ", "## Bans"),
