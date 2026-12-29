@@ -138,22 +138,52 @@ pub(crate) fn path_key(path: &Path) -> String {
 /// and lower case alone: Windows and the Mac find what was renamed so by its
 /// old name too.
 pub(crate) fn is_spelled_otherwise(root: &Path, path: &Path) -> bool {
-    if !cfg!(any(windows, target_os = "macos")) {
+    if !cfg!(any(windows, target_os = "macos")) || !path.starts_with(root) {
         return false;
     }
-    let (Ok(below), Ok(real)) = (path.strip_prefix(root), fs::canonicalize(path)) else {
-        return false;
-    };
-    let mut is_otherwise = false;
-    let names = (below.components().rev()).take_while(|part| matches!(part, Component::Normal(_)));
-    for (name, real) in names.zip(real.components().rev()) {
-        let [name, real] = [name, real].map(|part| part.as_os_str().to_string_lossy());
-        if name.to_lowercase() != real.to_lowercase() {
-            return false;
-        }
-        is_otherwise |= name != real;
+    let mut below = path.ancestors().take_while(|at| *at != root);
+    below.any(|at| {
+        let held = at.file_name().zip(name_on_disk(at));
+        held.is_some_and(|(name, held)| {
+            let [name, held] = [name, &held].map(|name| name.to_string_lossy());
+            name != held && name.to_lowercase() == held.to_lowercase()
+        })
+    })
+}
+
+/// The name that the folder of `path` has it under.
+#[cfg(windows)]
+fn name_on_disk(path: &Path) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let name = entry_on_disk(path).ok()?.cFileName;
+    let end = name.iter().position(|unit| *unit == 0)?;
+    Some(std::ffi::OsString::from_wide(&name[..end]))
+}
+
+#[cfg(not(windows))]
+fn name_on_disk(path: &Path) -> Option<std::ffi::OsString> {
+    let real = fs::canonicalize(path).ok()?;
+    real.file_name().map(std::ffi::OsStr::to_os_string)
+}
+
+/// What the folder of `path` tells of it, without opening it.
+#[cfg(windows)]
+pub(crate) fn entry_on_disk(
+    path: &Path,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut found = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
+    let search = unsafe { FindFirstFileW(name.as_ptr(), &mut found) };
+    if search == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
     }
-    is_otherwise
+    unsafe { FindClose(search) };
+    Ok(found)
 }
 
 pub(crate) fn exact_path_key(path: &Path) -> String {
