@@ -9513,7 +9513,17 @@ fn validate_read_only_service_changes(
     scopes: &PushScopes,
     documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
     src_root: &Path,
+    held_files: Option<&crate::editor::types::VirtualStageFiles>,
 ) -> Result<()> {
+    // A push holds the scripts it sends in memory.
+    let read = |path: &Path| {
+        let held = held_files.and_then(|files| files.read_to_string(path));
+        let found = held.or_else(|| {
+            let text = path.is_file().then(|| fs::read_to_string(path))?;
+            Some(text.with_context(|| format!("Failed to read {}", path.display())))
+        });
+        found.transpose()
+    };
     let targets = link_enforcement
         .read_only_packages
         .iter()
@@ -9553,12 +9563,9 @@ fn validate_read_only_service_changes(
         let current = match canonical.get(Path::new(&target.service)) {
             Some(document) => crate::project::package_links::read_only_target_current(
                 document,
-                &target.service,
+                target,
                 &src_root.join(&target.service),
-                &target.target_segments,
-                &target.target_ordinals,
-                target.package.as_deref(),
-                &target.expected_fingerprint,
+                &read,
             )?,
             None => false,
         };
@@ -9614,6 +9621,7 @@ fn finish_editor_change_collection(
             &scopes,
             documents,
             src_root,
+            changes.virtual_files.as_deref(),
         )?;
     }
     log_editor_collection_timing("package validation", phase_started);

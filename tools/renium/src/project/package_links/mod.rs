@@ -3017,6 +3017,19 @@ fn inline_target_sources(
     target_segments: &[String],
     target_ordinals: &[usize],
 ) -> Result<SettingsBytecode> {
+    let read = |path: &Path| {
+        let found = path.is_file().then(|| fs::read_to_string(path));
+        (found.transpose()).with_context(|| format!("Failed to read {}", path.display()))
+    };
+    let target = (service, service_dir, target_segments, target_ordinals);
+    inline_target_sources_read_by(document, target, &read)
+}
+
+fn inline_target_sources_read_by(
+    document: &SettingsBytecode,
+    (service, service_dir, target_segments, target_ordinals): (&str, &Path, &[String], &[usize]),
+    read: &dyn Fn(&Path) -> Result<Option<String>>,
+) -> Result<SettingsBytecode> {
     let Some(mut normalized) = prune_to_target(document, service, target_segments, target_ordinals)
     else {
         return Ok(SettingsBytecode {
@@ -3033,11 +3046,9 @@ fn inline_target_sources(
         let Some(Some(source_path)) = source_paths.get(index) else {
             continue;
         };
-        if !source_path.is_file() {
+        let Some(source) = read(source_path)? else {
             continue;
-        }
-        let source = fs::read_to_string(source_path)
-            .with_context(|| format!("Failed to read {}", source_path.display()))?;
+        };
         normalized.instances[index]
             .properties
             .insert("Source".to_string(), Value::String(source));
@@ -4236,25 +4247,23 @@ pub(crate) struct ReadOnlyPackageEnforcement {
 /// the same comparison `lk --check` makes (sources inlined, the target
 /// pruned to the package's shape, placement normalized for placed models),
 /// so a push guard and a status never disagree. The caller canonicalizes its
-/// documents once before checking targets, and keeps the package snapshot that
-/// produced the expected fingerprint. Without a package, compare fingerprints.
+/// documents once before checking targets, keeps the package snapshot that
+/// produced the expected fingerprint, and reads the scripts of what it pushes.
+/// Without a package, compare fingerprints.
 pub(crate) fn read_only_target_current(
     document: &SettingsBytecode,
-    service: &str,
+    target: &ReadOnlyPackageEnforcement,
     service_dir: &Path,
-    target_segments: &[String],
-    target_ordinals: &[usize],
-    package: Option<&SettingsBytecode>,
-    expected_fingerprint: &str,
+    read: &dyn Fn(&Path) -> Result<Option<String>>,
 ) -> Result<bool> {
-    let inlined = inline_target_sources(
-        document,
-        service,
-        service_dir,
-        target_segments,
-        target_ordinals,
-    )?;
-    if let Some(package) = package {
+    let (service, target_segments) = (target.service.as_str(), &target.target_segments[..]);
+    let (target_ordinals, expected_fingerprint) = (
+        &target.target_ordinals[..],
+        target.expected_fingerprint.as_str(),
+    );
+    let at = (service, service_dir, target_segments, target_ordinals);
+    let inlined = inline_target_sources_read_by(document, at, read)?;
+    if let Some(package) = target.package.as_deref() {
         return package_target_matches(
             &inlined,
             service,
