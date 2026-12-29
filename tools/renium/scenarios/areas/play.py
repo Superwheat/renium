@@ -692,6 +692,20 @@ def clients_via_l_and_lc(ctx: Context):
         _stop(ctx)
 
 
+def client_sees_what_the_server_changed(ctx: Context):
+    """PLAY-136: lc right after l --server sees the values and instances which that made, every time."""
+    ctx.open_studio()
+    _play(ctx)
+    try:
+        for turn in range(12):
+            made = f"workspace:SetAttribute('Turn', {turn}) local f = Instance.new('Folder') f.Name = 'Made{turn}' f.Parent = workspace return true"
+            ctx.rbx("l", "--server", made, timeout=60)
+            seen = ctx.rbx("lc", f"return workspace:GetAttribute('Turn'), workspace:FindFirstChild('Made{turn}') ~= nil", "1", timeout=60)
+            ctx.expect(seen.get("results") == [turn, True], f"turn {turn}: {seen.json}")
+    finally:
+        _stop(ctx)
+
+
 def lc_argument_mistakes(ctx: Context):
     """PLAY-043: lc argument order, extra arguments, --collect with code and l --edit -c are refused."""
     _play(ctx, "-p", "2")
@@ -2247,4 +2261,5 @@ SCENARIOS = [
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
     Scenario("PLAY-135", "walk past doors and people", "small", walk_past_doors_and_people),
+    Scenario("PLAY-136", "client sees what the server changed", "small", client_sees_what_the_server_changed),
 ]
