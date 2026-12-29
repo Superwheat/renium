@@ -43,6 +43,8 @@ def _scaffold(ctx: Context, name: str = "demo"):
 
 
 def _build(ctx: Context, folder):
+    if not shutil.which("cargo"):
+        raise ScenarioSkip("building a plugin needs cargo, which is not here")
     completed = subprocess.run(["cargo", "build", "--release", "-j", "4"], cwd=folder, capture_output=True, text=True, timeout=600)
     ctx.expect(completed.returncode == 0, f"plugin build failed: {completed.stderr[-400:]}")
 

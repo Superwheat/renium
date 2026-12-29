@@ -14,7 +14,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import CONFIG, LOCAL, RBX, STATE, CommandResult, Context, Scenario, run_captured
+from run import CONFIG, LOCAL, RBX, STATE, CommandResult, Context, Scenario, ScenarioSkip, run_captured
 
 MAIN = "src/ServerScriptService/Main.server.luau"
 IGNORE = shutil.ignore_patterns(".renium", "*.lock", "*.rbxl.lock")
@@ -327,7 +327,7 @@ def so_no_wait_reports_starting(ctx: Context):
     ctx.expect("connected" not in (launched.json or {}) and isinstance(launched.get("pid"), int), f"so --no-wait: {launched.json}")
     for _ in range(4):
         status = ctx.rbx("status", "-w", "0", ok=None, timeout=60)
-        if "busy serving" not in (status.error or ""):
+        if "busy with" not in (status.error or ""):
             break
         time.sleep(2)
     verdict = str(status.pointer("/diagnosis/verdict") or "")
@@ -342,6 +342,8 @@ def studio_not_installed(ctx: Context):
     empty = ctx.root / "no-studio"
     empty.mkdir()
     env = _env(ctx, LOCALAPPDATA=empty, ProgramFiles=empty, **{"ProgramFiles(x86)": empty})
+    if "renium-headless" in str(_run(ctx, "so", "--check", env=env, ok=None, timeout=60).get("executable")):
+        raise ScenarioSkip("a Studio without a window is set up here and opens instead")
     for args in (("so", "--check"), ("so", ctx.place)):
         refused = _run(ctx, *args, env=env, ok=False, timeout=60)
         ctx.expect_in("Roblox Studio is not installed in the local or system Versions directories", refused.error, " ".join(args))
@@ -1062,10 +1064,11 @@ def doctor_with_studio_and_bundle(ctx: Context):
 def doctor_outside_and_in_a_broken_project(ctx: Context):
     """LIFE-052: dr outside a project warns and exits 0; in a project with broken JSONC it reports errors."""
     empty = _outside(ctx, "empty")
-    outside = ctx.rbx("dr", "--json", cwd=empty, timeout=120)
+    outside = ctx.rbx("dr", "--json", cwd=empty, ok=None, timeout=120)
     shutil.rmtree(empty, ignore_errors=True)
+    machine = [c.get("name") for c in outside.get("checks") or [] if c.get("status") == "error"]
     project = next(c for c in outside.get("checks") or [] if c.get("name") == "project")
-    ctx.expect(outside.code == 0 and project.get("status") == "warn" and "rbx init" in str(project.get("action")), f"dr outside: {project}")
+    ctx.expect(outside.code == (1 if machine else 0) and project.get("status") == "warn" and "rbx init" in str(project.get("action")), f"dr outside: {project}; wrong on this machine: {machine}")
     broken = ctx.root / "broken"
     broken.mkdir()
     (broken / "renium.project.jsonc").write_text("{", encoding="utf-8")
@@ -1184,10 +1187,10 @@ def docs_serve(ctx: Context):
 
 
 def _plugin_file(ctx: Context) -> Path:
-    """A copy of the installed Studio plugin."""
+    """A copy of the Studio plugin that came with the program, or of the installed one."""
     status = ctx.rbx("setup", "--status", ok=None, timeout=60)
     beside = Path(shutil.which(RBX) or RBX).resolve().with_name("Renium.rbxm")
-    installed = next((path for path in (Path(status.get("installedAt") or ""), beside) if path.is_file()), None)
+    installed = next((path for path in (beside, Path(status.get("installedAt") or "")) if path.is_file()), None)
     ctx.expect(installed is not None, f"no Studio plugin at {status.get('installedAt')} or {beside}")
     copy = ctx.root / "Renium-installed.rbxm"
     shutil.copy(installed, copy)
