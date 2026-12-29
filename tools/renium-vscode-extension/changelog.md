@@ -24,6 +24,7 @@
 - **Uploads take sounds and models directly.** `rbx iu hit.ogg crate.glb icon.png` works without a manifest, a file that names no creator goes to who is signed in to Studio, and an `assetId` in the manifest stands for an upload that is already there.
 - **Open Cloud calls wait out Roblox's rate limits.** A call that comes too early waits as long as Roblox says and then goes on, where it used to give up after 15 seconds. Refusals give Roblox's own sentence.
 - **`rbx docs` knows more jobs.** `rbx docs ban a player`, `restart servers` or `make a game pass` now names the `rbx oc` command that does it. Before, it only showed Roblox's instructions for its website. It also knows more everyday questions, such as `undo my last push` or `simulate slow internet`.
+- **Every command and option says what it does.** `--help` had empty lines at about 80 of them, among others `rbx cfg`, `rbx dm`, `rbx upd` and `rbx oc request`. `rbx oc batch --help` shows the JSON that it takes, which stood nowhere.
 - **Data files as instances, explained.** The configuration guide shows how prices in a JSON file or texts in a CSV file become instances of the game (`adapters`), and `rbx ad --help` says what each of its commands does.
 
 ### Bug fixes

@@ -229,19 +229,32 @@ pub(crate) struct StudioCloseArgs {
 
 #[derive(Args)]
 pub(crate) struct MultiEditArgs {
+    #[arg(help = "Script file, or the path of a script in Studio")]
     file: String,
     // The first pair is two values of their own: clap lets a single value
     // start with a hyphen (a Luau comment) and still reads the options after
     // it, which it cannot do for a value list.
-    #[arg(value_name = "OLD", allow_hyphen_values = true)]
+    #[arg(
+        value_name = "OLD",
+        allow_hyphen_values = true,
+        help = "Text to find; it must occur once unless --all is given"
+    )]
     old: String,
-    #[arg(value_name = "NEW", allow_hyphen_values = true)]
+    #[arg(
+        value_name = "NEW",
+        allow_hyphen_values = true,
+        help = "Text to put there"
+    )]
     new: String,
     #[arg(help = "More replacements", value_names = ["OLD", "NEW"], num_args = 0..)]
     more: Vec<String>,
-    #[arg(short, long)]
+    #[arg(short, long, help = "Replace every occurrence")]
     all: bool,
-    #[arg(short, long)]
+    #[arg(
+        short,
+        long,
+        help = "Create the script as this class; OLD is empty then"
+    )]
     class: Option<String>,
     #[command(flatten)]
     bridge: BridgeConnectionArgs,
@@ -302,7 +315,8 @@ pub(crate) struct InputArgs {
     #[arg(
         required_unless_present_any = ["result", "shot", "read"],
         trailing_var_arg = true,
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        help = "Actions in order, listed below"
     )]
     actions: Vec<String>,
     #[command(flatten)]
