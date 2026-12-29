@@ -378,7 +378,7 @@ impl CloudMethod {
 const BATCH_HELP: &str = r#"The requests run one after the other, up to the first that fails:
   {"requests": [
     {"method": "GET", "path": "/cloud/v2/users/1"},
-    {"method": "PATCH", "path": "/cloud/v2/universes/{universe}", "query": {"updateMask": "displayName"}, "body": {"displayName": "Name"}}
+    {"method": "PATCH", "path": "/cloud/v2/universes/{universe}/places/{place}", "query": {"updateMask": "displayName"}, "body": {"displayName": "Lobby"}}
   ]}
 A request also takes id, which its answer repeats, pathParams, form, files, headers, outputFile and timeoutSeconds."#;
 

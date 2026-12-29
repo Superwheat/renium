@@ -189,6 +189,11 @@ pub(crate) const ONLINE: &[(&str, &str, &str)] = &[
         "download",
     ),
     (
+        "oc place update",
+        "Change the name, description or player limit of a place; the start place's name and text are the game's",
+        "description title",
+    ),
+    (
         "oc place history",
         "Published versions of the live place, with author and time",
         "older",

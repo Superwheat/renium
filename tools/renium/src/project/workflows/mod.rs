@@ -4730,6 +4730,7 @@ mod tests {
             ("turn off automatic updates", "rbx upd auto: ", ""),
             ("read a datastore in the test", "rbx play --saves: ", ""),
             // What `rbx oc` does with the published game.
+            ("change the game description", "rbx oc place update: ", ""),
             ("download a game", "rbx oc fetch: ", "rbx docs "),
             ("ban a player", "rbx oc restriction ban: ", "## Bans"),
             (
