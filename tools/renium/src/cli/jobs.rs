@@ -15,10 +15,11 @@ const JOBS: &[(&str, &str)] = &[
     ("play -s", "start game"),
     ("play -r", "restart rerun game"),
     ("play -p 2", "two second several players multiplayer"),
+    ("--version", "version"),
     ("play --seed", "seed"),
     (
         "play --with",
-        "try trial experiment temporary temporarily swap old version versions build other module without project test",
+        "try trial experiment temporary temporarily swap old version versions build other module without project",
     ),
     (
         "play --random",
@@ -226,7 +227,6 @@ const JOBS: &[(&str, &str)] = &[
         "terrain",
         "heightmap height map world landscape ground voxel biome cave island mountain hill river scatter hole unreachable",
     ),
-    ("--version", "version"),
 ];
 
 /// Jobs around the published game, which `rbx oc` does: what each command does
