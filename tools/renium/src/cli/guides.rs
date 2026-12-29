@@ -41,7 +41,7 @@ const TOOLS: &str = "studio file files offline test tests testing measure benchm
     gfx quality perf memory";
 
 /// Words that ask for a page of Roblox even beside one of `TOOLS`.
-const GAMES: &str = "store queue service humanoid tween raycast animator datastore";
+const GAMES: &str = "gamepass robux store queue service humanoid tween raycast animator datastore";
 
 const TEXT_LIMIT: usize = 1800;
 const OTHERS: usize = 3;
