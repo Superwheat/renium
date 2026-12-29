@@ -157,26 +157,28 @@ function BridgeScriptDocuments.setSource(
 	local token = if instance:IsDescendantOf(game) and ctx ~= nil
 		then ctx.expectPropertyEvent(instance, "Source", source)
 		else nil
+	-- An open tab is edited as a whole. UpdateSourceAsync replaces only as much
+	-- of its text as the script has, so the end of a longer one would stay. An
+	-- edit that gives the tab the text it shows does not reach the script.
 	if document ~= nil then
 		local documentOk = setOpenDocumentSource(document, source, ctx, beforeWrite)
 		if documentOk and readsAs(instance, source) then
 			return true, nil
 		end
-	end
-
-	local updateOk = pcall(function()
-		local scriptEditorService = ScriptEditorService :: any
-		scriptEditorService:UpdateSourceAsync(instance, function()
-			if ctx and ctx.assertSessionOwnership then
-				ctx.assertSessionOwnership()
-			end
-			if beforeWrite then
-				beforeWrite()
-			end
-			return source
+	elseif
+		pcall(function()
+			local scriptEditorService = ScriptEditorService :: any
+			scriptEditorService:UpdateSourceAsync(instance, function()
+				if ctx and ctx.assertSessionOwnership then
+					ctx.assertSessionOwnership()
+				end
+				if beforeWrite then
+					beforeWrite()
+				end
+				return source
+			end)
 		end)
-	end)
-	if updateOk and (document == nil or readsAs(instance, source)) then
+	then
 		return true, nil
 	end
 	local ok, err = pcall(function()

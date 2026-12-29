@@ -89,6 +89,50 @@ fn collect_and_apply_editor_changes(
     changes
 }
 
+/// A folder of the project that links to another of its folders is sent where
+/// the link stands, as a push of everything sends it.
+#[test]
+fn a_push_of_named_files_sends_what_is_behind_a_link() {
+    let root = temp_dir("push-behind-a-link");
+    let storage = root.join("src/ServerStorage");
+    fs::create_dir_all(&storage).unwrap();
+    fs::create_dir_all(root.join("ext/Mods")).unwrap();
+    fs::write(root.join("ext/Mods/Mod.luau"), "return 217").unwrap();
+    fs::write(root.join("renium.project.jsonc"), "{}").unwrap();
+    settings_document(vec![settings_instance(
+        "storage",
+        "ServerStorage",
+        "ServerStorage",
+        None,
+    )])
+    .write_file(&service_settings_path(&storage))
+    .unwrap();
+    let link = storage.join("Mods");
+    crate::automation::reconcile::create_symlink(&root.join("ext/Mods"), &link, true).unwrap();
+    for path in [
+        "src/ServerStorage/Mods/Mod.luau",
+        "src/ServerStorage",
+        "src",
+    ] {
+        let changes = collect_editor_changes(&PushEditorChangesArgs {
+            changed_paths: vec![path.into()],
+            ..PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                BridgeConnectionArgs::local(0.0),
+            )
+        })
+        .unwrap();
+        let sent = changes.source_changes.iter();
+        let sent = sent.map(|change| change.path_segments.join("."));
+        let sent = sent.collect::<Vec<_>>();
+        assert_eq!(sent, ["ServerStorage.Mods.Mod"], "{path}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_pushed_reference_into_another_service_carries_its_targets_current_path() {
     let project_root = temp_dir("push-outside-reference");

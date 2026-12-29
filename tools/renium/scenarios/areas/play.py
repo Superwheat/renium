@@ -10,6 +10,7 @@ the real one, so what lasts a while there is timed by the clock of the test.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -1985,10 +1986,23 @@ def advanced_performance_profile(ctx: Context):
         ctx.rbx("pf", "off", ok=None, timeout=120)
 
 
+def _keeps_global_sound(row):
+    """The mode of every Studio is a setting of the user: a row leaves the one it found."""
+    @functools.wraps(row)
+    def kept(ctx: Context):
+        found = ctx.rbx("audio", "status", "--global", timeout=60).get("mode")
+        try:
+            row(ctx)
+        finally:
+            ctx.rbx("audio", found or "off", "--global", ok=None, timeout=60)
+
+    return kept
+
+
+@_keeps_global_sound
 def audio_mute_and_unmute(ctx: Context):
     """PLAY-126: audio status reports the mode and sessions; mute mutes every session, unmute and off clear
-    it, auto mutes the unfocused scratch Studio; a client's mute leaves the other client alone. The runner
-    keeps every scratch Studio in global auto mode, so the row clears that first and restores it after."""
+    it, auto mutes the unfocused scratch Studio; a client's mute leaves the other client alone."""
     ctx.open_studio()
     if HEADLESS:
         ctx.expect("never heard" in str(ctx.rbx("audio", "mute", timeout=60).get("note")), "audio mute without a window")
@@ -2016,16 +2030,18 @@ def audio_mute_and_unmute(ctx: Context):
             ctx.rbx("audio", "off", "--player", "1", ok=None, timeout=60)
             _stop(ctx)
     finally:
-        ctx.rbx("audio", "auto", "--global", ok=None, timeout=60)
         ctx.rbx("audio", "off", ok=None, timeout=60)
 
 
+@_keeps_global_sound
 def audio_global_mode(ctx: Context):
     """PLAY-127: audio auto --global covers a Studio window opened after it; off --global releases it."""
     ctx.open_studio()
     if HEADLESS:
-        for mode in ("auto", "off", "auto"):
-            ctx.expect(ctx.rbx("audio", mode, "--global", timeout=60).get("processes") == [], f"audio {mode} --global without a window")
+        own = {c.get("pid") for c in ctx.rbx("cs", timeout=60).get("clients") or []}
+        for mode in ("auto", "off"):
+            reached = {p.get("pid") for p in ctx.rbx("audio", mode, "--global", timeout=60).get("processes") or []}
+            ctx.expect(own and not own & reached, f"audio {mode} --global reached a Studio without a window: {own & reached}")
         return
     _only_scratch_studio(ctx)
     try:
@@ -2040,7 +2056,6 @@ def audio_global_mode(ctx: Context):
     ctx.expect(released.ok, f"audio off --global: {released.json}")
     after = ctx.rbx("audio", "status", timeout=60)
     ctx.expect(after.get("mode") == "off", f"audio after off --global: {after.json}")
-    ctx.rbx("audio", "auto", "--global", ok=None, timeout=60)
 
 
 def access_approvals(ctx: Context):
