@@ -593,7 +593,7 @@ impl ExportProjectStage {
         } else {
             PathMap::new()
         };
-        let mut deferred = Vec::new();
+        let (mut copies, mut deferred) = (Vec::new(), Vec::new());
         for relative in &clone_paths {
             let source = project_root.join(relative);
             let destination = staged_root.join(relative);
@@ -611,22 +611,20 @@ impl ExportProjectStage {
                         .with_context(|| format!("Failed to create {}", destination.display()))?;
                     let store = source.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME);
                     if store.is_file() {
-                        copy_isolated_path(
-                            &store,
-                            &destination.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME),
-                        )?;
+                        let staged = crate::system::files::SERVICE_SETTINGS_FILE_NAME;
+                        copies.push((store, destination.join(staged)));
                     }
                     for (path, state) in own.at_and_below(relative) {
                         let staged = staged_root.join(path);
                         if matches!(state, PublishEntryState::Directory) {
                             fs::create_dir_all(staged)?;
                         } else {
-                            copy_isolated_path(&project_root.join(path), &staged)?;
+                            copies.push((project_root.join(path), staged));
                         }
                     }
                 }
                 Ok(_) if background_copy && captured_store_set.contains(relative) => {
-                    copy_isolated_path(&source, &destination)?;
+                    copies.push((source, destination));
                 }
                 Ok(metadata)
                     if use_virtual_scripts
@@ -650,10 +648,11 @@ impl ExportProjectStage {
                 Ok(metadata) if background_copy && (metadata.is_dir() || is_store) => {
                     deferred.push((source, destination));
                 }
-                Ok(_) => copy_isolated_path(&source, &destination)?,
+                Ok(_) => copies.push((source, destination)),
                 Err(_) => {}
             }
         }
+        (copies.par_iter()).try_for_each(|(from, to)| copy_isolated_path(from, to))?;
 
         let staged_loaded = (loaded.as_ref())
             .map(|loaded| {
