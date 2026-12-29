@@ -59,7 +59,7 @@ int main()
     check(took >= 300ms && took < 4s && text == "tried", "the server waits until its copy is ready");
     fs::create_directories(folder);
     const auto alone = started("StartServer");
-    check(alone >= 4s && alone < 10s, "a folder nobody serves holds a server up only for seconds");
+    check(alone >= 4s && alone < 10s && !fs::exists(folder), "a folder nobody serves holds one server up for seconds");
     std::error_code error;
     fs::remove_all(root, error);
     return failed;

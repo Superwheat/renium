@@ -28,5 +28,7 @@ static void start(const renium_players::Arguments& server)
     while (std::filesystem::exists(folder, error)
         && std::chrono::steady_clock::now() - began < (std::filesystem::exists(folder / "taken", error) ? 120s : 5s))
         std::this_thread::sleep_for(2ms);
+    // The next server need not wait for nobody again.
+    std::filesystem::remove_all(folder, error);
 }
 }
