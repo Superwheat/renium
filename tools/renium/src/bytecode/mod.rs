@@ -31,7 +31,9 @@ pub(crate) mod value_text;
 
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
-use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
+use crate::automation::reconcile::history::{
+    KeptFiles, begin_writes, end_writes, keep_files, record_published_files,
+};
 use crate::automation::reconcile::{InLine, locked_in_line};
 use crate::automation::requires::{note_requires, placed_path};
 use crate::automation::tools::{has_script_extension, script_named};
@@ -94,9 +96,9 @@ use crate::settings::instance::{self as instance_api, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
-    Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key, is_gone,
-    local_state_of, path_key, read_file_if_present, service_settings_path, set_path_readonly,
-    validate_filesystem_instance_name, write_bytes_if_changed,
+    PreparedFile, Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key,
+    is_gone, local_state_of, path_key, read_file_if_present, service_settings_path,
+    set_path_readonly, validate_filesystem_instance_name, write_bytes_if_changed,
 };
 use crate::system::listing::{ListedOnce, Listing, is_folder, list_again, read_again};
 
@@ -6032,6 +6034,18 @@ fn emptied_links(
     Ok(emptied)
 }
 
+/// The folders that files at `paths` lack, each before those in it.
+fn missing_folders<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut missing = BTreeSet::new();
+    for mut folder in paths.filter_map(|path| path.parent()) {
+        while !missing.contains(folder) && !folder.exists() {
+            missing.insert(folder.to_path_buf());
+            folder = (folder.parent()).context("Source path has no existing ancestor")?;
+        }
+    }
+    Ok(missing.into_iter().collect())
+}
+
 /// Writes and removes an edit's files: a file moved to a name in another
 /// letter case on a file system that ignores case is renamed in place before
 /// any other file is written, and a removal that names a file the edit writes
@@ -6110,7 +6124,23 @@ fn write_file_mutations(
         .collect::<Vec<_>>();
     let mut created_directories = Vec::new();
     let mut started = Vec::new();
+    let mut notes = Vec::new();
     let apply = (|| -> Result<()> {
+        // All that takes room on the disk comes before the first change.
+        let missing = missing_folders(writes.keys())?;
+        let files = paths.len() + case_moves.len() + links.len();
+        notes = begin_writes(&history, files, &missing)?;
+        for folder in missing {
+            fs::create_dir_all(&folder)
+                .with_context(|| format!("Failed to create {}", folder.display()))?;
+            created_directories.push(folder);
+        }
+        let mut prepared = Vec::new();
+        for (path, bytes) in writes {
+            if !case_paths.contains(&exact_path_key(path)) {
+                prepared.extend(PreparedFile::of(path, bytes)?);
+            }
+        }
         for (index, (from, to, _)) in case_moves.iter().enumerate() {
             let renamed = from.file_name() != to.file_name();
             if renamed {
@@ -6121,24 +6151,8 @@ fn write_file_mutations(
             started.push((index, renamed));
             write_bytes_if_changed(to, &writes[*to])?;
         }
-        for (path, bytes) in writes {
-            if case_paths.contains(&exact_path_key(path)) {
-                continue;
-            }
-            if let Some(parent) = path.parent() {
-                let mut missing = Vec::new();
-                let mut current = parent;
-                while !current.exists() {
-                    missing.push(current.to_path_buf());
-                    current = current
-                        .parent()
-                        .context("Source path has no existing ancestor")?;
-                }
-                fs::create_dir_all(parent)?;
-                missing.reverse();
-                created_directories.extend(missing);
-            }
-            write_bytes_if_changed(path, bytes)?;
+        for file in prepared {
+            file.publish()?;
         }
         for path in removals {
             let key = exact_path_key(path);
@@ -6172,12 +6186,12 @@ fn write_file_mutations(
         false => list_again(),
     }
     let Err(error) = apply else {
+        end_writes(notes);
         if let Some(in_line) = in_line {
             in_line.after_write(writes.keys().chain(removals));
         }
         return Ok(());
     };
-    history.into_iter().for_each(KeptFiles::withdraw);
     let mut rollback_errors = Vec::new();
     for (path, original) in paths.iter().zip(originals).rev() {
         let restore = if let Some(original) = original {
@@ -6229,10 +6243,13 @@ fn write_file_mutations(
         }
     }
     if rollback_errors.is_empty() {
+        end_writes(notes);
+        history.into_iter().for_each(KeptFiles::withdraw);
         Err(error)
     } else {
+        // The notes stay, and the next command takes the edit back by them.
         Err(error).context(format!(
-            "Filesystem rollback was incomplete: {}",
+            "The edit failed, and what it had written could not all be taken back: the next command in this project tries that again. {}",
             rollback_errors.join("; ")
         ))
     }

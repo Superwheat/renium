@@ -134,13 +134,10 @@ fn create_adapter_stage(loaded: &LoadedProject, name: &str) -> Result<Projection
 
 fn load_adapter_baseline(loaded: &LoadedProject) -> Result<(PathBuf, AdapterBaseline)> {
     let path = loaded.root.join(".renium").join("adapter-baseline.json");
-    let baseline = if path.is_file() {
-        serde_json::from_slice::<AdapterBaseline>(&fs::read(&path)?)
-            .with_context(|| format!("Invalid adapter baseline {}", path.display()))?
-    } else {
-        AdapterBaseline::default()
-    };
-    Ok((path, baseline))
+    // One that a power cut left torn is no baseline.
+    let bytes = read_file_if_present(&path)?;
+    let baseline = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    Ok((path, baseline.unwrap_or_default()))
 }
 
 pub(super) fn build_adapters(loaded: &LoadedProject, check: bool) -> Result<()> {

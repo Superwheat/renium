@@ -3844,6 +3844,28 @@ impl LiveLoop {
         self.git_works.is_some()
     }
 
+    /// Takes back what a command wrote that was stopped halfway, before it goes
+    /// to Studio.
+    fn take_back_unfinished(&self) {
+        if !self.push_ready {
+            return;
+        }
+        let root = Path::new(&self.context.root);
+        match super::reconcile::history::take_back_unfinished(root) {
+            Ok(commands) => {
+                for command in commands {
+                    log_global(
+                        2,
+                        format_args!(
+                            "[renium] took back what `rbx {command}` had written when it was stopped"
+                        ),
+                    );
+                }
+            }
+            Err(error) => self.control.fail(format!("{error:#}")),
+        }
+    }
+
     /// Looks for the stores the project lost: the news of a removed one can
     /// come after that of a file beside it.
     fn look_for_stores(&mut self) {
@@ -4730,6 +4752,7 @@ impl LiveLoop {
                 thread::sleep(EVENT_DEBOUNCE);
                 continue;
             }
+            self.take_back_unfinished();
             self.hold_missing_stores();
             if self.maybe_push()? {
                 continue;

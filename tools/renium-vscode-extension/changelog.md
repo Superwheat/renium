@@ -8,6 +8,10 @@
 
 ### Bug fixes
 
+- **A command that is cut off leaves no half edit.** When `rbx` was ended, the computer went off or the terminal was closed while a command moved, renamed, copied or removed something, some files were changed and others not, and repeating the command made a second copy beside the first (`Box_2`). The next command now takes back what the stopped one had written and says so. Files you edited in between stay as they are. The same holds for `rbx pl` and `rbx pi`, whose replaced files stayed in a hidden folder before, and for `rbx rev` and `rbx init --with baseplate`.
+- **A full disk changes nothing.** A command that ran out of room while it wrote several files could not take back the first ones either, because that needs room too. Now everything is written before the first file changes, so it stops with the project as it was.
+- **Damaged files after a power cut.** A command that cannot read a store in `instances/` names the damaged file and how to get it back. A damaged note of Renium's own no longer stops `rbx pi` and `rbx bep`.
+- **A background process that ends while it starts.** The command says so after a second instead of waiting 12 seconds and advising to stop a process that is not there.
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 - **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 

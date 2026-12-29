@@ -2,7 +2,7 @@
 //! arbitrary code already running as the OS user. Keys never enter Studio.
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -124,6 +124,11 @@ impl Authority {
         let directory = path
             .parent()
             .context("Missing private credential directory")?;
+        Self::written(&seed, &path, directory, port)
+            .with_context(|| format!("Could not keep a key in {}", directory.display()))
+    }
+
+    fn written(seed: &[u8; 32], path: &Path, directory: &Path, port: u16) -> Result<Self> {
         fs::create_dir_all(directory)
             .with_context(|| format!("Could not create {}", directory.display()))?;
         if fs::symlink_metadata(directory)?.file_type().is_symlink() {
@@ -134,19 +139,19 @@ impl Authority {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
         }
-        let kept = protect(&seed)?;
+        let kept = protect(seed)?;
         // A daemon that starts beside this one must not take the key written
         // here for the one the port had before.
         let mut turn = fs::File::options();
         let turn = turn.create(true).truncate(false).write(true);
         let turn = turn.open(directory.join("keys.lock"))?;
         let _ = turn.lock_shared();
-        crate::system::files::atomic_write_note(&path, &kept)?;
+        crate::system::files::atomic_write_note(path, &kept)?;
         let _ = turn.unlock();
         if turn.try_lock().is_ok() {
             prune_stale_keys(directory, port);
         }
-        Ok(Self::new(SigningKey::from_bytes(&seed).verifying_key()))
+        Ok(Self::new(SigningKey::from_bytes(seed).verifying_key()))
     }
 
     fn new(key: VerifyingKey) -> Self {

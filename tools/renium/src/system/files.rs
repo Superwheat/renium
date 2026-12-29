@@ -619,18 +619,45 @@ pub(crate) fn write_bytes_if_changed(path: &Path, content: &[u8]) -> Result<()> 
 }
 
 pub(crate) fn write_bytes_if_changed_in_existing_dir(path: &Path, content: &[u8]) -> Result<()> {
-    let (contents_match, was_readonly) = file_contents_match(path, content)?;
-    if contents_match {
-        return Ok(());
+    let prepared = PreparedFile::of(path, content)?;
+    prepared.map_or(Ok(()), PreparedFile::publish)
+}
+
+/// A file that is written, but not in its place yet. It goes again where it
+/// never gets there.
+pub(crate) struct PreparedFile {
+    temp_path: PathBuf,
+    path: PathBuf,
+    was_readonly: bool,
+}
+
+impl PreparedFile {
+    /// None where `path`, in a folder that exists, holds the `content` already.
+    pub(crate) fn of(path: &Path, content: &[u8]) -> Result<Option<Self>> {
+        let (contents_match, was_readonly) = file_contents_match(path, content)?;
+        if contents_match {
+            return Ok(None);
+        }
+        let prepared = Self {
+            temp_path: temp_path_for(path),
+            path: path.to_path_buf(),
+            was_readonly,
+        };
+        fs::write(&prepared.temp_path, content)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+        Ok(Some(prepared))
     }
 
-    let temp_path = temp_path_for(path);
-    if let Err(error) = fs::write(&temp_path, content) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error).with_context(|| format!("Failed to write {}", path.display()));
+    pub(crate) fn publish(self) -> Result<()> {
+        let prepared = std::mem::ManuallyDrop::new(self);
+        publish_temp_with_permissions(&prepared.temp_path, &prepared.path, prepared.was_readonly)
     }
+}
 
-    publish_temp_with_permissions(&temp_path, path, was_readonly)
+impl Drop for PreparedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp_path);
+    }
 }
 
 /// The local state of the project `folder` is in, which Git leaves out, and
