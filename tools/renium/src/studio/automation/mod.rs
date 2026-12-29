@@ -271,7 +271,7 @@ pub(crate) fn execute_luau_command(mut args: ExecuteLuauArgs) -> Result<()> {
     print_json_output(&result, false)
 }
 
-/// The daemon request of `rbx l` and `rbx lc`. `keepAlive` marks the run as
+/// The daemon request of `rbx l` and `rbx lc`. `keepAliveSeconds` marks the run as
 /// the user's own, which no chunk Renium composes itself carries.
 fn luau_command_parameters(args: &ExecuteLuauArgs, timeout: f64) -> Value {
     json!({
@@ -288,7 +288,7 @@ fn luau_command_parameters(args: &ExecuteLuauArgs, timeout: f64) -> Value {
         "collect": args.runner.collect,
         "stop": args.runner.stop,
         "lifetime": args.runner.lifetime,
-        "keepAlive": true,
+        "keepAliveSeconds": LUAU_KEEP_ALIVE_SECONDS,
         "bridgeWaitSeconds": args.bridge.wait_seconds,
         "bridgePorts": args.bridge.ports,
     })
@@ -762,6 +762,9 @@ fn ensure_luau_ok_in_context(
 /// for the next.
 const LUAU_KEEP_ALIVE_SECONDS: f64 = 120.0;
 
+/// The same for the setup of a test, which stays as long as the test runs.
+const SETUP_KEEP_ALIVE_SECONDS: f64 = 86_400.0;
+
 /// The `executeLuau` request of a user's chunk. A detached runner carries its
 /// own lifetime; any other run that may land in a Play runtime asks the
 /// plugin to keep its runner under `keepAliveSeconds`, a parameter the Edit
@@ -776,8 +779,10 @@ fn user_luau_request(
     if let Some(name) = runner.detach.as_deref() {
         request["detach"] = json!(runner_name(name)?);
         request["lifetimeSeconds"] = json!(runner.lifetime.max(1.0));
-    } else if runner.keep_alive && target != BridgeTarget::Edit {
-        request["keepAliveSeconds"] = json!(LUAU_KEEP_ALIVE_SECONDS);
+    } else if let Some(seconds) = runner.keep_alive
+        && target != BridgeTarget::Edit
+    {
+        request["keepAliveSeconds"] = json!(seconds);
         request["goesOn"] = json!(frames::goes_on(code));
     }
     Ok(request)
@@ -1025,7 +1030,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
         request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
         request["tracking"] = json!(args.tracking);
     }
-    let kept = request.get("keepAliveSeconds").is_some();
+    let kept = request["keepAliveSeconds"].as_f64();
     let limit = timeout + 10.0;
     let (mut result, lift) = send_luau(bridge, target, player, request, Some(&written), limit)?;
     if result["timedOut"] == true
@@ -1048,7 +1053,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     if args.runner.detach.is_some() && result.get("detached").is_none() {
         bail!("The Studio plugin predates detached runners; run rbx setup and restart Studio");
     }
-    if kept {
+    if kept.is_some() {
         strip_kept_runner_fields(&mut result);
     }
     if let Some(lift) = lift {
@@ -1058,16 +1063,15 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
                 runner_lift(bridge, target, player, name),
                 args.runner.lifetime,
             ),
-            None if kept && frames::goes_on(&written) => fps::leave_on(
-                lift,
-                runner_lift(bridge, target, player, ""),
-                LUAU_KEEP_ALIVE_SECONDS,
-            ),
-            None => {}
+            None => {
+                if let Some(seconds) = kept.filter(|_| frames::goes_on(&written)) {
+                    fps::leave_on(lift, runner_lift(bridge, target, player, ""), seconds);
+                }
+            }
         }
     }
     // Advice goes to the runs a caller wrote, not to chunks Renium composes.
-    if args.runner.keep_alive && args.runner.detach.is_none() {
+    if args.runner.keep_alive.is_some() && args.runner.detach.is_none() {
         let resent = sent_whole
             .then(|| lock_token_advice().resent(&written))
             .flatten()
@@ -1444,6 +1448,9 @@ impl PlayFixture {
             let mut params =
                 result_chunk_parameters(code, "server", args.until_timeout.max(1.), args);
             params["editRuntimeId"] = result["editRuntimeId"].clone();
+            if name == "setup" {
+                params["keepAliveSeconds"] = json!(SETUP_KEEP_ALIVE_SECONDS);
+            }
             params["ownedLaunch"] = json!(
                 args.owned_launch
                     .as_deref()

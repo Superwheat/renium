@@ -2851,8 +2851,8 @@ fn luau_operation(
         reconcile::place_targets(&mut chunk.given, &synced, &Default::default())?;
         chunk.placed = Standing::All;
     }
-    let step =
-        parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
+    let step = parsed.runner.keep_alive.is_some()
+        && (parsed.server || parsed.client || parsed.player.is_some());
     let run = |chunk: Option<&StudioChunk>, tracking: Option<Value>| {
         let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
         let code = chunk.map_or(parsed.code, |chunk| Some(chunk.text()));
