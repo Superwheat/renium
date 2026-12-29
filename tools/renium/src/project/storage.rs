@@ -2,6 +2,7 @@
 //!
 //! Loaded projects register their exact source root. Temporary projections keep
 //! the self-contained legacy layout; they must never resolve into a real project.
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -224,24 +225,32 @@ pub(crate) fn project_roots() -> Vec<PathBuf> {
 }
 
 /// The root and source folder of the loaded project that holds `path`, with
-/// the path inside it. The copies under `.renium` belong to none.
+/// the path inside it. What a project maps beside itself is its own where that
+/// is in no other project. The copies under `.renium` belong to none.
 pub(crate) fn project_of(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let path = absolutize_for_daemon(path);
     if path.iter().any(|part| part == ".renium") {
         return None;
     }
+    let key = path_key(&path);
     let layouts = LAYOUTS.get()?.read().unwrap_or_else(|e| e.into_inner());
-    let path_in = |layout: &StoreLayout| as_in_project(&layout.project, path.clone());
     let depth = |layout: &StoreLayout| layout.project.components().count();
     let selected = crate::app::context::project_override();
-    let layout = layouts
-        .values()
-        .filter(|layout| !layout.nested)
-        .filter(|layout| {
-            path_key(&path_in(layout)).starts_with(&format!("{}/", path_key(&layout.project)))
-        })
-        .max_by_key(|layout| (layout.is_selected(selected.as_ref()), depth(layout)))?;
-    let inside = path_in(layout).components().skip(depth(layout)).collect();
+    let holding = layouts.values().filter(|layout| !layout.nested);
+    let holding = holding.filter_map(|layout| {
+        if key.starts_with(&format!("{}/", path_key(&layout.project))) {
+            return Some((layout, true, Cow::Borrowed(&path)));
+        }
+        let beside = as_in_project(&layout.project, path.clone());
+        let mut mapped = layout.mapped.stores.iter();
+        let is_mapped = mapped.any(|(source, _)| beside.starts_with(source));
+        is_mapped.then_some((layout, false, Cow::Owned(beside)))
+    });
+    let (layout, _, path) = holding.max_by_key(|(layout, is_inside, _)| {
+        let is_selected = layout.is_selected(selected.as_ref());
+        (is_selected, *is_inside, depth(layout))
+    })?;
+    let inside = path.components().skip(depth(layout)).collect();
     Some((layout.project.clone(), layout.source.clone(), inside))
 }
 
@@ -937,6 +946,38 @@ mod tests {
         hold()?;
         config::load_project(None, Some(&files))?;
         assert!(!olds[0].exists() && olds[1].exists());
+        Ok(())
+    }
+
+    #[test]
+    fn projects_side_by_side_keep_their_files_apart() -> Result<()> {
+        let repo = crate::tests::support::temp_dir("side-by-side");
+        let _cleanup = OnDrop::new(|| {
+            forget(&repo.join("lobby"));
+            forget(&repo.join("race"));
+            let _ = fs::remove_dir_all(&repo);
+        });
+        for (game, path) in [("lobby", "../shared"), ("race", "src")] {
+            for folder in ["src", "../shared", "../other"] {
+                fs::create_dir_all(repo.join(game).join(folder))?;
+            }
+            let tree =
+                json!({"$className": "DataModel", "ReplicatedStorage": {"Kit": {"$path": path}}});
+            let file = repo.join(game).join("default.project.json");
+            fs::write(&file, json!({"name": game, "tree": tree}).to_string())?;
+            config::load_project(Some(&file), None)?;
+        }
+        for (path, holder) in [
+            ("race/src/A.luau", Some(("race", "src/A.luau"))),
+            ("lobby/src/A.luau", Some(("lobby", "src/A.luau"))),
+            ("shared/A.luau", Some(("lobby", "../shared/A.luau"))),
+            ("other/A.luau", None),
+        ] {
+            let found = project_of(&repo.join(path)).map(|(project, _, inside)| (project, inside));
+            let holder =
+                holder.map(|(project, inside)| (repo.join(project), PathBuf::from(inside)));
+            assert_eq!(found, holder, "{path}");
+        }
         Ok(())
     }
 
