@@ -4025,6 +4025,39 @@ fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Res
     Ok(())
 }
 
+/// Studio's copy of a store that the files lost is what it held before a push.
+#[test]
+fn a_script_sent_where_its_store_was_gone_is_known_to_the_next_push() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("solo", "Solo", "StringValue", "root"),
+            ("own", "Own", "Folder", "root2"),
+        ],
+    )?;
+    let store = day.root.join(&day.scopes["ServerStorage"][0]);
+    fs::remove_file(&store)?;
+    let folder = day.root.join("src/ServerStorage");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("Tool.luau"), "return 'tool'\n")?;
+    day.run_next("ps --replace-studio")?;
+    day.run_next("lon")?;
+    assert!(store.is_file());
+    let mut document = SettingsBytecode::read_file(&store)?;
+    let own = (document.instances.iter_mut()).find(|row| row.name == "Own");
+    let own = own.context("the store has no such row")?;
+    own.attributes.insert("Kind".into(), json!("files"));
+    document.write_file(&store)?;
+    (day.studio.borrow_mut().nodes.get_mut("solo").unwrap()).value = Some("studio".into());
+    day.run_next("ps")?;
+    let studio = day.studio.borrow().clone();
+    assert_eq!(studio.nodes["own"].attributes["Kind"], "files");
+    assert!((studio.nodes.values()).any(|node| node.name == "Tool"));
+    assert!(folder.join("Tool.luau").is_file());
+    Ok(())
+}
+
 /// The last save has the scripts in the other form of their files, one with the
 /// text that its file still has.
 #[test]
