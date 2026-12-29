@@ -3078,6 +3078,8 @@ fn push_compared_project(
         &promoted_services,
         &mut plan,
     )?;
+    let folders = stage.lacked_folders(&studio, &project)?;
+    plan.changed_paths.extend(folders.iter().cloned());
     log_reconcile_timing("full push plan", phase);
     log_full_push_plan(&plan);
     let mut order = plan.placed(context, order);
@@ -3100,7 +3102,7 @@ fn push_compared_project(
     order.extend(beside);
     plan.order.clone_from(&order);
     let pushed_services_for_scope: BTreeSet<String> =
-        services_for_snapshot_paths(context, &differences)
+        services_for_snapshot_paths(context, &(&differences | &folders))
             .into_iter()
             .chain(
                 plan.bulk_property_patches

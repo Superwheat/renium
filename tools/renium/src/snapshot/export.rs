@@ -934,14 +934,53 @@ impl ExportProjectStage {
         unsent.map(|unheld| unheld.path.clone()).collect()
     }
 
-    /// The files mapped to where Studio has nothing, as `held` has them.
-    pub(crate) fn lacked_by(&self, held: &ProjectSnapshot) -> Vec<PathBuf> {
+    /// The files mapped to where Studio has nothing, as `held` has them. What
+    /// only the files can hold says nothing of one that was never sent.
+    pub(crate) fn lacked_by(&self, held: &ProjectSnapshot) -> Result<Vec<PathBuf>> {
         use config::UnheldKind::{Gone, Unsent};
-        let unheld = self.unheld.lock_recover();
-        let lacked = (unheld.iter())
-            .filter(|it| matches!(it.kind, Gone | Unsent))
-            .filter(|it| held.entries.at_and_below(&it.path).next().is_none());
-        lacked.map(|unheld| unheld.path.clone()).collect()
+        let mut lacked = Vec::new();
+        for unheld in self.unheld.lock_recover().iter() {
+            let is_lacked = match unheld.kind {
+                Gone => held.entries.at_and_below(&unheld.path).next().is_none(),
+                Unsent => !self.makes_instances(held, &unheld.path)?,
+                _ => false,
+            };
+            if is_lacked {
+                lacked.push(unheld.path.clone());
+            }
+        }
+        Ok(lacked)
+    }
+
+    /// The mapped folders of `files` that `held` lacks and that no file in them
+    /// tells of.
+    pub(crate) fn lacked_folders(
+        &self,
+        held: &ProjectSnapshot,
+        files: &ProjectSnapshot,
+    ) -> Result<HashSet<PathBuf>> {
+        let mut folders = HashSet::new();
+        for path in self.lacked_by(held)? {
+            if matches!(files.entries.get(&path), Some(SnapshotEntry::Directory))
+                && !self.makes_instances(files, &path)?
+            {
+                folders.insert(path);
+            }
+        }
+        Ok(folders)
+    }
+
+    /// Whether a file of `files` at or below `path` makes an instance.
+    fn makes_instances(&self, files: &ProjectSnapshot, path: &Path) -> Result<bool> {
+        let below = (files.entries.at_and_below(path))
+            .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        if below.is_empty() || below.iter().any(|path| holds_instances(path)) {
+            return Ok(!below.is_empty());
+        }
+        let described = config::DescribedFiles::of(&self.project_root)?;
+        Ok(below.iter().any(|path| described.holds(path)))
     }
 
     /// Gives a capture of this stage those of `files` for the files that
@@ -7468,7 +7507,7 @@ mod publication_tests {
         stage.settle_unheld(&mut held, None)?;
         let kit = |path: &&PathBuf| path.starts_with("src/kit") || *path == store;
         assert_eq!(held.entries.keys().find(kit), None);
-        let lacked = stage.lacked_by(&held);
+        let lacked = stage.lacked_by(&held)?;
         assert_eq!(lacked, [Path::new("src/kit"), store]);
         let given = config::composed_services(root, services, &lacked)?;
         let mut given = given[&services[0]].instances.iter();

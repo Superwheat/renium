@@ -2062,7 +2062,7 @@ impl Coordinator {
         let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
             super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
         };
-        let (push_plan, prepared_documents) = build_reconcile_push_plan(
+        let (mut push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
             &mut changes,
@@ -2071,6 +2071,7 @@ impl Coordinator {
             &mut args,
             Some(&studio_guard),
         )?;
+        (push_plan.changed_paths).extend(stage.lacked_folders(&studio, &merged)?);
         drop(side_prepared);
         let state = pull_state_path(root, &setup.key);
         let order = match push_plan.is_empty() {
