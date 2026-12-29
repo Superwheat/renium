@@ -54,6 +54,20 @@ function BridgeScriptDocuments.readPropertySource(instance: Instance): (boolean,
 	end)
 end
 
+function BridgeScriptDocuments.normalizedSource(source: string): string
+	if string.find(source, "\r", 1, true) == nil then
+		return source
+	end
+	return (string.gsub(string.gsub(source, "\r\n", "\n"), "\r", "\n"))
+end
+
+-- Whether the script holds this text now. Its open tab can show another one:
+-- Studio does not always bring a source a script was given into an open tab.
+local function readsAs(instance: Instance, source: string): boolean
+	local ok, current = BridgeScriptDocuments.readSource(instance)
+	return ok and BridgeScriptDocuments.normalizedSource(current) == BridgeScriptDocuments.normalizedSource(source)
+end
+
 local function documentLineEndCharacter(document: any, line: number): number
 	local okLine, lineText = pcall(document.GetLine, document, line)
 	if okLine and type(lineText) == "string" then
@@ -145,7 +159,7 @@ function BridgeScriptDocuments.setSource(
 		else nil
 	if document ~= nil then
 		local documentOk = setOpenDocumentSource(document, source, ctx, beforeWrite)
-		if documentOk then
+		if documentOk and readsAs(instance, source) then
 			return true, nil
 		end
 	end
@@ -162,7 +176,7 @@ function BridgeScriptDocuments.setSource(
 			return source
 		end)
 	end)
-	if updateOk then
+	if updateOk and (document == nil or readsAs(instance, source)) then
 		return true, nil
 	end
 	local ok, err = pcall(function()
