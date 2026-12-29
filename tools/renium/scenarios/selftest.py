@@ -24,6 +24,8 @@ HERE = Path(__file__).resolve().parent
 WORK = Path(tempfile.mkdtemp(prefix="renium-scenario-selftest-"))
 # run.py reads its folders from the environment when it is imported.
 os.environ["LOCALAPPDATA"] = str(WORK / "local")
+os.environ["RENIUM_SCENARIO_REPORTS"] = str(WORK / "reports")
+os.environ["RENIUM_SCENARIO_FIXTURE"] = str(WORK)
 os.environ["RENIUM_SCENARIO_SCRATCH"] = str(WORK / "runs")
 os.environ["RENIUM_SCENARIO_RBX"] = sys.executable
 sys.path.insert(0, str(HERE))
@@ -43,7 +45,7 @@ parser.add_argument("--report-prefix", default="")
 args = parser.parse_args()
 assert args.child, "the driver marks every process it starts"
 case = json.loads(os.environ["SELFTEST_CASE"])
-reports = Path(os.environ["LOCALAPPDATA"]) / "Renium" / "scenario-reports"
+reports = Path(os.environ["RENIUM_SCENARIO_REPORTS"])
 wanted = [name for name in args.only.split(",") if name]
 phase = "shard" if args.shard else "serial"
 print("child", phase, wanted, "__SECRET__")
