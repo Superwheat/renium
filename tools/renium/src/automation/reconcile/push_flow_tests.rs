@@ -816,7 +816,7 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         let paths = std::slice::from_ref(&store);
         let stamped = stamps(root, paths)?;
         let sent = crate::snapshot::export::collect_publish_hashes(root, paths)?;
-        EditorSettingsTransaction::apply(&mut changes)?.commit();
+        EditorSettingsTransaction::apply(&mut changes, (root, root))?.commit();
         let written = store_writes(&changes)?;
         assert_eq!(written.len(), usize::from(!held));
         let holds = |written: &[_]| hold_what_was_sent((root, paths), (&stamped, &sent), written);

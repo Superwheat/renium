@@ -197,6 +197,7 @@
 - **One file for each script.** Where Studio opened a place again that had not been saved since a script got its first child, `rbx lon` left that script in the files twice, as `Name.luau` and `Name/init.luau`.
 - **New scripts beside a missing store file.** After `rbx ps --replace-studio` had sent a new script into a service whose store file was missing, a later push could delete the script in Studio again or stop with "Studio did not retain pushed project changes".
 - **References to what both sides moved.** Where Studio had renamed an instance and the files a folder above it, `rbx ps` and `rbx lon` asked which of two references to it to keep, though both led to the same instance. And when the files had moved an instance to another service, a reference to it could end up empty after the place was opened again without having been saved, or `rbx lon` wrote it with the old place, which the next `rbx pl` had to correct.
+- **New scripts keep their ID.** When Git or another program wrote a `.renium` store while a push sent a new script of it, a later push could send that script with another ID, in projects that map files. The push now adds the script to that store with the ID Studio got, and leaves the rest of the store as the other program wrote it.
 
 ## 0.7.8 - 2026-12-28
 

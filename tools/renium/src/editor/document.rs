@@ -258,6 +258,46 @@ impl EditorDocumentIndex {
         Ok(added.index)
     }
 
+    /// Gives `document` the instance `row` of `from`, which has the index
+    /// `held`, where it lacks it: with its id there and those it stands in, and
+    /// without their values. `None` where it has no place for it.
+    fn take_script(
+        &mut self,
+        document: &mut SettingsBytecode,
+        (from, held): (&SettingsBytecode, &Self),
+        row: usize,
+    ) -> Result<Option<usize>> {
+        let taken = &from.instances[row];
+        if self.ids(document).contains(&taken.settings_id) {
+            let same = |own: &SettingsBytecodeInstance| own.settings_id == taken.settings_id;
+            return Ok(document.instances.iter().position(same));
+        }
+        let Some(from_parent) = taken.parent_index else {
+            return Ok(editor_service_root_index(document, &taken.name));
+        };
+        let Some(parent) = self.take_script(document, (from, held), from_parent)? else {
+            return Ok(None);
+        };
+        let names = held.names(from, from_parent);
+        let Some((stem, _)) = names.by_stem.iter().find(|(_, child)| **child == row) else {
+            return Ok(None);
+        };
+        if let Some(child) = self.names(document, parent).by_stem.get(stem) {
+            return Ok(Some(*child));
+        }
+        let mut added = AddInstanceSpec::new(
+            Some(taken.settings_id.clone()),
+            taken.name.clone(),
+            taken.class_name.clone(),
+            Some(parent),
+        );
+        let context = taken.properties.get_key_value("RunContext");
+        (added.properties).extend(context.map(|(name, value)| (name.clone(), value.clone())));
+        let added = instance_api::add_instance_where(document, added, |_, _| false)?;
+        self.added(document, added.index);
+        Ok(Some(added.index))
+    }
+
     /// The instance that holds the one `spec` names.
     fn source_parent(
         &self,
@@ -288,6 +328,33 @@ impl EditorDocumentIndex {
         let parent = self.source_parent(document, spec)?;
         self.child_by_stem(document, parent, &spec.instance_stem)
     }
+}
+
+/// Gives `document` those of the `scripts`, by id and path, that it lacks and
+/// `from` holds, under their ids there. Says whether it lacked any.
+pub(crate) fn take_scripts<'a>(
+    document: &mut SettingsBytecode,
+    from: &SettingsBytecode,
+    scripts: impl Iterator<Item = (&'a str, &'a [String])>,
+) -> Result<bool> {
+    let rows = (from.instances.iter().enumerate())
+        .map(|(row, instance)| (instance.settings_id.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    let stands_at = |row: usize, path: &[String]| {
+        let around = std::iter::successors(Some(row), |row| from.instances[*row].parent_index);
+        let mut names = around.map(|row| from.instances[row].name.as_str());
+        let mut path = path.iter().rev();
+        names.all(|name| path.next().is_some_and(|other| other == name))
+    };
+    let held = EditorDocumentIndex::new(from);
+    let mut index = EditorDocumentIndex::new(document);
+    let count = document.instances.len();
+    for (id, path) in scripts {
+        if let Some(&row) = rows.get(id).filter(|row| stands_at(**row, path)) {
+            index.take_script(document, (from, &held), row)?;
+        }
+    }
+    Ok(document.instances.len() > count)
 }
 
 /// `ensure_editor_source_target_in_bytecode` with the document's index, which
