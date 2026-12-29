@@ -1964,8 +1964,7 @@ fn apply_undo(
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let mut paths = folders.changed_paths(&writes, &removals);
     let mut replaced = None;
-    as_undo(undone, || {
-        folders.apply(&writes, &removals)?;
+    let mut note = || -> Result<()> {
         for folder in storage::source_folders(root) {
             crate::bytecode::edit::prune_removed_source_dirs(&folder, &removals);
         }
@@ -1988,11 +1987,15 @@ fn apply_undo(
             replaced = Some(entry.id()?);
         }
         for id in undone {
-            mark_undone(entries, id, true).context(
-            "The files are restored, but the history could not note it; the next command tries that again",
-        )?;
+            mark_undone(entries, id, true)?;
         }
         Ok(())
+    };
+    as_undo(undone, || {
+        folders.apply(&writes, &removals)?;
+        note().context(
+            "The undo is done and the files are restored, but the history could not note it. The next command does that; do not undo it again",
+        )
     })?;
     if mapped {
         generate_project_sourcemap_at(root, &absolutize_under(root, source))?;

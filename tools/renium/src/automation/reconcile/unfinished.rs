@@ -309,11 +309,13 @@ fn swap_back(swaps: &Swaps, since: std::time::SystemTime) -> Result<bool> {
         let staged = swaps.staged.join(&path.relative);
         let backup = swaps.backups.join(&path.relative);
         let is_there = fs::symlink_metadata(destination).is_ok();
+        // A new file is linked into its place before its old name goes.
+        let is_linked = is_there && crate::bytecode::same_file(&staged, destination);
         let has_swapped = if path.replaces {
             fs::symlink_metadata(&backup).is_ok()
                 && (path.comes.is_none() || file_number(&backup) != path.comes)
         } else {
-            is_there && fs::symlink_metadata(&staged).is_err()
+            is_there && (is_linked || fs::symlink_metadata(&staged).is_err())
         };
         if !has_swapped {
             continue;
@@ -327,7 +329,11 @@ fn swap_back(swaps: &Swaps, since: std::time::SystemTime) -> Result<bool> {
             continue;
         }
         if is_there {
-            retry_denied(|| fs::rename(destination, &staged))
+            let take = || match is_linked {
+                true => fs::remove_file(destination),
+                false => fs::rename(destination, &staged),
+            };
+            retry_denied(take)
                 .with_context(|| format!("Failed to take {} back", destination.display()))?;
         }
         if path.replaces {
@@ -580,7 +586,8 @@ mod tests {
 
     #[test]
     fn the_next_command_puts_back_what_a_stopped_pull_moved_aside() -> Result<()> {
-        for (swapped, edited) in [(0, false), (1, false), (2, false), (2, true)] {
+        let stops = [(0, false), (1, false), (2, false), (2, true)].map(|stop| (stop, false));
+        for ((swapped, edited), linked) in stops.into_iter().chain([((2, false), true)]) {
             let (root, _cleanup) = project("unfinished-pull")?;
             let container = root.join(".renium/export-1-1-0");
             let [staged, backups] = ["project", "previous"].map(|name| container.join(name));
@@ -599,6 +606,9 @@ mod tests {
                 }
                 fs::create_dir_all(root.join(path).parent().unwrap())?;
                 fs::rename(staged.join(path), root.join(path))?;
+            }
+            if linked {
+                fs::hard_link(root.join(&paths[1]), staged.join(&paths[1]))?;
             }
             if edited {
                 std::thread::sleep(std::time::Duration::from_millis(20));
