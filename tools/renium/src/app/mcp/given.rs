@@ -426,8 +426,18 @@ mod tests {
     use crate::cli::queue::{asks_for_help, read};
 
     /// The commands a guide shows, each with the number of its line and
-    /// whether it is one of a code block, not one that a sentence names.
+    /// whether it is one of a code block, not one that a sentence names. A
+    /// sentence may leave out the `rbx`.
     fn examples(guide: &str) -> Vec<(usize, String, bool)> {
+        let is_command = |text: &&str| {
+            let Some((name, _)) = text.split_once(' ') else {
+                return false;
+            };
+            let line = ["rbx", name].map(std::ffi::OsString::from);
+            let commands = crate::cli::commands_for(&line);
+            // Wally is also a program of its own.
+            name == "rbx" || name != "wally" && commands.find_subcommand(name).is_some()
+        };
         let mut found = Vec::new();
         let mut in_block = false;
         for (at, line) in guide.lines().enumerate() {
@@ -439,7 +449,7 @@ mod tests {
                 found.extend(command.map(|command| (at + 1, command, true)));
             } else {
                 let quoted = line.split('`').skip(1).step_by(2);
-                let commands = quoted.filter(|text| text.starts_with("rbx "));
+                let commands = quoted.filter(is_command);
                 found.extend(commands.map(|text| (at + 1, text.to_string(), false)));
             }
         }
@@ -455,7 +465,7 @@ mod tests {
             "METHOD" => "get".to_string(),
             "CATEGORY" => "games".to_string(),
             name if is_name(name) => "1".to_string(),
-            word => word.to_string(),
+            word => word.replace("ARGUMENTS", "1"),
         });
         refused(&filled.collect::<Vec<_>>())?;
         Some(format!("{error:#}"))
