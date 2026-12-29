@@ -1570,9 +1570,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         .collect::<Vec<_>>();
     let local_count = studios.iter().filter(|studio| studio.local).count();
     if local_action == "ask" && local_count > 0 {
-        bail!(
-            "{local_count} connected local Studio place(s) need a close choice before the plugin can be updated: add --local-places save-and-close, leave-open or terminate"
-        );
+        bail!(crate::app::update::local_places_need_a_choice(local_count));
     }
     // One order for every update, so that two never wait for each other.
     studios.sort_by(|one, other| one.runtime_id.cmp(&other.runtime_id));

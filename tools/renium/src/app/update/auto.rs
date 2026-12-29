@@ -174,13 +174,6 @@ pub(super) fn refuse_when_busy() -> Result<()> {
     refuse_other_work(&allowed)
 }
 
-/// The helper that finishes an unattended update on Windows runs after that
-/// daemon was stopped: whatever runs now has started since.
-#[cfg(windows)]
-pub(super) fn refuse_when_anything_runs() -> Result<()> {
-    refuse_other_work(&[std::process::id()])
-}
-
 /// Starts the install of `version` when the daemon that asks is all that is
 /// left of Renium. Returns whether it started one.
 pub(crate) fn install_when_idle(
