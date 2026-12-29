@@ -72,9 +72,10 @@ impl<'a> Side<'a> {
             .collect()
     }
 
-    /// What everything under a row holds, each with its name.
-    fn inside(&self, row: usize) -> AHashMap<(&'a str, u64), usize> {
-        let mut inside = AHashMap::new();
+    /// What everything under a row holds, each with its name, and how much it
+    /// is.
+    fn inside(&self, row: usize) -> Inside<'a> {
+        let mut inside = AHashMap::<_, usize>::new();
         let mut open = self.children[row].clone();
         while let Some(row) = open.pop() {
             if self.alone[row] {
@@ -83,9 +84,12 @@ impl<'a> Side<'a> {
                 open.extend(&self.children[row]);
             }
         }
-        inside
+        let count = inside.values().sum();
+        (inside, count)
     }
 }
+
+type Inside<'a> = (AHashMap<(&'a str, u64), usize>, usize);
 
 /// What an instance holds, but for its name and what it refers to.
 fn held(instance: &SettingsBytecodeInstance) -> u64 {
@@ -196,11 +200,18 @@ impl Moves<'_> {
         if gone.is_empty() || gone.len() * new.len() > MOST_WEIGHED {
             return false;
         }
+        let with_inside = |side: usize, rows: Vec<usize>| {
+            let rows = rows.into_iter();
+            let rows = rows.map(|row| (row, self.sides[side].inside(row)));
+            rows.collect::<Vec<_>>()
+        };
+        let (gone, new) = (with_inside(0, gone), with_inside(1, new));
         let mut found = Vec::new();
-        for one in gone {
-            for other in new.iter().copied() {
+        for (one, inside) in &gone {
+            for (other, there) in &new {
+                let (one, other) = (*one, *other);
                 if let Some(kept) = self.kept([one, other]) {
-                    let likeness = self.likeness(one, other);
+                    let likeness = self.likeness([one, other], [inside, there]);
                     if likeness > 0.0 {
                         found.push((likeness + kept as f32, one, other));
                     }
@@ -219,7 +230,11 @@ impl Moves<'_> {
 
     /// The part of two instances and what is under them that is the same, or 0
     /// where they are rather two.
-    fn likeness(&self, one: usize, other: usize) -> f32 {
+    fn likeness(&self, [one, other]: [usize; 2], [inside, there]: [&Inside; 2]) -> f32 {
+        let most = inside.1.max(there.1);
+        if inside.1.min(there.1) + 1 < most.div_ceil(2) {
+            return 0.0;
+        }
         let [first, second] = &self.sides;
         let (before, after) = (first.instance(one), second.instance(other));
         let fields = |instance: &SettingsBytecodeInstance| {
@@ -233,16 +248,13 @@ impl Moves<'_> {
         )
         .len()
             + changed_fields(&before.attributes, &after.attributes, false).len();
-        let most = fields(before).max(fields(after)).max(1);
-        let own = 1.0 - changed as f32 / most.max(changed) as f32;
-        let [inside, there] = [first.inside(one), second.inside(other)];
-        let count = |inside: &AHashMap<_, usize>| inside.values().sum::<usize>();
-        let most = count(&inside).max(count(&there));
+        let all = fields(before).max(fields(after)).max(changed).max(1);
+        let own = 1.0 - changed as f32 / all as f32;
         if most == 0 {
             return if own >= 0.75 { own } else { 0.0 };
         }
-        let same = (inside.iter())
-            .map(|(key, count)| there.get(key).copied().unwrap_or(0).min(*count))
+        let same = (inside.0.iter())
+            .map(|(key, count)| there.0.get(key).copied().unwrap_or(0).min(*count))
             .sum::<usize>();
         let part = (own + same as f32) / (1 + most) as f32;
         if part >= 0.5 { part } else { 0.0 }
