@@ -569,8 +569,16 @@ def store_file_corrupted_under_live_sync_push(ctx: Context):
 
 
 def _locker(ctx: Context, relative: str, content: str, seconds: float) -> subprocess.Popen:
-    """Writes the file, then holds it open with share mode 0 (no sharing) for a while."""
+    """Writes the file, then keeps others from reading it for a while: open with share mode 0 (no sharing) on
+    Windows, without the right to read elsewhere."""
     code = (
+        "import os,sys,time\n"
+        "path,content,seconds=sys.argv[1],sys.argv[2],float(sys.argv[3])\n"
+        "open(path,'w',encoding='utf-8',newline='\\n').write(content)\n"
+        "os.chmod(path,0)\n"
+        "time.sleep(seconds)\n"
+        "os.chmod(path,0o644)\n"
+    ) if os.name != "nt" else (
         "import ctypes,sys,time\n"
         "path,content,seconds=sys.argv[1],sys.argv[2],float(sys.argv[3])\n"
         "open(path,'w',encoding='utf-8',newline='\\n').write(content)\n"
@@ -993,9 +1001,9 @@ SCENARIOS = [
     Scenario("SYNC-213", "non-UTF-8 file is refused and recovers", "small", _tidy(non_utf8_file_is_refused_and_recovers)),
     Scenario("SYNC-214", "empty script file", "small", _tidy(empty_script_file)),
     Scenario("SYNC-215", "large sources", "small", _tidy(large_sources)),
-    Scenario("SYNC-216", "pull over a read-only file", "small", _tidy(pull_over_a_read_only_file), platforms=("nt",)),
+    Scenario("SYNC-216", "pull over a read-only file", "small", _tidy(pull_over_a_read_only_file)),
     Scenario("SYNC-217", "symlinked script and directory", "small", _tidy(symlinked_script_and_directory)),
-    Scenario("SYNC-220", "case-only rename under Live Sync", "small", _tidy(case_only_rename_under_live_sync), platforms=("nt",)),
+    Scenario("SYNC-220", "case-only rename under Live Sync", "small", _tidy(case_only_rename_under_live_sync)),
     Scenario("SYNC-221", "script rename under Live Sync", "small", _tidy(script_rename_under_live_sync)),
     Scenario("SYNC-222", "directory rename under Live Sync", "small", _tidy(directory_rename_under_live_sync)),
     Scenario("SYNC-223", "directory swap under Live Sync", "small", _tidy(directory_swap_under_live_sync)),
@@ -1006,7 +1014,7 @@ SCENARIOS = [
     Scenario("SYNC-228", "file move between services under Live Sync", "small", _tidy(file_move_between_services_under_live_sync)),
     Scenario("SYNC-229", "store file deleted under Live Sync", "small", _tidy(store_file_deleted_under_live_sync)),
     Scenario("SYNC-230", "store file corrupted under Live Sync (push)", "small", _tidy(store_file_corrupted_under_live_sync_push)),
-    Scenario("SYNC-231", "file locked during the watcher read", "small", _tidy(file_locked_during_the_watcher_read), platforms=("nt",)),
+    Scenario("SYNC-231", "file locked during the watcher read", "small", _tidy(file_locked_during_the_watcher_read)),
     Scenario("SYNC-232", "store property conflict on both sides", "small", _tidy(store_property_conflict_on_both_sides)),
     Scenario("SYNC-233", "different properties of one instance merge", "small", _tidy(different_properties_of_one_instance_merge)),
     Scenario("SYNC-234", "Studio deletion is synced, not resurrected", "small", _tidy(studio_deletion_is_synced_not_resurrected)),

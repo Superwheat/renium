@@ -1440,3 +1440,35 @@ fn write_single_file_link_manifest(dir: &Path, read_only: bool) {
     )
     .unwrap();
 }
+
+#[test]
+fn a_clone_that_holds_commands_is_none_of_ours() {
+    let dir = crate::tests::support::temp_dir("plain-clone");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    let made = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n[remote \"origin\"]\n\turl = https://example.com/a.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n";
+    for (added, plain) in [
+        ("", true),
+        ("[lfs]\n\trepositoryformatversion = 0\n", true),
+        ("[core]\n\tfsmonitor = a\n", false),
+        ("[core] fsmonitor = a\n", false),
+        ("[remote \"origin\"]\n\tuploadpack = a\n", false),
+        ("[include]\n\tpath = a\n", false),
+    ] {
+        fs::write(dir.join(".git/config"), format!("{made}{added}")).unwrap();
+        assert_eq!(is_plain_clone(&dir), plain, "{added}");
+    }
+}
+
+#[test]
+fn a_git_source_is_no_option_of_git() {
+    let manifest = |url: &str, git_ref: &str| {
+        let source = json!({"type": "git", "url": url, "ref": git_ref});
+        let link = json!({"id": "a", "source": source, "targets": []});
+        parse_link_manifest(&json!({"version": 1, "links": [link], "broken": []}).to_string())
+    };
+    manifest("https://example.com/a.git", "main").unwrap();
+    for (url, git_ref) in [("--upload-pack=a", "main"), ("../a", "--upload-pack=a")] {
+        let error = format!("{:#}", manifest(url, git_ref).err().unwrap());
+        assert!(error.contains("no Git address or ref"), "{error}");
+    }
+}

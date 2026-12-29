@@ -58,16 +58,6 @@ function studioPolicy(value: string): StudioPolicy {
   return value === "always" || value === "never" ? value : "ask";
 }
 
-function existingCliPath(
-  workspaceRoot: string,
-  projectRoot: string,
-  configuredPath: string,
-  extensionRoot: string,
-): string {
-  const roots = [...new Set([workspaceRoot, projectRoot].map((value) => path.normalize(value)))];
-  return resolveReniumCliPath({ configuredPath, extensionRoot, roots });
-}
-
 export class SyncConfigResolver {
   private warnedBridgePortLimit = false;
   private sharedConfig: SharedConfig = {};
@@ -147,7 +137,10 @@ export class SyncConfigResolver {
       : "onStart";
 
     return {
-      cliPath: existingCliPath(root, projectRoot, configuredCliPath, this.context.extensionPath),
+      cliPath: resolveReniumCliPath({
+        configuredPath: configuredCliPath,
+        extensionRoot: this.context.extensionPath,
+      }),
       experienceRoot,
       projectRoot,
       srcDir,
