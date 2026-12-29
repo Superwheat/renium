@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
+
 ## 0.7.9 - 2026-12-29
 
 This release lets Renium work natively inside Rojo projects without replacing them (and even stand in for `rojo` in Rokit, Aftman, or Foreman), keeps the whole place as readable text in Git and on GitHub pull requests, adds Studio plugin automation (`rbx sp`), Apple Silicon `--saves copy`, and macOS packages, reports every test error and audible sound fault automatically, and delivers large speedups across pulls, pushes, mapped folders, and multi-agent setups.

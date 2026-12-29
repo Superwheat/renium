@@ -441,7 +441,7 @@ pub(crate) enum ScriptFiles<'a> {
 /// A file `ScriptFiles::Moved` does not list that stands where the edit would
 /// take its instance away. The edit wrote nothing.
 #[derive(Debug)]
-pub(crate) struct FileIsBack(PathBuf);
+pub(crate) struct FileIsBack(pub(crate) PathBuf);
 
 impl std::error::Error for FileIsBack {}
 

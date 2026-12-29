@@ -316,6 +316,14 @@ fn places_below(node: &Value, place: &str) -> BTreeSet<String> {
     places
 }
 
+/// Gives the siblings of a sourcemap an order that both sides share.
+fn sort_by_name(node: &mut Value) {
+    if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+        children.iter_mut().for_each(sort_by_name);
+        children.sort_by_cached_key(|child| child["name"].to_string());
+    }
+}
+
 /// Whether `left` has every service as `made` does or as Studio, which has its
 /// instances at the places `there`.
 fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>) -> bool {
@@ -546,6 +554,7 @@ fn take_push(
         (scopes.get(service)).is_some_and(|[store, _]| whole(service, store))
     };
     studio.nodes.retain(|id, _| !replaced(id));
+    let mut found_by_place = HashMap::new();
     for (service, [store, folder]) in scopes {
         let path = stage.join(store);
         let prepared = (input.prepared.get(service))
@@ -584,6 +593,13 @@ fn take_push(
             let known = held_in(studio, service, id).or_else(|| {
                 held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
             });
+            // The plugin knows an instance by its place too, unless the push
+            // says that Studio has none there.
+            let is_found = known.is_none() && is_whole && !input.plan.recreates(service, id);
+            let there = (is_found.then(|| instance_at(&before, &names_down_to(&document, row))))
+                .flatten()
+                .filter(|at| before.nodes[*at].class == instance.class_name)
+                .filter(|at| document.instances.iter().all(|row| row.settings_id != **at));
             // What a push makes has the UniqueId of no row that moved here.
             let id = known.unwrap_or_else(|| {
                 let own = super::super::sim::unique_id(id);
@@ -593,6 +609,9 @@ fn take_push(
                     });
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
+            if let Some(there) = there {
+                found_by_place.insert(there.clone(), id.clone());
+            }
             let is_named = !is_whole
                 || input.plan.initial_native_services.contains(service)
                 || named.contains(&format!("{service}/{}", instance.settings_id));
@@ -645,7 +664,10 @@ fn take_push(
         } else {
             own
         };
-        *value = known.or_else(there).unwrap_or(own).to_string();
+        let target = known.or_else(there).unwrap_or(own);
+        *value = (found_by_place.get(target).map(String::as_str))
+            .unwrap_or(target)
+            .to_string();
     }
     for ((service, id), (source, path)) in sources {
         let held = held_in(studio, &service, &id);
@@ -1955,8 +1977,15 @@ impl<'a> Day<'a> {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
                         let made = made.context("the files make no sourcemap")?;
-                        let [left, made] = [left, made]
-                            .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
+                        let [left, made] = [left, made].map(|map| {
+                            let mut map = serde_json::from_slice(&map).unwrap_or_default();
+                            // A moved script stands elsewhere among its siblings
+                            // until its store is written.
+                            if unsent {
+                                sort_by_name(&mut map);
+                            }
+                            map
+                        });
                         // A service as Studio has it tells of no edit beside it.
                         let there = unsent.then(|| self.places_there());
                         let either = there.is_some_and(|there| is_of_either(&left, &made, &there));
@@ -2924,6 +2953,90 @@ fn a_reference_whose_target_both_sides_renamed_is_no_conflict() -> Result<()> {
             "{command} {holder}: {answer}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn what_a_number_tells_from_its_namesake_keeps_its_name_when_its_file_moves() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (class, holds) in [
+        ("Folder", true),
+        ("ModuleScript", true),
+        ("ModuleScript", false),
+    ] {
+        // What stands where it goes comes before it, after it, or is not there.
+        for (into, there) in [
+            ("ServerStorage", None),
+            ("ReplicatedStorage/Pack", None),
+            ("ReplicatedStorage/Pack", Some("a")),
+            ("ReplicatedStorage/Pack", Some("z")),
+        ] {
+            for commands in [&["ps"][..], &["lon"], &["pl", "ps"]] {
+                let fixture = day_fixture()?;
+                let mut below = vec![
+                    ("pack", "Pack", "Folder", "root"),
+                    ("one", "Box", class, "root"),
+                    ("two", "Box", class, "root"),
+                ];
+                if holds {
+                    below.push(("first", "Tool", "ModuleScript", "one"));
+                    below.push(("second", "Tool", "ModuleScript", "two"));
+                    below.push(("mark", "Mark", "Folder", "two"));
+                }
+                if let Some(there) = there {
+                    below.push((there, "Box", class, "pack"));
+                    below.push(("held", "Tool", "ModuleScript", there));
+                }
+                let mut day = day_of(&fixture, &below)?;
+                let kind = if class == "Folder" || holds {
+                    ""
+                } else {
+                    ".luau"
+                };
+                let own = day.root.join("src/ReplicatedStorage");
+                let into = day.root.join("src").join(into);
+                fs::create_dir_all(&into)?;
+                let name = format!("Box_2{kind}");
+                fs::rename(own.join(&name), into.join(&name))?;
+                let mut wanted = day.studio.borrow().nodes.clone();
+                let parent = if into.ends_with("Pack") {
+                    "pack"
+                } else {
+                    "root2"
+                };
+                wanted.get_mut("two").context("no such row")?.parent = Some(parent.into());
+                let mut answers = Vec::new();
+                for command in commands {
+                    answers.push(format!("{:?}", day.run(command)));
+                }
+                let is_there = day.studio.borrow().nodes == wanted;
+                let [files, studio] = day.stand()?;
+                let texts = day.scripts()?;
+                let texts = texts
+                    .iter()
+                    .map(|path| fs::read_to_string(day.root.join(path)));
+                let texts = texts.collect::<io::Result<BTreeSet<_>>>()?;
+                let own = wanted.values().filter_map(|node| node.source.clone());
+                if !is_there || files != studio || texts != own.collect() {
+                    let nodes = &day.studio.borrow().nodes;
+                    let rows = nodes.iter().filter_map(|(id, node)| {
+                        Some(format!("{id}={} in {}", node.name, node.parent.as_deref()?))
+                    });
+                    let rows = rows.collect::<Vec<_>>();
+                    wrong.push(format!(
+                        "{class} {holds} {parent} {there:?} {commands:?}: {rows:?} {:?} {files:?} {answers:?}",
+                        day.scripts()?
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
     Ok(())
 }
 
