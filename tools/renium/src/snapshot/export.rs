@@ -3019,7 +3019,8 @@ fn own_entries<E>(
 
 /// Whether a capture of Studio writes files like the one at `path`.
 pub(crate) fn holds_instances(path: &Path) -> bool {
-    crate::automation::reconcile::is_source_path(path) || is_store_path(path)
+    (crate::automation::reconcile::is_source_path(path) || is_store_path(path))
+        && !crate::system::listing::is_apple_double(path)
 }
 
 impl PullGuard {

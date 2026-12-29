@@ -668,6 +668,7 @@ impl Recent {
         };
         if let Some((at, found)) = self.0.lock_recover().get(folder)
             && recent(*at)
+            && found.is_dir()
         {
             return Ok((found.clone(), false));
         }
@@ -1550,6 +1551,18 @@ pub(crate) fn resolve_link_project_root(raw: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod reach_tests {
     use super::*;
+
+    #[test]
+    fn a_state_folder_that_went_is_not_used_again() {
+        let project = crate::tests::support::temp_dir("state-went");
+        let state = project.join(".renium");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join(".gitignore"), "*").unwrap();
+        assert_eq!(temp_folder(&project), state);
+        fs::remove_dir_all(&state).unwrap();
+        assert_eq!(temp_folder(&project), project);
+        write_bytes_if_changed(&project.join("a.txt"), b"a").unwrap();
+    }
 
     #[test]
     fn files_beside_a_project_go_by_their_path_from_it() {

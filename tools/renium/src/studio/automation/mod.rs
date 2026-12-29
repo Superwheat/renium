@@ -7389,6 +7389,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             });
             gui_capture::Source::View
         }
+        Err(refused) if cfg!(target_os = "macos") => return Err(refused),
         Err(refused) => bail!(
             "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         ),

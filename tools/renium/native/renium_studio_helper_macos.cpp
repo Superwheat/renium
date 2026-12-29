@@ -55,7 +55,7 @@ extern "C" bool ReniumLaunchGuardInstalled();
 extern "C" bool ReniumFindPanels();
 extern "C" void ReniumHoldPanels();
 extern "C" void ReniumReleasePanelsAfter(int connection);
-void ReniumFilm(const std::string& name, double fps, int host);
+void ReniumFilm(const std::string& name, double fps, int host, bool whole);
 extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
@@ -2479,11 +2479,12 @@ static bool HandleClient(int client)
         const auto fps = std::bit_cast<double>(request.factoryRva);
         try
         {
-            // Kind 1 only asks whether this helper records.
-            if (request.titleLength != 0 || request.executeRva > INT32_MAX || request.reserved > 1 ||
-                (!path.empty() && !(fps >= 1 && fps <= 60)))
+            // Kind 1 only asks whether this helper records, and 2 takes whole pictures.
+            if (request.titleLength != 0 || request.executeRva > INT32_MAX || request.reserved > 2 ||
+                (request.reserved != 1 && (path.empty() || (fps != 0 && !(fps >= 1 && fps <= 60)))))
                 throw std::runtime_error("invalid recording request");
-            if (!request.reserved) ReniumFilm(path, fps, static_cast<int>(request.executeRva));
+            if (request.reserved != 1)
+                ReniumFilm(path, fps, static_cast<int>(request.executeRva), request.reserved == 2);
             response.status = 0;
         }
         catch (const std::exception& error) { SetError(response, error.what()); }

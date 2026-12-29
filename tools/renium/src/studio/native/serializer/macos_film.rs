@@ -4,22 +4,44 @@ use crate::studio::film::Clock;
 
 const FILM_REQUEST: u32 = 8;
 const PROBE: u32 = 1;
+const WHOLE: u32 = 2;
 
-pub(crate) struct FilmHook(u32);
+pub(crate) struct FilmHook {
+    pid: u32,
+    memory: String,
+}
 
 impl FilmHook {
     /// `memory` is the name of what the pictures go to.
     pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
+        Ok((Self::of(pid, memory, fps, 0)?, Clock::now()))
+    }
+
+    /// The next picture goes to `memory` with all its colors.
+    pub(crate) fn whole(pid: u32, memory: &str) -> Result<Self> {
+        Self::of(pid, memory, 60.0, WHOLE)
+    }
+
+    fn of(pid: u32, memory: &str, fps: f64, kind: u32) -> Result<Self> {
         super::super::probes::run(pid, "", NativeOperation::Recording)?;
         let numbers = [fps.to_bits(), std::process::id().into()];
-        ask_helper(pid, FILM_REQUEST, 0, numbers, &[0; 16], memory.as_bytes())?;
-        Ok((Self(pid), Clock::now()))
+        ask_helper(
+            pid,
+            FILM_REQUEST,
+            kind,
+            numbers,
+            &[0; 16],
+            memory.as_bytes(),
+        )?;
+        let memory = memory.to_string();
+        Ok(Self { pid, memory })
     }
 }
 
 impl Drop for FilmHook {
     fn drop(&mut self) {
-        let _ = ask_helper(self.0, FILM_REQUEST, 0, [0; 2], &[0; 16], &[]);
+        let memory = self.memory.as_bytes();
+        let _ = ask_helper(self.pid, FILM_REQUEST, 0, [0; 2], &[0; 16], memory);
     }
 }
 
