@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 - 2026-12-29
+## 0.8.0 - 2026-12-30
 
 This release adds new commands for test runs, multi-angle and multi-location pictures, and performance analysis, plus queued turns for multiple agents sharing one Studio (`rbx turn`). It also strengthens live collaboration (`rbx collab`) and Wally packages, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, protects project files from interrupted commands and full disks, and fixes stability issues across sync, Rojo projects, VS Code, playtests, installers, and updates.
 
