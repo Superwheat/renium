@@ -14,6 +14,8 @@ local RESPAWN_SECONDS = 15
 -- What a search in Edit may cost: a target nothing leads to is looked for all
 -- over the place first.
 local PLAN_SECONDS = 4
+-- In Edit the way from the spawn to a target this far off is not looked for.
+local FAR_FROM_SPAWN = 150
 local MAX_STRIKES = 4
 local MAX_CELLS = 30000
 -- When a search has become long, how far to look around the goal for a way out
@@ -931,6 +933,17 @@ function BridgeWalk.create(context)
 		end
 		local feet = standOn(start)
 		local lines, failed = {}, 0
+		-- Targets far from the spawn are a stretch in the middle of the course.
+		local first = standOn(targets[1])
+		local away = flat(first - feet).Magnitude
+		if #targets > 1 and (targets[1] == start or away > FAR_FROM_SPAWN) then
+			if targets[1] ~= start then
+				table.insert(lines, `{from} to {labels[1]}: not looked at, {math.round(away)} studs apart`)
+			end
+			feet, from = first, labels[1]
+			table.remove(targets, 1)
+			table.remove(labels, 1)
+		end
 		for index, target in targets do
 			local label = labels[index]
 			local goal = goalOf(target, body, nearOf(target, params.near), feet)
@@ -1184,6 +1197,10 @@ function BridgeWalk.create(context)
 			ahead = points
 		end
 		local function alongTheWay(camera)
+			-- One that comes back to life is a model without a Humanoid first.
+			if root == nil then
+				return nil
+			end
 			if byKeys and wanted then
 				ahead, turning = { root.Position, wanted }, true
 			end

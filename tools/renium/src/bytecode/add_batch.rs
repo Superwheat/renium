@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::app::output::print_json_result;
+use crate::app::output::{done_as_written, print_json_result};
 use crate::automation::reconcile::SentEdit;
 use crate::automation::requires::{Placed, astray_files, note_astray, note_requires};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
@@ -31,6 +31,7 @@ use crate::bytecode::references::{
     Unresolved, WrittenReferences, follow_edits_of_steps, materialize_referrers, name_positions,
     names_of_moved, qualify, read_referring_stores, values_naming,
 };
+use crate::bytecode::search::ClassProperty;
 use crate::bytecode::store_index::{Located, StoreIndex};
 use crate::bytecode::target::{
     MappedStores, Route, SEPARATORS, Target, check_service, known_here, leading_service,
@@ -1292,8 +1293,35 @@ impl BatchState<'_> {
         Ok(Some((store, row)))
     }
 
+    /// What a set changes. A line of a tree without a class makes the screen
+    /// it names where the place has none, as a line below it would.
+    fn resolve_set(&mut self, op: &BatchSetOp) -> Result<Option<Place>> {
+        let (path, service) = (op.path.as_str(), op.service.as_deref());
+        let is_line = (op.reference.as_deref()).is_some_and(|of| of.starts_with(tree::LINE));
+        let missing = match self.resolve(path, service, "path", false) {
+            Err(missing) if is_line => missing,
+            found => return found,
+        };
+        let Ok(Some((store, Located::Missing))) = self.find(path, service, "path", false) else {
+            return Err(missing);
+        };
+        let state = &self.stores[store];
+        let of_a_screen = |name: &String| ClassProperty::of("ScreenGui", name).name.is_some();
+        if state.service == "StarterGui"
+            && !op.props.is_empty()
+            && op.props.keys().all(of_a_screen)
+            && Target::path(path).is_unlike_any(&state.document)
+        {
+            return self.resolve_or_create_parent(path, service, "");
+        }
+        let name = path.rsplit(SEPARATORS).next().unwrap_or(path);
+        Err(anyhow!(
+            "{missing:#}; a new one needs its class: `{name} CLASS`"
+        ))
+    }
+
     fn set(&mut self, op: BatchSetOp) -> Result<()> {
-        let Some(at) = self.resolve(&op.path, op.service.as_deref(), "path", false)? else {
+        let Some(at) = self.resolve_set(&op)? else {
             return Ok(());
         };
         let mut props = op.props;
@@ -2268,6 +2296,7 @@ impl BatchState<'_> {
             result["applied"] = json!(self.receipts.len());
         }
         if receipts.len() > LISTED {
+            receipts.sort_by_key(|receipt| done_as_written(receipt).is_some());
             receipts.truncate(LISTED);
             result["truncated"] = json!(true);
         }
@@ -3754,6 +3783,35 @@ Shop.Window Frame AnchorPoint=.5,.5 Size={.5,0},{.4,0}
 Window.Title TextLabel Text=\"Not now\" TextSize=20
 Window.Buy TextButton Text=\"Buy now\" @Info=\"a b=c\""
         );
+        run(
+            &root,
+            "StarterGui.Score ResetOnSpawn=false\n Coins TextLabel Text=0",
+        )
+        .unwrap();
+        let screens = shown(&store("StarterGui"));
+        assert!(
+            screens.ends_with(
+                "StarterGui.Score ScreenGui ResetOnSpawn=false\nScore.Coins TextLabel Text=\"0\""
+            ),
+            "{screens}"
+        );
+        for (line, expected) in [
+            (
+                "StarterGui.Shp ResetOnSpawn=false",
+                "the closest is StarterGui.Shop",
+            ),
+            (
+                "StarterGui.Bag Visible=false",
+                "a new one needs its class: `Bag CLASS`",
+            ),
+            (
+                "Workspace.Map\n Fence Anchored=true",
+                "a new one needs its class: `Fence CLASS`",
+            ),
+        ] {
+            let refused = format!("{:#}", run(&root, line).unwrap_err());
+            assert!(refused.contains(expected), "{refused}");
+        }
         let refused = run(
             &root,
             "Workspace.Map\n Pad Prt\n  Lamp PointLight\n Pole Part Hight=3\n Color=#ff0000",

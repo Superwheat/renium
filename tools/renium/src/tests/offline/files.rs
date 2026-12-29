@@ -438,6 +438,7 @@ fn assert_place_query_text(fx: &Fixture, file: &str) {
         (&["workspace.café ☕"], "Workspace.Café ☕ Folder"),
         (&["lobby/door"], door),
         (&["is:Part Size.Y>5"], door),
+        (&["class:Part name:Door"], door),
         (
             &["Value.Anchored=true Value.Parent.Name=Lobby"],
             "Workspace.Target ObjectValue\nReplicatedStorage.Link ObjectValue",

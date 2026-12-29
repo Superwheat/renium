@@ -299,6 +299,9 @@ pub(crate) fn tell(
     }
 }
 
+/// What the console of a client says that `rbx play --leave` takes out.
+const LEFT: &str = "Server Kick Message: rbx play --leave";
+
 fn untold(
     window: &str,
     plays: bool,
@@ -368,6 +371,7 @@ fn untold(
                     }
                 }
                 Kind::Player | Kind::Ended | Kind::Sound => {}
+                Kind::Error if item.message.contains(LEFT) => {}
                 Kind::Error => {
                     let raw = item.first_line();
                     let shown = own_lines::console_line(raw);
@@ -709,7 +713,11 @@ mod tests {
         hears(window, "a");
         server(
             window,
-            json!([error(2, "Main:9: late", 1), { "id": 3, "kind": "player", "message": "Ann died" }]),
+            json!([
+                error(2, "Main:9: late", 1),
+                { "id": 3, "kind": "player", "message": "Ann died" },
+                error(4, &format!("{LEFT}; Metadata:"), 1),
+            ]),
         );
         let after = |agent: &str| untold(window, true, None, &Ok(Value::Null), agent, gone);
         assert!(

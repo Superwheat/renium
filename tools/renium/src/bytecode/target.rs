@@ -595,6 +595,19 @@ impl<'a> Target<'a> {
         (is_open && named.is_empty() && !is_misspelled).then_some((parent, names))
     }
 
+    /// Whether a path the store lacks names something new directly below what
+    /// it has, close to no name there.
+    pub(crate) fn is_unlike_any(&self, document: &SettingsBytecode) -> bool {
+        self.path.is_some_and(|path| {
+            let (parents, front, rest) = way_down(document, path, false);
+            let names = rest.names();
+            let is_child = !front.is_empty() && parents.len() == 1 && names.len() == 1;
+            is_child
+                && split_number(&names[0]).is_none()
+                && closest(document, &parents, path, &names[0]).is_none()
+        })
+    }
+
     /// The command that makes the first instance on the way to a path that
     /// the store lacks.
     fn creation(&self, document: &SettingsBytecode, store: &Path) -> Option<String> {
