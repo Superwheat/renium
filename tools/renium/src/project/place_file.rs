@@ -1450,9 +1450,9 @@ fn compare_commits(
         if before == Some(&commit.id) {
             folders.reverse();
         } else {
-            repository.checkout(&commit.id, &folders[1])?;
+            repository.checkout_or_empty(&commit.id, &folders[1])?;
         }
-        repository.checkout(parent, &folders[0])?;
+        repository.checkout_or_empty(parent, &folders[0])?;
         before = Some(parent);
         let names = [format!("{}~1", commit.short), commit.short.clone()];
         let copies = folders.iter().cloned().zip(names).collect::<Vec<_>>();
@@ -1501,10 +1501,21 @@ fn compare_commits(
             return Err(nowhere);
         }
         words = match commits.iter().find(|commit| commit.parent.is_none()) {
-            Some(first) => format!(
-                "No commit of {range} changed it since the first, {} {} {}: {}",
-                first.short, first.date, first.author, first.subject
-            ),
+            Some(first) => {
+                // Says so where that commit has no such path either.
+                if !args.path.is_empty() {
+                    repository.checkout_or_empty(&first.id, &folders[0])?;
+                    let mut args = args.clone();
+                    args.input = folders[0].clone();
+                    args.against = Some(folders[0].clone());
+                    let copies = [(folders[0].clone(), first.short.clone())];
+                    compare_places(args, project, &copies, None)?;
+                }
+                format!(
+                    "No commit of {range} changed it since the first, {} {} {}: {}",
+                    first.short, first.date, first.author, first.subject
+                )
+            }
             None => format!("No commit of {range} changed it"),
         };
     }
@@ -1590,6 +1601,15 @@ fn compare_places(
         let result = selected_scripts(sides, copies, &args.scripts, args.copy)?;
         return Ok((result, None));
     }
+    let mut not_in_git = BTreeMap::new();
+    for (copy, name) in copies {
+        if name != STUDIO && copy.is_dir() {
+            for (folder, missing) in config::make_missing_folders(copy)? {
+                *not_in_git.entry(folder).or_insert(true) &= missing;
+            }
+        }
+    }
+    not_in_git.retain(|_, missing| *missing && copies.len() == 2);
     let database = rbx_reflection_database::get()?;
     for name in &mut args.props {
         let known = super::place_diff::property_names(database);
@@ -1833,6 +1853,9 @@ fn compare_places(
     }
     if !internal.is_empty() {
         result["engineManagedServices"] = json!(internal);
+    }
+    if !not_in_git.is_empty() {
+        result["notInGit"] = json!(not_in_git.keys().collect::<Vec<_>>());
     }
     if args.words {
         let words = compared_in_words(&result, &args, &project_path, copies);
