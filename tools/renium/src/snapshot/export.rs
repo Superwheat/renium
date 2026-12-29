@@ -2156,6 +2156,7 @@ impl ExportProjectStage {
         let both = SyncedFiles {
             path: files.path.clone(),
             hashes: Arc::new(both.collect()),
+            ..Default::default()
         };
         // Without work of their own the files say the same another way.
         let same = pulled.own.is_empty() && pulled.conflicts.is_empty();
@@ -3104,6 +3105,8 @@ pub(crate) type SettledFiles = PathMap<Option<String>>;
 pub(crate) struct SyncedFiles {
     pub(crate) path: PathBuf,
     pub(crate) hashes: Arc<PathMap<String>>,
+    /// Those of the folders lost since that Live Sync had there.
+    pub(crate) folders: HashSet<PathBuf>,
 }
 
 pub(crate) fn publish_digest(entry: Option<&PublishEntryState>) -> Option<&str> {
@@ -3330,14 +3333,22 @@ impl SyncedFiles {
             Err(error) => return Err(error.into()),
         };
         if let Some(hashes) = Notes::of(&bytes) {
-            return Ok(Some(Self { path, hashes }));
+            return Ok(Some(Self {
+                path,
+                hashes,
+                folders: HashSet::new(),
+            }));
         }
         let hashes = rmp_serde::from_slice::<PathMap<_>>(&bytes).or_else(|_| {
             rmp_serde::from_slice::<(BTreeSet<PathBuf>, _)>(&bytes).map(|(_, hashes)| hashes)
         });
         Ok(hashes.ok().map(Arc::new).map(|hashes| {
             Notes::keep(bytes, &hashes);
-            Self { path, hashes }
+            Self {
+                path,
+                hashes,
+                folders: HashSet::new(),
+            }
         }))
     }
 
@@ -3460,6 +3471,7 @@ impl SyncedFiles {
         let synced = Self {
             path: self.path,
             hashes: Arc::new(files),
+            ..Default::default()
         };
         synced.write()?;
         if aside != known {
@@ -3606,6 +3618,7 @@ impl SyncedFiles {
         let copy = Self {
             path: path.to_path_buf(),
             hashes: Arc::clone(&self.hashes),
+            ..Default::default()
         };
         copy.write()?;
         let nothing = sha256_hex(b"{}");
@@ -3722,6 +3735,7 @@ fn a_pull_keeps_every_local_file_that_differs_from_the_last_sync() {
                     .map(|path| (PathBuf::from(path), digest.clone()))
                     .collect(),
             ),
+            ..Default::default()
         }
         .guard()
     };
@@ -7368,6 +7382,7 @@ mod publication_tests {
                 ]
                 .into(),
             ),
+            ..Default::default()
         };
         stage.pull_guard = Some(files.guard());
         let published = stage.publish(&fixture.root, false).unwrap();
@@ -7396,6 +7411,7 @@ mod publication_tests {
         let lost = SyncedFiles {
             path: PathBuf::new(),
             hashes: Arc::new([(store.clone(), sha256_hex(b"store"))].into()),
+            ..Default::default()
         };
         let incoming = [(store.clone(), file_publish_state(b"store"))].into();
         for (guard, left) in [

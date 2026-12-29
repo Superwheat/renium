@@ -4222,6 +4222,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				observation.instance = instance
 				observation.attribute = "*"
 			end
+			if not state.syncbackProperties then return end
 			-- Initial binary attributes were loaded before parenting. An Attributes
 			-- event on a new, attached object is an outside edit. This also catches
 			-- another plugin's callback preceding our DescendantAdded callback.

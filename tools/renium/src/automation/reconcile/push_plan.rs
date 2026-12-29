@@ -244,6 +244,15 @@ fn append_described_changes(
     let folders = (lacked.into_iter())
         .filter(|path| plan.changed_paths.contains(path) && root.join(path).is_dir());
     described.extend(folders);
+    // A folder that is gone and held nothing is an instance less.
+    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
+    let gone = (plan.changed_paths.iter()).filter(|path| {
+        let mut held = studio.entries.at_and_below(path).peekable();
+        held.peek().is_some()
+            && held.all(|(_, entry)| is_folder(entry))
+            && !root.join(path).exists()
+    });
+    described.extend(gone.cloned());
     if described.is_empty() {
         return Ok(());
     }
@@ -2555,10 +2564,11 @@ mod review_threshold_tests {
             ..Default::default()
         };
         append_described_changes(&context(&root), (&stage, source), &held, &mut plan)?;
-        // The push goes by these paths, as for any folder that is gone.
-        let gone = ["src/shared/Empty", "src/shared/Empty/Deep"];
-        plan.changed_paths.sort();
-        assert_eq!(plan.changed_paths, gone.map(PathBuf::from));
+        let deleted = plan.instance_deletes.iter().flat_map(|it| &it.instances);
+        let mut names = deleted.filter_map(|it| it.path_segments.last());
+        assert!(names.any(|name| name == "Empty"));
+        assert!(names.all(|name| name == "Deep"));
+        assert!(!stage.project_root.join("src/shared/Empty").exists());
         Ok(())
     }
 
