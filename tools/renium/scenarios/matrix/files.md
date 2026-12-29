@@ -1,0 +1,76 @@
+# Renium without Studio, in the place of Rojo, and for agents: situation matrix
+
+Written 2026-12-29. Every row does what somebody does in a day's work and looks at the result with another command than the one that made it. The rows of A to C and the first three of D open no Studio, so they run on any computer: `python -I tools/renium/scenarios/run.py --area files --area rojo`.
+
+Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
+
+## A. The project as files (areas/files.py)
+
+| id | feature | action | must-hold |
+|---|---|---|---|
+| FILE-001 | look around | `tr`, `in`, `bg`; a name two instances have; a path that is not there | names and values; both paths offered; the missing part named |
+| FILE-002 | read scripts | `sr` by name, path, lines, function, outline; `ss`; `sg` | exactly the asked lines; the files and lines that match |
+| FILE-003 | edit scripts | `se` on two files, with a text that is missing, with `-w`, `-E`, `--all`, `--new`, with a syntax error | both or none written; whole words only; the new script stands in the tree; the error is told |
+| FILE-004 | functions into a module | `se FILE:NAME --to MODULE` | the module holds the function, everything still parses |
+| FILE-005 | edit instances | `ba`, `bs`, `cp`, `mv`, `rn`, `br` in a row | each result seen by the next command |
+| FILE-006 | store batches | `bss`, `bb` | the script's file changed; counts |
+| FILE-007 | model there and back | `bem`, `v --json`, `bim`, `bem`, as .rbxm and .rbxmx | the same names, classes, values and attributes each time |
+| FILE-008 | place there and back | `bep`, `cmp --full`, `pi` into an empty project, one edit, `cmp` | no difference; script and value in the new project; only the edited instance named |
+| FILE-009 | import scripts | `ip --dry-run`, `ip` of a folder and of a file | nothing written first; then both in the tree |
+| FILE-010 | check | `pv`, `ck`, `fmt --check`, `fmt` with sound and broken files | file and line of what is broken; comments kept |
+| FILE-011 | explain paths | `xp FILE` | the instance the file stands for |
+| FILE-012 | tests without Studio | `test --offline` without, with a passing and with a failing spec | what to write; pass; the case that failed |
+| FILE-013 | terrain | `terrain world.luau -o map.png`, `terrain` | a picture; the saved world judged |
+
+## B. In Git (areas/files.py)
+
+| id | feature | action | must-hold |
+|---|---|---|---|
+| GIT-001 | history | `vci`, commit, `bs`, `git diff`, `cmp HEAD`, `cmp --log`, `git blame`, checkout of the old commit and back | the one changed line in words; commit and author; the values of each commit on the disk |
+| GIT-002 | merge | two branches change different values and add a part each | git merges by itself, both sides are there |
+| GIT-003 | conflict | two branches change one value | git names the file; `vcm --staged` names both values and `--prefer` decides |
+| GIT-004 | pull requests | `vci --github` | one workflow file and nothing else |
+
+## C. In the place of `rojo` (areas/rojo.py)
+
+| id | feature | action | must-hold |
+|---|---|---|---|
+| ROJO-001 | build | `build` to .rbxl, .rbxlx, .rbxm, .rbxmx with scripts, JSON, text, `.model.json` and `$properties` | the same tree and values in each; nothing else left in the project |
+| ROJO-002 | sourcemap | printed, `-o`, `--absolute`, `--include-non-scripts` | scripts with their files; parts only when asked for |
+| ROJO-003 | syncback | `--dry-run --list`, answers `n` and `y`, `rev` | nothing written before `y`; the place's script after it; the old one after `rev` |
+| ROJO-004 | new projects | `init --kind place`, `model`, `plugin`, then `build` | each builds as it is |
+| ROJO-005 | under the name rojo | a copy of the program called `rojo`: `--version`, `build`, `sourcemap`, a missing project | Rojo's command lines work; an error code for the last |
+| ROJO-006 | upload | without a key | says what is missing; nothing is sent |
+| ROJO-007 | sourcemap --watch | a script is added | the map has it, the command goes on |
+
+## D. For agents (areas/agents.py)
+
+| id | feature | action | must-hold |
+|---|---|---|---|
+| MCP-001 | the tool | initialize, tools/list, batches, a wrong command, a wrong folder, no `run`, the client leaves | one tool; answers in text and JSON; each mistake named; the server ends |
+| MCP-002 | a failed step | text below a command; a wrong edit in the middle; `resume` | the text as it is; the reads still ran; the corrected step runs |
+| MCP-003 | registration | `mcp --install`, `--uninstall` with Claude Code, Codex and Cursor there | only Renium's entry comes and goes |
+| MCP-004 | pictures | edit, Luau and `sc` in one call; `images: none` | the picture inside the answer; only its path |
+| TOOL-001 | kept checks | `do --keep`, `do NAME`, a changed game, `--accept` | the changed answer named with the old one; accepted afterwards |
+| TOOL-002 | a test in one call | `test --push --until --result`; an error in the game | the result; the session over; script and line of the error |
+| TOOL-003 | straight into Studio | `se`, `cp --push`, `bim --push`, `br --push`, `cmp studio` | Studio has each at once; no difference left |
+| TOOL-004 | save | `save` | the file has what only Studio had; Studio stays open |
+| TOOL-005 | frame rate | `fps unlock`, `status`, `default` | the mode told; Studio's own afterwards |
+| TOOL-006 | Studio's plugins | `sp`, a button that is not there | the plugins' buttons; the wrong name told |
+| TOOL-007 | serve | an edit on each side, then its end | both arrive; Live Sync ends with it |
+| TOOL-008 | Creator Store | `as`, `ai` with parent and name | results; the model in the place |
+| TOOL-009 | saves of a test | `test --saves copy --rejoin`, `--saves fresh --seed` | the value of the first session in the second; the seeded save and nothing older |
+| TOOL-010 | measuring | `perf --variant` twice, `perf --repeat` | variants by name over several turns; what every run left |
+| TOOL-011 | ways | `go` in Edit past a gate, `--at`, `go --through` in Play | the gate named; the finish reached; the gate as before |
+| TOOL-012 | terrain | a world file with props, `terrain --push` | ground and props in Studio |
+
+## E. Pictures and films (areas/looks.py)
+
+| id | feature | action | must-hold |
+|---|---|---|---|
+| LOOK-001 | the same look | `sc --same-as` before and after one part changes color | `same`, then the part by name |
+| LOOK-002 | graphics levels | `sc --levels 1,21` | one picture; Studio's own level afterwards |
+| LOOK-003 | sizes | `sc --size`, `--crop` | exactly that size; that part |
+| LOOK-004 | closed windows | `sc --preview --preview-set`, a wrong path | a picture; the screen still closed with its own text |
+| LOOK-005 | moments | `sc --run --frames-ms` | one picture; the Luau ran |
+| LOOK-006 | films from an event on | `rs --when`, `re`, `rf A B --at-ms`, a condition that never holds | two seconds from the event on; both side by side; the last one told |

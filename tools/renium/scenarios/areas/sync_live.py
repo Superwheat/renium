@@ -53,16 +53,17 @@ def _wait_file(ctx: Context, relative: str, needle: str, seconds: int = 60):
 
 BAD_CLASS = "NoSuchStudioClass"
 BAD = "Props.Bad"
+BAD_MODEL = f'<roblox version="4"><Item class="{BAD_CLASS}" referent="A"><Properties><string name="Name">Bad</string></Properties></Item></roblox>'
 
 
 def _blocked_push(ctx: Context):
-    """H4: a stored instance of a class Studio does not have makes the push of that store fail for good.
-    ba takes a class name its reflection database does not know, because the database can lag behind
-    Studio (a non-creatable class such as Player is refused at ba since D11, an unknown enum item at bs),
-    and the plugin refuses an upsert whose class Instance.new cannot create before it applies anything.
+    """H4: a stored instance of a class Studio does not have makes the push of that store fail for good:
+    the plugin refuses an upsert whose class Instance.new cannot create before it applies anything. `ba`
+    refuses such a class itself, but a model file can bring one, as one saved by a newer Studio does.
     The instance sits under Props: a new instance directly under the service root would travel as a
     binary import instead of an upsert."""
-    ctx.rbx("ba", "Workspace", "-n", "Bad", "-c", BAD_CLASS, "-I", "Props")
+    model = ctx.write("newer.rbxmx", BAD_MODEL)
+    ctx.rbx("bim", "Workspace", "Props", "--model", str(model), timeout=60)
     deadline = time.monotonic() + 40
     status = None
     while time.monotonic() < deadline:
@@ -301,10 +302,14 @@ def prefer_studio_writes_the_file_with_undo(ctx: Context):
 
 
 def scoped_push_resolves_a_recorded_conflict(ctx: Context):
-    """SYNC-087 (9912d13): a push of the conflicting path clears that conflict."""
+    """SYNC-087 (9912d13): --yes alone does not decide a conflict; a push of the conflicting path that does
+    clears it."""
     _conflict_on_main(ctx)
-    pushed = ctx.rbx("ps", MAIN, "--yes", timeout=120)
-    ctx.expect(pushed.ok, f"scoped push: {pushed.error[:200]}")
+    refused = ctx.rbx("ps", MAIN, "--yes", ok=False, timeout=120)
+    ctx.expect_in("--replace-studio", refused.error, "the refusal names the way to decide")
+    ctx.expect(_source(ctx, "game.ServerScriptService.Main") == "return 3", "Studio's version is there until somebody decides")
+    ctx.rbx("ps", MAIN, "--yes", "--replace-studio", timeout=120)
+    ctx.expect_in("return 2", _source(ctx, "game.ServerScriptService.Main"), "the file's version won")
     details = ctx.rbx("lst", "--details", ok=None, timeout=60)
     ctx.expect("both sides" not in details.error and "unresolved" not in details.error.lower(), f"conflict still listed: {details.error[:400]}")
 

@@ -1935,6 +1935,10 @@ def microprofiler_capture(ctx: Context):
 def performance_profile(ctx: Context):
     """PLAY-124: pf ls lists tiers; pf use applies a profile to the Studio pid and again after a save and
     reopen; pf off clears it."""
+    if os.name != "nt":
+        refused = ctx.rbx("pf", "use", "low", ok=False, timeout=60)
+        ctx.expect_in("on Windows only", refused.error, "pf elsewhere names what to use instead")
+        return
     ctx.open_studio()
     _only_scratch_studio(ctx)
     try:
@@ -2176,14 +2180,14 @@ SCENARIOS = [
     Scenario("PLAY-091", "inp long hold (D4)", "small", inp_long_hold, exclusive=True),
     Scenario("PLAY-092", "inp world clicks (D8)", "small", inp_world_clicks, exclusive=True),
     Scenario("PLAY-093", "inp parse errors", "small", inp_parse_errors),
-    Scenario("PLAY-100", "screenshots of Studio and a client", "small", screenshots_studio_and_client, platforms=("nt",)),
-    Scenario("PLAY-101", "camera for a screenshot", "small", camera_for_a_screenshot, platforms=("nt",)),
-    Scenario("PLAY-102", "recording round trip", "small", recording_round_trip, platforms=("nt",)),
-    Scenario("PLAY-103", "review pages and frames", "small", review_pages_and_frames, platforms=("nt",)),
-    Scenario("PLAY-104", "capture paths relative to the cwd (D7)", "small", capture_paths_relative_to_the_cwd, platforms=("nt",)),
-    Scenario("PLAY-105", "recording conflicts and validation", "small", recording_conflicts_and_validation, platforms=("nt",)),
-    Scenario("PLAY-106", "stop a recording behind an Edit holder (D11)", "small", stop_recording_behind_an_edit_holder, platforms=("nt",)),
-    Scenario("PLAY-107", "unfocused recording keeps its frame rate", "small", recording_keeps_its_rate_unfocused, platforms=("nt",), long=True),
+    Scenario("PLAY-100", "screenshots of Studio and a client", "small", screenshots_studio_and_client),
+    Scenario("PLAY-101", "camera for a screenshot", "small", camera_for_a_screenshot),
+    Scenario("PLAY-102", "recording round trip", "small", recording_round_trip),
+    Scenario("PLAY-103", "review pages and frames", "small", review_pages_and_frames),
+    Scenario("PLAY-104", "capture paths relative to the cwd (D7)", "small", capture_paths_relative_to_the_cwd),
+    Scenario("PLAY-105", "recording conflicts and validation", "small", recording_conflicts_and_validation),
+    Scenario("PLAY-106", "stop a recording behind an Edit holder (D11)", "small", stop_recording_behind_an_edit_holder),
+    Scenario("PLAY-107", "unfocused recording keeps its frame rate", "small", recording_keeps_its_rate_unfocused, long=True),
     Scenario("PLAY-110", "device simulator", "small", device_simulator, exclusive=True),
     Scenario("PLAY-134", "screens of several clients", "small", several_client_screens, exclusive=True),
     Scenario("PLAY-111", "device errors", "small", device_errors, exclusive=True),
@@ -2196,7 +2200,7 @@ SCENARIOS = [
     Scenario("PLAY-121", "perf refusals", "small", perf_refusals),
     Scenario("PLAY-122", "heap finds a leak", "small", heap_finds_a_leak),
     Scenario("PLAY-123", "MicroProfiler capture", "small", microprofiler_capture),
-    Scenario("PLAY-124", "performance profile", "small", performance_profile, platforms=("nt",), exclusive=True),
+    Scenario("PLAY-124", "performance profile", "small", performance_profile, exclusive=True),
     Scenario("PLAY-125", "advanced performance profile", "small", advanced_performance_profile, platforms=("nt",), exclusive=True),
     Scenario("PLAY-126", "audio mute and unmute", "small", audio_mute_and_unmute, exclusive=True),
     Scenario("PLAY-127", "audio global mode", "small", audio_global_mode, exclusive=True),

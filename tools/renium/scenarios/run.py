@@ -9,7 +9,8 @@ project in a real Studio, one scenario at a time, and reports pass/fail.
 Each scenario module under scenarios/<area>.py exposes SCENARIOS: a list of
 Scenario(id, title, size, run) where run(ctx) raises on failure. The runner
 copies the fixture, opens its place, runs the scenario, and recovers Studio and
-the project between scenarios. Reports land in %LOCALAPPDATA%/Renium/scenario-reports.
+the project between scenarios. Reports land in scenario-reports beside Renium's
+own state (%LOCALAPPDATA%/Renium on Windows), or in RENIUM_SCENARIO_REPORTS.
 """
 
 from __future__ import annotations
@@ -35,9 +36,19 @@ FIXTURES = {
 }
 SCRATCH_ROOT = Path(os.environ.get("RENIUM_SCENARIO_SCRATCH", r"E:\Documents\rblx\renium-scenario-runs"))
 SESSION_ROOT = Path(os.environ.get("RENIUM_SCENARIO_SESSIONS", str(SCRATCH_ROOT) + "-sessions"))
-REPORTS = (Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "Library" / "Application Support" if os.name != "nt" else "."))) / "Renium" / "scenario-reports").resolve()
-LOCAL = Path(os.environ.get("LOCALAPPDATA", "")) / "Renium" if os.name == "nt" else Path.home() / ".renium"
-DATA = LOCAL if os.name == "nt" else Path.home() / "Library" / "Application Support" / "Renium"
+# Where Renium keeps its daemon records and reports (LOCAL), its settings
+# (CONFIG) and what outlives an update (STATE).
+if os.name == "nt":
+    LOCAL = STATE = Path(os.environ.get("LOCALAPPDATA", "")) / "Renium"
+    CONFIG = Path.home() / ".renium"
+elif sys.platform == "darwin":
+    LOCAL = Path.home() / ".renium"
+    CONFIG = STATE = Path.home() / "Library" / "Application Support" / "Renium"
+else:
+    LOCAL = Path.home() / ".renium"
+    CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "renium"
+    STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "renium"
+REPORTS = Path(os.environ.get("RENIUM_SCENARIO_REPORTS") or (STATE / "scenario-reports")).resolve()
 RBX = os.environ.get("RENIUM_SCENARIO_RBX", "rbx")
 
 
@@ -951,7 +962,8 @@ class Session:
 
     def reset(self, ctx: Context) -> str:
         """Brings the files and the open Studio back to the fixture. Returns
-        how: "push" (Studio kept), "open" (no Studio was open) or "reopen"."""
+        how: "push" (Studio kept), "open" (no Studio was open), "reopen", or
+        "files" for a row that needs no Studio while none is open."""
         os.environ.clear()
         os.environ.update(self.environment)
         os.chdir(HERE)
@@ -968,6 +980,10 @@ class Session:
             ctx.rbx("dp", ok=None, timeout=60)
         terminate_pids(orphan_play_server_pids())
         self.restore_files()
+        if not self.studio_open and not ctx.scenario.needs_studio:
+            self.restore_place()
+            ctx.rbx("cfg", "path", timeout=60)  # brings the fixture's guides up to this version
+            return "files"
         if not self.studio_open:
             self.open_studio(ctx)
             return "open"
