@@ -1000,6 +1000,9 @@ class Session:
             self.open_studio(ctx)
             return "open"
         pushed = ctx.rbx("ps", "--yes", "--replace-studio", ok=None, timeout=300)
+        if pushed.ok and not pushed.get("unchanged"):
+            # With .renium gone, a push remembers what it changed alone; one that finds all alike remembers all.
+            pushed = ctx.rbx("ps", "--yes", "--replace-studio", ok=None, timeout=300)
         counts = None
         if pushed.ok:
             try:

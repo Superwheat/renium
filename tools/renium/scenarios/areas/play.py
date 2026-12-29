@@ -2012,7 +2012,7 @@ def scene_thing_by_thing(ctx: Context):
         again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--top", "100", timeout=300)
         saved = kept.read_text(encoding="utf-8")
         names = [thing.get("name") for thing in json.loads(saved)["things"]]
-        ctx.expect(all(any(str(name).endswith(f"Thing{i}") for name in names) for i in range(1, 7)), f"every thing in the file: {names}")
+        ctx.expect("Workspace.Thing*" in names and "Workspace.Props" in names, f"every thing in the file, those alike as one: {names}")
         ctx.expect("--resume" not in str(again.pointer("/drawing/measured")), f"--resume finishes the list: {again.pointer('/drawing/measured')}")
         both = ctx.rbx("perf", "scene", "--all", "--server", ok=False, timeout=60)
         ctx.expect(both.error, "--all on the server is refused")
