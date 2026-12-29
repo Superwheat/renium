@@ -282,11 +282,12 @@ impl Line {
         self.remember(name, how);
     }
 
-    /// Why a command that is not of the turn does not work in Studio now, and
-    /// for how long at the most.
+    /// Why a command that came at `asked` and is not of the turn does not work
+    /// in Studio now, and for how long at the most.
     fn keeps_out(
         &self,
         starts: Starts,
+        asked: Instant,
         playing: &dyn Fn() -> Option<Playing>,
     ) -> Option<(String, Duration)> {
         if let Some(turn) = &self.turn {
@@ -296,9 +297,10 @@ impl Line {
         let first = self.here().next()?;
         let next = format!("{} is next in line for Studio", first.told());
         match starts {
-            Starts::Nothing => None,
-            // A start beside a Play that runs joins it.
-            Starts::Play if playing().is_some() => None,
+            Starts::Nothing if first.is_command() || asked < first.since => None,
+            // A Play that has to end first is worked in until then, and a start
+            // beside it joins it.
+            Starts::Nothing | Starts::Play if playing().is_some() => None,
             Starts::PlayAgain if playing().is_some() => Some((next, Duration::MAX)),
             _ => Some((next, Duration::ZERO)),
         }
@@ -579,7 +581,8 @@ pub(crate) fn enter(
     lease: Option<&BridgeRequestLease>,
 ) -> Answer<Inside> {
     let caller = request_caller().unwrap_or_default();
-    let deadline = Instant::now() + limit;
+    let asked = Instant::now();
+    let deadline = asked + limit;
     let mut note = WaitNote::new();
     loop {
         if let Some(lease) = lease {
@@ -602,7 +605,7 @@ pub(crate) fn enter(
             });
         }
         line.end_what_is_over();
-        let out = line.keeps_out(starts, studio.playing);
+        let out = line.keeps_out(starts, asked, studio.playing);
         let Some((told, longest)) = out.filter(|_| caller.is_agent) else {
             line.others += 1;
             return Ok(Inside {
@@ -844,7 +847,14 @@ mod tests {
         assert!(
             failure(other(Starts::PlayAgain, true)).contains("does not start again. It goes on")
         );
-        assert!(failure(other(Starts::Play, false)).starts_with("`lamps` (5 min) is next in line"));
+        for starts in [Starts::Nothing, Starts::Play] {
+            let told = failure(other(starts, false));
+            assert!(told.starts_with("`lamps` (5 min) is next in line"));
+        }
+        change(root, |line| {
+            line.place("lamps").unwrap().since += Duration::from_secs(9);
+        });
+        assert!(other(Starts::Nothing, false).is_ok(), "it asked before");
 
         let left = ask(Some("world"));
         assert_eq!(

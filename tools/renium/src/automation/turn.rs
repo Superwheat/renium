@@ -16,6 +16,8 @@ use crate::daemon::daemon_control_request;
 use crate::system::tools::{child_command, which};
 
 const ASKS_EVERY: Duration = Duration::from_millis(500);
+/// The first in line asks more often, for Studio stands idle until it does.
+const FIRST_ASKS_EVERY: Duration = Duration::from_millis(100);
 /// How long a new background process may take to serve who waits in line.
 const NEW_DAEMON: Duration = Duration::from_secs(30);
 
@@ -29,6 +31,7 @@ fn wait_in_line(project: Option<&Path>, mut asks: Value, seconds: Option<f64>) -
     let started = Instant::now();
     let mut answered = Instant::now();
     let mut told = Value::Null;
+    let mut pause = ASKS_EVERY;
     asks["action"] = json!("ask");
     loop {
         asks["waited"] = json!(started.elapsed().as_secs_f64());
@@ -36,6 +39,10 @@ fn wait_in_line(project: Option<&Path>, mut asks: Value, seconds: Option<f64>) -
             Ok(answer) if answer["yours"] == true => return Ok(answer),
             Ok(answer) => {
                 answered = Instant::now();
+                pause = match answer["before"] == 0 {
+                    true => FIRST_ASKS_EVERY,
+                    false => ASKS_EVERY,
+                };
                 let place = json!([answer["before"], answer["for"]]);
                 if place != told {
                     eprintln!("{}", answer["told"].as_str().unwrap_or_default());
@@ -54,7 +61,7 @@ fn wait_in_line(project: Option<&Path>, mut asks: Value, seconds: Option<f64>) -
         if let Some(seconds) = seconds.filter(|limit| started.elapsed().as_secs_f64() >= *limit) {
             bail!("It did not become your turn in Studio within {seconds:.0} s");
         }
-        thread::sleep(ASKS_EVERY);
+        thread::sleep(pause);
     }
 }
 

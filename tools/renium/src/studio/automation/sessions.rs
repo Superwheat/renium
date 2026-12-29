@@ -168,7 +168,7 @@ pub(crate) fn playing(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<Pl
             turn: session.began.by.turn.clone(),
         },
         None => Playing {
-            told: "A Play that was started in Studio".to_string(),
+            told: "A Play that is starting or was started in Studio".to_string(),
             turn: String::new(),
         },
     })
