@@ -851,6 +851,7 @@ do
 	local refused = result.protectedWrites
 	assert(#refused == 1 and refused[1].name == "Transparency", "the value P2 does not keep is named")
 	assert(string.find(refused[1].notKept, "Studio did not retain property Transparency on ", 1, true), "and why")
+	assert(near(refused[1].holds, 0.2), "and what it holds instead")
 	assert(result.verified == 1 and near(good.Transparency, 0.8), "P1 is written all the same")
 	local rolled = call("rollbackTransaction")
 	assert(rolled.ok == true and rolled.state == "rolledBack")

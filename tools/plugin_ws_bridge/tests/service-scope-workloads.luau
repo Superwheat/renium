@@ -333,7 +333,11 @@ local applyProperty = extract("local function applyChangedProperty(", "local fun
 	classHasProperty = function() return true end,
 	decodePropertyValue = function(_, _, raw) return true, targets[table.concat(raw.pathSegments, ".")] end,
 	writeDecodedProperty = function() return true end,
-	recordProtectedWrite = function(stats, change, _, name) table.insert(stats.protectedWrites, { path = change.pathSegments, name = name }) end,
+	recordProtectedWrite = function(stats, change, _, name)
+		local row = { path = change.pathSegments, name = name }
+		table.insert(stats.protectedWrites, row)
+		return row
+	end,
 }, "applyChangedProperty")
 local told = { noops = 0, protectedWrites = {} }
 for _, name in { "Held", "Unsent" } do

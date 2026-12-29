@@ -62,9 +62,9 @@ use crate::system::contents::{self, FileBytes};
 use crate::system::files::{
     EXPORT_STAGE_PREFIX, OnDrop, copy_root, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
-    retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
+    retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed, written_place,
 };
-use crate::system::listing::{Kind, standing_at};
+use crate::system::listing::{Kind, Listing, standing_at};
 use crate::system::path_map::PathMap;
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
@@ -310,6 +310,7 @@ pub(crate) fn hook_publication_steps(hook: impl FnMut(&PublicationStep) + 'stati
 
 /// A path a publication moved aside, put in place, or both.
 struct Swap {
+    destination: PathBuf,
     relative: PathBuf,
     backup: Option<PathBuf>,
     placed: bool,
@@ -1381,6 +1382,9 @@ impl ExportProjectStage {
         preserved.extend(conflicts.iter().cloned());
         preserved.sort_unstable();
         preserved.dedup();
+        let is_part = |path: &&PathBuf| config::project_part(path).is_some();
+        let parts = operation_paths.iter().filter(is_part).cloned();
+        let parts = parts.collect::<Vec<_>>();
         let operation_paths =
             self.stage_project_files(project_root, operation_paths, &mut current, &mut staged)?;
         let mut directory_swaps = publish_directory_swaps(
@@ -1409,7 +1413,7 @@ impl ExportProjectStage {
             .collect::<Vec<_>>();
         normalize_owned_paths(&mut write_paths);
         let written = match self.keeps_written {
-            true => capture_snapshot(&self.project_root, &operation_paths)?,
+            true => capture_snapshot(&self.project_root, &[&operation_paths[..], &parts].concat())?,
             false => ProjectSnapshot::default(),
         };
         // A directory swap also replaces its directory entries. Recheck that
@@ -1451,7 +1455,10 @@ impl ExportProjectStage {
         let publish_result = (|| -> Result<()> {
             for relative in &write_paths {
                 let staged = self.project_root.join(relative);
-                let destination = project_root.join(relative);
+                let mut destination = project_root.join(relative);
+                if staged.is_file() {
+                    destination = written_place(&destination).into_owned();
+                }
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)
                         .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -1491,6 +1498,7 @@ impl ExportProjectStage {
                         .with_context(|| format!("Failed to preserve {}", destination.display()))?;
                 }
                 swaps.push(Swap {
+                    destination: destination.clone(),
                     relative: relative.clone(),
                     backup: replaces.then_some(backup),
                     placed,
@@ -2030,7 +2038,7 @@ impl ExportProjectStage {
         swap: &Swap,
         staged: &PathMap<PublishEntryState>,
     ) -> Result<()> {
-        let destination = project_root.join(&swap.relative);
+        let destination = &swap.destination;
         if swap.placed {
             self.take_back(project_root, swap, staged)
                 .context("could not take back what was put in place")?;
@@ -2038,12 +2046,12 @@ impl ExportProjectStage {
         let Some(backup) = &swap.backup else {
             return Ok(());
         };
-        match crate::system::files::move_no_replace(backup, &destination) {
+        match crate::system::files::move_no_replace(backup, destination) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if fs::symlink_metadata(backup)?.is_dir()
-                    && fs::symlink_metadata(&destination)?.is_dir()
+                    && fs::symlink_metadata(destination)?.is_dir()
                 {
-                    put_back_missing(backup, &destination)?;
+                    put_back_missing(backup, destination)?;
                 }
                 Ok(())
             }
@@ -2065,9 +2073,8 @@ impl ExportProjectStage {
     ) -> Result<()> {
         let scope = std::slice::from_ref(&swap.relative);
         let placed = collect_publish_hashes(project_root, scope)?;
-        let destination = project_root.join(&swap.relative);
         if ensure_publish_entries_unchanged(staged, &placed, scope).is_ok()
-            && fs::rename(destination, self.project_root.join(&swap.relative)).is_ok()
+            && fs::rename(&swap.destination, self.project_root.join(&swap.relative)).is_ok()
         {
             return Ok(());
         }
@@ -2620,7 +2627,7 @@ pub(crate) struct PublishedProjectChanges {
     /// the files hold otherwise.
     pub(crate) unlike: BTreeMap<PathBuf, FileBytes>,
     /// What the publish wrote at the `changed_roots`, which somebody may have
-    /// edited since.
+    /// edited since, and the parts of project files among it.
     pub(crate) written: ProjectSnapshot,
 }
 
@@ -2688,6 +2695,8 @@ impl PublishedProjectChanges {
     pub(crate) fn take_pulled(&mut self) -> (Vec<PathBuf>, ProjectSnapshot, Vec<PathBuf>) {
         let mut paths = self.changed_roots.clone();
         let mut studio = std::mem::take(&mut self.written);
+        let is_part = |path: &&PathBuf| config::project_part(path).is_some();
+        paths.extend(studio.entries.keys().filter(is_part).cloned());
         for (path, entry) in std::mem::take(&mut self.studio_overrides) {
             match entry {
                 Some(entry) => studio.entries.insert(path.clone(), entry),
@@ -3733,7 +3742,7 @@ impl PublishFiles {
     ) -> (T, Result<PathMap<PublishEntryState>>) {
         let (done, read) = rayon::join(work, || self.read(|stamp, _| stamp));
         let unchanged = read.map(|(mut states, stamps)| {
-            let stamp = |path: &Path| file_stamp(&fs::symlink_metadata(root.join(path)).ok()?);
+            let stamp = |path: &Path| file_stamp(&fs::metadata(root.join(path)).ok()?);
             let written = stamps
                 .par_iter()
                 .filter(|(path, at)| stamp(path) != Some(**at));
@@ -3821,7 +3830,20 @@ fn moved_aside_unchanged(
         return Ok(());
     }
     let scope = [relative.to_path_buf()];
-    let moved = collect_publish_hashes(backup_root, &scope)?;
+    let mut moved = collect_publish_hashes(backup_root, &scope)?;
+    // What a link leads to stays where it is.
+    let is_link = |state: &PublishEntryState| matches!(state, PublishEntryState::Symlink(_));
+    let links = moved.iter().filter(|(_, state)| is_link(state));
+    let links = links.map(|(path, _)| path.clone()).collect::<Vec<_>>();
+    for link in links
+        .iter()
+        .filter(|link| !current.get(*link).is_some_and(is_link))
+    {
+        moved.remove(link);
+        moved.extend(
+            (current.at_and_below(link)).map(|(path, state)| (path.clone(), state.clone())),
+        );
+    }
     if current.at_and_below(relative).eq(moved.iter()) {
         return Ok(());
     }
@@ -4145,48 +4167,36 @@ fn normalize_owned_paths(paths: &mut Vec<PathBuf>) {
 fn copy_isolated_path(source: &Path, destination: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(source)
         .with_context(|| format!("Failed to inspect {}", source.display()))?;
-    if metadata.file_type().is_symlink() {
+    let kind = Kind::at(source, metadata.file_type());
+    if kind == Some(Kind::Link) {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         return copy_symbolic_link(source, destination);
     }
-    if metadata.is_file() {
+    if kind == Some(Kind::File) {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         copy_isolated_file(source, destination)?;
         return Ok(());
     }
-    if !metadata.is_dir() {
+    if kind != Some(Kind::Folder) {
         bail!("Cannot stage unsupported path {}", source.display());
     }
     // Directories are created in walk order (parents first); file copies are
     // independent and dominated by per-file system overhead, so they run in
     // parallel.
-    let mut files = Vec::new();
-    for entry in WalkDir::new(source).follow_links(false) {
-        let entry = unless_gone(entry.map_err(Into::into));
-        let Some(entry) = entry.with_context(|| format!("Failed to scan {}", source.display()))?
-        else {
-            continue;
-        };
-        let relative = entry.path().strip_prefix(source)?;
-        let target = destination.join(relative);
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(&target)?;
-        } else if entry.file_type().is_symlink() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            copy_symbolic_link(entry.path(), &target)?;
-        } else if entry.file_type().is_file() {
-            files.push((entry.into_path(), target));
-        }
+    let listing = Listing::anew(source);
+    let place = |path: &Path| anyhow::Ok(destination.join(path.strip_prefix(source)?));
+    for folder in listing.folders_under(source) {
+        fs::create_dir_all(place(folder)?)?;
     }
-    files
-        .par_iter()
-        .try_for_each(|(source, target)| copy_isolated_file(source, target))
+    for link in listing.links_under(source) {
+        copy_symbolic_link(link, &place(link)?)?;
+    }
+    (listing.all_under(source)?.par_iter())
+        .try_for_each(|file| copy_isolated_file(file, &place(file)?))
 }
 
 /// Whether two script files hold the same text under either line ending. A
@@ -5889,6 +5899,53 @@ mod publication_tests {
         assert!(!staged.exists());
         let _ = fs::remove_dir_all(volume);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_publication_leaves_links_and_writes_to_what_they_lead_to() {
+        use std::os::unix::fs::symlink;
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let root = fixture.root.clone();
+        crate::project::version_control::ensure_renium_local_state_ignored(&root).unwrap();
+        for file in ["store/one/a.luau", "store/two/b.luau", "store/c.luau"] {
+            save(&root.join(file), "before");
+        }
+        let folder = root.join("src/ReplicatedStorage");
+        for (to, link) in [("one", "One"), ("two", "Two"), ("c.luau", "C.luau")] {
+            symlink(Path::new("../../store").join(to), folder.join(link)).unwrap();
+        }
+        let mut stage =
+            ExportProjectStage::create(&root, Path::new("src"), &["ReplicatedStorage".into()])
+                .unwrap();
+        stage.keeps_written = true;
+        let staged = stage.project_root.join("src/ReplicatedStorage");
+        assert!(!staged.join("One").is_symlink());
+        fs::write(staged.join("One/a.luau"), "after").unwrap();
+        fs::write(staged.join("C.luau"), "after").unwrap();
+        fs::remove_dir_all(staged.join("Two")).unwrap();
+        let published = stage.publish(&root, false).unwrap();
+        for link in ["One", "C.luau"] {
+            assert!(folder.join(link).is_symlink(), "{link}");
+        }
+        let now = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+        assert_eq!(now("store/one/a.luau"), "after");
+        assert_eq!(now("store/c.luau"), "after");
+        assert!(!folder.join("Two").is_symlink());
+        assert_eq!(now("store/two/b.luau"), "before");
+        let undo = crate::automation::reconcile::history::record_published_files(
+            &root,
+            &root.join("src"),
+            &published,
+        );
+        let id = undo.unwrap().unwrap();
+        crate::automation::reconcile::history::revert_sync(&root, &root.join("src"), &id).unwrap();
+        assert_eq!(now("store/one/a.luau"), "before");
+        assert_eq!(now("store/c.luau"), "before");
+        assert!(folder.join("C.luau").is_symlink());
+        assert_eq!(now("src/ReplicatedStorage/Two/b.luau"), "before");
+        assert!(folder.join("Two").is_symlink());
     }
 
     #[test]

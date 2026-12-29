@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::{config, workflows};
 use crate::app;
 use crate::automation::reconcile::{self, canonical_string, pair_state};
-use crate::automation::{BoundContext, Failure, commands::daemon_result, live, op};
+use crate::automation::{BoundContext, commands::daemon_result, live, op};
 use crate::cli::BridgeConnectionArgs;
 use crate::cloud;
 use crate::cloud::place_file::{validate_file, validate_size};
@@ -21,9 +21,7 @@ use crate::rbx::model::RbxPlaceFormat;
 use crate::studio::automation::studio_login::StudioLogin;
 use crate::studio::bridge::{BridgeApplicationError, BridgeServer, BridgeTarget};
 use crate::studio::headless;
-use crate::system::files::{
-    absolutize_for_daemon, atomic_write_note, create_unique_directory, path_extension_is,
-};
+use crate::system::files::{absolutize_for_daemon, atomic_write_note, create_unique_directory};
 
 const PUBLISH_SECONDS: u64 = 120;
 const LIVE_SYNC_SETTLE_SECONDS: f64 = 20.0;
@@ -544,9 +542,7 @@ pub(crate) fn snapshot_result(
     let beside = (parameters.get("beside").cloned())
         .map(serde_json::from_value::<Vec<String>>)
         .transpose()?;
-    // Files beside the project have no place in such a folder.
-    let is_whole = crate::system::files::reach_of(Path::new(&context.root)) == 0;
-    if let Some(asked) = beside.filter(|_| is_whole) {
+    if let Some(asked) = beside {
         let folder = output.with_extension("");
         let studio = || reconcile::studio_beside_files(context, bridge, &folder, asked.clone());
         if let Some(services) = reconcile::retry_where_studio_changed(studio)? {
@@ -677,7 +673,13 @@ fn publish_as_open_cloud(args: &PublishArgs, project: Option<&Path>, target: i64
             })?;
         }
         if !args.dry_run {
-            let version = upload(identity, key_env, target, (&file, !args.saved))?;
+            let response = upload(
+                identity,
+                key_env,
+                target,
+                cloud_request_with_type(&file, !args.saved),
+            )?;
+            let version = published_version(&response)?;
             result["versionNumber"] = json!(version);
             result["published"] = json!(!args.saved);
             if !args.saved {
@@ -1146,7 +1148,13 @@ fn open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
         result["versionType"] = json!(if args.saved { "Saved" } else { "Published" });
         if !args.dry_run {
             let key_env = args.key_env.as_deref().unwrap_or(cloud::DEFAULT_KEY_ENV);
-            let version = upload(identity, key_env, place_id, (&file, !args.saved))?;
+            let response = upload(
+                identity,
+                key_env,
+                place_id,
+                cloud_request_with_type(&file, !args.saved),
+            )?;
+            let version = published_version(&response)?;
             result["versionNumber"] = json!(version);
             result["published"] = json!(!args.saved);
         }
@@ -1185,58 +1193,8 @@ fn cloud_request_with_type(file: &Path, published: bool) -> Value {
     })
 }
 
-/// `cloud_request_with_type` as an update of the asset that a place is, which
-/// a key with `universe:publish` may do.
-fn cloud_request_as_asset(file: &Path, place_id: i64, published: bool) -> Value {
-    let is_xml = path_extension_is(file, &["rbxlx"]);
-    json!({
-        "method": "PATCH", "path": format!("/assets/v1/assets/{place_id}"),
-        "jsonParts": { "request": {
-            "assetId": place_id, "assetType": "Place", "published": published,
-        } },
-        "files": { "fileContent": file },
-        "contentType": if is_xml { "application/xml" } else { "application/octet-stream" },
-        "timeoutSeconds": PUBLISH_SECONDS,
-    })
-}
-
-/// Uploads a place by `send` and answers what Roblox says of the new version.
-/// Where the key may not write places nothing was uploaded, and it goes as an
-/// asset.
-fn send_place(
-    send: &mut dyn FnMut(Value) -> Result<Value, Failure>,
-    place_id: i64,
-    (file, published): (&Path, bool),
-    pause: Duration,
-) -> Result<Value, Failure> {
-    let status = |failure: &Failure| failure.0.d.as_ref()?["status"].as_u64();
-    match send(cloud_request_with_type(file, published)) {
-        Err(failure) if matches!(status(&failure), Some(401 | 403)) => {}
-        answer => return answer,
-    }
-    let mut operation = send(cloud_request_as_asset(file, place_id, published))?;
-    let path = operation["body"]["path"].as_str().unwrap_or_default();
-    let look = json!({ "method": "GET", "path": format!("/assets/v1/{path}") });
-    let started = Instant::now();
-    while operation["body"]["done"] != true {
-        if started.elapsed() > Duration::from_secs(PUBLISH_SECONDS) {
-            let said = "Roblox took the place and still works on it";
-            return Err(Failure::new("cloud_http", said, false, "publish"));
-        }
-        std::thread::sleep(pause);
-        operation = send(look.clone())?;
-    }
-    match operation["body"].get("error").filter(|it| !it.is_null()) {
-        Some(error) => {
-            let said = format!("Roblox rejected the place: {error}");
-            Err(Failure::new("cloud_http", said, false, "publish"))
-        }
-        None => Ok(operation),
-    }
-}
-
 fn published_version(response: &Value) -> Result<u64> {
-    response.pointer("/body/versionNumber").or_else(|| response.pointer("/body/response/revisionId")).and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+    response.pointer("/body/versionNumber").and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
         .filter(|version| *version > 0)
         .context("Roblox did not return a published version number. Check Version History before retrying")
 }
@@ -1245,11 +1203,9 @@ fn upload(
     identity: cloud::CloudIdentity,
     key_env: &str,
     place_id: i64,
-    place: (&Path, bool),
-) -> Result<u64> {
-    let mut send = |request| cloud::execute_one(identity, key_env, None, false, request);
-    let answer = send_place(&mut send, place_id, place, Duration::from_secs(2));
-    let answer = answer.map_err(|failure| {
+    request: Value,
+) -> Result<Value> {
+    cloud::execute_one(identity, key_env, None, false, request).map_err(|failure| {
         let local_rejection = failure.0.c == "bad_req";
         let detail = failure.0.d.clone().unwrap_or_default();
         let error = cloud::command::cloud_error(failure);
@@ -1264,8 +1220,7 @@ fn upload(
             cloud::place_history_page(identity, key_env, place_id).as_ref(),
         );
         busy_upload_error(&error.to_string(), &detail["body"], report)
-    });
-    published_version(&answer?)
+    })
 }
 
 // Roblox answers 409 "Server is busy" while the destination is open in a Team
@@ -1457,49 +1412,6 @@ mod tests {
             studio_place_version(&json!({"placeVersion": 2848})),
             Some(2848)
         );
-    }
-
-    /// A key made for Rojo since 7.8 has `universe:publish` alone.
-    #[test]
-    fn a_key_that_may_only_publish_uploads_the_place_as_an_asset() {
-        let refused = |status: u64| {
-            let failure = Failure::new("cloud_auth", "refused", false, "cloud");
-            Err(failure.detail(json!({ "status": status })))
-        };
-        let upload = |answers: Vec<Result<Value, Failure>>| {
-            let (mut sent, mut answers) = (Vec::new(), answers.into_iter());
-            let mut send = |request: Value| {
-                sent.push(request);
-                answers.next().unwrap()
-            };
-            let place = (Path::new("place.rbxl"), true);
-            let answer = send_place(&mut send, 7, place, Duration::ZERO);
-            (
-                answer.map(|answer| published_version(&answer).unwrap()),
-                sent,
-            )
-        };
-        let working = || Ok(json!({"body": {"path": "operations/a-1"}}));
-        let done = json!({"body": {"path": "operations/a-1", "done": true,
-            "response": {"revisionId": "31", "isPublished": true}}});
-        let (version, sent) = upload(vec![refused(403), working(), working(), Ok(done)]);
-        assert_eq!(version.ok(), Some(31));
-        assert_eq!(sent.len(), 4);
-        assert_eq!(sent[1]["path"], "/assets/v1/assets/7");
-        let asked = json!({"assetId": 7, "assetType": "Place", "published": true});
-        assert_eq!(sent[1]["jsonParts"]["request"], asked);
-        assert_eq!(sent[1]["contentType"], "application/octet-stream");
-        assert_eq!(sent[3]["path"], "/assets/v1/operations/a-1");
-
-        let (version, sent) = upload(vec![Ok(json!({"body": {"versionNumber": 12}}))]);
-        assert_eq!((version.ok(), sent.len()), (Some(12), 1));
-        for status in [409, 500] {
-            let (version, sent) = upload(vec![refused(status)]);
-            assert!(version.is_err() && sent.len() == 1, "{status}");
-        }
-        let failed = json!({"body": {"done": true, "error": {"message": "too large"}}});
-        let (version, _) = upload(vec![refused(401), Ok(failed)]);
-        assert!(version.is_err_and(|failure| failure.0.m.contains("too large")));
     }
 
     #[test]

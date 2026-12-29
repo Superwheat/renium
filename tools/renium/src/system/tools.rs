@@ -12,6 +12,9 @@ use super::files::{atomic_write_file, sha256_hex};
 const MOST_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    // A program keeps the choice of the process that starts it.
+    #[cfg(target_os = "linux")]
+    crate::use_huge_pages(true);
     let command = Command::new(program);
     #[cfg(windows)]
     let command = {
@@ -31,6 +34,8 @@ pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     if unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } == 0 {
         return hidden_command(program);
     }
+    #[cfg(target_os = "linux")]
+    crate::use_huge_pages(true);
     Command::new(program)
 }
 

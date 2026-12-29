@@ -1017,16 +1017,39 @@ fn app_data_directory() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-const SECRET_KEYWORDS: [&str; 8] = [
+const SECRET_KEYWORDS: [&str; 9] = [
     "api_key",
     "api-key",
     "apikey",
     "authorization",
     "bearer",
+    "cookie",
     "password",
     "secret",
     "token",
 ];
+
+/// The words of a command line, for a record of it: without the keys and
+/// cookies that are given to it.
+pub(crate) fn without_secrets(words: impl IntoIterator<Item = String>) -> Vec<String> {
+    // One dash is read as two.
+    let holds_one = |option: &str| {
+        let name = option.trim_start_matches('-');
+        name != option && ["api-key", "api_key", "cookie"].contains(&name)
+    };
+    let mut next_is_secret = false;
+    let shown = |word: String| {
+        if std::mem::take(&mut next_is_secret) {
+            return "[redacted]".to_string();
+        }
+        next_is_secret = holds_one(&word);
+        match word.split_once('=') {
+            Some((option, _)) if holds_one(option) => format!("{option}=[redacted]"),
+            _ => word,
+        }
+    };
+    words.into_iter().map(shown).collect()
+}
 
 pub(crate) fn redact(text: &str, home: Option<&str>) -> String {
     let masked = match home.filter(|home| home.len() > 3) {
@@ -1234,6 +1257,16 @@ mod tests {
             ]
         );
         assert_eq!(ignored, ["crashes/dump.dmp", "daemon.log.bak", "notes/"]);
+    }
+
+    #[test]
+    fn a_recorded_command_line_holds_no_key_and_no_cookie() {
+        let line = "upload --cookie _|A --asset-id 5 --api_key=B --cookie";
+        let shown = without_secrets(line.split(' ').map(str::to_string)).join(" ");
+        assert_eq!(
+            shown,
+            "upload --cookie [redacted] --asset-id 5 --api_key=[redacted] --cookie"
+        );
     }
 
     #[test]

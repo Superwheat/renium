@@ -352,6 +352,7 @@ function BridgeConnection.create(context)
 			value = value,
 		}
 		savePendingRuntimeSettingChanges()
+		Config.newsForEditor += 1
 		if Config.studioChanges then
 			Config.studioChanges.signalChange()
 		end
@@ -374,8 +375,12 @@ function BridgeConnection.create(context)
 		return changes, maxSeq, count
 	end
 
-	function Config.hasPendingBridgeSettingChanges(): boolean
-		return next(pendingRuntimeSettingChanges) ~= nil
+	-- Changed settings and scripts to open stay in every answer until an editor
+	-- takes them, which may be never. They end a wait only once.
+	Config.newsForEditor = 0
+	Config.newsForEditorTold = 0
+	function Config.hasNewsForEditor(): boolean
+		return Config.newsForEditor > Config.newsForEditorTold
 	end
 
 	function Config.ackPendingBridgeSettingChanges(value)

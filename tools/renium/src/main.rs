@@ -120,16 +120,16 @@ fn settle_allocator() {
     }
 }
 
-/// Runs before the standard library allocates. A server for an agent would
-/// take a huge page of 2 MB for the first few KB; what it starts gets them.
+/// Runs before the standard library allocates, which would take a huge page of
+/// 2 MB for the first few KB: a small command spends longer on clearing those
+/// than on its work. A command that goes on gets them, as does what a server
+/// for an agent starts.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[used]
 #[unsafe(link_section = ".init_array")]
 static CHOOSE_PAGES: extern "C" fn(i32, *const *const std::ffi::c_char) = {
-    extern "C" fn choose(count: i32, words: *const *const std::ffi::c_char) {
-        // SAFETY: glibc passes the arguments of `main`.
-        let serves = count == 2 && unsafe { std::ffi::CStr::from_ptr(*words.add(1)) } == c"mcp";
-        use_huge_pages(!serves);
+    extern "C" fn choose(_: i32, _: *const *const std::ffi::c_char) {
+        use_huge_pages(false);
     }
     choose
 };
@@ -160,8 +160,17 @@ fn start_worker_threads() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         drop(std::thread::spawn(build_worker_threads));
+        #[cfg(target_os = "linux")]
+        drop(std::thread::spawn(|| {
+            std::thread::sleep(SMALL_COMMAND);
+            use_huge_pages(true);
+        }));
     });
 }
+
+/// How long a command may take that gets by with small pages.
+#[cfg(target_os = "linux")]
+const SMALL_COMMAND: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn build_worker_threads() {
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
@@ -865,6 +874,13 @@ fn in_order(mut arguments: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
         arguments.push(flag);
     }
     name_the_numbered_client(&mut arguments);
+    if let Some(program) = arguments.first_mut()
+        && let Some(name) = Path::new(program).file_stem()
+        && name.to_string_lossy().contains("__renium-")
+    {
+        // Foreman calls it by its owner and its version.
+        *program = "rbx".into();
+    }
     arguments
 }
 
@@ -1038,7 +1054,7 @@ fn chosen_place(cli: &Cli) -> Option<String> {
 /// known, and for another of its names once that is read.
 fn load_classes_for(command: &str) {
     static LOADED: std::sync::Once = std::sync::Once::new();
-    if cli::queue::names_classes(command) {
+    if cli::queue::names_classes(command) || matches!(command, "build" | "sourcemap" | "sm") {
         LOADED.call_once(|| {
             std::thread::spawn(rbx_reflection_database::get);
         });

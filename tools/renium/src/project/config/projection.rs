@@ -28,12 +28,12 @@ use crate::settings::equivalence::migrate_legacy_property;
 use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    KEPT_STAGE_PREFIX, atomic_write_file, canonical_path, clear_directory, create_unique_directory,
-    exact_path_key, hex, normalized_child_stem_key, path_extension_is, sanitize_name,
-    service_settings_path, sha256_hex, sweep_abandoned, symlink_refusal, unless_gone,
-    validate_filesystem_instance_name,
+    FILES_PER_TASK, FOLDERS_PER_TASK, KEPT_STAGE_PREFIX, atomic_write_file, canonical_path,
+    clear_directory, create_unique_directory, exact_path_key, hex, normalized_child_stem_key,
+    path_extension_is, sanitize_name, service_settings_path, sha256_hex, sweep_abandoned,
+    unless_gone, validate_filesystem_instance_name,
 };
-use crate::system::listing::{Listing, held_once, list_again};
+use crate::system::listing::{Listing, held_once, is_folder, link_refusal, list_again};
 use crate::system::text::few;
 
 use super::adapter_format::{
@@ -471,7 +471,7 @@ pub(super) fn fresh_projection_stage(parent: &Path, prefix: &str) -> Result<Path
 /// A project whose source root is read as it stands.
 fn unstaged_project(loaded: &LoadedProject) -> ProjectionStage {
     let root = loaded.root.join(&loaded.project.source_root);
-    cache_script_naming(&root, &loaded.project);
+    cache_script_naming(&root, loaded);
     ProjectionStage {
         root,
         copy: None,
@@ -705,7 +705,7 @@ fn stage_services_over(
     stage: &Path,
     services: Vec<(String, HashSet<PathBuf>)>,
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
-    cache_script_naming(stage, &loaded.project);
+    cache_script_naming(stage, loaded);
     let root = SourceRoot::of(loaded)?;
     let staged = |(service, standing): (String, HashSet<PathBuf>)| {
         let record = stage_service(loaded, stage, &root, (&service, standing))
@@ -878,6 +878,7 @@ pub(crate) fn rewrite_staged_stores(
         let kept = kept.as_mut().and_then(|kept| kept.as_mut());
         if let Some(kept) = kept.filter(|kept| kept.copy.0 == stage.root) {
             kept.services.remove(&service);
+            kept.left_files = None;
         }
         atomic_write_file(&service_settings_path(&stage.root.join(&service)), &bytes)?;
     }
@@ -917,6 +918,7 @@ impl CachedProjection {
                 inputs,
                 services: BTreeMap::new(),
                 standing: BTreeMap::new(),
+                left_files: None,
             };
             Ok((kept, true))
         };
@@ -1062,6 +1064,7 @@ impl CachedProjection {
         if moved.is_empty() && !stale.iter().any(holds) {
             return Ok(());
         }
+        self.left_files = None;
         self.leave_to_readers(loaded, &stale)?;
         let mut writes = Vec::with_capacity(moved.len());
         for (source, relative) in moved {
@@ -1116,6 +1119,7 @@ impl CachedProjection {
             if next.is_empty() {
                 break;
             }
+            self.left_files = None;
             let mut services = Vec::with_capacity(next.len());
             for service in next {
                 let standing = self.standing.remove(&service);
@@ -1266,7 +1270,7 @@ fn lacks_rows(folder: &Path, service: &str) -> Result<bool> {
 
 /// The files and folders a staged copy reads. A source that is one file
 /// counts as that file alone, not as the folder it sits in.
-fn projection_input_roots(
+pub(super) fn projection_input_roots(
     loaded: &LoadedProject,
     roots: &mut BTreeSet<PathBuf>,
     store_roots: &mut BTreeSet<PathBuf>,
@@ -1309,7 +1313,7 @@ fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
     let mut inputs = ProjectionInputs {
         taken: SystemTime::now(),
         roots: HashMap::new(),
-        stamps: HashMap::new(),
+        stamps: HashMap::default(),
     };
     for root in &roots {
         if roots
@@ -1351,24 +1355,42 @@ pub(super) fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> 
     };
     let root = fs::metadata(root).map(|metadata| stamp(root.to_path_buf(), metadata));
     let mut found = root.into_iter().collect::<Vec<_>>();
-    let mut level = 0;
+    let (mut level, mut links) = (0, Vec::new());
     while level < found.len() {
-        let folders = found[level..]
-            .par_iter()
+        let folders = (found[level..].iter())
             .filter(|(_, stamp)| matches!(stamp, ProjectionInputStamp::Directory));
-        let below = folders.map(|(folder, _)| {
+        let folders = folders.map(|(folder, _)| folder).collect::<Vec<_>>();
+        let folders = folders.par_iter().with_min_len(FOLDERS_PER_TASK);
+        let below = folders.map(|folder| {
             let entries = fs::read_dir(folder).into_iter().flatten().flatten();
             let entries = entries.filter(|entry| {
                 let name = entry.file_name();
                 name != ".git" && name != ".renium"
             });
-            let entries =
-                entries.filter_map(|entry| Some(stamp(entry.path(), entry.metadata().ok()?)));
-            entries.collect::<Vec<_>>()
+            let entries = entries.filter_map(|entry| Some((entry.path(), entry.metadata().ok()?)));
+            entries.partition::<Vec<_>, _>(|(_, metadata)| metadata.is_symlink())
         });
-        let below = below.flatten_iter().collect::<Vec<_>>();
+        let below = below.collect::<Vec<_>>();
         level = found.len();
-        found.extend(below);
+        for (linked, own) in below {
+            links.extend(linked);
+            found.extend(
+                own.into_iter()
+                    .map(|(path, metadata)| stamp(path, metadata)),
+            );
+        }
+    }
+    for (link, own) in links {
+        if is_folder(&link) {
+            let behind = Listing::anew(&link);
+            let places = [behind.under(&link), behind.folders_under(&link)].concat();
+            let stamps = places.into_par_iter();
+            let stamps = stamps.filter_map(|at| Some(stamp(at.clone(), fs::metadata(at).ok()?)));
+            found.par_extend(stamps);
+        } else {
+            let file = fs::metadata(&link).ok().filter(fs::Metadata::is_file);
+            found.push(stamp(link, file.unwrap_or(own)));
+        }
     }
     found
 }
@@ -2475,11 +2497,8 @@ fn stage_nested_project_at_target(
             .as_deref()
             .unwrap_or("Folder");
         let flattened = root_class == "DataModel";
-        cache_script_naming(&target_fs_path(stage, target), &nested.project);
-        cache_script_naming(
-            &nested.root.join(&nested.project.source_root),
-            &nested.project,
-        );
+        cache_script_naming(&target_fs_path(stage, target), nested);
+        cache_script_naming(&nested.root.join(&nested.project.source_root), nested);
         let left_class = match nested.project.root.class_name {
             None => class_left_standing(stage, target)?,
             Some(_) => None,
@@ -3127,9 +3146,12 @@ fn stage_standing(
         made.insert(staged);
     }
     for link in standing.links {
-        if !is_passed(&passed, link) && !claims.hold(link, true) && !path_is_ignored(loaded, link)?
+        if !is_passed(&passed, link)
+            && !claims.hold(link, true)
+            && !path_is_ignored(loaded, link)?
+            && let Some(refusal) = link_refusal(link)
         {
-            return Err(symlink_refusal(link));
+            bail!(refusal);
         }
     }
     let own = loaded.own_files().into_iter();
@@ -3170,7 +3192,8 @@ fn stage_standing(
     drop(sorting);
     let copying = crate::app::profile::span("source files copied");
     create_folders(made)?;
-    (copied.par_iter()).try_for_each(|(file, staged)| copy_source_file(file, staged))?;
+    let copied = copied.par_iter().with_min_len(FILES_PER_TASK);
+    copied.try_for_each(|(file, staged)| copy_source_file(file, staged))?;
     drop(copying);
     let _describing = crate::app::profile::span("described files staged");
     for (file, relative, staged, rule) in transformed {
@@ -3221,7 +3244,8 @@ fn create_folders(folders: HashSet<PathBuf>) -> Result<()> {
         depths.entry(depth).or_default().push(folder);
     }
     for folders in depths.into_values() {
-        folders.par_iter().try_for_each(fs::create_dir_all)?;
+        let folders = folders.par_iter().with_min_len(FILES_PER_TASK);
+        folders.try_for_each(fs::create_dir_all)?;
     }
     Ok(())
 }
@@ -4083,14 +4107,9 @@ fn metadata_sidecar_files(loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
         if !root.is_dir() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(root) {
-            let Some(entry) = unless_gone(entry.map_err(Into::into))? else {
-                continue;
-            };
-            if entry.file_type().is_file() && is_metadata_sidecar(entry.path()) {
-                files.insert(absolute_path(entry.path()));
-            }
-        }
+        let listing = Listing::of(&root);
+        let sidecars = (listing.all_under(&root)?.iter()).filter(|file| is_metadata_sidecar(file));
+        files.extend(sidecars.map(|file| absolute_path(file)));
     }
     Ok(files.into_iter().collect())
 }

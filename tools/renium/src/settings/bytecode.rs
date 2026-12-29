@@ -1013,8 +1013,12 @@ fn decode_settings_bytecode_payload(
     let specs = read_settings_property_groups(reader, &properties, budget)?;
     let scope = ValueScope::from_borrowed(&strings, instance_count, budget, None);
     let groups_span = crate::app::profile::span("store property columns decode");
-    let decoded_groups = specs
-        .par_iter()
+    let bytes = specs.iter().map(|(.., body)| body.len()).sum::<usize>();
+    let at_once = match bytes < PROPERTY_BYTES_ALONE {
+        true => specs.len(),
+        false => 1,
+    };
+    let decoded_groups = (specs.par_iter().with_min_len(at_once.max(1)))
         .map(|(property_name, kind, value_count, body)| {
             decode_property_group_body(body, property_name.as_str(), *kind, *value_count, scope)
         })
@@ -1224,7 +1228,12 @@ fn apply_decoded_property_groups_in_range<T: DecodedPropertyTarget>(
                 attributes.share();
             }
         });
-    decoded_groups.into_par_iter().for_each(drop);
+    let at_once = match instances.len() < 512 {
+        true => decoded_groups.len(),
+        false => 1,
+    };
+    let decoded_groups = decoded_groups.into_par_iter();
+    (decoded_groups.with_min_len(at_once.max(1))).for_each(drop);
 }
 
 /// String table borrowed by `ValueScope`: either v11's owned `Vec<String>` or
@@ -3517,6 +3526,8 @@ impl SettingsBinaryInstanceLookup<'_> {
 
 pub(crate) const SETTINGS_BINARY_PARALLEL_MIN_INSTANCES: usize = 2_048;
 pub(crate) const SETTINGS_BINARY_PARALLEL_CHUNK_SIZE: usize = 4096;
+/// The property values that one thread reads sooner than others wake up.
+const PROPERTY_BYTES_ALONE: usize = 1 << 15;
 
 #[derive(Clone, Copy)]
 enum FixedNumericKind {
