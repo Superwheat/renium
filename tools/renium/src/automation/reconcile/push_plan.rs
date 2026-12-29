@@ -344,7 +344,8 @@ pub(super) fn described_changes(
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
     }
-    let held = config::composed_services(root, &services, &lacked);
+    let folders = (root.as_path(), Path::new(&context.root));
+    let held = config::services_to_send(folders, &services, &lacked);
     for (index, folder) in new.iter().enumerate() {
         retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
     }
@@ -353,7 +354,7 @@ pub(super) fn described_changes(
     for folder in absent {
         remove_path(&folder)?;
     }
-    let (mut held, mut given) = (held?, config::composed_services(root, &services, &[])?);
+    let (mut held, mut given) = (held?, config::services_to_send(folders, &services, &[])?);
     let source = root.join(source);
     for service in services {
         let root_alone = |document: Option<&SettingsBytecode>| {

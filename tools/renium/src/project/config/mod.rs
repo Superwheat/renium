@@ -62,7 +62,8 @@ pub(crate) use parts::{
     syncs_parts, without_values, write_project_parts,
 };
 pub(crate) use write_back::{
-    Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,
+    Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade,
+    services_to_send, unheld_note,
 };
 
 pub(crate) use projection::{
