@@ -48,6 +48,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 **Speed and macOS captures and input**
 
 - **Faster project startup.** Renium's background process is ready in about 0.2 s on Windows (was 0.3 to 0.7 s). When agents open 16 projects at the same moment, all of them are ready within 0.6 s; in 0.7.8 they started one after the other, and the last one took 6 to 18 s.
+- **Commands start sooner on Windows.** Every `rbx` command now begins about 7 ms earlier, because three more Windows libraries are loaded only when a command needs them. What is left takes hardly longer than starting an empty program.
 - **First pull or push in half the time in small places.** With a freshly started background process, `rbx pl` and `rbx ps` take about 0.45 s on macOS (was 0.9 s) and save 0.4 to 0.7 s on Windows by asking Studio for all small services' values in one request instead of one per each of the 18 services.
 - **Faster edits while the place is closed.** `rbx se`, `rbx ps`, and `rbx l` check running programs 3 times instead of 7 to confirm no Studio has the place open. On a Linux machine with 2,650 processes, that accounted for most of the 0.5 s of `rbx se`.
 - **Screenshots on macOS without Screen Recording permission.** `rbx sc` and `rbx inp` screenshots now capture directly from Studio, like recordings. They no longer ask for permission, cover every client of a multiplayer test, include Roblox's menu, chat, and player list, and take about a quarter of a second (was 0.7 to 1.0 s).
