@@ -37,8 +37,8 @@ use crate::settings::bytecode::{
 use crate::settings::instance as instance_api;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::system::files::{
-    absolutize_under, ensure_existing_ancestor_inside, exact_path_key, fnv1a_hex, path_key,
-    resolve_link_project_root, validate_filesystem_instance_name,
+    absolutize_under, canonical_path, ensure_existing_ancestor_inside, exact_path_key, fnv1a_hex,
+    path_key, resolve_link_project_root, validate_filesystem_instance_name,
 };
 use crate::system::path_map::PathMap;
 
@@ -2686,7 +2686,16 @@ pub(crate) fn link_add(mut args: LinkAddArgs) -> Result<()> {
     }
     let source_value = args.source.map(|source| {
         if args.source_type.eq_ignore_ascii_case("local") {
-            project_path(&project_root, &source)
+            // A path into the library of this computer means nothing on another.
+            let library = canonical_path(&renium_global_packages_dir()).ok();
+            let file = canonical_path(Path::new(&source)).ok();
+            let within = library
+                .zip(file)
+                .and_then(|(library, file)| Some(exact_path_key(file.strip_prefix(library).ok()?)));
+            match within {
+                Some(name) => format!("{GLOBAL_LINK_PREFIX}{name}"),
+                None => project_path(&project_root, &source),
+            }
         } else {
             source
         }
