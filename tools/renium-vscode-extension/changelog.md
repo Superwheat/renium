@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Two agents in one project.** `rbx pl` starts over by itself when another agent edits a file of the project at the same moment. It used to fail with "Project files changed while Studio export was running".
+
 ## 0.7.9 - 2026-12-29
 
 This release lets Renium work natively inside Rojo projects without replacing them (and even stand in for `rojo` in Rokit, Aftman, or Foreman), keeps the whole place as readable text in Git and on GitHub pull requests, adds Studio plugin automation (`rbx sp`), Apple Silicon `--saves copy`, and macOS packages, reports every test error and audible sound fault automatically, and delivers large speedups across pulls, pushes, mapped folders, and multi-agent setups.

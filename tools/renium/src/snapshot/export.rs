@@ -4087,7 +4087,7 @@ fn ensure_publish_entries_unchanged(
 /// Files a publication would replace changed since its stage read them; it
 /// replaced none of them.
 #[derive(Debug)]
-pub(crate) struct ProjectFilesChanged(String);
+pub(crate) struct ProjectFilesChanged(pub(crate) String);
 
 impl std::fmt::Display for ProjectFilesChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

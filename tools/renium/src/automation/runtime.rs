@@ -3381,8 +3381,20 @@ fn automation_retry_is_safe(
             && parameters.get("verify").and_then(Value::as_bool) == Some(true)))
 }
 
-fn operation_failure(operation: u16, error: anyhow::Error) -> automation::Failure {
+fn operation_failure(
+    operation: u16,
+    parameters: &Value,
+    error: anyhow::Error,
+) -> automation::Failure {
+    // It replaced nothing yet, and a second pull keeps the edit that came
+    // between, unless it was told to replace local work.
+    let starts_over = operation == op::PULL
+        && error.is::<crate::snapshot::export::ProjectFilesChanged>()
+        && parameters.get("replaceLocal").and_then(Value::as_bool) != Some(true);
     let mut failure = automation_failure(error);
+    if starts_over {
+        failure.0.rt = 1;
+    }
     if operation == op::PUSH && failure.0.c == "conflict" {
         // Successful rollback preserves the outside edit. Replaying a full
         // replacement against that new baseline would overwrite it again.
@@ -3395,6 +3407,7 @@ fn operation_failure(operation: u16, error: anyhow::Error) -> automation::Failur
 /// closed only follows from that.
 fn failure_with(
     operation: u16,
+    parameters: &Value,
     context: &automation::BoundContext,
     bridge: &BridgeServer,
 ) -> impl Fn(anyhow::Error) -> automation::Failure + Copy {
@@ -3408,7 +3421,7 @@ fn failure_with(
         } else {
             error
         };
-        operation_failure(operation, error)
+        operation_failure(operation, parameters, error)
     }
 }
 
@@ -3436,7 +3449,7 @@ fn automation_dispatch_with_retry(
         }
         Ok(result)
     };
-    let failed = failure_with(operation, context, bridge);
+    let failed = failure_with(operation, parameters, context, bridge);
     let first = automation_dispatch_operation(
         operation,
         context,
@@ -3723,7 +3736,7 @@ fn automation_dispatch_managed(
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     drop(selecting);
     let result = if operation == op::PULL {
-        let failed = failure_with(operation, context, bridge);
+        let failed = failure_with(operation, parameters, context, bridge);
         let live = state.live_sync().has_session(context.id);
         let pull = || {
             automation_pull_operation(context, parameters, bridge, bridge_wait_seconds, live)
@@ -8936,6 +8949,7 @@ mod tests {
 
         let push = operation_failure(
             op::PUSH,
+            &json!({}),
             anyhow::anyhow!(
                 "Studio rolled the transaction back before its commit response was received: Studio changed ReplicatedStorage while the filesystem transaction was staged; retry the sync"
             ),
@@ -8943,6 +8957,18 @@ mod tests {
         assert_eq!(push.0.c, "conflict");
         assert_eq!(push.0.rt, 0);
         assert!(!automation_retry_is_safe(op::PUSH, &json!({}), &push));
+
+        let edited_meanwhile = |operation, parameters: Value| {
+            let edited = crate::snapshot::export::ProjectFilesChanged("src/A.luau".into());
+            let error = anyhow::Error::new(edited).context("Failed to publish");
+            operation_failure(operation, &parameters, error).0.rt
+        };
+        assert_eq!(edited_meanwhile(op::PULL, json!({})), 1);
+        assert_eq!(
+            edited_meanwhile(op::PULL, json!({ "replaceLocal": true })),
+            0
+        );
+        assert_eq!(edited_meanwhile(op::PUSH, json!({})), 0);
     }
 
     #[test]
