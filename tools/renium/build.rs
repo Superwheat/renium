@@ -189,6 +189,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
     let fps_test = PathBuf::from("native/tests/fps_windows.cpp");
     let pace_source = PathBuf::from("native/renium_pace_windows.cpp");
     let pace_test = PathBuf::from("native/tests/pace_windows.cpp");
+    let weak_source = PathBuf::from("native/renium_weak_windows.cpp");
     let saves_source = PathBuf::from("native/renium_saves_windows.cpp");
     let saves_test = PathBuf::from("native/tests/saves_windows.cpp");
     let launch_test = PathBuf::from("native/tests/launch_policy_windows.cpp");
@@ -350,6 +351,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
             ),
             ("film", "Recording Helper", &film_source, "user32.lib"),
             ("pace", "Test Clock Helper", &pace_source, "user32.lib"),
+            ("weak", "Weak Player Helper", &weak_source, "user32.lib"),
         ] {
             let (compiler, digest) = (&compiler, &versioned_digest);
             scope.spawn(move || {
@@ -625,6 +627,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_fps_policy.h".to_string(),
         pace_source.display().to_string(),
         pace_test.display().to_string(),
+        weak_source.display().to_string(),
         saves_source.display().to_string(),
         saves_test.display().to_string(),
         launch_test.display().to_string(),
@@ -727,7 +730,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     .arg("native/renium_studio_window_macos.mm")
                     .arg("native/renium_audio_macos.mm")
                     .arg("native/renium_film_macos.mm")
-                    .arg("native/renium_pace_macos.mm");
+                    .arg("native/renium_pace_macos.mm")
+                    .arg("native/renium_weak_macos.cpp");
                 run(&mut helper_command, "macOS Studio helper build");
             });
         });
@@ -788,6 +792,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_saves.h");
     println!("cargo:rerun-if-changed=native/renium_saves_macos.h");
     println!("cargo:rerun-if-changed=native/renium_pace_macos.mm");
+    println!("cargo:rerun-if-changed=native/renium_weak_macos.cpp");
+    println!("cargo:rerun-if-changed=native/renium_imports_macos.h");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_plugins.h");
@@ -1128,6 +1134,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_batch_pacer.h");
     println!("cargo:rerun-if-changed=native/renium_pace.h");
     println!("cargo:rerun-if-changed=native/renium_pace_process.h");
+    println!("cargo:rerun-if-changed=native/renium_weak.h");
     println!("cargo:rerun-if-changed=native/tests/pace.h");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
@@ -1191,6 +1198,7 @@ fn main() {
             tests.push(("test-copy", Path::new("native/tests/test_copy.cpp")));
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
+            tests.push(("weak", Path::new("native/tests/weak.cpp")));
             tests.push((
                 "terrain-transaction",
                 Path::new("native/tests/terrain_transaction.cpp"),

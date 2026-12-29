@@ -191,6 +191,65 @@ def world_built_into_studio(ctx: Context):
     ctx.expect(there[0] == "Grass" and there[1] >= 9, f"in Studio: {there}; terrain said {str(built.json)[:500]}")
 
 
+FOLDER = (
+    "local f = Instance.new('Folder') f.Name = 'Around' "
+    "local function part(at, size, color, class) local p = Instance.new(class or 'Part') p.Anchored = true p.Position = at p.Size = size p.Color = color return p end "
+    "local function thing(name, parts) local m = Instance.new('Model') m.Name = name for i, p in parts do p.Name = 'P' .. i p.Parent = m end m.Parent = f end "
+    "local red, blue = Color3.new(1, 0, 0), Color3.new(0, 0, 1) "
+    "thing('Good', { part(Vector3.new(0, 503, 0), Vector3.new(4, 4, 4), red) }) "
+    "thing('Flat', { part(Vector3.new(30, 503, 0), Vector3.new(4, 4, 4), red), part(Vector3.new(32, 503, 0), Vector3.new(4, 4, 4), blue) }) "
+    "thing('Loose', { part(Vector3.new(60, 503, 0), Vector3.new(4, 4, 4), red), part(Vector3.new(60, 509, 0), Vector3.new(2, 2, 2), blue) }) "
+    "thing('Bare', { part(Vector3.new(90, 503, 0), Vector3.new(4, 4, 4), red, 'MeshPart') }) "
+    "f.Parent = workspace return true"
+)
+
+
+def from_every_side(ctx: Context):
+    """LOOK-007: sc --look-at --around shows all things of a folder in one picture and names what flickers and
+    what touches nothing, not the thing that is right, beside a MeshPart without a mesh too."""
+    ctx.open_studio()
+    ctx.luau(FOLDER)
+    sheet = ctx.root / "around.png"
+    shown = ctx.rbx("sc", "--look-at", "Workspace.Around", "--around", "-o", str(sheet), timeout=180)
+    wrong = str(shown.get("looksWrong"))
+    ctx.expect("Flat" in wrong and "flicker" in wrong, f"two faces in one plane: {shown.json}")
+    ctx.expect("Loose" in wrong, f"the loose part: {shown.json}")
+    ctx.expect("Good" not in wrong and "could not judge" not in wrong, f"no other note: {shown.json}")
+    width, height = _size(sheet)
+    ctx.expect(width > 400 and height > 400, f"a picture of {width} x {height}")
+    alone = ctx.root / "alone.png"
+    single = ctx.rbx("sc", "--look-at", "Workspace.Around.Good", "--around", "-o", str(alone), timeout=120)
+    noted = str(single.get("looksWrong"))
+    ctx.expect(alone.is_file() and not any(word in noted for word in ("flicker", "touch", "could not judge")), f"a thing that is right: {single.json}")
+
+
+def places_of_a_running_game(ctx: Context):
+    """LOOK-008: sc --visit takes a picture of each place, by path, attribute and tag, puts the player back and
+    names the one that is not in this game; go takes such a name too."""
+    ctx.open_studio()
+    ctx.luau(
+        "for i, name in { 'LabRoom', 'ShopRoom' } do local m = Instance.new('Model') m.Name = name for k, at in { Vector3.new(0, 0, 0), Vector3.new(0, 4, 6) } do "
+        "local p = Instance.new('Part') p.Anchored = true p.Size = if k == 1 then Vector3.new(24, 1, 24) else Vector3.new(6, 6, 1) p.Position = Vector3.new(i * 120, 20, 0) + at p.Parent = m end m.Parent = workspace end "
+        "workspace.LabRoom:SetAttribute('Kind', 'lab') game:GetService('CollectionService'):AddTag(workspace.ShopRoom, 'Shop') return true"
+    )
+    _played(ctx)
+    where = "local p = game.Players.LocalPlayer.Character:GetPivot().Position return { p.X, p.Z }"
+    try:
+        before = ctx.rbx("lc", where, "1", timeout=60).get("results")[0]
+        sheet = ctx.root / "places.png"
+        shown = ctx.rbx("sc", "-p", "1", "--visit", "@Kind=lab", "tag:Shop", "Workspace.Nowhere", "-o", str(sheet), ok=None, timeout=180)
+        ctx.expect(sheet.is_file() and _size(sheet)[0] > 400, f"one picture: {shown.json}")
+        told = str(shown.json)
+        ctx.expect("LabRoom" in told and "ShopRoom" in told and "Nowhere" in str(shown.get("missing")), f"both places, and the missing one: {told[:900]}")
+        after = ctx.rbx("lc", where, "1", timeout=60).get("results")[0]
+        ctx.expect(all(abs(one - other) < 3 for one, other in zip(before, after)), f"the player is back: {before} {after}")
+        ctx.rbx("go", "tag:Shop", "--tp", timeout=120)
+        there = ctx.rbx("lc", where, "1", timeout=60).get("results")[0]
+        ctx.expect(abs(there[0] - 240) < 20, f"go by a tag: {there}")
+    finally:
+        _stop(ctx)
+
+
 SCENARIOS = [
     Scenario("LOOK-001", "still looks the same", "small", still_looks_the_same),
     Scenario("LOOK-002", "levels side by side", "small", levels_side_by_side),
@@ -198,6 +257,8 @@ SCENARIOS = [
     Scenario("LOOK-004", "closed window shown", "small", closed_window_shown),
     Scenario("LOOK-005", "moments of an effect", "small", moments_of_an_effect),
     Scenario("LOOK-006", "film from an event on", "small", film_from_an_event_on),
+    Scenario("LOOK-007", "from every side", "small", from_every_side),
+    Scenario("LOOK-008", "places of a running game", "small", places_of_a_running_game),
     Scenario("TOOL-009", "saves of a test are a copy", "small", saves_of_a_test_are_a_copy),
     Scenario("TOOL-010", "variants measured in turns", "small", variants_measured_in_turns),
     Scenario("TOOL-011", "way planned in Edit", "small", way_planned_in_edit),

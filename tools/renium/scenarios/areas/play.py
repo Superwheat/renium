@@ -727,6 +727,20 @@ def clients_via_l_and_lc(ctx: Context):
         _stop(ctx)
 
 
+def client_sees_what_the_server_changed(ctx: Context):
+    """PLAY-138: lc right after l --server sees the values and instances which that made, every time."""
+    ctx.open_studio()
+    _play(ctx)
+    try:
+        for turn in range(12):
+            made = f"workspace:SetAttribute('Turn', {turn}) local f = Instance.new('Folder') f.Name = 'Made{turn}' f.Parent = workspace return true"
+            ctx.rbx("l", "--server", made, timeout=60)
+            seen = ctx.rbx("lc", f"return workspace:GetAttribute('Turn'), workspace:FindFirstChild('Made{turn}') ~= nil", "1", timeout=60)
+            ctx.expect(seen.get("results") == [turn, True], f"turn {turn}: {seen.json}")
+    finally:
+        _stop(ctx)
+
+
 def lc_argument_mistakes(ctx: Context):
     """PLAY-043: lc argument order, extra arguments, --collect with code and l --edit -c are refused."""
     _play(ctx, "-p", "2")
@@ -1753,7 +1767,7 @@ def network_simulation_settings(ctx: Context):
     ctx.open_studio()
     try:
         presets = ctx.rbx("net", "presets", timeout=60)
-        ctx.expect(len(presets.get("presets") or []) == 4 and presets.get("units"), f"net presets: {presets.json}")
+        ctx.expect(len(presets.get("presets") or []) == 6 and presets.get("units"), f"net presets: {presets.json}")
         shown = ctx.rbx("net", "show", timeout=60)
         ctx.expect(shown.get("active") is False and shown.get("preset") is None and shown.pointer("/settings/inDelay") == 0, f"net show: {shown.json}")
         changed = ctx.rbx("net", "set", "--in-delay", "120", timeout=60)
@@ -1779,6 +1793,9 @@ def network_validation(ctx: Context):
         (("set", "--out-loss", "0.6"), "between 0 and 0.5"),
         (("set", "--in-delay", "1001"), "between 0 and 1000"),
         (("restore",), "Restore requires --player"),
+        (("set", "--in-rate", "0.01"), "megabits"),
+        (("set", "--preset", "slow"), "-p 1"),
+        (("watch",), "add -p 1"),
         (("set", "--player", "0", "--in-delay", "5"), "positive index"),
         (("presets", "--player", "1"), "offline"),
     ]
@@ -1800,6 +1817,11 @@ def network_per_client(ctx: Context):
         other = ctx.rbx("net", "show", "--player", "2", timeout=60)
         ctx.expect(other.get("active") is False, f"p2 untouched: {other.json}")
         ctx.expect_in("Use --player to change network simulation during Play", ctx.rbx("net", "set", "--preset", "poor", ok=False, timeout=60).error, "net set without --player")
+        slow = ctx.rbx("net", "set", "--player", "1", "--preset", "slow", timeout=60)
+        ctx.expect(ctx.rbx("net", "show", "--player", "1", timeout=60).get("preset") == "slow", f"p1 slow: {slow.json}")
+        weak = ctx.rbx("pf", "use", "4x", "--player", "1", timeout=60)
+        ctx.expect(weak.get("timesSlower") == 4 and ctx.rbx("pf", "show", "--player", "2", timeout=60).get("timesSlower") == 1, f"p1 weak: {weak.json}")
+        ctx.expect(ctx.rbx("net", "watch", "--player", "1", timeout=60).get("received"), "what p1 received")
         restored = ctx.rbx("net", "restore", "--player", "1", timeout=60)
         ctx.expect(restored.ok and ctx.rbx("net", "show", "--player", "1", timeout=60).get("active") is False, f"p1 restored: {restored.json}")
     finally:
@@ -1982,6 +2004,26 @@ def microprofiler_capture(ctx: Context):
         ctx.expect("engine" in (network.json or {}) and "toServer" in network.json and network.get("pingMs"), f"perf network: {str(network.json)[:600]}")
         assets = ctx.rbx("perf", "assets", "--player", "1", timeout=60)
         ctx.expect((assets.pointer("/textures/count") or 0) > 0, f"perf assets: {str(assets.json)[:600]}")
+    finally:
+        _stop(ctx)
+
+
+def scene_thing_by_thing(ctx: Context):
+    """PLAY-137: perf scene --all lists every single thing of a client's view and keeps the list in a file, which
+    --resume goes on with; --top shortens the answer alone."""
+    _play(ctx)
+    try:
+        ctx.rbx("l", "--server", "for i = 1, 6 do local p = Instance.new('Part') p.Name = 'Thing' .. i p.Anchored = true p.Position = Vector3.new(i * 5, 8, 0) p.Parent = workspace end return true", timeout=60)
+        kept = ctx.root / "all.json"
+        first = ctx.rbx("perf", "scene", "--player", "1", "--all", "--seconds", "6", "--top", "2", "--out", str(kept), timeout=180)
+        ctx.expect(kept.is_file(), f"perf scene --all: {str(first.json)[:800]}")
+        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--top", "100", timeout=300)
+        saved = kept.read_text(encoding="utf-8")
+        names = [thing.get("name") for thing in json.loads(saved)["things"]]
+        ctx.expect("Workspace.Thing*" in names and "Workspace.Props" in names, f"every thing in the file, those alike as one: {names}")
+        ctx.expect("--resume" not in str(again.pointer("/drawing/measured")), f"--resume finishes the list: {again.pointer('/drawing/measured')}")
+        server = ctx.rbx("perf", "scene", "--all", "--server", timeout=60)
+        ctx.expect(server.get("physics") and not server.get("drawing"), f"the server has physics alone: {str(server.json)[:400]}")
     finally:
         _stop(ctx)
 
@@ -2293,4 +2335,6 @@ SCENARIOS = [
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
     Scenario("PLAY-135", "walk past doors and people", "small", walk_past_doors_and_people),
+    Scenario("PLAY-138", "client sees what the server changed", "small", client_sees_what_the_server_changed),
+    Scenario("PLAY-137", "scene thing by thing", "small", scene_thing_by_thing, exclusive=True),
 ]

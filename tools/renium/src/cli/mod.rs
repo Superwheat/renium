@@ -976,7 +976,7 @@ pub(super) enum Commands {
     #[command(
         name = "net",
         alias = "network",
-        about = "Inspect or change Studio network simulation, including a live play client"
+        about = "Give one client or every later test lag, loss and a slow line, and tell what it received"
     )]
     NetworkSimulation(crate::studio::automation::network::NetworkArgs),
     #[command(
@@ -999,7 +999,7 @@ pub(super) enum Commands {
         name = "pf",
         alias = "performance-profile",
         alias = "performance",
-        about = "Constrain Studio resources for performance testing"
+        about = "Have one player of a test, or all of Studio on Windows, work as slowly as a phone"
     )]
     PerformanceProfile(performance::PerformanceArgs),
     #[command(

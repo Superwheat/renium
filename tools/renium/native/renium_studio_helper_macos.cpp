@@ -69,6 +69,7 @@ const char* ReniumSaves(const std::string&, unsigned, std::uint64_t&);
 extern "C" bool ReniumTakeOverSaves();
 const char* ReniumPace(const std::string&);
 const char* ReniumPaceProblem();
+const char* ReniumWeak(unsigned, unsigned, double, std::uint64_t (&)[2]);
 extern "C" bool ReniumStudioAudio(unsigned, unsigned*, unsigned*, unsigned*, bool*, char*, std::size_t);
 
 #if defined(_WIN32)
@@ -2352,7 +2353,7 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        request.command < 1 || request.command == 2 || request.command > 12 ||
+        request.command < 1 || request.command == 2 || request.command > 13 ||
         (request.command < 4 && request.pathLength == 0) ||
         request.pathLength >= (request.command == 3 ? renium_terrain::MostInput + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
@@ -2525,6 +2526,21 @@ static bool HandleClient(int client)
             SetError(response, problem);
         else
             response.status = 0;
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
+    if (request.command == 13)
+    {
+        std::uint64_t answer[2]{};
+        const auto problem = request.titleLength != 0 || request.pathLength != 0 || request.executeRva > UINT16_MAX
+            ? "invalid request for a weak player"
+            : ReniumWeak(request.reserved, static_cast<unsigned>(request.executeRva), std::bit_cast<double>(request.factoryRva), answer);
+        if (problem)
+            SetError(response, problem);
+        else
+            response.status = 0;
+        response.outputSize = answer[0];
+        response.elapsedMicros = answer[1];
         WriteExact(client, &response, sizeof(response));
         return false;
     }

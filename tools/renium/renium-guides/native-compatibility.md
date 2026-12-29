@@ -28,6 +28,7 @@ rbx native-patch update                          # signed patches for the instal
 - `testPanels`: a test that Renium starts leaves out those of Studio's own panels that only a person looks at, such as the Explorer, the ribbon and the Assistant, because they take longer to start than the game does. Studio loads them within seconds once somebody uses that window with the mouse or keyboard. A test the user starts in Studio has them all at once. While `StudioMCP` runs, the Assistant loads too, because Studio's own tools need it. Without `testPanels` a test starts with all of them.
 - `meshWait`: a test that ends while its game makes a `MeshPart` from a mesh of its own with `CreateMeshPartAsync` made Studio stand still for good. With it that call fails with an error instead, as it does for any mesh that cannot be loaded. It also covers tests stopped by hand.
 - `pace`: while a command waits in a test, the next frame begins as soon as the last one is done, so 30 s of the game often take 5 to 10. The game gets the same frames, and the same seconds by each of its clocks. Without it a command waits as long as the game takes.
+- `weakPlayer`: one player of a test gets a line that carries little (`rbx net set -p 1 --in-rate`) or a slow processor (`rbx pf use NAME -p 1`). Without it delay, jitter and loss still work.
 - `shaderCache` (Windows): NVIDIA's driver keeps its shader cache in Studio's memory, a file that grows to many gigabytes. Renium takes it out half a minute after Studio starts and whenever 256 MB or more are back. `mappedMB` is the size of the file, `residentMB` what was in memory after the last of `checks`, `lastReleasedMB` what was taken out. `mappedMB` 0 means that this Studio maps no such file. `RENIUM_NO_STUDIO_PATCHES=1` in the environment Studio starts with leaves it in. The driver reads the whole file before Studio draws, so Renium's background process deletes one of more than 256 MB in `%LOCALAPPDATA%\NVIDIA\DXCache` once no Studio uses it; the driver begins a new one.
 - `memoryAreas` (Linux): Linux limits the memory areas of a process, in Ubuntu 22.04 and Debian 12 to 65,530 (`sysctl vm.max_map_count`). A Studio with a large place reached that after long work and crashed. Renium has Studio keep its free memory in one piece, which takes no more of it. `givesBack` true means that it does not yet.
 
@@ -35,7 +36,7 @@ rbx native-patch update                          # signed patches for the instal
 
 Studio is the Windows program there and runs in Wine, so the Windows Renium does these operations. It lies beside `renium` in the package as `renium.exe`. Renium starts it in the Wine of each open Studio, and it ends with that Studio or with Renium. Where it cannot, one line says why, and everything goes through the plugin, which is slower and leaves protected properties out.
 
-`shaderCache`, `rbx pf` and `RENIUM_INPUT_OS` are for Windows itself.
+`shaderCache`, `rbx pf` for all of Studio and `RENIUM_INPUT_OS` are for Windows itself.
 
 ## What a Mac does not have
 

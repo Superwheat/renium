@@ -12,9 +12,10 @@ import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from areas.lifecycle import NO_WINDOW, _kill_tree
+from areas.lifecycle import NO_WINDOW, _env, _kill_tree, _run
 from run import HEADLESS, RBX, Context, Scenario
 
 MAIN = "src/ServerScriptService/Main.server.luau"
@@ -167,6 +168,84 @@ def kept_checks(ctx: Context):
     ctx.rbx("do", "price", timeout=300)
 
 
+def kept_checks_stay_true(ctx: Context):
+    """TOOL-014: a number that is a little different every time gets a range that is still compared; ps, se and
+    ck name the kept checks that use a function no script has any more, and ck --types a call that no longer
+    fits."""
+    ctx.open_studio()
+    ctx.write(UTIL, "return { base = 10, price = function(n) return n * 5 end }\n")
+    ctx.rbx("ps", "--yes", timeout=120)
+    steps = "l --edit 'return require(game.ReplicatedStorage.Shared.Util).base + os.clock() * 7 % 1 / 100'\n"
+    ctx.rbx("do", "--keep", "near: always about ten", stdin=steps, timeout=300)
+    first = ctx.rbx("do", "near", ok=None, json_mode=False, timeout=300)
+    kept = ctx.read("RENIUM/checks/near.txt")
+    ctx.expect(first.code == 0 and ".." in kept and "<varies>" not in kept, f"a range in the check: {kept}\n{first.stdout}{first.stderr}")
+    ctx.rbx("do", "near", timeout=300)
+    ctx.write(UTIL, "return { base = 14, price = function(n) return n * 5 end }\n")
+    ctx.rbx("ps", "--yes", timeout=120)
+    changed = ctx.rbx("do", "near", ok=None, json_mode=False, timeout=300)
+    told = changed.stdout + changed.stderr
+    ctx.expect(changed.code != 0 and "14.0" in told, f"out of the range: {told[:600]}")
+
+    ctx.rbx("do", "--keep", "price: three cost fifteen", stdin="l --edit 'local Util = require(game.ReplicatedStorage.Shared.Util) return Util.price(3)'\n", timeout=300)
+    ctx.expect(not ctx.rbx("ck", timeout=120).get("brokenChecks"), "nothing broken yet")
+    ctx.write(UTIL, "--!strict\nreturn { base = 14, price = function(n: number, kind: string) return n * #kind end }\n")
+    typed = ctx.rbx("ck", "--types", ok=None, timeout=180)
+    ctx.expect_in("price.txt", json.dumps(typed.get("brokenChecks")), f"ck --types: {str(typed.json)[:600]}")
+    gone = ctx.rbx("se", "ReplicatedStorage.Shared.Util", "price = function", "cost = function", ok=None, timeout=120)
+    ctx.expect_in("price.txt", json.dumps(gone.get("brokenChecks")), f"se: {str(gone.json)[:600]}")
+    for command in (("ck",), ("ps", UTIL, "--yes")):
+        answer = ctx.rbx(*command, ok=None, timeout=120)
+        ctx.expect_in("price.txt", json.dumps(answer.get("brokenChecks")), f"{command[0]}: {str(answer.json)[:600]}")
+    ctx.expect_in("price.txt", ctx.rbx("sg", "Util.price", json_mode=False, timeout=60).stdout, "sg searches the checks")
+
+
+def turns_in_one_studio(ctx: Context):
+    """TOOL-013: agents get Studio in the order in which they asked; in a turn other agents are told whose it is and
+    may still read files; -x and the end of `-- COMMAND` give Studio to the next one."""
+    ctx.open_studio()
+    names = ("doors", "lamps", "roofs")
+    try:
+        ctx.expect(ctx.rbx("turn", timeout=60).get("free") is True, "nobody has Studio at first")
+        ctx.rbx("turn", "doors", "5", "fit the doors", timeout=60)
+        ctx.expect(ctx.rbx("l", "--turn", "doors", "return 7", timeout=60).get("results") == [7], "a command of the turn")
+        agent = _env(ctx, CLAUDECODE="1")
+        refused = _run(ctx, "l", "-w", "1", "return 1", env=agent, ok=False, timeout=60)
+        ctx.expect("doors" in refused.error and "fit the doors" in refused.error, f"whose turn it is: {refused.error}")
+        _run(ctx, "sg", "print", env=agent, timeout=60)
+
+        waiting = {}
+        for name in names[1:]:
+            pool = ThreadPoolExecutor(max_workers=1)
+            waiting[name] = pool.submit(ctx.rbx, "turn", name, "5", "see the " + name, "-w", "60", timeout=90)
+            pool.shutdown(wait=False)
+            deadline = time.monotonic() + 15
+            while name not in json.dumps(ctx.rbx("turn", timeout=60).get("next") or []):
+                ctx.expect(time.monotonic() < deadline, f"{name} is not in line")
+                time.sleep(0.2)
+        shown = ctx.rbx("turn", timeout=60)
+        line = shown.get("next") or [""]
+        ctx.expect(shown.get("name") == "doors" and len(line) == 2 and "lamps" in line[0] and "roofs" in line[1], f"the line: {shown.json}")
+
+        ctx.rbx("turn", "doors", "-x", timeout=60)
+        waiting["lamps"].result(timeout=60)
+        ctx.expect(not waiting["roofs"].done(), "the last one still waits")
+        ended = ctx.rbx("l", "--turn", "doors", "return 1", ok=False, timeout=60)
+        ctx.expect_in("ended", ended.error, "a turn that was given back")
+        ctx.rbx("turn", "lamps", "-x", timeout=60)
+        waiting["roofs"].result(timeout=60)
+        ctx.rbx("turn", "roofs", "-x", timeout=60)
+
+        ran = ctx.rbx("turn", "doors", "5", "one script", "--", RBX, "l", "return 'in the turn'", ok=None, json_mode=False, timeout=90)
+        ctx.expect(ran.code == 0 and "in the turn" in ran.stdout, f"turn -- COMMAND: {ran.stdout}{ran.stderr}")
+        ctx.expect(ctx.rbx("turn", timeout=60).get("free") is True, "Studio is free after the command")
+        ctx.expect(ctx.rbx("l", "return 1", timeout=60).get("results") == [1], "a command without a turn")
+        ctx.expect(_run(ctx, "l", "return 1", env=agent, timeout=60).get("results") == [1], "an agent's command without a turn")
+    finally:
+        for name in names:
+            ctx.rbx("turn", name, "-x", ok=None, timeout=60)
+
+
 def test_in_one_call(ctx: Context):
     """TOOL-002: test --push sends an edit, starts Play, waits, answers and ends the session; an error in the
     game is told with its script and line."""
@@ -294,5 +373,7 @@ SCENARIOS = [
     Scenario("TOOL-005", "frame rate mode", "small", frame_rate_mode),
     Scenario("TOOL-006", "plugins of Studio", "small", plugins_of_studio),
     Scenario("TOOL-007", "serve while it runs", "small", serve_while_it_runs),
+    Scenario("TOOL-013", "turns in one Studio", "small", turns_in_one_studio),
+    Scenario("TOOL-014", "kept checks stay true", "small", kept_checks_stay_true),
     Scenario("TOOL-008", "store asset into the place", "small", store_asset_into_the_place),
 ]

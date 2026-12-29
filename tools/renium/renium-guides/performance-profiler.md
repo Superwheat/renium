@@ -32,7 +32,21 @@ One call reads the whole recording, so never loop over frames or read the file y
 - When you move a `.gprx`, move its `.gprx.json` along. Files that Studio saved itself, and the `.x.html` of a phone or server, are read too, with scripts by name only.
 - One recording runs at a time per Studio, and none while its MicroProfiler window is open.
 
-## Play as on a slow computer: `rbx pf`
+## Play as on a slow phone or computer: `rbx pf`
+
+```powershell
+rbx play -s -p 1 --mode play                      # a player with a process of its own
+rbx pf use galaxy-a14 -p 1                        # or how many times slower: rbx pf use 4x -p 1
+rbx pf off -p 1
+```
+
+With `-p` one player of a test works that many times slower, on Windows, Mac and Linux: scripts, physics and what the processor does for a frame, on every thread. The server, the other players and Studio stay as fast as they are, so what a slow player misses, sees late or does late shows beside them. An ordinary Play has everything in one process and refuses it. A look at the times: the same Luau with `rbx lc` in both players. On a computer whose processors are all busy it becomes slower still.
+
+- Every time in that client is a slow player's, also those the game measures itself. `perf` says so in `slowed`. Compare code with `--a` and `--b` as usual, but give a time as one of this game only without `pf`.
+- The devices are rough tiers by the speed of one processor core, counted from this computer, and `pf use` answers with the number. The graphics card, memory and what Roblox itself does otherwise on a phone are not slowed or limited: look at `rbx gfx 1` for the picture and at `memory` of `rbx perf -p 1` for what the client holds.
+- `play -r` gives each player its slowness again.
+
+All of Studio instead, on Windows:
 
 ```powershell
 rbx pf ls                                         # the profiles this computer can enforce
@@ -42,7 +56,7 @@ rbx pf off
 rbx pf adv cpu=40 cores=4 headroom=2g save=slow-test   # your own, then: rbx pf use slow-test
 ```
 
-Windows only; on a Mac or Linux let a `Heartbeat` handler use up the time ([performance](performance.md)). A profile limits CPU, cores, memory and priority of every connected Studio until `pf off`. The names stand for rough tiers: GPU, storage and screen are not limited. Judge the GPU by `gpuMs`, the look by `rbx gfx`, the screen by `rbx dev set`.
+A profile limits CPU, cores, memory and priority of every connected Studio until `pf off`. The names stand for rough tiers: GPU, storage and screen are not limited. Judge the GPU by `gpuMs`, the look by `rbx gfx`, the screen by `rbx dev set`.
 
 - `cpu` is percent of the whole computer, `cores` logical processors, `headroom` memory above what is in use, `prio` `normal`, `below` or `low`. `mem=1g` caps the memory and can crash Studio, so it needs `risk=crash`.
 - Run `rbx pf cal` after a change of hardware or power mode.
