@@ -249,6 +249,8 @@ pub(super) fn built_reference_target(fx: &Fixture, holder: &str) -> Option<Strin
 
 pub(super) const SPAWNER_SOURCE: &str = "print('spawn')\n";
 pub(super) const HELPER_SOURCE: &str = "local a = 1\r\nreturn a\r\n";
+/// The same with the line ends that scripts have in Studio and in its files.
+pub(super) const HELPER_IN_STUDIO: &str = "local a = 1\nreturn a\n";
 pub(super) const CONFIG_SOURCE: &str = "return { rounds = 3 }\n";
 
 impl Fixture {

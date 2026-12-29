@@ -66,7 +66,7 @@ fn assert_lobby_model_view(fx: &Fixture, file: &Path) {
     );
     assert_eq!(
         lobby["children"][3],
-        json!({"childCount": 0, "className": "LocalScript", "name": "Helper", "settingsId": "editor:4", "source": HELPER_SOURCE})
+        json!({"childCount": 0, "className": "LocalScript", "name": "Helper", "settingsId": "editor:4", "source": HELPER_IN_STUDIO})
     );
 }
 
@@ -226,7 +226,7 @@ fn import_model_adds_the_tree_with_unique_names_sources_and_references() {
                 .join("src/ReplicatedStorage/Shared/Lobby/Helper.client.luau")
         )
         .unwrap(),
-        HELPER_SOURCE
+        HELPER_IN_STUDIO
     );
     assert_eq!(
         fx.read_store("ReplicatedStorage").instances[5].properties["Material"],
@@ -385,7 +385,7 @@ fn assert_place_query_values(fx: &Fixture, file: &str) {
 
 fn assert_place_query_text(fx: &Fixture, file: &str) {
     let spawner = format!("Workspace.Spawner Script Source={SPAWNER_SOURCE:?}");
-    let helper = format!("Workspace.Lobby.Helper LocalScript Source={HELPER_SOURCE:?}");
+    let helper = format!("Workspace.Lobby.Helper LocalScript Source={HELPER_IN_STUDIO:?}");
     let borders = "Workspace.Lobby:\n Border[1] Part\n Border[2] Part";
     let door = "Workspace.Lobby.Door Part";
     for (args, lines) in [
