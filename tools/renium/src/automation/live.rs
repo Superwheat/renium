@@ -1493,7 +1493,17 @@ impl Manager {
         // Files edited since the startup reconcile read them start out pending.
         let left = (&setup.key[..], &setup.unsynced_paths[..]);
         for path in unsynced_files(&self.coordinator, &context, left, (&project, &current))? {
-            baseline.remove(&path);
+            if is_store_path(&path) && !path.exists() {
+                let gone = FileStamp {
+                    directory: false,
+                    link: false,
+                    length: 0,
+                    hash: 0,
+                };
+                baseline.insert(path, gone);
+            } else {
+                baseline.remove(&path);
+            }
         }
         log_live_timing("startup baseline clone", phase);
         let control = Arc::new(Control::new(
@@ -2146,12 +2156,18 @@ struct WatchProject {
     files: BTreeSet<PathBuf>,
     full_push: BTreeSet<PathBuf>,
     shares_with_rojo: bool,
+    /// The project without the values its tree gives.
+    layout: Option<Value>,
+    /// The parts of the file with the tree, one for each service it names.
+    parts: Vec<PathBuf>,
 }
 
 /// A project and what tells of changes to its files.
 struct WatchedProject {
     inputs: WatchProject,
     watcher: FileWatcher,
+    /// The layout both sides are known to have.
+    synced: Option<Value>,
 }
 
 impl std::ops::Deref for WatchedProject {
@@ -2167,7 +2183,12 @@ impl WatchedProject {
         let inputs = read_watch_project(context)?;
         let mut watcher = FileWatcher::new(4096)?;
         watcher.set_inputs(&inputs.files, &inputs.roots)?;
-        Ok(Self { inputs, watcher })
+        let synced = inputs.layout.clone();
+        Ok(Self {
+            inputs,
+            watcher,
+            synced,
+        })
     }
 
     /// Reads anew what belongs to the project. The watcher goes on, as Linux is
@@ -2177,6 +2198,7 @@ impl WatchedProject {
         let inputs = read_watch_project(context)?;
         (self.watcher).set_inputs(&inputs.files, &inputs.roots)?;
         self.inputs = inputs;
+        self.synced = None;
         Ok(())
     }
 }
@@ -2200,6 +2222,9 @@ fn read_watch_project(context: &BoundContext) -> Result<WatchProject> {
         .into_iter()
         .map(|path| absolute(path, Path::new(&context.root)))
         .collect::<BTreeSet<_>>();
+    let services = super::reconcile::sync_services();
+    let named = (loaded.project.tree.keys()).filter(|service| services.contains(service));
+    let parts = named.map(|service| absolute(loaded.tree_file().join(service), &loaded.root));
     Ok(WatchProject {
         root: PathBuf::from(&context.root),
         source: PathBuf::from(&context.source),
@@ -2208,6 +2233,8 @@ fn read_watch_project(context: &BoundContext) -> Result<WatchProject> {
         files,
         full_push,
         shares_with_rojo: loaded.shares_with_rojo(),
+        parts: parts.collect(),
+        layout: config::without_values(&loaded)?,
     })
 }
 
@@ -2216,6 +2243,20 @@ impl WatchProject {
     /// left of those the last sync had, in a project shared with Rojo.
     fn is_from_before_renium(&self, synced: &PathMap<FileStamp>) -> bool {
         self.shares_with_rojo && !(synced.keys()).any(|path| is_store_path(path) && path.exists())
+    }
+
+    /// The parts of the project file that `paths` name, where all that changed
+    /// in the project since it was `synced` is values in them.
+    fn changed_values(&self, synced: Option<&Value>, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let file = self.parts.first().and_then(|part| part.parent());
+        let mut whole = paths.iter().filter(|path| self.full_push.contains(*path));
+        let alone = whole.all(|path| Some(path.as_path()) == file);
+        let same = synced.is_some() && synced == self.layout.as_ref();
+        if alone && same {
+            self.parts.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     fn lost_with_a_store(&self, synced: &PathMap<FileStamp>, path: &Path) -> bool {
@@ -3226,7 +3267,9 @@ fn rescan_project_if_due(
         return false;
     }
     *last_rescan = Instant::now();
-    let WatchedProject { inputs, watcher } = &mut *project;
+    let WatchedProject {
+        inputs, watcher, ..
+    } = &mut *project;
     let watched = watcher.set_inputs(&inputs.files, &inputs.roots);
     match watched.and_then(|()| scan(project)) {
         Ok(current) => {
@@ -3450,9 +3493,23 @@ fn apply_file_control_changes(
 
 struct PreparedPush {
     paths: Vec<PathBuf>,
+    /// The parts of the project file that go for it, where only values of it
+    /// changed.
+    parts: Vec<PathBuf>,
     refresh_project: bool,
     captured: PathMap<Option<FileStamp>>,
     guard: StudioChangeGuard,
+}
+
+impl PreparedPush {
+    fn sent(&self) -> Vec<PathBuf> {
+        let file = self.parts.first().and_then(|part| part.parent());
+        let paths = self
+            .paths
+            .iter()
+            .filter(|path| Some(path.as_path()) != file);
+        paths.chain(&self.parts).cloned().collect()
+    }
 }
 
 struct LiveLoop {
@@ -3985,11 +4042,20 @@ impl LiveLoop {
 
     fn prepare_push(&mut self, guard: StudioChangeGuard) -> Result<PreparedPush> {
         let paths = self.pending_push_paths();
-        let refresh_project = paths
+        let mut refresh_project = paths
             .iter()
             .any(|path| self.project.full_push.contains(path));
-        let captured = if refresh_project {
+        let mut parts = Vec::new();
+        if refresh_project {
+            let synced = self.project.synced.clone();
             self.project.reread(&self.context)?;
+            parts = self.project.changed_values(synced.as_ref(), &paths);
+            if !parts.is_empty() {
+                self.project.synced = synced;
+                refresh_project = false;
+            }
+        }
+        let captured = if refresh_project {
             scan(&self.project)?
                 .into_iter()
                 .map(|(path, stamp)| (path, Some(stamp)))
@@ -3999,6 +4065,7 @@ impl LiveLoop {
         };
         Ok(PreparedPush {
             paths,
+            parts,
             refresh_project,
             captured,
             guard,
@@ -4042,7 +4109,7 @@ impl LiveLoop {
                         &self.context,
                         &self.pair_key,
                         &self.bridge,
-                        &push.paths,
+                        &push.sent(),
                         Some(&push.guard),
                     )
                     .and_then(
@@ -4123,6 +4190,7 @@ impl LiveLoop {
                 return Ok(false);
             }
         }
+        self.project.synced.clone_from(&self.project.inputs.layout);
         let current = scan(&self.project)?;
         self.baseline = push
             .captured
@@ -4155,6 +4223,15 @@ impl LiveLoop {
         push: &PreparedPush,
         mut accepted: PathMap<Option<PublishEntryState>>,
     ) {
+        accepted.retain(|path, _| !push.parts.contains(path));
+        if let Some(file) = push.parts.first().and_then(|part| part.parent()) {
+            let sent = push.captured.get(file).copied().flatten();
+            let sent = sent.map(|sent| PublishEntryState::File {
+                sha256: format!("{:016x}", sent.hash),
+                length: sent.length,
+            });
+            accepted.insert(file.to_path_buf(), sent);
+        }
         add_unread(&push.captured, &mut accepted);
         for (path, expected) in accepted {
             let current = self.project.stamp(&path);
@@ -4202,7 +4279,7 @@ impl LiveLoop {
         }
         let root = Path::new(&self.context.root);
         let note = unkept_note(root, &self.pair_key)?;
-        let sent = (push.paths.iter())
+        let sent = (push.sent().iter())
             .map(|path| path.strip_prefix(root).unwrap_or(path).to_path_buf())
             .collect::<Vec<_>>();
         settle_aside(root, &self.pair_key, &sent, true)?;
@@ -4894,7 +4971,54 @@ mod tests {
             files: BTreeSet::new(),
             full_push: BTreeSet::new(),
             shares_with_rojo: false,
+            layout: None,
+            parts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_a_project_file_with_other_values_goes_by_its_parts() -> Result<()> {
+        let root = crate::tests::support::temp_dir("live-project-values");
+        let _cleanup = crate::system::files::OnDrop::new(|| drop(fs::remove_dir_all(&root)));
+        fs::create_dir_all(root.join("lib"))?;
+        let file = root.join("default.project.json");
+        let context = BoundContext {
+            project: file.display().to_string(),
+            root: root.display().to_string(),
+            source: root.join("src").display().to_string(),
+            experience: root.display().to_string(),
+            id: 1,
+            initialized: true,
+            resource_lease: None,
+            place_id: None,
+            game_id: None,
+            selector: String::new(),
+            runtime_id: None,
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+        let read = |hour: u8, path: &str| {
+            let tree = format!(
+                r#""$className":"DataModel","Lighting":{{"$properties":{{"ClockTime":{hour}}}}},"ReplicatedStorage":{{"Lib":{{"$path":"{path}"}}}}"#
+            );
+            fs::write(&file, format!(r#"{{"name":"g","tree":{{{tree}}}}}"#))?;
+            read_watch_project(&context)
+        };
+        let synced = read(9, "lib")?.layout;
+        assert!(synced.is_some());
+        let now = read(7, "lib")?;
+        let script = root.join("lib/Main.luau");
+        let parts = ["Lighting", "ReplicatedStorage"].map(|service| file.join(service));
+        let edited = [file.clone(), script];
+        assert_eq!(now.changed_values(synced.as_ref(), &edited), parts);
+        let mapped = [file.clone(), root.join("lib")];
+        for (synced, paths) in [(None, &edited), (synced.as_ref(), &mapped)] {
+            assert!(now.changed_values(synced, paths).is_empty());
+        }
+        fs::create_dir_all(root.join("other"))?;
+        let other = read(7, "other")?;
+        assert!(other.changed_values(synced.as_ref(), &edited).is_empty());
+        Ok(())
     }
 
     #[test]
@@ -4978,6 +5102,7 @@ mod tests {
         let mut project = WatchedProject {
             inputs: project_at(&root),
             watcher: FileWatcher::new(100_000).unwrap(),
+            synced: None,
         };
         project
             .watcher
@@ -5045,7 +5170,11 @@ mod tests {
         inputs.roots = BTreeSet::from([source.clone()]);
         let mut watcher = FileWatcher::new(8).unwrap();
         (watcher.set_inputs(&inputs.files, &inputs.roots)).unwrap();
-        let mut project = WatchedProject { inputs, watcher };
+        let mut project = WatchedProject {
+            inputs,
+            watcher,
+            synced: None,
+        };
         let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
         let (mut pending, mut blocked) = (BTreeSet::new(), PathMap::new());
         let mut settle = |project: &mut WatchedProject| {
@@ -5351,6 +5480,7 @@ mod tests {
         let mut project = WatchedProject {
             inputs: project_at(&root),
             watcher: FileWatcher::new(8).unwrap(),
+            synced: None,
         };
         // A fresh project has no instances directory until the first pull.
         let baseline = scan(&project).unwrap();

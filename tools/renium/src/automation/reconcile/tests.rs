@@ -3972,6 +3972,18 @@ fn a_script_gone_with_every_store_of_a_rojo_project_is_removed() -> Result<()> {
         assert_eq!(has("new"), stays, "{text}");
         let new = Path::new("src/ReplicatedStorage/New.luau");
         assert_eq!(merged.entries.contains_key(new), stays, "{text}");
+        // A start leaves such files without stores, and the last sync keeps them.
+        for (last, had_stores) in [(&synced, true), (&files, false)] {
+            let last = StoredSnapshot::write(&root, "pair", last)?;
+            let left_out =
+                super::lost_stores::stores_left_out(&files, Some(&last), (&root, "pair"))?;
+            assert_eq!(left_out.is_some(), had_stores && !stays, "{text}");
+            if let Some(left_out) = left_out {
+                assert_eq!(left_out.entries.keys().collect::<Vec<_>>(), [&store]);
+                let rows = settings_document(left_out.entries.get(&store))?.instances;
+                assert!(!rows.iter().any(|row| row.settings_id == "new"));
+            }
+        }
     }
     Ok(())
 }

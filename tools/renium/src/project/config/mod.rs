@@ -58,7 +58,7 @@ pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
     DescribedFiles, ProjectParts, is_described_json, note_project_file, note_some_services,
     only_gives_values, project_part, remembered_files, services_given_values, syncs_parts,
-    write_project_parts,
+    without_values, write_project_parts,
 };
 pub(crate) use write_back::{
     Unheld, UnheldKind, absent_folders, composed_services, files_of, retain_unmade, unheld_note,

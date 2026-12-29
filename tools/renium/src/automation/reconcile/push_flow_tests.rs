@@ -4464,6 +4464,60 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     Ok(())
 }
 
+/// At a commit from before Renium a start sends the scripts Git changed and
+/// writes no store, also not the ids that a push gives one.
+#[test]
+fn a_start_before_renium_leaves_every_store_unwritten() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let script = PathBuf::from("src/ReplicatedStorage/Main.luau");
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    let main = settings_instance("Main", "Main", "ModuleScript", Some(0));
+    document.instances.push(main);
+    document.write_file(&root.join(&store))?;
+    fs::write(root.join(&script), "return 1")?;
+    let tree = r#""tree":{"ReplicatedStorage":{"$path":"src/ReplicatedStorage"}}"#;
+    let rojo = format!(r#"{{"name":"g",{tree}}}"#);
+    fs::write(root.join("default.project.json"), rojo)?;
+    let shared = r#"{"schemaVersion":1,"rojoProject":"default.project.json"}"#;
+    fs::write(&context.project, shared)?;
+    let synced = capture_snapshot(root, &[script.clone(), store.clone()])?;
+    replace_capture(synced.clone());
+    let coordinator = Coordinator::default();
+    let mut setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+    fs::remove_file(root.join(&store))?;
+    fs::write(root.join(&script), "return 2")?;
+    let written = store.clone();
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            assert!(input.kept_stores.contains(&written));
+            assert_eq!(input.plan.changed_paths, [script]);
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(true),
+            })
+        }));
+    });
+    coordinator.reconcile_with_gate_held(context, bridge, &mut setup)?;
+    assert!(MUTATION.with(|slot| slot.borrow().is_none()));
+    assert!(setup.conflicts.is_empty() && setup.error.is_none());
+    assert!(!root.join(&store).exists());
+    let baseline = load_record(context, &setup.key)?.unwrap().baseline.unwrap();
+    let baseline = baseline.load(root, &setup.key)?;
+    assert!(baseline.entries.contains_key(&store));
+    Ok(())
+}
+
 /// Git takes a store away together with the script below another, whose file
 /// is `Main.luau` then.
 #[test]
@@ -4606,6 +4660,59 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     let refused = coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..2], None);
     let refused = refused.err().map(|error| error.to_string());
     assert!(refused.is_some_and(|error| error.contains("both were edited")));
+    Ok(())
+}
+
+/// The parts of a project file go for it, and only what a service is given
+/// otherwise than before is sent.
+#[test]
+fn live_sync_sends_the_values_of_a_project_file_alone() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let write = |hour: u8| {
+        let tree = format!(
+            r#"{{"Lighting":{{"$properties":{{"ClockTime":{hour}}}}},"Workspace":{{"$properties":{{"Gravity":150}}}}}}"#
+        );
+        let project = format!(r#"{{"schemaVersion":1,"sourceRoot":"src","tree":{tree}}}"#);
+        fs::write(root.join("renium.project.jsonc"), project)
+    };
+    write(9)?;
+    let parts = ["Lighting", "Workspace"].map(|it| Path::new("renium.project.jsonc").join(it));
+    let scopes = [
+        "src".into(),
+        "instances".into(),
+        parts[0].clone(),
+        parts[1].clone(),
+    ];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    write(7)?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            assert_eq!(
+                input.plan.changed_paths,
+                [Path::new("instances/Lighting.renium")]
+            );
+            Ok(StagedPushResult {
+                read: HashSet::new(),
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    let push = || coordinator.push_editor_changes(context, &setup.key, bridge, &parts, None);
+    push()?;
+    assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+    assert_eq!(push()?.summary["unchanged"], true);
     Ok(())
 }
 

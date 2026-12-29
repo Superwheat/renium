@@ -367,6 +367,33 @@ pub(super) fn leave_scripts_without_a_file(
     Ok(())
 }
 
+/// The stores of the `last` sync where `files` from before Renium get none,
+/// without the scripts whose files are gone: one that a start writes there
+/// stands in the way of Git's next switch. `None` where the files get stores.
+pub(super) fn stores_left_out(
+    files: &ProjectSnapshot,
+    last: Option<&StoredSnapshot>,
+    (root, key): (&Path, &str),
+) -> Result<Option<ProjectSnapshot>> {
+    let had = |last: &&StoredSnapshot| last.file_digests(is_store_path).next().is_some();
+    let Some(last) = last.filter(had) else {
+        return Ok(None);
+    };
+    if !is_from_before_renium(&files.entries) {
+        return Ok(None);
+    }
+    let last = last.load(root, key)?;
+    let stores = (last.entries.iter()).filter(|(path, _)| is_store_path(path));
+    let stores = stores.map(|(path, store)| (path.clone(), store.clone()));
+    let mut left_out = files.clone();
+    left_out.entries.extend(stores);
+    let held = left_out.entries.keys().filter(|path| is_store_path(path));
+    let held = held.cloned().collect::<Vec<_>>();
+    leave_scripts_without_a_file(&mut left_out, &last, &held)?;
+    left_out.entries.retain(|path, _| is_store_path(path));
+    Ok(Some(left_out))
+}
+
 /// Takes the scripts that a push moved out of the `lost` stores off both the
 /// files' copy of these and the `last` sync's, which still has them as they
 /// were: their files are gone and not `given` back, and `studio` has none there.

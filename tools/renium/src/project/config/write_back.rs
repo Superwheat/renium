@@ -1397,7 +1397,7 @@ fn numbers_of(value: &Value) -> Option<Value> {
 }
 
 /// `value` with each number in the fewest digits that name it.
-fn short(value: &Value) -> Value {
+pub(super) fn short(value: &Value) -> Value {
     match value {
         Value::Number(number) => {
             let Some(exact) = number.as_f64().filter(|_| number.is_f64()) else {

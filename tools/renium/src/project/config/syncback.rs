@@ -2632,15 +2632,14 @@ fn restore_project_owned_fields(
             let class_name = output.instances[output_index].class_name.as_str();
             let whole = crate::bytecode::property_derived_from(class_name, property)
                 .filter(|saved| *saved != "CFrame");
-            let property = &whole.map_or_else(|| property.clone(), str::to_string);
-            if let Some(value) =
-                canonical_instance.and_then(|instance| instance.properties.get(property))
-            {
-                output.instances[output_index]
-                    .properties
-                    .insert(property.clone(), value.clone());
-            } else {
-                output.instances[output_index].properties.remove(property);
+            // Studio tells the hour under either name.
+            for property in std::iter::once(property.as_str()).chain(whole) {
+                let held = canonical_instance.and_then(|held| held.properties.get(property));
+                let properties = &mut output.instances[output_index].properties;
+                match held {
+                    Some(value) => drop(properties.insert(property.to_string(), value.clone())),
+                    None => drop(properties.remove(property)),
+                }
             }
         }
         for attribute in &owner.attributes {
@@ -3415,4 +3414,54 @@ fn adapter_watch_inputs(loaded: &LoadedProject) -> Result<BTreeSet<PathBuf>> {
         }
     }
     Ok(inputs)
+}
+
+/// A store that Git holds changes with none of the hours its project file gives,
+/// under whichever name Studio told them.
+#[cfg(test)]
+#[test]
+fn a_store_keeps_its_hour_where_the_project_file_gives_it() -> Result<()> {
+    use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
+    let root = crate::tests::support::temp_dir("owned-hour");
+    let _cleanup = crate::system::files::OnDrop::new(|| drop(fs::remove_dir_all(&root)));
+    let store = root.join("Lighting.renium");
+    let lighting = |values: Value| {
+        let mut row =
+            SettingsBytecodeInstance::new("l".into(), "Lighting".into(), "Lighting".into(), None);
+        row.properties = values.as_object().cloned().unwrap_or_default();
+        SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![row],
+        }
+    };
+    let owner = ProjectionFieldOwner {
+        target: vec!["Lighting".into()],
+        file: root.join("default.project.json"),
+        pointer: Vec::new(),
+        class_name: false,
+        settings_id: false,
+        properties: BTreeSet::from(["ClockTime".to_string()]),
+        attributes: BTreeSet::new(),
+        tags: false,
+    };
+    let place = ProjectPlace {
+        folder: root.join("Lighting"),
+        store: store.clone(),
+        of_source_root: true,
+    };
+    let told = json!({"ClockTime": 7, "TimeOfDay": "07:00:00", "FogEnd": 9});
+    for held in [
+        json!({"ClockTime": 14}),
+        json!({"TimeOfDay": "14:00:00"}),
+        json!({}),
+    ] {
+        fs::write(&store, encode_settings_bytecode(&lighting(held.clone()))?)?;
+        let mut output = lighting(told.clone());
+        let target = ["Lighting".to_string()];
+        restore_project_owned_fields(std::slice::from_ref(&owner), &target, &place, &mut output)?;
+        let mut kept = output.instances.remove(0).properties;
+        assert_eq!(kept.remove("FogEnd"), Some(json!(9)));
+        assert_eq!(Value::Object(kept), held);
+    }
+    Ok(())
 }
