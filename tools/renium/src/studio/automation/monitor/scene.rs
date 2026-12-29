@@ -22,6 +22,10 @@ const LOOK_TURNS: usize = 2;
 const PART_SECONDS: f64 = 105.0;
 /// How long one request to Studio measures, so that little is lost with it.
 const BATCH_SECONDS: f64 = 2.0;
+/// The same where the processor draws, and how long the largest of a list are
+/// looked for there: a frame can take a third of a second.
+const DRAWN_BATCH_SECONDS: f64 = 15.0;
+const DRAWN_FINDING_SECONDS: f64 = 30.0;
 /// The same for things that change: each waits until the lamps rest again.
 const CHANGING_SECONDS: f64 = 30.0;
 /// How long it is watched what changes by itself.
@@ -413,7 +417,11 @@ impl Survey {
             let from = self.things.iter().position(|thing| thing.list == list);
             let count = self.things.iter().filter(|thing| thing.list == list);
             let (from, count) = (from.unwrap_or(0), count.count());
-            let until = stage.seconds() + seconds * FINDING;
+            let finding = match self.timed {
+                true => seconds * FINDING,
+                false => DRAWN_FINDING_SECONDS,
+            };
+            let until = stage.seconds() + finding;
             self.largest(stage, from..from + count, until)?;
         }
         self.things
@@ -562,6 +570,7 @@ impl Stage for Client<'_> {
     fn at_once(&self) -> usize {
         let seconds = match self.changing {
             true => CHANGING_SECONDS,
+            false if self.scripts.undrawn => DRAWN_BATCH_SECONDS,
             false => BATCH_SECONDS,
         };
         ((seconds / self.turn_seconds) as usize).clamp(1, 200)
