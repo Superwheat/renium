@@ -30,6 +30,8 @@ const WATCH_SECONDS: f64 = 2.0;
 /// apart for.
 const SMALL: f64 = 0.02;
 const LARGE: f64 = 0.1;
+/// The share for which a short look goes into what holds others.
+const HOLDS_MUCH: f64 = 0.2;
 /// Every thing is measured until its noise is this share of a frame or of its
 /// own time, or so many times.
 const PRECISE: f64 = 0.01;
@@ -352,7 +354,7 @@ impl Survey {
                     sets.extend(split(set));
                 } else {
                     let at = set[0];
-                    let inner = match share > LARGE {
+                    let inner = match self.things[at].holds && share > HOLDS_MUCH {
                         true => self.open(stage, at)?,
                         false => 0..0,
                     };
@@ -1155,11 +1157,7 @@ mod tests {
         let mut all = survey(&game);
         all.look(&mut game, 60.0, 5).unwrap();
         let names = Vec::from_iter(all.things.iter().map(|thing| thing.name.as_str()));
-        for name in [
-            "Workspace.Hall.Wall",
-            "Workspace.Hall.Lamps",
-            "Workspace.Dust",
-        ] {
+        for name in ["Workspace.Hall", "Workspace.Hall.Lamps", "Workspace.Dust"] {
             assert!(names.contains(&name), "{names:?}");
         }
         assert!(
