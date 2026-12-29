@@ -11,6 +11,7 @@ pub(crate) mod net;
 pub(crate) mod path_map;
 pub(crate) mod picture;
 pub(crate) mod picture_diff;
+pub(crate) mod pools;
 #[cfg(windows)]
 pub(crate) mod processes;
 pub(crate) mod project_access;

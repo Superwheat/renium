@@ -370,6 +370,13 @@ pub(super) fn studios_order(
         .collect()
 }
 
+/// Whether Studio's copy of a store has same-named siblings in another order
+/// than `files`.
+pub(super) fn moves_namesakes(files: &[u8], studio: &[u8]) -> Result<bool> {
+    let order = order_of_copies(files, studio)?;
+    Ok(order.is_some_and(|order| order.apart.namesakes))
+}
+
 /// The order of the instances of `files` in Studio's copy of the store.
 pub(super) fn order_of_copies(files: &[u8], studio: &[u8]) -> Result<Option<InStudio>> {
     if same_structure_frame(files, studio) {

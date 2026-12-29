@@ -5006,9 +5006,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local function noteChange()
 		changedAt = DateTime.now().UnixTimestampMillis
 	end
-	local function undoStep(): string?
+	-- The last step to undo that holds more than Studio's own changes.
+	function api.undoStep(): string?
 		local canUndo, name = game:GetService("ChangeHistoryService"):GetCanUndo()
-		return if canUndo and name ~= "rbx l (read)" then name else nil
+		return if canUndo and name ~= "rbx (read)" then (string.gsub(name, " %(read%)$", "")) else nil
 	end
 
 	-- After a change they look away for a moment, so a push of thousands of
@@ -5072,7 +5073,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	function api.watchChanges()
 		api.noteCollisionGroups()
-		lastStep = undoStep()
+		lastStep = api.undoStep()
 		changedAt = 0
 		if lastStep then
 			noteChange()
@@ -5087,7 +5088,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- Attributes, tags and Terrain fire nothing above, but leave a step to undo.
 	function api.changedAt(): number?
 		if changedAt then
-			local step = undoStep()
+			local step = api.undoStep()
 			if step ~= lastStep then
 				lastStep = step
 				if step then
@@ -6665,9 +6666,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			response.nativeAttributeRelay = prepareNativeAttributeRelay(services)
 		end
 		if params.includeGenerations == true then
-			local history = game:GetService("ChangeHistoryService")
-			local canUndo, last = history:GetCanUndo()
-			response.edited = canUndo and last ~= "rbx l (read)" or history:GetCanRedo()
+			response.edited = api.undoStep() ~= nil or game:GetService("ChangeHistoryService"):GetCanRedo()
 			local generations = {}
 			local checkpointGenerations = {}
 			for _, serviceName in ipairs(responseServices) do

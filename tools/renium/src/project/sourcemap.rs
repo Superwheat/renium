@@ -739,9 +739,7 @@ pub(crate) fn build_project_sourcemap_with_loaded(
     project_root: &Path,
     loaded: Option<&config::LoadedProject>,
 ) -> Result<SourcemapNode> {
-    let projection = loaded
-        .map(|loaded| config::stage_to_read(loaded, None))
-        .transpose()?;
+    let projection = loaded.map(config::stage_to_build).transpose()?;
     let src_root = projection.as_ref().map_or_else(
         || project_root.join("src"),
         |projection| projection.root().to_path_buf(),

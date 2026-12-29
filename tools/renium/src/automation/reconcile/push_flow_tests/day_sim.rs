@@ -2665,15 +2665,19 @@ impl Day<'_> {
 
     /// Moves an instance in the files as `rbx mv` does.
     fn move_row(&self, id: &str, [from, into]: [&str; 2], parent: &str) -> Result<()> {
+        self.edit_row(json!({
+            "op": "move", "service": from, "path": id, "into": into, "parent": parent,
+        }))
+    }
+
+    /// Edits the files as `rbx ba` does.
+    fn edit_row(&self, op: Value) -> Result<()> {
         let resolve = |service: &str| -> Result<_> {
             let [store, _] = self.scopes.get(service).context("no such service")?;
             Ok((self.root.join(store), service.to_string()))
         };
-        let ops = json!([{
-            "op": "move", "service": from, "path": id, "into": into, "parent": parent,
-        }]);
         crate::bytecode::add_batch::apply_store_batch(
-            crate::bytecode::add_batch::parse_batch_ops(&ops.to_string())?,
+            crate::bytecode::add_batch::parse_batch_ops(&json!([op]).to_string())?,
             &resolve,
             crate::bytecode::ScriptFiles::TakenIn,
             &crate::bytecode::target::MappedStores::default(),
@@ -2876,6 +2880,80 @@ fn a_reference_that_a_push_left_as_it_is_follows_what_studio_renamed() -> Result
         assert_eq!(path_of_reference(&day, "Early")?, [own, "Kit"], "{command}");
         let studio = day.studio.borrow();
         assert_eq!(studio.nodes["early"].value.as_deref(), Some("tool"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reference_whose_target_both_sides_renamed_is_no_conflict() -> Result<()> {
+    for (command, holder) in [
+        ("pl", "Early"),
+        ("pl", "Late"),
+        ("lon", "Early"),
+        ("lon", "Late"),
+    ] {
+        let own = "ReplicatedStorage";
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("shop", "Shop", "Folder", "root"),
+                ("tool", "Tool", "Folder", "shop"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("tool".into());
+        day.pull(&[])?;
+        day.edit_row(json!({"op": "rename", "service": own, "path": "shop", "name": "Store"}))?;
+        let late =
+            json!({"op": "rename", "service": "ServerStorage", "path": "early", "name": holder});
+        if holder == "Late" {
+            day.edit_row(late)?;
+        }
+        assert_eq!(path_of_reference(&day, holder)?, [own, "Store", "Tool"]);
+        (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).name = "Kit".into();
+        let answer = day.run(command)?;
+        let path = path_of_reference(&day, holder)?;
+        assert_eq!(path, [own, "Store", "Kit"], "{command} {holder}: {answer}");
+        let answer = day.run_next("ps")?;
+        assert_eq!(path_of_reference(&day, holder)?, path, "{answer}");
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["early"].value.as_deref(), Some("tool"));
+        assert_eq!(
+            studio.nodes["shop"].name, "Store",
+            "{command} {holder}: {answer}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_reference_of_studio_follows_what_the_files_moved_to_its_service() -> Result<()> {
+    for by_folder in [true, false] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("kit", "Kit", "ModuleScript", "root"),
+                ("tool", "Tool", "Folder", "kit"),
+                ("late", "Late", "ObjectValue", "root2"),
+            ],
+        )?;
+        day.pull(&[])?;
+        if by_folder {
+            let [from, into] = ["ReplicatedStorage", "ServerStorage"]
+                .map(|service| day.root.join("src").join(service).join("Kit"));
+            fs::create_dir_all(into.parent().context("a script has a folder")?)?;
+            fs::rename(from, into)?;
+        } else {
+            day.move_row("kit", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        }
+        (day.studio.borrow_mut().nodes.get_mut("late").unwrap()).value = Some("tool".into());
+        let answer = day.run("lon")?;
+        for side in day.references()? {
+            let target = side["late"].as_deref();
+            assert_eq!(target, Some("tool"), "by folder: {by_folder}: {answer}");
+        }
     }
     Ok(())
 }
@@ -3999,20 +4077,130 @@ fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Res
         assert!(files.contains(&place), "{command}, moves {moves}");
         assert_eq!(files, studio, "{command}, moves {moves}");
     }
-    // What a sync of all services has not found either was deleted.
-    for command in ["pl", "lon"] {
+    // What a sync of all services has not found either was deleted, and so was
+    // what a pull took that knew all of Studio's changes.
+    for (command, knows) in [("pl", false), ("lon", false), ("pl", true), ("lon", true)] {
         let fixture = day_fixture()?;
-        let mut day = day_of(&fixture, &below)?;
+        let part = ("part", "Part", "ModuleScript", "root");
+        let mut day = day_of(&fixture, &[&below[..], &[part]].concat())?;
         day.save()?;
         (day.studio.borrow_mut().nodes).retain(|id, _| !["tool", "level"].contains(&&**id));
-        day.run("pl ServerStorage")?;
-        day.run(command)?;
+        for command in ["pl ServerStorage", command] {
+            match knows {
+                true => day.run_next(command)?,
+                false => day.run(command)?,
+            };
+            let edited = day.root.join("src/ReplicatedStorage/Part.luau");
+            fs::write(edited, "return 'edited'\n")?;
+        }
         day.reopen()?;
         day.run("ps")?;
         let [files, studio] = day.stand()?;
-        assert_eq!(files, BTreeSet::from(["ServerStorage/Box".into()]));
-        assert_eq!(files, studio, "{command}");
+        let left = ["ReplicatedStorage/Part", "ServerStorage/Box"];
+        assert_eq!(files, left.map(String::from).into());
+        assert_eq!(files, studio, "{command}, knows {knows}");
     }
+    Ok(())
+}
+
+/// Studio's copy of a store that the files lost is what it held before a push.
+#[test]
+fn a_script_sent_where_its_store_was_gone_is_known_to_the_next_push() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("solo", "Solo", "StringValue", "root"),
+            ("own", "Own", "Folder", "root2"),
+        ],
+    )?;
+    let store = day.root.join(&day.scopes["ServerStorage"][0]);
+    fs::remove_file(&store)?;
+    let folder = day.root.join("src/ServerStorage");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("Tool.luau"), "return 'tool'\n")?;
+    day.run_next("ps --replace-studio")?;
+    day.run_next("lon")?;
+    assert!(store.is_file());
+    let mut document = SettingsBytecode::read_file(&store)?;
+    let own = (document.instances.iter_mut()).find(|row| row.name == "Own");
+    let own = own.context("the store has no such row")?;
+    own.attributes.insert("Kind".into(), json!("files"));
+    document.write_file(&store)?;
+    (day.studio.borrow_mut().nodes.get_mut("solo").unwrap()).value = Some("studio".into());
+    day.run_next("ps")?;
+    let studio = day.studio.borrow().clone();
+    assert_eq!(studio.nodes["own"].attributes["Kind"], "files");
+    assert!((studio.nodes.values()).any(|node| node.name == "Tool"));
+    assert!(folder.join("Tool.luau").is_file());
+    Ok(())
+}
+
+/// The last save has the scripts in the other form of their files, one with the
+/// text that its file still has.
+#[test]
+fn a_script_whose_first_child_was_not_saved_keeps_one_file() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("other", "Other", "ModuleScript", "root"),
+            ],
+        )?;
+        day.save()?;
+        for (id, parent) in [("level", "tool"), ("part", "other")] {
+            let child = Node {
+                name: id.into(),
+                class: "Folder".into(),
+                parent: Some(parent.into()),
+                source: None,
+                value: None,
+                attributes: BTreeMap::new(),
+            };
+            day.studio.borrow_mut().nodes.insert(id.into(), child);
+        }
+        (day.studio.borrow_mut().nodes.get_mut("other").unwrap()).source =
+            Some("return 'edited'\n".into());
+        day.run("pl")?;
+        day.reopen()?;
+        let answer = day.run(command)?;
+        let files = ["Other/init.luau", "Tool/init.luau"];
+        let files = files.map(|file| Path::new("src/ReplicatedStorage").join(file));
+        assert_eq!(day.scripts()?, files, "{command}: {answer}");
+        let [files, studio] = day.stand()?;
+        assert!(files.contains("ReplicatedStorage/Tool/level"), "{command}");
+        assert_eq!(files, studio, "{command}: {answer}");
+    }
+    Ok(())
+}
+
+/// Live Sync keeps the last sync in its own record.
+#[test]
+fn a_pull_that_finds_nothing_after_live_sync_keeps_what_is_known_of_the_place() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("own", "Own", "StringValue", "root2"),
+        ],
+    )?;
+    day.run_next("lon")?;
+    (day.studio.borrow_mut().nodes.get_mut("own").unwrap()).name = "Named".into();
+    day.save()?;
+    let answer = day.run_next("pl ReplicatedStorage")?;
+    assert!(!answer.contains("changedPaths"), "{answer}");
+    day.reopen()?;
+    let lost = super::super::open_place::lost_work(day.context, day.bridge)?;
+    assert!(lost.paths.is_empty(), "{:?}", lost.paths);
+    let answer = day.run("pl")?;
+    assert!(!answer.contains("conflict"), "{answer}");
+    let [files, studio] = day.stand()?;
+    assert!(files.contains("ServerStorage/Named"), "{files:?}");
+    assert_eq!(files, studio);
     Ok(())
 }
 
@@ -4129,6 +4317,54 @@ fn a_value_goes_beside_a_move_while_studio_has_a_change_of_its_own() -> Result<(
     Ok(())
 }
 
+/// A pull of one service goes by what is known of Studio, tells of the edits
+/// in that service alone and leaves what Studio changed in others to a later
+/// command.
+#[test]
+fn a_pull_of_one_service_goes_by_the_last_sync_and_leaves_the_others_to_later() -> Result<()> {
+    for after in ["pl", "pl ServerStorage", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("solo", "Solo", "StringValue", "root"),
+                ("shop", "Shop", "ModuleScript", "root"),
+                ("own", "Own", "StringValue", "root2"),
+                ("tool", "Tool", "ModuleScript", "root2"),
+            ],
+        )?;
+        day.counter = 1;
+        for (id, value) in [("solo", "chosen"), ("own", "beside")] {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut(id).unwrap().value = Some(value.into());
+        }
+        let tool = day.root.join("src/ServerStorage/Tool.luau");
+        fs::write(&tool, "return 'edited'\n")?;
+        let captures = || (EXPORTS.with(Cell::get), capture_requests());
+        let before = captures();
+        let answer = day.run_next("pl ReplicatedStorage")?;
+        let files = &day.marks()?[0];
+        assert!(files.contains_key("chosen") && !files.contains_key("beside"));
+        assert!(!answer.contains("Tool"), "{answer}");
+        let answer = day.run_next("pl ReplicatedStorage")?;
+        assert!(!answer.contains("changedPaths"), "{answer}");
+        assert_eq!(captures(), before);
+        let answer = day.run_next(after)?;
+        assert_eq!(after == "ps", !answer.contains("Tool"), "{after}: {answer}");
+        if after != "ps" {
+            assert_eq!(captures(), before, "{after}");
+        }
+        day.run_next("ps")?;
+        day.run_next("pl")?;
+        let [files, studio] = day.marks()?;
+        assert_eq!(files, studio, "{after}");
+        for mark in ["chosen", "beside", "return 'edited'"] {
+            assert!(files.contains_key(mark), "{after}: {mark} of {files:?}");
+        }
+    }
+    Ok(())
+}
+
 /// A day whose first pull finds Studio as it saved its place, or `ahead` of
 /// it, and whose stores are at times those of an `older` Renium.
 fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Result<()> {
@@ -4196,12 +4432,12 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 45] = [
+    const FAILED: [u64; 48] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
         6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
-        1006014513, 1203000072,
+        1006014513, 1203000072, 8310189, 8310333, 8310887,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
@@ -4225,7 +4461,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
             1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384,
             6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303,
-            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453,
+            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );

@@ -112,6 +112,17 @@ impl Tree {
         unlike.collect()
     }
 
+    /// Whether `service` holds the same instances at the same places in `other`.
+    pub(super) fn places_as(&self, other: &Self, service: &str) -> bool {
+        let [here, there] = [self, other].map(|tree| {
+            (tree.nodes.iter())
+                .filter(|(id, _)| tree.service_of(id) == Some(service))
+                .map(|(id, node)| (id, &node.name, &node.class, &node.parent))
+                .collect::<Vec<_>>()
+        });
+        here == there
+    }
+
     /// The names from a node's service down to it.
     fn name_path(&self, id: &str) -> Vec<String> {
         let mut names = self

@@ -391,7 +391,7 @@ do
 		end
 		return luau.load(fs.readFile(`tools/plugin_ws_bridge/{file}.module.luau`), { environment = environment })()
 	end
-	local canRedo, step, changed, seen, recording, hash = false, nil, false, {}, {}, nil
+	local canRedo, step, changed, seen, recording = false, nil, false, {}, {}
 	local signal = {
 		Connect = function(_, callback)
 			seen[callback] = true
@@ -412,7 +412,6 @@ do
 			FinishRecording = function(_, token) table.insert(recording, token) end,
 		},
 		HttpService = { GenerateGUID = function() return "watchdog-test" end },
-		InsertService = { FindFirstChild = function() return hash end },
 		LogService = { MessageOut = { Connect = function() end }, GetLogHistory = function() return {} end },
 		RunService = { IsRunning = function() return false end },
 		ScriptContext = { SetTimeout = function(_, seconds) scriptLimit = seconds end },
@@ -455,13 +454,15 @@ do
 			changed = true
 			for callback in seen do callback() end
 		end,
-		undo = function(to)
-			step, canRedo, changed = to, true, false
+		Undo = function(to)
+			local below, own = string.gsub(step, " %(read%)$", "")
+			step, canRedo, changed = if own == 1 then below else to, true, false
 			for callback in seen do callback() end
 		end,
 	}, {
 		runtimeId = "watchdog-test",
 		changedAt = function() end,
+		undoStep = function() return if step == "rbx (read)" then nil else step and string.gsub(step, " %(read%)$", "") end,
 		ownEdit = function() end,
 		bridgeRole = "edit",
 		assertRequestLeaseActive = function() end,
@@ -497,21 +498,29 @@ do
 		assert(warning and string.find(warning, expected, 1, true), `{code}: {warning}`)
 	end
 	-- Each run is an undo step; one that only reads keeps what the user can redo.
+	-- What Studio changed before it is named after the step below.
 	for _, case in {
-		{ false, nil, "local read = 1", "rbx l (read)" },
-		{ false, "rbx l (read)", "plugin.change()", "rbx l" },
+		{ false, nil, "local read = 1", "rbx (read)" },
+		{ false, nil, "local read = 1", "rbx (read)", own = true },
+		{ false, "rbx (read)", "local read = 1", "rbx (read)", own = true },
+		{ false, "rbx (read)", "plugin.change()", "rbx l", own = true },
 		{ false, "Move", "local read = 1", "Move" },
 		{ false, nil, "plugin.change()", "rbx l" },
 		{ false, "rbx l", "plugin.change()", "rbx l " },
-		{ false, "rbx l", "local read = 1", "rbx l (read)", firstSave = true },
+		{ false, "Move", "local read = 1", "Move (read)", own = true },
+		{ false, "Move (read)", "local read = 1", "Move (read)", own = true },
+		{ false, "Move (read)", "plugin.change()", "rbx l" },
+		{ false, "rbx l", "local read = 1", "rbx l (read)", own = true },
+		{ false, "rbx l", "plugin.change()", "rbx l ", own = true },
+		{ false, "rbx l (read)", "plugin.change()", "rbx l " },
 		{ true, "Move", "local read = 1", "Move", redo = true },
 		{ true, "Move", "plugin.change()", "rbx l" },
 		{ true, "Move", "plugin.change() error('no')", "rbx l" },
-		{ false, "rbx l", "plugin.undo('Move')", "Move", redo = true },
-		{ true, "Move", "plugin.undo('Jump')", "Jump", redo = true },
+		{ false, "rbx l", "plugin.Undo('Move')", "Move", redo = true },
+		{ false, "rbx l", "plugin.Undo('Move')", "Move", redo = true, own = true },
+		{ true, "Move", "plugin.Undo('Jump')", "Jump", redo = true },
 	} do
-		canRedo, step, changed = case[1], case[2], case.firstSave == true
-		hash = if changed then {} else hash
+		canRedo, step, changed = case[1], case[2], case.own == true
 		api.executeLuau({ code = case[3] })
 		assert(step == case[4] and next(seen) == nil and canRedo == (case.redo == true), `{case[3]} after {case[2]} with redo {case[1]} left {step}`)
 	end

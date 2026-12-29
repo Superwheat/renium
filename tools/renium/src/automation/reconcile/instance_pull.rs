@@ -911,8 +911,8 @@ impl Sent {
     /// What makes `now` of the files that held `then` at the last pull.
     /// `studio` takes the stores they changed the instances of as that left
     /// them, and `service_of` tells whose a script file is.
-    pub(crate) fn since(
-        then: &HeldEntries,
+    pub(crate) fn since<'h>(
+        then: impl IntoIterator<Item = (&'h PathBuf, &'h Option<SnapshotEntry>)>,
         now: &ProjectSnapshot,
         studio: &mut HeldEntries,
         service_of: impl Fn(&Path) -> Option<String>,
@@ -1011,9 +1011,75 @@ pub(crate) struct StudioMoved {
     pub(crate) referring: BTreeSet<String>,
     /// Where something other than the stores of a service tells of instances.
     pub(crate) told: BTreeMap<String, Vec<config::ToldPlace>>,
+    /// The services where it moved too that a pull of chosen ones leaves to a
+    /// later one.
+    pub(crate) beside: BTreeSet<String>,
 }
 
 impl StudioMoved {
+    /// What of this a pull of the services `chosen` takes, or why only a
+    /// capture of these tells it.
+    pub(super) fn only_in(
+        mut self,
+        chosen: &BTreeSet<String>,
+        held: &ProjectSnapshot,
+    ) -> Result<std::result::Result<Self, &'static str>> {
+        let mut others = self.clone();
+        for (part, of_pull) in [(&mut self, true), (&mut others, false)] {
+            let stays = |service: &String| chosen.contains(service) == of_pull;
+            part.services.retain(stays);
+            part.paths_moved.retain(stays);
+            part.touched.retain(|service, _| stays(service));
+        }
+        self = self.referred_in(held)?;
+        if others.services.is_empty() {
+            return Ok(Ok(self));
+        }
+        let others = others.referred_in(held)?;
+        Ok(if self.exchanges_with(&others) {
+            Err("instances may have moved between its services and others")
+        } else if !(others.referring.is_disjoint(chosen)
+            && self.referring.is_disjoint(&others.services))
+        {
+            Err("a store refers to what moved in another service")
+        } else {
+            self.beside = others.services;
+            Ok(self)
+        })
+    }
+
+    /// Whether an instance may have moved between the services of this and those
+    /// of `others`.
+    fn exchanges_with(&self, others: &Self) -> bool {
+        if self.paths_moved.is_empty() || others.paths_moved.is_empty() {
+            return false;
+        }
+        let (Some([came, left]), Some([came_there, left_there])) =
+            (self.came_and_left(), others.came_and_left())
+        else {
+            return true;
+        };
+        !(came.is_disjoint(&left_there) && left.is_disjoint(&came_there))
+    }
+
+    /// The debug ids of what came to its services and of what left them; `None`
+    /// where Studio does not name them all.
+    fn came_and_left(&self) -> Option<[HashSet<&str>; 2]> {
+        let mut found = [HashSet::new(), HashSet::new()];
+        for service in &self.paths_moved {
+            for entry in self.touched.get(service)?.as_ref()? {
+                let ids = entry.debug_ids.iter().map(String::as_str);
+                match entry.kind.as_str() {
+                    "came" => found[0].extend(ids),
+                    "gone" => found[1].extend(ids),
+                    "left" => return None,
+                    _ => {}
+                }
+            }
+        }
+        Some(found)
+    }
+
     /// Where it moved as `scope` says, or why it cannot say.
     pub(crate) fn of(scope: ProofScope) -> std::result::Result<Self, String> {
         match scope {

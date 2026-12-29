@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use ahash::{AHashMap, AHashSet};
@@ -36,6 +35,7 @@ use crate::bytecode::edit::{
 };
 use crate::bytecode::target::path_texts;
 use crate::editor::sync::is_lua_source_class;
+use crate::project::config::lent::{read_script, stands};
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::decode::{
     json_number_f64, nonfinite_float_from_json, rbx_attributes_to_settings_map,
@@ -1423,7 +1423,7 @@ fn script_text(
         return text;
     }
     if is_external {
-        return fs::read_to_string(path)
+        return read_script(path)
             .with_context(|| format!("Failed to read external source {}", path.display()));
     }
     Ok(read_source_file(path)?.unwrap_or_else(|| stored.unwrap_or("").to_string()))
@@ -1440,8 +1440,8 @@ fn studio_line_ends(text: String) -> String {
 
 /// The text of a script's file, where it has one.
 fn read_source_file(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Err(_) if !path.is_file() => Ok(None),
+    match read_script(path) {
+        Err(_) if !stands(path) => Ok(None),
         read => read.map(Some).with_context(|| {
             let file = crate::project::config::project_file_of(path);
             format!("Failed to read source {}", file.display())

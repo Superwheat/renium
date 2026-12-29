@@ -42,6 +42,7 @@ use crate::snapshot::types::{
     ExportedSnapshotParts, NativeSettingsProperty, NativeSettingsValue, SnapshotInstance,
 };
 use crate::studio::native::editor::rbx_variant_referent;
+use crate::system::LockRecover;
 use crate::system::files::{
     canonical_path, path_extension_is, path_word, resolve_existing_project_root,
     service_settings_path,
@@ -231,7 +232,13 @@ pub(crate) fn place_files(
     stage.mark_settings_aligned();
     stage.last_sync = held;
     stage.finish_projection(false)?;
-    capture_snapshot(&stage.project_root, stage.publish_paths())
+    let mut files = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+    if let Some(scripts) = stage.virtual_scripts() {
+        // The stage leaves out the scripts that the project has the same.
+        let same = Vec::from_iter(scripts.skipped_paths.lock_recover().iter().cloned());
+        (files.entries).extend(capture_snapshot(project.0, &same)?.entries);
+    }
+    Ok(files)
 }
 
 /// Gives a service what the project file has of it and the place does not name,

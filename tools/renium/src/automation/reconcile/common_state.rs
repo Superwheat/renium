@@ -47,7 +47,7 @@ use crate::settings::equivalence::{
     capture_may_omit, is_engine_managed_attribute, reconciliation_property_is_unknown_when_absent,
     reconciliation_property_values_equal, reconciliation_values_equal,
 };
-use crate::settings::instance::{put_behind_parents, remove_instances_at_indices};
+use crate::settings::instance::{put_behind_parents, remove_instances_at_indices, rows_by_id};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
 use crate::system::files::{path_key, read_file_if_present, sha256_hex};
@@ -1495,6 +1495,21 @@ impl PlacesTaken {
             }
             taken.insert(key, is);
             services.insert(service);
+        }
+        // What left one of these can stand in another that changed.
+        let has_left = |(key, was): (&String, &SettingsBytecode)| {
+            let rows = rows_by_id(&was.instances, &taken[key].instances);
+            rows.iter().any(Option::is_none)
+        };
+        if before.iter().chain(&files_before).any(has_left) {
+            for path in changes.studio.union(&changes.editor) {
+                let key = storage::store_key(&root.join(path));
+                if let Some(key) = key.filter(|key| !taken.contains_key(key))
+                    && let Some(store) = store_in(merged, path)
+                {
+                    taken.insert(key, SettingsBytecode::decode_structure(store)?);
+                }
+            }
         }
         let changed = |path: &Path| changes.studio.contains(path) || changes.editor.contains(path);
         let back = (apart.iter().filter(|path| !changed(path)))
