@@ -470,7 +470,11 @@ fn left_half_open(sessions: &Path, target: &StudioReopenTarget) -> Option<u32> {
     sessions_in(sessions).filter(opens).find_map(|left| {
         let mut note = WaitNote::new();
         loop {
-            let said = left.status().ok().filter(Value::is_object)?;
+            // One without a place answers with an error.
+            let said = left.status().unwrap_or_else(|_| json!({}));
+            if said.is_null() {
+                return None;
+            }
             if let Some(engine) = engine_in(&said) {
                 return Some(engine);
             }
@@ -1394,11 +1398,15 @@ mod tests {
         fs::write(&left.0, ready.to_string()).unwrap();
         fs::write(left.place_file(), serde_json::to_vec(place).unwrap()).unwrap();
         let asked = thread::spawn(move || {
-            let says = [json!({ "preparing": "fetches" }), json!({}), json!({})];
+            let says = [
+                json!({ "result": { "preparing": "fetches" } }),
+                json!({ "error": { "message": "no place is open" } }),
+                json!({ "result": {} }),
+            ];
             let asked = listener.incoming().flatten().zip(says);
             let asked = asked.map(|(stream, says)| {
                 let request = BufReader::new(&stream).lines().nth(1).unwrap().unwrap();
-                writeln!(&stream, "{}", json!({ "result": says })).unwrap();
+                writeln!(&stream, "{says}").unwrap();
                 serde_json::from_str::<Value>(&request).unwrap()["method"].take()
             });
             asked.take(3).collect::<Vec<_>>()
