@@ -5888,6 +5888,10 @@ updateMouse()
 		end
 
 		if action == "status" or action == "capture-status" then
+			if params.closed and deviceLevelsBack then
+				-- As its device bar closes, Studio puts every graphics level on automatic.
+				deviceLevelsBack()
+			end
 			local configured, info = configuration()
 			if action == "status" and params.includeSettle == true then
 				settleViewport(configured, configured, viewportSize(), 1)
@@ -5927,10 +5931,6 @@ updateMouse()
 				table.insert(names[device.form], device.name)
 			end
 			return { ok = true, action = action, count = #devices, devices = names }
-		elseif action == "closed" then
-			-- As its device bar closes, Studio puts every graphics level on automatic.
-			deviceLevelsBack()
-			return { ok = true, action = action }
 		elseif action == "restore" then
 			local session = deviceSession
 			local quality = session and session.quality

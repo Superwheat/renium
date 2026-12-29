@@ -577,7 +577,7 @@ same(levelFound, 4, "the level that Studio finds as its simulator ends")
 
 local function closeBar()
 	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
-	device(edit, { action = "closed" })
+	device(edit, { action = "capture-status", closed = true })
 end
 
 do
