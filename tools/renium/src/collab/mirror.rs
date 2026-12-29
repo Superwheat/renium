@@ -11,7 +11,7 @@ use yrs::types::DeepObservable;
 use yrs::types::{Event, PathSegment};
 use yrs::{ClientID, MapRef, Subscription, Transact, TransactionMut};
 
-use super::document::{self, Content, MergeLabels};
+use super::document::{self, Base, Content, MergeLabels};
 use super::merge::{Merged, merge};
 use super::versions::{Lineage, Shared, VersionId, Versions, hash_of};
 use crate::app::context;
@@ -35,6 +35,9 @@ const STALE_SAVE_WINDOW: Duration = Duration::from_secs(5);
 /// How long most of a project has to be gone before it is deleted for others.
 const BIG_LOSS_WAIT: Duration = Duration::from_secs(2);
 const REPLACED_TEXTS: usize = 4;
+/// How many contents that came and went before they were written are kept.
+const MOST_SEEN: usize = 32;
+const MOST_SEEN_BYTES: usize = 1 << 20;
 const REMOTE_LABEL: &str = "room";
 /// What one update of the document carries at most when a project is shared: a
 /// relay takes no message above 32 MB, and one before 0.8.0 stores none above
@@ -215,12 +218,14 @@ pub(crate) struct Mirror {
     files: MapRef,
     lines: MapRef,
     bases: MapRef,
+    contents: MapRef,
     versions: Versions,
     watched_files: BTreeSet<PathBuf>,
     watched_directories: BTreeSet<PathBuf>,
     watcher: FileWatcher,
     ledger: HashMap<String, Synced>,
     dirty: Arc<Mutex<BTreeMap<String, BTreeSet<ClientID>>>>,
+    seen: Arc<Mutex<Seen>>,
     /// Changes of others that could not be written, and when to try again.
     failed: BTreeMap<String, BTreeSet<ClientID>>,
     try_again: Instant,
@@ -228,6 +233,9 @@ pub(crate) struct Mirror {
     stats: Arc<MirrorStats>,
     _subscription: Subscription,
 }
+
+/// The contents each file had in the document since it was last written here.
+type Seen = HashMap<String, VecDeque<Content>>;
 
 fn is_ignored(path: &Path) -> bool {
     path.components().any(|component| {
@@ -327,12 +335,14 @@ impl Mirror {
         let mut watcher = FileWatcher::new(4096)?;
         watcher.set_inputs(&watched_files, &watched_directories)?;
         let dirty = Arc::new(Mutex::new(BTreeMap::<String, BTreeSet<ClientID>>::new()));
-        let (files, lines, bases, subscription) = {
+        let seen = Arc::new(Mutex::new(Seen::new()));
+        let (files, lines, bases, contents, subscription) = {
             let guard = awareness.lock_recover();
             let files = document::files_map(guard.doc());
             let lines = document::lines_map(guard.doc());
             let bases = document::bases_map(guard.doc());
-            let dirty = dirty.clone();
+            let contents = document::contents_map(guard.doc());
+            let (dirty, seen, shared) = (dirty.clone(), seen.clone(), files.clone());
             let subscription = files.observe_deep(move |txn, events| {
                 if txn.origin() == Some(&yrs::Origin::from(document::LOCAL_ORIGIN)) {
                     return;
@@ -357,7 +367,17 @@ impl Mirror {
                 if !keys.is_empty() {
                     let writers = txn.insert_set().client_ids().collect::<Vec<_>>();
                     let mut dirty = dirty.lock_recover();
+                    let mut seen = seen.lock_recover();
                     for key in keys {
+                        if let Some(content) = document::read_entry(txn, &shared, &key)
+                            && content.len() <= MOST_SEEN_BYTES
+                        {
+                            let contents = seen.entry(key.clone()).or_default();
+                            contents.push_back(content);
+                            if contents.len() > MOST_SEEN {
+                                contents.pop_front();
+                            }
+                        }
                         dirty
                             .entry(key)
                             .or_default()
@@ -365,7 +385,7 @@ impl Mirror {
                     }
                 }
             });
-            (files, lines, bases, subscription)
+            (files, lines, bases, contents, subscription)
         };
         Ok(Mirror {
             root: root.to_path_buf(),
@@ -374,12 +394,14 @@ impl Mirror {
             files,
             lines,
             bases,
+            contents,
             versions,
             watched_files,
             watched_directories,
             watcher,
             ledger: HashMap::new(),
             dirty,
+            seen,
             failed: BTreeMap::new(),
             try_again: Instant::now(),
             big_loss: None,
@@ -539,6 +561,7 @@ impl Mirror {
             false => self.versions.begin(about)?,
         }
         self.dirty.lock_recover().clear();
+        self.seen.lock_recover().clear();
         // On a disk that takes `Door` and `door` for one file, the old name
         // goes before the new one comes.
         let (gone, there) =
@@ -738,11 +761,13 @@ impl Mirror {
                 }
             }
         }
-        let tips_here = |line: &&Lineage| line.tip().is_some_and(|tip| tip.hash() == hash);
-        // The longest of several knows most.
-        if let Some(line) = lines.iter().filter(tips_here).max_by_key(|line| line.len()) {
+        // Who has this very content knows what all others who have it know.
+        let here = lines
+            .iter()
+            .filter(|line| line.tip().is_some_and(|tip| tip.hash() == hash));
+        if let Some(line) = here.cloned().reduce(|one, other| one.joined(&other)) {
             return RoomLine {
-                line: line.clone(),
+                line,
                 is_unsaid: false,
             };
         }
@@ -760,16 +785,25 @@ impl Mirror {
     /// What the versions both lines have come to.
     fn common_content(
         &mut self,
+        txn: &TransactionMut<'_>,
         key: &str,
         path: &Path,
         mine: &Lineage,
         theirs: &Lineage,
-    ) -> (Option<Option<Content>>, bool) {
+    ) -> (Option<Option<Content>>, Base) {
         let labels = MergeLabels {
             local: "earlier",
             remote: REMOTE_LABEL,
-            is_sure: true,
+            base: Base::Within,
         };
+        for id in mine.common(theirs) {
+            if !self.versions.holds(key, id)
+                && let Some(content) = document::kept_content(txn, &self.contents, key, id.hash())
+            {
+                // Without it an older one serves.
+                let _ = self.versions.keep_other(key, id, &content);
+            }
+        }
         self.versions
             .origin(key, [mine, theirs], &|base, one, other| {
                 merge(path, base, one, other, &labels).content
@@ -802,6 +836,11 @@ impl Mirror {
             }
         }
         document::publish_line(txn, &self.lines, client, key, line);
+        if let Some(before) = before
+            && !line.has_made(hash_of(Some(before)))
+        {
+            document::keep_content(txn, &self.contents, key, before);
+        }
         if let Some(Content::Text(before)) = before {
             document::record_base(txn, &self.bases, client, key, fnv1a(before.as_bytes()));
         }
@@ -834,22 +873,22 @@ impl Mirror {
         let has_all = line.tip().is_none_or(|tip| room.line.knows(tip))
             || room.is_unsaid && matches!(writers, Writers::Known(_));
         let path = self.path_of(key)?;
-        let (base, is_sure) = match (&mine, self.ledger.get(key)) {
+        let (base, kind) = match (&mine, self.ledger.get(key)) {
             (Some(Content::Text(text)), Some(entry)) if has_all || is_behind => {
                 let base = entry.base_for(text);
-                (base.map(|text| Some(Content::Text(text))), true)
+                (base.map(|text| Some(Content::Text(text))), Base::Common)
             }
-            _ if is_behind => (Some(shared.clone()), true),
+            _ if is_behind => (Some(shared.clone()), Base::Common),
             _ if has_all => {
                 let known = line.tip().and_then(|tip| self.versions.content(key, tip));
-                (known, true)
+                (known, Base::Common)
             }
-            _ => self.common_content(key, &path, &line, &room.line),
+            _ => self.common_content(&txn, key, &path, &line, &room.line),
         };
         let labels = MergeLabels {
             local: &self.name.clone(),
             remote: REMOTE_LABEL,
-            is_sure,
+            base: kind,
         };
         let merged = merge(
             &path,
@@ -926,11 +965,11 @@ impl Mirror {
             true => read_settled(&path)?.map(|bytes| Content::from_bytes(&path, bytes)),
             false => None,
         };
-        let (base, is_sure) = self.common_content(key, &path, &line, &room.line);
+        let (base, kind) = self.common_content(&txn, key, &path, &line, &room.line);
         let labels = MergeLabels {
             local: &self.name.clone(),
             remote: REMOTE_LABEL,
-            is_sure,
+            base: kind,
         };
         let merged = match room.line.tip() {
             Some(tip) if line.knows(tip) => Merged {
@@ -1020,6 +1059,7 @@ impl Mirror {
             .then(|| project_access::edit_scripts(&self.root))
             .transpose()?;
         writers.extend(self.dirty.lock_recover().remove(key).into_iter().flatten());
+        self.keep_seen(key)?;
         let writers = Writers::Known(writers);
         let saved = match is_there(&self.root, &path) {
             true => read_settled(&path)?,
@@ -1037,6 +1077,18 @@ impl Mirror {
             return self.take_local(key, saved, &writers);
         }
         self.take_remote(key, &writers)
+    }
+
+    /// Somebody may have gone on from a version that others replaced before it
+    /// was written here, and a merge with theirs starts from it.
+    fn keep_seen(&mut self, key: &str) -> Result<()> {
+        let seen = self.seen.lock_recover().remove(key).unwrap_or_default();
+        let before = seen.len().saturating_sub(1);
+        for content in seen.iter().take(before) {
+            let id = VersionId::first(hash_of(Some(content)));
+            self.versions.keep_other(key, id, content)?;
+        }
+        Ok(())
     }
 
     fn failed_with(&mut self, key: String, writers: BTreeSet<ClientID>, error: &anyhow::Error) {
@@ -1881,20 +1933,27 @@ mod tests {
             .ok()
             .and_then(|count| count.parse().ok());
         let first = first.unwrap_or(1u64);
-        let seeds = first..first + count.unwrap_or(12);
-        let failed = seeds
-            .filter(|seed| simulate(*seed, 60).is_err())
-            .collect::<Vec<_>>();
-        let Some(seed) = failed.first() else {
-            return;
-        };
-        let shortest = (1..=60).find_map(|steps| simulate(*seed, steps).err());
-        panic!("seeds {failed:?}: {}", shortest.unwrap_or_default());
+        let seeds = first..first + count.unwrap_or(6);
+        let mut found = String::new();
+        for (is_live, steps) in [(false, 60), (true, 60), (true, 400), (false, 400)] {
+            let failed = (seeds.clone())
+                .filter(|seed| simulate(*seed, steps, is_live).is_err())
+                .collect::<Vec<_>>();
+            if let Some(seed) = failed.first() {
+                let shortest = (1..=steps).find_map(|steps| simulate(*seed, steps, is_live).err());
+                let shortest = shortest.unwrap_or_default();
+                found.push_str(&format!(
+                    "live {is_live}, {steps} steps, seeds {failed:?}: {shortest}\n"
+                ));
+            }
+        }
+        assert!(found.is_empty(), "{found}");
     }
 
     /// Three people save, are cut off, start again and meet in any order. Each
-    /// adds lines and changes only lines of their own.
-    fn simulate(seed: u64, steps: usize) -> Result<(), String> {
+    /// adds lines and changes only lines of their own. While they stay connected
+    /// and each works in another part, no lines are marked either.
+    fn simulate(seed: u64, steps: usize, is_live: bool) -> Result<(), String> {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut roll = move |sides: usize| {
             state ^= state << 13;
@@ -1936,6 +1995,11 @@ mod tests {
                     match there {
                         Some(there) => lines[there] = line,
                         None if changes => continue,
+                        None if is_live => {
+                            let part = format!("line {}", at * 2 + 1);
+                            let end = lines.iter().position(|line| *line == part);
+                            lines.insert(end.unwrap_or(lines.len()), line);
+                        }
                         None => lines.insert(roll(lines.len() + 1), line),
                     }
                     last.insert((at, number), step);
@@ -1950,7 +2014,7 @@ mod tests {
                     send(&sides[at], &room);
                 }
                 6 => send(&room, &sides[at]),
-                7 | 8 => {
+                deed if deed < 9 || is_live => {
                     send(&room, &sides[at]);
                     sides[at].mirror().flush_remote().unwrap();
                 }
@@ -1984,6 +2048,9 @@ mod tests {
             return fail(format!("{texts:#?}"));
         }
         let has_marks = text.contains("<<<<<<< ");
+        if has_marks && is_live {
+            return fail("a mark stands".to_string());
+        }
         for ((by, number), step) in &last {
             let line = format!("{by}/{number} v{step}");
             let times = text.lines().filter(|other| **other == line).count();

@@ -2,7 +2,7 @@
 //! session: for each file the versions its present one was made from, and what
 //! they held. With it, two versions made apart are merged from the one both
 //! come from, whether they met after a second or after a restart.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::document::Content;
+use super::document::{Base, Content};
 use crate::system::files::fnv1a;
 
 const FOLDER: &str = "collab";
 const LOCK_WAIT: Duration = Duration::from_secs(3);
-const MOST_STEPS: usize = 64;
+const MOST_STEPS: usize = 128;
 /// A log is written anew once it holds this much beside twice what counts.
 const SLACK: u64 = 48 << 20;
 
@@ -75,6 +75,9 @@ struct Step {
     mine: bool,
     /// What it was made from; two where it merged them.
     from: [Option<VersionId>; 2],
+    /// Higher than that of every version it was made from, so that everybody
+    /// has them in the same order and forgets the same ones first.
+    age: u32,
 }
 
 /// The versions a file went through up to the one it is at, which is last.
@@ -91,6 +94,7 @@ impl Lineage {
             id,
             mine: false,
             from: [None; 2],
+            age: 0,
         };
         Self {
             steps: vec![step],
@@ -120,7 +124,14 @@ impl Lineage {
         let again = same.map(|step| step.id.again + 1).max().unwrap_or(0);
         let id = VersionId { hash, again };
         let from = [self.tip(), self.also.take()];
-        self.steps.push(Step { id, mine, from });
+        let ages = self.steps.iter().map(|step| step.age.saturating_add(1));
+        let age = ages.max().unwrap_or(0);
+        self.steps.push(Step {
+            id,
+            mine,
+            from,
+            age,
+        });
         self.shorten();
         id
     }
@@ -135,19 +146,30 @@ impl Lineage {
         let Some((tip, before)) = other.steps.split_last() else {
             return self.clone();
         };
-        let is_mine = |id| self.steps.iter().any(|step| step.id == id && step.mine);
-        let theirs = |step: &Step| Step {
-            mine: is_mine(step.id),
-            ..*step
+        let both = |step: &Step| {
+            let Some(own) = self.steps.iter().find(|own| own.id == step.id) else {
+                return Step {
+                    mine: false,
+                    ..*step
+                };
+            };
+            // Who only sees a content does not know where it is from.
+            let known = if step.from == [None; 2] { own } else { step };
+            Step {
+                mine: own.mine,
+                age: own.age.max(step.age),
+                ..*known
+            }
         };
-        let (both, new) = (before.iter()).partition::<Vec<&Step>, _>(|step| self.knows(step.id));
         let own = self.steps.iter().filter(|step| !other.knows(step.id));
+        let mut steps = own
+            .copied()
+            .chain(before.iter().map(both))
+            .collect::<Vec<_>>();
+        steps.sort_by_key(|step| (step.age, step.id.hash, step.id.again));
+        steps.push(both(tip));
         let mut joined = Self {
-            steps: (both.into_iter().map(theirs))
-                .chain(own.copied())
-                .chain(new.into_iter().map(theirs))
-                .chain([theirs(tip)])
-                .collect(),
+            steps,
             also: self.tip().filter(|tip| !other.knows(*tip)),
         };
         joined.shorten();
@@ -160,10 +182,9 @@ impl Lineage {
         ids.filter(|id| other.knows(*id)).collect()
     }
 
-    /// Adds to `found` what `id` was made from, as far as it is known.
-    fn add_origins(&self, id: VersionId, found: &mut Vec<VersionId>) {
-        let steps = self.steps.iter().filter(|step| step.id == id);
-        found.extend(steps.flat_map(|step| step.from).flatten());
+    /// Whether this folder made a version that holds `hash`.
+    pub(crate) fn has_made(&self, hash: u64) -> bool {
+        (self.steps.iter()).any(|step| step.mine && step.id.hash == hash)
     }
 
     /// Whether this folder made a version that `other` knows nothing of.
@@ -179,7 +200,7 @@ impl Lineage {
     /// just the one before it.
     fn written(&self, with_mine: bool) -> String {
         let mut text = String::with_capacity(self.steps.len() * 17);
-        let mut before = None;
+        let (mut before, mut age) = (None, 0);
         for step in &self.steps {
             if !text.is_empty() {
                 text.push(' ');
@@ -188,6 +209,10 @@ impl Lineage {
                 text.push('!');
             }
             text.push_str(&step.id.to_string());
+            if step.age != age {
+                text.push_str(&format!("~{}", step.age));
+            }
+            age = step.age.saturating_add(1);
             if step.from != [before, None] {
                 text.push(':');
                 let from = step.from.iter().flatten().map(VersionId::to_string);
@@ -213,8 +238,21 @@ impl Lineage {
                 }
                 None => (word, [line.tip(), None]),
             };
+            let next = line
+                .steps
+                .last()
+                .map_or(0, |step| step.age.saturating_add(1));
+            let (id, age) = match id.split_once('~') {
+                Some((id, age)) => (id, age.parse().ok()?),
+                None => (id, next),
+            };
             let id = VersionId::read(id)?;
-            line.steps.push(Step { id, mine, from });
+            line.steps.push(Step {
+                id,
+                mine,
+                from,
+                age,
+            });
         }
         line.shorten();
         Some(line)
@@ -225,35 +263,29 @@ impl Lineage {
 type MergeOf<'a> =
     &'a dyn Fn(Option<&Option<Content>>, Option<&Content>, Option<&Content>) -> Option<Content>;
 
-/// `ids` and all they were made from.
-fn with_origins(ids: &[VersionId], lines: [&Lineage; 2]) -> Vec<VersionId> {
-    let mut found = ids.to_vec();
-    let mut at = 0;
-    while let Some(id) = found.get(at).copied() {
-        let mut origins = Vec::new();
-        for line in lines {
-            line.add_origins(id, &mut origins);
-        }
-        for origin in origins {
-            if !found.contains(&origin) {
-                found.push(origin);
+/// All that `ids` were made from.
+fn origins(ids: &[VersionId], lines: [&Lineage; 2]) -> HashSet<VersionId> {
+    let mut from = HashMap::<VersionId, Vec<VersionId>>::new();
+    for step in lines.iter().flat_map(|line| &line.steps) {
+        let known = from.entry(step.id).or_default();
+        known.extend(step.from.iter().flatten());
+    }
+    let mut found = HashSet::new();
+    let mut open = ids.to_vec();
+    while let Some(id) = open.pop() {
+        for origin in from.get(&id).into_iter().flatten() {
+            if found.insert(*origin) {
+                open.push(*origin);
             }
         }
-        at += 1;
     }
     found
 }
 
 /// Those of `ids` that none of the others was made from.
 fn newest(ids: &[VersionId], lines: [&Lineage; 2]) -> Vec<VersionId> {
-    let origins = (ids.iter())
-        .map(|id| with_origins(&[*id], lines))
-        .collect::<Vec<_>>();
-    let is_older = |id: &VersionId| {
-        let mut others = ids.iter().zip(&origins).filter(|(other, _)| *other != id);
-        others.any(|(_, origins)| origins.contains(id))
-    };
-    let newest = ids.iter().copied().filter(|id| !is_older(id));
+    let older = origins(ids, lines);
+    let newest = ids.iter().copied().filter(|id| !older.contains(id));
     newest.collect()
 }
 
@@ -383,7 +415,7 @@ impl Versions {
         }))
     }
 
-    fn holds(&self, key: &str, id: VersionId) -> bool {
+    pub(crate) fn holds(&self, key: &str, id: VersionId) -> bool {
         id.is_gone()
             || (self.held.get(key))
                 .is_some_and(|held| held.iter().any(|(at, _)| at.hash == id.hash))
@@ -391,18 +423,21 @@ impl Versions {
 
     /// What two versions of `key` were both made from. Where that is several
     /// versions, because each side merged the same ones by itself, it is what
-    /// `merge` makes of them. Also tells whether that is the very content they
-    /// had in common, and not made up like this or an older one.
+    /// `merge` makes of them. Also tells which of them it is.
     pub(crate) fn origin(
         &mut self,
         key: &str,
         lines: [&Lineage; 2],
         merge: MergeOf<'_>,
-    ) -> (Option<Option<Content>>, bool) {
+    ) -> (Option<Option<Content>>, Base) {
         let common = lines[0].common(lines[1]);
         let latest = newest(&common, lines);
-        let is_sure = latest.len() < 2 && latest.iter().all(|id| self.holds(key, *id));
-        (self.origin_among(key, common, lines, merge), is_sure)
+        let base = match latest.iter().all(|id| self.holds(key, *id)) {
+            false => Base::Older,
+            true if latest.len() > 1 => Base::Merged,
+            true => Base::Common,
+        };
+        (self.origin_among(key, common, lines, merge), base)
     }
 
     fn origin_among(
@@ -420,9 +455,11 @@ impl Versions {
         let mut heads = heads.into_iter();
         let first = heads.next()?;
         let mut origin = self.content(key, first)?;
-        let mut within = with_origins(&[first], lines);
+        let mut within = origins(&[first], lines);
+        within.insert(first);
         for head in heads {
-            let other = with_origins(&[head], lines);
+            let mut other = origins(&[head], lines);
+            other.insert(head);
             let shared = common.iter().copied();
             let shared = shared.filter(|id| within.contains(id) && other.contains(id));
             let base = self.origin_among(key, shared.collect(), lines, merge);
@@ -696,6 +733,9 @@ mod tests {
         for line in [&mine, &joined] {
             assert_eq!(Lineage::read(&line.text()).unwrap().text(), line.text());
         }
+        let mut seen = mine.clone();
+        seen = seen.joined(&Lineage::of(again));
+        assert_eq!(seen, mine, "looking at it again changes nothing");
         // Each side merges both by itself and goes on.
         let mut ours = mine.joined(&theirs);
         ours.go_on(4, true);

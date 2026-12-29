@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::document::{self, Content, MergeLabels};
+use super::document::{self, Base, Content, MergeLabels};
 use crate::project::version_control::{VcMergeConflict, VcResolve, merge_store_bytes};
 use crate::snapshot::export::is_store_path;
 
@@ -71,7 +71,7 @@ pub(crate) fn merge(
             Some(Content::Text(base)) => {
                 let base = document::with_line_endings_of(base.clone(), room);
                 let merged = document::merge_lines(&base, ours, room, labels);
-                match labels.is_sure || keeps_shared_lines(&merged, ours, room) {
+                match labels.base == Base::Common || keeps_shared_lines(&merged, ours, room) {
                     true => merged,
                     false => document::merge_unrelated(ours, room, labels),
                 }

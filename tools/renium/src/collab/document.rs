@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -6,10 +6,12 @@ use similar::{DiffOp, TextDiff};
 use yrs::sync::Awareness;
 use yrs::{Any, ClientID, Doc, GetString, In, Map, MapRef, Out, ReadTxn, Transact, TransactionMut};
 
-use super::versions::Lineage;
+use super::versions::{Lineage, hash_of};
 use crate::system::LockRecover;
 
-pub(crate) const FILES: &str = "files";
+pub(crate) const CONTENTS: &str = "contents";
+const MOST_KEPT: usize = 256 << 10;
+const FILES: &str = "files";
 pub(crate) const META: &str = "meta";
 pub(crate) const BASES: &str = "bases";
 pub(crate) const LINES: &str = "lines";
@@ -64,6 +66,13 @@ impl Content {
         Content::Binary(bytes)
     }
 
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Content::Text(text) => text.len(),
+            Content::Binary(bytes) => bytes.len(),
+        }
+    }
+
     pub(crate) fn bytes(&self) -> Vec<u8> {
         match self {
             Content::Text(text) => text.as_bytes().to_vec(),
@@ -90,6 +99,53 @@ pub(crate) fn lines_map(doc: &Doc) -> MapRef {
 /// shared text a save was folded into.
 pub(crate) fn bases_map(doc: &Doc) -> MapRef {
     doc.get_or_insert_map(BASES)
+}
+
+/// Contents somebody else went on from. Who was away at that time gets only the
+/// newest, and needs the one before to merge their own work.
+pub(crate) fn contents_map(doc: &Doc) -> MapRef {
+    doc.get_or_insert_map(CONTENTS)
+}
+
+/// Each file has 16 to 1024 places for them, the more the smaller it is, so the
+/// document does not grow with every change.
+fn content_key(hash: u64, places: u64, key: &str) -> String {
+    format!("{places}.{} {key}", hash % places)
+}
+
+pub(crate) fn keep_content(
+    txn: &mut TransactionMut,
+    contents: &MapRef,
+    key: &str,
+    content: &Content,
+) {
+    if content.len() <= MOST_KEPT {
+        let size = content.len().max(1).next_power_of_two() as u64;
+        let places = ((1 << 20) / size).clamp(16, 1024);
+        let name = content_key(hash_of(Some(content)), places, key);
+        contents.insert(txn, name, In::Any(content.into()));
+    }
+}
+
+pub(crate) fn kept_content<T: ReadTxn>(
+    txn: &T,
+    contents: &MapRef,
+    key: &str,
+    hash: u64,
+) -> Option<Content> {
+    (4..=10).find_map(|power| {
+        let content = read_entry(txn, contents, &content_key(hash, 1 << power, key));
+        content.filter(|content| hash_of(Some(content)) == hash)
+    })
+}
+
+impl From<&Content> for Any {
+    fn from(content: &Content) -> Any {
+        match content {
+            Content::Binary(bytes) => Any::Buffer(Arc::from(bytes.as_slice())),
+            Content::Text(text) => Any::String(Arc::from(text.as_str())),
+        }
+    }
 }
 
 fn base_key(client: ClientID, key: &str) -> String {
@@ -188,11 +244,7 @@ pub(crate) fn remove_entry(txn: &mut TransactionMut, files: &MapRef, key: &str) 
 /// Puts the whole content in place. Of two written apart from each other one
 /// stands, and whoever sees theirs gone merges it in (see `Mirror`).
 pub(crate) fn write_entry(txn: &mut TransactionMut, files: &MapRef, key: &str, content: &Content) {
-    let content = match content {
-        Content::Binary(bytes) => Any::Buffer(Arc::from(bytes.as_slice())),
-        Content::Text(text) => Any::String(Arc::from(text.as_str())),
-    };
-    files.insert(txn, key, In::Any(content));
+    files.insert(txn, key, In::Any(content.into()));
 }
 
 struct Hunk {
@@ -288,13 +340,26 @@ impl Span {
     }
 }
 
+/// What two sides are merged from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Base {
+    /// The very version both come from.
+    Common,
+    /// Several versions both come from, merged.
+    Merged,
+    /// The merge of several versions into one that others are merged from. Where
+    /// they differ it takes the lines before both.
+    Within,
+    /// An older version than that. Lines both have added at one place since can
+    /// be versions of each other.
+    Older,
+}
+
 /// Names the two versions a conflict keeps between markers.
 pub(crate) struct MergeLabels<'a> {
     pub(crate) local: &'a str,
     pub(crate) remote: &'a str,
-    /// Whether the base is the very text both sides come from. With another
-    /// one, lines both have added at one place can be versions of each other.
-    pub(crate) is_sure: bool,
+    pub(crate) base: Base,
 }
 
 /// Three-way merge by line: every local and remote change since `base` is
@@ -306,9 +371,9 @@ pub(crate) fn merge_lines(
     remote: &str,
     labels: &MergeLabels<'_>,
 ) -> String {
-    let meets = |one: Span, other: Span| match labels.is_sure {
-        true => one.overlaps(other),
-        false => one.start <= other.end() && other.start <= one.end(),
+    let meets = |one: Span, other: Span| match labels.base {
+        Base::Common | Base::Merged | Base::Within => one.overlaps(other),
+        Base::Older => one.start <= other.end() && other.start <= one.end(),
     };
     let base_lines = split_lines(base);
     let local_hunks = hunks(base, local);
@@ -355,13 +420,18 @@ pub(crate) fn merge_lines(
             merged.push_str(&theirs);
         } else if remote_start == next_remote {
             merged.push_str(&mine);
-        } else if span.len == 0 && labels.is_sure {
+        } else if span.len == 0 && labels.base != Base::Common && shares_lines(&mine, &theirs) {
+            // The base lacks what both had before.
+            merged.push_str(&merge_unrelated(&mine, &theirs, labels));
+        } else if span.len == 0 && labels.base != Base::Older {
             // In the same order whoever merges, so that two merges of the same
             // versions do not differ.
             let mut both = [mine, theirs];
             both.sort_unstable();
             push_terminated(&mut merged, &both[0]);
             merged.push_str(&both[1]);
+        } else if labels.base == Base::Within {
+            merged.push_str(&base_lines[span.start..span.end()].concat());
         } else {
             push_conflict(&mut merged, labels, &mine, &theirs);
         }
@@ -371,6 +441,11 @@ pub(crate) fn merge_lines(
         merged.push_str(&base_lines[cursor..].concat());
     }
     merged
+}
+
+fn shares_lines(one: &str, other: &str) -> bool {
+    let lines = one.lines().collect::<HashSet<_>>();
+    (other.lines()).any(|line| !line.trim().is_empty() && lines.contains(line))
 }
 
 /// Joins two texts that come from no common one: the lines both have stand
@@ -383,6 +458,7 @@ pub(crate) fn merge_unrelated(local: &str, remote: &str, labels: &MergeLabels<'_
         let theirs = remote_lines[op.new_range()].concat();
         match op {
             DiffOp::Equal { .. } => merged.push_str(&mine),
+            _ if labels.base == Base::Within => {}
             DiffOp::Delete { .. } => push_terminated(&mut merged, &mine),
             DiffOp::Insert { .. } => push_terminated(&mut merged, &theirs),
             DiffOp::Replace { .. } => push_conflict(&mut merged, labels, &mine, &theirs),
@@ -423,7 +499,25 @@ fn push_terminated(merged: &mut String, text: &str) {
     }
 }
 
+fn is_mark(line: &str) -> bool {
+    line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ") || line.trim_end() == "======="
+}
+
+/// Where a conflict is in the lines already, they are not put into another one:
+/// what the room does not have yet comes after what it has.
 fn push_conflict(merged: &mut String, labels: &MergeLabels<'_>, mine: &str, theirs: &str) {
+    if [mine, theirs].iter().any(|side| side.contains("<<<<<<< ")) {
+        push_terminated(merged, theirs);
+        let known = theirs.lines().collect::<HashSet<_>>();
+        let missing = mine
+            .split_inclusive('\n')
+            .filter(|line| !is_mark(line) && !known.contains(line.trim_end_matches(['\r', '\n'])));
+        let missing = missing.collect::<String>();
+        if !missing.trim().is_empty() {
+            push_conflict(merged, labels, &missing, "");
+        }
+        return;
+    }
     merged.push_str(&format!("<<<<<<< {}\n", labels.local));
     push_terminated(merged, mine);
     merged.push_str("=======\n");
@@ -577,7 +671,7 @@ mod tests {
         let labels = MergeLabels {
             local: "host",
             remote: "room",
-            is_sure: true,
+            base: Base::Common,
         };
         let base = "local=0\nremote=0\n";
         let cases = [
@@ -648,7 +742,7 @@ mod tests {
         let labels = MergeLabels {
             local: "guest",
             remote: "room",
-            is_sure: true,
+            base: Base::Common,
         };
         let base = "line 1\nline 2\nline 3\nline 4\nline 5\n";
         let remote = "line 1 host\nline 2\nline 3\nline 4\nline 5\n";

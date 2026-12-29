@@ -446,8 +446,7 @@ impl Manager {
         let Some(saved) = persisted(&root) else {
             return Ok(None);
         };
-        let is_own_room = saved.role == Role::Host
-            && (saved.tunnel || saved.invite.starts_with("ws://127.0.0.1"));
+        let is_own_room = saved.role == Role::Host && !saved.invite.contains("/rooms/");
         let session = self.launch(Launch {
             root,
             role: saved.role,
