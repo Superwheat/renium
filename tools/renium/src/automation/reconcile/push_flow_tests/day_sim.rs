@@ -3229,6 +3229,40 @@ fn moves_of_both_sides_that_put_two_instances_into_each_other_wait_for_a_decisio
 }
 
 #[test]
+fn a_script_stays_in_its_moved_folder_beside_a_deleted_one_of_its_text() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("twin", "Grip", "ModuleScript", "root2"),
+                ("kit", "Kit", "ModuleScript", "root"),
+                ("grip", "Grip", "ModuleScript", "kit"),
+            ],
+        )?;
+        for id in ["twin", "grip"] {
+            let mut studio = day.studio.borrow_mut();
+            let script = studio.nodes.get_mut(id).context("a script")?;
+            script.source = Some("return 1\n".into());
+        }
+        day.run("pl")?;
+        let scripts = day.root.join("src");
+        fs::remove_file(scripts.join("ServerStorage/Grip.luau"))?;
+        fs::rename(
+            scripts.join("ReplicatedStorage/Kit"),
+            scripts.join("ServerStorage/Box"),
+        )?;
+        let answer = day.run(command)?;
+        assert!(scripts.join("ServerStorage/Box/Grip.luau").is_file());
+        let kit = ["ServerStorage/Box", "ServerStorage/Box/Grip"].map(String::from);
+        for side in day.stand()? {
+            assert_eq!(side, BTreeSet::from(kit.clone()), "{command}: {answer}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reference_of_an_older_store_leads_to_its_target() -> Result<()> {
     for pushes in [false, true] {
         let fixture = day_fixture()?;
@@ -4554,7 +4588,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384,
             6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303,
             7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181,
-            8312343,
+            8311968, 8312343,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );

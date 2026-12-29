@@ -1130,7 +1130,7 @@ impl<'a> Paired<'a> {
     fn by_same_text(&mut self) {
         let mut by_digest = HashMap::<String, Vec<usize>>::new();
         for (file, (new, text)) in self.files.iter().zip(&self.texts).enumerate() {
-            for digest in digests_of(&new.path, text) {
+            for digest in digests_of(&new.path, text).collect::<HashSet<_>>() {
                 by_digest.entry(digest).or_default().push(file);
             }
         }
@@ -1139,10 +1139,27 @@ impl<'a> Paired<'a> {
             scripts.filter_map(|(script, gone)| Some((script, by_digest.get(&gone.digest)?)));
         let same = same.collect::<Vec<_>>();
         self.likest(self.edited_beside_copies(&same).into_iter());
+        let mut holders = HashMap::<usize, usize>::new();
+        for file in same.iter().flat_map(|(_, files)| files.iter()) {
+            *holders.entry(*file).or_default() += 1;
+        }
+        // A text that one script and one file alone have tells which folder
+        // moved. Of the others with one text each goes with its own.
+        let (sure, alike) = (same.into_iter())
+            .partition::<Vec<_>, _>(|(_, files)| files.len() == 1 && holders[&files[0]] == 1);
         self.likest(
-            (same.into_iter())
-                .flat_map(|(script, files)| files.iter().map(move |file| (1, script, *file))),
+            sure.into_iter()
+                .map(|(script, files)| (1, script, files[0])),
         );
+        if alike.is_empty() {
+            return;
+        }
+        let along = self.along().into_iter().collect::<HashSet<_>>();
+        self.likest(alike.into_iter().flat_map(|(script, files)| {
+            let score = |file| 1 + usize::from(along.contains(&(script, file)));
+            let scored = files.iter().map(|file| (score(*file), script, *file));
+            scored.collect::<Vec<_>>()
+        }));
     }
 
     /// Of the scripts whose old text the `same` files hold under other names
@@ -1186,6 +1203,14 @@ impl<'a> Paired<'a> {
 
     /// The rest of a folder that moved with one of its scripts.
     fn by_folder(&mut self) {
+        for (script, file) in self.along() {
+            self.pair(script, file);
+        }
+    }
+
+    /// The scripts with the files that stand as they did in a folder that moved
+    /// with one of its scripts.
+    fn along(&self) -> Vec<(usize, usize)> {
         let folders = (self.found())
             .map(|(script, file)| {
                 let (same, _) = same_ends(&script.at, &file.at);
@@ -1196,15 +1221,17 @@ impl<'a> Paired<'a> {
         let by_place = (self.files.iter().enumerate())
             .map(|(file, new)| (place_key(&new.at), file))
             .collect::<HashMap<_, _>>();
+        let mut along = Vec::new();
         for (script, gone) in self.scripts.iter().enumerate() {
             for (from, to) in &folders {
                 if let Some(below) = gone.at.strip_prefix(*from)
                     && let Some(file) = by_place.get(&place_key(&[*to, below].concat()))
                 {
-                    self.pair(script, *file);
+                    along.push((script, *file));
                 }
             }
         }
+        along
     }
 
     /// Scripts that were edited too: `texts` has what Studio holds of those
