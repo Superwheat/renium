@@ -408,11 +408,10 @@ fn a_daemon_that_cannot_start_says_why() {
         .output()
         .unwrap();
     let error = String::from_utf8_lossy(&status.stderr);
-    let expected = format!(
-        "The Renium daemon did not start: Could not create {}",
-        serde_json::to_string(&home).unwrap().trim_matches('"')
-    );
-    assert!(error.contains(&expected), "{error}");
+    let folder = serde_json::to_string(&home).unwrap();
+    let why = format!("Could not create {}", folder.trim_matches('"'));
+    let said = error.split_once("The Renium daemon did not start: ");
+    assert!(said.is_some_and(|(_, said)| said.contains(&why)), "{error}");
 }
 
 #[test]

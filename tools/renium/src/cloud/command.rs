@@ -502,6 +502,17 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
     let anonymous = args.anonymous;
     let access = |identity| Access::new(identity, &key_env, oauth_env.as_deref(), anonymous);
     let explained = |error: anyhow::Error, selected: CloudIdentity, fetch: bool| {
+        // No other key or place helps against a server that does not answer.
+        let text = format!("{error:#}");
+        let passing = [
+            "HTTP 429",
+            "HTTP 5",
+            "cannot be reached",
+            "The download from",
+        ];
+        if passing.iter().any(|sign| text.contains(sign)) {
+            return error;
+        }
         // Without a credential the error says itself what is missing.
         let Ok(credential) = super::transport::CloudAuth::from_env(
             anonymous,
@@ -582,7 +593,15 @@ pub(crate) fn run(args: OpenCloudArgs, project: Option<&Path>) -> Result<()> {
                 let secret = super::keys::read_secret_from_stdin()?;
                 super::keys::add(&name, &secret)?
             }
-            Some(KeyAction::List) => super::keys::list()?,
+            Some(KeyAction::List) => {
+                let mut stored = super::keys::list()?;
+                if stored["keys"].as_array().is_some_and(Vec::is_empty) {
+                    stored["note"] = json!(format!(
+                        "no key is stored; `rbx oc key add NAME` stores one, and a key in {key_env} is used without that"
+                    ));
+                }
+                stored
+            }
             Some(KeyAction::Remove { name }) => super::keys::remove(&name)?,
             Some(KeyAction::Use { name }) => super::keys::set_default(&name)?,
         },

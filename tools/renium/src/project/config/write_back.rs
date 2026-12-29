@@ -1340,6 +1340,11 @@ pub(super) fn spelled(
         })
     };
     let mut forms = Vec::new();
+    let is_over = |channel: &str| held[channel].as_f64().is_some_and(|channel| channel > 1.0);
+    if held["_type"] == "Color3" && ["r", "g", "b"].iter().any(|channel| is_over(channel)) {
+        // Rojo takes these numbers as they are, as Studio did.
+        return numbers_of(&short(held));
+    }
     let read = match saved {
         "CFrame" | "Grip" | "AttachmentPoint" if name != saved => {
             let place = held.get("components")?.as_array()?.get(..3)?;

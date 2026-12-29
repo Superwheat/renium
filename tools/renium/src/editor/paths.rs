@@ -725,16 +725,20 @@ fn merge_source_files(
     let source_paths = build_editor_source_path_map(document, service, service_dir, &files.listed);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
+    let of_rows = config::lent::scripts_of_rows(service_dir).into_iter();
+    let of_rows =
+        (of_rows.map(|(row, script)| (path_key(&script), row))).collect::<HashMap<_, _>>();
     for (path, spec) in &files.scripts {
-        let target = if let Some(target) = source_paths.get(&path_key(path)) {
-            target.clone()
+        let settings_id = if let Some(row) = of_rows.get(&path_key(path)) {
+            Some(row.clone())
+        } else if let Some(target) = source_paths.get(&path_key(path)) {
+            target.settings_id.clone()
         } else {
             let index = index.get_or_insert_with(|| EditorDocumentIndex::new(document));
-            ensure_editor_source_target_with_index(document, spec, &|_| false, index)?.target
+            let made = ensure_editor_source_target_with_index(document, spec, &|_| false, index)?;
+            made.target.settings_id
         };
-        let settings_id = target
-            .settings_id
-            .context("Source file target has no settings ID")?;
+        let settings_id = settings_id.context("Source file target has no settings ID")?;
         if let Some(previous) = actual_source_paths.insert(settings_id, path.clone())
             && path_key(&previous) != path_key(path)
         {
@@ -942,7 +946,7 @@ pub(crate) fn source_paths_with_moved(
 }
 
 /// `selected_editor_source_paths` where `is_file` says which files exist.
-fn source_paths_among(
+pub(crate) fn source_paths_among(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
@@ -977,7 +981,9 @@ fn source_paths_among(
         },
     };
     walk.append_service(service, service_dir);
-    selected.iter().map(|index| paths.remove(index)).collect()
+    let mut paths = selected.iter().map(|index| paths.remove(index)).collect();
+    name_scripts_of_rows(document, service_dir, selected, &mut paths);
+    paths
 }
 
 fn source_paths_for_rows(
@@ -1002,7 +1008,28 @@ fn source_paths_for_rows(
         out: &mut |index, path| out[index] = Some(path),
     };
     walk.append_service(service, service_dir);
+    let rows = (0..document.instances.len()).collect::<Vec<_>>();
+    name_scripts_of_rows(document, service_dir, &rows, &mut out);
     out
+}
+
+/// Gives those of `rows` whose names do not lead to their scripts in a staged
+/// copy the paths of these.
+fn name_scripts_of_rows(
+    document: &SettingsBytecode,
+    service_dir: &Path,
+    rows: &[usize],
+    paths: &mut Vec<Option<PathBuf>>,
+) {
+    let mut scripts = config::lent::scripts_of_rows(service_dir);
+    if scripts.is_empty() {
+        return;
+    }
+    for (row, path) in rows.iter().zip(paths) {
+        if let Some(script) = scripts.remove(&document.instances[*row].settings_id) {
+            *path = Some(script);
+        }
+    }
 }
 
 /// Which rows are scripts of `selected` or hold some.

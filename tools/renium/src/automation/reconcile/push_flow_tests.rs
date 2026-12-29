@@ -1204,6 +1204,64 @@ fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<
 }
 
 #[test]
+fn the_hour_of_a_place_that_rojo_built_is_no_change_of_studio() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let document = |values: Value| {
+        let mut lighting = settings_instance("root", "Lighting", "Lighting", None);
+        lighting.properties = values.as_object().unwrap().clone();
+        encode_settings_bytecode(&settings_document(vec![lighting]))
+    };
+    // Whether the push gives Studio all that the files hold, the hour there, and
+    // what is sent.
+    for (replace, hour, text, expected) in [
+        (false, 14.5, "14:30:00", None),
+        (true, 14.5, "14:30:00", None),
+        (true, 10.0, "10:00:00", Some("14:30:00")),
+    ] {
+        let fixture = Fixture::for_service("Lighting")?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let mut files = capture_snapshot(root, &scopes)?;
+        let store = PathBuf::from("instances/Lighting.renium");
+        let given = json!({ "Brightness": 3.0, "ClockTime": 14.5 });
+        crate::system::files::atomic_write_file(&root.join(&store), &document(given)?)?;
+        let studio = json!({ "Brightness": 3.0, "ClockTime": hour, "TimeOfDay": text, "PrioritizeLightingQuality": true });
+        (files.entries).insert(store.clone(), SnapshotEntry::file(document(studio)?));
+        replace_capture(files);
+        let sent = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let changes = input.collected()?;
+                let rows = (input.plan.property_removals.iter())
+                    .chain(&input.plan.extra_property_changes)
+                    .chain(&changes.property_changes)
+                    .map(|row| (row.properties.clone(), row.reset_properties.clone()))
+                    .collect::<Vec<_>>();
+                *seen.lock().unwrap() = Some(rows);
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+                })
+            }));
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = replace;
+        let services = std::slice::from_ref(&fixture.service);
+        push_project_replacement(context, bridge, services, args)?;
+        let sent = sent.lock().unwrap().take();
+        let expected = expected.map(|hour| {
+            let given = json!({ "Brightness": 3.0, "TimeOfDay": hour });
+            vec![(given.as_object().unwrap().clone(), Vec::<String>::new())]
+        });
+        assert_eq!(sent, expected, "replace {replace}, {text} in Studio");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_edited_value_goes_without_the_one_studio_changes_along() -> Result<()> {
     use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};
     use crate::tests::support::{settings_document, settings_instance};
