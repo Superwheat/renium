@@ -9,7 +9,7 @@
 ### Bug fixes
 
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
-- **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
+- **Kept checks.** `rbx do NAME` no longer counts what Renium adds behind an answer, such as how long a Luau call held Studio or a `[sound]` line, as part of the game's answer, so a check no longer changes because another sound happened to play. What is wrong with a sound still stands under the check's result. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 
 ## 0.7.9 - 2026-12-29
 
