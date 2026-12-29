@@ -1237,8 +1237,7 @@ pub(crate) fn learn_pulled(
     (all, before): (bool, Vec<(PathBuf, FileBytes)>),
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
-    let now = saved_synced_files(Path::new(&context.root), &identity.pair_key())?;
-    let now = now.unwrap_or_default();
+    let now = last_synced(context, &identity.pair_key())?.unwrap_or_default();
     let mut gone = HashSet::new();
     for (path, was) in before {
         if let Some(now) = now.kept(&path) {

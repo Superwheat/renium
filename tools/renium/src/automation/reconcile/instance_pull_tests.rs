@@ -634,6 +634,32 @@ fn siblings_told_by_their_values_alone_have_an_order() {
     assert!(order(&turned).is_some());
 }
 
+/// What Studio removed is left alone where siblings of other names stand in
+/// another order there, as after a push that put one between others.
+#[test]
+fn a_removal_beside_siblings_of_other_names_in_another_order_is_left_alone() {
+    let is_left = |of_one_name: bool| {
+        let mut files = namesakes(4, |at| json!({"Transparency": at as f64 / 8.0}));
+        if !of_one_name {
+            for (at, row) in files.instances.iter_mut().enumerate().skip(1) {
+                row.name = format!("Part{at}");
+            }
+        }
+        let mut studio = files.clone();
+        studio.instances.pop();
+        studio.instances.swap(1, 2);
+        let store = PathBuf::from("instances/Workspace.renium");
+        let file = |place: &SettingsBytecode| SnapshotEntry::file(encoded(place));
+        let moved = HeldEntries::from([(store.clone(), Some(file(&files)))]);
+        let mut studio = ProjectSnapshot {
+            entries: [(store, file(&studio))].into(),
+        };
+        let left = LeftAlone::default().since(&moved, &mut studio, |_| false);
+        left.unwrap().is_some()
+    };
+    assert!(is_left(false) && !is_left(true));
+}
+
 /// Studio may fill a value in that the files hold for a namesake, may leave
 /// one out, and may have the namesakes in another order: one is never taken
 /// for another whose value it lacks and a third shows, nor two for edited ones.
@@ -1670,6 +1696,51 @@ fn namesakes_are_told_apart_by_their_unique_ids() {
 
 fn captured_of(studio: &SettingsBytecode, id: &str) -> Vec<CapturedInstance> {
     captured_with(studio, id, &schemas())
+}
+
+#[test]
+fn a_pull_of_chosen_services_takes_no_half_of_a_move() {
+    let pulled = |entries: [(&str, &str, &str); 2]| {
+        let mut moved = StudioMoved::default();
+        for (service, kind, id) in entries {
+            let entry = TouchedInstance {
+                path_segments: vec![service.into()],
+                kind: kind.into(),
+                debug_ids: vec![id.into()],
+                ..Default::default()
+            };
+            moved.services.insert(service.into());
+            moved.paths_moved.insert(service.into());
+            moved.touched.insert(service.into(), Some(vec![entry]));
+        }
+        let chosen = BTreeSet::from(["Workspace".to_string()]);
+        let pulled = moved.only_in(&chosen, &ProjectSnapshot::default());
+        (pulled.unwrap()).map(|moved| (moved.services, moved.beside))
+    };
+    let of = |service: &str| BTreeSet::from([service.to_string()]);
+    assert_eq!(
+        pulled([
+            ("Workspace", "came", "0_1"),
+            ("ServerStorage", "gone", "0_2")
+        ]),
+        Ok((of("Workspace"), of("ServerStorage")))
+    );
+    for halves in [
+        [
+            ("Workspace", "came", "0_1"),
+            ("ServerStorage", "gone", "0_1"),
+        ],
+        [
+            ("Workspace", "gone", "0_1"),
+            ("ServerStorage", "came", "0_1"),
+        ],
+        [
+            ("Workspace", "left", "0_1"),
+            ("ServerStorage", "came", "0_2"),
+        ],
+    ] {
+        assert!(pulled(halves).is_err(), "{halves:?}");
+    }
 }
 
 #[test]
