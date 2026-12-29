@@ -103,7 +103,8 @@ export function robloxScriptFileName(name: unknown, className: string | undefine
 
 /** A folder `rbx` works in: it holds a Renium project, or a Rojo one. */
 export function isProjectFolder(folder: string): boolean {
-  return isReniumProjectRoot(folder) || fs.existsSync(path.join(folder, "default.project.json"));
+  return isReniumProjectRoot(folder)
+    || ["default.project.json", "default.project.jsonc"].some((name) => fs.existsSync(path.join(folder, name)));
 }
 
 /** Whether the project of a folder goes by a Rojo project file, which a team may use with Rojo's own tools. */

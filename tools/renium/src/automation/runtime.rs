@@ -1438,19 +1438,8 @@ fn free_megabytes(file: &Path) -> Option<f64> {
 /// file on Windows while anybody has it open, be it only for its date.
 #[cfg(windows)]
 fn written_at(file: &Path) -> std::io::Result<std::time::SystemTime> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
-
     const FROM_1601_TO_1970: u64 = 116_444_736_000_000_000;
-    let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
-    let mut found = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
-    let search = unsafe { FindFirstFileW(name.as_ptr(), &mut found) };
-    if search == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
-    }
-    unsafe { FindClose(search) };
-    let time = found.ftLastWriteTime;
+    let time = crate::system::files::entry_on_disk(file)?.ftLastWriteTime;
     let time = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     let since_1970 = Duration::from_nanos(time.saturating_sub(FROM_1601_TO_1970) * 100);
     Ok(std::time::UNIX_EPOCH + since_1970)

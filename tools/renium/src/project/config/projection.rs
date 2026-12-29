@@ -30,9 +30,9 @@ use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
     FILES_PER_TASK, FOLDERS_PER_TASK, KEPT_STAGE_PREFIX, atomic_write_file, canonical_path,
-    clear_directory, create_unique_directory, exact_path_key, hex, normalized_child_stem_key,
-    path_extension_is, sanitize_name, service_settings_path, sha256_hex, sweep_abandoned,
-    unless_gone, validate_filesystem_instance_name,
+    clear_directory, create_unique_directory, exact_path_key, hex, is_spelled_otherwise,
+    normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
+    sweep_abandoned, unless_gone, validate_filesystem_instance_name,
 };
 use crate::system::listing::{Listing, held_once, is_folder, link_refusal, list_again};
 use crate::system::text::few;
@@ -1019,16 +1019,32 @@ impl CachedProjection {
         changed.dedup();
         let mut touched = Touched::default();
         let is_text = |path: &Path| path_extension_is(path, &["lua", "luau"]);
+        let mut spellings = HashMap::<String, usize>::new();
+        let in_any_case = |path: &Path| path.to_string_lossy().to_lowercase();
+        for source in &changed {
+            *spellings.entry(in_any_case(source)).or_default() += 1;
+        }
         for source in changed {
+            let has_twin = spellings[&in_any_case(&source)] > 1;
+            let stands = |root: &Path, at: &Path| {
+                let is_old = is_spelled_otherwise(root, at) || lent::is_named_otherwise(at);
+                match has_twin && is_old {
+                    true => Stands::Nowhere,
+                    false => Stands::at(at),
+                }
+            };
             let relatives = project_source_to_staged_relatives(loaded, &source)?;
             if relatives.is_empty() {
                 return Ok(None);
             }
-            let is = Stands::at(&source);
+            let root = (inputs.roots.values())
+                .filter(|root| source.starts_with(root))
+                .max_by_key(|root| root.components().count());
+            let is = stands(root.unwrap_or(&source), &source);
             let below_a_root = !inputs.roots.values().any(|root| *root == source);
             let goes_by_its_name = below_a_root && loaded.project.sync_rules.is_empty();
             for relative in relatives {
-                let staged = Stands::at(&self.copy.0.join(&relative));
+                let staged = stands(&self.copy.0, &self.copy.0.join(&relative));
                 let depth = relative.components().count();
                 let service = match relative.components().next() {
                     Some(Component::Normal(service)) => service.to_str().unwrap_or_default(),
@@ -1062,7 +1078,8 @@ impl CachedProjection {
                     if staged == Stands::Nowhere {
                         touched.grown.insert(service.to_string());
                     }
-                    touched.moved.push((source.clone(), relative));
+                    let source = (is != Stands::Nowhere).then(|| source.clone());
+                    touched.moved.push((source, relative));
                 } else if depth > 1 || is != Stands::File && staged != Stands::File {
                     touched.stale.insert(service.to_string());
                     if !is_store {
@@ -1084,7 +1101,7 @@ impl CachedProjection {
         &mut self,
         loaded: &LoadedProject,
         mut stale: BTreeSet<String>,
-        moved: &[(PathBuf, PathBuf)],
+        moved: &[(Option<PathBuf>, PathBuf)],
         changed: Option<&[PathBuf]>,
     ) -> Result<()> {
         let refers =
@@ -1102,35 +1119,31 @@ impl CachedProjection {
         }
         self.left_files = None;
         self.leave_to_readers(loaded, &stale)?;
-        let mut writes = Vec::with_capacity(moved.len());
-        for (source, relative) in moved {
+        let _span = crate::app::profile::span("changed sources copied");
+        // One that is there may be read-only, or spelled in another case.
+        for (_, relative) in moved {
             let staged = self.copy.0.join(relative);
-            if source.is_dir() {
-                fs::create_dir_all(staged)?;
-                continue;
-            }
-            if self.lends && is_script_file(&staged) && source.is_file() {
-                lent::lend([(source.clone(), staged)]);
-                continue;
-            }
-            let bytes = unless_gone(fs::read(source))
-                .with_context(|| format!("Failed to read {}", source.display()))?;
-            match bytes {
-                Some(bytes) => writes.push((staged, bytes)),
-                None if staged.is_dir() => {
-                    lent::take_back_below(&staged);
-                    fs::remove_dir_all(staged)?;
-                }
-                None => {
-                    lent::take_back(&staged);
-                    unless_gone(fs::remove_file(staged))?;
-                }
+            lent::take_back(&staged);
+            lent::take_back_below(&staged);
+            match staged.is_dir() {
+                true => fs::remove_dir_all(&staged)?,
+                false => _ = unless_gone(fs::remove_file(&staged))?,
             }
         }
-        write_file_transaction(&writes)?;
-        writes
-            .iter()
-            .for_each(|(staged, _)| lent::take_back(staged));
+        for (source, relative) in moved {
+            let staged = self.copy.0.join(relative);
+            match source {
+                Some(folder) if folder.is_dir() => fs::create_dir_all(staged)?,
+                Some(file) if file.is_file() => {
+                    fs::create_dir_all(staged.parent().unwrap_or(&self.copy.0))?;
+                    match self.lends && is_script_file(&staged) {
+                        true => lent::lend([(file.clone(), staged)]),
+                        false => copy_source_file(file, &staged)?,
+                    }
+                }
+                _ => {}
+            }
+        }
         for service in stale {
             let held = self.services.remove(&service).is_some();
             let earlier = self.standing.remove(&service).is_some();
@@ -1248,8 +1261,8 @@ struct Touched {
     /// The services to compose anew.
     stale: BTreeSet<String>,
     /// The scripts and folders to have there as they are now, each with its
-    /// place in the copy.
-    moved: Vec<(PathBuf, PathBuf)>,
+    /// place in the copy. Those without a source are gone.
+    moved: Vec<(Option<PathBuf>, PathBuf)>,
     /// The services that get one of these which the copy lacks.
     grown: BTreeSet<String>,
     /// The other scripts and folders that changed, by their places there.
@@ -1373,6 +1386,7 @@ pub(super) fn projection_input_roots(
 }
 
 fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
+    let _span = crate::app::profile::span("source files looked at");
     let mut roots = BTreeSet::new();
     let mut store_roots = BTreeSet::new();
     projection_input_roots(loaded, &mut roots, &mut store_roots, &mut BTreeSet::new())?;
@@ -3066,8 +3080,8 @@ fn contains_metadata_sidecars(root: &Path) -> Result<bool> {
 /// left out.
 fn copy_source_file(source: &Path, target: &Path) -> Result<()> {
     unless_gone(fs::copy(source, target))
-        .map(drop)
-        .with_context(|| format!("Failed to read {}", source.display()))
+        .with_context(|| format!("Failed to read {}", source.display()))?;
+    Ok(())
 }
 
 /// The outcome of staging a file that makes or describes an instance; one

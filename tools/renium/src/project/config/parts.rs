@@ -347,7 +347,7 @@ pub(crate) fn is_described_json(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
     only_gives_values(path)
         || name.is_some_and(|name| {
-            [".model.json", ".model.renium.jsonc"]
+            [".model.json", ".model.jsonc", ".model.renium.jsonc"]
                 .iter()
                 .any(|suffix| ends_with_ignore_ascii_case(name, suffix))
         })

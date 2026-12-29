@@ -1384,6 +1384,143 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
     assert!(warned.contains("map different things"), "{warned}");
 }
 
+/// Places of one repository map a folder beside them that both have.
+#[test]
+fn a_rojo_project_can_map_a_folder_beside_it() {
+    let fx = empty_folder("rojo-beside");
+    write_files(
+        &fx,
+        &[
+            (
+                "lobby/default.project.json",
+                r#"{"name": "lobby", "globIgnorePaths": ["**/*.spec.luau"], "tree": {"$className": "DataModel",
+                    "ReplicatedStorage": {"Common": {"$path": "../common"}, "Shared": {"$path": "src"}},
+                    "ServerStorage": {"Lib": {"$path": "../lib"}, "Tuning": {"$path": "../tuning.json"}}
+                }}"#,
+            ),
+            ("lobby/src/A.luau", "return 'a'\n"),
+            ("common/B.luau", "return 'b'\n"),
+            ("common/B.spec.luau", "return 'test'\n"),
+            ("common/Box.model.json", r#"{"className": "Part"}"#),
+            ("common/Deep/init.server.luau", "print('deep')\n"),
+            (
+                "lib/default.project.json",
+                r#"{"name": "lib", "tree": {"$path": "code"}}"#,
+            ),
+            ("lib/code/init.luau", "return 'lib'\n"),
+            ("tuning.json", r#"{"speed": 5}"#),
+        ],
+    );
+    let (root, place) = (fx.path("lobby"), fx.path("lobby.rbxlx"));
+    fx.json(&["pv", "--project", &fx.path("lobby/default.project.json")])
+        .ok();
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let built = fs::read_to_string(&place).unwrap();
+    for name in ["Common", "A", "B", "Box", "Deep", "Lib", "Tuning"] {
+        let named = format!("<string name=\"Name\">{name}</string>");
+        assert!(built.contains(&named), "{name} in {built}");
+    }
+    assert!(!built.contains("'test'"));
+    let map = fx.path("map.json");
+    fx.json(&[
+        "sourcemap",
+        &fx.path("lobby/default.project.json"),
+        "-o",
+        &map,
+    ])
+    .ok();
+    let map = fs::read_to_string(map).unwrap();
+    for file in [
+        "\"src/A.luau\"",
+        "\"../common/B.luau\"",
+        "\"../lib/code/init.luau\"",
+    ] {
+        assert!(map.contains(file), "{file} in {map}");
+    }
+
+    let changed = (built.replace("'b'", "'c'")).replace("'lib'", "'library'");
+    fs::write(&place, changed).unwrap();
+    fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+        .ok();
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert_eq!(read("common/B.luau"), "return 'c'\n");
+    assert_eq!(read("lib/code/init.luau"), "return 'library'\n");
+    assert_eq!(read("common/B.spec.luau"), "return 'test'\n");
+    assert_eq!(read("lobby/src/A.luau"), "return 'a'\n");
+    assert!(!Path::new(&fx.path("common/instances")).exists());
+
+    let mut around = fs::read_dir(fx.path(""))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    around.retain(|name| !name.ends_with(".json") && !name.ends_with(".rbxlx"));
+    around.sort();
+    assert_eq!(around, ["common", "lib", "lobby"]);
+}
+
+/// The temporary copies of a project that maps a folder further up keep to the
+/// project's own `.renium`.
+#[test]
+fn a_pull_into_a_folder_further_up_writes_nowhere_else() {
+    let fx = empty_folder("rojo-further-up");
+    let tree = r#"{"name": "lobby", "tree": {"$className": "DataModel", "ReplicatedStorage": {
+        "Shared": {"$path": "../../../shared"}, "Near": {"$path": "../near"}, "Own": {"$path": "src"}}}}"#;
+    write_files(
+        &fx,
+        &[
+            ("games/places/lobby/default.project.json", tree),
+            ("games/places/lobby/src/A.luau", "return 'a'\n"),
+            ("games/places/near/N.luau", "return 'n'\n"),
+            ("shared/Kit/init.luau", "return 'kit'\n"),
+            ("shared/Kit/Part.luau", "return 'part'\n"),
+        ],
+    );
+    let (root, place) = (fx.path("games/places/lobby"), fx.path("lobby.rbxlx"));
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let built = fs::read_to_string(&place).unwrap();
+    let changed = [("'a'", "'a2'"), ("'n'", "'n2'"), ("'kit'", "'kit2'")]
+        .iter()
+        .fold(built, |place, (from, to)| place.replace(from, to));
+    fs::write(&place, changed).unwrap();
+    fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+        .ok();
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert_eq!(read("games/places/lobby/src/A.luau"), "return 'a2'\n");
+    assert_eq!(read("games/places/near/N.luau"), "return 'n2'\n");
+    assert_eq!(read("shared/Kit/init.luau"), "return 'kit2'\n");
+    assert_eq!(read("shared/Kit/Part.luau"), "return 'part'\n");
+    let listed = fx.json(&["rev", "--project-root", &root, "--list", "--limit", "1"]);
+    let id = listed.ok()["entries"][0]["id"].clone();
+    let id = id.as_str().unwrap();
+    fx.json(&["rev", "--project-root", &root, "--sync", id])
+        .ok();
+    assert_eq!(read("games/places/lobby/src/A.luau"), "return 'a'\n");
+    assert_eq!(read("games/places/near/N.luau"), "return 'n'\n");
+    assert_eq!(read("shared/Kit/init.luau"), "return 'kit'\n");
+    let holds = |folder: &str, names: &[&str]| {
+        let mut found = fs::read_dir(fx.path(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !names.contains(&name.as_str()))
+            .collect::<Vec<_>>();
+        found.sort();
+        assert_eq!(found, [""; 0], "{folder}");
+    };
+    holds("", &["games", "shared", "lobby.rbxlx"]);
+    holds("games", &["places"]);
+    holds("games/places", &["lobby", "near"]);
+    holds(
+        "games/places/lobby",
+        &["default.project.json", "src", "instances", ".renium"],
+    );
+    let left = walkdir::WalkDir::new(fx.path("games/places/lobby/.renium"));
+    for entry in left {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy();
+        assert!(!name.ends_with(".luau"), "{}", entry.path().display());
+    }
+}
+
 /// As in Knit, whose library maps its packages beside itself and in itself.
 #[test]
 fn a_folder_can_stand_in_two_places_of_a_rojo_project() {

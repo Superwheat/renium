@@ -2,6 +2,7 @@
 //!
 //! Loaded projects register their exact source root. Temporary projections keep
 //! the self-contained legacy layout; they must never resolve into a real project.
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -15,7 +16,7 @@ use crate::bytecode::acquire_settings_file_locks;
 use crate::rbx::model::is_service_class;
 use crate::system::contents::Looks;
 use crate::system::files::{
-    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory,
+    SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, as_in_project, create_unique_directory,
     exact_path_key as path_slash, path_key, sanitize_name,
 };
 
@@ -135,14 +136,14 @@ impl Mapped {
         instances: &Path,
     ) -> Result<()> {
         let (target, source) = (mapped.target, mapped.source);
-        if source.starts_with("..") {
+        if source.starts_with("..") && !layout.loaded.shares_with_rojo() {
             let (source, target) = (path_slash(&source), target.join("."));
             bail!(
                 "{target} is mapped to {source}, which is outside the project. Take it out of {}, then `rbx lka --source {source} --path {target}` and `rbx lk` keep a copy of it in the project",
                 layout.loaded.tree_file().display()
             );
         }
-        super::config::validate_relative_portable_path(&source, "tree source")?;
+        super::config::validate_mapped_source(&layout.loaded, &source, "tree source")?;
         let named = path_slash(&source);
         let source = absolutize_for_daemon(&mapped.root.join(source));
         if !mapped.is_folder {
@@ -224,7 +225,8 @@ pub(crate) fn project_roots() -> Vec<PathBuf> {
 }
 
 /// The root and source folder of the loaded project that holds `path`, with
-/// the path inside it. The copies under `.renium` belong to none.
+/// the path inside it. What a project maps beside itself is its own where that
+/// is in no other project. The copies under `.renium` belong to none.
 pub(crate) fn project_of(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let path = absolutize_for_daemon(path);
     if path.iter().any(|part| part == ".renium") {
@@ -234,11 +236,20 @@ pub(crate) fn project_of(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let layouts = LAYOUTS.get()?.read().unwrap_or_else(|e| e.into_inner());
     let depth = |layout: &StoreLayout| layout.project.components().count();
     let selected = crate::app::context::project_override();
-    let layout = layouts
-        .values()
-        .filter(|layout| !layout.nested)
-        .filter(|layout| key.starts_with(&format!("{}/", path_key(&layout.project))))
-        .max_by_key(|layout| (layout.is_selected(selected.as_ref()), depth(layout)))?;
+    let holding = layouts.values().filter(|layout| !layout.nested);
+    let holding = holding.filter_map(|layout| {
+        if key.starts_with(&format!("{}/", path_key(&layout.project))) {
+            return Some((layout, true, Cow::Borrowed(&path)));
+        }
+        let beside = as_in_project(&layout.project, path.clone());
+        let mut mapped = layout.mapped.stores.iter();
+        let is_mapped = mapped.any(|(source, _)| beside.starts_with(source));
+        is_mapped.then_some((layout, false, Cow::Owned(beside)))
+    });
+    let (layout, _, path) = holding.max_by_key(|(layout, is_inside, _)| {
+        let is_selected = layout.is_selected(selected.as_ref());
+        (is_selected, *is_inside, depth(layout))
+    })?;
     let inside = path.components().skip(depth(layout)).collect();
     Some((layout.project.clone(), layout.source.clone(), inside))
 }
@@ -512,6 +523,7 @@ pub(crate) fn source_directory(settings: &Path) -> PathBuf {
 }
 
 pub(crate) fn forget(root: &Path) {
+    crate::system::files::forget_reach(root);
     if let Some(layouts) = LAYOUTS.get() {
         let root = absolutize_for_daemon(root);
         layouts
@@ -934,6 +946,38 @@ mod tests {
         hold()?;
         config::load_project(None, Some(&files))?;
         assert!(!olds[0].exists() && olds[1].exists());
+        Ok(())
+    }
+
+    #[test]
+    fn projects_side_by_side_keep_their_files_apart() -> Result<()> {
+        let repo = crate::tests::support::temp_dir("side-by-side");
+        let _cleanup = OnDrop::new(|| {
+            forget(&repo.join("lobby"));
+            forget(&repo.join("race"));
+            let _ = fs::remove_dir_all(&repo);
+        });
+        for (game, path) in [("lobby", "../shared"), ("race", "src")] {
+            for folder in ["src", "../shared", "../other"] {
+                fs::create_dir_all(repo.join(game).join(folder))?;
+            }
+            let tree =
+                json!({"$className": "DataModel", "ReplicatedStorage": {"Kit": {"$path": path}}});
+            let file = repo.join(game).join("default.project.json");
+            fs::write(&file, json!({"name": game, "tree": tree}).to_string())?;
+            config::load_project(Some(&file), None)?;
+        }
+        for (path, holder) in [
+            ("race/src/A.luau", Some(("race", "src/A.luau"))),
+            ("lobby/src/A.luau", Some(("lobby", "src/A.luau"))),
+            ("shared/A.luau", Some(("lobby", "../shared/A.luau"))),
+            ("other/A.luau", None),
+        ] {
+            let found = project_of(&repo.join(path)).map(|(project, _, inside)| (project, inside));
+            let holder =
+                holder.map(|(project, inside)| (repo.join(project), PathBuf::from(inside)));
+            assert_eq!(found, holder, "{path}");
+        }
         Ok(())
     }
 

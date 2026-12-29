@@ -721,6 +721,7 @@ mod tests {
     use super::*;
     use crate::project::sourcemap::{is_left_to_rojo, rojo_sourcemap_command};
     use crate::project::workflows::run_build;
+    use crate::system::listing::Listing;
     use crate::tests::support::temp_dir;
     use std::fs;
 
@@ -891,6 +892,155 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn files_with_comments_are_read_under_either_ending() -> Result<()> {
+        let root = temp_dir("rojo-jsonc");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        put(
+            &root,
+            &[
+                (
+                    "default.project.jsonc",
+                    r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
+                ),
+                ("src/Prices.jsonc", "{\n // coins\n \"sword\": 5,\n}"),
+                (
+                    "src/Coin.model.jsonc",
+                    r#"{ "className": "Part", /* gold */ "children": [{ "name": "Shine", "className": "Sparkles" }] }"#,
+                ),
+                (
+                    "src/Kit/init.meta.jsonc",
+                    r#"{"className":"Configuration"}"#,
+                ),
+                (
+                    "src/lib/default.project.jsonc",
+                    r#"{"name":"lib","tree":{"$path":"in"}}"#,
+                ),
+                ("src/lib/in/init.luau", "return 1"),
+                (
+                    "src/other.project.jsonc",
+                    r#"{"name":"other","tree":{"$className":"Model"}}"#,
+                ),
+            ],
+        );
+        let loaded = config::load_project(Some(&root.join("default.project.jsonc")), None)?;
+        let place = root.join("game.rbxlx");
+        build_once(
+            &loaded,
+            &BuildArgs::of(&loaded, &place),
+            &place,
+            false,
+            None,
+        )?;
+        let text = fs::read_to_string(&place)?;
+        for (class, name) in [
+            ("ModuleScript", "Prices"),
+            ("Part", "Coin"),
+            ("Sparkles", "Shine"),
+            ("Configuration", "Kit"),
+            ("ModuleScript", "lib"),
+            ("Model", "other"),
+        ] {
+            let made = text.split("<Item ").any(|item| {
+                item.starts_with(&format!("class=\"{class}\""))
+                    && item.contains(&format!("<string name=\"Name\">{name}</string>"))
+            });
+            assert!(made, "{class} {name} in {text}");
+        }
+        assert!(text.contains("sword"));
+        Ok(())
+    }
+
+    /// Perforce keeps files read-only that nobody edits.
+    #[test]
+    fn a_read_only_script_that_changed_is_taken_into_the_kept_copy() -> Result<()> {
+        let root = temp_dir("rojo-read-only");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let project =
+            r#"{"name":"R","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
+        put(
+            &root,
+            &[("default.project.json", project), ("src/A.luau", "")],
+        );
+        let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+        let script = root.join("src/A.luau");
+        for text in ["return 1", "return 22", "return 333"] {
+            let _ = fs::remove_file(&script);
+            put(&root, &[("src/A.luau", text)]);
+            let mut rights = fs::metadata(&script)?.permissions();
+            rights.set_readonly(true);
+            fs::set_permissions(&script, rights)?;
+            let stage = config::stage_to_read(&loaded, None)?;
+            let staged = stage.service_folders()?[0].join("A.luau");
+            assert_eq!(fs::read_to_string(&staged)?, text);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_rename_in_case_only_arrives_there_and_back() -> Result<()> {
+        // A build leaves the scripts at their sources, a push copies them.
+        for builds in [false, true] {
+            let root = temp_dir("rojo-case");
+            let _clean = OnDrop::new(|| {
+                let _ = fs::remove_dir_all(&root);
+            });
+            // Windows finds the folder in any case, so a project file may spell it so.
+            let folder = if cfg!(windows) { "SRC" } else { "src" };
+            let project = r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"FOLDER"}}}"#
+                .replace("FOLDER", folder);
+            put(
+                &root,
+                &[
+                    ("default.project.json", &project),
+                    ("src/Config.luau", "return 1"),
+                    ("src/Kit/Tool.luau", "return 2"),
+                ],
+            );
+            let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+            let names = || -> Result<Vec<String>> {
+                let stage = match builds {
+                    true => config::stage_to_build(&loaded)?,
+                    false => config::stage_to_read(&loaded, None)?,
+                };
+                let service = stage.service_folders()?[0].clone();
+                let listing = Listing::anew(&service);
+                let below = |path: &PathBuf| {
+                    let below = path.strip_prefix(&service).unwrap().to_string_lossy();
+                    below.replace('\\', "/")
+                };
+                let all = (listing.folders_under(&service).iter()).chain(listing.under(&service));
+                let mut names = all.map(below).collect::<Vec<_>>();
+                names.retain(|name| !name.is_empty() && !name.ends_with(".renium"));
+                names.sort_by_key(|name| name.to_lowercase());
+                Ok(names)
+            };
+            assert_eq!(names()?, ["Config.luau", "Kit", "Kit/Tool.luau"]);
+            // Wine leaves a file as it is where only the case of its name changes.
+            let rename = |from: &str, to: &str| -> Result<()> {
+                fs::rename(root.join("src").join(from), root.join("aside"))?;
+                Ok(fs::rename(root.join("aside"), root.join("src").join(to))?)
+            };
+            for (from, to) in [
+                ("Config.luau", "config.luau"),
+                ("config.luau", "Config.luau"),
+            ] {
+                rename(from, to)?;
+                assert_eq!(names()?, [to, "Kit", "Kit/Tool.luau"], "{builds}");
+            }
+            for (from, to) in [("Kit", "kit"), ("kit", "Kit")] {
+                rename(from, to)?;
+                let tool = format!("{to}/Tool.luau");
+                assert_eq!(names()?, ["Config.luau", to, tool.as_str()], "{builds}");
+            }
+        }
         Ok(())
     }
 

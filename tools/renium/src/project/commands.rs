@@ -1747,6 +1747,7 @@ fn import_source_suffix(
         ".plugin.luau",
         ".plugin.lua",
         ".model.renium.jsonc",
+        ".model.jsonc",
         ".model.json",
         ".project.jsonc",
         ".project.json",

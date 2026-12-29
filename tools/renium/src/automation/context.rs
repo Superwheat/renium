@@ -1164,11 +1164,7 @@ pub(super) fn source_dir(context: &BoundContext) -> Result<PathBuf> {
 }
 
 pub(super) fn path(context: &BoundContext, path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        Path::new(&context.root).join(path)
-    }
+    crate::system::files::absolutize_under(Path::new(&context.root), &path)
 }
 
 #[cfg(test)]
