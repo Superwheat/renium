@@ -1234,6 +1234,18 @@ impl Session {
         thread::spawn(move || self.call("prepare", mode, STATUS_LIMIT));
     }
 
+    /// Has the server of the next test leave the copy of the place that it is to
+    /// open in `folder`, and open it as it comes back.
+    pub(crate) fn expect_copy(&self, folder: &Path) -> Result<()> {
+        let copy = json!({ "testCopy": engine_path(folder) });
+        let told = self.call("prepare", copy, STATUS_LIMIT)?;
+        ensure!(
+            told["testCopy"] == true,
+            "This Renium Studio is too old to try other scripts in a test. Install the newest one"
+        );
+        Ok(())
+    }
+
     /// The 3D view of the process `pid`, or of the client that a test of one
     /// player runs in it.
     pub(crate) fn view(self, pid: u32, client: bool) -> Result<View> {
