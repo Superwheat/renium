@@ -124,7 +124,8 @@ impl Authority {
         let directory = path
             .parent()
             .context("Missing private credential directory")?;
-        fs::create_dir_all(directory)?;
+        fs::create_dir_all(directory)
+            .with_context(|| format!("Could not create {}", directory.display()))?;
         if fs::symlink_metadata(directory)?.file_type().is_symlink() {
             bail!("Renium private credential directory must not be a symbolic link");
         }
