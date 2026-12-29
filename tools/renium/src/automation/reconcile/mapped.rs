@@ -26,6 +26,7 @@ pub(crate) fn remember_mapped(root: &Path, state: &Path, services: &[String]) ->
     let path = mapped_path(state);
     let last = last_mapped(&path)?;
     let mut now = config::mapped_places(root)?;
+    let sources = now.values().cloned().collect::<HashSet<_>>();
     let mut others = last.clone();
     now.retain(|target, _| services.contains(&target[0]));
     others.retain(|target, _| !services.contains(&target[0]));
@@ -34,6 +35,8 @@ pub(crate) fn remember_mapped(root: &Path, state: &Path, services: &[String]) ->
         let given_up = last
             .iter()
             .filter(|(target, _)| services.contains(&target[0]) && !now.contains_key(*target))
+            // Mapped to another place, they are no less synced.
+            .filter(|(_, source)| !sources.contains(*source))
             .map(|(_, source)| config::files_of(Path::new(source)).to_path_buf())
             .collect::<Vec<_>>();
         forget_unmapped(root, state, &given_up)?;
@@ -105,8 +108,7 @@ pub(crate) fn mapped_anew(root: &Path, state: &Path) -> Result<Mapped> {
     if anew.is_empty() {
         return Ok(anew);
     }
-    super::common_state::wait_until_settled(state);
-    let files = SyncedFiles::read(state.to_path_buf())?.unwrap_or_default();
+    let files = super::types::last_synced_files(state).unwrap_or_default();
     anew.retain(|_, source| files.held_below(root, config::files_of(Path::new(source))));
     Ok(anew)
 }
@@ -140,7 +142,8 @@ mod tests {
             let project = json!({"schemaVersion": 1, "mounts": mounts});
             fs::write(root.join("renium.project.jsonc"), project.to_string())
         };
-        let state = root.join("pair.pull.rmp");
+        let state = pull_state_path(&root, "pair");
+        fs::create_dir_all(state.parent().context("A state has a folder")?)?;
         let services = ["ReplicatedStorage".to_string()];
         let held = ["box", "extra"].map(|name| PathBuf::from(format!("src/{name}/A.luau")));
         for name in ["box", "extra"] {
@@ -175,6 +178,14 @@ mod tests {
             anew.into_keys()
                 .eq([["ReplicatedStorage", "Moved"].map(String::from).to_vec()])
         );
+        // Once it is there, the next place it gets is no less another one.
+        for place in ["ReplicatedStorage.Moved", "ServerStorage.Moved"] {
+            let mounts = json!([{"source": "src/box", "target": place}]);
+            let project = json!({"schemaVersion": 1, "mounts": mounts});
+            fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+            assert_eq!(mapped_anew(&root, &state)?.len(), 1, "{place}");
+            remember_mapped(&root, &state, &services)?;
+        }
         fs::remove_dir_all(&root)?;
         Ok(())
     }

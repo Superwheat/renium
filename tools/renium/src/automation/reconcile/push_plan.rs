@@ -239,16 +239,7 @@ fn append_described_changes(
     plan: &mut ReconcilePushPlan,
 ) -> Result<()> {
     let root = &stage.project_root;
-    let mut described = described_paths(root, &plan.changed_paths)?;
-    // A folder that is gone and held nothing is an instance less.
-    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
-    let gone = (plan.changed_paths.iter()).filter(|path| {
-        let mut held = studio.entries.at_and_below(path).peekable();
-        held.peek().is_some()
-            && held.all(|(_, entry)| is_folder(entry))
-            && !root.join(path).exists()
-    });
-    described.extend(gone.cloned());
+    let described = described_paths(root, &plan.changed_paths)?;
     if described.is_empty() {
         return Ok(());
     }
@@ -2353,7 +2344,9 @@ mod review_threshold_tests {
                 let script = format!("ReplicatedStorage/Shared/{script}.server.luau");
                 let script = stage.root().join(script);
                 let service = "ReplicatedStorage";
-                crate::editor::paths::infer_editor_source_path_spec(stage.root(), service, &script)
+                // As the push names the folder of the services.
+                let folder = stage.root().join(".");
+                crate::editor::paths::infer_editor_source_path_spec(&folder, service, &script)
                     .and_then(|spec| spec.run_context)
             };
             Ok([of("Told"), of("Plain")])
@@ -2390,13 +2383,11 @@ mod review_threshold_tests {
             changed_paths: empty_folders_apart(&root, &known, (&files, &held))?,
             ..Default::default()
         };
-        assert_eq!(plan.changed_paths.len(), 2);
         append_described_changes(&context(&root), (&stage, source), &held, &mut plan)?;
-        let deleted = plan.instance_deletes.iter().flat_map(|it| &it.instances);
-        let mut names = deleted.filter_map(|it| it.path_segments.last());
-        assert!(names.any(|name| name == "Empty"));
-        assert!(names.all(|name| name == "Deep"));
-        assert!(!stage.project_root.join("src/shared/Empty").exists());
+        // The push goes by these paths, as for any folder that is gone.
+        let gone = ["src/shared/Empty", "src/shared/Empty/Deep"];
+        plan.changed_paths.sort();
+        assert_eq!(plan.changed_paths, gone.map(PathBuf::from));
         Ok(())
     }
 

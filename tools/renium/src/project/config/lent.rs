@@ -87,6 +87,10 @@ fn changed() -> RwLockWriteGuard<'static, Folders> {
 /// A path or a name as the system tells it from others.
 fn key(path: impl AsRef<Path>) -> String {
     let mut key = exact_path_key(path.as_ref());
+    // A push has the services of the copy at `.` in it.
+    if key.contains("/./") {
+        key = key.replace("/./", "/");
+    }
     if cfg!(any(windows, target_os = "macos")) {
         key.make_ascii_lowercase();
     }
