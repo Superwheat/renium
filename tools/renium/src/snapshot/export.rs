@@ -247,6 +247,8 @@ pub(crate) struct ExportProjectStage {
     /// Stores that know the ids of the files' and go there in the order they
     /// stand in, as the script files beside them do.
     placed: HashSet<PathBuf>,
+    /// Stores that took no instance from Studio which refers to another one.
+    pub(crate) refer_within: HashSet<PathBuf>,
     link_restore: Option<PullLinkRestore>,
     restored_links: Vec<Value>,
     studio_overrides: StudioOverrides,
@@ -731,6 +733,7 @@ impl ExportProjectStage {
             projection,
             settings_already_aligned: false,
             placed: HashSet::new(),
+            refer_within: HashSet::new(),
             link_restore: None,
             restored_links: Vec::new(),
             studio_overrides: PathMap::new(),
@@ -1312,6 +1315,10 @@ impl ExportProjectStage {
         staged: &PathMap<PublishEntryState>,
     ) -> Result<Vec<PathBuf>> {
         let mut named = Vec::new();
+        let stores = stores
+            .iter()
+            .filter(|store| !self.refer_within.contains(*store));
+        let stores = stores.collect::<Vec<_>>();
         if self.pull_guard.is_none() || stores.is_empty() {
             return Ok(named);
         }

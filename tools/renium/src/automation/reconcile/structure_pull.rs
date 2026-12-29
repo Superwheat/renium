@@ -161,6 +161,7 @@ pub(crate) struct TakenIn {
     places: Vec<usize>,
     /// The files that scripts left, from the folder of the service.
     left: Vec<PathBuf>,
+    pub(crate) refers_out: bool,
 }
 
 fn debug_numbers(ids: &[String]) -> Taken<Vec<u64>> {
@@ -534,6 +535,7 @@ impl<'t> StructurePull<'t> {
             store: taken,
             places,
             left,
+            refers_out,
         } = self.apply(captured, known, as_pulled, pushed)?;
         let texts = texts.into_iter().map(|(at, text)| (places[at], text));
         let scripts = files_of_texts(&self.document, (held, store), texts.collect())?;
@@ -570,6 +572,7 @@ impl<'t> StructurePull<'t> {
                 path: store.to_path_buf(),
                 now: now.into(),
                 restructured,
+                refers_out,
             });
             changed = changes;
         }
@@ -579,6 +582,7 @@ impl<'t> StructurePull<'t> {
                 path,
                 now: now?.into(),
                 restructured: None,
+                refers_out: false,
             })
         }));
         Ok((files, changed))
@@ -811,6 +815,7 @@ impl<'t> StructurePull<'t> {
             .chain(outside)
             .map(Some)
             .collect::<Vec<_>>();
+        let refers_out = rows.iter().any(|(.., row)| refers_out(row));
         let mut taken = AHashMap::with_capacity(rows.len());
         for (at, (_, _, mut row)) in rows.into_iter().enumerate() {
             remap_references(&mut row, &numbers);
@@ -840,6 +845,7 @@ impl<'t> StructurePull<'t> {
                 store: None,
                 places: number,
                 left: Vec::new(),
+                refers_out,
             });
         }
         let mut captured = (number.iter())
@@ -930,6 +936,7 @@ impl<'t> StructurePull<'t> {
             store: Some((bytes, changes)),
             places: places.ok_or("a captured instance stands nowhere")?,
             left,
+            refers_out,
         })
     }
 
@@ -1294,6 +1301,18 @@ fn referred_places(row: &SettingsBytecodeInstance) -> Vec<usize> {
         });
     }
     places
+}
+
+/// Whether `row` refers to an instance by more than its place, as it does to
+/// one of another store.
+pub(crate) fn refers_out(row: &SettingsBytecodeInstance) -> bool {
+    let mut out = false;
+    for value in row.properties.values().chain(row.attributes.values()) {
+        crate::settings::bytecode::for_each_reference(value, &mut |reference| {
+            out |= !reference.contains_key("instanceIndex");
+        });
+    }
+    out
 }
 
 /// The instances `apart` at rows of `all`, by the id of the one beside them
