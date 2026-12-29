@@ -175,6 +175,16 @@ pub(crate) fn gone_with_their_stores(
         .collect()
 }
 
+/// Whether `files` are those of a project shared with Rojo at a commit from
+/// before Renium: no store is left at all. Its folders still say which scripts
+/// there are, and Studio alone what no file holds, so nothing is to be asked.
+pub(super) fn is_from_before_renium(files: &PathMap<SnapshotEntry>) -> bool {
+    !files.keys().any(|path| is_store_path(path))
+        && crate::app::context::project_override()
+            .and_then(|project| crate::project::config::load_project(Some(&project), None).ok())
+            .is_some_and(|project| project.shares_with_rojo())
+}
+
 /// The folders of the scripts of the `lost` stores.
 pub(super) fn folders_of(lost: &[PathBuf]) -> ScopeSet {
     let project = crate::app::context::project_override().unwrap_or_default();

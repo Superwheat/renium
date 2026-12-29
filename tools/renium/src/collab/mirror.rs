@@ -19,6 +19,7 @@ use crate::project::config;
 use crate::snapshot::export::is_store_path;
 use crate::system::LockRecover;
 use crate::system::files::{atomic_write_file, fnv1a, is_gone, still_gone};
+use crate::system::listing::Listing;
 use crate::system::watch::FileWatcher;
 
 const SETTLE: Duration = Duration::from_millis(60);
@@ -267,18 +268,11 @@ impl Mirror {
             self.collect_file(file, &mut snapshot)?;
         }
         for directory in &self.watched_directories {
-            if !directory.is_dir() {
+            if !directory.is_dir() || is_ignored(directory) {
                 continue;
             }
-            for entry in walkdir::WalkDir::new(directory)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|entry| !is_ignored(entry.path()))
-            {
-                let entry = entry?;
-                if entry.file_type().is_file() {
-                    self.collect_file(entry.path(), &mut snapshot)?;
-                }
+            for file in Listing::anew(directory).all_under(directory)? {
+                self.collect_file(file, &mut snapshot)?;
             }
         }
         Ok(snapshot)

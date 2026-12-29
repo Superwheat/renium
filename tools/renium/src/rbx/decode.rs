@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -273,38 +273,41 @@ fn native_unscriptable_root_descriptor_supported(descriptor: &RbxPropertyDescrip
 /// out by itself, such as the mesh of a union or the keys of a curve: an
 /// instance that holds one is loaded, not made.
 pub(crate) fn loaded_fields(class_name: &str) -> &'static [&'static str] {
-    static FIELDS: LazyLock<HashMap<&'static str, Vec<&'static str>>> = LazyLock::new(|| {
-        use crate::settings::equivalence::{
-            reconciliation_property_is_derived, reconciliation_property_is_unreadable,
-        };
-        let Ok(database) = rbx_reflection_database::get() else {
-            return HashMap::new();
-        };
-        let fields = |name: &str| {
-            (database.superclasses_iter(&database.classes[name]))
-                .flat_map(|class| class.properties.values())
-                .filter(|field| {
-                    let identity = matches!(
-                        field.data_type,
-                        RbxDataType::Value(
-                            RbxVariantType::UniqueId | RbxVariantType::SecurityCapabilities
-                        )
-                    );
-                    !identity
-                        && field.name != "ScriptGuid"
-                        && property_has_serialized_form(database, name, field.name)
-                        && reconciliation_property_is_unreadable(database, name, field.name)
-                        && !reconciliation_property_is_derived(field.name)
-                        && !crate::editor::native_roots::is_property(name, field.name)
-                })
-                .map(|field| field.name)
-                .collect::<Vec<_>>()
-        };
-        (database.classes.keys())
-            .map(|name| (*name, fields(name)))
-            .collect()
+    type Fields = OnceLock<Vec<&'static str>>;
+    static FIELDS: LazyLock<HashMap<&'static str, Fields>> = LazyLock::new(|| {
+        let database = rbx_reflection_database::get().ok();
+        let classes = database.into_iter().flat_map(|it| it.classes.keys());
+        classes.map(|name| (*name, Fields::new())).collect()
     });
-    FIELDS.get(class_name).map_or(&[], Vec::as_slice)
+    use crate::settings::equivalence::{
+        reconciliation_property_is_derived, reconciliation_property_is_unreadable,
+    };
+    let (Ok(database), Some((name, fields))) = (
+        rbx_reflection_database::get(),
+        FIELDS.get_key_value(class_name),
+    ) else {
+        return &[];
+    };
+    fields.get_or_init(|| {
+        (database.superclasses_iter(&database.classes[name]))
+            .flat_map(|class| class.properties.values())
+            .filter(|field| {
+                let identity = matches!(
+                    field.data_type,
+                    RbxDataType::Value(
+                        RbxVariantType::UniqueId | RbxVariantType::SecurityCapabilities
+                    )
+                );
+                !identity
+                    && field.name != "ScriptGuid"
+                    && property_has_serialized_form(database, name, field.name)
+                    && reconciliation_property_is_unreadable(database, name, field.name)
+                    && !reconciliation_property_is_derived(field.name)
+                    && !crate::editor::native_roots::is_property(name, field.name)
+            })
+            .map(|field| field.name)
+            .collect()
+    })
 }
 
 /// The fields of a service that `native_unscriptable_root_fields` keeps.

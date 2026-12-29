@@ -460,8 +460,9 @@ pub(crate) fn tell_last() {
 
 /// Keeps the command line this process runs, to name it to other callers.
 pub(crate) fn runs_command(arguments: &[std::ffi::OsString]) {
-    let words = arguments.iter().skip(1).map(|word| word.to_string_lossy());
-    let line = words.collect::<Vec<_>>().join(" ");
+    let words = arguments.iter().skip(1);
+    let words = words.map(|word| word.to_string_lossy().into_owned());
+    let line = crate::app::report::without_secrets(words).join(" ");
     *COMMAND_LINE.lock_recover() = crate::studio::automation::one_line(&line);
 }
 

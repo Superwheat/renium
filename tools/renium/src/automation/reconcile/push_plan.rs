@@ -1742,17 +1742,14 @@ fn a_name_that_is_not_utf8_is_refused_as_a_file_and_in_its_folder() {
     capture_snapshot(&root, &[file]).unwrap();
 }
 
-/// Says that no sync goes into the symbolic links at `links`: what one leads
-/// to may be no part of the project, so its text is never sent. An editor's
-/// lock is one too.
+/// Says which of the symbolic links at `links` lead to what is no part of the
+/// project, so its text is not sent. An editor's lock leads nowhere.
 pub(crate) fn link_message<'a>(
     root: &Path,
     links: impl Iterator<Item = &'a Path>,
 ) -> Option<String> {
-    let mut links = links.filter(|link| {
-        !(link.file_name()).is_some_and(|name| name.to_string_lossy().starts_with('.'))
-    });
-    let first = crate::system::files::symlink_refusal(&root.join(links.next()?));
+    let mut links = links.filter_map(|link| link_refusal(&root.join(link)));
+    let first = links.next()?;
     Some(match links.count() {
         0 => format!("{first}."),
         more => format!("{first}. Symlinks beside it: {more}."),

@@ -1394,7 +1394,7 @@ pub(crate) fn register_script_file(
     if source.is_none() && !settings_file.is_file() {
         return Ok(None);
     }
-    crate::project::config::cache_script_naming(&loaded.root, &loaded.project);
+    crate::project::config::cache_script_naming(&loaded.root, loaded);
     let naming = crate::project::config::project_script_naming(&loaded.project);
     let Some((class_name, stem, run_context)) =
         crate::editor::paths::infer_source_script(file_name, &naming)
