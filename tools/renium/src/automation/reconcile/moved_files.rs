@@ -1509,14 +1509,18 @@ impl Stores<'_> {
         let rows = rows.collect::<Vec<_>>();
         let paths = selected_editor_source_paths(&store.document, service, folder, &rows);
         let mut left = (rows.into_iter().zip(paths))
-            .filter_map(|(row, path)| Some((row, self.folders.place(&path?)?)))
-            .filter(|(_, at)| !on_disk.contains_key(&place_key(at)))
+            .filter_map(|(row, path)| {
+                let path = path?;
+                Some((row, self.folders.place(&path)?, path))
+            })
+            .filter(|(_, at, _)| !on_disk.contains_key(&place_key(at)))
             .collect::<Vec<_>>();
-        let rows = left.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+        let rows = left.iter().map(|(row, ..)| *row).collect::<Vec<_>>();
         let packed = store.packed(service, self.links.as_ref(), &rows);
-        left.retain(|(row, _)| !packed.contains(row));
-        let mut scripts = Vec::new();
-        for (row, at) in left {
+        left.retain(|(row, ..)| !packed.contains(row));
+        let (mut scripts, mut files) = (Vec::new(), Vec::new());
+        for (row, at, path) in left {
+            files.push(path);
             let store = self.store(service)?;
             let id = store.id(row).to_string();
             let holds = !store.children[row].is_empty();
@@ -1550,6 +1554,19 @@ impl Stores<'_> {
                 let path = (path.as_deref()).and_then(|path| path.strip_prefix(self.root).ok());
                 if let Some(held) = path.and_then(|path| self.synced.hashes.get(path)) {
                     digest.clone_from(held);
+                }
+            }
+        }
+        // A Studio that opened its place without them left the last sync none.
+        let mut unknown = (scripts.iter_mut().zip(files))
+            .filter(|(script, _)| script.digest.is_empty())
+            .peekable();
+        if unknown.peek().is_some() {
+            let mut lost = super::open_place::lost_digests(self.root);
+            for (script, file) in unknown {
+                let file = file.strip_prefix(self.root).ok();
+                if let Some(digest) = file.and_then(|file| lost.remove(file)) {
+                    script.digest = digest;
                 }
             }
         }

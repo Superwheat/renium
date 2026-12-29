@@ -102,6 +102,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 
 **Sync, scripts, references, and crash safety**
 
+- **Moving a script that an unsaved place lacks.** When Studio opened a place again that was not saved after the last sync, and the file of a script missing there was then moved or renamed, the script came to Studio without its attributes and other properties, which were gone from the project, too. It keeps them now.
 - **Interrupted commands leave no half edits.** If `rbx` is killed, the terminal closes, or power cuts out during a move, rename, copy, or remove, the next command rolls back what the stopped one wrote (keeping edits you made in between) instead of creating duplicates like `Box_2` on retry. Covers `rbx pl`, `rbx pi` (no leftover hidden folders), `rbx rev`, and `rbx init --with baseplate`.
 - **A full disk leaves the project unchanged.** All files are written before replacing the first project file, so running out of space cannot leave a partial edit.
 - **Damaged files after a power cut.** Unreadable `instances/` stores name the damaged file and how to recover it, and damaged Renium metadata no longer stops `rbx pi` or `rbx bep`.
