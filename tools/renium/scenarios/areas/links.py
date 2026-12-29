@@ -528,7 +528,7 @@ def delete_package_actions(ctx: Context):
     ctx.expect(not (ctx.root / "links" / "shared.renium").exists(), "package file gone")
     _mirror_link(ctx)
     local = ctx.rbx("lkd", "--id", "logger", ok=False, timeout=60)
-    ctx.expect_in("Link logger source is not a renium package", local.error, "mirror link refusal")
+    ctx.expect_in("Link logger copies links/Logger.luau, which is a script file or a folder and stays", local.error, "mirror link refusal")
 
 
 def delete_uses_removes_everything(ctx: Context):
@@ -1008,7 +1008,7 @@ def live_sync_package_link_guard(ctx: Context):
 
 def foreign_package_store_edits_refused(ctx: Context):
     """LINK-066 (heavy, D-L4): store edits that would remove or change a PackageLink are refused, a model
-    holding one cannot be imported, and upl names the instance that has the direct link. Studio stays
+    holding one comes in without it, and upl names the instance that has the direct link. Studio stays
     closed: with Studio open upl asks Studio first."""
     _env(ctx)
     ctx.close_studio()
@@ -1020,8 +1020,9 @@ def foreign_package_store_edits_refused(ctx: Context):
     ctx.expect_in("ReplicatedStorage.TopbarPlus has no direct PackageLink child", parent.error, "upl on the package's parent")
     ctx.rbx("mep", RS, "-i", "TopbarPlus.Icon", "-o", "icon.rbxm", timeout=120)
     parent = _found(ctx, "Workspace", "-c", "Folder")[0]["id"]
-    imported = ctx.rbx("mip", "Workspace", "-I", parent, "-m", str(ctx.root / "icon.rbxm"), ok=False, timeout=120)
-    ctx.expect_in("Models containing PackageLink instances cannot be imported", imported.error, "mip refusal")
+    imported = ctx.rbx("mip", "Workspace", "-I", parent, "-m", str(ctx.root / "icon.rbxm"), timeout=120)
+    ctx.expect_in("Linked Roblox packages in the model: 1.", str(imported.get("warning")), "mip leaves the link out and says so")
+    ctx.expect(not _found(ctx, "Workspace", "-c", "PackageLink"), "no link in the files")
 
 
 def linked_file_line_endings_and_lon_both_moved(ctx: Context):
