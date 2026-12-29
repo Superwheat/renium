@@ -30,9 +30,6 @@ const STRONG: (usize, f32) = (4, 25.0);
 /// How much changes beside something that moves, as a share of what it does.
 const PASSES: f32 = 0.2;
 const LARGE: usize = BLOCKS / 33;
-/// And at least so many of them high and wide: the edge of something that
-/// moves passes over a strip at once.
-const THICK: usize = 3;
 /// In how many pictures in a row a thinner strip flips at least: something
 /// that shakes while it moves passes back over its edge once or twice.
 const LASTS: usize = 4;
@@ -137,6 +134,14 @@ fn around(block: usize) -> impl Iterator<Item = usize> {
     let columns = x.saturating_sub(1)..(x + 2).min(ACROSS);
     (y.saturating_sub(1)..(y + 2).min(DOWN))
         .flat_map(move |y| columns.clone().map(move |x| y * ACROSS + x))
+}
+
+/// Whether they fill a square of three blocks a side somewhere: the edge of
+/// something that moves passes over a strip at once.
+fn is_thick(blocks: &[usize]) -> bool {
+    let mut held = vec![false; BLOCKS];
+    blocks.iter().for_each(|block| held[*block] = true);
+    (blocks.iter()).any(|block| around(*block).filter(|near| held[*near]).count() == 9)
 }
 
 /// The blocks near these which do not touch them.
@@ -295,10 +300,6 @@ impl Jumps {
             let turning = |at: &usize| turns_at(*at, block);
             let after = (at..self.seen.len()).take_while(turning).count();
             after > 0 && after + (0..at).rev().take_while(turning).count() >= LASTS
-        };
-        let is_thick = |blocks: &[usize]| {
-            let [_, _, width, height] = area(blocks);
-            (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32
         };
         let marked = |is: &dyn Fn(usize) -> bool| {
             let marked = (0..BLOCKS)
@@ -656,15 +657,17 @@ mod tests {
         );
         // The upper edge of a head that shakes a little while it walks, and of
         // one that never stops.
-        let shakes = |until: u32| {
+        let shakes = |until: u32, slope: usize| {
             film(40, 0, |picture| {
                 let up = (20..until).contains(&picture) && picture % 2 == 0;
-                let top = if up { 110 } else { 120 };
-                vec![([300, top, 60, 230 - top], 230)]
+                let top = |column| slope * column + if up { 110 } else { 120 };
+                let column = |at| ([300 + 10 * at, top(at), 10, 230 - top(at)], 230);
+                (0..8).map(column).collect()
             })
         };
-        assert_eq!(shakes(24), [], "a step or two");
-        let shaken = shakes(34);
+        assert_eq!(shakes(24, 0), [], "a step or two");
+        assert_eq!(shakes(24, 6), [], "and at a slant");
+        let shaken = shakes(34, 0);
         assert!(
             matches!(shaken[..], [(20..24, Kind::Flips(30..35))]),
             "{shaken:?}"
