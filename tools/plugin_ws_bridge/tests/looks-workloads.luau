@@ -1011,17 +1011,16 @@ end
 local good = View.choose(Vector3.new(2, 5, 1), nil, 16 / 9, free)
 assert(good.position.Z < 0 and good.position.Y > 0 and good.fov == 70, "A free thing is seen from its front, a little above")
 for index, size in { Vector3.new(2, 5, 1), Vector3.new(80, 2, 40), Vector3.new(4, 60, 4), Vector3.new(80, 2, 40), Vector3.new(4, 60, 4) } do
-	-- The last two pictures are cut to a square and to a banner.
+	-- The last two pictures are a square and a banner.
 	local shape = if index == 4 then 1 elseif index == 5 then 4 else 16 / 9
-	local kept = math.min(1, 16 / 9 / shape)
-	local chosen = View.choose(size, 70, shape, free, nil, nil, kept)
+	local chosen = View.choose(size, 70, shape, free)
 	local eye = CFrame.lookAt(chosen.position, Vector3.zero)
 	local most = 0
 	for _, x in { -1, 1 } do
 		for _, y in { -1, 1 } do
 			for _, z in { -1, 1 } do
 				local at = eye:PointToObjectSpace(size / 2 * Vector3.new(x, y, z))
-				local tall = math.tan(math.rad(35)) * kept * -at.Z
+				local tall = math.tan(math.rad(35)) * -at.Z
 				most = math.max(most, math.abs(at.Y) / tall, math.abs(at.X) / tall / shape)
 			end
 		end
@@ -1113,6 +1112,24 @@ assert(indoors.note == "from inside it, as Workspace.House.Side hides it from ou
 view.release()
 around:Destroy()
 hallway:Destroy()
+
+-- A picture shows the asked degrees also where it is cut out of the view, whose
+-- lens is then wider, and no more than the widest lens gives.
+for _, case in {
+	{ {}, 40, 40 },
+	{ { aspect = 1 }, 40, 40 },
+	{ { aspect = 32 / 9 }, 40, 72.1 },
+	{ { aspect = 32 / 9, whole = true }, 40, 40 },
+	{ { aspect = 32 / 9, fov = 110 }, 81.8, 120 },
+} do
+	local params, degrees, lens = case[1], case[2], case[3]
+	for _, from in { false, { -200, 5, -30 } } do
+		local asked = { action = "prepare", path = "Workspace.Pin", position = from or nil, fov = params.fov or 40, aspect = params.aspect, whole = params.whole }
+		local seen = view.cameraCapture(asked, nil, "lease")
+		assert(seen.ok and math.abs(seen.fov - degrees) < 0.05 and math.abs(eye.FieldOfView - lens) < 0.05, seen.error or `{seen.fov} degrees with a lens of {eye.FieldOfView}`)
+		view.release()
+	end
+end
 
 local close = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, 10 }, position = { -200, 5, 2 } }, nil, "lease")
 assert(close.note == nil, close.note)
