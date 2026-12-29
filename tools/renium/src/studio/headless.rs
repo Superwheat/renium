@@ -1349,7 +1349,15 @@ mod tests {
         workflows::TEST_STUDIO_WINDOWS.set(Some(|| {
             vec![(ENGINE.load(Relaxed), PROGRAM.to_owned(), None)]
         }));
-        let windows = || workflows::place_windows(Some(place), Path::new(""), "", &[]);
+        let windows = || {
+            workflows::place_windows(
+                Some(place),
+                Path::new(""),
+                "",
+                &[],
+                &workflows::studio_windows(),
+            )
+        };
         assert_eq!(windows(), (vec![pid], vec![]));
         assert!(!session.is_signed_out());
         assert_eq!(session.why_test_ended().as_deref(), Some("it took 9 GB"));

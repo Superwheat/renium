@@ -1713,7 +1713,7 @@ mod studio_place_tests {
             place_id: None,
         };
         assert_eq!(
-            place_windows(Some(&on_file), &outside, "", &[]),
+            place_windows(Some(&on_file), &outside, "", &[], &studio_windows()),
             (vec![78], vec![3, 77])
         );
         TEST_STUDIO_WINDOWS.set(None);
@@ -2070,7 +2070,7 @@ pub(crate) fn studio_pid_with_file_open(file: &Path) -> Option<u32> {
 }
 
 fn window_on(target: &StudioReopenTarget, clients: &[Value]) -> Option<u32> {
-    let (on, _) = place_windows(Some(target), Path::new("."), "", clients);
+    let (on, _) = place_windows(Some(target), Path::new("."), "", clients, &studio_windows());
     on.first().copied()
 }
 
@@ -2176,6 +2176,7 @@ pub(crate) fn place_windows(
     root: &Path,
     selector: &str,
     clients: &[Value],
+    windows: &[StudioWindow],
 ) -> (Vec<u32>, Vec<u32>) {
     let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let wanted = target.and_then(|target| target.file.as_deref().map(canonical));
@@ -2196,12 +2197,12 @@ pub(crate) fn place_windows(
     let is_served_by_another =
         |pid: u32| !clients.iter().any(|client| client["pid"] == pid) && is_served_on(pid, &ports);
     let (mut on, mut elsewhere) = (Vec::new(), Vec::new());
-    for window in studio_windows() {
+    for window in windows {
         let pid = window.0;
         let is_test =
             crate::studio::automation::test_processes::test_role_from_command_line(&window.1)
                 .is_some();
-        let place = window_place(&window).filter(|_| !is_test);
+        let place = window_place(window).filter(|_| !is_test);
         let is_foreign = || {
             let file = place.as_ref().and_then(|place| place.file.as_deref());
             let client = clients.iter().find(|client| client["pid"] == pid);
@@ -2315,14 +2316,13 @@ pub(crate) fn studio_windows() -> Vec<StudioWindow> {
         .collect()
 }
 
-/// The windows of tests of this place. Each names both the file and the ids.
-pub(crate) fn tests_of(target: &StudioReopenTarget) -> Vec<u32> {
+/// The `windows` of tests of this place. Each names both the file and the ids.
+pub(crate) fn tests_of(target: &StudioReopenTarget, windows: &[StudioWindow]) -> Vec<u32> {
     let canonical = |file: &Path| fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let is_test = |line: &str| {
         crate::studio::automation::test_processes::test_role_from_command_line(line).is_some()
     };
-    let mut windows = studio_windows();
-    windows.retain(|(_, line, _)| {
+    let windows = windows.iter().filter(|(_, line, _)| {
         let (file, ids) = named_places(line);
         is_test(line)
             && match target.file.as_deref() {
@@ -2330,7 +2330,7 @@ pub(crate) fn tests_of(target: &StudioReopenTarget) -> Vec<u32> {
                 None => ids.is_some() && ids == target.game_id.zip(target.place_id),
             }
     });
-    windows.into_iter().map(|(pid, ..)| pid).collect()
+    windows.map(|(pid, ..)| *pid).collect()
 }
 
 /// The place a Studio command line opens: a place file, or the published
