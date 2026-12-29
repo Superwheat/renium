@@ -137,7 +137,8 @@ impl View {
         let mut film = json!({
             "on": self.on,
             "path": engine_path(&file),
-            "frames": ((seconds + 1.0) * fps).ceil() as u32,
+            // It is ended before that, however long the recording took to begin.
+            "frames": ((seconds + 10.0) * fps).ceil() as u32,
             "fps": fps,
             "sound": sound,
         });
@@ -256,6 +257,14 @@ impl Frames {
         (self.file).with_file_name(format!("{name}-{frame:05}.png"))
     }
 
+    /// Leaves out every frame but the last of those that lie there by now.
+    fn skip(&mut self) {
+        while self.at(self.frame + 1).exists() {
+            let _ = fs::remove_file(self.next());
+            self.frame += 1;
+        }
+    }
+
     /// The frames that lie there by now, several at once where the reading
     /// is behind the drawing.
     fn take(&mut self) -> Result<Vec<(Picture, SystemTime)>> {
@@ -313,14 +322,14 @@ impl Film {
         Ok(Some((picture, begun + since)))
     }
 
-    /// The frame drawn last by now. A busy engine says late that it draws, and
-    /// what it drew is over by then.
+    /// The frame drawn last by now, to begin with. A busy engine says late that
+    /// it draws, and what it drew is over by then.
     pub(crate) fn newest(&mut self) -> Result<(Picture, Instant)> {
-        let mut last = self.next(true)?.context("Studio drew nothing")?;
-        while let Ok(Some(newer)) = self.next(false) {
-            last = newer;
+        while !self.left.next().exists() && !self.drawing.is_over()? {
+            thread::sleep(Duration::from_millis(2));
         }
-        Ok(last)
+        self.left.skip();
+        self.next(true)?.context("Studio drew nothing")
     }
 
     /// Ends the recording and reads what it played. The file is as old as its
@@ -331,8 +340,11 @@ impl Film {
         }
         let file = self.left.sound();
         let (drawn, begun) = self.begun.context("Nothing was drawn")?;
-        let since = fs::metadata(&file)?.modified()?.duration_since(drawn);
-        sound::packets(fs::File::open(&file)?, begun + since.unwrap_or_default())
+        let at = match fs::metadata(&file)?.modified()?.duration_since(drawn) {
+            Ok(later) => begun + later,
+            Err(earlier) => begun.checked_sub(earlier.duration()).unwrap_or(begun),
+        };
+        sound::packets(fs::File::open(&file)?, at)
     }
 }
 
@@ -1379,10 +1391,16 @@ mod tests {
             }
             film
         };
-        let mut film = view.film(60.0, 1.0, false);
-        let (_, at) = film.newest().unwrap();
-        let drawn = Duration::from_millis(u64::from(film.left.frame - 1) * 200);
-        assert_eq!(at - film.begun.unwrap().1, drawn);
+        let mut late = view.film(60.0, 1.0, true);
+        while !late.left.sound().exists() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        fs::write(late.left.at(2), "one that takes long to read").unwrap();
+        let (_, at) = late.newest().unwrap();
+        assert_eq!(late.left.frame, 5);
+        let heard = sound::qpc_now() - late.sound().unwrap()[0].qpc_ticks;
+        let before = heard as f64 / sound::qpc_frequency() as f64 - at.elapsed().as_secs_f64();
+        assert!((before - 0.8).abs() < 0.1, "{before}");
         let error = after(5).next(true).unwrap_err().to_string();
         assert!(error.contains("Play ended"), "{error}");
         let heard = after(2).sound().unwrap();
