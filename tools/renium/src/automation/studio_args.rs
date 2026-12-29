@@ -297,6 +297,7 @@ pub(super) fn shot(root: &Path, parameters: &Value) -> Result<ShotArgs> {
         frames_ms: None,
         run: None,
         levels: Vec::new(),
+        around: optional_number(object, "around")?,
         view: object
             .get("view")
             .map(|view| serde_json::from_value(view.clone()))

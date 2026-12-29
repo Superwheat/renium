@@ -8,6 +8,7 @@ A picture shows one state, a recording shows motion. When the user says what the
 rbx sc -p 1                                   # what client 1 sees
 rbx sc --studio                               # the Edit view, during ordinary Play the play view
 rbx sc --look-at Workspace.Dummy              # one thing from a free side; with -p 1 in Play
+rbx sc --look-at ReplicatedStorage.Props --around    # every side of each thing in it, and what is wrong with their shapes
 rbx sc -p 1 --crop Main.Shop                  # one GUI element, every pixel
 rbx sc --from spawn                           # what a player sees who stands there; also --from PATH
 rbx sc --from 0,60 --look-at -300,-300        # X,Z alone is a player's eyes on the ground there
@@ -15,6 +16,7 @@ rbx sc thumbnail.png --look-at Workspace.Scene --from 10,6,20 --fov 50 --no-ui -
 ```
 
 - `--look-at` takes a part, model, folder, rig, effect or point, also a stored one such as `ReplicatedStorage.Models.Axe`, and shows the models of a stored folder side by side. A name that exists once needs no path. The player's camera stays as it is, so never move the camera yourself. A map so large that it is seen from far off is shown without the haze and fog of the place, and `view` says so.
+- After you build or change a thing, look at it with `--around`. The picture has it from the front, the right, behind, the left, twice from above and twice from below, in even light. Of a folder it has six things, a row for each, and `--around 7` shows the next six; `view.note` names the rows. `looksWrong` judges all things of the folder at the first call: see [below](#what-lookswrong-tells).
 - `--no-ui` hides the interface, `--lit` lights a dark place for the picture, `--annotate PATH` draws a border around an element.
 - `--level 1` draws the picture as a weak device does, 21 at best, and puts Studio's level back. `sc --levels 1,8,21` shows them side by side.
 - `--look-at`, `--from`, `--fov`, `--no-ui`, `--lit` and `--level` also work on `rs`, and on `inp` with `--shot` or `--frames-ms`.
@@ -118,6 +120,9 @@ The first plays an effect alone, in Edit too, by its `EmitCount`, `EmitDelay` an
 Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, touches the sides of its box, is too small or hard to read, controls off the screen or too small for a finger, a list that hides that it goes on, a window that leaves half a button of the HUD showing, a card that vanishes under the mouse, stretched pictures, uneven gaps. Text is judged for a phone with a touch device and for a player's PC with `dev set "HD 1080"`. Text of the screen without a background is measured in the picture itself, against the world behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
 
 - New faults come first. Those already told are only named for ten minutes, and `rbx ui PATH -p 1` tells them again.
+- `--around` also judges every face, from all directions, as far as a camera fits there: a place where one looks through a mesh because its faces are missing, turned inward or drawn on one side only; faces in one plane that flicker, of meshes and unions too; a part or a piece of a mesh that touches nothing else of the thing. What stands against a wall or on the floor is not named for the side nobody sees, and the undersides of a stored thing are judged too, because nobody knows yet where it will stand. Sizes and places are in studs from the middle of the part.
+- `looked` names the parts whose triangles Studio does not give out, mostly meshes of other creators. Judge those in the picture.
+- In an ordinary picture a place that flickers is named only when nothing hides it from that camera.
 - In Play a picture of the world also says when the light was still changing or the camera stood inside a part or right before one: such a picture proves nothing about light or place, so take it again.
 - A thing looked at by its path is named when all of it is one plain color, and a picture when a third of it is one glaring color.
 - Of the world it also names large things that look solid and let players through, and particles that fly through a wall or a roof. In Play it compares with the server: "CanCollide is on on the server and off on the client" is a script on the client.
