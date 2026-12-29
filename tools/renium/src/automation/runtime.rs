@@ -2529,6 +2529,10 @@ fn studio_status_result(
     bridge_wait_seconds: f64,
 ) -> Value {
     let entered = Instant::now();
+    let bridge_wait_seconds = parameters["bridgeWaitSeconds"]
+        .as_f64()
+        .unwrap_or(bridge_wait_seconds)
+        .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
     let wait = Duration::from_secs_f64(bridge_wait_seconds.max(0.0));
     let (mut before_wait, mut waited) = (Duration::ZERO, Duration::ZERO);
     let (mut polls, mut slowest_bind, mut slowest_diagnosis) =
@@ -8770,6 +8774,50 @@ mod tests {
             "deadlock: first={first:?} second={second:?}"
         );
         let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_status_waits_as_long_as_it_asks_for() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+        use tungstenite::{Message, WebSocket};
+        let bridge = Arc::new(fixture());
+        let peer = connect(&bridge, 0, edit_info("hangs", 51));
+        std::thread::spawn(move || {
+            let mut peer =
+                WebSocket::from_raw_socket(peer, tungstenite::protocol::Role::Client, None);
+            let mut hung = false;
+            while let Ok(message) = peer.read() {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request["method"] == "getStudioState" && !std::mem::replace(&mut hung, true) {
+                    continue;
+                }
+                let answer = json!({ "id": request["id"], "ok": true, "result": { "ok": true } });
+                if peer.send(Message::Text(answer.to_string().into())).is_err() {
+                    break;
+                }
+            }
+        });
+        let context = automation::BoundContext {
+            id: 1,
+            initialized: true,
+            project: "test".into(),
+            root: String::new(),
+            source: "src".into(),
+            experience: String::new(),
+            resource_lease: None,
+            place_id: Some(51),
+            game_id: Some(10),
+            selector: String::new(),
+            runtime_id: Some("hangs".into()),
+            plugin_build: None,
+            fingerprint: String::new(),
+        };
+        let asked = json!({ "bridgeWaitSeconds": 60.0 });
+        let status = studio_status_result(&context, &asked, None, &bridge, 0.1);
+        assert_eq!(status["stateError"], Value::Null, "{status}");
     }
 
     /// A slow request on one Studio does not hold requests on another Studio
