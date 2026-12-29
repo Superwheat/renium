@@ -430,9 +430,6 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
             .entries
             .insert(path.clone(), baseline.entries[path].clone());
     }
-    if before_renium {
-        leave_scripts_without_a_file(&mut files, &baseline, &lost)?;
-    }
     let went = leave_what_moved(&mut files, &baseline, &lost, &|path| given.contains(path))?;
     for path in &went {
         if let Some((path, text)) = unknown.remove_entry(path) {
@@ -440,9 +437,13 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
         }
     }
     given.retain(|path| files.entries.contains_key(path));
-    let of = |store: &PathBuf| lost.contains(store);
-    let known = [&*baseline, sides.studio];
-    given.extend(with_what_may_have_moved(&mut files, known, &lost, &of)?.paths);
+    if before_renium {
+        leave_scripts_without_a_file(&mut files, &baseline, &lost)?;
+    } else {
+        let of = |store: &PathBuf| lost.contains(store);
+        let known = [&*baseline, sides.studio];
+        given.extend(with_what_may_have_moved(&mut files, known, &lost, &of)?.paths);
+    }
     let known = [sides.studio, &*baseline];
     for [from, to] in scripts_in_other_form(&files, &lost, &known, true) {
         let text = files.entries.remove(&from);

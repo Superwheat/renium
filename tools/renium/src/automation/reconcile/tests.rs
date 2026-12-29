@@ -3910,7 +3910,8 @@ fn a_script_gone_with_every_store_of_a_rojo_project_is_removed() -> Result<()> {
             ConflictPreference::None,
             None,
         )?;
-        assert!(conflicts.is_empty(), "{conflicts:?}");
+        // Without Rojo the missing store is told of.
+        assert_eq!(conflicts.is_empty(), !stays, "{conflicts:?}");
         let rows = settings_document(merged.entries.get(&store))?.instances;
         let has = |id: &str| rows.iter().any(|row| row.settings_id == id);
         assert!(has("main"));
