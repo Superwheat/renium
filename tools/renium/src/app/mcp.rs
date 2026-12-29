@@ -265,7 +265,7 @@ impl Drop for Batch {
 /// process holds, and Windows terminates what is in such a job when its last
 /// handle closes.
 #[cfg(windows)]
-struct CommandJob(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct CommandJob(windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: a job handle may be used from any thread.
 #[cfg(windows)]
@@ -276,7 +276,7 @@ unsafe impl Sync for CommandJob {}
 
 #[cfg(windows)]
 impl CommandJob {
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -312,7 +312,7 @@ impl CommandJob {
     }
 
     /// A command that has already ended cannot join, and needs no one to end it.
-    fn adopt(&self, child: &Child) {
+    pub(crate) fn adopt(&self, child: &Child) {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 

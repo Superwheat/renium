@@ -1,39 +1,102 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+//! Keeps the files of a folder and the shared document the same.
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use yrs::sync::Awareness;
 use yrs::types::DeepObservable;
 use yrs::types::{Event, PathSegment};
-use yrs::{ClientID, MapRef, Subscription, Transact};
+use yrs::{ClientID, MapRef, Subscription, Transact, TransactionMut};
 
-use super::document::{self, Content};
+use super::document::{self, Base, Content, MergeLabels};
+use super::merge::{Merged, merge};
+use super::versions::{Lineage, Shared, VersionId, Versions, hash_of};
 use crate::app::context;
-use crate::app::output::log_global;
 use crate::automation::reconcile::history::keep_files;
+use crate::automation::reconcile::is_source_path;
 use crate::bytecode::acquire_settings_file_lock;
 use crate::project::config;
 use crate::snapshot::export::is_store_path;
 use crate::system::LockRecover;
-use crate::system::files::{atomic_write_file, fnv1a, is_gone, still_gone};
+use crate::system::files::{
+    atomic_write_file_if, fnv1a, is_gone, is_spelled_otherwise, still_gone,
+};
 use crate::system::listing::Listing;
+use crate::system::project_access;
 use crate::system::watch::FileWatcher;
 
 const SETTLE: Duration = Duration::from_millis(60);
 const POLL: Duration = Duration::from_millis(100);
+const TRY_AGAIN: Duration = Duration::from_secs(1);
 const STALE_SAVE_WINDOW: Duration = Duration::from_secs(5);
+/// How long most of a project has to be gone before it is deleted for others.
+const BIG_LOSS_WAIT: Duration = Duration::from_secs(2);
+/// How long a file deleted here comes back for the others when the whole
+/// project turns out to be gone.
+const BRING_BACK: Duration = Duration::from_secs(60);
 const REPLACED_TEXTS: usize = 4;
+/// How many contents that came and went before they were written are kept.
+const MOST_SEEN: usize = 32;
+const MOST_SEEN_BYTES: usize = 1 << 20;
 const REMOTE_LABEL: &str = "room";
+/// What one update of the document carries at most when a project is shared: a
+/// relay takes no message above 32 MB, and one before 0.8.0 stores none above
+/// 2 MB.
+const SHARED_AT_ONCE: usize = 1 << 20;
 
 #[derive(Default)]
 pub(crate) struct MirrorStats {
     pub(crate) files: AtomicU64,
     pub(crate) local_changes: AtomicU64,
     pub(crate) remote_changes: AtomicU64,
+    /// What keeps the whole folder from being shared at the moment.
     pub(crate) error: Mutex<Option<String>>,
+    /// The files that cannot be written, read or shared at the moment.
+    pub(crate) problems: Mutex<BTreeMap<String, String>>,
+    /// The texts in which two versions of some lines stand between markers.
+    pub(crate) conflicts: Mutex<BTreeSet<String>>,
+    /// The last changes for which another one had to give way.
+    pub(crate) overruled: Mutex<VecDeque<String>>,
+}
+
+impl MirrorStats {
+    fn set_error(&self, error: Option<String>) {
+        *self.error.lock_recover() = error;
+    }
+
+    fn problem(&self, key: &str, problem: Option<String>) {
+        let mut problems = self.problems.lock_recover();
+        match problem {
+            Some(problem) => problems.insert(key.to_string(), problem),
+            None => problems.remove(key),
+        };
+    }
+
+    fn note_overruled(&self, key: &str, words: &[String]) {
+        let mut overruled = self.overruled.lock_recover();
+        for word in words {
+            overruled.push_back(format!("{key}: {word}"));
+        }
+        let excess = overruled.len().saturating_sub(20);
+        overruled.drain(..excess);
+    }
+
+    /// The first thing that is wrong, and how many more there are.
+    pub(crate) fn trouble(&self) -> Option<String> {
+        if let Some(error) = self.error.lock_recover().clone() {
+            return Some(error);
+        }
+        let problems = self.problems.lock_recover();
+        let (key, problem) = problems.first_key_value()?;
+        let more = match problems.len() - 1 {
+            0 => String::new(),
+            more => format!(" (and {more} more files)"),
+        };
+        Some(format!("{key}: {problem}{more}"))
+    }
 }
 
 /// The content last agreed between the file and the document. The text is
@@ -41,26 +104,16 @@ pub(crate) struct MirrorStats {
 /// the document meanwhile. `replaced` keeps the texts this mirror overwrote
 /// on disk since the last local save: a tool that read the file before such
 /// a write and saves right after it saved an edit of the older text.
-/// `pending` keeps the last save made here and the shared text it was folded
-/// into, so a remote save made from that same text is recognized when it
-/// arrives.
 struct Synced {
     hash: u64,
     text: Option<String>,
     replaced: Vec<Replaced>,
-    pending: Option<Pending>,
 }
 
 struct Replaced {
     text: String,
     at: Instant,
     source: Source,
-}
-
-struct Pending {
-    base: String,
-    hash: u64,
-    local: String,
 }
 
 /// Where a text the mirror writes over a file came from.
@@ -74,13 +127,12 @@ enum Source {
 
 fn synced(content: &Content) -> Synced {
     Synced {
-        hash: fnv1a(&content.bytes()),
+        hash: hash_of(Some(content)),
         text: match content {
             Content::Text(text) => Some(text.clone()),
             Content::Binary(_) => None,
         },
         replaced: Vec::new(),
-        pending: None,
     }
 }
 
@@ -117,7 +169,6 @@ impl Synced {
     fn replaced_by(self, content: &Content, source: Source) -> Synced {
         let mut next = synced(content);
         next.replaced = self.replaced;
-        next.pending = self.pending;
         next.replaced
             .retain(|replaced| replaced.at.elapsed() < STALE_SAVE_WINDOW);
         if let Some(text) = self.text
@@ -135,19 +186,61 @@ impl Synced {
     }
 }
 
+/// Somebody saved a file, here or elsewhere, after the look at it.
+#[derive(Debug)]
+struct SavedMeanwhile;
+
+impl std::fmt::Display for SavedMeanwhile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("it is saved again and again")
+    }
+}
+
+impl std::error::Error for SavedMeanwhile {}
+
+/// Who changed a file of the document since it was last written here.
+enum Writers<'a> {
+    /// While the session runs: the document holds every change made here.
+    Known(&'a BTreeSet<ClientID>),
+    /// At its start: the lines everybody published for the file.
+    Published(&'a [Lineage]),
+}
+
+/// The versions the room's content of a file was made from.
+struct RoomLine {
+    line: Lineage,
+    /// Whether the writers said nothing of what they knew, as Renium before
+    /// 0.8.0 does of stores and deletions.
+    is_unsaid: bool,
+}
+
 pub(crate) struct Mirror {
     root: PathBuf,
     name: String,
     awareness: Arc<Mutex<Awareness>>,
     files: MapRef,
+    lines: MapRef,
+    bases: MapRef,
+    contents: MapRef,
+    versions: Versions,
     watched_files: BTreeSet<PathBuf>,
     watched_directories: BTreeSet<PathBuf>,
     watcher: FileWatcher,
     ledger: HashMap<String, Synced>,
     dirty: Arc<Mutex<BTreeMap<String, BTreeSet<ClientID>>>>,
+    seen: Arc<Mutex<Seen>>,
+    /// Changes of others that could not be written, and when to try again.
+    failed: BTreeMap<String, BTreeSet<ClientID>>,
+    try_again: Instant,
+    big_loss: Option<Instant>,
+    /// The files last deleted here.
+    deleted: VecDeque<(Instant, String)>,
     stats: Arc<MirrorStats>,
     _subscription: Subscription,
 }
+
+/// The contents each file had in the document since it was last written here.
+type Seen = HashMap<String, VecDeque<Content>>;
 
 fn is_ignored(path: &Path) -> bool {
     path.components().any(|component| {
@@ -158,7 +251,12 @@ fn is_ignored(path: &Path) -> bool {
     }) || path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".lock") || name.ends_with(".tmp"))
+        .is_some_and(|name| {
+            name.ends_with(".lock")
+                || name.ends_with(".tmp")
+                || name.starts_with("._")
+                || matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini")
+        })
 }
 
 pub(crate) fn key_for(root: &Path, path: &Path) -> Option<String> {
@@ -174,12 +272,23 @@ pub(crate) fn key_for(root: &Path, path: &Path) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
+/// Windows drops a dot or space at the end of a name, and would so write
+/// another file than the one named.
+fn is_named_otherwise_on_windows(part: &str) -> bool {
+    part.ends_with(['.', ' ']) || part.contains(['<', '>', '"', '|', '?', '*'])
+}
+
 // A key from another participant names a file inside the project, never a
 // parent directory, another drive or Renium's own metadata.
 fn path_for(root: &Path, key: &str) -> Option<PathBuf> {
     let mut path = root.to_path_buf();
     for part in key.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':', '\0']) {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains(['\\', ':', '\0'])
+            || cfg!(windows) && is_named_otherwise_on_windows(part)
+        {
             return None;
         }
         path.push(part);
@@ -187,15 +296,34 @@ fn path_for(root: &Path, key: &str) -> Option<PathBuf> {
     (!is_ignored(&path)).then_some(path)
 }
 
-fn refuse_key(key: &str) {
-    log_global(
-        1,
-        format_args!("[renium] collaboration refused a file outside the project: {key}"),
-    );
-}
-
 fn project_file_present(root: &Path) -> bool {
     root.join("renium.project.jsonc").is_file() || root.join("renium.project.json").is_file()
+}
+
+/// Whether the disk takes `Door` and `door` for one file.
+const FOLDS_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether a file is there under this very name.
+fn is_there(root: &Path, path: &Path) -> bool {
+    path.is_file() && !is_spelled_otherwise(root, path)
+}
+
+/// Makes room for a file where a folder that is left empty has its name in
+/// other capital letters.
+fn clear_other_spelling(root: &Path, path: &Path) -> Result<()> {
+    if !is_spelled_otherwise(root, path) {
+        return Ok(());
+    }
+    for folder in path.ancestors().skip(1).take_while(|at| *at != root) {
+        if std::fs::remove_dir(folder).is_err() {
+            break;
+        }
+    }
+    ensure!(
+        !is_spelled_otherwise(root, path),
+        "this computer has it, or a folder of it, under a name that differs only in capital letters. Rename one of the two"
+    );
+    Ok(())
 }
 
 impl Mirror {
@@ -205,14 +333,21 @@ impl Mirror {
         awareness: Arc<Mutex<Awareness>>,
         stats: Arc<MirrorStats>,
     ) -> Result<Mirror> {
-        let (watched_files, watched_directories) = watch_inputs(root)?;
+        let versions = Versions::open(root)?;
+        // The room may have the repaired project file.
+        let (watched_files, watched_directories) =
+            watch_inputs(root).unwrap_or_else(|_| (root_files(root), BTreeSet::new()));
         let mut watcher = FileWatcher::new(4096)?;
         watcher.set_inputs(&watched_files, &watched_directories)?;
         let dirty = Arc::new(Mutex::new(BTreeMap::<String, BTreeSet<ClientID>>::new()));
-        let (files, subscription) = {
+        let seen = Arc::new(Mutex::new(Seen::new()));
+        let (files, lines, bases, contents, subscription) = {
             let guard = awareness.lock_recover();
             let files = document::files_map(guard.doc());
-            let dirty = dirty.clone();
+            let lines = document::lines_map(guard.doc());
+            let bases = document::bases_map(guard.doc());
+            let contents = document::contents_map(guard.doc());
+            let (dirty, seen, shared) = (dirty.clone(), seen.clone(), files.clone());
             let subscription = files.observe_deep(move |txn, events| {
                 if txn.origin() == Some(&yrs::Origin::from(document::LOCAL_ORIGIN)) {
                     return;
@@ -237,7 +372,17 @@ impl Mirror {
                 if !keys.is_empty() {
                     let writers = txn.insert_set().client_ids().collect::<Vec<_>>();
                     let mut dirty = dirty.lock_recover();
+                    let mut seen = seen.lock_recover();
                     for key in keys {
+                        if let Some(content) = document::read_entry(txn, &shared, &key)
+                            && content.len() <= MOST_SEEN_BYTES
+                        {
+                            let contents = seen.entry(key.clone()).or_default();
+                            contents.push_back(content);
+                            if contents.len() > MOST_SEEN {
+                                contents.pop_front();
+                            }
+                        }
                         dirty
                             .entry(key)
                             .or_default()
@@ -245,21 +390,40 @@ impl Mirror {
                     }
                 }
             });
-            (files, subscription)
+            (files, lines, bases, contents, subscription)
         };
         Ok(Mirror {
             root: root.to_path_buf(),
             name: name.to_string(),
             awareness,
             files,
+            lines,
+            bases,
+            contents,
+            versions,
             watched_files,
             watched_directories,
             watcher,
             ledger: HashMap::new(),
             dirty,
+            seen,
+            failed: BTreeMap::new(),
+            try_again: Instant::now(),
+            big_loss: None,
+            deleted: VecDeque::new(),
             stats,
             _subscription: subscription,
         })
+    }
+
+    /// Whether this folder was in the room before, so that what differs here
+    /// is somebody's work and is merged.
+    pub(crate) fn was_in(&self, invite: &str) -> bool {
+        let known = self.versions.shared();
+        match document::room_name(&self.awareness) {
+            Some(room) => room == known.room,
+            None => !invite.is_empty() && known.invite == invite,
+        }
     }
 
     fn disk_snapshot(&self) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -285,52 +449,107 @@ impl Mirror {
         let Some(key) = key_for(&self.root, path) else {
             return Ok(());
         };
-        let bytes = read_settled(path)?;
-        snapshot.insert(key, bytes);
+        if let Some(bytes) = read_settled(path)? {
+            snapshot.insert(key, bytes);
+        }
         Ok(())
     }
 
-    pub(crate) fn seed_from_disk(&mut self) -> Result<usize> {
+    /// Fills an empty room with the files of this folder.
+    pub(crate) fn seed_from_disk(&mut self, invite: &str) -> Result<usize> {
+        self.refresh_inputs()?;
         let snapshot = self.disk_snapshot()?;
-        let mut written = 0;
-        {
-            let guard = self.awareness.lock_recover();
+        let known = self.versions.shared().clone();
+        let shared = Shared {
+            room: match known.room.is_empty() {
+                true => super::random_hex(12)?,
+                false => known.room.clone(),
+            },
+            invite: invite.to_string(),
+        };
+        match known.room.is_empty() {
+            true => self.versions.begin(shared.clone())?,
+            false => self.versions.rename(shared.clone())?,
+        }
+        let name = self.root.file_name().and_then(|value| value.to_str());
+        let project = name.unwrap_or("project").to_string();
+        let mut files = snapshot.iter().peekable();
+        let mut is_first = true;
+        while is_first || files.peek().is_some() {
+            let awareness = self.awareness.clone();
+            let guard = awareness.lock_recover();
             let doc = guard.doc();
             let meta = document::meta_map(doc);
             let mut txn = document::transact_local(doc);
-            for (key, bytes) in &snapshot {
-                let content = Content::from_bytes(Path::new(key), bytes.clone());
-                if document::write_entry(&mut txn, &self.files, key, &content) {
-                    written += 1;
-                }
-                self.ledger.insert(key.clone(), synced(&content));
+            if is_first {
+                is_first = false;
+                document::set_meta(&mut txn, &meta, "project", &project);
+                document::set_meta(&mut txn, &meta, "version", "1");
+                document::set_meta(&mut txn, &meta, document::ROOM, &shared.room);
             }
-            let name = self
-                .root
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("project");
-            document::set_meta(&mut txn, &meta, "project", name);
-            document::set_meta(&mut txn, &meta, "version", "1");
+            let mut size = 0;
+            while let Some((key, bytes)) =
+                files.next_if(|(_, bytes)| size == 0 || size + bytes.len() <= SHARED_AT_ONCE)
+            {
+                size += bytes.len() + 1;
+                let content = Content::from_bytes(Path::new(key), bytes.clone());
+                document::write_entry(&mut txn, &self.files, key, &content);
+                let hash = hash_of(Some(&content));
+                let mut line = self.versions.line(key).cloned().unwrap_or_default();
+                if line.tip().map(VersionId::hash) != Some(hash) {
+                    line.go_on(hash, false);
+                }
+                if line.len() > 1 {
+                    let client = doc.client_id();
+                    document::publish_line(&mut txn, &self.lines, client, key, &line);
+                }
+                self.versions.note(key, line, Some(&content))?;
+                self.agree(key, Some(&content), None);
+            }
+            if files.peek().is_none() {
+                document::set_meta(&mut txn, &meta, document::COMPLETE, "1");
+            }
         }
-        self.stats
-            .files
-            .store(snapshot.len() as u64, Ordering::Release);
-        Ok(written)
+        self.count_files();
+        Ok(snapshot.len())
     }
 
-    pub(crate) fn materialize(&mut self) -> Result<usize> {
-        let entries = {
+    /// Takes over the files of the room. Where the folder `belongs` to it,
+    /// what changed here meanwhile is merged and goes to the others;
+    /// `deletions` says whether that includes files deleted here.
+    pub(crate) fn materialize(
+        &mut self,
+        belongs: bool,
+        deletions: bool,
+        invite: &str,
+    ) -> Result<usize> {
+        let (entries, mut published) = {
             let guard = self.awareness.lock_recover();
             let txn = guard.doc().transact();
-            document::snapshot(&txn, &self.files)
+            (
+                document::snapshot(&txn, &self.files),
+                document::published_lines(&txn, &self.lines),
+            )
         };
-        let disk = self.disk_snapshot()?;
+        let mut disk = self.disk_snapshot()?;
+        let known = belongs.then(|| self.versions.keys().cloned().collect::<Vec<_>>());
+        for key in entries.keys().chain(known.iter().flatten()) {
+            if !disk.contains_key(key)
+                && let Some(path) = path_for(&self.root, key)
+                && is_there(&self.root, &path)
+                && let Some(bytes) = read_settled(&path)?
+            {
+                disk.insert(key.clone(), bytes);
+            }
+        }
         let shared = (entries.iter())
             .map(|(key, content)| (key, content.bytes()))
             .collect::<HashMap<_, _>>();
-        let keys = disk.keys().chain(entries.keys()).collect::<BTreeSet<_>>();
-        let paths = (keys.into_iter())
+        let keys = (disk.keys().cloned())
+            .chain(entries.keys().cloned())
+            .chain(known.into_iter().flatten())
+            .collect::<BTreeSet<_>>();
+        let paths = (keys.iter())
             .filter_map(|key| Some((path_for(&self.root, key)?, key)))
             .collect::<Vec<_>>();
         let _running = context::run_as(&context::running_command());
@@ -339,34 +558,94 @@ impl Mirror {
             let sides = [before.map(Vec::as_slice), after.map(|after| &**after)];
             (path.as_path(), sides)
         }))?;
-        let mut written = 0;
-        for (key, content) in &entries {
-            let hash = fnv1a(&content.bytes());
-            if disk
-                .get(key)
-                .is_some_and(|existing| fnv1a(existing) == hash)
-            {
-                self.ledger.insert(key.clone(), synced(content));
-                continue;
-            }
-            if self.write_file(key, content, Source::Remote)? {
-                written += 1;
-            }
+        let about = Shared {
+            room: document::room_name(&self.awareness).unwrap_or_default(),
+            invite: invite.to_string(),
+        };
+        match belongs {
+            true => self.versions.rename(about)?,
+            false => self.versions.begin(about)?,
         }
-        for key in disk.keys() {
-            if !entries.contains_key(key) {
-                if let Some(path) = path_for(&self.root, key) {
-                    let _ = std::fs::remove_file(&path);
-                }
-                self.ledger.remove(key);
-                written += 1;
-            }
-        }
-        self.stats
-            .files
-            .store(entries.len() as u64, Ordering::Release);
         self.dirty.lock_recover().clear();
+        self.seen.lock_recover().clear();
+        // On a disk that takes `Door` and `door` for one file, the old name
+        // goes before the new one comes.
+        let (gone, there) =
+            (keys.into_iter()).partition::<Vec<_>, _>(|key| !entries.contains_key(key));
+        let is_whole = deletions && project_file_present(&self.root);
+        let mut written = 0;
+        for key in gone.into_iter().chain(there) {
+            let lines = published.remove(&key).unwrap_or_default();
+            let writers = Writers::Published(&lines);
+            let saved =
+                (disk.remove(&key)).map(|bytes| Content::from_bytes(Path::new(&key), bytes));
+            let done = match belongs {
+                true => self.meet_again(&key, saved, &writers, is_whole),
+                false => self.take_over(&key, saved.as_ref(), entries.get(&key), &writers),
+            };
+            match done {
+                Ok(changed) => written += usize::from(changed),
+                Err(error) => self.failed_with(key, BTreeSet::new(), &error),
+            }
+        }
+        self.count_files();
         Ok(written)
+    }
+
+    /// A file of the room comes to a folder that was not in it.
+    fn take_over(
+        &mut self,
+        key: &str,
+        saved: Option<&Content>,
+        shared: Option<&Content>,
+        writers: &Writers<'_>,
+    ) -> Result<bool> {
+        let line = {
+            let guard = self.awareness.lock_recover();
+            let txn = document::transact_local(guard.doc());
+            self.room_line(&txn, key, shared, writers).line
+        };
+        if saved != shared {
+            self.agree(key, saved, None);
+            self.put(key, shared, Source::Remote)?;
+        } else {
+            self.agree(key, shared, None);
+        }
+        if shared.is_some() {
+            self.versions.note(key, line, shared)?;
+        }
+        Ok(saved != shared)
+    }
+
+    /// A file of a folder that was in the room before, whose content may have
+    /// changed on both sides since.
+    fn meet_again(
+        &mut self,
+        key: &str,
+        saved: Option<Content>,
+        writers: &Writers<'_>,
+        deletions: bool,
+    ) -> Result<bool> {
+        let known = self.versions.line(key).and_then(Lineage::tip);
+        let is_back = saved.is_none() && !deletions && known.is_some_and(|tip| !tip.is_gone());
+        let known = known.and_then(|tip| self.versions.content(key, tip));
+        self.agree(key, known.as_ref().and_then(Option::as_ref), None);
+        if is_back {
+            // The version from before is there again, then what others made.
+            let Some(before) = known.flatten() else {
+                self.ledger.remove(key);
+                return self.take_remote(key, writers);
+            };
+            self.agree(key, None, None);
+            self.put(key, Some(&before), Source::Remote)?;
+            self.take_remote(key, writers)?;
+            return Ok(true);
+        }
+        let hash = hash_of(saved.as_ref());
+        if hash == self.agreed(key) {
+            return self.take_remote(key, writers);
+        }
+        self.take_local(key, saved, writers)
     }
 
     /// Reads the shared inputs again; returns whether they changed.
@@ -382,21 +661,76 @@ impl Mirror {
         Ok(changed)
     }
 
-    fn write_file(&mut self, key: &str, content: &Content, source: Source) -> Result<bool> {
-        let Some(path) = path_for(&self.root, key) else {
-            refuse_key(key);
-            return Ok(false);
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// `refresh_inputs`; a project file that cannot be read, such as one with a
+    /// conflict in it, leaves the files shared that were shared before.
+    pub(crate) fn follow_inputs(&mut self) -> bool {
+        let refreshed = self.refresh_inputs();
+        let problem = refreshed.as_ref().err().map(|error| format!("{error:#}"));
+        self.stats.problem("renium.project.jsonc", problem);
+        refreshed.unwrap_or(false)
+    }
+
+    fn agreed(&self, key: &str) -> u64 {
+        self.ledger
+            .get(key)
+            .map_or(hash_of(None), |entry| entry.hash)
+    }
+
+    /// Notes what the file and the document both hold now.
+    fn agree(&mut self, key: &str, content: Option<&Content>, over: Option<Source>) {
+        let marked = matches!(content, Some(Content::Text(text))
+            if document::has_conflict_marks(text, REMOTE_LABEL));
+        {
+            let mut conflicts = self.stats.conflicts.lock_recover();
+            if marked {
+                conflicts.insert(key.to_string());
+            } else if !conflicts.is_empty() {
+                conflicts.remove(key);
+            }
         }
-        atomic_write_file(&path, &content.bytes())?;
-        let entry = match self.ledger.remove(key) {
-            Some(previous) => previous.replaced_by(content, source),
-            None => synced(content),
+        let before = self.ledger.remove(key);
+        let Some(content) = content else {
+            return;
+        };
+        let entry = match (before, over) {
+            (Some(before), Some(source)) => before.replaced_by(content, source),
+            _ => synced(content),
         };
         self.ledger.insert(key.to_string(), entry);
-        Ok(true)
+    }
+
+    /// Brings the file to `content`, or away.
+    fn put(&mut self, key: &str, content: Option<&Content>, source: Source) -> Result<()> {
+        let path = self.path_of(key)?;
+        if let Some(content) = content {
+            clear_other_spelling(&self.root, &path)?;
+            let expected = self.agreed(key);
+            atomic_write_file_if(&path, &content.bytes(), || {
+                let held = match path.is_file() {
+                    true => read_settled(&path)?,
+                    false => None,
+                };
+                match held.as_deref().map_or(hash_of(None), fnv1a) == expected {
+                    true => Ok(()),
+                    false => Err(SavedMeanwhile.into()),
+                }
+            })?;
+        } else if is_there(&self.root, &path) {
+            match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error)
+                        .with_context(|| format!("Could not delete {}", path.display()));
+                }
+                _ => {}
+            }
+        }
+        self.agree(key, content, Some(source));
+        Ok(())
+    }
+
+    fn path_of(&self, key: &str) -> Result<PathBuf> {
+        path_for(&self.root, key)
+            .context("a file of this name cannot stand in the project on this computer")
     }
 
     fn is_input(&self, path: &Path) -> bool {
@@ -407,116 +741,463 @@ impl Mirror {
                 .any(|directory| path.starts_with(directory))
     }
 
-    // Folds a saved file into the document as the change since the content
-    // last synchronized, so a remote edit that reached the document meanwhile
-    // survives in the merged result. Returns the merged content, whether the
-    // document changed and the shared text the save was folded into.
-    fn absorb_local(&mut self, key: &str, content: Content) -> (Content, bool, Option<String>) {
-        let guard = self.awareness.lock_recover();
-        let doc = guard.doc();
-        let bases = document::bases_map(doc);
-        let mut txn = document::transact_local(doc);
-        let (merged, shared) = match (content, document::read_entry(&txn, &self.files, key)) {
-            (Content::Text(local), Some(Content::Text(shared))) => {
-                let local = document::with_line_endings_of(local, &shared);
-                let merged = match self
-                    .ledger
-                    .get(key)
-                    .and_then(|entry| entry.base_for(&local))
-                {
-                    Some(base) if base != shared => {
-                        let labels = document::MergeLabels {
-                            local: &self.name,
-                            remote: REMOTE_LABEL,
-                        };
-                        document::merge_lines(&base, &local, &shared, &labels)
+    fn room_line(
+        &self,
+        txn: &TransactionMut<'_>,
+        key: &str,
+        content: Option<&Content>,
+        writers: &Writers<'_>,
+    ) -> RoomLine {
+        let own = txn.doc().client_id();
+        let hash = hash_of(content);
+        let mut lines = Vec::new();
+        // Renium before 0.8.0 says which text it changed, and nothing else.
+        let mut before = Lineage::default();
+        match writers {
+            Writers::Published(published) => lines.extend(published.iter().cloned()),
+            Writers::Known(writers) => {
+                for writer in writers.iter().filter(|writer| **writer != own) {
+                    if let Some(line) = document::published_line(txn, &self.lines, *writer, key) {
+                        lines.push(line);
+                    } else if let Some(base) =
+                        document::recorded_base(txn, &self.bases, *writer, key)
+                    {
+                        before = before.joined(&Lineage::of(VersionId::first(base)));
                     }
-                    _ => local,
-                };
-                document::record_base(
-                    &mut txn,
-                    &bases,
-                    doc.client_id(),
-                    key,
-                    fnv1a(shared.as_bytes()),
-                );
-                (Content::Text(merged), Some(shared))
+                }
             }
-            (content, _) => (content, None),
+        }
+        // Who has this very content knows what all others who have it know.
+        let here = lines
+            .iter()
+            .filter(|line| line.tip().is_some_and(|tip| tip.hash() == hash));
+        if let Some(line) = here.cloned().reduce(|one, other| one.joined(&other)) {
+            return RoomLine {
+                line,
+                is_unsaid: false,
+            };
+        }
+        let mut line = match content {
+            Some(Content::Text(_)) => before,
+            _ => Lineage::default(),
         };
-        let changed = document::write_entry(&mut txn, &self.files, key, &merged);
-        (merged, changed, shared)
+        let is_unsaid = lines.is_empty() && line.is_empty();
+        if content.is_some() {
+            line.go_on(hash, false);
+        }
+        RoomLine { line, is_unsaid }
     }
 
-    // A saved file whose content is not what was last synchronized becomes a
-    // local change first; without this a remote flush would overwrite it.
-    // Returns whether the file was rewritten with the merged content.
-    fn absorb_pending_save(&mut self, key: &str, path: &Path) -> Result<Option<bool>> {
-        if !path.is_file() {
-            return Ok(None);
+    /// What the versions both lines have come to.
+    fn common_content(
+        &mut self,
+        txn: &TransactionMut<'_>,
+        key: &str,
+        path: &Path,
+        mine: &Lineage,
+        theirs: &Lineage,
+    ) -> (Option<Option<Content>>, Base) {
+        let labels = MergeLabels {
+            local: "earlier",
+            remote: REMOTE_LABEL,
+            base: Base::Within,
+        };
+        for id in mine.common(theirs) {
+            if !self.versions.holds(key, id)
+                && let Some(content) = document::kept_content(txn, &self.contents, key, id.hash())
+            {
+                // Without it an older one serves.
+                let _ = self.versions.keep_other(key, id, &content);
+            }
         }
-        let bytes = read_settled(path)?;
-        if self
-            .ledger
-            .get(key)
-            .is_some_and(|entry| entry.hash == fnv1a(&bytes))
-        {
-            return Ok(None);
-        }
-        let (merged, changed, shared) =
-            self.absorb_local(key, Content::from_bytes(path, bytes.clone()));
-        if changed {
-            self.stats.local_changes.fetch_add(1, Ordering::AcqRel);
-        }
-        self.keep_merged(key, &merged, &bytes, shared).map(Some)
+        self.versions
+            .origin(key, [mine, theirs], &|base, one, other| {
+                merge(path, base, one, other, &labels).content
+            })
     }
 
-    // A remote save folded into the same shared text as the save pending here
-    // was made without knowledge of it; the room kept both sides' lines, and
-    // lines both changed are marked. Returns the marked content, written to
-    // the document, when this side is the one to mark them.
-    fn mark_concurrent(
+    fn keep_other(&mut self, key: &str, line: &Lineage, shared: Option<&Content>) -> Result<()> {
+        match (line.tip(), shared) {
+            (Some(tip), Some(shared)) => self.versions.keep_other(key, tip, shared),
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes what a file ends as to the document, for everybody.
+    fn publish(
+        &self,
+        txn: &mut TransactionMut<'_>,
+        key: &str,
+        before: Option<&Content>,
+        content: Option<&Content>,
+        line: &Lineage,
+    ) {
+        let client = txn.doc().client_id();
+        match content {
+            Some(content) => {
+                document::write_entry(txn, &self.files, key, content);
+            }
+            None => {
+                document::remove_entry(txn, &self.files, key);
+            }
+        }
+        document::publish_line(txn, &self.lines, client, key, line);
+        // Of two published at one moment only one is ever seen by the others,
+        // who may still have to merge from the other one.
+        let replaced = before.filter(|before| !line.has_made(hash_of(Some(before))));
+        for held in [replaced, content].into_iter().flatten() {
+            document::keep_content(txn, &self.contents, key, held);
+        }
+        if let Some(Content::Text(before)) = before {
+            document::record_base(txn, &self.bases, client, key, fnv1a(before.as_bytes()));
+        }
+    }
+
+    /// Whether `writers` still are all who changed the file in the document,
+    /// which stands locked. What somebody unknown wrote would be taken for a
+    /// change that knows of the work done here.
+    fn is_settled(&self, key: &str, writers: &Writers<'_>) -> Result<()> {
+        let is_known = matches!(writers, Writers::Known(_));
+        match is_known && self.dirty.lock_recover().contains_key(key) {
+            true => Err(SavedMeanwhile.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// A file saved, made or deleted here goes to the room, merged with what
+    /// reached that meanwhile. Returns whether the file was written again.
+    fn take_local(
         &mut self,
         key: &str,
-        shared: &Content,
-        writers: &BTreeSet<ClientID>,
-    ) -> Option<Content> {
-        let Content::Text(shared) = shared else {
-            return None;
-        };
-        let pending = self.ledger.get(key)?.pending.as_ref()?;
-        let guard = self.awareness.lock_recover();
-        let doc = guard.doc();
-        let bases = document::bases_map(doc);
-        let mut txn = document::transact_local(doc);
-        if !writers
-            .iter()
-            .any(|writer| document::recorded_base(&txn, &bases, *writer, key) == Some(pending.hash))
-        {
-            return None;
+        saved: Option<Content>,
+        writers: &Writers<'_>,
+    ) -> Result<bool> {
+        let awareness = self.awareness.clone();
+        let guard = awareness.lock_recover();
+        self.is_settled(key, writers)?;
+        let mut txn = document::transact_local(guard.doc());
+        let shared = document::read_entry(&txn, &self.files, key);
+        let mut line = self.versions.line(key).cloned().unwrap_or_default();
+        let mut mine = saved.clone();
+        if let (Some(Content::Text(text)), Some(Content::Text(shared))) = (&mut mine, &shared) {
+            *text = document::with_line_endings_of(std::mem::take(text), shared);
         }
-        let labels = document::MergeLabels {
-            local: &self.name,
-            remote: REMOTE_LABEL,
+        let room = self.room_line(&txn, key, shared.as_ref(), writers);
+        let is_behind = line
+            .tip()
+            .is_some_and(|tip| tip.hash() == hash_of(shared.as_ref()))
+            || shared.is_none()
+                && room.line.is_empty()
+                && line.tip().is_none_or(VersionId::is_gone);
+        let has_all = line.tip().is_none_or(|tip| room.line.knows(tip))
+            || room.is_unsaid && matches!(writers, Writers::Known(_));
+        let path = self.path_of(key)?;
+        let (base, kind) = match (&mine, self.ledger.get(key)) {
+            (Some(Content::Text(text)), Some(entry)) if has_all || is_behind => {
+                let base = entry.base_for(text);
+                (base.map(|text| Some(Content::Text(text))), Base::Common)
+            }
+            _ if is_behind => (Some(shared.clone()), Base::Common),
+            _ if has_all => {
+                let known = line.tip().and_then(|tip| self.versions.content(key, tip));
+                (known, Base::Common)
+            }
+            _ => self.common_content(&txn, key, &path, &line, &room.line),
         };
-        let marked = Content::Text(document::mark_merged_conflicts(
-            &pending.base,
-            &pending.local,
-            shared,
+        let labels = MergeLabels {
+            local: &self.name.clone(),
+            remote: REMOTE_LABEL,
+            base: kind,
+        };
+        let merged = merge(
+            &path,
+            base.as_ref(),
+            mine.as_ref(),
+            shared.as_ref(),
             &labels,
-        )?);
-        document::write_entry(&mut txn, &self.files, key, &marked);
-        document::record_base(
-            &mut txn,
-            &bases,
-            doc.client_id(),
-            key,
-            fnv1a(shared.as_bytes()),
         );
-        Some(marked)
+        if !is_behind {
+            self.keep_other(key, &room.line, shared.as_ref())?;
+            line = line.joined(&room.line);
+        }
+        let hash = hash_of(merged.content.as_ref());
+        if line.tip().map(VersionId::hash) != Some(hash) {
+            line.go_on(hash, true);
+        }
+        self.keep_overruled(key, &path, saved.as_ref(), &merged)?;
+        let is_rewritten = merged.content != saved;
+        if is_rewritten {
+            // A save whose merge cannot be written is still to be taken in.
+            let before = self.ledger.remove(key);
+            self.agree(key, saved.as_ref(), None);
+            let put = self.put(key, merged.content.as_ref(), Source::Merge);
+            if put.is_err() {
+                self.ledger.remove(key);
+                self.ledger
+                    .extend(before.map(|before| (key.to_string(), before)));
+            }
+            put?;
+        } else {
+            self.agree(key, merged.content.as_ref(), None);
+        }
+        if merged.content != shared || !room.line.knows(line.tip().unwrap_or(VersionId::first(0))) {
+            let content = merged.content.as_ref();
+            self.publish(&mut txn, key, shared.as_ref(), content, &line);
+            self.stats.local_changes.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(txn);
+        drop(guard);
+        if merged.content.is_none() && shared.is_some() {
+            while self
+                .deleted
+                .front()
+                .is_some_and(|(at, _)| at.elapsed() > BRING_BACK)
+            {
+                self.deleted.pop_front();
+            }
+            self.deleted.push_back((Instant::now(), key.to_string()));
+        }
+        self.versions.note(key, line, merged.content.as_ref())?;
+        Ok(is_rewritten)
     }
 
-    pub(crate) fn run(&mut self, stop: &AtomicBool) {
+    /// What somebody changed goes to the file, merged with changes made here
+    /// that it did not know of. Returns whether the file was written.
+    fn take_remote(&mut self, key: &str, writers: &Writers<'_>) -> Result<bool> {
+        let awareness = self.awareness.clone();
+        let guard = awareness.lock_recover();
+        self.is_settled(key, writers)?;
+        let mut txn = document::transact_local(guard.doc());
+        let shared = document::read_entry(&txn, &self.files, key);
+        let line = self.versions.line(key).cloned().unwrap_or_default();
+        let room = self.room_line(&txn, key, shared.as_ref(), writers);
+        let hash = hash_of(shared.as_ref());
+        let knows_mine = line.tip().is_none_or(|tip| room.line.knows(tip))
+            || room.is_unsaid && matches!(writers, Writers::Known(_));
+        if hash == self.agreed(key) || knows_mine || !line.has_own_beyond(&room.line) {
+            drop(txn);
+            drop(guard);
+            let is_new = hash != self.agreed(key);
+            if is_new {
+                self.keep_deleted(key, shared.as_ref())?;
+                self.put(key, shared.as_ref(), Source::Remote)?;
+            }
+            let line = match knows_mine || !is_new {
+                true => line.joined(&room.line),
+                false => room.line,
+            };
+            self.note(key, line, shared.as_ref())?;
+            return Ok(is_new);
+        }
+        let path = self.path_of(key)?;
+        // The file holds the newest version of this folder.
+        let mine = match is_there(&self.root, &path) {
+            true => read_settled(&path)?.map(|bytes| Content::from_bytes(&path, bytes)),
+            false => None,
+        };
+        let (base, kind) = self.common_content(&txn, key, &path, &line, &room.line);
+        let labels = MergeLabels {
+            local: &self.name.clone(),
+            remote: REMOTE_LABEL,
+            base: kind,
+        };
+        let merged = match room.line.tip() {
+            Some(tip) if line.knows(tip) => Merged {
+                content: mine.clone(),
+                overruled: Vec::new(),
+            },
+            _ => merge(
+                &path,
+                base.as_ref(),
+                mine.as_ref(),
+                shared.as_ref(),
+                &labels,
+            ),
+        };
+        self.keep_other(key, &room.line, shared.as_ref())?;
+        let mut line = line.joined(&room.line);
+        let hash = hash_of(merged.content.as_ref());
+        if line.tip().map(VersionId::hash) != Some(hash) {
+            line.go_on(hash, true);
+        }
+        self.keep_overruled(key, &path, mine.as_ref(), &merged)?;
+        let is_new = hash != self.agreed(key);
+        if is_new {
+            self.put(key, merged.content.as_ref(), Source::Merge)?;
+        }
+        if merged.content != shared {
+            let content = merged.content.as_ref();
+            self.publish(&mut txn, key, shared.as_ref(), content, &line);
+        }
+        drop(txn);
+        drop(guard);
+        self.versions.note(key, line, merged.content.as_ref())?;
+        Ok(is_new)
+    }
+
+    fn note(&mut self, key: &str, mut line: Lineage, content: Option<&Content>) -> Result<()> {
+        let hash = hash_of(content);
+        if line.tip().map_or(hash_of(None), VersionId::hash) != hash {
+            line.go_on(hash, false);
+        }
+        match line.is_empty() {
+            true => Ok(()),
+            false => self.versions.note(key, line, content),
+        }
+    }
+
+    /// A file others deleted can be brought back with `rbx rev`.
+    fn keep_deleted(&self, key: &str, shared: Option<&Content>) -> Result<()> {
+        if shared.is_some() {
+            return Ok(());
+        }
+        let path = self.path_of(key)?;
+        if is_there(&self.root, &path)
+            && let Some(bytes) = read_settled(&path)?
+        {
+            keep_files([(path.as_path(), [Some(bytes.as_slice()), None])])?;
+        }
+        Ok(())
+    }
+
+    /// Where a change made here gave way, the history keeps the file with it.
+    fn keep_overruled(
+        &self,
+        key: &str,
+        path: &Path,
+        mine: Option<&Content>,
+        merged: &Merged,
+    ) -> Result<()> {
+        if merged.overruled.is_empty() {
+            return Ok(());
+        }
+        let sides = [mine, merged.content.as_ref()].map(|side| side.map(Content::bytes));
+        keep_files([(path, sides.each_ref().map(Option::as_deref))])?;
+        self.stats.note_overruled(key, &merged.overruled);
+        Ok(())
+    }
+
+    /// Takes the file as it stands on the disk into the room if it changed.
+    /// Whoever edits a store or a script holds a lock from reading it to
+    /// writing it, so nothing is written here in between.
+    fn settle(&mut self, key: &str, writers: &mut BTreeSet<ClientID>) -> Result<bool> {
+        let path = self.path_of(key)?;
+        let _store = is_store_path(&path)
+            .then(|| acquire_settings_file_lock(&path))
+            .transpose()?;
+        let _script = is_source_path(&path)
+            .then(|| project_access::edit_scripts(&self.root))
+            .transpose()?;
+        writers.extend(self.dirty.lock_recover().remove(key).into_iter().flatten());
+        self.keep_seen(key)?;
+        let writers = Writers::Known(writers);
+        let saved = match is_there(&self.root, &path) {
+            true => read_settled(&path)?,
+            false => None,
+        };
+        let is_known = self.ledger.contains_key(key);
+        if saved.is_none() && is_known && still_gone(&self.root, vec![path.clone()]).is_empty() {
+            bail!("it is being replaced");
+        }
+        let hash = saved.as_deref().map_or(hash_of(None), fnv1a);
+        // A file that stands here and is not shared, such as an .env, stays
+        // as it is, unless the room has one of that name.
+        if hash != self.agreed(key) {
+            let saved = saved.map(|bytes| Content::from_bytes(&path, bytes));
+            return self.take_local(key, saved, &writers);
+        }
+        self.take_remote(key, &writers)
+    }
+
+    /// Somebody may have gone on from a version that others replaced before it
+    /// was written here, and a merge with theirs starts from it.
+    fn keep_seen(&mut self, key: &str) -> Result<()> {
+        let seen = self.seen.lock_recover().remove(key).unwrap_or_default();
+        let before = seen.len().saturating_sub(1);
+        for content in seen.iter().take(before) {
+            let id = VersionId::first(hash_of(Some(content)));
+            self.versions.keep_other(key, id, content)?;
+        }
+        Ok(())
+    }
+
+    fn failed_with(&mut self, key: String, writers: BTreeSet<ClientID>, error: &anyhow::Error) {
+        self.stats.problem(&key, Some(format!("{error:#}")));
+        self.failed.entry(key).or_default().extend(writers);
+        self.try_again = Instant::now() + TRY_AGAIN;
+    }
+
+    fn settle_all(&mut self, keys: BTreeMap<String, BTreeSet<ClientID>>) -> u64 {
+        let _running = context::run_as("collab");
+        let mut written = 0;
+        // Files that go come first (see `materialize`).
+        let (gone, there) = {
+            let guard = self.awareness.lock_recover();
+            let txn = guard.doc().transact();
+            (keys.into_iter()).partition::<Vec<_>, _>(|(key, _)| {
+                FOLDS_CASE && document::read_entry(&txn, &self.files, key).is_none()
+            })
+        };
+        for (key, mut writers) in gone.into_iter().chain(there) {
+            let mut settled = self.settle(&key, &mut writers);
+            for _ in 0..5 {
+                if !matches!(&settled, Err(error) if error.is::<SavedMeanwhile>()) {
+                    break;
+                }
+                settled = self.settle(&key, &mut writers);
+            }
+            match settled {
+                Ok(is_new) => {
+                    written += u64::from(is_new);
+                    self.stats.problem(&key, None);
+                }
+                Err(error) => self.failed_with(key, writers, &error),
+            }
+        }
+        written
+    }
+
+    fn count_files(&self) {
+        let files = self.ledger.len() as u64;
+        self.stats.files.store(files, Ordering::Release);
+    }
+
+    /// Whether the folder is as a project is. One that was deleted, moved or
+    /// emptied says nothing about what the others should have.
+    fn is_whole(&self) -> bool {
+        project_file_present(&self.root) || !self.ledger.keys().any(|key| changes_inputs(key))
+    }
+
+    /// A folder goes file by file, so some of them were deleted for everybody
+    /// before it was seen that all go.
+    fn bring_back(&mut self) {
+        let awareness = self.awareness.clone();
+        for (at, key) in std::mem::take(&mut self.deleted) {
+            let line = self.versions.line(&key).cloned().unwrap_or_default();
+            if at.elapsed() > BRING_BACK || !line.tip().is_some_and(VersionId::is_gone) {
+                continue;
+            }
+            let Some(content) = self.versions.latest_content(&key) else {
+                continue;
+            };
+            let guard = awareness.lock_recover();
+            let mut txn = document::transact_local(guard.doc());
+            if document::read_entry(&txn, &self.files, &key).is_some() {
+                continue;
+            }
+            let mut line = line;
+            line.go_on(hash_of(Some(&content)), true);
+            self.publish(&mut txn, &key, None, Some(&content), &line);
+            drop(txn);
+            drop(guard);
+            // The log went with the folder.
+            let _ = self.versions.note(&key, line, Some(&content));
+            self.failed.entry(key).or_default();
+        }
+    }
+
+    /// Keeps going until `stop`, then takes in what was saved last.
+    pub(crate) fn run(&mut self, stop: &AtomicBool) -> Result<()> {
         let mut pending = BTreeSet::<PathBuf>::new();
         let mut last_event = Instant::now();
         let mut rescan = false;
@@ -530,132 +1211,131 @@ impl Mirror {
                 }
                 Ok(Err(_)) => rescan = true,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("The folder could not be watched any more");
+                }
             }
             if self.watcher.take_overflowed() {
                 rescan = true;
             }
+            if !self.is_whole() {
+                self.bring_back();
+                self.stats.set_error(Some(format!(
+                    "The project is gone from {}, so nothing is shared at the moment and nothing is deleted for the others. Put it back, or leave with `rbx collab stop`",
+                    self.root.display()
+                )));
+                rescan = true;
+                continue;
+            }
             // Keep notifications queued while a project request publishes its
             // files. A stopped mirror must not wait behind that request.
-            let _project_access = match crate::system::project_access::try_acquire(&self.root) {
+            let _project_access = match project_access::try_acquire(&self.root) {
                 Ok(Some(held)) => held,
                 Ok(None) => continue,
                 Err(error) => {
-                    *self.stats.error.lock_recover() = Some(format!("{error:#}"));
+                    self.stats.set_error(Some(format!("{error:#}")));
                     continue;
                 }
             };
-            if let Err(error) = self.flush_remote() {
-                *self.stats.error.lock_recover() = Some(format!("{error:#}"));
-            }
+            let mut outcome = self.flush_remote();
             if rescan && last_event.elapsed() >= SETTLE {
-                rescan = false;
                 pending.clear();
-                if let Err(error) = self.rescan() {
-                    *self.stats.error.lock_recover() = Some(format!("{error:#}"));
-                }
+                let scanned = self.rescan();
+                rescan = !matches!(scanned, Ok(true));
+                outcome = outcome.and(scanned.map(|_| ()));
             } else if !pending.is_empty() && last_event.elapsed() >= SETTLE {
                 let paths = std::mem::take(&mut pending);
-                if let Err(error) = self.flush_local(paths) {
-                    *self.stats.error.lock_recover() = Some(format!("{error:#}"));
-                }
+                let flushed = self.flush_local(paths);
+                rescan |= !matches!(flushed, Ok(true));
+                outcome = outcome.and(flushed.map(|_| ()));
             }
+            self.stats
+                .set_error(outcome.err().map(|error| format!("{error:#}")));
         }
-    }
-
-    fn rescan(&mut self) -> Result<()> {
-        self.refresh_inputs()?;
-        let disk = self.disk_snapshot()?;
-        let mut changed = 0;
-        for (key, bytes) in &disk {
-            if self
-                .ledger
-                .get(key)
-                .is_some_and(|entry| entry.hash == fnv1a(bytes))
-            {
-                continue;
-            }
-            let content = Content::from_bytes(Path::new(key), bytes.clone());
-            let (merged, wrote, shared) = self.absorb_local(key, content);
-            if wrote {
-                changed += 1;
-            }
-            self.keep_merged(key, &merged, bytes, shared)?;
+        // Whoever stops the session has the project's lock and waits for this.
+        if self.is_whole() {
+            let _ = self.flush_remote();
+            let _ = self.rescan();
         }
-        {
-            let guard = self.awareness.lock_recover();
-            let doc = guard.doc();
-            let mut txn = document::transact_local(doc);
-            let existing = document::snapshot(&txn, &self.files);
-            let gone = (existing.keys())
-                .filter(|key| !disk.contains_key(*key) && self.ledger.contains_key(*key));
-            for key in still_gone(&self.root, gone.collect()) {
-                document::remove_entry(&mut txn, &self.files, key);
-                self.ledger.remove(key);
-                changed += 1;
-            }
-        }
-        self.stats.files.store(disk.len() as u64, Ordering::Release);
-        self.stats
-            .local_changes
-            .fetch_add(changed, Ordering::AcqRel);
         Ok(())
     }
 
-    // The merged content is what the document holds now; when it differs
-    // from the saved bytes the file receives it, and the watcher's later event
-    // for that write finds the ledger already matching. Returns whether the
-    // file was rewritten.
-    fn keep_merged(
-        &mut self,
-        key: &str,
-        merged: &Content,
-        saved: &[u8],
-        shared: Option<String>,
-    ) -> Result<bool> {
-        self.ledger.insert(
-            key.to_string(),
-            synced(&Content::from_bytes(Path::new(key), saved.to_vec())),
-        );
-        let rewritten = merged.bytes() != saved && self.write_file(key, merged, Source::Merge)?;
-        if let (Some(entry), Some(base), Content::Text(local)) =
-            (self.ledger.get_mut(key), shared, merged)
-        {
-            entry.pending = Some(Pending {
-                hash: fnv1a(base.as_bytes()),
-                base,
-                local: local.clone(),
-            });
-        }
-        Ok(rewritten)
+    /// Notes that every file of the project is in the room.
+    pub(crate) fn complete(&self) {
+        let guard = self.awareness.lock_recover();
+        let meta = document::meta_map(guard.doc());
+        let mut txn = document::transact_local(guard.doc());
+        document::set_meta(&mut txn, &meta, document::COMPLETE, "1");
     }
 
-    fn flush_local(&mut self, paths: BTreeSet<PathBuf>) -> Result<()> {
+    /// Compares every file; false where that has to be done again.
+    fn rescan(&mut self) -> Result<bool> {
+        self.follow_inputs();
+        let disk = self.disk_snapshot()?;
+        let mut changed = BTreeMap::new();
+        for (key, bytes) in &disk {
+            if self.agreed(key) != fnv1a(bytes) {
+                changed.insert(key.clone(), BTreeSet::new());
+            }
+        }
+        let gone = (self.ledger.keys())
+            .filter(|key| !disk.contains_key(*key))
+            .filter(|key| {
+                path_for(&self.root, key).is_none_or(|path| !is_there(&self.root, &path))
+            });
+        let gone = still_gone(&self.root, gone.cloned().collect());
+        let is_all = self.may_delete(gone.len());
+        if is_all {
+            changed.extend(gone.into_iter().map(|key| (key, BTreeSet::new())));
+        }
+        self.settle_all(changed);
+        self.count_files();
+        Ok(is_all)
+    }
+
+    /// Whether as many files as this may be deleted for everybody: most of a
+    /// project goes only when it stays gone, and not while its folder is just
+    /// being removed or replaced.
+    fn may_delete(&mut self, gone: usize) -> bool {
+        let before = self.deleted.iter().rev();
+        let before = before.take_while(|(at, _)| at.elapsed() < BIG_LOSS_WAIT);
+        let before = before.count();
+        let all = self.ledger.len() + before;
+        if gone + before <= 20 || (gone + before) * 2 < all {
+            self.big_loss = None;
+            return true;
+        }
+        let since = *self.big_loss.get_or_insert_with(Instant::now);
+        let may = since.elapsed() >= BIG_LOSS_WAIT && self.is_whole();
+        if may {
+            self.big_loss = None;
+        }
+        may
+    }
+
+    /// Takes in the files at `paths`; false where the whole folder has to be
+    /// compared.
+    fn flush_local(&mut self, paths: BTreeSet<PathBuf>) -> Result<bool> {
         // A saved file that changes which files the project shares (its link
         // manifest, the project file) is read first, so the batch is filtered
         // against the inputs it names and files it adds are published at once.
         if paths
             .iter()
             .any(|path| key_for(&self.root, path).is_some_and(|key| changes_inputs(&key)))
-            && self.refresh_inputs()?
+            && self.follow_inputs()
         {
             return self.rescan();
         }
-        let mut changed = 0u64;
-        let mut directories = Vec::new();
+        let mut changed = BTreeMap::new();
         let mut gone = Vec::new();
+        let mut is_folder = false;
         for path in paths {
             if is_ignored(&path) {
                 continue;
             }
             if path.is_dir() {
-                if self
-                    .watched_directories
-                    .iter()
-                    .any(|directory| directory.starts_with(&path) || path.starts_with(directory))
-                {
-                    directories.push(path);
-                }
+                is_folder |= (self.watched_directories.iter())
+                    .any(|directory| directory.starts_with(&path) || path.starts_with(directory));
                 continue;
             }
             let Some(key) = key_for(&self.root, &path) else {
@@ -663,114 +1343,45 @@ impl Mirror {
             };
             // Only files the project shares travel; a file saved elsewhere in
             // the folder, such as an .env, stays local.
-            if path.is_file() && self.is_input(&path) {
-                let bytes = read_settled(&path)?;
-                if self
-                    .ledger
-                    .get(&key)
-                    .is_some_and(|entry| entry.hash == fnv1a(&bytes))
-                {
-                    continue;
+            if is_there(&self.root, &path) {
+                if self.is_input(&path) || self.ledger.contains_key(&key) {
+                    changed.insert(key, BTreeSet::new());
                 }
-                let content = Content::from_bytes(&path, bytes.clone());
-                let (merged, wrote, shared) = self.absorb_local(&key, content);
-                if wrote {
-                    changed += 1;
-                }
-                self.keep_merged(&key, &merged, &bytes, shared)?;
-            } else if !path.is_file() && self.ledger.contains_key(&key) {
+            } else if self.ledger.contains_key(&key) {
                 gone.push(key);
             }
         }
-        for key in still_gone(&self.root, gone) {
-            self.ledger.remove(&key);
-            let guard = self.awareness.lock_recover();
-            let mut txn = document::transact_local(guard.doc());
-            if document::remove_entry(&mut txn, &self.files, &key) {
-                changed += 1;
-            }
+        if is_folder {
+            return self.rescan();
         }
-        if !directories.is_empty() {
-            self.rescan()?;
+        let gone = still_gone(&self.root, gone);
+        if !self.may_delete(gone.len()) {
+            return Ok(false);
         }
-        self.stats
-            .local_changes
-            .fetch_add(changed, Ordering::AcqRel);
-        if changed > 0 {
-            self.stats
-                .files
-                .store(self.ledger.len() as u64, Ordering::Release);
-        }
-        Ok(())
+        changed.extend(gone.into_iter().map(|key| (key, BTreeSet::new())));
+        self.settle_all(changed);
+        self.count_files();
+        Ok(true)
     }
 
     fn flush_remote(&mut self) -> Result<()> {
-        let keys = std::mem::take(&mut *self.dirty.lock_recover());
+        let mut keys = std::mem::take(&mut *self.dirty.lock_recover());
+        if !self.failed.is_empty() && self.try_again <= Instant::now() {
+            for (key, writers) in std::mem::take(&mut self.failed) {
+                keys.entry(key).or_default().extend(writers);
+            }
+        }
         if keys.is_empty() {
             return Ok(());
         }
-        let entries = {
-            let guard = self.awareness.lock_recover();
-            let txn = guard.doc().transact();
-            keys.into_iter()
-                .map(|(key, writers)| {
-                    let content = document::read_entry(&txn, &self.files, &key);
-                    (key, writers, content)
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut changed = 0u64;
-        let mut project_changed = false;
-        for (key, writers, content) in entries {
-            let Some(path) = path_for(&self.root, &key) else {
-                refuse_key(&key);
-                continue;
-            };
-            let _lock = is_store_path(&path)
-                .then(|| acquire_settings_file_lock(&path))
-                .transpose()?;
-            match content {
-                Some(content) => {
-                    if let Some(rewritten) = self.absorb_pending_save(&key, &path)? {
-                        changed += u64::from(rewritten);
-                    } else if let Some(marked) = self.mark_concurrent(&key, &content, &writers) {
-                        if self.write_file(&key, &marked, Source::Merge)? {
-                            changed += 1;
-                        }
-                        if let Some(entry) = self.ledger.get_mut(&key) {
-                            entry.pending = None;
-                        }
-                    } else if self
-                        .ledger
-                        .get(&key)
-                        .is_none_or(|entry| entry.hash != fnv1a(&content.bytes()))
-                        && self.write_file(&key, &content, Source::Remote)?
-                    {
-                        changed += 1;
-                    }
-                }
-                None => {
-                    if path.is_file() {
-                        std::fs::remove_file(&path)?;
-                        changed += 1;
-                    }
-                    self.ledger.remove(&key);
-                }
-            }
-            if changes_inputs(&key) {
-                project_changed = true;
-            }
-        }
-        if project_changed {
-            self.refresh_inputs()?;
-        }
+        let project_changed = keys.keys().any(|key| changes_inputs(key));
+        let written = self.settle_all(keys);
         self.stats
             .remote_changes
-            .fetch_add(changed, Ordering::AcqRel);
-        if changed > 0 {
-            self.stats
-                .files
-                .store(self.ledger.len() as u64, Ordering::Release);
+            .fetch_add(written, Ordering::AcqRel);
+        self.count_files();
+        if project_changed && self.follow_inputs() {
+            self.rescan()?;
         }
         Ok(())
     }
@@ -791,21 +1402,7 @@ fn watch_inputs(root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
                 .map(|path| absolute(path, root)),
         );
     }
-    for name in [
-        "renium.project.jsonc",
-        ".gitignore",
-        ".gitattributes",
-        "wally.toml",
-        "aftman.toml",
-        "rokit.toml",
-        "selene.toml",
-        ".luaurc",
-    ] {
-        let path = root.join(name);
-        if path.is_file() {
-            files.insert(path);
-        }
-    }
+    files.extend(root_files(root));
     for path in crate::project::package_links::project_link_inputs(root) {
         if path.is_dir() {
             directories.insert(path);
@@ -814,6 +1411,21 @@ fn watch_inputs(root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
         }
     }
     Ok((files, directories))
+}
+
+/// The files at the root of a project that are shared whatever it maps.
+fn root_files(root: &Path) -> BTreeSet<PathBuf> {
+    let names = [
+        "renium.project.jsonc",
+        ".gitignore",
+        ".gitattributes",
+        "wally.toml",
+        "aftman.toml",
+        "rokit.toml",
+        "selene.toml",
+        ".luaurc",
+    ];
+    names.iter().map(|name| root.join(name)).collect()
 }
 
 /// Saved files that change which files the mirror shares.
@@ -829,18 +1441,19 @@ fn absolute(path: PathBuf, root: &Path) -> PathBuf {
     }
 }
 
-fn read_settled(path: &Path) -> Result<Vec<u8>> {
+/// The bytes of a file, `None` where it is gone.
+fn read_settled(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut attempt = 0;
     loop {
         match std::fs::read(path) {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => return Ok(Some(bytes)),
             Err(error) if attempt < 5 && matches!(error.raw_os_error(), Some(32 | 33)) => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(20 * attempt));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if is_gone(path) {
-                    return Ok(Vec::new());
+                    return Ok(None);
                 }
             }
             Err(error) => {
@@ -877,6 +1490,7 @@ mod tests {
     use yrs::{ReadTxn, Update};
 
     const FILE: &str = "selene.toml";
+    const PROJECT: &str = r#"{"schemaVersion": 1}"#;
     const FIVE: &str = "line 1\nline 2\nline 3\nline 4\nline 5\n";
 
     struct Side {
@@ -921,6 +1535,13 @@ mod tests {
         fn flush_save(&mut self) {
             let path = self.root.join(FILE);
             self.mirror().flush_local(BTreeSet::from([path])).unwrap();
+        }
+
+        /// Whoever saves now read the file as it is now.
+        fn has_read(&mut self) {
+            if let Some(entry) = self.mirror().ledger.get_mut(FILE) {
+                entry.replaced.clear();
+            }
         }
 
         fn read(&self) -> String {
@@ -983,7 +1604,7 @@ mod tests {
         let worker_stop = Arc::clone(&stop);
         let mut mirror = guest.mirror.take().unwrap();
         let task = std::thread::spawn(move || {
-            mirror.run(&worker_stop);
+            mirror.run(&worker_stop).unwrap();
             mirror
         });
         std::thread::sleep(POLL * 3);
@@ -1003,9 +1624,9 @@ mod tests {
     }
 
     fn join(mut host: Side, mut guest: Side) -> (Side, Side) {
-        host.open("host").seed_from_disk().unwrap();
+        host.open("host").seed_from_disk("").unwrap();
         send(&host, &guest);
-        guest.open("guest").materialize().unwrap();
+        guest.open("guest").materialize(false, true, "").unwrap();
         (host, guest)
     }
 
@@ -1043,10 +1664,10 @@ mod tests {
             "broken": [],
         });
         std::fs::write(host.root.join("renium-link.json"), manifest.to_string()).unwrap();
-        host.open("host").seed_from_disk().unwrap();
+        host.open("host").seed_from_disk("").unwrap();
         let mut guest = Side::new("collab-link-guest", 2);
         send(&host, &guest);
-        guest.open("guest").materialize().unwrap();
+        guest.open("guest").materialize(false, true, "").unwrap();
         for file in [
             "renium-link.json",
             "links/shared.renium",
@@ -1091,7 +1712,7 @@ mod tests {
         for rescan in [false, true] {
             crate::system::files::away_for_a_moment(&host.root.join(FILE));
             match rescan {
-                true => host.mirror().rescan().unwrap(),
+                true => drop(host.mirror().rescan().unwrap()),
                 false => host.flush_save(),
             }
             exchange(&mut host, &mut guest);
@@ -1120,7 +1741,7 @@ mod tests {
         guest.save("line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5 guest\r\n");
         host.flush_save();
         guest.flush_save();
-        exchange(&mut host, &mut guest);
+        meet(&mut host, &mut guest);
         let merged = "line 1 host\nline 2\nline 3\nline 4\nline 5 guest\n";
         assert_eq!(guest.read(), merged);
         assert_eq!(host.read(), merged);
@@ -1139,5 +1760,373 @@ mod tests {
         let merged = "line 1\nline 2\n<<<<<<< host\nline 3 host\n=======\nline 3 guest\n>>>>>>> room\nline 4\nline 5\n";
         assert_eq!(host.read(), merged);
         assert_eq!(guest.read(), merged);
+    }
+
+    /// Lets both sides send, and once more for what a merge made.
+    fn meet(host: &mut Side, guest: &mut Side) {
+        for _ in 0..3 {
+            exchange(host, guest);
+        }
+    }
+
+    impl Side {
+        /// The background process ends and starts again: only the disk stays.
+        fn restart(&mut self, client: u64, room: &Side, name: &str) {
+            self.mirror = None;
+            self.awareness = Arc::new(Mutex::new(Awareness::new(document::new_doc_with_client(
+                client,
+            ))));
+            send(room, self);
+            let mirror = self.open(name);
+            assert!(mirror.was_in(""));
+            mirror.materialize(true, true, "").unwrap();
+        }
+    }
+
+    #[test]
+    fn several_saves_apart_from_each_other_keep_both_versions_marked_and_like_ones_once() {
+        let (mut host, mut guest) = joined_pair();
+        for turn in 0..3 {
+            host.save(&format!(
+                "line 1\nline 2 host {turn}\nline 3\nline 4\nline 5\n"
+            ));
+            host.flush_save();
+            guest.save(&format!(
+                "line 1\nline 2 guest {turn}\nline 3\nline 4 both\nline 5\n"
+            ));
+            guest.flush_save();
+        }
+        host.save("line 1\nline 2 host 2\nline 3\nline 4 both\nline 5\n");
+        host.flush_save();
+        meet(&mut host, &mut guest);
+        let merged = "line 1\n<<<<<<< host\nline 2 host 2\n=======\nline 2 guest 2\n>>>>>>> room\nline 3\nline 4 both\nline 5\n";
+        assert_eq!(host.read(), merged);
+        assert_eq!(guest.read(), merged);
+        let conflicts = |side: &mut Side| side.mirror().stats.conflicts.lock_recover().len();
+        assert_eq!([conflicts(&mut host), conflicts(&mut guest)], [1, 1]);
+        guest.has_read();
+        guest.save(FIVE);
+        guest.flush_save();
+        meet(&mut host, &mut guest);
+        assert_eq!(host.read(), FIVE);
+        assert_eq!([conflicts(&mut host), conflicts(&mut guest)], [0, 0]);
+    }
+
+    #[test]
+    fn work_from_before_a_restart_and_from_while_nothing_ran_meets_the_rooms() {
+        let (mut host, mut guest) = joined_pair();
+        guest.save("line 1\nline 2\nline 3 unsent\nline 4\nline 5\n");
+        guest.flush_save();
+        host.save("line 1 host\nline 2\nline 3\nline 4\nline 5\n");
+        host.flush_save();
+        guest.save("line 1\nline 2\nline 3 unsent\nline 4\nline 5 away\n");
+        guest.restart(3, &host, "guest");
+        let merged = "line 1 host\nline 2\nline 3 unsent\nline 4\nline 5 away\n";
+        assert_eq!(guest.read(), merged);
+        meet(&mut host, &mut guest);
+        assert_eq!(host.read(), merged);
+        // The room is made anew by a host that starts again.
+        let mut room = Side::new("collab-room", 9);
+        std::fs::remove_file(room.root.join(FILE)).unwrap();
+        guest.save("line 1 host\nline 2 guest\nline 3 unsent\nline 4\nline 5 away\n");
+        host.save("line 1 host\nline 2\nline 3 unsent\nline 4\nline 5 host\n");
+        host.mirror = None;
+        host.awareness = std::mem::replace(&mut room.awareness, host.awareness.clone());
+        host.open("host").seed_from_disk("").unwrap();
+        guest.restart(4, &host, "guest");
+        meet(&mut host, &mut guest);
+        let merged = "line 1 host\nline 2 guest\nline 3 unsent\nline 4\n<<<<<<< guest\nline 5 away\n=======\nline 5 host\n>>>>>>> room\n";
+        // Both ends stand there: the host changed what the guest had written.
+        assert!(!merged.is_empty());
+        assert_eq!(host.read(), guest.read());
+        assert!(host.read().contains("line 2 guest\n") && host.read().contains("line 5 host\n"));
+    }
+
+    #[test]
+    fn an_edit_outlives_a_deletion_that_did_not_know_of_it() {
+        for host_deletes in [true, false] {
+            let (mut host, mut guest) = joined_pair();
+            let (deletes, edits) = match host_deletes {
+                true => (&mut host, &mut guest),
+                false => (&mut guest, &mut host),
+            };
+            std::fs::remove_file(deletes.root.join(FILE)).unwrap();
+            deletes.flush_save();
+            edits.save("important\n");
+            edits.flush_save();
+            meet(&mut host, &mut guest);
+            assert_eq!([host.read(), guest.read()], ["important\n"; 2]);
+            std::fs::remove_file(host.root.join(FILE)).unwrap();
+            host.flush_save();
+            meet(&mut host, &mut guest);
+            assert!(
+                !guest.root.join(FILE).exists(),
+                "one that knew of it stands"
+            );
+        }
+    }
+
+    #[test]
+    fn two_new_files_of_one_name_keep_the_lines_of_both() {
+        let (mut host, mut guest) = joined_pair();
+        for (side, own) in [(&mut host, "host"), (&mut guest, "guest")] {
+            let path = side.root.join("wally.toml");
+            std::fs::write(&path, format!("[package]\nname = {own}\nend\n")).unwrap();
+            side.mirror().flush_local(BTreeSet::from([path])).unwrap();
+        }
+        meet(&mut host, &mut guest);
+        let text = |side: &Side| std::fs::read_to_string(side.root.join("wally.toml")).unwrap();
+        let kept = text(&host);
+        assert_eq!(kept, text(&guest));
+        assert!(
+            kept.contains("name = host\n") && kept.contains("name = guest\n"),
+            "{kept}"
+        );
+        assert_eq!(kept.matches("[package]\n").count(), 1);
+    }
+
+    #[test]
+    fn a_folder_that_is_removed_deletes_nothing_for_the_others() {
+        let mut host = Side::new("collab-whole-host", 1);
+        std::fs::write(host.root.join("renium.project.jsonc"), PROJECT).unwrap();
+        let mut guest = Side::new("collab-whole-guest", 2);
+        std::fs::remove_file(guest.root.join(FILE)).unwrap();
+        host.open("host").seed_from_disk("").unwrap();
+        send(&host, &guest);
+        guest.open("guest").materialize(false, true, "").unwrap();
+        let mut mirror = guest.mirror.take().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let task = std::thread::spawn(move || {
+            mirror.run(&stopped).unwrap();
+            mirror
+        });
+        // One file is deleted for everybody before the rest goes.
+        for name in [FILE, "renium.project.jsonc"] {
+            std::fs::remove_file(guest.root.join(name)).unwrap();
+            std::thread::sleep(POLL * 5);
+        }
+        stop.store(true, Ordering::Release);
+        let mirror = task.join().unwrap();
+        assert!(
+            mirror
+                .stats
+                .trouble()
+                .is_some_and(|error| error.contains("gone"))
+        );
+        drop(mirror);
+        send(&guest, &host);
+        host.mirror().flush_remote().unwrap();
+        assert_eq!(host.read(), FIVE);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_name_in_other_capital_letters_is_no_deletion() {
+        let mut host = Side::new("collab-case-host", 1);
+        std::fs::write(host.root.join("renium.project.jsonc"), PROJECT).unwrap();
+        for file in ["src/door.luau", "src/kit/a.luau"] {
+            let path = host.root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("return '{file}'\n")).unwrap();
+        }
+        let mut guest = Side::new("collab-case-guest", 2);
+        host.open("host").seed_from_disk("").unwrap();
+        send(&host, &guest);
+        guest.open("guest").materialize(false, true, "").unwrap();
+        guest.mirror().refresh_inputs().unwrap();
+        let src = host.root.join("src");
+        std::fs::rename(src.join("door.luau"), src.join("Door.luau")).unwrap();
+        std::fs::rename(src.join("kit"), src.join("Kit")).unwrap();
+        host.mirror().rescan().unwrap();
+        for _ in 0..3 {
+            exchange(&mut host, &mut guest);
+            for side in [&mut host, &mut guest] {
+                side.mirror().try_again = Instant::now();
+                side.mirror().rescan().unwrap();
+            }
+        }
+        for side in [&host, &guest] {
+            let names = |folder: &str| {
+                let entries = std::fs::read_dir(side.root.join(folder)).unwrap();
+                let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+                names.collect::<BTreeSet<_>>()
+            };
+            assert_eq!(
+                names("src"),
+                BTreeSet::from(["Door.luau", "Kit"].map(String::from))
+            );
+            assert_eq!(names("src/Kit"), BTreeSet::from(["a.luau".to_string()]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_that_cannot_be_written_waits_and_loses_no_save() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (mut host, mut guest) = joined_pair();
+        host.save("line 1 host\nline 2\nline 3\nline 4\nline 5\n");
+        host.flush_save();
+        guest.save("line 1\nline 2\nline 3\nline 4\nline 5 guest\n");
+        send(&host, &guest);
+        let root = guest.root.clone();
+        let allow = |mode| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o555);
+        // Root writes there all the same.
+        let is_held = std::fs::write(root.join("probe"), "").is_err();
+        guest.mirror().flush_remote().unwrap();
+        assert_eq!(guest.mirror().stats.trouble().is_some(), is_held);
+        allow(0o755);
+        guest.mirror().try_again = Instant::now();
+        guest.mirror().flush_remote().unwrap();
+        assert!(guest.mirror().stats.trouble().is_none());
+        meet(&mut host, &mut guest);
+        let merged = "line 1 host\nline 2\nline 3\nline 4\nline 5 guest\n";
+        assert_eq!([host.read(), guest.read()], [merged; 2]);
+    }
+
+    #[test]
+    fn whatever_the_order_nothing_is_lost_or_doubled() {
+        let first = std::env::var("RENIUM_SIM_SEED")
+            .ok()
+            .and_then(|seed| seed.parse().ok());
+        let count = std::env::var("RENIUM_SIM_SEEDS")
+            .ok()
+            .and_then(|count| count.parse().ok());
+        let first = first.unwrap_or(1u64);
+        let seeds = first..first + count.unwrap_or(6);
+        let mut found = String::new();
+        for (is_live, steps) in [(false, 60), (true, 60), (true, 400), (false, 400)] {
+            let failed = (seeds.clone())
+                .filter(|seed| simulate(*seed, steps, is_live).is_err())
+                .collect::<Vec<_>>();
+            if let Some(seed) = failed.first() {
+                let shortest = (1..=steps).find_map(|steps| simulate(*seed, steps, is_live).err());
+                let shortest = shortest.unwrap_or_default();
+                found.push_str(&format!(
+                    "live {is_live}, {steps} steps, seeds {failed:?}: {shortest}\n"
+                ));
+            }
+        }
+        assert!(found.is_empty(), "{found}");
+    }
+
+    /// Three people save, are cut off, start again and meet in any order. Each
+    /// adds lines and changes only lines of their own. While they stay connected
+    /// and each works in another part, no lines are marked either.
+    fn simulate(seed: u64, steps: usize, is_live: bool) -> Result<(), String> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut roll = move |sides: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % sides
+        };
+        let room = Side::new("collab-sim-room", 1000);
+        let mut sides = (0..3)
+            .map(|side| Side::new("collab-sim", side + 1))
+            .collect::<Vec<_>>();
+        let names = ["ann", "ben", "cy"];
+        sides[0].open(names[0]).seed_from_disk("").unwrap();
+        send(&sides[0], &room);
+        for side in 1..3 {
+            send(&room, &sides[side]);
+            sides[side]
+                .open(names[side])
+                .materialize(false, true, "")
+                .unwrap();
+        }
+        let mut last = BTreeMap::<(usize, usize), usize>::new();
+        let mut client = 10;
+        let mut story = String::new();
+        for step in 0..steps {
+            let at = roll(3);
+            let deed = roll(10);
+            match deed {
+                0..=3 => {
+                    let text = sides[at].read();
+                    let mut lines = text.lines().map(str::to_string).collect::<Vec<_>>();
+                    let own = last.keys().filter(|(by, _)| *by == at).map(|(_, n)| *n);
+                    let own = own.collect::<Vec<_>>();
+                    let changes = !own.is_empty() && roll(2) == 0;
+                    let number = if changes { own[roll(own.len())] } else { step };
+                    let line = format!("{at}/{number} v{step}");
+                    let start = format!("{at}/{number} ");
+                    let there = lines.iter().position(|line| line.starts_with(&start));
+                    match there {
+                        Some(there) => lines[there] = line,
+                        None if changes => continue,
+                        None if is_live => {
+                            let part = format!("line {}", at * 2 + 1);
+                            let end = lines.iter().position(|line| *line == part);
+                            lines.insert(end.unwrap_or(lines.len()), line);
+                        }
+                        None => lines.insert(roll(lines.len() + 1), line),
+                    }
+                    last.insert((at, number), step);
+                    sides[at].has_read();
+                    sides[at].save(&(lines.join("\n") + "\n"));
+                    if roll(3) > 0 {
+                        sides[at].flush_save();
+                    }
+                }
+                4 | 5 => {
+                    sides[at].flush_save();
+                    send(&sides[at], &room);
+                }
+                6 => send(&room, &sides[at]),
+                deed if deed < 9 || is_live => {
+                    send(&room, &sides[at]);
+                    sides[at].mirror().flush_remote().unwrap();
+                }
+                _ => {
+                    client += 1;
+                    sides[at].restart(client, &room, names[at]);
+                }
+            }
+            let now = sides[at].read().replace('\n', " | ");
+            story.push_str(&format!("{step}. {} {deed}: {now}\n", names[at]));
+        }
+        for _ in 0..6 {
+            for (side, name) in sides.iter_mut().zip(names) {
+                side.flush_save();
+                send(side, &room);
+                send(&room, side);
+                side.mirror().flush_remote().unwrap();
+                send(side, &room);
+                let now = side.read().replace('\n', " | ");
+                story.push_str(&format!("end. {name}: {now}\n"));
+            }
+        }
+        let texts = sides.iter().map(Side::read).collect::<Vec<_>>();
+        let text = &texts[0];
+        let fail = |what: String| {
+            Err(format!(
+                "seed {seed}, {steps} steps: {what} in\n{text}\n{story}"
+            ))
+        };
+        if texts.iter().any(|other| other != text) {
+            return fail(format!("{texts:#?}"));
+        }
+        let has_marks = text.contains("<<<<<<< ");
+        if has_marks && is_live {
+            return fail("a mark stands".to_string());
+        }
+        for ((by, number), step) in &last {
+            let line = format!("{by}/{number} v{step}");
+            let times = text.lines().filter(|other| **other == line).count();
+            if times == 0 || times > 1 && !has_marks {
+                return fail(format!("{line} stands {times} times"));
+            }
+            let start = format!("{by}/{number} ");
+            let versions = text.lines().filter(|other| other.starts_with(&start));
+            if versions.count() != times && !has_marks {
+                return fail(format!("an old {start} stands"));
+            }
+        }
+        Ok(())
     }
 }

@@ -70,8 +70,12 @@ rbx collab status
 rbx collab stop
 ```
 
-- Every participant's folder mirrors the project. Lines two people changed keep both versions between `<<<<<<<` and `>>>>>>>`.
-- `join` fills an empty folder and overwrites an existing one.
+- Every participant's folder mirrors the project. Changes to different lines, and to different instances or properties of one store, are merged. Lines two people changed keep both versions between `<<<<<<<` and `>>>>>>>`: keep one and save.
+- `collab status` says how things are: `ready` once the files are there, `conflicts` the files with such markers, `overruled` the values that gave way to another participant's, `error` what is wrong and what helps. `rbx rev` has your version of what gave way, and files others deleted.
+- `join` fills an empty folder and overwrites an existing one. A folder that was in the session before keeps its work: what changed in it since is merged, only deletions are not taken over.
+- A session outlives restarts, sleep and lost connections. It goes on once Renium's background process runs again on that computer (`rbx collab status` starts it), and what was changed meanwhile is merged.
+- Without `--relay` the room is on the host's computer, and after a restart there it has a new invite: `rbx collab invite` prints it, and the others run `rbx collab join NEW_INVITE` in their folder. `collab stop` on the host ends it for all.
+- A relay keeps the room and the invite. `rbx collab relay deploy` once puts one into the user's free Cloudflare account (needs Node.js and maybe a browser sign-in); `relay set URL` uses an existing one. Run `deploy` again after an update when `collab status` asks for it. A project above 32 MB needs a session without a relay.
 - Only the host runs Live Sync; the others see results through Team Create or the host.
-- Without `--relay` the room ends with the host. `rbx collab relay deploy` once puts a relay into the user's free Cloudflare account (needs Node.js and maybe a browser sign-in); `relay set URL` uses an existing one. A relay's copy wins over a local folder on join.
+- Nothing is deleted for the others when somebody's whole folder goes, but leave with `collab stop` first.
 - One session per folder: stop the first before you start another.
