@@ -231,6 +231,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         return automation::Failure::new("bridge_off", message, true, "studios");
     }
     if message.contains(crate::studio::diagnosis::NOT_CONNECTED)
+        || lower.contains("no studio runtime")
         || lower.contains("no connected")
         || lower.contains("no plugin bridge")
         || lower.contains("pinned studio runtime disconnected")
@@ -7000,6 +7001,18 @@ pub(crate) fn oversized_automation_request_response() -> automation::Response {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_command_without_a_studio_says_so() {
+        for message in [
+            "No Studio runtime is bound to this context",
+            "Live Sync has no Studio runtime",
+            crate::studio::diagnosis::NOT_CONNECTED,
+        ] {
+            let failure = classify_failure(&anyhow!(message)).0;
+            assert_eq!((failure.c.as_str(), failure.rt), ("no_studio", 0));
+        }
+    }
 
     #[test]
     fn a_play_that_is_not_ready_can_be_asked_again() {

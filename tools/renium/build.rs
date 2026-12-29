@@ -999,6 +999,12 @@ fn generate_config_settings(out_dir: &Path) {
         ),
         ("place".to_string(), "string".to_string(), None, vec![]),
         (
+            "trustedProjects".to_string(),
+            "array".to_string(),
+            Some("[]".to_string()),
+            vec![],
+        ),
+        (
             "yes".to_string(),
             "boolean".to_string(),
             Some("false".to_string()),

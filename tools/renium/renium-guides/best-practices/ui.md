@@ -14,7 +14,7 @@ Good: it looks like the game's other screens and works on the smallest phone.
    - One action and the best reward stand out. Price, owned, equipped and cannot afford look different at a glance.
 3. Prove it in one message on the smallest phone: `play -s --device "Samsung Galaxy A06"`, `inp -p 1 click HUD.Shop --shot`, `move` to the last item of the list (it scrolls there, buys nothing), `click Shop.Close click HUD.Shop`, and last `dev set "iPhone 14" "HD 1080" --shot`, a common phone and the screen most PC players have.
    - Judge the pictures before you stop that Play. A fix of the layout shows in it at once, in cloned cards and rows too: `ba - --push` or `bs` with all fixes, then `dev set "Samsung Galaxy A06" off --shot`. No new start.
-   - What a script sets (`CellSize`, the camera of a ViewportFrame): try two or three values there, `lc 'me.PlayerGui.Shop.Window.Cards.Dog.View.CurrentCamera.CFrame *= CFrame.new(0, 0, -2)' --shot`, and write the one that fits into the file.
+   - What a script sets (`CellSize`, the camera of a ViewportFrame): try two or three values there, `lc 'me.PlayerGui.Shop.Window.Cards.Dog.View.CurrentCamera.CFrame *= CFrame.new(0, 0, -2)'` and `sc -p 1` after each, and write the one that fits into the file.
    - A design: `sc -p 1 --like design/Shop.html` (or a picture) names every box and text that is off. Fix those and stop.
    - Other languages: `sg --untranslated --in StarterGui.Shop`, the translations as a CSV file (`mip LocalizationService -m Texts.csv --push`, data guide), then `dev set "Samsung Galaxy A06" --preview StarterGui.Shop --language de,ar`.
    - Gamepad: `inp -p 1 key DPadDown wait 200 key DPadDown`; `changed` has the way of the selection.

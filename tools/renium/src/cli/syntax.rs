@@ -18,7 +18,7 @@ use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
 use crate::system::files::canonical_path;
 use crate::system::listing::{Kind, is_folder};
-use crate::system::tools::child_command;
+use crate::system::tools::{ONLY_REPOSITORIES, child_command};
 
 #[derive(Args)]
 pub(crate) struct CheckArgs {
@@ -252,6 +252,7 @@ fn changed_luau_files(scope: &Path) -> Option<Vec<PathBuf>> {
         ".",
     ];
     let looked = child_command("git")
+        .args(ONLY_REPOSITORIES)
         .args(status)
         .current_dir(scope)
         .output();

@@ -1535,7 +1535,7 @@ pub(super) fn apply_project_links_inner(
         allow_missing_store: true,
         git_path: args.git_path.clone(),
         wally_path: args.wally_path.clone(),
-        cache_dir: resolve_link_cache_dir(&project_root, &manifest, args.cache_dir.as_deref()),
+        cache_dir: resolve_link_cache_dir(&project_root, &manifest, args.cache_dir.as_deref())?,
     };
     if let Some(id) = &args.link
         && !manifest.links.iter().any(|link| link.id == *id)
@@ -1917,7 +1917,7 @@ pub(crate) fn link_break(mut args: LinkBreakArgs) -> Result<()> {
     }
 
     let options = LinkResolveOptions {
-        cache_dir: resolve_link_cache_dir(&project_root, &manifest, args.cache_dir.as_deref()),
+        cache_dir: resolve_link_cache_dir(&project_root, &manifest, args.cache_dir.as_deref())?,
         ..LinkResolveOptions::default()
     };
     let resolved = resolve_link_targets(&project_root, &src_root, &manifest, &options);
@@ -2284,8 +2284,13 @@ fn project_link_status(
     manifest_path: &Path,
     manifest: &LinkManifest,
 ) -> Value {
+    let cache_dir = match resolve_link_cache_dir(project_root, manifest, args.cache_dir.as_deref())
+    {
+        Ok(dir) => dir,
+        Err(error) => return json!({"ok": false, "error": format!("{error:#}")}),
+    };
     let options = LinkResolveOptions {
-        cache_dir: resolve_link_cache_dir(project_root, manifest, args.cache_dir.as_deref()),
+        cache_dir,
         ..LinkResolveOptions::default()
     };
     let resolved = resolve_link_targets(project_root, src_root, manifest, &options);

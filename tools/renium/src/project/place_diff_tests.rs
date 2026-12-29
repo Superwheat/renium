@@ -942,6 +942,32 @@ ServerScriptService.Old7 (Script)
  end
 Everything else is the same"
     );
+    // A grove that goes up and fades is one line for each of the two.
+    let grove = |up: f32, seen: f32| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let trees = (1..=4).map(|number| {
+            let tree = part(&format!("Tree{number}"), number as f32 * 7.0 + up);
+            tree.with_property("Transparency", seen)
+        });
+        let service = InstanceBuilder::new("Workspace").with_children(trees);
+        dom.insert(dom.root_ref(), service);
+        dom
+    };
+    assert_eq!(
+        words(grove(0.0, 0.0), grove(2.0, 0.5), Some(50)),
+        format!(
+            "- Live.rbxl  + Mine.rbxl
+Workspace.Tree1, Workspace.Tree2, Workspace.Tree3, Workspace.Tree4 moved by 2,0,0
+4 under Workspace (Part): Transparency 0 (default) -> .5: Tree1, Tree2, Tree3, Tree4
+{same}"
+        )
+    );
+    let before = swept(|number| format!("print('a door, {number}')"));
+    let after = swept(|number| format!("print('a door here, {number}')"));
+    assert_eq!(
+        words(before, after, Some(50)),
+        format!("- Live.rbxl  + Mine.rbxl\ndoor -> door here: 7 times in 7 scripts\n{same}")
+    );
     let asked = |extra: &[&str]| {
         let mut args = self::args(extra);
         args.words = true;
@@ -1006,5 +1032,65 @@ Workspace.Logic (Script): was a ModuleScript
 Workspace.Lamp (Part): Reflectance 1 -> 1.0004
 {same}"
         )
+    );
+}
+
+#[test]
+fn renamed_moved_and_grouped_instances_are_told_as_what_they_were() {
+    let part = |name: &str, x: f32| {
+        let at = CFrame::new(Vector3::new(x, 2.0, 5.0), Matrix3::identity());
+        InstanceBuilder::new("Part")
+            .with_name(name)
+            .with_property("CFrame", at)
+            .with_property("Reflectance", 0.5f32)
+            .with_property("Anchored", true)
+    };
+    let named = |class: &str, name: &str| InstanceBuilder::new(class).with_name(name);
+    let text = |name: &str, text: &str| {
+        named("StringValue", name).with_property("Value", Variant::String(text.into()))
+    };
+    let place = |map: InstanceBuilder| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = InstanceBuilder::new("Workspace").with_child(map);
+        dom.insert(dom.root_ref(), workspace);
+        dom
+    };
+    let house = |name: &str, seen: f32| {
+        let door = part("Door", 1.0).with_property("Transparency", seen);
+        let house = named("Model", name).with_child(door);
+        house.with_children([part("Wall", 2.0), part("Roof", 3.0)])
+    };
+    let before = named("Folder", "Map").with_children([
+        house("House", 0.5),
+        part("Lamp", 40.0),
+        part("Bench", 50.0),
+        text("Old", "a"),
+    ]);
+    let grouped = named("Model", "Park").with_children([part("Lamp", 40.0), part("Bench", 50.0)]);
+    let after = named("Folder", "Map").with_children([
+        house("Castle", 0.25).with_child(part("Flag", 9.0)),
+        grouped,
+        text("New", "b"),
+    ]);
+    let mut args = args(&["--against", "Mine.rbxl"]);
+    args.words = true;
+    let services = BTreeSet::from(["Workspace".to_string()]);
+    let result = compare(place(before), place(after), &services, &args).unwrap();
+    let sides = crate::project::place_diff_words::Sides {
+        before: "A",
+        after: "B",
+    };
+    assert_eq!(
+        crate::project::place_diff_words::text(&result, &sides, Some(50)),
+        "- A  + B
+only in A: Workspace.Map.Old (StringValue)
+Workspace.Map.Castle (Model): was Workspace.Map.House
+Workspace.Map.Park.Lamp (Part): was Workspace.Map.Lamp
+Workspace.Map.Park.Bench (Part): was Workspace.Map.Bench
+only in B: Workspace.Map.Castle.Flag (Part)
+only in B: Workspace.Map.Park (Model)
+only in B: Workspace.Map.New (StringValue)
+Workspace.Map.Castle.Door (Part): Transparency .5 -> .25
+Everything else is the same"
     );
 }
