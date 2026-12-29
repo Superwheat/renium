@@ -308,6 +308,15 @@ fn is_there(root: &Path, path: &Path) -> bool {
     path.is_file() && !is_spelled_otherwise(root, path)
 }
 
+/// Those of `gone` that are not back a moment later. A file of a folder that
+/// only has other capital letters now would be found there again.
+fn gone_for_good<P: AsRef<Path>>(root: &Path, gone: Vec<P>) -> Vec<P> {
+    let (mut renamed, gone) = (gone.into_iter())
+        .partition::<Vec<_>, _>(|path| is_spelled_otherwise(root, &root.join(path)));
+    renamed.extend(still_gone(root, gone));
+    renamed
+}
+
 /// Makes room for a file where a folder that is left empty has its name in
 /// other capital letters.
 fn clear_other_spelling(root: &Path, path: &Path) -> Result<()> {
@@ -1091,7 +1100,7 @@ impl Mirror {
             false => None,
         };
         let is_known = self.ledger.contains_key(key);
-        if saved.is_none() && is_known && still_gone(&self.root, vec![path.clone()]).is_empty() {
+        if saved.is_none() && is_known && gone_for_good(&self.root, vec![path.clone()]).is_empty() {
             bail!("it is being replaced");
         }
         let hash = saved.as_deref().map_or(hash_of(None), fnv1a);
@@ -1278,7 +1287,7 @@ impl Mirror {
             .filter(|key| {
                 path_for(&self.root, key).is_none_or(|path| !is_there(&self.root, &path))
             });
-        let gone = still_gone(&self.root, gone.cloned().collect());
+        let gone = gone_for_good(&self.root, gone.cloned().collect());
         let is_all = self.may_delete(gone.len());
         if is_all {
             changed.extend(gone.into_iter().map(|key| (key, BTreeSet::new())));
@@ -1349,7 +1358,7 @@ impl Mirror {
         if is_folder {
             return self.rescan();
         }
-        let gone = still_gone(&self.root, gone);
+        let gone = gone_for_good(&self.root, gone);
         if !self.may_delete(gone.len()) {
             return Ok(false);
         }
