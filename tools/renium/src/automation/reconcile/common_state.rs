@@ -2492,12 +2492,21 @@ impl Store {
     }
 
     fn without(self: Arc<Self>, ids: &AHashSet<String>) -> Result<Arc<Self>> {
+        self.less(ids, true)
+    }
+
+    /// Without `ids`, but with what stands below them.
+    fn taken_out(self: Arc<Self>, ids: &AHashSet<String>) -> Result<Arc<Self>> {
+        self.less(ids, false)
+    }
+
+    fn less(self: Arc<Self>, ids: &AHashSet<String>, with_all_below: bool) -> Result<Arc<Self>> {
         let rows = self.rows()?.at_ids(ids);
         if rows.is_empty() {
             return Ok(self);
         }
         self.changed(&[], |store| {
-            remove_instances_at_indices(store.document_mut(), &rows, true).map(drop)
+            remove_instances_at_indices(store.document_mut(), &rows, with_all_below).map(drop)
         })
     }
 }
@@ -2856,7 +2865,7 @@ fn as_studio_moved(
             }
             let (after, went) = with_moved(base, (before, left), after, (&here, taken_in))?;
             let store = &mut stores[to].1;
-            let files = store.before.take().map(|files| files.without(&went));
+            let files = store.before.take().map(|files| files.taken_out(&went));
             store.before = files.transpose()?;
             store.after = Some(after);
             store.moves_scripts = true;
@@ -2902,7 +2911,8 @@ fn with_moved(
     let (mut held, files, taken) = (held?, files?, taken?);
     let store = after.changed(&now.at_ids(&went), |store| {
         let rows = store.at_ids(here.union(&went));
-        remove_instances_at_indices(store.document_mut(), &rows, true)?;
+        // What the files alone put below them is not theirs to take along.
+        remove_instances_at_indices(store.document_mut(), &rows, false)?;
         *store = Rows::of(std::mem::take(&mut store.document));
         for id in goes {
             let mut both = held.remove(id).context("A moved instance is lost")?;
