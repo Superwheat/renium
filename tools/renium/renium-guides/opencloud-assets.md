@@ -17,7 +17,7 @@ rbx ai ASSET_ID OTHER_ID --parent ServerStorage.Props --name Crate --name Barrel
 - What `ai` inserts is in the project files too (`filesPulled`), so `bs`, `in` and `rm` work on it at once. Remove what you inserted only to look at.
 - In a property, a decal's ID becomes the ID of its image. The ID of a shirt or pants becomes its image only while the place is open in Studio.
 
-## Generate a model
+## Generate a model with AI
 
 ```powershell
 rbx gm "small wooden crate" --parent Workspace --name Crate --size 4,4,4 --wait-job

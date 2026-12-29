@@ -452,6 +452,10 @@ fn assert_place_query_text(fx: &Fixture, file: &str) {
             "Material: 2 different\n2 Plastic\n1 Wood\nParent.ClassName: 1 different\n3 Folder",
         ),
         (&["is:deprecated"], "no matches"),
+        (
+            &["is:Folder", "-c", "Workspace"],
+            "no matches; `-c Workspace` asks for the service itself; `Workspace --where QUERY` searches below it",
+        ),
         (&["Color=#ff8000 Material=Wood"], door),
         (&["-c", "BasePart", "@Owner"], door),
         (&["@Owner=Ada"], door),
