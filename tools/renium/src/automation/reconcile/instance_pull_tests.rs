@@ -654,7 +654,7 @@ fn a_removal_beside_siblings_of_other_names_in_another_order_is_left_alone() {
         let mut studio = ProjectSnapshot {
             entries: [(store, file(&studio))].into(),
         };
-        let left = LeftAlone::default().since(&moved, &mut studio, |_| false);
+        let left = LeftAlone::default().since(&moved, &mut studio, |_| false, |_, _| true);
         left.unwrap().is_some()
     };
     assert!(is_left(false) && !is_left(true));

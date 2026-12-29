@@ -2187,7 +2187,8 @@ fn store_after(
 }
 
 /// `studio_store_after`, or `None` where an edit concerns what Studio holds
-/// another way, or takes a place or what is above an instance of Studio's own.
+/// another way, takes a place or what is above an instance of Studio's own, or
+/// has two instances hold each other.
 pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<Option<Vec<u8>>> {
     let sides = store_sides([was, now]);
     let [was, now] = &sides;
@@ -2223,7 +2224,17 @@ pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<O
         let mut above = std::iter::successors(parent, |id| has.parent(id));
         !taken.contains(&(parent, name)) && !above.any(|id| gone.contains(id))
     };
+    let parent_after = |id: &String| match then.place(id) == is.place(id) {
+        true => has.parent(id),
+        false => is.parent(id),
+    };
+    // What the files moved below one that Studio moved below it has no place.
+    let has_place = |id: &String| {
+        let mut above = AHashSet::new();
+        std::iter::successors(Some(id), |id| parent_after(id)).all(|id| above.insert(id))
+    };
     let is_apart = ids.iter().all(alike)
+        && ids.iter().all(has_place)
         && (taken.iter().filter_map(|(parent, _)| *parent)).all(is_there)
         && gone_between(has, then).iter().all(is_clear);
     if !is_apart {
