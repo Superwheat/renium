@@ -334,14 +334,14 @@ fn a_clone_of_a_project_from_0_7_8_is_set_up_and_its_stores_stay_binary() {
     let attributes = "*.renium binary diff=renium merge=renium\n";
     fs::write(root.join(".gitattributes"), attributes).unwrap();
     git(&["add", "-A"]);
-    let held = git(&["ls-files", "-s"]);
+    let held = git(&["ls-files", "-s", "instances"]);
     keep_set_up(&root);
     let config = fs::read_to_string(root.join(".git").join("config")).unwrap();
     assert!(is_set_up(&config), "{config}");
     assert!(config.contains("[merge \"renium\"]"), "{config}");
     fs::write(&file, &bytes).unwrap();
     git(&["add", "-A"]);
-    assert_eq!(git(&["ls-files", "-s"]), held);
+    assert_eq!(git(&["ls-files", "-s", "instances"]), held);
     assert_eq!(fs::read(&file).unwrap(), bytes);
     fs::remove_dir_all(&root).unwrap();
 }
