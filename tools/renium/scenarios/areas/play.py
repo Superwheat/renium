@@ -381,10 +381,6 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
 def a_trial_runs_in_one_test_alone(ctx: Context):
     """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one test, whose
     files and Edit window keep theirs; --random gives two starts the same numbers; play -r runs the project's."""
-    if HEADLESS:
-        refused = ctx.rbx("play", "-s", "--random", "7", ok=False, timeout=60)
-        ctx.expect_in("needs a Studio with a window", refused.error, "headless")
-        return
     ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
     ctx.rbx("ps", MAIN, "--yes", timeout=120)
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)

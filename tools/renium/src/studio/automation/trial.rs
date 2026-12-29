@@ -17,7 +17,9 @@ use crate::automation::tools::{has_script_extension, relative, script_by_name, s
 use crate::editor::paths::infer_source_script;
 use crate::project::config::{self, LoadedProject};
 use crate::project::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
-use crate::studio::native::test_copy::Swap;
+use crate::studio::headless;
+use crate::studio::native::serializer;
+use crate::studio::native::test_copy::{self, Swap};
 use crate::system::files::atomic_write_file;
 
 /// How many scripts an answer names.
@@ -283,6 +285,31 @@ struct Change {
 }
 
 impl Trial {
+    /// Has the next test that the Studio `pid` starts run these scripts.
+    pub(super) fn begin(&self, pid: u32) -> Result<()> {
+        let Some(engine) = headless::of(pid) else {
+            return serializer::try_scripts(pid, &self.swaps);
+        };
+        let told = engine.expect_copy(&test_copy::try_in_engine(pid, &self.swaps)?);
+        if told.is_err() {
+            let _ = test_copy::scripts_tried(pid);
+        }
+        told
+    }
+
+    /// Tells whether the test that has begun runs them.
+    pub(super) fn end(pid: u32) -> Result<()> {
+        let Some(engine) = headless::of(pid) else {
+            return serializer::scripts_tried(pid);
+        };
+        let tried = test_copy::scripts_tried(pid);
+        if tried.is_err() {
+            // It would wait for them in the next test that has a server too.
+            engine.expect_test(false);
+        }
+        tried
+    }
+
     /// What a start with these `--with` and `--random` runs, None with neither.
     pub(super) fn of(
         with: &[String],
