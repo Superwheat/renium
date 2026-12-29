@@ -1479,6 +1479,25 @@ pub(crate) fn waits_alone(
     is_all_that_waits(context, &PairIdentity::from_context(context, bridge)?, lost)
 }
 
+/// The digests of the files that a Studio opened its place without, as the
+/// sync before had them.
+pub(super) fn lost_digests(root: &Path) -> PathMap<String> {
+    let notes = fs::read_dir(root.join(".renium").join(RECORD_DIR));
+    let notes = notes
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|note| note.path());
+    let mut lost = PathMap::new();
+    for note in notes.filter(|note| note.extension().is_some_and(|kind| kind == "open")) {
+        let open = fs::read(note).ok();
+        let open = open.and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
+        let files = open.into_iter().flat_map(|open| open.lost);
+        lost.extend(files.filter_map(|(path, digest)| Some((path, digest?))));
+    }
+    lost
+}
+
 fn is_all_that_waits(
     context: &BoundContext,
     identity: &PairIdentity,
