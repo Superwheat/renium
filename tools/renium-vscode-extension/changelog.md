@@ -14,7 +14,7 @@
 - **Updating on Windows while a program of an earlier version still runs.** An agent's Renium that has been open since before the last update no longer makes the next one fail, and what it held on to is removed once it has ended.
 - **An update that is cut off.** When the computer goes off or the process is ended while the new version goes in, a whole program is there afterwards, the old or the new one, and `rbx upd apply` finishes the rest.
 - **Updating on Windows while a terminal stands in Renium's folder or one of its guides is open.** Neither makes the update fail any more.
-- **Pictures and films on Linux outlive an update.** `rbx upd apply` replaced the whole folder `~/.local/share/renium`, captures without a path of their own included.
+- **Pictures and films on Linux outlive an update.** `rbx upd apply` and the installer replaced the whole folder `~/.local/share/renium`, and with it every capture that was given no path of its own.
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 
 ## 0.7.9 - 2026-12-29

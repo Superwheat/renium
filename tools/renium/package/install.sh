@@ -1034,8 +1034,9 @@ fi
 if [ -n "$plugin_source" ]; then
   cp "$plugin_source" "$staged_install/Renium.rbxm"
 fi
-# Renium 0.7.6 kept these here on Linux; the program moves them out.
-for user_file in private collab.json; do
+# On Linux captures lie here, and Renium 0.7.6 kept the other two here, which the
+# program moves out.
+for user_file in private collab.json captures; do
   if [ -e "$install_root/$user_file" ]; then
     cp -Rp "$install_root/$user_file" "$staged_install/$user_file"
   fi
