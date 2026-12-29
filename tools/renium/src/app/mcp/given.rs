@@ -425,9 +425,9 @@ mod tests {
     use super::*;
     use crate::cli::queue::{asks_for_help, read};
 
-    /// The commands a guide shows, in its code blocks and between backticks,
-    /// each with the number of its line.
-    fn examples(guide: &str) -> Vec<(usize, String)> {
+    /// The commands a guide shows, each with the number of its line and
+    /// whether it is one of a code block, not one that a sentence names.
+    fn examples(guide: &str) -> Vec<(usize, String, bool)> {
         let mut found = Vec::new();
         let mut in_block = false;
         for (at, line) in guide.lines().enumerate() {
@@ -435,32 +435,51 @@ mod tests {
                 in_block = !in_block;
             } else if in_block {
                 let line = line.trim();
-                found.extend(line.starts_with("rbx ").then(|| (at + 1, line.to_string())));
+                let command = line.starts_with("rbx ").then(|| line.to_string());
+                found.extend(command.map(|command| (at + 1, command, true)));
             } else {
                 let quoted = line.split('`').skip(1).step_by(2);
                 let commands = quoted.filter(|text| text.starts_with("rbx "));
-                found.extend(commands.map(|text| (at + 1, text.to_string())));
+                found.extend(commands.map(|text| (at + 1, text.to_string(), false)));
             }
         }
         found
+    }
+
+    /// Why Renium does not take a command, with a value for each `PLACE_ID`.
+    fn refusal(args: &[String]) -> Option<String> {
+        let refused = |args: &[String]| read(args).err().filter(|error| !asks_for_help(error));
+        let error = refused(args)?;
+        let is_name = |word: &str| word.bytes().all(|byte| matches!(byte, b'A'..=b'Z' | b'_'));
+        let filled = args.iter().map(|word| match word.as_str() {
+            "METHOD" => "get".to_string(),
+            "CATEGORY" => "games".to_string(),
+            name if is_name(name) => "1".to_string(),
+            word => word.to_string(),
+        });
+        refused(&filled.collect::<Vec<_>>())?;
+        Some(format!("{error:#}"))
     }
 
     #[test]
     fn every_command_in_the_guides_is_one_renium_takes() {
         let mut refused = Vec::new();
         for (guide, text) in crate::project::workflows::guide_texts() {
-            for (line, command) in examples(text) {
+            for (line, command, in_block) in examples(text) {
                 let whole = match command.contains("<<'EOF'") {
                     true => format!("{command}\nx\nEOF"),
                     false => command.clone(),
                 };
                 let wrong = match lines(&whole) {
                     Err(wrong) => Some(wrong),
-                    Ok(commands) => commands.iter().find_map(|(args, _)| {
-                        let error = read(args).err()?;
-                        (!asks_for_help(&error)).then(|| format!("{error:#}"))
-                    }),
+                    Ok(commands) => commands.iter().find_map(|(args, _)| refusal(args)),
                 };
+                // A sentence may name a command or an option alone.
+                let is_part = |wrong: &String| {
+                    let of_command = wrong.starts_with("Add ") || wrong.contains("also needs one");
+                    !in_block && (of_command || wrong.ends_with("needs a value"))
+                };
+                let wrong = wrong.filter(|wrong| !is_part(wrong));
                 refused.extend(wrong.map(|wrong| format!("{guide}:{line} `{command}`: {wrong}")));
             }
         }

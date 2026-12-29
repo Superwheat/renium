@@ -3791,7 +3791,7 @@ Window.Buy TextButton Text=\"Buy now\" @Info=\"a b=c\""
         let screens = shown(&store("StarterGui"));
         assert!(
             screens.ends_with(
-                "StarterGui.Score ScreenGui ResetOnSpawn=false\nScore.Coins TextLabel Text=0"
+                "StarterGui.Score ScreenGui ResetOnSpawn=false\nScore.Coins TextLabel Text=\"0\""
             ),
             "{screens}"
         );
