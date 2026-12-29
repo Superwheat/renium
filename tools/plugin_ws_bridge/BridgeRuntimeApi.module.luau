@@ -212,26 +212,24 @@ local function setRunnerSource(runner, code)
 end
 
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
--- What Renium's own changes stays out of it, as its pushes do. Studio drops a
--- step without a change, except a place's first, so that one is made before the
--- chunk and says by its name that nothing changed. So is one for the
--- InsertionHash that Studio's first save of a place adds. A waypoint also drops
--- the steps the user can still redo, so while there are some it takes a change
--- that was seen; reading then costs the user nothing. A chunk that undoes or
--- redoes itself gets no step while there is more to redo. Two steps in a row
--- differ in name, which is how `changedAt` tells that the second was kept.
-local insertionHash: Instance? = nil
-local function beginUndoStep(history: ChangeHistoryService): () -> ()
-	local canUndo, last = history:GetCanUndo()
-	local name = if last == "rbx l" then "rbx l " else "rbx l"
+-- What Renium's own changes stays out of it, as its pushes do. Studio also
+-- records changes of its own, as after its first save or picture of a place.
+-- They go into a step before the chunk, named after the one below it, unless
+-- the chunk undoes: Studio then takes them back with that step. Studio drops a
+-- step without a change, except a place's first. A waypoint also drops the
+-- steps the user can still redo, so while there are some it takes a change that
+-- was seen; reading then costs the user nothing. A chunk that undoes or redoes
+-- itself gets no step while there is more to redo. Two steps in a row differ in
+-- name, which is how `changedAt` tells that the second was kept.
+local function beginUndoStep(history: ChangeHistoryService, step: string?, code: string): () -> ()
+	local _, last = history:GetCanUndo()
+	local name = if step == "rbx l" then "rbx l " else "rbx l"
 	local canRedo = history:GetCanRedo()
 	local changed = not canRedo
 	local connections = {}
 	if changed then
-		local hash = game:GetService("InsertService"):FindFirstChild("InsertionHash")
-		if not canUndo or hash ~= insertionHash then
-			insertionHash = hash
-			history:SetWaypoint("rbx l (read)")
+		if step == nil or not string.find(code, "%f[%w]Undo%s*%(") then
+			history:SetWaypoint(`{step or "rbx"} (read)`)
 		end
 	else
 		for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
@@ -6252,7 +6250,7 @@ updateMouse()
 				return BridgeRun.withoutUndo(ownEdit)
 			end
 		else
-			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
+			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"), runtimeContext.undoStep(), code)
 		end
 		local endLongRun = BridgeParallel.beginLongRun(timeoutSeconds)
 		local executionThread = task.defer(function()
