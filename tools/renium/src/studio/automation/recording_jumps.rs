@@ -338,34 +338,41 @@ impl Jumps {
         }
 
         let is_camera = blocks.len() > BLOCKS / 4;
-        let sides = [before.first(), after.first()];
-        // Something quick is at another place in the next picture, where all was
-        // quiet until then.
-        let goes_on = |to: usize| {
-            let moved = (0..BLOCKS).filter(|block| {
-                let [to, from] =
-                    [to, 1 - to].map(|side| sides[side].map_or(0.0, |other| other.change[*block]));
-                to >= 0.5 * strength && to >= 2.0 * from.max(this.change[*block])
-            });
-            moved.count() * 5 >= blocks.len() * 2
-        };
-        // What moves changes what is beside it a picture earlier or later, much or,
-        // unless it is the camera, more than on the other side of this moment.
-        let passes = |blocks: &[usize]| {
-            let beside = beside(blocks);
-            let [one, two] = sides
-                .map(|other| other.map_or(0.0, |other| mean(&beside, |block| other.change[block])));
-            let (less, more) = (one.min(two), one.max(two));
-            more >= PASSES * strength || !is_camera && more > LEAST + STANDS_OUT * less
-        };
         // Also beside all that changes there, though too little to stand out.
-        let whole = || {
+        let whole = {
             let mut held = vec![0.0; BLOCKS];
             blocks.iter().for_each(|block| held[*block] = 1.0);
             let changed = this.change.iter().map(|change| *change > LEAST);
             heaviest(&changed.collect::<Vec<_>>(), &held).0
         };
-        if passes(&blocks) || (0..2).any(goes_on) || passes(&whole()) {
+        let moves = |pictures: usize| {
+            let sides = [&before, &after].map(|side| {
+                let near = &side[..pictures.min(side.len())];
+                |block: usize| {
+                    near.iter()
+                        .fold(0.0, |most, other| other.change[block].max(most))
+                }
+            });
+            // Something quick is at another place in the next picture, where all
+            // was quiet until then.
+            let goes_on = |to: usize| {
+                let moved = (0..BLOCKS).filter(|block| {
+                    let [to, from] = [to, 1 - to].map(|side| sides[side](*block));
+                    to >= 0.5 * strength && to >= 2.0 * from.max(this.change[*block])
+                });
+                moved.count() * 5 >= blocks.len() * 2
+            };
+            // What moves changes what is beside it a picture earlier or later, much
+            // or, unless it is the camera, more than on the other side of this moment.
+            let passes = |blocks: &[usize]| {
+                let beside = beside(blocks);
+                let [one, two] = [0, 1].map(|side: usize| mean(&beside, &sides[side]));
+                let (less, more) = (one.min(two), one.max(two));
+                more >= PASSES * strength || !is_camera && more > LEAST + STANDS_OUT * less
+            };
+            passes(&blocks) || (0..2).any(goes_on) || passes(&whole)
+        };
+        if moves(1) {
             return;
         }
 
@@ -383,6 +390,10 @@ impl Jumps {
             .take_while(|(_, next)| next.step - this.step <= SHORT)
             .find(|(index, next)| alike(next, last, index + 2));
         if let Some((_, back)) = back {
+            // A view that turns may stand still in every second picture.
+            if moves(2) {
+                return;
+            }
             let shown = Kind::Shows(back.frame - this.frame);
             return self.add(at, &blocks, weight, shown);
         }
@@ -554,6 +565,24 @@ mod tests {
             vec![([left, 100, 80, 80], 230)]
         });
         assert_eq!(astray, [(20, Kind::Shows(1))]);
+        // A view that turns with every second picture past something close by.
+        let steps = [
+            (20, 30),
+            (70, 50),
+            (140, 80),
+            (240, 120),
+            (380, 170),
+            (560, 250),
+        ];
+        let past = film(40, 0, |picture| {
+            let at = picture.checked_sub(15).map(|gone| gone as usize / 2);
+            let near = at.and_then(|at| steps.get(at));
+            (near.into_iter())
+                .map(|(left, side)| ([*left, 100, *side, *side], 230))
+                .chain([([0, 300, 20, 20], 60 + picture as u8)])
+                .collect()
+        });
+        assert_eq!(past, [], "a view that turns in steps");
         // Beside sparks that never rest but in that very picture.
         let sparks = film(40, 0, |picture| {
             let bright = 100 + (45 * (picture - u32::from(picture == 20)) % 130) as u8;
