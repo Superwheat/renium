@@ -382,14 +382,14 @@
         <div>
           <div class="metric"><strong class="leading-one">1</strong> line to switch from Rojo</div>
           <code class="rojo-cmd">rojo = "Superwheat/renium@0.7.9"</code>
-          <p>Keep <code>default.project.json</code> in Rokit, Aftman, or Foreman. Edits sync both ways in Rojo’s formats, and changed values show line by line in GitHub PRs.</p>
+          <p>Add that line to <code>rokit.toml</code>, <code>aftman.toml</code>, or <code>foreman.toml</code>; <code>default.project.json</code> stays as it is. Edits sync both ways in Rojo’s formats, and changed values show line by line in GitHub PRs.</p>
           <small>Same instances wherever Rojo builds (25 public projects). Linux release builds, measured alone. <a href="https://github.com/Superwheat/renium#switching-from-rojo">Details and limits</a></small>
         </div>
         <table aria-label="Build and sourcemap speed vs Rojo 7.8.1">
           <thead><tr><th>Operation</th><th>Renium 0.7.9</th><th>Rojo 7.8.1</th></tr></thead>
           <tbody>
             <tr><th>Template rebuild</th><td>52 ms</td><td>54 ms</td></tr>
-            <tr><th>Template first build</th><td>68 ms</td><td>54 ms</td></tr>
+            <tr><th>Template first build</th><td>58 ms</td><td>49 ms</td></tr>
             <tr><th>Template sourcemap</th><td>47 ms</td><td>53 ms</td></tr>
             <tr><th>4,800 scripts rebuild</th><td>144 ms</td><td>292 ms</td></tr>
             <tr><th>4,800 scripts first build</th><td>199 ms</td><td>338 ms</td></tr>
