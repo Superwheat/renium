@@ -4218,3 +4218,36 @@ fn a_row_whose_content_names_an_instance_is_kept_for_the_supplemental_pass() -> 
     assert_eq!(kept, [3]);
     Ok(())
 }
+
+/// Git on Windows gives a script's file the line ends of Windows. Studio gets
+/// it as Rojo sends it, and the file stays.
+#[cfg(test)]
+#[test]
+fn a_script_with_windows_line_ends_goes_to_studio_without_them() -> Result<()> {
+    let root = crate::tests::support::temp_dir("script-line-ends");
+    let folder = root.join("ReplicatedStorage");
+    fs::create_dir_all(&folder)?;
+    let file = folder.join("Main.luau");
+    fs::write(&file, "local a = 1\r\nreturn a\r\n")?;
+    let read = source_rows_document(&folder, "ReplicatedStorage")?;
+    let store = service_settings_path(&folder);
+    fs::write(
+        &store,
+        crate::settings::bytecode::encode_settings_bytecode(&read)?,
+    )?;
+    for given in [
+        Some(HashMap::from([("ReplicatedStorage".into(), &read)])),
+        None,
+    ] {
+        let services = vec!["ReplicatedStorage".into()];
+        let build = build_rbx_place(&root, services, given.as_ref(), false, false, true)?;
+        let mut texts =
+            (build.dom.descendants()).filter_map(|it| it.properties.get(&"Source".into()));
+        let RbxVariant::String(text) = texts.next().context("The script is there")? else {
+            bail!("A script holds text");
+        };
+        assert_eq!(text, "local a = 1\nreturn a\n");
+    }
+    assert_eq!(fs::read(&file)?, b"local a = 1\r\nreturn a\r\n");
+    Ok(())
+}
