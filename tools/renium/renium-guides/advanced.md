@@ -92,4 +92,4 @@ The user chose what is muted, so change it only when they ask. Recordings have t
 
 ## Update Renium
 
-`rbx upd apply` installs a new version when no Play is running. Renium also updates itself while it is idle (`rbx upd auto off` stops that). A Studio that stays open runs the old plugin until it is restarted; pull, push, Play and `rbx save` still work there. When a reply says to restart Studio, do it yourself once no Play is running: `rbx sx --save`, then `rbx ro`. Read the guides again when the version at their top has changed.
+`rbx upd apply` installs a new version when no Play is running. It ends once the new version is in place, and commands given meanwhile wait for it. Renium also updates itself while it is idle (`rbx upd auto off` stops that). A Studio that stays open runs the old plugin until it is restarted; pull, push, Play and `rbx save` still work there. When a reply says to restart Studio, do it yourself once no Play is running: `rbx sx --save`, then `rbx ro`. Read the guides again when the version at their top has changed.

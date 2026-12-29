@@ -132,9 +132,10 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
 }
 
 /// Writes or refreshes the note for every installed agent and returns the
-/// files that changed.
-pub(crate) fn install_in(home: &Path, version: &str) -> Result<Vec<PathBuf>> {
-    let mut changed = Vec::new();
+/// files that changed, and why others did not: nobody may write one that a
+/// dotfile manager keeps.
+pub(crate) fn install_in(home: &Path, version: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut changed, mut failed) = (Vec::new(), Vec::new());
     for target in targets_in(home) {
         let Ok(current) = read_if_there(&target.path) else {
             continue;
@@ -142,11 +143,13 @@ pub(crate) fn install_in(home: &Path, version: &str) -> Result<Vec<PathBuf>> {
         let current = current.unwrap_or_default().replace("\r\n", "\n");
         let wanted = with_block(&current, version);
         if current != wanted {
-            write_text(&target.path, &wanted)?;
-            changed.push(target.path);
+            match write_text(&target.path, &wanted) {
+                Ok(()) => changed.push(target.path),
+                Err(error) => failed.push(format!("{error:#}")),
+            }
         }
     }
-    Ok(changed)
+    (changed, failed)
 }
 
 /// The home whose notes this program may write: they name the version that is
@@ -155,11 +158,8 @@ fn own_home() -> Option<PathBuf> {
     home_directory().filter(|_| crate::app::update::is_installed())
 }
 
-pub(crate) fn install(version: &str) -> Result<Vec<PathBuf>> {
-    match own_home() {
-        Some(home) => install_in(&home, version),
-        None => Ok(Vec::new()),
-    }
+pub(crate) fn install(version: &str) -> (Vec<PathBuf>, Vec<String>) {
+    own_home().map_or_else(Default::default, |home| install_in(&home, version))
 }
 
 /// The version a written note names.
@@ -308,7 +308,7 @@ mod tests {
         // Wherever a write ends, the file holds the old text or the new one.
         let before = home.path().join("before.md");
         fs::hard_link(home.path().join(".codex/AGENTS.md"), &before)?;
-        let changed = install_in(home.path(), "1.0.0")?;
+        let (changed, _) = install_in(home.path(), "1.0.0");
         assert_eq!(changed.len(), 2);
         assert_eq!(
             fs::read_to_string(&before)?,
@@ -323,9 +323,9 @@ mod tests {
         assert!(fs::read_to_string(home.path().join(".claude/CLAUDE.md"))?.starts_with(START));
         assert!(!home.path().join(".gemini/GEMINI.md").exists());
 
-        assert!(install_in(home.path(), "1.0.0")?.is_empty());
+        assert_eq!(install_in(home.path(), "1.0.0"), (Vec::new(), Vec::new()));
         away_for_a_moment(&home.path().join(".codex/AGENTS.md"));
-        let changed = install_in(home.path(), "1.1.0")?;
+        let (changed, _) = install_in(home.path(), "1.1.0");
         assert_eq!(changed.len(), 2);
         let codex = fs::read_to_string(home.path().join(".codex/AGENTS.md"))?;
         assert_eq!(codex.matches(START).count(), 1);
@@ -341,7 +341,7 @@ mod tests {
         assert!(remove_in(home.path())?.is_empty());
         let unread = b"\xff\xfeB\0e\0";
         fs::write(home.path().join(".claude/CLAUDE.md"), unread)?;
-        assert_eq!(install_in(home.path(), "1.0.0")?.len(), 1);
+        assert_eq!(install_in(home.path(), "1.0.0").0.len(), 1);
         assert_eq!(fs::read(home.path().join(".claude/CLAUDE.md"))?, unread);
         Ok(())
     }
@@ -359,7 +359,7 @@ mod tests {
         fs::write(&kept, "Be brief.\n")?;
         fs::set_permissions(&kept, fs::Permissions::from_mode(0o600))?;
         std::os::unix::fs::symlink(&kept, &link)?;
-        install_in(home.path(), "1.0.0")?;
+        install_in(home.path(), "1.0.0");
         assert!(fs::symlink_metadata(&link)?.is_symlink());
         assert!(fs::read_to_string(&kept)?.contains("Renium 1.0.0 is installed"));
         assert_eq!(fs::metadata(&kept)?.permissions().mode() & 0o777, 0o600);

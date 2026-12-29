@@ -2872,7 +2872,8 @@ fn own_entries<E>(
 
 /// Whether a capture of Studio writes files like the one at `path`.
 pub(crate) fn holds_instances(path: &Path) -> bool {
-    crate::automation::reconcile::is_source_path(path) || is_store_path(path)
+    (crate::automation::reconcile::is_source_path(path) || is_store_path(path))
+        && !crate::system::listing::is_apple_double(path)
 }
 
 impl PullGuard {
@@ -4088,7 +4089,7 @@ fn ensure_publish_entries_unchanged(
 /// Files a publication would replace changed since its stage read them; it
 /// replaced none of them.
 #[derive(Debug)]
-pub(crate) struct ProjectFilesChanged(String);
+pub(crate) struct ProjectFilesChanged(pub(crate) String);
 
 impl std::fmt::Display for ProjectFilesChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -2,9 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-#[cfg(target_os = "macos")]
-use serde_json::Value;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::app::build::VERSION as BUILD_VERSION;
 use crate::app::mcp::register;
@@ -49,11 +47,13 @@ pub(crate) fn studio_user_dir() -> Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let roblox = vinegar::roblox_directory();
-        (roblox.and_then(|roblox| vinegar::user_directory(&roblox))).context(
-            "Studio has not run here yet. `rbx so FILE` starts it and brings the plugin, or pass --dir",
-        )
+        (roblox.and_then(|roblox| vinegar::user_directory(&roblox))).context(STUDIO_HAS_NOT_RUN)
     }
 }
+
+#[cfg(target_os = "linux")]
+const STUDIO_HAS_NOT_RUN: &str =
+    "Studio has not run here yet. `rbx so FILE` starts it and brings the plugin, or pass --dir";
 
 const SETTINGS_FILE: &str = "GlobalSettings_13.xml";
 
@@ -336,6 +336,50 @@ fn finish_uninstall(plugins: &[(PathBuf, String)], plugin_only: bool) -> Result<
     emit_global_output(&response, &text)
 }
 
+/// Says which files of agents hold the note and the server of Renium and which
+/// lack them.
+fn told_agents(status: &Value) -> String {
+    let mut text = String::new();
+    for (what, key) in [("Renium note", "agentHints"), ("MCP server", "mcp")] {
+        for (present, how, then) in [
+            (true, "in", ""),
+            (false, "missing from", "; `rbx setup` adds it"),
+        ] {
+            let files = status[key].as_array().into_iter().flatten();
+            let files = files.filter(|file| file["present"] == present);
+            let paths = files.filter_map(|file| file["path"].as_str());
+            let paths = paths.collect::<Vec<_>>().join(", ");
+            if !paths.is_empty() {
+                text.push_str(&format!("\n{what} {how} {paths}{then}"));
+            }
+        }
+    }
+    text
+}
+
+/// Tells the installed agents of Renium, in their notes and as an MCP server.
+fn tell_agents(response: &mut Value, text: &mut String) -> Result<()> {
+    let (agent_hints, failed) = crate::app::agent_hints::install(BUILD_VERSION);
+    let notes = (!agent_hints.is_empty() || failed.is_empty())
+        .then(|| crate::app::agent_hints::describe(&agent_hints));
+    let failed =
+        (!failed.is_empty()).then(|| format!("an agent got no Renium note: {}", failed.join("; ")));
+    let mcp = register::install(&register::setup_executable()?);
+    response["agentHints"] = json!(crate::app::agent_hints::status());
+    response["agentHintsWritten"] = json!(agent_hints);
+    response["mcpRegistered"] = json!(mcp.changed);
+    if !mcp.failed.is_empty() {
+        response["mcpFailed"] = mcp.failures();
+    }
+    for note in [notes, failed, mcp.describe("added to")]
+        .into_iter()
+        .flatten()
+    {
+        *text = format!("{text}; {note}");
+    }
+    Ok(())
+}
+
 pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
     let selected_actions =
         usize::from(args.status) + usize::from(args.repair) + usize::from(args.uninstall);
@@ -348,6 +392,28 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
             Err(_) if args.uninstall && !args.dry_run => {
                 let _lifecycle_lock = update::acquire_lifecycle_lock()?;
                 return finish_uninstall(&[], args.plugin_only);
+            }
+            // Vinegar makes the folder with its first Studio, which gets the
+            // plugin then.
+            #[cfg(target_os = "linux")]
+            Err(_) if args.status => {
+                let response = json!({
+                    "ok": false,
+                    "action": "status",
+                    "installed": false,
+                    "version": BUILD_VERSION,
+                    "agentHints": crate::app::agent_hints::status(),
+                    "mcp": register::status(),
+                });
+                let text = format!("{STUDIO_HAS_NOT_RUN}{}", told_agents(&response));
+                return emit_global_output(&response, &text);
+            }
+            #[cfg(target_os = "linux")]
+            Err(_) if !args.plugin_only && !args.dry_run => {
+                let mut response = json!({ "ok": true, "action": "setup", "installedTo": null });
+                let mut text = STUDIO_HAS_NOT_RUN.to_string();
+                tell_agents(&mut response, &mut text)?;
+                return emit_global_output(&response, &text);
             }
             found => found?,
         },
@@ -386,6 +452,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
             "matchesBundled": installed_hash.is_some() && installed_hash == bundled_hash,
             "version": BUILD_VERSION,
             "agentHints": crate::app::agent_hints::status(),
+            "mcp": register::status(),
         });
         #[cfg(target_os = "macos")]
         let response = if args.dir.is_none() {
@@ -420,6 +487,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
                 target.display()
             )
         };
+        let text = format!("{text}{}", told_agents(&response));
         return emit_global_output(&response, &text);
     }
     if args.uninstall {
@@ -564,9 +632,7 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
     #[cfg(target_os = "macos")]
     // An explicit plugin destination is a scoped plugin installation, including
     // repair/uninstall. It must not inspect or mutate machine-wide Studio apps.
-    let studio = match args
-        .dir
-        .is_none()
+    let studio = match (args.dir.is_none() && serializer::source_studio_path().is_ok())
         .then(|| serializer::setup_studio_patch(false))
         .transpose()
     {
@@ -600,21 +666,13 @@ pub(crate) fn setup_command(args: SetupArgs) -> Result<()> {
         target.display()
     );
     if !args.plugin_only {
-        let agent_hints = crate::app::agent_hints::install(BUILD_VERSION)?;
-        let mcp = register::install(&register::setup_executable()?);
-        response["agentHints"] = json!(crate::app::agent_hints::status());
-        response["agentHintsWritten"] = json!(agent_hints);
-        response["mcpRegistered"] = json!(mcp.changed);
-        if !mcp.failed.is_empty() {
-            response["mcpFailed"] = mcp.failures();
-        }
-        text = format!(
-            "{text}; {}",
-            crate::app::agent_hints::describe(&agent_hints)
-        );
-        if let Some(note) = mcp.describe("added to") {
-            text = format!("{text}; {note}");
-        }
+        tell_agents(&mut response, &mut text)?;
+    }
+    #[cfg(target_os = "macos")]
+    if args.dir.is_none() && studio.is_none() {
+        let note = "Roblox Studio is not installed here. Install it, then run `rbx setup` again";
+        response["note"] = json!(note);
+        text = format!("{text}. {note}");
     }
     #[cfg(target_os = "macos")]
     let response = if let Some(studio) = studio {
