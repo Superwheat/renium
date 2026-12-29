@@ -24,6 +24,17 @@ pub(crate) struct MovedReference {
     pub(crate) path_ordinals: Vec<usize>,
 }
 
+impl MovedReference {
+    /// What a reference to it says of its place.
+    pub(crate) fn selectors(&self) -> [(String, Value); 3] {
+        [
+            ("settingsId".to_string(), json!(self.settings_id)),
+            ("pathSegments".to_string(), json!(self.path_segments)),
+            ("pathOrdinals".to_string(), json!(self.path_ordinals)),
+        ]
+    }
+}
+
 /// Every store of the project with this source root by its `store_key`.
 pub(crate) fn store_paths(src_root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let source = super::storage::source_for_instances(src_root);
@@ -80,31 +91,7 @@ pub(crate) fn rewrite_moved_references(
         for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
             object.remove(selector);
         }
-        object.insert(
-            "settingsId".to_string(),
-            Value::String(target.settings_id.clone()),
-        );
-        object.insert(
-            "pathSegments".to_string(),
-            Value::Array(
-                target
-                    .path_segments
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ),
-        );
-        object.insert(
-            "pathOrdinals".to_string(),
-            Value::Array(
-                target
-                    .path_ordinals
-                    .iter()
-                    .map(|ordinal| Value::from(*ordinal))
-                    .collect(),
-            ),
-        );
+        object.extend(target.selectors());
     });
     changed
 }

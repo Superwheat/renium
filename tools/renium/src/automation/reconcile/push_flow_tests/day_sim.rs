@@ -2665,15 +2665,19 @@ impl Day<'_> {
 
     /// Moves an instance in the files as `rbx mv` does.
     fn move_row(&self, id: &str, [from, into]: [&str; 2], parent: &str) -> Result<()> {
+        self.edit_row(json!({
+            "op": "move", "service": from, "path": id, "into": into, "parent": parent,
+        }))
+    }
+
+    /// Edits the files as `rbx ba` does.
+    fn edit_row(&self, op: Value) -> Result<()> {
         let resolve = |service: &str| -> Result<_> {
             let [store, _] = self.scopes.get(service).context("no such service")?;
             Ok((self.root.join(store), service.to_string()))
         };
-        let ops = json!([{
-            "op": "move", "service": from, "path": id, "into": into, "parent": parent,
-        }]);
         crate::bytecode::add_batch::apply_store_batch(
-            crate::bytecode::add_batch::parse_batch_ops(&ops.to_string())?,
+            crate::bytecode::add_batch::parse_batch_ops(&json!([op]).to_string())?,
             &resolve,
             crate::bytecode::ScriptFiles::TakenIn,
             &crate::bytecode::target::MappedStores::default(),
@@ -2876,6 +2880,49 @@ fn a_reference_that_a_push_left_as_it_is_follows_what_studio_renamed() -> Result
         assert_eq!(path_of_reference(&day, "Early")?, [own, "Kit"], "{command}");
         let studio = day.studio.borrow();
         assert_eq!(studio.nodes["early"].value.as_deref(), Some("tool"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reference_whose_target_both_sides_renamed_is_no_conflict() -> Result<()> {
+    for (command, holder) in [
+        ("pl", "Early"),
+        ("pl", "Late"),
+        ("lon", "Early"),
+        ("lon", "Late"),
+    ] {
+        let own = "ReplicatedStorage";
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("shop", "Shop", "Folder", "root"),
+                ("tool", "Tool", "Folder", "shop"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("tool".into());
+        day.pull(&[])?;
+        day.edit_row(json!({"op": "rename", "service": own, "path": "shop", "name": "Store"}))?;
+        let late =
+            json!({"op": "rename", "service": "ServerStorage", "path": "early", "name": holder});
+        if holder == "Late" {
+            day.edit_row(late)?;
+        }
+        assert_eq!(path_of_reference(&day, holder)?, [own, "Store", "Tool"]);
+        (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).name = "Kit".into();
+        let answer = day.run(command)?;
+        let path = path_of_reference(&day, holder)?;
+        assert_eq!(path, [own, "Store", "Kit"], "{command} {holder}: {answer}");
+        let answer = day.run_next("ps")?;
+        assert_eq!(path_of_reference(&day, holder)?, path, "{answer}");
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["early"].value.as_deref(), Some("tool"));
+        assert_eq!(
+            studio.nodes["shop"].name, "Store",
+            "{command} {holder}: {answer}"
+        );
     }
     Ok(())
 }
@@ -4354,12 +4401,12 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 45] = [
+    const FAILED: [u64; 46] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
         6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
-        1006014513, 1203000072,
+        1006014513, 1203000072, 8310189,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
