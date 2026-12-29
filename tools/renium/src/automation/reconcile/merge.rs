@@ -430,6 +430,9 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
             .entries
             .insert(path.clone(), baseline.entries[path].clone());
     }
+    if before_renium {
+        leave_scripts_without_a_file(&mut files, &baseline, &lost)?;
+    }
     let went = leave_what_moved(&mut files, &baseline, &lost, &|path| given.contains(path))?;
     for path in &went {
         if let Some((path, text)) = unknown.remove_entry(path) {

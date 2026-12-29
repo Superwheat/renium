@@ -329,6 +329,44 @@ pub(super) fn leave_what_moved(
     Ok(went)
 }
 
+/// Takes the instances that `goes` names by their ids out of a store of `side`.
+fn take_out(side: &mut ProjectSnapshot, store: &Path, goes: impl Fn(&str) -> bool) -> Result<()> {
+    let mut document = settings_document(side.entries.get(store))?;
+    let rows = (document.instances.iter().enumerate())
+        .filter(|(_, row)| goes(&row.settings_id))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    if !rows.is_empty() {
+        remove_instances_at_indices(&mut document, &rows, true)?;
+        let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+        side.entries.insert(store.to_path_buf(), held);
+    }
+    Ok(())
+}
+
+/// Takes the scripts whose files are gone since the `last` sync out of the
+/// `lost` stores, which `files` hold as that sync left them: before Renium,
+/// the files alone say which scripts there are.
+pub(super) fn leave_scripts_without_a_file(
+    files: &mut ProjectSnapshot,
+    last: &ProjectSnapshot,
+    lost: &[PathBuf],
+) -> Result<()> {
+    for store in lost {
+        let mut gone = script_paths_by_settings_id(&last.entries, store)?;
+        let has_file = |path: &Path| files.entries.contains_key(path);
+        gone.retain(|_, path| {
+            last.entries.contains_key(&*path)
+                && !has_file(path)
+                && !other_file_form(path).is_some_and(|other| has_file(&other))
+        });
+        if !gone.is_empty() {
+            take_out(files, store, |id| gone.contains_key(id))?;
+        }
+    }
+    Ok(())
+}
+
 /// Takes the scripts that a push moved out of the `lost` stores off both the
 /// files' copy of these and the `last` sync's, which still has them as they
 /// were: their files are gone and not `given` back, and `studio` has none there.
@@ -354,16 +392,7 @@ pub(super) fn leave_what_a_push_moved(
             moved.remove(&row.settings_id);
         }
         for side in [&mut *files, &mut *last] {
-            let mut document = settings_document(side.entries.get(store))?;
-            let rows = (document.instances.iter().enumerate())
-                .filter(|(_, row)| moved.contains_key(&row.settings_id))
-                .map(|(row, _)| row)
-                .collect::<Vec<_>>();
-            if !rows.is_empty() {
-                remove_instances_at_indices(&mut document, &rows, true)?;
-                let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
-                side.entries.insert(store.clone(), held);
-            }
+            take_out(side, store, |id| moved.contains_key(id))?;
         }
         last.entries
             .retain(|path, _| !moved.values().any(|file| file == path));
