@@ -3822,7 +3822,8 @@ pub(crate) fn build_once(
         false => config::unbuilt_sources_note(loaded, &projection)?,
     };
     let folders = projection.service_folders()?;
-    if folders.is_empty() {
+    let is_empty_place = folders.is_empty() && !model_output && loaded.shares_with_rojo();
+    if folders.is_empty() && !is_empty_place {
         bail!(config::nothing_to_build(
             &loaded.root.join(&loaded.project.source_root),
             unbuilt
@@ -3832,6 +3833,11 @@ pub(crate) fn build_once(
         "rbxm" | "rbxmx" => {
             let target = build_target.context("The build target is missing")?;
             crate::rbx::model::build_project_model(projection.stores(), target, output)?
+        }
+        "rbxl" | "rbxlx" if is_empty_place => {
+            let place = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+            RbxPlaceFormat::from_path(output)?.write(output, &place, &[])?;
+            (0, None)
         }
         "rbxl" | "rbxlx" => {
             let format = RbxPlaceFormat::from_path(output)?;

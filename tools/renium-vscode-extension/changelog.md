@@ -68,6 +68,17 @@
 - **Sourcemaps of further projects stay out of Git.** `rbx vci` ignored `sourcemap.json` in the project folder and in `places` only, so that of a second project in the repository showed up as a new file again and again.
 - **`rbx vci` names every store that stays binary.** `storesKeptBinary` listed those Git held already, so it was empty in a new repository, whatever the size of the stores.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
+- **Rojo projects come out of `rbx build` and `rbx sourcemap` as Rojo makes them.** Compared on 1757 project files of 959 public repositories:
+  - Two files of one name, such as `Shop.lua` beside `Shop.client.lua` or `Shop.lua` beside a folder `Shop`, are an instance each. One of them was lost, or the build refused them.
+  - A script whose project or `.meta.json` gives it a `RunContext` runs there. The value was lost.
+  - Names with a dot in the tree, such as `"Shop.story"`, get their script. It was left out silently, and so was a script that the tree makes by `$className` alone.
+  - An instance in a `.model.json` whose name stands in its `properties` has that name.
+  - The tree can give a service a model file as its `$path`, tags as a property, and more instances below a library, a script or a text.
+  - A `.meta.json` beside a file that the tree maps by itself is read. Before, only those in mapped folders were.
+  - Paths in the sourcemap have no `./` in the middle.
+  - Fields that Rojo passes over in `.meta.json`, `.model.json` and `syncRules` no longer stop the build, and folders in `src` that the tree does not name stay out of it.
+- **`rbx syncback` leaves the project file alone where nothing changed.** From a place that Rojo had written as `.rbxlx`, it took the `Position` of parts out of `default.project.json`, and it wrote colors given as `[64, 64, 74]` in a form that Rojo cannot read. New instances below a node with `$ignoreUnknownInstances` are now written too, as Rojo does; they were left out without a word.
+- **`rbx fmt-project` formats Rojo's project files exactly as `rojo fmt-project` does**, with the fields in the same order and the numbers written alike.
 - **`rbx me` with a misspelled script.** It answered `Creating a script takes its className`. Now it says that the script was not found, or which scripts share the name.
 - **Removing a folder that Studio just moved something into.** When the files removed a folder and somebody had moved an instance into it in Studio since the last sync, a plain `rbx ps` deleted both, without a word. It now sends nothing and asks which side counts, as `rbx ps FILE` already did.
 - **Going back to an older commit.** When Git went back to a commit from before a script was first synced, and the script had been renamed or moved in Studio since, `rbx pl` deleted its file and did not write the new one. The next push then took the script out of Studio, too. The file now follows the script.
