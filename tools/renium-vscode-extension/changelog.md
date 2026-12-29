@@ -18,6 +18,8 @@
 - **Companion files of macOS.** On exFAT and network drives, and in archives made on a Mac, a file such as `._Main.server.luau` can stand beside each script. Renium took it for a script of its own and sent it to Studio, and a Rojo project with a `._default.project.json` did not build at all. Both are left alone now.
 - **First setup on a Mac.** Where macOS keeps `rbx setup` from changing Roblox Studio, it now names the App Management permission that is missing, and no failed rollback of a Studio that was never changed.
 - **Names that a disk takes for the same one.** A pull that stops because two scripts would be one file says so and what to do.
+- **Two agents in one project.** `rbx pl` starts over by itself when another agent edits a file of the project at the same moment. It used to fail with "Project files changed while Studio export was running". Under Live Sync, `rbx l --edit`, `wait`, and `sc` that had to wait for another command now find the files saved before them in Studio; right after a test had started they could still find the old script.
+- **A crash of Studio is told at once by `rbx play -x`.** It used to wait 40 s for the test to end.
 - **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
 
