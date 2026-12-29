@@ -16,6 +16,7 @@ use crate::editor::paths::{build_editor_instance_paths, infer_source_script};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
+use crate::rbx::encode::settings_root_indices;
 use crate::settings::bytecode::{
     SettingsBytecode, decode_settings_bytecode, encode_settings_bytecode,
 };
@@ -412,6 +413,26 @@ struct RealmPackages {
     digest: Option<String>,
 }
 
+/// The scripts that have children, by their names from the root's children on. A
+/// pull and a push give only these a folder of their own.
+fn scripts_with_children(document: &SettingsBytecode) -> HashSet<PathBuf> {
+    let children = settings_children_by_parent(document);
+    let mut parents = HashSet::new();
+    let mut rows = settings_root_indices(document)
+        .into_iter()
+        .map(|root| (root, PathBuf::new()))
+        .collect::<Vec<_>>();
+    while let Some((row, path)) = rows.pop() {
+        for child in &children[row] {
+            rows.push((*child, path.join(&document.instances[*child].name)));
+        }
+        if !children[row].is_empty() && is_lua_source_class(&document.instances[row].class_name) {
+            parents.insert(path);
+        }
+    }
+    parents
+}
+
 fn read_packages(
     project_root: &Path,
     realm: &WallyRealm,
@@ -428,6 +449,20 @@ fn read_packages(
         folder?,
         digest.map_err(|_| anyhow::anyhow!("Reading {} failed", packages.display()))??,
     );
+    let mut instances = decode_settings_bytecode(&encode_settings_bytecode(&folder.instances)?)?;
+    // Only Studio makes a PackageLink, so a push with one would be refused.
+    let links = (0..instances.instances.len())
+        .filter(|index| instances.instances[*index].class_name == "PackageLink")
+        .collect::<Vec<_>>();
+    if !links.is_empty() {
+        instance_api::remove_instances_at_indices(&mut instances, &links, true)?;
+    }
+    let parents = scripts_with_children(&instances);
+    // Two scripts of one name keep the forms they have, or one would be lost.
+    let mut at = HashMap::<_, usize>::new();
+    for script in &folder.scripts {
+        *at.entry(script.instance()).or_default() += 1;
+    }
     let scripts = folder.scripts.par_iter().map(|script| {
         let file_name = script.place.file_name().unwrap_or_default();
         let (init_name, suffix) = link_script_file_names(
@@ -437,23 +472,22 @@ fn read_packages(
             &file_name.to_string_lossy(),
         )
         .with_context(|| format!("Unsupported script {}", script.place.display()))?;
-        let leaf_name = script.leaf_name.as_ref();
-        let file_name = leaf_name.map_or(init_name, |name| format!("{name}{suffix}"));
-        let mirror = storage
-            .target_path
-            .join(script.place.with_file_name(file_name));
+        let own = script.instance();
+        let in_folder = match own.file_name() {
+            Some(_) if !storage.naming.keeps_folders && at[&own] == 1 => parents.contains(&own),
+            _ => script.leaf_name.is_none(),
+        };
+        let place = match own.file_name() {
+            Some(name) if !in_folder => {
+                own.with_file_name(format!("{}{suffix}", name.to_string_lossy()))
+            }
+            _ => own.join(init_name),
+        };
+        let mirror = storage.target_path.join(place);
         let content = fs::read(&script.file)
             .with_context(|| format!("Failed to read {}", script.place.display()))?;
         Ok((mirror, content))
     });
-    let mut instances = decode_settings_bytecode(&encode_settings_bytecode(&folder.instances)?)?;
-    // Only Studio makes a PackageLink, so a push with one would be refused.
-    let links = (0..instances.instances.len())
-        .filter(|index| instances.instances[*index].class_name == "PackageLink")
-        .collect::<Vec<_>>();
-    if !links.is_empty() {
-        instance_api::remove_instances_at_indices(&mut instances, &links, true)?;
-    }
     Ok(RealmPackages {
         scripts: scripts.collect::<Result<_>>()?,
         instances,
@@ -1684,7 +1718,7 @@ mod tests {
             writes,
             [
                 service_dir.join("Packages/Lib.luau"),
-                service_dir.join("Packages/_Index/a_lib@1.0.0/lib/init.lua"),
+                service_dir.join("Packages/_Index/a_lib@1.0.0/lib.lua"),
             ]
         );
     }

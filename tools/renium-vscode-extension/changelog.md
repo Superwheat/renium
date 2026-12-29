@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Bug fixes
+
+- **`rbx wally` and a push name the same files.** `rbx wally` wrote a script without children as `NAME/init.luau`, and the next push made it `NAME.luau`. The two renamed these files back and forth, and each push led to a full import at the next `rbx wally`. It now writes `NAME.luau` at once. The first run renames the files that are left in the old form.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.
