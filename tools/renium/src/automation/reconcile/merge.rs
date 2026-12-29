@@ -1181,7 +1181,8 @@ pub(crate) fn settle_script_paths(
                 (Some(path), None) => {
                     // Where its text went with the store, Studio gets it empty.
                     let text = editor.entries.get(path).or(lost.then_some(&no_text));
-                    without_text.extend(text.is_none().then_some(id.as_str()));
+                    let unknown = text.is_none() && !baseline_paths.contains_key(id);
+                    without_text.extend(unknown.then_some(id.as_str()));
                     one_sided.push((desired, text));
                     continue;
                 }
