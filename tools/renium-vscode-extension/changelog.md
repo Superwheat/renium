@@ -54,6 +54,7 @@
 - **Sourcemaps of further projects stay out of Git.** `rbx vci` ignored `sourcemap.json` in the project folder and in `places` only, so that of a second project in the repository showed up as a new file again and again.
 - **`rbx vci` names every store that stays binary.** `storesKeptBinary` listed those Git held already, so it was empty in a new repository, whatever the size of the stores.
 - **`rbx build` of libraries.** A Rojo project built into a `.rbxm` or `.rbxmx` file has the text of every script. A module whose folder holds nothing but `init.lua` came out empty, without a word about it.
+- **`rbx me` with a misspelled script.** It answered `Creating a script takes its className`. Now it says that the script was not found, or which scripts share the name.
 
 ## 0.7.9 - 2026-12-29
 
