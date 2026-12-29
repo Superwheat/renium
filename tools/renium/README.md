@@ -26,13 +26,13 @@ Any command accepts these options:
 ## Setup, updates, and MCP
 
 ```powershell
-rbx init                       # create a project here (or convert an existing Rojo project)
+rbx init                       # create a project here (or link an existing Rojo project)
 rbx pi Place.rbxl              # optional: import a saved .rbxl/.rbxlx offline without Studio
 rbx setup --status             # check plugin, macOS helper, agent notes, and MCP registration
 rbx upd check                  # check for signed updates
 ```
 
-- **Project initialization (`init`)**: creates `renium.project.jsonc`, `src/`, `instances/`, and the project agent guides (`RENIUM.md` and `RENIUM/`). Running `rbx init` in a Rojo folder converts `default.project.json` automatically. Pass `--with baseplate` to start a new game from the floor, spawn, light and settings of a new place in Studio, `--with git,wally,selene,docs,roblox-ts` to scaffold extras, or `--preview` to inspect the plan first. No other command creates a project unasked.
+- **Project initialization (`init`)**: creates `renium.project.jsonc`, `src/`, `instances/`, and, only where a coding agent runs or is installed, the agent guides (`AGENTS.md`, `CLAUDE.md`, `RENIUM.md`, and `RENIUM/`). In a Rojo folder, `rbx init` writes one short `renium.project.jsonc` that names `default.project.json`, so both tools share the same tree and teammates can stay on Rojo (until 0.7.8 it copied the Rojo file into a separate Renium project). Pass `--with baseplate` to start a new game from the floor, spawn, light and settings of a new place in Studio, `--with git,wally,selene,docs,roblox-ts` to scaffold extras, or `--preview` to inspect the plan first. No other command creates a project unasked.
 - **Machine setup (`setup`)**: run by the installer. Installs the Studio plugin (`Renium.rbxm`), installs the macOS Studio launcher patch on macOS, writes the short `rbx` note to installed agents' global instructions (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`, `~/.codeium/windsurf/memories/global_rules.md`; only the installed program writes it, not a copy run from another folder), and registers the `renium` MCP server. Use `--status` to inspect, `--repair` to reinstall, `--uninstall` to remove all of the above (restoring the original macOS Studio binary), and `--dry-run` to preview.
 - **MCP server (`mcp`)**: `rbx mcp` exposes `rbx` over stdio as one MCP tool: command lines in `run` with long text in here-documents, overlapping calls (in order for one place, side by side for different places), inline capture images (`images: "all"|"full"|"last"|"none"`), pagination (`more`), going on with a stopped batch from its corrected step (`resume`), keeping a batch as a check of the project (`keep`), and per-step `timing`. Run `rbx mcp --install` or `rbx mcp --uninstall` to add or remove the server entry across detected agents (Claude Code, Codex, Cursor, Windsurf, Gemini CLI, OpenCode); existing config files are preserved with a `<file>.renium.bak` backup.
 - **Updates (`upd`)**: `rbx upd check`, `rbx upd apply`, and `rbx upd auto [on|off]`. Signed releases can also install automatically while no Studio is connected and nothing else of Renium is running (`rbx upd auto off` disables this). Project guides refresh automatically when Renium updates.
@@ -58,7 +58,7 @@ sourcemap.json
 - **What to commit**: commit `renium.project.jsonc`, `src/`, `instances/`, and `RENIUM.md` with `RENIUM/` (the guides and kept checks). Keep `sourcemap.json`, `RENIUM/map.md`, root `.rbxl`/`.rbxlx` files, and `.renium/` local (sync state, cache, and undo history).
 - **Multi-place experiences**: place `renium.experience.json` at the root with one project per place under `places/<alias>/`. Work inside a place folder or pass `--place <alias|placeId>`. Manage places with `rbx pa` (add), `rbx pn` (alias), and `rbx po` (reorder).
 
-### Configuration and Rojo migration
+### Configuration and Rojo projects
 
 ```powershell
 rbx cfg list --origins
@@ -71,7 +71,7 @@ rbx ad build --check
 rbx sm -o sourcemap.json
 ```
 
-`renium.project.jsonc` supports custom `tree` mappings (such as `src/server`, `src/client`, `src/shared`), `mounts`, `syncRules`, `globIgnorePaths`, and directional `filters`. `rbx cfg set` defaults to the active place; pass `--scope user`, `workspace`, or `experience` for wider settings. `rbx ir --apply` converts a Rojo project in place, and `rbx sm --cached --stdout --filter GLOB` queries the cached sourcemap.
+`renium.project.jsonc` supports custom `tree` mappings (such as `src/server`, `src/client`, `src/shared`), `mounts`, `syncRules`, `globIgnorePaths`, and directional `filters`. `rbx cfg set` defaults to the active place; pass `--scope user`, `workspace`, or `experience` for wider settings. In a Rojo folder, keep `default.project.json` with `rbx init` (or run `rbx ir --apply` to turn the project into Renium's own for good when leaving Rojo). Put `rojo = "Superwheat/renium@0.7.9"` in `rokit.toml`, `aftman.toml`, or `foreman.toml` (tested on Linux; mise also installs Renium) so scripts, tasks, and GitHub workflows calling `rojo` run Renium instead. Rojo's command lines (`init --kind`, `serve`, `build`, `sourcemap`, `syncback`, `upload` with an Open Cloud key or `--cookie`, `fmt-project`, `plugin install`) work with no port to enter; `upload` does not look up Studio's login when given neither. `.jsonc` data, model, metadata, and project files are read wherever Rojo reads them, sibling folders like `"$path": "../shared"` work (including pulls, Live Sync, and undo), and symbolic links and Windows junctions (as pnpm makes them) are followed on all systems without an `.npmrc` setting. Live Sync keeps running when Git switches to a commit from before Renium. Studio edits pull back into scripts, `.meta.json`, `.model.json`, `.rbxm`, `.rbxmx`, `.txt`, `.csv`, and project-file values in Rojo's formats (modules made from `.toml` and `.json` files take nothing back, and the pull names them), while Renium-only data stays in `instances/`, which Rojo does not read. See [rojo.md](renium-guides/rojo.md). `rbx sm --cached --stdout --filter GLOB` queries the cached sourcemap.
 
 ## Live Sync, manual sync, and undo
 
@@ -89,7 +89,7 @@ Live Sync mirrors the whole place both ways. In a new folder it pulls every serv
 
 - **First-connection conflicts**: independent edits merge automatically. If both sides changed the same value differently, Live Sync pauses without overwriting either side and lists each conflict on one line with its ID and what Studio, the files and the last sync hold. Decide individually with `rbx lon --resolve ID=studio|editor` (repeatable) or resolve all at once with `rbx lon --prefer studio|editor`.
 - **Verify before applying**: start with `rbx lon --initial-sync-priority verify --wait 120` (or `rbx cfg set liveSync.initialSyncPriority verify`) to list differences in `rbx lst --details` without writing to either side until you choose.
-- **Team Create**: every collaborator can stay connected and pull, push, run Luau, and playtest, while one Renium at a time runs Live Sync (`liveSyncHolder`). `rbx lon --take-over` moves Live Sync to your session and stops the other holder's.
+- **Team Create**: every collaborator can stay connected and pull, push, run Luau, and playtest, while one Renium at a time runs Live Sync (`liveSyncHolder`). Renium also respects the lock held by Rojo's plugin and holds it too, so both do not sync into the same place at once. `rbx lon --take-over` moves Live Sync to your session and stops the other holder's.
 
 ### Manual pull and push
 
@@ -330,6 +330,7 @@ rbx gm "small wooden crate" --parent Workspace --name Crate --wait-job
 
 ```powershell
 rbx vci                                                  # hold the stores as text in Git, for diffs, blame and reviews (once per project)
+rbx vci --github                                         # add a PR workflow showing game changes (scripts, instances, values)
 rbx cmp HEAD                                             # what is not committed yet, in words
 rbx cmp HEAD Workspace.Map.Door --log                    # who changed it, when and how
 rbx vcm --staged instances/Lighting.renium --prefer theirs
@@ -337,7 +338,7 @@ rbx collab start --relay                                 # share the project liv
 rbx collab join wss://host.trycloudflare.com/?token=abc -r ./proj
 ```
 
-`vci` installs `.gitignore` and `.gitattributes` and sets up the repository so that Git holds each `.renium` store as text, one line per property, while the file in the project stays the compact one. `git diff`, `git blame`, and pull requests on GitHub show the values that changed, and branches merge per instance and property (`vcm`). Other clones set themselves up with their first `rbx` command. When a Git merge reports a store conflict, resolve it with `rbx vcm --staged FILE --prefer ours|theirs` and `git add FILE`. For real-time multi-editor file sync, `collab` supports `start`, `join`, `status`, `invite`, `stop`, and `relay deploy|set|clear|show`.
+`vci` installs `.gitignore` and `.gitattributes` and sets up the repository so that Git holds each `.renium` store as text, one line per property, while the file in the project stays the compact one. Pull requests on GitHub show which value of which instance changed line by line, take comments on that line, and merge with GitHub's own button; `git blame` names who set a value, and branches merge per instance and property (`vcm`). Services with more than 50,000 instances or files over 8 MB stay binary there; their changes show in `git diff`, `git blame`, `rbx cmp`, VS Code, and the comment of `rbx vci --github` (which sums up changed scripts, instances, and values on each pull request; tested against a stand-in, not yet on GitHub itself). In a project that already uses Git, everyone needs 0.7.9 before `rbx vci` is run again; new clones set themselves up with their first `rbx` command. When a Git merge reports a store conflict, resolve it with `rbx vcm --staged FILE --prefer ours|theirs` and `git add FILE`. For real-time multi-editor file sync, `collab` supports `start`, `join`, `status`, `invite`, `stop`, and `relay deploy|set|clear|show`.
 
 ## Plugins
 

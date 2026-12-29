@@ -1439,12 +1439,32 @@ pub(crate) fn path_ordinals_match(candidate: &[usize], path_ordinals: &[usize]) 
 }
 
 /// Where the instance of a script file stands: its service and the file names
-/// from there to it. `Name.luau` and `Name/init.luau` stand at one place.
+/// from there to it. `Name.luau` and `Name/init.luau` stand at one place. That
+/// of a file beside the project begins with its `..`.
 pub(crate) fn script_place(src_root: &Path, path: &Path) -> Option<Vec<String>> {
-    let service = service_from_changed_path(src_root, path)?;
-    let spec = infer_editor_source_path_spec(src_root, &service, path)?;
-    let mut place = spec.parent_components;
-    place.insert(0, service);
+    let below = path.strip_prefix(src_root).ok();
+    let above = below.map_or(0, |below| {
+        let parts = below.components();
+        let above = parts.take_while(|part| matches!(part, std::path::Component::ParentDir));
+        above.count()
+    });
+    let src_root = match above {
+        0 => std::borrow::Cow::Borrowed(src_root),
+        _ => std::borrow::Cow::Owned(
+            src_root.join(
+                Path::new("..")
+                    .iter()
+                    .cycle()
+                    .take(above)
+                    .collect::<PathBuf>(),
+            ),
+        ),
+    };
+    let service = service_from_changed_path(&src_root, path)?;
+    let spec = infer_editor_source_path_spec(&src_root, &service, path)?;
+    let mut place = vec!["..".to_string(); above];
+    place.push(service);
+    place.extend(spec.parent_components);
     place.push(spec.instance_stem);
     Some(place)
 }

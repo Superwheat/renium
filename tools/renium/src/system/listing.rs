@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::cell::{LazyCell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::marker::PhantomData;
@@ -16,7 +16,8 @@ use rayon::prelude::*;
 
 use crate::project::config;
 use crate::system::files::{
-    FOLDERS_PER_TASK, canonical_path, exact_path_key, home_directory, is_kept_stage, unless_gone,
+    FOLDERS_PER_TASK, canonical_path, exact_path_key, home_directory, is_kept_stage,
+    is_spelled_otherwise, unless_gone,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +66,13 @@ struct Surroundings {
 
 impl Surroundings {
     fn of(folder: &Path) -> Self {
-        const MARKS: [&str; 5] = [
+        const MARKS: [&str; 6] = [
             ".git",
             "pnpm-workspace.yaml",
             config::PROJECT_FILE_NAME,
             config::PROJECT_JSON_FILE_NAME,
             "default.project.json",
+            "default.project.jsonc",
         ];
         let mut above = Vec::new();
         // What was moved aside there is kept as it was.
@@ -220,6 +222,26 @@ pub(crate) fn is_private(path: &Path) -> bool {
     path.iter().any(|part| part == ".renium")
 }
 
+/// Those of `paths` that only another one of them is the name of now.
+fn renamed_in_case<'a>(root: &Path, paths: &BTreeSet<&'a PathBuf>) -> HashSet<&'a PathBuf> {
+    let mut renamed = HashSet::new();
+    if !cfg!(any(windows, target_os = "macos")) {
+        return renamed;
+    }
+    let mut known = HashMap::<String, &PathBuf>::new();
+    for path in paths {
+        let Some(twin) = known.insert(exact_path_key(path).to_lowercase(), path) else {
+            continue;
+        };
+        let same = path.components().zip(twin.components());
+        let same = same.take_while(|(name, other)| name == other);
+        let shared = root.join(same.map(|(name, _)| name).collect::<PathBuf>());
+        let is_old = |path: &&PathBuf| is_spelled_otherwise(&shared, &root.join(path));
+        renamed.extend([*path, twin].into_iter().filter(is_old));
+    }
+    renamed
+}
+
 /// What stands at and below `paths` of the folder `root`, each place once, by
 /// its path there.
 pub(crate) fn standing_at<'a>(
@@ -227,7 +249,9 @@ pub(crate) fn standing_at<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
 ) -> Result<Vec<(PathBuf, Kind)>> {
     let (mut single, mut folders) = (Vec::new(), Vec::new());
-    for path in paths.into_iter().collect::<BTreeSet<_>>() {
+    let paths = paths.into_iter().collect::<BTreeSet<_>>();
+    let renamed = renamed_in_case(root, &paths);
+    for path in paths.into_iter().filter(|path| !renamed.contains(path)) {
         let at = root.join(path);
         let look = unless_gone(fs::symlink_metadata(&at));
         let look = look.with_context(|| format!("Failed to inspect {}", at.display()))?;
@@ -630,6 +654,31 @@ mod tests {
         put("last.luau");
         assert!(Listing::of(&root).has(&root.join("last.luau")));
         assert!(Listing::of(&root.join("gone")).files.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_name_that_changed_in_case_alone_stands_once() {
+        let root = crate::tests::support::temp_dir("listing-case");
+        let put = |file: &str| {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "").unwrap();
+        };
+        put("Src/config.luau");
+        put("Src/kit/Tool.luau");
+        let asked = ["Src/Config.luau", "Src/config.luau", "Src/Kit", "Src/kit"];
+        let standing = standing_at(&root, &asked.map(PathBuf::from)).unwrap();
+        let expected = [
+            ("Src/config.luau", Kind::File),
+            ("Src/kit/Tool.luau", Kind::File),
+            ("Src/kit", Kind::Folder),
+        ];
+        assert_eq!(standing, expected.map(|(path, kind)| (path.into(), kind)));
+        // A project file may name a folder in another case than the disk.
+        if cfg!(windows) {
+            let standing = standing_at(&root, &[PathBuf::from("SRC/config.luau")]).unwrap();
+            assert_eq!(standing, [("SRC/config.luau".into(), Kind::File)]);
+        }
         let _ = fs::remove_dir_all(root);
     }
 

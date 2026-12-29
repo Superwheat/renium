@@ -41,9 +41,9 @@ fn fingerprint(project: &Path, experience: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(project.as_os_str().to_string_lossy().as_bytes());
     if project.is_file() {
-        hash.update(
-            fs::read(project).with_context(|| format!("Failed to read {}", project.display()))?,
-        );
+        let text =
+            fs::read(project).with_context(|| format!("Failed to read {}", project.display()))?;
+        hash.update(config::identity_of(text));
     } else {
         hash.update(b"missing-project");
     }
@@ -1164,16 +1164,35 @@ pub(super) fn source_dir(context: &BoundContext) -> Result<PathBuf> {
 }
 
 pub(super) fn path(context: &BoundContext, path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else {
-        Path::new(&context.root).join(path)
-    }
+    crate::system::files::absolutize_under(Path::new(&context.root), &path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live Sync sends such a value by itself. Another identity would end it,
+    /// and the next start compares the whole place.
+    #[test]
+    fn a_value_in_the_project_file_leaves_it_the_same_project() {
+        let root = crate::tests::support::temp_dir("project-identity");
+        let file = root.join("default.project.json");
+        let of = |lighting: &str, path: &str| {
+            let tree = format!(
+                r#"{{"$className":"DataModel","Lighting":{lighting},"ReplicatedStorage":{{"$path":"{path}"}}}}"#
+            );
+            fs::write(&file, format!(r#"{{"name":"P","tree":{tree}}}"#)).unwrap();
+            fingerprint(&file, &root).unwrap()
+        };
+        let noon = r#"{"$properties":{"ClockTime":12},"Sky":{"$className":"Sky"}}"#;
+        let night = r#"{"$properties":{"ClockTime":0},"Sky":{"$className":"Sky","$tags":["a"]}}"#;
+        let sun = r#"{"$properties":{"ClockTime":12},"Sky":{"$className":"SunRaysEffect"}}"#;
+        let first = of(noon, "src");
+        assert_eq!(first, of(night, "src"));
+        assert_ne!(first, of(sun, "src"));
+        assert_ne!(first, of(noon, "other"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn studio_window_names_resolve_place1_without_guessing_or_changing_model_names() {

@@ -995,7 +995,9 @@ fn missing(
 }
 
 fn file_digest(context: &BoundContext, path: &Path) -> Option<String> {
-    let bytes = fs::read(Path::new(&context.root).join(path)).ok()?;
+    let root = Path::new(&context.root);
+    let part = config::ProjectParts::default().read(root, path).ok()?;
+    let bytes = part.or_else(|| fs::read(root.join(path)).ok())?;
     Some(crate::system::files::sha256_hex(&bytes))
 }
 
@@ -1829,6 +1831,24 @@ mod tests {
         assert!(lost()?.is_empty());
         fs::remove_file(root.join(made))?;
         assert!(lost()?.keys().eq([made]));
+
+        // A part of the project file is told by what the project says there.
+        let part = PathBuf::from("default.project.json/Lighting");
+        let project = r#"{"name":"P","tree":{"$className":"DataModel","Lighting":{"$properties":{"ClockTime":3}}}}"#;
+        fs::write(root.join("default.project.json"), project)?;
+        let bytes = config::ProjectParts::default().read(&root, &part)?.unwrap();
+        let digest = crate::system::files::sha256_hex(&bytes);
+        let files = |digest: &str| SyncedFiles {
+            hashes: Arc::new([(part.clone(), digest.to_string())].into()),
+            ..Default::default()
+        };
+        let lost = |held: &str| missing(&context_at(&root), &files(&digest), &files(held));
+        assert!(
+            lost("older")?
+                .into_iter()
+                .eq([(part.clone(), Some(digest.clone()))])
+        );
+        assert_eq!(file_digest(&context_at(&root), &part), Some(digest));
 
         // Studio's own instances are none the files deleted.
         let store = |names: &[&str]| -> Result<Vec<u8>> {
