@@ -40,6 +40,8 @@ pub(crate) const PROJECT_FOLDER: &str = "RENIUM_FILTERED_PROJECT";
 pub(crate) const STORES: &str = "*.renium -text filter=renium diff=renium merge=renium";
 pub(crate) const ATTRIBUTES: [&str; 2] = [STORES, "*.rbxm binary diff=renium"];
 const FILTERED: &str = "filter=renium";
+/// The attributes of 0.7.8 have this too.
+const MERGED: &str = "merge=renium";
 
 /// The form of a store file Git holds.
 pub(crate) fn stored(bytes: Vec<u8>) -> Vec<u8> {
@@ -365,12 +367,16 @@ fn is_set_up(config: &str) -> bool {
 /// Whether the attributes of the repository at `top` give the stores of the
 /// project at `root` to the filter.
 pub(crate) fn is_filtered(root: &Path, top: &Path) -> bool {
+    attributes_name(root, top, FILTERED)
+}
+
+fn attributes_name(root: &Path, top: &Path, attribute: &str) -> bool {
     let mut folders = root
         .ancestors()
         .take_while(|folder| folder.starts_with(top));
     folders.any(|folder| {
         let text = fs::read_to_string(folder.join(".gitattributes"));
-        text.is_ok_and(|text| text.contains(FILTERED))
+        text.is_ok_and(|text| text.contains(attribute))
     })
 }
 
@@ -521,7 +527,9 @@ fn tell_failure(result: Result<()>) {
 
 /// Tells Git of a clone what `rbx vci` told that of the project's first one:
 /// the attributes of the stores come with the repository, the program they
-/// name does not. The stores of such a clone are still text.
+/// name does not. The stores of such a clone are still text. Those of a
+/// project from before Renium 0.7.9 are not, and stay as they are: `rbx vci`
+/// would turn them into text, which a teammate's 0.7.8 cannot read.
 ///
 /// Looked at again once the attributes or the config are others: they may come
 /// with a pull while a background process runs.
@@ -544,7 +552,7 @@ pub(crate) fn keep_set_up(root: &Path) {
         return;
     }
     let config = fs::read_to_string(config).unwrap_or_default();
-    if is_filtered(root, &top) && !is_set_up(&config) {
+    if attributes_name(root, &top, MERGED) && !is_set_up(&config) {
         // Somebody writes the files now: the next command does it.
         let Ok(Some(_access)) = project_access::try_acquire(root) else {
             return;
