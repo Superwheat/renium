@@ -90,7 +90,7 @@ fn told_of_window(error: anyhow::Error, is_windowless: bool) -> anyhow::Error {
         return error;
     }
     anyhow::anyhow!(
-        "Studio without a window could not send this under its login, and nothing reached Roblox. Close it with `rbx sx --save`, open the place in a window with `rbx ro --headless=false` and run this again"
+        "Studio without a window could not send this under its login, and nothing reached Roblox. Close it with `rbx sx --save`, open the place in a window with `rbx ro --headless=false` and run this again. `rbx iu` with an Open Cloud key needs no Studio (`rbx docs opencloud`)"
     )
 }
 
