@@ -2,11 +2,16 @@
 
 ## Unreleased
 
-### Fixed
+### Improvements
+
+- **The first command of a project answers sooner.** Renium's background process is ready in about 0.2 seconds on Windows instead of 0.3 to 0.7. When agents open 16 projects at the same moment, all of them have theirs within 0.6 seconds. In 0.7.8 they started one after the other, and the last one took 6 to 18 seconds.
+
+### Bug fixes
 
 - **Moving one of two folders with the same name.** Renium stores the second as `Name_2`. Moving that folder, or a script numbered the same way, into another folder or service in the files no longer makes `rbx ps` or `rbx lon` put it into Studio twice or rename it to `Name_2` there. It keeps its name in Studio, and its file takes the name it has in the new folder.
 - **Two agents in one project.** `rbx pl` starts over by itself when another agent edits a file of the project at the same moment. It used to fail with "Project files changed while Studio export was running". Under Live Sync, `rbx l --edit`, `wait`, and `sc` that had to wait for another command now find the files saved before them in Studio; right after a test had started they could still find the old script.
 - **A crash of Studio is told at once by `rbx play -x`.** It used to wait 40 s for the test to end.
+- **Kept checks.** `rbx do NAME` no longer counts Renium's own closing notes, such as how long a Luau call held Studio, as part of the game's answer. When only one of two runs printed something more, the check now names that text; before, `Not compared, these vary from run to run:` had nothing behind it.
 
 ## 0.7.9 - 2026-12-29
 

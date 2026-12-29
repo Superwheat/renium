@@ -124,7 +124,8 @@ impl Authority {
         let directory = path
             .parent()
             .context("Missing private credential directory")?;
-        fs::create_dir_all(directory)?;
+        fs::create_dir_all(directory)
+            .with_context(|| format!("Could not create {}", directory.display()))?;
         if fs::symlink_metadata(directory)?.file_type().is_symlink() {
             bail!("Renium private credential directory must not be a symbolic link");
         }
@@ -133,8 +134,18 @@ impl Authority {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
         }
-        crate::system::files::atomic_write_file(&path, &protect(&seed)?)?;
-        prune_stale_keys(directory, port);
+        let kept = protect(&seed)?;
+        // A daemon that starts beside this one must not take the key written
+        // here for the one the port had before.
+        let mut turn = fs::File::options();
+        let turn = turn.create(true).truncate(false).write(true);
+        let turn = turn.open(directory.join("keys.lock"))?;
+        let _ = turn.lock_shared();
+        crate::system::files::atomic_write_note(&path, &kept)?;
+        let _ = turn.unlock();
+        if turn.try_lock().is_ok() {
+            prune_stale_keys(directory, port);
+        }
         Ok(Self::new(SigningKey::from_bytes(&seed).verifying_key()))
     }
 

@@ -225,7 +225,9 @@ fn forward_connection(
         Ok(mut socket) => send_on(&mut socket, &ports),
         Err(error) => crate::app::output::log_global(
             3,
-            format_args!("[renium] launched Studio {studio:?} was not sent on: {error:#}"),
+            format_args!(
+                "[renium] launched Studio {studio:?} left port {port}, as it does when another port has sent it on: {error:#}"
+            ),
         ),
     }
 }

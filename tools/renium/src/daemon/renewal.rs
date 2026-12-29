@@ -4,13 +4,14 @@
 //! Studios and Live Sync, and ends.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::{holds_ports, memory, spawn_shared_daemon};
+use super::{hold_start_turn, holds_ports, memory, spawn_shared_daemon};
 use crate::app::output::log_global;
-use crate::app::update::{self, LifecycleLock};
+use crate::app::update;
 use crate::automation::State;
 use crate::studio::automation::recording;
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeServer};
@@ -116,7 +117,7 @@ pub(super) fn end() -> ! {
 }
 
 fn start_successor() -> Result<u32> {
-    drop(update::acquire_lifecycle_lock()?);
+    update::refuse_during_install()?;
     let executable = crate::system::files::resolved_current_executable()
         .context("Cannot locate the Renium executable")?;
     let arguments = successor_arguments(std::env::args_os().skip(1), std::process::id());
@@ -143,14 +144,14 @@ fn successor_arguments(arguments: impl Iterator<Item = OsString>, after: u32) ->
 }
 
 /// Waits until the daemon before this one is gone, whose ports it takes, and
-/// until no other one starts.
-pub(super) fn take_over_from(before: u32) -> Result<LifecycleLock> {
+/// until no install runs.
+pub(super) fn take_over_from(before: u32) -> Result<Option<File>> {
     let started = Instant::now();
     loop {
         let late = started.elapsed() > TAKES_TO_END;
         let gone = late || !holds_ports(before);
-        match gone.then(update::acquire_lifecycle_lock) {
-            Some(lock) if late || lock.is_ok() => return lock,
+        match gone.then(hold_start_turn) {
+            Some(turn) if late || turn.is_ok() => return turn,
             _ => std::thread::sleep(Duration::from_millis(5)),
         }
     }

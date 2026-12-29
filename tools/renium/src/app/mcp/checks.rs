@@ -503,7 +503,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        _ => text.trim_end().to_owned(),
+        _ => without_notes(&text).to_owned(),
     };
     match told.char_indices().nth(LONGEST_ANSWER) {
         Some((end, _)) => format!(
@@ -513,6 +513,18 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
         ),
         None => told,
     }
+}
+
+/// A text without the `note:` lines Renium closes it with, such as how long
+/// this run held Studio.
+fn without_notes(text: &str) -> &str {
+    let mut text = text.trim_end();
+    while let Some((before, last)) = text.rsplit_once('\n')
+        && last.starts_with("note: ")
+    {
+        text = before;
+    }
+    text
 }
 
 /// The commands whose answers 0.7.7 gave with more words.
@@ -554,7 +566,7 @@ fn retire(answer: &mut serde_json::Map<String, Value>) {
 /// A kept answer in the words of this version.
 fn in_todays_words(args: &[String], answer: &str) -> String {
     if !step_subcommand(args).is_some_and(|(_, command)| ACTS.contains(&command)) {
-        return answer.to_owned();
+        return without_notes(answer).to_owned();
     }
     let quoted = format!("\"{VARIES}\"");
     let answer = answer.replace(&format!(":{VARIES}"), &format!(":{quoted}"));
@@ -870,6 +882,11 @@ mod tests {
                 "l --server return(1)",
                 "{\"pid\":1}\nhint: write less",
                 "{\"pid\":1}",
+            ),
+            (
+                "lc -f a.luau",
+                "[print] note: mine\n{\"isPut\":true}\nnote: {\"warning\":\"Chunk held Studio for 2.10s\"}\nhint: write less",
+                "[print] note: mine\n{\"isPut\":true}",
             ),
             ("wait 5s", "{\"ok\":true,\"waitedSeconds\":5.0}", ""),
             (
