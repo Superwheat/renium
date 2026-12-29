@@ -24,7 +24,7 @@ use crate::cli::{
     SavesMode, ScreenReadArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs,
     UiArgs, WaitUntilArgs,
 };
-use crate::daemon::{can_ask_daemon, daemon_control_request, try_daemon_control_request};
+use crate::daemon::{can_ask_daemon, daemon_control_request, shortage, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
@@ -4297,6 +4297,7 @@ fn close_test_processes(mut pids: Vec<u32>) -> Vec<u32> {
 /// Ends a Studio with the server and the players of a test it runs, which
 /// would go on without it.
 pub(crate) fn end_studio(pid: u32) -> Result<()> {
+    shortage::closes(pid);
     if crate::studio::headless::of(pid).is_some_and(|session| session.close().is_ok()) {
         return Ok(());
     }
@@ -4583,11 +4584,13 @@ fn start_play_with_retries(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    if plan.players().is_none() {
-        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
-        if let Some(engine) = edit.ok().and_then(crate::studio::headless::of) {
-            engine.expect_test(plan == PlayLaunchPlan::Run);
-        }
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
+    let windows = plan.players().map(|players| u64::from(players) + 1);
+    shortage::before_play(edit.as_ref().ok().copied(), windows);
+    if plan.players().is_none()
+        && let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
+    {
+        engine.expect_test(plan == PlayLaunchPlan::Run);
     }
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
     let _lent = args.net.map(network::lend);
@@ -4993,7 +4996,8 @@ impl LaunchWatch {
             .filter(|pid| !crate::daemon::is_process_alive(*pid))
         {
             Some(pid) => bail!(
-                "Studio (pid {pid}) ended while the test started; `rbx ro` opens its place again"
+                "Studio (pid {pid}) ended while the test started; `rbx ro` opens its place again.{}",
+                shortage::at_start()
             ),
             None => Ok(()),
         }
@@ -5169,8 +5173,9 @@ fn lost_window(
         "The window of a player"
     };
     bail!(
-        "{what} (pid {pid}) ended while it started. Run the command again{}.",
-        crate::studio::diagnosis::IF_IT_ENDS_AGAIN
+        "{what} (pid {pid}) ended while it started. Run the command again{}.{}",
+        crate::studio::diagnosis::IF_IT_ENDS_AGAIN,
+        shortage::at_start()
     )
 }
 
@@ -5213,9 +5218,10 @@ fn launch_status_outcome(
             value.unwrap_or_default()
         ),
         None if begun => bail!(
-            "The {} session ended while it was starting. Run the command again{}.",
+            "The {} session ended while it was starting. Run the command again{}.{}",
             plan.session_kind(),
-            (plan.players()).map_or("", |_| crate::studio::diagnosis::IF_IT_ENDS_AGAIN)
+            (plan.players()).map_or("", |_| crate::studio::diagnosis::IF_IT_ENDS_AGAIN),
+            shortage::at_start()
         ),
         None => Ok(Some(LaunchOutcome::Ignored(
             "Studio returned from the start without opening the test".to_string(),

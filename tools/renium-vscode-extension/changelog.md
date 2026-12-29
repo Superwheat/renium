@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Renium speaks up before the memory runs out.** When little memory is free, a Studio or a running test can end at any moment. Renium now says so beside the answer of the next command, also while a long one still runs, and before a Play or a Studio starts. It names what Studio holds, the programs that hold most, and the one that grew most, for example `[memory] Only 1.4 of 32 GB of memory are free`. `rbx status` and `rbx perf` have the numbers at any time. When a Studio is gone that Renium did not close, the next command says how much memory was free just before.
+
 ## 0.8.0 - 2026-12-29
 
 This release focuses on stability, live collaboration (`rbx collab`), Wally packages, and faster everyday commands. It repairs edge cases across sync, Rojo projects, the VS Code extension, playtests, installers, and updates, cuts startup and first-sync times, brings Screen Recording-free screenshots and full background input to macOS, improves `rbx cmp` and GitHub pull request diffs, and protects project files from interrupted commands and full disks.

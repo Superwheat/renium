@@ -10,6 +10,7 @@ use serde_json::Value;
 use similar::{Algorithm, DiffOp, DiffTag};
 
 use super::step_subcommand;
+use crate::daemon::shortage;
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::find_experience_root;
 use crate::system::captures::is_image_file_name;
@@ -443,7 +444,14 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
     let label = |line: &str| line.ends_with(" console:") || line == "while the game closed:";
     let lines = rest.iter().enumerate().filter(|(index, line)| {
         let empty = || rest.get(index + 1).is_none_or(|next| label(next));
-        let own = ["hint:", "[renium]", "[player]", "[ended]", SOUND];
+        let own = [
+            "hint:",
+            "[renium]",
+            "[player]",
+            "[ended]",
+            SOUND,
+            shortage::MARK,
+        ];
         let same = [" console: empty", " console: the same as the server's"];
         let left_out = own.iter().any(|own| line.starts_with(own))
             || same.iter().any(|same| line.ends_with(same))
@@ -519,9 +527,14 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
 /// to chance, and it is told only once in a while.
 const SOUND: &str = "[sound] ";
 
-/// What an answer says is wrong with sounds.
+/// What an answer says is wrong with sounds, or with the computer's memory.
 pub(super) fn sounds(text: &str) -> impl Iterator<Item = String> {
-    let lines = text.lines().filter(|line| line.starts_with(SOUND));
+    let told = |line: &&str| {
+        [SOUND, shortage::MARK]
+            .iter()
+            .any(|mark| line.starts_with(mark))
+    };
+    let lines = text.lines().filter(told);
     lines.map(|line| line.trim_end().to_owned())
 }
 
@@ -530,7 +543,9 @@ pub(super) fn sounds(text: &str) -> impl Iterator<Item = String> {
 fn without_notes(text: &str) -> &str {
     let mut text = text.trim_end();
     while let Some((before, last)) = text.rsplit_once('\n')
-        && (last.starts_with("note: ") || last.starts_with(SOUND))
+        && (last.starts_with("note: ")
+            || last.starts_with(SOUND)
+            || last.starts_with(shortage::MARK))
     {
         text = before;
     }
@@ -927,7 +942,7 @@ mod tests {
             ),
             (
                 "play -s --until X",
-                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console:\n[error] no\n  at Shop:3\nclient console:\n[print] hi\n[player] Ann died\n[sound] Horn: cut off",
+                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console:\n[error] no\n  at Shop:3\nclient console:\n[print] hi\n[player] Ann died\n[sound] Horn: cut off\n[memory] Only 1.2 of 32 GB",
                 "{\"until\":\"true\"}\nclient console:\n[print] hi",
             ),
             (

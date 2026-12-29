@@ -1364,7 +1364,9 @@ fn wait_until_written(
     let mut log_read = Instant::now();
     while !place_written_since(file, before).unwrap_or(false) {
         if !crate::daemon::is_process_alive(pid) {
-            bail!("{}", ended_text(BridgeTarget::Edit));
+            let memory = crate::daemon::shortage::before_end(pid);
+            let memory = memory.map_or(String::new(), |memory| format!(". {memory}"));
+            bail!("{}{memory}", ended_text(BridgeTarget::Edit));
         }
         if log_read.elapsed() >= LOG_STEP {
             if let Some(reason) = crate::studio::diagnosis::failed_save(pid, began) {
@@ -1973,7 +1975,15 @@ fn diagnose_place(
 ) -> Value {
     let place = state.and_then(|state| context_place(context, state, clients));
     let root = Path::new(&context.root);
-    crate::studio::diagnosis::diagnose(clients, place.as_ref(), root, &context.selector)
+    let mut diagnosis =
+        crate::studio::diagnosis::diagnose(clients, place.as_ref(), root, &context.selector);
+    if crate::studio::diagnosis::is_closed(&diagnosis)
+        && let Some(lost) = crate::daemon::shortage::lost(root)
+        && let Some(verdict) = diagnosis["verdict"].as_str()
+    {
+        diagnosis["verdict"] = json!(format!("{verdict} {lost}"));
+    }
+    diagnosis
 }
 
 fn check_open_with(
@@ -2252,6 +2262,7 @@ fn reuse_or_launch(
         starting["target"] = json!(target);
         return Ok(starting);
     }
+    crate::daemon::shortage::before_studio();
     let result = launch_target(&target, bridge, kind)?;
     if own {
         state.remember_studio_launch(context, target, result.clone());
@@ -2521,6 +2532,23 @@ fn keep_running(bridge: &BridgeServer, runtime_id: &str, clients: &[Value], stat
     }
 }
 
+/// What the processes of a project's Studios hold, and what of them Renium can
+/// use natively.
+fn note_processes(result: &mut Value, pids: Vec<u32>) {
+    if let Some(memory) = crate::daemon::shortage::known(&pids) {
+        result["memory"] = json!(memory);
+    }
+    if pids.len() == 1 {
+        result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
+    } else if !pids.is_empty() {
+        result["nativeSessions"] = json!(
+            pids.into_iter()
+                .map(crate::studio::native::serializer::probes::cached)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 fn studio_status_result(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2649,15 +2677,7 @@ fn studio_status_result(
         .collect::<Vec<_>>();
     pids.sort_unstable();
     pids.dedup();
-    if pids.len() == 1 {
-        result["nativeOperations"] = crate::studio::native::serializer::probes::cached(pids[0]);
-    } else if !pids.is_empty() {
-        result["nativeSessions"] = json!(
-            pids.into_iter()
-                .map(crate::studio::native::serializer::probes::cached)
-                .collect::<Vec<_>>()
-        );
-    }
+    note_processes(&mut result, pids);
     note_busy(bridge, &mut clients);
     crate::studio::diagnosis::note_outdated(&mut clients);
     result["clients"] = json!(clients);
@@ -3445,14 +3465,18 @@ fn failure_with(
     bridge: &BridgeServer,
 ) -> impl Fn(anyhow::Error) -> automation::Failure + Copy {
     move |error| {
-        let closed = operation != op::STUDIO_CLOSE
-            && !error.is::<crate::snapshot::export::IncompleteRollback>()
-            && (context.runtime_id.as_deref()).is_some_and(|runtime| bridge.studio_ended(runtime));
-        let error = if closed {
-            log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
-            anyhow::anyhow!(ended_text(BridgeTarget::Edit))
-        } else {
-            error
+        let runtime = context.runtime_id.as_deref();
+        let closed = runtime.filter(|runtime| {
+            operation != op::STUDIO_CLOSE
+                && !error.is::<crate::snapshot::export::IncompleteRollback>()
+                && bridge.studio_ended(runtime)
+        });
+        let error = match closed {
+            Some(runtime) => {
+                log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
+                anyhow::anyhow!(bridge.ended_text(runtime, BridgeTarget::Edit))
+            }
+            None => error,
         };
         operation_failure(operation, parameters, error)
     }
@@ -6539,6 +6563,16 @@ fn execute_gated(
     };
     drop(gate_wait);
     let window = play_window(request, state, bridge);
+    let studio = window.as_deref().and_then(|window| {
+        bridge
+            .studio_pid_for_runtime(BridgeTarget::Edit, window)
+            .ok()
+    });
+    if let Some(pid) = studio
+        && let Some(context) = request.cx.and_then(|id| state.context(id))
+    {
+        crate::daemon::shortage::serves(pid, Path::new(&context.root));
+    }
     if let Some((_, owner)) = &play {
         for news in sessions::news(owner, false) {
             crate::daemon::emit_request_notice(&news);
@@ -6569,6 +6603,9 @@ fn execute_gated(
         let project = request.cx.and_then(|id| state.context(id));
         let project = project.as_ref().map(|context| Path::new(&context.root));
         play_news::tell(bridge, window, plays, project, &result);
+    }
+    if let Some(pid) = studio {
+        crate::daemon::shortage::tell(pid);
     }
     if automation::reconcile::import_settle::active() {
         automation::reconcile::import_settle::finish_gated_request(
