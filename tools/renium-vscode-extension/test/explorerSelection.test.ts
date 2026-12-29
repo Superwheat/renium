@@ -13,6 +13,7 @@ const vscode = { workspace, window: undefined, TabInputText: undefined, Uri: und
 loader._load = (request, parent, isMain) => request === "vscode" ? vscode : original.call(loader, request, parent, isMain);
 const { ExplorerBackendClient } = require("../src/explorerBackendClient");
 const { FileExplorerViewProvider } = require("../src/fileExplorerView");
+const { syncHistoryGroups, syncHistoryTarget } = require("../src/syncHistory");
 const { FilePropertiesViewProvider } = require("../src/filePropertiesView");
 const { chooseProjectFolder, pickWorkspaceRoot } = require("../src/utils");
 loader._load = original;
@@ -42,6 +43,22 @@ test("history group failures retain completed paths and stop before later entrie
   const missing = await view.applyHistoryRestores({ projectRoot }, ["missing"]);
   assert.equal(missing.restored, 0);
   assert.match(missing.failure.message, /not found/);
+});
+
+test("The history shows each change once, by what it did", () => {
+  const row = (id: number, command: string, files: string[], more = {}) => ({ id: String(id), time: new Date(id).toISOString(), command, files, ...more });
+  const rows = [
+    row(9000, "rm", ["instances/Workspace.renium"], { undone: true }),
+    row(5000, "bytecode-apply-property-batch", ["instances/Workspace.renium"]),
+    row(4000, "bytecode-apply-property-batch", ["instances/Workspace.renium"]),
+    row(1000, "se", ["instances/Lighting.renium", "src/A.luau"]),
+  ];
+  const groups = syncHistoryGroups(rows, [{ propertyName: "Size", createdUnixMs: 5200 }]);
+  assert.deepEqual(groups.map((group: { title: string }) => group.title), ["Delete: Workspace", "Edit: Workspace", "Script edit: Lighting, A.luau"]);
+  assert.deepEqual(groups.map((group: { undone: boolean }) => group.undone), [true, false, false]);
+  assert.deepEqual(groups[2].items.map((item: { wholeOnly: boolean }) => item.wholeOnly), [true, false]);
+  assert.deepEqual(syncHistoryTarget(groups[2].items[1].id), { entry: "1000", file: "src/A.luau" });
+  assert.equal(syncHistoryTarget("1000-1-Workspace-Size"), undefined);
 });
 
 test("Explorer message boundary rejects malformed payloads while retaining optional defaults", () => {

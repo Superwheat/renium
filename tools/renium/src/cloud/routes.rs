@@ -86,6 +86,7 @@ pub(super) struct RouteArgs {
 
 #[derive(Args)]
 pub(super) struct RoutesArgs {
+    #[arg(help = "Only the operations of this command, such as data")]
     category: Option<String>,
 }
 

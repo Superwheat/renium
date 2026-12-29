@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from run import RBX, Context, Scenario
+from run import HEADLESS, RBX, Context, Scenario
 
 MAIN = "src/ServerScriptService/Main.server.luau"
 UTIL = "src/ReplicatedStorage/Shared/Util.luau"
@@ -211,6 +211,9 @@ def place_is_saved_where_it_is(ctx: Context):
 def frame_rate_mode(ctx: Context):
     """TOOL-005: fps unlock holds for this Studio until default takes it back."""
     ctx.open_studio()
+    if HEADLESS:
+        ctx.expect("full rate" in str(ctx.rbx("fps", "status", timeout=60).get("note")), "fps status without a window")
+        return
     try:
         ctx.rbx("fps", "unlock", timeout=60)
         ctx.expect_in("unlock", json.dumps(ctx.rbx("fps", "status", timeout=60).json).lower(), "fps status")

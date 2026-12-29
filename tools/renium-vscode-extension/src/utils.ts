@@ -15,14 +15,14 @@ export type RobloxModelFormat = typeof MODEL_FILE_FORMATS[number];
 /** Failures that a message has already told the user about. */
 export const shownFailures = new WeakSet<object>();
 
-/** Registers a command of the menus, whose failure VS Code shows unless a message already did. */
+/** Registers a command of the menus, whose failure is shown unless a message already did. */
 export function registerCommand(id: string, run: (...args: any[]) => unknown): vscode.Disposable {
   return vscode.commands.registerCommand(id, async (...args: unknown[]) => {
     try {
       return await run(...args);
     } catch (error) {
       if (!shownFailures.has(error as object)) {
-        throw error;
+        void vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
       }
     }
   });
@@ -235,7 +235,7 @@ export function samePathSegments(left: readonly string[], right: readonly string
 }
 
 export function tabInputUris(input: unknown, scheme?: string): vscode.Uri[] {
-  const candidate = input as { uri?: unknown; original?: unknown; modified?: unknown };
+  const candidate = (input ?? {}) as { uri?: unknown; original?: unknown; modified?: unknown };
   return [candidate.uri, candidate.original, candidate.modified].filter(
     (value): value is vscode.Uri => value instanceof vscode.Uri && (!scheme || value.scheme === scheme),
   );

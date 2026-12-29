@@ -16,7 +16,7 @@ use crate::editor::types::{EditorInstancePath, EditorSourcePathSpec, EditorSourc
 use crate::project::config;
 use crate::project::package_links::LinkEnforcement;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
-use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::equivalence::is_as_new;
 use crate::settings::tree::{
     assign_editor_instance_paths, editor_child_stems, editor_service_root_index,
@@ -725,7 +725,14 @@ fn merge_source_files(
     let source_paths = build_editor_source_path_map(document, service, service_dir, &files.listed);
     let mut actual_source_paths = HashMap::new();
     let mut index = None;
-    let of_rows = config::lent::scripts_of_rows(service_dir).into_iter();
+    let mut of_rows = config::lent::scripts_of_rows(service_dir);
+    if !of_rows.is_empty() {
+        // Studio's rows have taken the place of those that these are of.
+        let rows = document.instances.iter();
+        let rows = rows.map(|row| &*row.settings_id).collect::<HashSet<_>>();
+        of_rows.retain(|row, _| rows.contains(&**row));
+    }
+    let of_rows = of_rows.into_iter();
     let of_rows =
         (of_rows.map(|(row, script)| (path_key(&script), row))).collect::<HashMap<_, _>>();
     for (path, spec) in &files.scripts {
@@ -759,17 +766,18 @@ fn merge_source_files(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let packed = packed_link_scripts(document, service, link_enforcement, &gone);
-    let own_text = |index: usize| {
-        let text = document.instances[index].properties.get("Source");
-        (text.and_then(Value::as_str))
-            .is_some_and(|text| !text.is_empty() && text != EXTERNAL_SOURCE_MARKER)
-    };
-    gone.retain(|&index| !packed.contains(&index) && !own_text(index));
+    gone.retain(|&index| !packed.contains(&index) && !has_own_text(&document.instances[index]));
     let left_folders = remove_scripts_without_files(document, service, service_dir, gone)?;
     Ok(MergedScripts {
         files: actual_source_paths,
         left_folders,
     })
+}
+
+/// Whether a script holds its text in the store, and not in a file.
+pub(crate) fn has_own_text(script: &SettingsBytecodeInstance) -> bool {
+    let text = script.properties.get("Source").and_then(Value::as_str);
+    text.is_some_and(|text| !text.is_empty() && text != EXTERNAL_SOURCE_MARKER)
 }
 
 /// Removes the scripts `gone`, but for those that hold an instance that

@@ -24,6 +24,7 @@ import {
 import { isProjectFolder, pickWorkspaceRoot, safeObject, shownFailures } from "./utils";
 import { FileExplorerModel } from "./fileExplorerModel";
 import { FilePropertiesViewProvider } from "./filePropertiesView";
+import { listSyncHistory, revertSync, syncHistoryGroups, syncHistoryTarget, textBeforeSync } from "./syncHistory";
 import { withPausedFileWrites } from "./pausedFileWrites";
 import { spawnTrackedProcess, terminateProcess } from "./processSupervisor";
 import {
@@ -78,7 +79,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "renium.fileExplorer";
   private webviewView: vscode.WebviewView | undefined;
   private selectedId: string | undefined;
+  private selectingId: string | undefined;
   private selectionSerial = 0;
+  private selectionRevision = 0;
   private webviewReady = false;
   private lastErrorMessage: string | undefined;
   private readonly backend = new ExplorerBackendClient(getExplorerConfig, (response) => this.onBackendEvent(response));
@@ -344,6 +347,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       desyncPackageLink: (node?: FileExplorerNode) => Promise<void>;
       copyPath: (node?: FileExplorerNode) => Promise<void>;
       showHistory: (node?: FileExplorerNode) => Promise<void>;
+      showText: (title: string, text: string, current?: vscode.Uri) => Promise<void>;
       importModel: (node?: FileExplorerNode, modelPaths?: string[]) => Promise<void>;
       exportModel: (node?: FileExplorerNode) => Promise<void>;
       createLink: (node?: FileExplorerNode) => Promise<void>;
@@ -367,6 +371,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
 
   public clearSelection(): void {
     this.selectionSerial += 1;
+    this.selectingId = undefined;
     if (!this.selectedId && !this.referencePreviewId) {
       return;
     }
@@ -390,7 +395,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
           return;
         }
         const text = error instanceof Error ? error.message : String(error);
-        this.pushError(text);
+        if (message.type === "ready" || message.type === "getRows") {
+          this.pushError(text);
+        }
         vscode.window.showErrorMessage(`Explorer action failed. ${text}`);
       });
       this.activeMessageTasks.add(task);
@@ -778,7 +785,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     this.lastErrorMessage = undefined;
     this.webviewView.webview.postMessage({
       ...response,
-      selectedId: this.selectedId,
+      selectedId: this.selectingId ?? this.selectedId,
+      selectionRevision: this.selectionRevision,
       referencePreviewId: this.referencePreviewId ?? null,
       scrollToReferencePreview: this.referencePreviewScrollPending,
       hasClipboardInstance: this.hasClipboardInstance(),
@@ -988,10 +996,11 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
 
   private async handleSettingsStoreBrowse(): Promise<void> {
     const root = pickWorkspaceRoot();
+    const stores = root && path.join(root, "instances");
     const picked = await vscode.window.showOpenDialog({
       canSelectMany: false,
       openLabel: "Inspect",
-      defaultUri: root ? vscode.Uri.file(root) : undefined,
+      defaultUri: root ? vscode.Uri.file(stores && fs.existsSync(stores) ? stores : root) : undefined,
       filters: { "Renium store": ["renium"], "All files": ["*"] },
     });
     if (picked && picked[0]) {
@@ -1168,16 +1177,18 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         try {
           await this.restoreHistoryEntry(message.historyId);
         } catch (error) {
-          this.webviewView?.webview.postMessage({ type: "historyRestoreComplete", id: message.historyId });
           vscode.window.showErrorMessage(`Failed to restore history. ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          this.webviewView?.webview.postMessage({ type: "historyRestoreComplete", id: message.historyId });
         }
         return;
       case "restoreHistoryGroup":
         try {
           await this.restoreHistoryGroup(message.historyIds, message.historyGroupId);
         } catch (error) {
-          this.webviewView?.webview.postMessage({ type: "historyRestoreComplete", groupId: message.historyGroupId });
           vscode.window.showErrorMessage(`Failed to restore history group. ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          this.webviewView?.webview.postMessage({ type: "historyRestoreComplete", groupId: message.historyGroupId });
         }
         return;
       case "searchLoad":
@@ -1213,6 +1224,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         return;
       case "selectNode":
         if (message.nodeId) {
+          this.selectionRevision = message.revision ?? 0;
           await this.selectNode(message.nodeId);
         }
         return;
@@ -1337,6 +1349,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     const previousSelectedId = this.selectedId;
     this.referencePreviewId = undefined;
     const service = this.serviceFromNodeId(nodeId);
+    this.selectingId = nodeId;
     try {
       if (service && this.propertyOnlyStaleServices.has(service)) {
         await this.backend.reloadServices([service]);
@@ -1354,6 +1367,8 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
         this.selectedId = previousSelectedId;
         throw error;
       }
+    } finally {
+      if (serial === this.selectionSerial) { this.selectingId = undefined; }
     }
   }
 
@@ -1627,8 +1642,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       .slice(0, limit);
   }
 
-  private readHistoryGroups(groupLimit = 120): ExplorerHistoryGroup[] {
+  private async readHistoryGroups(groupLimit = 200): Promise<ExplorerHistoryGroup[]> {
     const entries = this.readHistoryEntries();
+    const synced = syncHistoryGroups(await listSyncHistory(getExplorerConfig()), entries);
     const groups: ExplorerHistoryGroup[] = [];
     let current: ExplorerHistoryEntry[] = [];
 
@@ -1653,7 +1669,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     }
     flush();
 
-    return groups;
+    return [...groups, ...synced].sort((a, b) => b.createdUnixMs - a.createdUnixMs).slice(0, groupLimit);
   }
 
   private historyGroupFromEntries(entries: ExplorerHistoryEntry[]): ExplorerHistoryGroup {
@@ -1759,7 +1775,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     try {
       this.webviewView.webview.postMessage({
         type: "historyEntries",
-        groups: this.readHistoryGroups(),
+        groups: await this.readHistoryGroups(),
       });
     } catch (error) {
       this.webviewView.webview.postMessage({
@@ -1769,7 +1785,22 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** The file of a sync's entry as it was before, beside the present one if `compare`. */
+  private async showBeforeSync({ entry, file }: { entry: string; file?: string }, compare: boolean): Promise<void> {
+    const config = getExplorerConfig();
+    if (!file) {
+      return;
+    }
+    const text = await textBeforeSync(config, entry, file);
+    const current = path.join(config.projectRoot, file);
+    await this.actions.showText(file, text, compare && fs.existsSync(current) ? vscode.Uri.file(current) : undefined);
+  }
+
   private async openHistoryBackup(id: string | undefined): Promise<void> {
+    const synced = syncHistoryTarget(id);
+    if (synced) {
+      return this.showBeforeSync(synced, false);
+    }
     const data = this.readHistoryManifest(id);
     const sourceBackup = data?.manifest.sourceBackup;
     if (!data || typeof sourceBackup !== "string") {
@@ -1785,6 +1816,10 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async compareHistoryBackup(id: string | undefined): Promise<void> {
+    const synced = syncHistoryTarget(id);
+    if (synced) {
+      return this.showBeforeSync(synced, true);
+    }
     const data = this.readHistoryManifest(id);
     if (!data) {
       return;
@@ -1820,6 +1855,14 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async restoreHistoryEntry(id: string | undefined): Promise<void> {
+    const synced = syncHistoryTarget(id);
+    if (synced) {
+      const picked = await vscode.window.showWarningMessage(`Restore ${synced.file} as it was before this change?`, { modal: true }, "Restore");
+      if (picked === "Restore") {
+        await this.restoreHistoryIds([String(id)]);
+      }
+      return;
+    }
     const data = this.readHistoryManifest(id);
     if (!data) {
       vscode.window.showWarningMessage("History entry was not found.");
@@ -1844,7 +1887,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    await this.restoreHistoryIds([String(id ?? "")], id);
+    await this.restoreHistoryIds([String(id ?? "")]);
   }
 
   private async restoreHistoryGroup(ids: string[] | undefined, groupId: string | undefined): Promise<void> {
@@ -1856,7 +1899,9 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const picked = await vscode.window.showWarningMessage(
-      `Restore ${restoreIds.length} history item${restoreIds.length === 1 ? "" : "s"} from this edit session?`,
+      syncHistoryTarget(restoreIds[0])
+        ? "Take back everything this change did? Later edits stay."
+        : `Restore ${restoreIds.length} history item${restoreIds.length === 1 ? "" : "s"} from this edit session?`,
       { modal: true },
       "Restore",
     );
@@ -1865,7 +1910,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    await this.restoreHistoryIds(restoreIds, groupId, true);
+    await this.restoreHistoryIds(restoreIds, true);
   }
 
   private revertHistoryEntry(config: ExplorerConfig, manifestPath: string): Promise<HistoryRevertResult> {
@@ -1876,7 +1921,30 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
     const historyRoot = editorHistoryRoot(config);
     const outcome: HistoryRestoreOutcome = { changedPaths: [], changedServices: [], restored: 0 };
     const services = new Set<string>();
+    const addChangedPaths = (changedPaths: unknown): void => {
+      for (const changed of Array.isArray(changedPaths) ? changedPaths : []) {
+        if (typeof changed !== "string" || changed.length === 0) {
+          continue;
+        }
+        const absolute = path.isAbsolute(changed) ? path.normalize(changed) : path.normalize(path.join(config.projectRoot, changed));
+        if (!outcome.changedPaths.includes(absolute)) {
+          outcome.changedPaths.push(absolute);
+        }
+      }
+    };
     for (const id of ids) {
+      const synced = syncHistoryTarget(id);
+      if (synced) {
+        try {
+          const result = await revertSync(config, synced.entry, synced.file);
+          addChangedPaths(result.changedPaths ?? [result.restored]);
+          outcome.restored += 1;
+          continue;
+        } catch (error) {
+          outcome.failure = { id, label: synced.file ?? "This change", message: error instanceof Error ? error.message : String(error) };
+          break;
+        }
+      }
       const data = this.readHistoryManifest(id, config);
       if (!data) {
         outcome.failure = { id, label: id, message: "History entry was not found." };
@@ -1904,21 +1972,13 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       }
       services.add(service);
       outcome.restored += 1;
-      for (const changed of Array.isArray(result.changedPaths) ? result.changedPaths : []) {
-        if (typeof changed !== "string" || changed.length === 0) {
-          continue;
-        }
-        const absolute = path.isAbsolute(changed) ? path.normalize(changed) : path.normalize(path.join(config.projectRoot, changed));
-        if (!outcome.changedPaths.includes(absolute)) {
-          outcome.changedPaths.push(absolute);
-        }
-      }
+      addChangedPaths(result.changedPaths);
     }
     outcome.changedServices = Array.from(services);
     return outcome;
   }
 
-  private async restoreHistoryIds(ids: string[], completionId?: string, isGroup = false): Promise<void> {
+  private async restoreHistoryIds(ids: string[], isGroup = false): Promise<void> {
     const config = getExplorerConfig();
     await withPausedFileWrites(
       (request) => vscode.commands.executeCommand("renium.noteProgrammaticEditorWrite", request),
@@ -1934,7 +1994,7 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
           await this.propertiesProvider.refreshCurrentForServices(services);
           await this.requestRows(this.rowWindow.start, this.rowWindow.count, this.currentMode);
         }
-        this.webviewView?.webview.postMessage({ type: "historyRestoreComplete", id: completionId, groupId: isGroup ? completionId : undefined });
+        await this.postHistoryEntries();
         if (!outcome.failure) {
           vscode.window.showInformationMessage(isGroup ? "History session restored locally." : "History entry restored locally.");
         }

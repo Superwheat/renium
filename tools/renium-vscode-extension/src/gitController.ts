@@ -111,7 +111,7 @@ export class GitController<TConfig extends GitControllerConfig> {
       provideTextDocumentContent: async (uri) => {
         try {
           const repoRoot = new URLSearchParams(uri.query).get("root") ?? "";
-          const relPath = uri.path.replace(/^\/+/, "");
+          const relPath = new URLSearchParams(uri.query).get("file") ?? "";
           if (!repoRoot || !relPath) {
             return "";
           }
@@ -148,8 +148,8 @@ export class GitController<TConfig extends GitControllerConfig> {
     const title = `${path.basename(absFile)} (HEAD ↔ Working Tree)`;
     const headUri = vscode.Uri.from({
       scheme: "renium-githead",
-      path: `/${relForGit}`,
-      query: `root=${encodeURIComponent(repoRoot)}&t=${Date.now()}`,
+      path: `/${relForGit}${isBinaryProjectFile(vscode.Uri.file(absFile)) ? ".txt" : ""}`,
+      query: new URLSearchParams({ root: repoRoot, file: relForGit, t: String(Date.now()) }).toString(),
     });
     if (!fs.existsSync(absFile)) {
       await vscode.window.showTextDocument(headUri, { preview: true });
