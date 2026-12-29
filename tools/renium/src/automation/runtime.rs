@@ -6369,6 +6369,9 @@ fn play_window(
     })
 }
 
+/// A request that waited longer for its turn had another command before it.
+const BEHIND_ANOTHER: Duration = Duration::from_millis(20);
+
 /// Runs one request behind its gate: `None` runs unqueued, `Some(None)`
 /// behind the Edit gate and `Some(Some(gate))` behind that play gate.
 fn execute_gated(
@@ -6403,12 +6406,11 @@ fn execute_gated(
     let cancelled = |error: anyhow::Error| {
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
-    if matches!(gate, Some(None))
-        && matches!(request.op, op::LUAU | op::WAIT | op::SHOT)
-        && let Some(context) = request.cx
-    {
+    let finds_files =
+        matches!(gate, Some(None)) && matches!(request.op, op::LUAU | op::WAIT | op::SHOT);
+    if finds_files && let Some(context) = request.cx {
         let _files = crate::app::profile::span("wait for the files saved before");
-        state.live_sync().wait_for_saved_files(context);
+        state.live_sync().wait_for_saved_files(context, None);
     }
     let queued = crate::daemon::memory::queue_request(
         served_name(request, state),
@@ -6469,13 +6471,23 @@ fn execute_gated(
             _edit: Some(bind_request_edit_runtime(&owner)),
             ..RequestGuard::default()
         }),
-        Some(None) => Some(edit_request_guard(
-            request,
-            state,
-            bridge,
-            bridge_wait_seconds,
-            request_lease.map(Arc::as_ref),
-        )?),
+        Some(None) => {
+            let lease = request_lease.map(Arc::as_ref);
+            let turn = || edit_request_guard(request, state, bridge, bridge_wait_seconds, lease);
+            let asked = Instant::now();
+            let mut guard = turn()?;
+            if finds_files
+                && asked.elapsed() > BEHIND_ANOTHER
+                && let Some(context) = request.cx
+                && state.live_sync().delivers_file_edits(context)
+            {
+                // Live Sync waited behind the other command as well.
+                drop(guard);
+                (state.live_sync()).wait_for_saved_files(context, Some(Instant::now()));
+                guard = turn()?;
+            }
+            Some(guard)
+        }
     };
     drop(gate_wait);
     let window = play_window(request, state, bridge);

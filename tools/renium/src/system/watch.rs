@@ -25,6 +25,13 @@ impl Waker {
             let _ = sender.try_send(Ok(Event::new(EventKind::Other)));
         }
     }
+
+    /// Puts `mark` behind the events so far, as the tracker of one that names
+    /// no path. Whether the queue took it.
+    pub(crate) fn mark(&self, mark: usize) -> bool {
+        let event = Event::new(EventKind::Other).set_tracker(mark);
+        (self.0.upgrade()).is_some_and(|sender| sender.try_send(Ok(event)).is_ok())
+    }
 }
 
 pub(crate) struct FileWatcher {
