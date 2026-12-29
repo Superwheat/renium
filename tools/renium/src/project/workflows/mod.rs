@@ -4607,6 +4607,7 @@ mod tests {
         assert!(docs("readme").starts_with("# Renium CLI"));
         assert!(docs("RENIUM.md").contains("# Renium for agents"));
         assert!(docs("sync").starts_with("# Sync"));
+        let mut wrong = Vec::new();
         for (topic, command, section) in [
             ("live sync", "rbx lon: ", "## Live Sync"),
             ("undo", "rbx rev: ", "## File-backed undo"),
@@ -4744,15 +4745,19 @@ mod tests {
             ),
         ] {
             let text = docs(topic);
-            assert!(
-                text.starts_with(command) && text.contains(section),
-                "{topic}: {text}"
-            );
+            if !(text.starts_with(command) && text.contains(section)) {
+                wrong.push(format!(
+                    "{topic}: {}",
+                    text.lines().take(5).collect::<Vec<_>>().join(" | ")
+                ));
+            }
         }
         for (line, ..) in crate::cli::jobs::ONLINE {
             let lines = [line.to_string()];
             let shown = crate::cloud::docs::section_on("", &lines, EMBEDDED_AGENT_GUIDES);
-            assert!(shown.is_some(), "no guide shows rbx {line}");
+            if shown.is_none() {
+                wrong.push(format!("no guide shows rbx {line}"));
+            }
         }
         assert_eq!(docs("roblox undo"), "Roblox: undo");
         for topic in [
@@ -4764,9 +4769,16 @@ mod tests {
             "touch a part to give coins",
             "walk speed",
             "point light",
+            "sell a pass in the shop",
+            "award a badge",
+            "kick a player",
         ] {
-            assert_eq!(docs(topic), format!("Roblox: {topic}"));
+            let text = docs(topic);
+            if text != format!("Roblox: {topic}") {
+                wrong.push(format!("{topic}: {text}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

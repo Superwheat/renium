@@ -173,8 +173,8 @@ pub(crate) const ONLINE: &[(&str, &str, &str)] = &[
     ),
     (
         "oc data upsert",
-        "Write an entry of a live data store",
-        "entry value",
+        "Write the value of an entry of a live data store",
+        "entry",
     ),
     (
         "oc data revisions",
@@ -266,7 +266,7 @@ const PLAIN: &str = "something a an the all my of in into to from for on at with
 /// Words for a job that Roblox's documentation has pages on as well.
 const SHARED: &str = "start end run history property attribute click tap press button drag key \
     keyboard mouse walk jump phone tablet mobile memory lag profile marketplace share settings \
-    pass product value move character new create import export players color text point animation cycle motion \
+    pass product move character new create import export players color text point animation cycle motion \
     sound gamepad controller screen thumbnail icon";
 
 /// The most commands a misspelled name or a job is answered with.
