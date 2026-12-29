@@ -1066,22 +1066,23 @@ impl CachedProjection {
         }
         self.left_files = None;
         self.leave_to_readers(loaded, &stale)?;
-        let mut writes = Vec::with_capacity(moved.len());
+        let _span = crate::app::profile::span("changed sources copied");
         for (source, relative) in moved {
             let staged = self.copy.0.join(relative);
             if source.is_dir() {
                 fs::create_dir_all(staged)?;
                 continue;
             }
-            let bytes = unless_gone(fs::read(source))
-                .with_context(|| format!("Failed to read {}", source.display()))?;
-            match bytes {
-                Some(bytes) => writes.push((staged, bytes)),
-                None if staged.is_dir() => fs::remove_dir_all(staged)?,
-                None => _ = unless_gone(fs::remove_file(staged))?,
+            // One that is there may be read-only, or spelled in another case.
+            match staged.is_dir() {
+                true => fs::remove_dir_all(&staged)?,
+                false => _ = unless_gone(fs::remove_file(&staged))?,
+            }
+            if source.is_file() {
+                fs::create_dir_all(staged.parent().unwrap_or(&self.copy.0))?;
+                copy_source_file(source, &staged)?;
             }
         }
-        write_file_transaction(&writes)?;
         for service in stale {
             let held = self.services.remove(&service).is_some();
             let earlier = self.standing.remove(&service).is_some();
@@ -1307,6 +1308,7 @@ pub(super) fn projection_input_roots(
 }
 
 fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
+    let _span = crate::app::profile::span("source files looked at");
     let mut roots = BTreeSet::new();
     let mut store_roots = BTreeSet::new();
     projection_input_roots(loaded, &mut roots, &mut store_roots, &mut BTreeSet::new())?;

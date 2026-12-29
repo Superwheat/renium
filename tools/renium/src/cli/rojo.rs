@@ -980,6 +980,31 @@ mod tests {
         Ok(())
     }
 
+    /// Perforce keeps files read-only that nobody edits.
+    #[test]
+    fn a_read_only_script_that_changed_is_taken_into_the_kept_copy() -> Result<()> {
+        let root = temp_dir("rojo-read-only");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let project =
+            r#"{"name":"R","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#;
+        put(&root, &[("default.project.json", project)]);
+        let loaded = config::load_project(Some(&root.join("default.project.json")), None)?;
+        let script = root.join("src/A.luau");
+        for text in ["return 1", "return 22", "return 333"] {
+            let _ = fs::remove_file(&script);
+            put(&root, &[("src/A.luau", text)]);
+            let mut rights = fs::metadata(&script)?.permissions();
+            rights.set_readonly(true);
+            fs::set_permissions(&script, rights)?;
+            let stage = config::stage_to_read(&loaded, None)?;
+            let staged = stage.service_folders()?[0].join("A.luau");
+            assert_eq!(config::read_script(&staged)?, text);
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_next_process_reads_the_scripts_of_a_left_copy_where_the_project_has_them() -> Result<()>
