@@ -352,9 +352,10 @@ local function isFigure(instance)
 	end
 	return false
 end
--- How many lamps these reach.
+-- The lamps that these reach, those of one name together, or nil.
+local NAMED = 5
 local function lampsNear(things)
-	local count = 0
+	local counts, names = {}, {}
 	for _, light in workspace:QueryDescendants("Light") do
 		local at = light.Parent
 		local place = if at:IsA("Attachment") then at.WorldPosition elseif at:IsA("BasePart") then at.Position else nil
@@ -363,12 +364,20 @@ local function lampsNear(things)
 		end
 		for _, thing in things do
 			if thing[1]:IsA("BasePart") and (thing[1].Position - place).Magnitude < REACHES then
-				count += 1
+				local name = light:GetFullName()
+				if not counts[name] then
+					names[#names + 1] = name
+				end
+				counts[name] = (counts[name] or 0) + 1
 				break
 			end
 		end
 	end
-	return count
+	local more = #names - NAMED
+	for index, name in names do
+		names[index] = if counts[name] > 1 then `{counts[name]} {name}` else name
+	end
+	return if #names == 0 then nil else table.concat(names, ", ", 1, math.min(#names, NAMED)) .. if more > 0 then ` and {more} more` else ""
 end
 
 -- The outermost thing around an instance that does more than hold others.
@@ -495,8 +504,8 @@ function scene.changes(seconds)
 					loose = true
 				end
 			end
-			if lamps > 0 then
-				beside ..= `; makes {lamps} lamps draw their shadows again{if loose then ", also in `still`, for it is in no Model of its own" else ""}`
+			if lamps then
+				beside ..= `; makes these lamps draw their shadows again: {lamps}{if loose then "; also in `still`, for it is in no Model of its own" else ""}`
 			end
 		end
 		things[#things + 1] = { number = node.number, name = node.name, things = math.max(#instances, 1), holds = false, beside = beside }

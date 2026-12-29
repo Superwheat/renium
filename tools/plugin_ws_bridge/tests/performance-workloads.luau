@@ -439,7 +439,7 @@ for _, breaks in { false, true } do
 	turns = true
 	fan.children[1].Anchored = true
 	local changes = ask("changes", 0.05)
-	assert(#changes.things == 1 and changes.things[1].name == "Workspace.Fan" and string.match(changes.things[1].beside, "^CFrame %d+ a second; makes 1 lamps draw their shadows again$"))
+	assert(#changes.things == 1 and changes.things[1].name == "Workspace.Fan" and string.match(changes.things[1].beside, "^CFrame %d+ a second; makes these lamps draw their shadows again: Workspace.Pane.Lamp$"))
 	assert(#changes.others == 1 and string.find(changes.others[1], "Lighting: ClockTime ", 1, true) and not told.changed and not told.new)
 	local alone = ask("alone", { { changes.things[1].number }, {} })
 	assert(close(alone.less[1], { 0.1, 3, 1, 10, 6 }), "a fan that turns costs its own time and the shadows of the lamp")
