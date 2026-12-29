@@ -81,9 +81,13 @@ impl Swap {
         for entry in fs::read_dir(target).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let ours = name.to_str().is_some_and(is_of_update);
-            if entry.path().is_dir() {
+            // A link leads to files that are not Renium's.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 self.drop_others(&source.join(&name), &entry.path());
-            } else if !ours && !source.join(&name).exists() {
+            } else if kind.is_file() && !ours && !source.join(&name).exists() {
                 self.dropped.push(entry.path());
             }
         }
