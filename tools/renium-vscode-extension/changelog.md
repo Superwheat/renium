@@ -2,14 +2,17 @@
 
 ## Unreleased
 
+### New
+
 - **`rbx docs` answers questions from Renium's own guides.** A question in your own words now finds the section that answers it: `rbx docs which model costs the most gpu time` names `rbx perf scene` and shows its part of the guide. Before, most such questions got an unrelated page of Roblox's documentation. `rbx docs GUIDE WORDS`, such as `rbx docs capture-device sound`, prints one section.
 - **Agents hear of a ready tool when they start to build their own.** When a Luau chunk measures what things cost by switching them off, counts memory by hand, or leaves listeners running, its answer names the command for it, once per agent. The performance guide begins with a table of questions and commands.
 - **`rbx test --offline` runs any script.** It takes files outside `src` and `-` for a script on stdin, and shows what they print and return, so a module that only computes can be tried in a second without Studio.
 - **More of Roblox's values in tests without Studio.** Added are the missing functions of `CFrame` (`fromOrientation`, `fromEulerAnglesYXZ`, `fromAxisAngle`, `lookAlong`, `Lerp`, `ToOrientation`, `ToAxisAngle` and others), `Vector2`, and `Vector3`, `Random:NextUnitVector`, `Rect`, and `Ray`. A function that does not exist there is named in the error instead of "attempt to call a nil value".
 - **`rbx f` and `rbx q` with a service as the class.** `-c ServerStorage` that finds nothing says how to search below that service.
-- **A first push with `-u` after an import doubled instances.** In a project just imported with `rbx pi` from a place that Studio still had open since it saved it, `rbx ps FILE -u` could put the instances into Studio a second time, beside the old ones. Each is sent once now, and a value that differs is named as a conflict. A place that was doubled this way before keeps the extra copies; delete them in Studio.
+
 ### Fixes
 
+- **A first push with `-u` after an import doubled instances.** In a project just imported with `rbx pi` from a place that Studio still had open since it saved it, `rbx ps FILE -u` could put the instances into Studio a second time, beside the old ones. Each is sent once now, and a value that differs is named as a conflict. A place that was doubled this way before keeps the extra copies; delete them in Studio.
 - **`rbx ps --replace-studio` stays in force when the place opens again.** After a script had moved to another service in the files, a place that was closed without saving brought back the values of Studio that the push had replaced, and the next sync took them into the files. Renium now sends the values of the files again.
 - **Values taken out of `default.project.json`.** `rbx ps` now follows when the project file no longer gives a value: Studio gets the one of the service's store, or the default. Before, it could take the old value for a change made in Studio, leave it there, and report a conflict when the file gave another one later.
 
