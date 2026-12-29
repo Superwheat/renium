@@ -322,6 +322,59 @@ fn new_folders(
         .collect()
 }
 
+/// The services as the last push sent them, where the stage has nothing else
+/// than that and `held` but the `described` files.
+fn last_sent(
+    stage: &ExportProjectStage,
+    folders: (&Path, &Path),
+    held: &ProjectSnapshot,
+    (described, services): (&HashSet<PathBuf>, &[String]),
+) -> Result<Option<HashMap<String, SettingsBytecode>>> {
+    if !stage.lacked_by(held).is_empty() {
+        return Ok(None);
+    }
+    let before = (described.iter()).map(|path| match held.entries.get(path) {
+        Some(SnapshotEntry::File(bytes)) => Some((path.as_path(), Some(bytes.as_slice()))),
+        Some(_) => None,
+        None => Some((path.as_path(), None)),
+    });
+    match before.collect::<Option<BTreeMap<_, _>>>() {
+        Some(before) => config::services_last_sent(folders, services, &before),
+        None => Ok(None),
+    }
+}
+
+/// The services as the files of the stage make them where the `described` ones
+/// are as in `held`, which they are for so long.
+fn services_as_held(
+    stage: &ExportProjectStage,
+    folders: (&Path, &Path),
+    held: &ProjectSnapshot,
+    (described, services): (&HashSet<PathBuf>, &[String]),
+) -> Result<HashMap<String, SettingsBytecode>> {
+    let root = folders.0;
+    let paths = described.iter().cloned().collect::<Vec<_>>();
+    let sent = capture_snapshot(root, &paths)?;
+    let files = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
+    let absent = config::absent_folders(files.iter().map(PathBuf::as_path));
+    apply_snapshot_paths(root, described, held)?;
+    let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
+    let new = new_folders(stage, held, (described, services));
+    for (index, folder) in new.iter().enumerate() {
+        retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
+    }
+    let documents = config::services_to_send(folders, services, &stage.lacked_by(held));
+    for (index, folder) in new.iter().enumerate() {
+        retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
+    }
+    remove_path(&aside)?;
+    apply_snapshot_paths(root, described, &sent)?;
+    for folder in absent {
+        remove_path(&folder)?;
+    }
+    documents
+}
+
 /// What the `described` files of the stage change of the instances that the
 /// same files made in `held`.
 pub(super) fn described_changes(
@@ -332,29 +385,13 @@ pub(super) fn described_changes(
 ) -> Result<ReconcilePushPlan> {
     let root = &stage.project_root;
     let mut plan = ReconcilePushPlan::default();
-    let paths = described.iter().cloned().collect::<Vec<_>>();
     let services = services_for_snapshot_paths(context, described);
-    let sent = capture_snapshot(root, &paths)?;
-    let files = paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
-    let absent = config::absent_folders(files.iter().map(PathBuf::as_path));
-    apply_snapshot_paths(root, described, held)?;
-    let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
-    let new = new_folders(stage, held, (described, &services));
-    let lacked = stage.lacked_by(held);
-    for (index, folder) in new.iter().enumerate() {
-        retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
-    }
     let folders = (root.as_path(), Path::new(&context.root));
-    let held = config::services_to_send(folders, &services, &lacked);
-    for (index, folder) in new.iter().enumerate() {
-        retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
-    }
-    remove_path(&aside)?;
-    apply_snapshot_paths(root, described, &sent)?;
-    for folder in absent {
-        remove_path(&folder)?;
-    }
-    let (mut held, mut given) = (held?, config::services_to_send(folders, &services, &[])?);
+    let mut held = match last_sent(stage, folders, held, (described, &services))? {
+        Some(documents) => documents,
+        None => services_as_held(stage, folders, held, (described, &services))?,
+    };
+    let mut given = config::services_to_send(folders, &services, &[])?;
     let source = root.join(source);
     for service in services {
         let root_alone = |document: Option<&SettingsBytecode>| {
@@ -2015,7 +2052,23 @@ mod review_threshold_tests {
             let source = Path::new("src");
             let stage = ExportProjectStage::create(&root, source, &services)?;
             let before = Some(before).filter(|before| !before.is_empty());
-            let plan = described_changes(&context, (&stage, source), &with(before), &described)?;
+            let held = with(before);
+            let plan = described_changes(&context, (&stage, source), &held, &described)?;
+            // The same once the last push sent the files as they were.
+            apply_snapshot_paths(&root, &described, &held)?;
+            let _ = fs::remove_dir(root.join("src/shared/New"));
+            let sent = ExportProjectStage::create(&root, source, &services)?;
+            config::services_to_send((&sent.project_root, &root), &services, &[])?;
+            let folders = (stage.project_root.as_path(), root.as_path());
+            let known = last_sent(&stage, folders, &held, (&described, &services))?;
+            let left = known.with_context(|| format!("{path} composes its service again"))?;
+            let again = services_as_held(&stage, folders, &held, (&described, &services))?;
+            for service in &services {
+                let rows = |documents: &HashMap<String, SettingsBytecode>| {
+                    (documents.get(service)).map(|it| format!("{:?}", it.instances))
+                };
+                assert!(rows(&left) == rows(&again), "{path}");
+            }
             if before.is_none() {
                 let new = |place: &EditorInstancePath| place.path_segments.contains(&"New".into());
                 assert!(!plan.previous_paths.values().any(new));

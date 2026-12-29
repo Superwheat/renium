@@ -841,48 +841,138 @@ pub(crate) fn stage_pushed(
     only: Option<&BTreeSet<String>>,
 ) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
-    let key = fs::canonicalize(authored).unwrap_or_else(|_| absolute_path(authored));
-    // Pushes of one service and of another do not take each other's copy.
-    let services = loaded.project.tree.keys().map(String::as_str);
-    let key = key.join(services.collect::<Vec<_>>().join("+"));
+    let key = pushed_under(loaded, authored);
     stage_kept(loaded, &key, (&[], only), |inputs, last| {
-        let ProjectionInputs {
-            taken,
-            roots,
-            stamps,
-            digested,
-        } = inputs;
-        // The source root is there when a push sends something of it.
-        let source_root = loaded.root.join(&loaded.project.source_root);
-        stamps
-            .retain(|(root, below), _| !below.as_os_str().is_empty() || roots[root] != source_root);
-        let files = stamps.iter();
-        let files = files.filter(|(_, stamp)| matches!(stamp, ProjectionInputStamp::File(..)));
-        *digested = files.map(|(at, stamp)| (at.clone(), *stamp)).collect();
-        // The copy has the times of the files it is of.
-        let settled = |stamp: &ProjectionInputStamp| match stamp {
-            ProjectionInputStamp::File(_, Some(written)) => *written + left_copy::SETTLED < *taken,
-            _ => false,
-        };
-        let known = |at: &(String, PathBuf), stamp: &ProjectionInputStamp| {
-            let last = last.filter(|last| last.digested.get(at) == Some(stamp))?;
-            let digest = last.stamps.get(at)?;
-            settled(stamp).then_some(*digest)
-        };
-        (stamps.par_iter_mut()).try_for_each(|(at, stamp)| {
-            if let Some(digest) = known(at, stamp) {
-                *stamp = digest;
-            } else if matches!(stamp, ProjectionInputStamp::File(..)) {
-                let (root, below) = at;
-                let file = match below.as_os_str().is_empty() {
-                    true => roots[root].clone(),
-                    false => roots[root].join(below),
-                };
-                *stamp = ProjectionInputStamp::Holds(Sha256::digest(fs::read(file)?).into());
-            }
-            Ok(())
-        })
+        digest_inputs(loaded, inputs, last)
     })
+}
+
+/// What the kept copy of a push goes by: pushes of one service and of another
+/// do not take each other's.
+fn pushed_under(loaded: &LoadedProject, authored: &Path) -> PathBuf {
+    let key = fs::canonicalize(authored).unwrap_or_else(|_| absolute_path(authored));
+    let services = loaded.project.tree.keys().map(String::as_str);
+    key.join(services.collect::<Vec<_>>().join("+"))
+}
+
+/// Has the stamps of files tell what these hold, from `last` where the files
+/// have their times from before.
+fn digest_inputs(
+    loaded: &LoadedProject,
+    inputs: &mut ProjectionInputs,
+    last: Option<&ProjectionInputs>,
+) -> Result<()> {
+    let ProjectionInputs {
+        taken,
+        roots,
+        stamps,
+        digested,
+    } = inputs;
+    // The source root is there when a push sends something of it.
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    stamps.retain(|(root, below), _| !below.as_os_str().is_empty() || roots[root] != source_root);
+    let files = stamps.iter();
+    let files = files.filter(|(_, stamp)| matches!(stamp, ProjectionInputStamp::File(..)));
+    *digested = files.map(|(at, stamp)| (at.clone(), *stamp)).collect();
+    // The copy has the times of the files it is of.
+    let settled = |stamp: &ProjectionInputStamp| match stamp {
+        ProjectionInputStamp::File(_, Some(written)) => *written + left_copy::SETTLED < *taken,
+        _ => false,
+    };
+    let known = |at: &(String, PathBuf), stamp: &ProjectionInputStamp| {
+        let last = last.filter(|last| last.digested.get(at) == Some(stamp))?;
+        let digest = last.stamps.get(at)?;
+        settled(stamp).then_some(*digest)
+    };
+    (stamps.par_iter_mut()).try_for_each(|(at, stamp)| {
+        if let Some(digest) = known(at, stamp) {
+            *stamp = digest;
+        } else if matches!(stamp, ProjectionInputStamp::File(..)) {
+            let (root, below) = at;
+            let file = match below.as_os_str().is_empty() {
+                true => roots[root].clone(),
+                false => roots[root].join(below),
+            };
+            *stamp = ProjectionInputStamp::Holds(Sha256::digest(fs::read(file)?).into());
+        }
+        Ok(())
+    })
+}
+
+/// The stores of `services` from the copy that the last push of the project at
+/// `authored` left, where that has what `loaded` would with the files that
+/// `before` names as they were, or without those it has nothing of. None where
+/// anything else differs.
+pub(super) fn left_by_last_push(
+    loaded: &LoadedProject,
+    authored: &Path,
+    services: &[String],
+    before: &BTreeMap<&Path, Option<&[u8]>>,
+) -> Result<Option<HashMap<String, SettingsBytecode>>> {
+    let _span = crate::app::profile::span("services of the last push");
+    let (mut was, mut files) = (loaded.clone(), Vec::new());
+    for (path, bytes) in before {
+        if let Some((file, service)) = super::project_part(path) {
+            if loaded.root.join(file) != loaded.tree_file() {
+                return Ok(None);
+            }
+            super::parts::tree_with_part(&mut was.project.tree, service, *bytes)?;
+        } else {
+            files.push((loaded.root.join(path), *bytes));
+        }
+    }
+    let entry = projection_cache_entry(&pushed_under(&was, authored));
+    let project = hash_of(&was)?;
+    let cache = entry.lock_recover();
+    let Some(kept) = cache.as_ref().filter(|kept| kept.is_of(&project)) else {
+        return Ok(None);
+    };
+    if !services.iter().all(|name| kept.services.contains_key(name)) {
+        return Ok(None);
+    }
+    let mut inputs = projection_inputs(loaded)?;
+    digest_inputs(loaded, &mut inputs, Some(&kept.inputs))?;
+    let (last, now) = (&kept.inputs.stamps, &inputs.stamps);
+    let mut others = (now
+        .iter()
+        .filter(|(at, stamp)| last.get(*at) != Some(*stamp)))
+    .map(|(at, _)| at)
+    .chain(last.keys().filter(|at| !now.contains_key(*at)))
+    .collect::<HashSet<_>>();
+    let own = loaded.own_files();
+    // A folder comes with its first file and goes with its last one.
+    let around = |at: &(String, PathBuf)| {
+        let is_folder = [last, now].iter().any(|stamps| {
+            (stamps.get(at)).is_some_and(|stamp| matches!(stamp, ProjectionInputStamp::Directory))
+        });
+        let folder = inputs.roots.get(&at.0).map(|root| root.join(&at.1));
+        is_folder
+            && folder.is_some_and(|folder| files.iter().any(|(path, _)| path.starts_with(&folder)))
+    };
+    others.retain(|at| !around(at));
+    for (path, bytes) in files {
+        let place = (inputs.roots.iter())
+            .find_map(|(root, at)| Some((root.clone(), path.strip_prefix(at).ok()?.to_path_buf())));
+        let Some(place) = place.filter(|_| !own.contains(&path)) else {
+            return Ok(None);
+        };
+        let holds = bytes.map(|bytes| ProjectionInputStamp::Holds(Sha256::digest(bytes).into()));
+        if last.get(&place) != holds.as_ref() {
+            return Ok(None);
+        }
+        others.remove(&place);
+    }
+    if !others.is_empty() {
+        return Ok(None);
+    }
+    let mut documents = HashMap::new();
+    for service in services {
+        let store = service_settings_path(&kept.copy.0.join(service));
+        if store.is_file() {
+            documents.insert(service.clone(), SettingsBytecode::read_file(&store)?);
+        }
+    }
+    Ok(Some(documents))
 }
 
 /// The project in the copy that is kept under `key`.

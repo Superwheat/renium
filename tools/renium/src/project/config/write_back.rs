@@ -143,6 +143,21 @@ pub(crate) fn services_to_send(
     Ok(documents)
 }
 
+/// `services_to_send` with the files that `before` names as they were, where
+/// the last push left just that.
+pub(crate) fn services_last_sent(
+    (root, authored): (&Path, &Path),
+    services: &[String],
+    before: &BTreeMap<&Path, Option<&[u8]>>,
+) -> Result<Option<HashMap<String, SettingsBytecode>>> {
+    super::projection::left_by_last_push(
+        &load_project(None, Some(root))?,
+        authored,
+        services,
+        before,
+    )
+}
+
 /// Leaves of `places` those where the project at `root` neither maps nor makes
 /// anything.
 pub(crate) fn retain_unmade(root: &Path, places: &mut BTreeMap<Vec<String>, String>) -> Result<()> {

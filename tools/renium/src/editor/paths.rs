@@ -740,8 +740,8 @@ fn merge_source_files(
         {
             bail!(
                 "{} and {} are files of the same instance; rename or remove one of them",
-                previous.display(),
-                path.display()
+                config::project_file_of(&previous).display(),
+                config::project_file_of(path).display()
             );
         }
     }

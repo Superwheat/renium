@@ -64,7 +64,8 @@ pub(crate) use parts::{
 #[cfg(test)]
 pub(crate) use write_back::composed_services;
 pub(crate) use write_back::{
-    Unheld, UnheldKind, absent_folders, files_of, retain_unmade, services_to_send, unheld_note,
+    Unheld, UnheldKind, absent_folders, files_of, retain_unmade, services_last_sent,
+    services_to_send, unheld_note,
 };
 
 pub(crate) use projection::{
