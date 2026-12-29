@@ -4025,6 +4025,46 @@ fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Res
     Ok(())
 }
 
+/// The last save has the scripts in the other form of their files, one with the
+/// text that its file still has.
+#[test]
+fn a_script_whose_first_child_was_not_saved_keeps_one_file() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("other", "Other", "ModuleScript", "root"),
+            ],
+        )?;
+        day.save()?;
+        for (id, parent) in [("level", "tool"), ("part", "other")] {
+            let child = Node {
+                name: id.into(),
+                class: "Folder".into(),
+                parent: Some(parent.into()),
+                source: None,
+                value: None,
+                attributes: BTreeMap::new(),
+            };
+            day.studio.borrow_mut().nodes.insert(id.into(), child);
+        }
+        (day.studio.borrow_mut().nodes.get_mut("other").unwrap()).source =
+            Some("return 'edited'\n".into());
+        day.run("pl")?;
+        day.reopen()?;
+        let answer = day.run(command)?;
+        let files = ["Other/init.luau", "Tool/init.luau"];
+        let files = files.map(|file| Path::new("src/ReplicatedStorage").join(file));
+        assert_eq!(day.scripts()?, files, "{command}: {answer}");
+        let [files, studio] = day.stand()?;
+        assert!(files.contains("ReplicatedStorage/Tool/level"), "{command}");
+        assert_eq!(files, studio, "{command}: {answer}");
+    }
+    Ok(())
+}
+
 /// Live Sync keeps the last sync in its own record.
 #[test]
 fn a_pull_that_finds_nothing_after_live_sync_keeps_what_is_known_of_the_place() -> Result<()> {

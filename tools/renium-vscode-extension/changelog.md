@@ -155,6 +155,7 @@
 - **Parts below an instance with an empty name.** They can be read and edited. One such mesh also kept all others of a place from being loaded.
 - **A Studio beside another background process.** When a background process with a data folder of its own ran on the computer, a Studio could connect to that one, and `rbx so` ended after two minutes with "has not connected". It goes to the one that opened it.
 - **Ready for the next Studio on Windows.** In Studio 0.752, which Roblox hands out early so far, calls under Studio's login (`rbx access call HttpRbxApiService`) and uploads with it ended with 0xE413, every test loaded all of Studio's own panels first, and a test that ended while its game made a mesh could leave Studio hanging. Renium now finds what it needs for these in 0.752 as well.
+- **One file for each script.** Where Studio opened a place again that had not been saved since a script got its first child, `rbx lon` left that script in the files twice, as `Name.luau` and `Name/init.luau`.
 
 ## 0.7.8 - 2026-12-28
 
