@@ -698,12 +698,11 @@ def collab_local_relay(ctx: Context):
         g2, _ = _join(ctx, invite, "g2")
         ctx.expect((g2 / MAIN).read_text(encoding="utf-8") == original, f"second guest got {(g2 / MAIN).read_text(encoding='utf-8')!r}")
         room = invite.split("?token=")[0]
-        for name, token, code in (("g3", "badbadbadbad", "403"), ("g4", "bad", "401")):
-            _collab(ctx, ctx.root, "join", f"{room}?token={token}", "--name", name, "-r", str(ctx.root / name))
-        for name, code in (("g3", "403"), ("g4", "401")):
-            status = _until(ctx, lambda: (lambda s: s if "Still trying to reach the room" in str(s.get("error")) else None)(_collab(ctx, ctx.root / name, "status").json or {}), 40, f"{name} never reported the refused room")
-            ctx.expect(status.get("connected") is False and code in str(status.get("error")), f"{name}: {status}")
-            ctx.expect(sorted(p.name for p in (ctx.root / name).iterdir()) == [".renium"], f"{name} folder untouched")
+        for name, token in (("g3", "badbadbadbad"), ("g4", "bad")):
+            refused = _collab(ctx, ctx.root, "join", f"{room}?token={token}", "--name", name, "-r", str(ctx.root / name), ok=False)
+            ctx.expect_in("its token is not the room's", refused.error, f"{name} with another token")
+            left = [p.name for p in (ctx.root / name).iterdir()] if (ctx.root / name).is_dir() else []
+            ctx.expect(set(left) <= {".renium"}, f"{name} folder untouched: {left}")
     finally:
         _stop(ctx, ctx.root, *guests)
         _stop_relay(process, log)

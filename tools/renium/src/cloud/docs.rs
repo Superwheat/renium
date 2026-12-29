@@ -674,44 +674,6 @@ fn guide(topic: &str, spaced: bool, guides: &[Page]) -> Option<String> {
     Some(parts.join("\n"))
 }
 
-/// The section of Renium's guides that says most about these command lines,
-/// the one whose heading holds most words of the topic first, then one with a line
-/// that starts with a command: its heading and the lines that show one of them.
-pub(crate) fn section_on(topic: &str, lines: &[String], guides: &[(&str, &str)]) -> Option<String> {
-    let lines = lines.iter().map(|line| regex::escape(line));
-    let lines = lines.collect::<Vec<_>>().join("|");
-    let shown = Regex::new(&format!(r"(?:`|\brbx )(?:{lines})(?:\s|`|$)")).ok()?;
-    let mut best = ((0, false, 0), String::new());
-    for (file, text) in guides {
-        let blocks = blocks(text);
-        for (at, heading) in blocks.iter().enumerate() {
-            if level(heading) == 0 {
-                continue;
-            }
-            let own = blocks[at + 1..]
-                .iter()
-                .take_while(|block| level(block) == 0)
-                .flat_map(|block| block.lines())
-                .filter(|line| shown.is_match(line))
-                .collect::<Vec<_>>();
-            let named = heading.to_lowercase();
-            let named = topic
-                .split_whitespace()
-                .filter(|word| word.len() > 3 && named.contains(word))
-                .count();
-            let times = own.iter().map(|line| shown.find_iter(line).count());
-            let starts = |line: &&str| shown.find(line).is_some_and(|found| found.start() < 2);
-            let rank = (named, own.iter().any(starts), times.sum::<usize>());
-            if rank.2 > 0 && rank > best.0 {
-                let guide = file.trim_end_matches(".md");
-                let text = capped(&own, OVERVIEW_LIMIT, &format!("rbx docs {guide}"));
-                best = (rank, format!("{heading}\n{text}"));
-            }
-        }
-    }
-    Some(best.1).filter(|text| !text.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

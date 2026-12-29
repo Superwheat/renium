@@ -15,14 +15,17 @@ use serde_json::json;
 
 use super::config;
 use super::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
-use crate::app::output::{ReportedFailure, print_json_output};
+use crate::app::output::{ReportedFailure, print_json_output, prints_text};
 use crate::cli::syntax::is_luau_source;
 use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{rbx_property_descriptor, rbx_serialized_property_name_for_logical};
 use crate::system::files::path_key;
 
 const LONGEST_RUN: Duration = Duration::from_secs(120);
+/// The lines of a failed run of all tests that are shown, the last ones.
 const PRINTED: usize = 20;
+/// The characters shown of what scripts asked for by name print and return.
+const TOLD: usize = 12_000;
 
 /// The project as a place, whose instances the tests know by their row and
 /// one.
@@ -457,10 +460,65 @@ fn tests_under(folder: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The last `most` lines of what the scripts printed that fit an answer.
+fn last_lines(printed: &[String], most: usize) -> &[String] {
+    let mut room = TOLD;
+    let fits = |line: &&String| {
+        let left = room.checked_sub(line.len() + 1);
+        room = left.unwrap_or_default();
+        left.is_some()
+    };
+    let shown = printed.iter().rev().take(most).take_while(fits).count();
+    &printed[printed.len() - shown..]
+}
+
+/// What scripts without tests returned: as it is for one, by file for several.
+fn returned(report: &Table) -> mlua::Result<Option<serde_json::Value>> {
+    let mut texts = Vec::new();
+    for one in report.get::<Vec<Table>>("returned")? {
+        let mut text = one.get::<String>("text")?;
+        if text.len() > TOLD {
+            text.truncate(text.floor_char_boundary(TOLD));
+            text.push('…');
+        }
+        texts.push((one.get::<String>("file")?, text));
+    }
+    Ok(match texts.len() {
+        0 => None,
+        1 => texts.pop().map(|(_, text)| json!(text)),
+        _ => Some(json!(texts.into_iter().collect::<BTreeMap<_, _>>())),
+    })
+}
+
+/// Prints what the scripts printed and returned as `rbx l` does, so the result
+/// is left with how they ended.
+fn print_lines(result: &mut serde_json::Value) {
+    let result = result.as_object_mut().expect("the result is an object");
+    let printed = result.remove("printed");
+    let printed = printed.as_ref().and_then(serde_json::Value::as_array);
+    for line in printed.into_iter().flatten() {
+        println!("{}", line.as_str().unwrap_or_default());
+    }
+    match result.remove("returned") {
+        Some(serde_json::Value::String(text)) => println!("{text}"),
+        Some(serde_json::Value::Object(files)) => {
+            for (file, text) in &files {
+                println!("{file}: {}", text.as_str().unwrap_or_default());
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     let root = std::fs::canonicalize(config::load_project(project, None)?.root)?;
     let mut files = Vec::new();
+    let mut given = None;
     for path in asked {
+        if path == Path::new("-") {
+            given = Some(crate::app::context::read_stdin_to_string()?);
+            continue;
+        }
         let full = [std::path::absolute(path)?, root.join(path)];
         let found = full.iter().find(|path| path.exists());
         let found = found.with_context(|| format!("There is no {}", path.display()))?;
@@ -472,9 +530,9 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     if asked.is_empty() {
         files = tests_under(&root);
     }
-    if files.is_empty() {
+    if files.is_empty() && given.is_none() {
         bail!(
-            "No tests here: write NAME.spec.luau beside the module it tests, with describe, it and expect, or name the script (`rbx test --offline tests/Shop.luau`)"
+            "No tests here: write NAME.spec.luau beside the module it tests, with describe, it and expect, or name any script, in `src` or not (`rbx test --offline tests/Shop.luau`)"
         );
     }
     let place = Place::read(&root)?;
@@ -496,6 +554,13 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         }
         tests.push(test);
     }
+    if let Some(source) = given {
+        let test = lua.create_table()?;
+        test.set("name", "stdin")?;
+        test.set("source", source)?;
+        tests.push(test);
+    }
+    let scripts = tests.len();
     let host = host(&lua, &Rc::new(RefCell::new(place)))?;
     let code = lua
         .load(include_str!("unit_tests.luau"))
@@ -518,7 +583,7 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     let mut result = json!({
         "ok": failures.is_empty(),
         "passed": report.get::<usize>("passed")?,
-        "files": files.len(),
+        "files": scripts,
     });
     if skipped > 0 {
         result["skipped"] = json!(skipped);
@@ -531,10 +596,30 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         });
         result["failed"] = json!(failures.len());
         result["failures"] = json!(told.collect::<Vec<_>>());
+    }
+    // A run of all tests that passes says no more than that.
+    if !asked.is_empty() || !failures.is_empty() {
         let printed = report.get::<Vec<String>>("printed")?;
-        if !printed.is_empty() {
-            result["printed"] = json!(printed[printed.len().saturating_sub(PRINTED)..]);
+        let most = if asked.is_empty() {
+            PRINTED
+        } else {
+            usize::MAX
+        };
+        let shown = last_lines(&printed, most);
+        if !shown.is_empty() {
+            result["printed"] = json!(shown);
         }
+        if !asked.is_empty() && shown.len() < printed.len() {
+            result["printedBefore"] = json!(printed.len() - shown.len());
+        }
+    }
+    if !asked.is_empty()
+        && let Some(returned) = returned(&report)?
+    {
+        result["returned"] = returned;
+    }
+    if prints_text() {
+        print_lines(&mut result);
     }
     print_json_output(&result, false)?;
     match failures.is_empty() {

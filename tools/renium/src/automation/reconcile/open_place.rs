@@ -13,7 +13,7 @@ use crate::bytecode::references::PlacedStores;
 use crate::project::storage;
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::{
-    for_each_reference, strict_reference_path, visit_reference_objects_mut,
+    for_each_reference, for_each_reference_mut, strict_reference_path, visit_reference_objects_mut,
 };
 use crate::snapshot::export::is_store_path;
 
@@ -350,31 +350,33 @@ impl PlaceState {
         self.write(&open)
     }
 
-    /// Whether an instance that `held` had in its store at `path` moved since
-    /// the save, in the files to another store or in Studio `elsewhere`. The
-    /// store of `digest` that `files` synced since lacks it, but the place file
-    /// has it there still, with what Studio had done to it by then.
-    fn has_moved(
+    /// The instances that `held` had in its store at `path` where one of them
+    /// moved since the save, in the files to another store or in Studio
+    /// `elsewhere`, and that store beside the one of `digest` that `files`
+    /// synced since. This lacks them, but the place file has them there still,
+    /// with what Studio had done to them by then.
+    fn moved(
         &self,
         held: &SyncedFiles,
         (files, path, digest): (&SyncedFiles, &Path, &str),
         elsewhere: &BTreeSet<String>,
-    ) -> Result<bool> {
-        let Some(stores) = held.kept(path).zip(files.kept_as(path, digest)) else {
-            return Ok(false);
+    ) -> Result<Option<(HashSet<String>, [FileBytes; 2])>> {
+        let Some((was, now)) = held.kept(path).zip(files.kept_as(path, digest)) else {
+            return Ok(None);
         };
-        let gone = gone_between(stores.into())?;
-        if gone.is_empty() {
-            return Ok(false);
-        }
-        if gone.iter().any(|id| elsewhere.contains(id)) {
-            return Ok(true);
-        }
+        let gone = gone_between([was.clone(), now.clone()])?;
         // A push that left the store alone tells the last sync nothing of it.
+        let moved = !gone.is_empty()
+            && (gone.iter().any(|id| elsewhere.contains(id)) || self.others_have(path, &gone)?);
+        Ok(moved.then_some((gone, [was, now])))
+    }
+
+    /// Whether the files have one of `ids` in another store than that at `path`.
+    fn others_have(&self, path: &Path, ids: &HashSet<String>) -> Result<bool> {
         let own = self.root.join(path);
         let others = storage::store_files(&self.root)?.into_iter();
         for store in others.filter(|store| *store != own) {
-            if !gone.is_disjoint(&ids_in(SettingsBytecode::read_structure_file(&store)?)) {
+            if !ids.is_disjoint(&ids_in(SettingsBytecode::read_structure_file(&store)?)) {
                 return Ok(true);
             }
         }
@@ -422,12 +424,13 @@ impl PlaceState {
     /// Takes `changed`, what `files` last synced from Studio, for what the
     /// place file holds there, or `assumed` to. Where a sync has compared both
     /// sides since the last save the file has none of it. `compared` are the
-    /// paths at which this one did.
+    /// paths at which this one did, and `replaced` says that it had Studio hold
+    /// the files alone.
     fn learn(
         &self,
         files: &SyncedFiles,
         mut changed: Digests,
-        compared: impl IntoIterator<Item = PathBuf>,
+        (compared, replaced): (Vec<PathBuf>, bool),
         assumed: impl FnOnce() -> Option<Assumed>,
     ) -> Result<()> {
         let mut open = self.known.clone().unwrap_or_default();
@@ -438,17 +441,31 @@ impl PlaceState {
             changed.retain(|path, _| {
                 !known.contains(path) || is_store_path(path) && !held.hashes.contains_key(path)
             });
-            let mut moved = Vec::new();
+            let mut moved = PathMap::new();
             for (path, digest) in changed.iter().filter(|(path, _)| is_store_path(path)) {
                 if let Some(digest) = digest
-                    && self.has_moved(&held, (files, path, digest), &open.elsewhere)?
+                    && let Some((gone, stores)) =
+                        self.moved(&held, (files, path, digest), &open.elsewhere)?
                 {
-                    moved.push(path.clone());
+                    let store = match replaced {
+                        true => Some(with_moved(stores, &gone, (files, &changed), &compared)?),
+                        false => None,
+                    };
+                    moved.insert(path.clone(), store);
                 }
             }
-            changed.retain(|path, _| !moved.contains(path));
+            for (path, store) in moved {
+                // Studio has changes of its own there, but for those that the
+                // files just went over.
+                match store {
+                    Some(store) => {
+                        let digest = files.keep(&path, &store)?;
+                        changed.insert(path, Some(digest));
+                    }
+                    None => drop(changed.remove(&path)),
+                }
+            }
         }
-        let compared = compared.into_iter().collect::<Vec<_>>();
         if !open.elsewhere.is_empty() {
             let services = compared
                 .iter()
@@ -488,6 +505,123 @@ impl PlaceState {
 
 /// Files by their digests, none for one that is gone.
 pub(super) type Digests = PathMap<Option<String>>;
+
+/// The store of Studio that is `now` as the place file has it, which was saved
+/// before the instances `gone` moved out of it. What Studio had done to these
+/// by then is in the other stores of `changed`.
+fn with_moved(
+    [was, now]: [FileBytes; 2],
+    gone: &HashSet<String>,
+    changed: (&SyncedFiles, &Digests),
+    compared: &[PathBuf],
+) -> Result<Vec<u8>> {
+    let was = settings_document(Some(&SnapshotEntry::File(was)))?;
+    let mut now = settings_document(Some(&SnapshotEntry::File(now)))?;
+    put_back(&was, &mut now, gone);
+    for sides in own_in_studio(changed, compared)? {
+        take_own(sides, &mut now, gone);
+    }
+    encode_settings_bytecode(&now)
+}
+
+/// Puts the instances of `ids` that `was` had into `now`, with what refers to
+/// them.
+fn put_back(was: &SettingsBytecode, now: &mut SettingsBytecode, ids: &HashSet<String>) {
+    let ours = |row: &SettingsBytecodeInstance| ids.contains(&row.settings_id);
+    now.instances
+        .extend(was.instances.iter().filter(|row| ours(row)).cloned());
+    let rows = now.instances.iter().enumerate();
+    let at = rows
+        .map(|(row, instance)| (instance.settings_id.clone(), row))
+        .collect::<HashMap<_, _>>();
+    let named = |reference: &Map<String, Value>| {
+        let row = reference.get("instanceIndex")?.as_u64()?.checked_sub(1)?;
+        was.instances.get(usize::try_from(row).ok()?)
+    };
+    for instance in &was.instances {
+        let Some(row) = at.get(&instance.settings_id).copied() else {
+            continue;
+        };
+        let new = ours(instance);
+        if new {
+            let parent = (instance.parent_index).map(|parent| &was.instances[parent].settings_id);
+            now.instances[row].parent_index = parent.and_then(|parent| at.get(parent).copied());
+        }
+        for (name, value) in &instance.properties {
+            let mut leads = false;
+            for_each_reference(value, &mut |reference| {
+                leads |= named(reference).is_some_and(|target| new || ours(target));
+            });
+            if !leads {
+                continue;
+            }
+            let mut value = value.clone();
+            for_each_reference_mut(&mut value, &mut |reference| {
+                let target = named(reference).and_then(|target| at.get(&target.settings_id));
+                if let Some(row) = target {
+                    reference.insert("instanceIndex".to_string(), json!(row + 1));
+                }
+            });
+            now.instances[row].properties.insert(name.clone(), value);
+        }
+    }
+}
+
+/// The stores of Studio among `changed` that a sync `compared` and the last
+/// sync has otherwise, each with that one.
+fn own_in_studio(
+    (files, changed): (&SyncedFiles, &Digests),
+    compared: &[PathBuf],
+) -> Result<Vec<[SettingsBytecode; 2]>> {
+    let within = ScopeSet::new(compared);
+    let stores = changed.iter().filter_map(|(path, digest)| {
+        let digest = digest.as_ref()?;
+        (is_store_path(path) && within.contains(path)).then_some((path, digest))
+    });
+    let last = SyncedFiles::read(files.path.clone())?.unwrap_or_default();
+    let mut own = Vec::new();
+    for (path, digest) in stores {
+        if last.hashes.get(path) != Some(digest)
+            && let Some((studio, last)) = files.kept_as(path, digest).zip(last.kept(path))
+        {
+            let store = |bytes| settings_document(Some(&SnapshotEntry::File(bytes)));
+            own.push([store(studio)?, store(last)?]);
+        }
+    }
+    Ok(own)
+}
+
+/// Gives the instances of `ids` in `now` the values that Studio alone has.
+fn take_own(
+    [studio, last]: [SettingsBytecode; 2],
+    now: &mut SettingsBytecode,
+    ids: &HashSet<String>,
+) {
+    let synced = (last.instances.iter())
+        .map(|row| (row.settings_id.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    let changed = (studio.instances.iter())
+        .filter(|row| ids.contains(&row.settings_id))
+        .filter_map(|row| Some((row, *synced.get(row.settings_id.as_str())?)));
+    for (row, synced) in changed {
+        let Some(now) = (now.instances.iter_mut()).find(|it| it.settings_id == row.settings_id)
+        else {
+            continue;
+        };
+        for (name, value) in &row.properties {
+            let mut leads = false;
+            for_each_reference(value, &mut |_| leads = true);
+            if !leads && synced.properties.get(name) != Some(value) {
+                now.properties.insert(name.clone(), value.clone());
+            }
+        }
+        for (name, value) in &row.attributes {
+            if synced.attributes.get(name) != Some(value) {
+                now.attributes.insert(name.clone(), value.clone());
+            }
+        }
+    }
+}
 
 fn take_digests(hashes: &mut PathMap<String>, changed: Digests) {
     for (path, digest) in changed {
@@ -1053,6 +1187,8 @@ pub(super) struct Learned {
     /// last sync may keep others.
     contents: Vec<(PathBuf, FileBytes)>,
     compared: Vec<PathBuf>,
+    /// Whether the sync had Studio hold the files alone.
+    pub(super) replaced: bool,
     assumed: Option<Assumed>,
 }
 
@@ -1096,7 +1232,8 @@ impl Learned {
                 files.keep(&path, &store)?;
             }
         }
-        state.learn(&files, self.changed, self.compared, || self.assumed)
+        let compared = (self.compared, self.replaced);
+        state.learn(&files, self.changed, compared, || self.assumed)
     }
 }
 
@@ -1337,7 +1474,7 @@ pub(super) fn learn_taken(
         changed.retain(|path, _| !apart.contains(path));
         compared.retain(|path| !apart.contains(path));
     }
-    state.learn(&files, changed, compared, || *assumed)
+    state.learn(&files, changed, (compared, false), || *assumed)
 }
 
 /// Remembers the files `place` was just built from or imported into.
@@ -1477,6 +1614,25 @@ pub(crate) fn waits_alone(
     lost: &LostWork,
 ) -> Result<bool> {
     is_all_that_waits(context, &PairIdentity::from_context(context, bridge)?, lost)
+}
+
+/// The digests of the files that a Studio opened its place without, as the
+/// sync before had them.
+pub(super) fn lost_digests(root: &Path) -> PathMap<String> {
+    let notes = fs::read_dir(root.join(".renium").join(RECORD_DIR));
+    let notes = notes
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|note| note.path());
+    let mut lost = PathMap::new();
+    for note in notes.filter(|note| note.extension().is_some_and(|kind| kind == "open")) {
+        let open = fs::read(note).ok();
+        let open = open.and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
+        let files = open.into_iter().flat_map(|open| open.lost);
+        lost.extend(files.filter_map(|(path, digest)| Some((path, digest?))));
+    }
+    lost
 }
 
 fn is_all_that_waits(
@@ -1812,7 +1968,7 @@ mod tests {
         let learn = |synced: &str, assumed: Option<Assumed>, compared: &[PathBuf]| {
             let state = PlaceState::of(&root, place.to_str())?.unwrap();
             let changed = found.clone().map(|path| (path, Some(synced.to_string())));
-            let compared = compared.iter().cloned();
+            let compared = (compared.to_vec(), false);
             state.learn(&state.held()?, changed.into(), compared, || assumed)?;
             let state = PlaceState::of(&root, place.to_str())?.unwrap();
             let held = state.held()?.hashes;

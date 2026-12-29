@@ -518,6 +518,20 @@ fn values_unkept(
     Some(unkept)
 }
 
+impl Given<'_> {
+    /// Whether it gives each value that `other` does.
+    fn gives_all_of(&self, other: &Given<'_>) -> bool {
+        other.fields.iter().all(|other| {
+            let mut own = self.fields.iter().filter(|own| own.target == other.target);
+            own.any(|own| {
+                own.properties.is_superset(&other.properties)
+                    && own.attributes.is_superset(&other.attributes)
+                    && (own.tags || !other.tags)
+            })
+        })
+    }
+}
+
 impl ProjectionFieldOwner {
     fn gives(&self) -> bool {
         self.class_name
@@ -752,7 +766,7 @@ pub(super) fn described_as_held(
         (None, Some(files)) => before_edits(loaded, services, (&own, &places), files)?,
         (None, None) => Files::new(),
     };
-    let differing = (own.iter())
+    let mut differing = (own.iter())
         .filter(|(_, given)| !studio.holds(given, &now, &places))
         .map(|(path, _)| path.to_path_buf())
         .chain(
@@ -761,7 +775,8 @@ pub(super) fn described_as_held(
                 .cloned(),
         )
         .collect::<BTreeSet<_>>();
-    if differing.is_empty() {
+    let edited = sent.is_none() && before.keys().any(|path| own.contains_key(path.as_path()));
+    if differing.is_empty() && !edited {
         drop((own, places));
         return Ok((now, Files::new(), Vec::new()));
     }
@@ -778,6 +793,14 @@ pub(super) fn described_as_held(
     let then = then
         .as_ref()
         .map(|then| (then, then.files(), lookups(&then.services)));
+    // What Studio holds of a value that a file gives no more is the file's.
+    if let Some((_, files, _)) = then.as_ref().filter(|_| edited) {
+        let gives_less = |path: &&PathBuf| {
+            let given = [files, &own].map(|files| files.get(path.as_path()));
+            matches!(given, [Some(told), Some(now)] if !now.gives_all_of(told))
+        };
+        differing.extend(before.keys().filter(gives_less).cloned());
+    }
     let mut side = Files::new();
     let mut written = Vec::new();
     let mut unheld = BTreeMap::new();

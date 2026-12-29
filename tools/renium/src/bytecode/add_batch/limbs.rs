@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::bytecode::edit::rotation_rows;
 use crate::project::package_links::LinkCFrame;
+use crate::system::vector::{cross, dot, length, plus, unit};
 
 /// The joints of the left side and the middle of an R15 character, by the part
 /// each turns, with the part it hangs from and where it is on both.
@@ -101,31 +102,6 @@ fn place(joints: &Joints, part: &str, turned: &dyn Fn(&str) -> LinkCFrame) -> Li
         }
     }
     at
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-/// `a` with `by` times `b` added.
-fn plus(a: [f64; 3], b: [f64; 3], by: f64) -> [f64; 3] {
-    [0, 1, 2].map(|axis| a[axis] + by * b[axis])
-}
-
-fn length(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
-
-fn unit(a: [f64; 3]) -> [f64; 3] {
-    a.map(|part| part / length(a).max(1e-9))
 }
 
 /// What is left of `a` square to the unit `along`.

@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use super::*;
 use crate::system::LockRecover;
 
-const MOST_LINES: usize = 6;
+pub(super) const MOST_LINES: usize = 6;
+/// Of a thing, or of a whole folder of things, seen from every side.
+pub(super) const MOST_AROUND: usize = 30;
 pub(super) const REMEMBERED: Duration = Duration::from_secs(600);
 
 pub(super) type Pixels<'a> = (u32, u32, &'a [u8]);
@@ -179,11 +181,12 @@ fn share_of_middle((width, height, rgba): Pixels<'_>, is: impl Fn(&[u8]) -> bool
 
 /// The lines for a reply, worst first, what is new before what is not. One
 /// that this Studio was told in the last minutes is only named again, unless
-/// `named`: the call asked for it. What has the same fault shares a line.
+/// the call asked for it and for up to `named` lines. What has the same fault
+/// shares a line.
 pub(super) fn told(
     bridge: &BridgeServer,
     mut lines: Vec<Line>,
-    named: bool,
+    named: Option<usize>,
 ) -> Option<Vec<String>> {
     static TOLD: Mutex<Vec<(Instant, String, String)>> = Mutex::new(Vec::new());
     if lines.is_empty() {
@@ -206,14 +209,14 @@ pub(super) fn told(
         let known = memory
             .iter()
             .any(|(_, place, told)| *place == studio && *told == line);
-        if known && !named {
+        if known && named.is_none() {
             if again.len() < MOST_LINES {
                 again.push(place.to_string());
             }
             continue;
         }
         let alike = (faults.iter()).position(|(_, told)| told == fault && !fault.is_empty());
-        if alike.is_none() && faults.len() == MOST_LINES {
+        if alike.is_none() && faults.len() == named.unwrap_or(MOST_LINES) {
             more += 1;
             continue;
         }
@@ -812,7 +815,7 @@ mod tests {
             "lines": (0..7).map(|i| json!({ "t": format!("Hud.B{i}: {} px, too small to tap", 9 + i), "w": 50 + i })).collect::<Vec<_>>(),
             "world": [{ "t": "Workspace.Dummy: all of its parts are black", "w": 78 }],
         });
-        let first = told(&bridge, lines(&seen, None), false).unwrap();
+        let first = told(&bridge, lines(&seen, None), None).unwrap();
         assert_eq!(first.len(), 7);
         assert_eq!(first[6], "and 2 less serious");
         assert_eq!(first[0], "Workspace.Dummy: all of its parts are black");
@@ -822,10 +825,10 @@ mod tests {
             { "t": "Hud.B5: 12 px, too small to tap", "w": 55 },
         ] });
         assert_eq!(
-            told(&bridge, lines(&changed, None), false).unwrap(),
+            told(&bridge, lines(&changed, None), None).unwrap(),
             ["Hud.B5: 12 px, too small to tap", "as told before: Hud.B6"]
         );
-        let rest = told(&bridge, lines(&seen, None), false).unwrap();
+        let rest = told(&bridge, lines(&seen, None), None).unwrap();
         assert_eq!(
             rest[..2],
             [
@@ -834,14 +837,17 @@ mod tests {
             ]
         );
         assert!(rest[2].starts_with("as told before: Workspace.Dummy, Hud.B6"));
-        assert_eq!(told(&bridge, lines(&changed, None), true).unwrap().len(), 2);
-        assert_eq!(told(&bridge, lines(&json!({}), None), false), None);
+        assert_eq!(
+            told(&bridge, lines(&changed, None), Some(1)).unwrap().len(),
+            2
+        );
+        assert_eq!(told(&bridge, lines(&json!({}), None), None), None);
         let built = json!({ "edit": {
             "world": [{ "t": "Workspace.Tree: floats 1.0 studs above Workspace.Baseplate", "w": 80 }],
             "problem": "no camera",
         } });
         assert_eq!(
-            told(&bridge, lines(&built, None), false).unwrap(),
+            told(&bridge, lines(&built, None), None).unwrap(),
             [
                 "Workspace.Tree: floats 1.0 studs above Workspace.Baseplate",
                 "could not look at everything: no camera"
@@ -849,11 +855,11 @@ mod tests {
         );
         let steam = |share: u32| json!([{ "t": format!("Workspace.Pot.Steam: {share} % of its particles fly through Workspace.Roof"), "w": 64 }]);
         let both = json!({ "world": steam(36), "edit": { "world": steam(34) } });
-        let both = told(&bridge, lines(&both, None), false).unwrap();
+        let both = told(&bridge, lines(&both, None), None).unwrap();
         assert_eq!(both.len(), 1, "{both:?}");
         let alike = json!({ "world": (0..8).map(|i| json!({ "t": format!("Workspace.Rock[{i}]: has no texture"), "w": 60 }))
             .chain([json!({ "t": "Workspace.Door: does nothing", "w": 40 })]).collect::<Vec<_>>() });
-        let alike = told(&bridge, lines(&alike, None), false).unwrap();
+        let alike = told(&bridge, lines(&alike, None), None).unwrap();
         assert!(alike[0].ends_with("Workspace.Rock[5] and 2 more: has no texture"));
         assert_eq!(alike[1..], ["Workspace.Door: does nothing"]);
     }

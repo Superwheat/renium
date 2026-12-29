@@ -1,0 +1,174 @@
+find instances by class in the files without Studio | data#Find
+test --offline | playtest#Tests without Studio
+detach a chunk | runtime#Listeners
+detach | runtime#Listeners
+perf --repeat | performance#Memory leaks
+change many instances | data#Change instances;data#Many edits
+record sound of the game | capture-device#Sound;capture-device#Record motion
+keep a check | playtest#Kept checks
+same plane | capture-device#What
+measure memory of the client | performance#What costs
+limit bandwidth of a test | network#Lag
+which sounds take the most memory | performance#What costs
+perf memory by asset | performance#What costs
+memory by asset textures loaded on the client | performance#What costs
+perf analyze | performance-profiler#Look into
+benchmark every single thing | performance#Is it faster;performance#What costs
+what costs most fps | performance#What costs;performance#Is it faster
+what does each thing cost in fps | performance#What costs;performance#Is it faster
+measure what tanks fps | performance#What costs;performance#Is it faster;performance#What is slow
+switch things off one by one and measure the frame time | performance#Is it faster
+which model costs the most gpu time | performance#What costs
+compare two films | capture-device#Record motion
+compare two recordings | performance#Is it faster;capture-device#Record motion
+compare two pictures | capture-device#Does it still
+compare sounds | capture-device#Sound
+take turns studio | links#Several agents;playtest#Shared sessions;playtest#Start a session
+wait until another agent is done with studio | playtest#Shared sessions;links#Several agents;advanced#Studio is busy
+several agents one studio | links#Several agents;playtest#Shared sessions
+run a script without Studio | playtest#Tests without Studio
+run a module of the game without Studio | playtest#Tests without Studio
+run luau against the files | playtest#Tests without Studio
+test a pure module offline | playtest#Tests without Studio
+unit test | playtest#Tests without Studio
+keep a script running in the background of a test | runtime#Listeners
+my connection stops after two minutes | runtime#Listeners
+long running script in play | runtime#Listeners
+answer is cut off | runtime#Return the answer
+write the result to a file | runtime#Return the answer
+output too long | runtime#Return the answer
+name with a dot in a path | data#Name a target
+path with a space | data#Name a target
+pass arguments to a script | runtime#Run Luau
+same random seed every play | playtest#
+try a changed module without changing the project | runtime#;playtest#
+compare old and new version of a script | data-inspect#Compare
+see a model from all sides | capture-device#Capture a picture
+pictures at several graphics levels | capture-device#Capture a picture;capture-device#Render quality
+frame time of every frame | performance-profiler#Look into;performance#What is slow
+what takes time in a frame | performance#What is slow
+which script is slow | performance#What is slow;performance-profiler#Look
+shadows cost | performance#What costs
+what changed between two saved places | data-inspect#Compare
+list all lights | data#Find
+count parts by material | data#Find
+find memory leak | performance#Memory leaks
+wait for a condition in the game | runtime#Wait for;playtest#Wait for
+move the player to a place | input#Walk to
+simulate a phone | capture-device#Phones
+mute sound in background | advanced#Mute
+stop the daemon | advanced#;configuration#
+read the console output of a play | runtime#Read the console
+quality level | capture-device#Render quality
+recording | capture-device#Record motion
+captures | capture-device#Capture
+video | capture-device#Record motion;capture-device#A clip
+fuzz | runtime#Many players
+crowd | runtime#Many players
+rejoin | playtest#
+record sound of a play | capture-device#Sound;capture-device#Record motion
+gfx | capture-device#Render quality
+devices | capture-device#Phones
+fps | performance#What is slow;performance#Unfocused
+checks | playtest#Kept checks
+access call | data-properties#Protected
+why is my game laggy | performance#;best-practices/performance#
+unused scripts | data#Search scripts
+reset player data | playtest#Tests that save;runtime#Read or repair;best-practices/saves#
+type text into a box | input#The actions
+count instances | data#Find
+find unused modules | data#Search scripts
+save data between tests | playtest#Tests that save
+which effect is expensive to draw | performance#What costs
+draw calls of a model | performance#What costs
+how many triangles are in view | performance#What costs
+is my change faster | performance#Is it faster
+compare two builds for speed | performance#Is it faster
+the frame rate drops when a bomb explodes | performance#What something costs
+spikes | performance#What is slow
+busiest remotes | performance#What costs
+what grows in memory over time | performance#Memory leaks
+instances that luau still holds | performance#Memory leaks
+window not focused draws slowly | performance#Unfocused
+microprofiler of a phone | performance#MicroProfiler captures from a phone
+test with 40 players | runtime#Many players;performance#
+cheating client | runtime#Many players
+streaming out | runtime#Many players
+receipts | runtime#Several servers
+matchmaking test | runtime#Several servers
+teleport between places | runtime#Several servers
+repair a save | runtime#Read or repair
+listener ended | runtime#Listeners
+connect ends | runtime#Listeners
+print does not show up | runtime#Read the console;runtime#Return the answer;runtime#Listeners
+timeout of a luau run | runtime#Run Luau
+double quotes get lost in powershell | runtime#Run Luau
+film an explosion | capture-device#Effects and hits;capture-device#Record motion;capture-device#Start at
+start recording when an event fires | capture-device#Start at
+trailer clip | capture-device#A clip
+does the map still look the same | capture-device#Does it still
+picture of a closed window | capture-device#Capture a closed
+notch of the phone | capture-device#Phones;input#
+is the sound too loud | capture-device#Sound
+gamepad test | input#Gamepad
+pinch | input#Fingers;input#The actions
+purchase prompt in the test | input#Roblox prompts
+walk through an obby | input#Walk to
+gui elements on the screen | input#See what
+script to csv translations | data#Translations
+make an animation | data#Animations
+figma import | data#UI from
+check for type errors | data#Check scripts
+viruses in free models | data#Search scripts;data#Check scripts
+who changed this and when | links#Version control
+merge conflict in git | links#Version control
+shared code across places | links#
+work live with a friend | links#Live collab
+open two studios | advanced#
+studio is frozen | advanced#Studio is busy
+no window server linux | advanced#;capture-device#Linux
+update renium | advanced#Update
+exclude a folder from sync | configuration#Leave
+map a folder | configuration#Map folders
+revert files | sync#File-backed
+both sides changed | sync#Sync conflicts
+write to a protected property | data-properties#Protected
+upload a sound | opencloud-assets#Upload images
+make a model with ai | opencloud-assets#Generate
+unban | opencloud-resources#Bans
+rolling restart of servers | opencloud-resources#Restart
+publish without studio | publishing#Publish without
+unsaved changes | publishing#Is the work
+wally packages | projects#Wally;rojo#Packages
+write a plugin for rbx | plugins#Write
+use a studio plugin | plugins#Use Studio
+slow computer | performance-profiler#Play as
+high ping | network#Lag
+packet loss | network#Lag
+add a part | data#Change instances
+delete an instance | data#Change instances
+remove instance | data#Change instances
+rename an instance | data#Change instances
+rename | data#Change instances
+move an instance | data#Change instances
+copy an instance | data#Change instances
+set a property | data#Change instances
+change a property | data#Change instances
+set attribute | data#Change instances
+create a script | data#Change scripts
+write a new script | data#Change scripts
+delete a script | data#Change
+find instances by class | data#Find
+run code | runtime#Run Luau
+run luau | runtime#Run Luau
+run code on the server | runtime#Run Luau
+test the game | playtest#Test a change;playtest#Start
+test a change | playtest#Test a change
+run a test | playtest#Test a change;playtest#Kept
+stop the game | playtest#Restart after
+save the place | publishing#Is the work
+perf | performance#
+late joiner | playtest#Several players
+player leaves the game | playtest#Several players
+setup before each test | playtest#Setup
+what does a joining player wait for | playtest#What a joining

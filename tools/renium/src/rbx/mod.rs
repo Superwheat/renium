@@ -8,3 +8,4 @@ mod model_format_tests;
 
 pub(crate) mod import_rows;
 pub(crate) mod place_paths;
+pub(crate) mod union;

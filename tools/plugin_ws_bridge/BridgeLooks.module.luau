@@ -47,6 +47,10 @@ local FLICKER_STUDS = 0.1
 local FLICKER_SEEN = 0.002
 -- What fills most of a picture from this near is in the way.
 local NEAR_WALL = 4
+-- The middle and what is near the corners, whichever axis a face is square to.
+local CORNERS = { Vector3.zero, Vector3.one, Vector3.new(1, -1, -1), Vector3.new(-1, 1, -1), Vector3.new(-1, -1, 1) }
+-- Nobody looks at a face with less room than this before it.
+local CAMERA_ROOM = 2.5
 -- What of a thing the picture has to wait for.
 local CONTENTS = {
 	MeshPart = { "MeshId", "TextureID" },
@@ -133,7 +137,7 @@ function BridgeLooks.wrongInWorld(thing, say)
 		say(78, "all of its parts are black")
 	end
 	for _, face in thing.faces or {} do
-		say(70, `the {face.side} side with its SurfaceGui is against %s`, face.by)
+		say(70, `the {face.side} side with its {face.with} is against %s`, face.by)
 	end
 	if thing.lost and thing.lost > 0 then
 		say(66, `{if thing.lost == thing.meshes then "its" else `{thing.lost} of its {thing.meshes}`} meshes did not load, so nothing shows there`)
@@ -600,6 +604,25 @@ function BridgeLooks.create(context)
 		return part:IsA("Part") and part.Shape == Enum.PartType.Block and part.Transparency < 0.1
 	end
 
+	-- What stands right in front of a whole side of a part with this picture.
+	local function coverOf(plate, side: Enum.NormalId, picture)
+		local out, cover = Vector3.FromNormalId(side), nil
+		local others = OverlapParams.new()
+		others:AddToFilter(plate)
+		for _, spot in SPOTS do
+			local along = Vector3.new(out.Y, out.Z, out.X) * spot[1] + Vector3.new(out.Z, out.X, out.Y) * spot[2]
+			local place = CFrame.new(plate.CFrame * (plate.Size / 2 * (out + along) + out * 0.3))
+			cover = nil
+			for _, part in workspace:GetPartBoundsInBox(place, Vector3.one * 0.05, others) do
+				cover = if fillsItsBox(part) then part else cover
+			end
+			if cover == nil then
+				return nil
+			end
+		end
+		return { side = side.Name, by = cover, with = picture.ClassName }
+	end
+
 	-- A decal shows on a part that is itself clear.
 	local function isSeen(part): boolean
 		local decal = if part.Transparency < 0.95 then nil else part:FindFirstChildWhichIsA("FaceInstance")
@@ -621,6 +644,25 @@ function BridgeLooks.create(context)
 			add(part)
 		end
 		return parts
+	end
+
+	api.partsOf = partsOf
+
+	-- What a folder holds, one thing after the other, or the thing itself.
+	function api.things(target)
+		if not (target:IsA("Folder") or target == workspace) or context.effects.isOne(target) then
+			return { target }
+		end
+		local things = {}
+		for _, child in target:GetChildren() do
+			if child:IsA("Folder") then
+				local inner = api.things(child)
+				table.move(inner, 1, #inner, #things + 1, things)
+			elseif #partsOf(child) > 0 then
+				table.insert(things, child)
+			end
+		end
+		return things
 	end
 
 	-- How far a box of `size` at `place` reaches along each axis.
@@ -1043,12 +1085,13 @@ function BridgeLooks.create(context)
 		local bottom = math.huge
 		for _, name in if person then { "LeftFoot", "RightFoot", "Left Leg", "Right Leg" } else {} do
 			local foot = target:FindFirstChild(name)
-			if foot and foot:IsA("BasePart") then
+			if foot and foot:IsA("BasePart") and foot:FindFirstChildWhichIsA("Bone", true) == nil then
 				bottom = math.min(bottom, foot.Position.Y - foot.Size.Y / 2)
 			end
 		end
-		-- The box of a rig of its own kind can reach lower than what is drawn.
-		local footed = bottom < math.huge or person == nil or named or not RunService:IsRunning()
+		-- The box of a rig of its own kind can reach lower than what is drawn, and
+		-- bones move what is drawn out of the box.
+		local footed = bottom < math.huge or not (thing.alive and RunService:IsRunning())
 		if bottom == math.huge then
 			bottom = box.Position.Y - half.Y
 		end
@@ -1096,27 +1139,24 @@ function BridgeLooks.create(context)
 			thing.black, thing.gray, thing.lost, thing.failed, thing.inside = nil, 0, 0, nil, nil
 			return thing
 		end
+		local shown = {}
 		thing.faces = {}
 		local front, signs = box.LookVector, 0
 		for _, gui in target:GetDescendants() do
 			if gui:IsA("SurfaceGui") and gui.Enabled then
 				local plate = gui.Adornee or gui.Parent
 				if plate and plate:IsA("BasePart") and gui:FindFirstChildWhichIsA("GuiObject") then
-					local out = Vector3.FromNormalId(gui.Face)
-					local side = plate.CFrame * (out * plate.Size / 2)
-					local way = plate.CFrame:VectorToWorldSpace(out)
 					signs += 1
-					front = if person then front else way
-					local near = OverlapParams.new()
-					near:AddToFilter(plate)
-					for _, by in workspace:GetPartBoundsInBox(CFrame.new(side + way * 0.3), Vector3.one * 0.05, near) do
-						if fillsItsBox(by) then
-							table.insert(thing.faces, { side = gui.Face.Name, by = by })
-							break
-						end
-					end
+					front = if person then front else plate.CFrame:VectorToWorldSpace(Vector3.FromNormalId(gui.Face))
+					table.insert(thing.faces, coverOf(plate, gui.Face, gui))
 				end
+			elseif gui:IsA("Decal") and gui.Transparency < 0.95 and gui.Parent:IsA("Part") and shown[gui.Parent] ~= false then
+				-- A crate stands on one of its pictures, and the others show.
+				shown[gui.Parent] = coverOf(gui.Parent, gui.Face, gui) or false
 			end
+		end
+		for _, face in shown do
+			table.insert(thing.faces, face or nil)
 		end
 		local isPlayer = person and game:GetService("Players"):GetPlayerFromCharacter(target)
 		if spawn and not isPlayer and (person or signs == 1 and #thing.faces == 0 and math.abs(front.Y) < 0.5) then
@@ -1212,7 +1252,8 @@ function BridgeLooks.create(context)
 	end
 
 	-- The part of two faces in one plane that both cover, in studs along the
-	-- block of the first one, and its middle in the world.
+	-- block of the first one, and its middle and places near its corners in the
+	-- world.
 	local function shared(one, other)
 		local place = one.part.CFrame:ToObjectSpace(other.part.CFrame)
 		for _, axis in { place.XVector, place.YVector } do
@@ -1233,7 +1274,27 @@ function BridgeLooks.create(context)
 		if #sides < 2 then
 			return nil
 		end
-		return sides, one.part.CFrame * ((low + high) / 2 * flat + one.normal * own)
+		local middle, spots = (low + high) / 2 * flat + one.normal * own, {}
+		for _, corner in CORNERS do
+			table.insert(spots, one.part.CFrame * (middle + size * 0.4 * corner))
+		end
+		return sides, spots
+	end
+
+	-- Whether something that one does not see through is between two points.
+	local function isHidden(from: Vector3, to: Vector3): boolean
+		local params = RaycastParams.new()
+		params.IgnoreWater = true
+		for _ = 1, 10 do
+			local hit = workspace:Raycast(from, to - from, params)
+			if hit == nil then
+				return false
+			elseif hit.Instance.Transparency < 0.1 and hit.Instance.LocalTransparencyModifier < 0.5 then
+				return true
+			end
+			params:AddToFilter(hit.Instance)
+		end
+		return true
 	end
 
 	-- Where faces of blocks lie in one plane, look different and show, so that
@@ -1283,9 +1344,9 @@ function BridgeLooks.create(context)
 					elseif math.abs(one.away - other.away) > SAME_PLANE or one.out:Dot(other.out) < 0.99999 or looksLike(one.part, other.part) then
 						continue
 					end
-					local both, middle = shared(one, other)
+					local both, spots = shared(one, other)
 					if both then
-						table.insert(found, { one = one.part, other = other.part, side = one.side.Name, otherSide = other.side.Name, sides = both, area = both[1] * both[2], middle = middle, out = one.out })
+						table.insert(found, { one = one.part, other = other.part, side = one.side.Name, otherSide = other.side.Name, sides = both, area = both[1] * both[2], spots = spots, out = one.out })
 					end
 				end
 			end
@@ -1293,8 +1354,9 @@ function BridgeLooks.create(context)
 		return found
 	end
 
-	-- Lines for what flickers among `parts` where `counts` says it matters.
-	local function flickerLines(parts, seconds: number, counts)
+	-- Lines for what flickers among `parts` where `counts` says it matters and
+	-- one of its places `shows`.
+	local function flickerLines(parts, seconds: number, counts, shows)
 		local found, seen, names, known = flickering(parts, seconds), {}, {}, {}
 		table.sort(found, function(a, b)
 			return a.area > b.area
@@ -1305,11 +1367,15 @@ function BridgeLooks.create(context)
 			if met[place.other] or not counts(place) then
 				continue
 			end
-			local covered = false
-			for _, by in workspace:GetPartBoundsInRadius(place.middle + place.out * 0.05, 0.02) do
-				covered = covered or by.Transparency < 0.1
+			local open = false
+			for _, spot in place.spots do
+				local covered = false
+				for _, by in workspace:GetPartBoundsInRadius(spot + place.out * 0.05, 0.02) do
+					covered = covered or by.Transparency < 0.1
+				end
+				open = open or not covered and shows(spot + place.out * 0.05, place.out)
 			end
-			if not covered then
+			if open then
 				known[place.one], known[place.other] = met, known[place.other] or {}
 				met[place.other], known[place.other][place.one] = true, true
 				table.insert(seen, place)
@@ -1371,10 +1437,19 @@ function BridgeLooks.create(context)
 				place.one, place.other, place.side = place.other, place.one, place.otherSide
 			end
 			return own[place.one]
+		end, function(spot, out)
+			local across = CFrame.lookAt(Vector3.zero, out)
+			for _, way in { out, out + across.XVector, out - across.XVector, out + across.YVector, out - across.YVector } do
+				if not isHidden(spot, spot + way.Unit * CAMERA_ROOM) then
+					return true
+				end
+			end
+			return false
 		end)
 	end
 
-	-- What flickers in view, as far as it is large enough to be seen there.
+	-- What flickers in view, as far as it is large enough to be seen there and
+	-- nothing stands before it.
 	local function flickersInView(camera)
 		local eye, params = camera.CFrame.Position, OverlapParams.new()
 		params.MaxParts = 1500
@@ -1386,9 +1461,11 @@ function BridgeLooks.create(context)
 			end
 		end
 		return flickerLines(parts, FLICKER_SECONDS / 8, function(place)
-			local to = place.middle - eye
-			local _, shown = camera:WorldToViewportPoint(place.middle)
-			return shown and place.out:Dot(to) < 0 and place.area * -place.out:Dot(to.Unit) / to:Dot(to) > FLICKER_SEEN
+			local to = place.spots[1] - eye
+			return place.out:Dot(to) < 0 and place.area * -place.out:Dot(to.Unit) / to:Dot(to) > FLICKER_SEEN
+		end, function(spot)
+			local _, shown = camera:WorldToViewportPoint(spot)
+			return shown and not isHidden(eye, spot)
 		end)
 	end
 
@@ -2032,8 +2109,8 @@ function BridgeLooks.create(context)
 
 	-- What looks wrong in the world: for `target` or the things it holds, for
 	-- what changed in Edit, or for the characters near the camera of a running
-	-- game.
-	function api.world(target)
+	-- game. Faces in one plane are judged with the shape where it is `shaped`.
+	function api.world(target, shaped: boolean?)
 		begin()
 		if target then
 			local holds, lines, rest = holdsThings(target), nil, nil
@@ -2045,7 +2122,7 @@ function BridgeLooks.create(context)
 				lines = linesFor({ target }, onlySpawn(), "named")
 			end
 			table.move(unshown(target), 1, MOST_LINES, #lines + 1, lines)
-			if target:IsDescendantOf(workspace) then
+			if target:IsDescendantOf(workspace) and not shaped then
 				table.move(flickersOf({ target }), 1, 1, #lines + 1, lines)
 			end
 			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
@@ -2174,6 +2251,8 @@ function BridgeLooks.create(context)
 	function api.looks(params)
 		if params.soft then
 			return { ok = true, solid = solidOf(params.soft) }
+		elseif params.shape then
+			return context.shapes(params)
 		end
 		local _, _, screen = context.screenArea()
 		local size = screen:Max(workspace.CurrentCamera.ViewportSize)
@@ -2192,7 +2271,7 @@ function BridgeLooks.create(context)
 		end
 		if params.world then
 			local ok, lines, rest = pcall(function()
-				return api.world(if params.target then assert(api.find(params.target)) else nil)
+				return api.world(if params.target then assert(api.find(params.target)) else nil, params.shaped)
 			end)
 			begin()
 			if ok then

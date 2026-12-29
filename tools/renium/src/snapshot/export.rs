@@ -247,6 +247,8 @@ pub(crate) struct ExportProjectStage {
     /// Stores that know the ids of the files' and go there in the order they
     /// stand in, as the script files beside them do.
     placed: HashSet<PathBuf>,
+    /// Stores that took no instance from Studio which refers to another one.
+    pub(crate) refer_within: HashSet<PathBuf>,
     link_restore: Option<PullLinkRestore>,
     restored_links: Vec<Value>,
     studio_overrides: StudioOverrides,
@@ -731,6 +733,7 @@ impl ExportProjectStage {
             projection,
             settings_already_aligned: false,
             placed: HashSet::new(),
+            refer_within: HashSet::new(),
             link_restore: None,
             restored_links: Vec::new(),
             studio_overrides: PathMap::new(),
@@ -1312,6 +1315,10 @@ impl ExportProjectStage {
         staged: &PathMap<PublishEntryState>,
     ) -> Result<Vec<PathBuf>> {
         let mut named = Vec::new();
+        let stores = stores
+            .iter()
+            .filter(|store| !self.refer_within.contains(*store));
+        let stores = stores.collect::<Vec<_>>();
         if self.pull_guard.is_none() || stores.is_empty() {
             return Ok(named);
         }
@@ -6348,7 +6355,9 @@ mod publication_tests {
         }
         drop(first);
         fs::remove_dir_all(root.join("shared/Gone")).unwrap();
-        fs::rename(root.join("shared/kit.luau"), root.join("shared/Kit.luau")).unwrap();
+        // Wine leaves a file as it is where only the case of its name changes.
+        fs::rename(root.join("shared/kit.luau"), root.join("shared/kit")).unwrap();
+        fs::rename(root.join("shared/kit"), root.join("shared/Kit.luau")).unwrap();
         fs::remove_dir_all(root.join("shared/Turns")).unwrap();
         write("shared/Turns", "a file now");
         write("shared/Deep/Er/D.luau", "return 5");
@@ -8555,6 +8564,81 @@ mod publication_tests {
                 let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
                 let published = stage.publish(root, false)?;
                 assert!(published.conflicts.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    /// A value that a file gave at the last sync and Studio still holds is no
+    /// change of Studio, also where the file no longer gives it.
+    #[test]
+    fn what_a_file_no_longer_gives_is_no_change_of_studio() -> Result<()> {
+        let service = "Lighting".to_string();
+        let services = std::slice::from_ref(&service);
+        let source = Path::new("src");
+        for own in [None, Some(3.0)] {
+            for [before, after] in [
+                [r#"{"Brightness":1.5}"#, "{}"],
+                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":9}"#],
+                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":8}"#],
+            ] {
+                let mut fixture = Fixture::new();
+                drop(fixture.stage.take());
+                let root = &fixture.root;
+                let give = |values: &str| {
+                    let tree = format!(r#"{{"Lighting":{{"$properties":{values}}}}}"#);
+                    let project =
+                        format!(r#"{{"schemaVersion":1,"sourceRoot":"src","tree":{tree}}}"#);
+                    fs::write(root.join("renium.project.jsonc"), project)
+                };
+                give(before)?;
+                let store = crate::project::storage::service_store(&root.join("src/Lighting"));
+                let mut document =
+                    crate::bytecode::add_batch::new_store_document(&store, &service)?;
+                if let Some(own) = own {
+                    (document.instances[0].properties).insert("Brightness".into(), json!(own));
+                }
+                document.write_file(&store)?;
+                let project = root.join("renium.project.jsonc");
+                let _selection =
+                    crate::app::context::select_automation_for_thread(None, project, None);
+                let state = root.join(".renium/reconcile/pair.pull.rmp");
+                let scopes = service_publish_paths(root, source, services)?;
+                SyncedFiles {
+                    path: state.clone(),
+                    ..Default::default()
+                }
+                .remember(
+                    &scopes,
+                    &[],
+                    &collect_publish_hashes(root, &scopes)?,
+                    SettledFiles::new(),
+                )?;
+                let held = ExportProjectStage::create(root, source, services)?;
+                let captured = held.import_project_root.join(&service);
+                give(after)?;
+                let files = SyncedFiles::read(state)?.unwrap();
+                let mut stage = ExportProjectStage::create(root, source, services)?;
+                let copy = stage.import_project_root.join(&service);
+                fs::remove_dir_all(&copy)?;
+                copy_isolated_path(&captured, &copy)?;
+                let copied = crate::system::files::service_settings_path(&copy);
+                let mut document = SettingsBytecode::read_file(&copied)?;
+                (document.instances[0].properties).insert("GlobalShadows".into(), json!(true));
+                document.write_file(&copied)?;
+                stage.pull_guard = Some(files.guard());
+                stage.last_sync = Some(files);
+                stage.unkept = Mutex::new(UnkeptValues::Changed);
+                stage.finish_projection(false)?;
+                let part = Path::new("renium.project.jsonc").join(&service);
+                let part = config::ProjectParts::default().read(&stage.project_root, &part)?;
+                let part: Value = serde_json::from_slice(&part.context("No part")?)?;
+                let held: Value = serde_json::from_str(before)?;
+                assert_eq!(part, json!({ "$properties": held }), "{own:?} {after}");
+                let store = stage.project_root.join(store.strip_prefix(root)?);
+                let store = SettingsBytecode::read_file(&store)?;
+                let held = store.instances[0].properties.get("Brightness");
+                assert_eq!(held.cloned(), own.map(|own| json!(own)), "{after}");
             }
         }
         Ok(())
