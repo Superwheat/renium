@@ -1653,6 +1653,9 @@ impl ExportProjectStage {
                     }
                     self.active = false;
                 }
+                if cfg!(target_os = "linux") && replaces && destination.is_dir() {
+                    tell_watchers(project_root, relative, &current);
+                }
                 // The replacement goes where the path it replaces is kept, and
                 // the two change places in one step: a Git command that found
                 // the path missing would take it for deleted.
@@ -1692,7 +1695,7 @@ impl ExportProjectStage {
                     if let Some(swap) = swaps.last_mut() {
                         swap.placed = true;
                     }
-                    if replaces && destination.is_dir() {
+                    if cfg!(not(target_os = "linux")) && replaces && destination.is_dir() {
                         tell_watchers(project_root, relative, &current);
                     }
                     #[cfg(test)]
@@ -4577,27 +4580,33 @@ fn copy_isolated_file(source: &Path, destination: &Path) -> Result<()> {
         .with_context(|| format!("Failed to stage {}", source.display()))
 }
 
-/// Sets the last write of each file at `relative` that was there before to
-/// what it is. A watcher is told of a folder that took the place of another,
-/// but not of the files in it, and an editor would go on showing the old text
-/// of one it has open.
+/// Sets what each file at `relative` that was there before has already, its
+/// permissions on Linux and its last write elsewhere. A watcher is told of a
+/// folder that took the place of another, but not of the files in it, and an
+/// editor would go on showing the old text of one it has open. On Linux this
+/// comes before the exchange: a watcher follows the new folder only later.
 fn tell_watchers(root: &Path, relative: &Path, before: &PathMap<PublishEntryState>) {
     let files = (before.at_and_below(relative))
         .filter(|(_, state)| matches!(state, PublishEntryState::File { .. }))
-        .map(|(path, _)| path)
+        .map(|(path, _)| root.join(path))
         .collect::<Vec<_>>();
     files.par_iter().for_each(|path| {
-        let mut options = fs::File::options();
-        options.read(true);
-        #[cfg(windows)]
+        #[cfg(target_os = "linux")]
+        let _ = fs::metadata(path).and_then(|about| fs::set_permissions(path, about.permissions()));
+        #[cfg(not(target_os = "linux"))]
         {
-            use std::os::windows::fs::OpenOptionsExt;
-            const READ_AND_WRITE_ATTRIBUTES: u32 = 0x180;
-            options.access_mode(READ_AND_WRITE_ATTRIBUTES);
-        }
-        if let Ok(file) = options.open(root.join(path)) {
-            let _ = (file.metadata().and_then(|about| about.modified()))
-                .and_then(|written| file.set_modified(written));
+            let mut options = fs::File::options();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const READ_AND_WRITE_ATTRIBUTES: u32 = 0x180;
+                options.access_mode(READ_AND_WRITE_ATTRIBUTES);
+            }
+            if let Ok(file) = options.open(path) {
+                let _ = (file.metadata().and_then(|about| about.modified()))
+                    .and_then(|written| file.set_modified(written));
+            }
         }
     });
 }
