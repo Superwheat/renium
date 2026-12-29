@@ -21,7 +21,7 @@ import {
   decodeSettingsStoreToTree,
   type DecodeResult,
 } from "./settingsStoreDecode";
-import { pickWorkspaceRoot, safeObject, shownFailures } from "./utils";
+import { isProjectFolder, pickWorkspaceRoot, safeObject, shownFailures } from "./utils";
 import { FileExplorerModel } from "./fileExplorerModel";
 import { FilePropertiesViewProvider } from "./filePropertiesView";
 import { withPausedFileWrites } from "./pausedFileWrites";
@@ -484,6 +484,10 @@ export class FileExplorerViewProvider implements vscode.WebviewViewProvider {
       await this.requestRows();
     } catch (error) {
       if (generation !== this.projectGeneration) {
+        return;
+      }
+      if (!isProjectFolder(root)) {
+        this.pushError("This folder has no Renium project yet. Open your place in Studio and run \"Renium: Start Live Sync\", or run `rbx init` in a terminal.");
         return;
       }
       this.pushError(error instanceof Error ? error.message : String(error));
