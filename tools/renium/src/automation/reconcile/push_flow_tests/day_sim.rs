@@ -314,14 +314,19 @@ fn touched(
             else {
                 continue;
             };
-            let structure = crate::snapshot::export::is_store_path(&path)
-                && !crate::settings::bytecode::blocks::same_structure_frame(was, &now);
             if *was != now {
+                let held = (crate::snapshot::export::is_store_path(&path))
+                    .then(|| crate::settings::bytecode::decode_settings_bytecode(&now))
+                    .transpose()?;
+                let refers_out = (held.iter().flat_map(|held| &held.instances))
+                    .any(super::super::structure_pull::refers_out);
+                let restructured = held.filter(|_| {
+                    !crate::settings::bytecode::blocks::same_structure_frame(was, &now)
+                });
                 taken.stores.push(TouchedStore {
                     service: service.clone(),
-                    restructured: structure
-                        .then(|| crate::settings::bytecode::decode_settings_bytecode(&now))
-                        .transpose()?,
+                    restructured,
+                    refers_out,
                     path,
                     now,
                 });

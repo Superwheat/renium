@@ -566,6 +566,8 @@ impl StoreInstancePull {
                 path,
                 now: now.into(),
                 restructured: None,
+                // `accepted_row` takes no reference.
+                refers_out: false,
             })
             .collect())
     }
@@ -1190,6 +1192,9 @@ pub(crate) struct TouchedStore {
     /// What `now` holds, where the files are to take it and instances came,
     /// left or took another place or name.
     pub(crate) restructured: Option<SettingsBytecode>,
+    /// Whether an instance it took from Studio may refer to one of another
+    /// store. All others refer as the files have them.
+    pub(crate) refers_out: bool,
 }
 
 /// The stores Studio moved, by what it touched of them.
@@ -1788,6 +1793,9 @@ pub(super) fn stage_instance_stores(
     }
     stage.publish_beside(paths, current);
     stage.note_placed(written.iter().map(|store| &store.path));
+    let within = |store: &&TouchedStore| !store.refers_out && !edited.contains(&store.service);
+    let within = written.iter().filter(within);
+    (stage.refer_within).extend(within.map(|store| store.path.clone()));
     Ok(())
 }
 
