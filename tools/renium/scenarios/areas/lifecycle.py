@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -14,7 +15,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run import CONFIG, LOCAL, RBX, STATE, CommandResult, Context, Scenario, ScenarioSkip, run_captured
+from run import CONFIG, HEADLESS, LOCAL, RBX, STATE, CommandResult, Context, Scenario, ScenarioSkip, run_captured
 
 MAIN = "src/ServerScriptService/Main.server.luau"
 IGNORE = shutil.ignore_patterns(".renium", "*.lock", "*.rbxl.lock")
@@ -49,7 +50,7 @@ def _env(ctx: Context, place: Path | str | None = None, unset: tuple = (), **ext
 
 def _run(ctx: Context, *args: str, env: dict, cwd: Path | None = None, timeout: float = 300, json_mode: bool = True, ok: bool | None = True, stdin: str | None = None) -> CommandResult:
     """ctx.rbx with a caller-chosen environment (another pin, no pin, a scratch home)."""
-    argv = [RBX] + (["--output-mode", "json"] if json_mode else []) + list(args)
+    argv = [RBX] + (["--output-mode", "json"] if json_mode else []) + list(args) + (["--headless"] if HEADLESS and args[0] == "so" else [])
     started = time.monotonic()
     try:
         completed = run_captured(argv, cwd=cwd or ctx.root, stdin=stdin, timeout=timeout, env=env)
@@ -537,8 +538,8 @@ def two_places_need_a_pin(ctx: Context):
     env = dict(os.environ, RENIUM_PLACE=str(other / ctx.place))
     _second_slot(ctx, str(other))
     try:
-        opened = subprocess.run([RBX, "--output-mode", "json", "so", ctx.place], cwd=other, env=env, capture_output=True, text=True, timeout=180)
-        ctx.expect('"connected":true' in opened.stdout, f"second Studio: {opened.stdout[-200:]} {opened.stderr[-200:]}")
+        opened = _run(ctx, "so", ctx.place, cwd=other, env=env, timeout=180)
+        ctx.expect(opened.get("connected") is True, f"second Studio: {opened.json}")
         unpinned_env = dict(os.environ)
         unpinned_env.pop("RENIUM_PLACE", None)
         own = subprocess.run([RBX, "--output-mode", "json", "l", "return 1"], cwd=ctx.root, env=unpinned_env, capture_output=True, text=True, timeout=60)
@@ -573,6 +574,9 @@ def config_place_against_renium_place(ctx: Context):
     ctx.open_studio()
     other, file, env = _open_sibling(ctx, "b", "B.rbxl")
     home = _scratch_home(ctx)
+    if os.name != "nt":
+        # A Renium of another home folder would not reach these Studios.
+        home = {"XDG_CONFIG_HOME": home["XDG_CONFIG_HOME"]}
     try:
         _run(ctx, "cfg", "set", "place", str(file), "--scope", "user", env=_env(ctx, **home), timeout=60)
         answered = _run(ctx, "l", "return game.Name", env=_env(ctx, **home), timeout=60)
@@ -674,6 +678,17 @@ def stale_discovery_cleanup(ctx: Context):
         ghost.unlink(missing_ok=True)
 
 
+def _free_ports(count: int) -> list[int]:
+    probes = [socket.socket() for _ in range(count)]
+    try:
+        for probe in probes:
+            probe.bind(("127.0.0.1", 0))
+        return [probe.getsockname()[1] for probe in probes]
+    finally:
+        for probe in probes:
+            probe.close()
+
+
 def _named_daemon(ctx: Context, name: str, control: int, ports: str, extra: list[str] | None = None) -> subprocess.Popen:
     process = _spawn(ctx, ["bd", "--name", name, "--control-port", str(control), "--ports", ports] + (extra or []), ctx.root / f"daemon-{name}.log")
     deadline = time.monotonic() + 20
@@ -758,7 +773,8 @@ def daemon_exits_with_its_parent(ctx: Context):
     parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], creationflags=NO_WINDOW)
     process = None
     try:
-        process = _named_daemon(ctx, "scratch34", 9800, "9801,9802", ["--parent-pid", str(parent.pid)])
+        control, *ports = _free_ports(3)
+        process = _named_daemon(ctx, "scratch34", control, ",".join(map(str, ports)), ["--parent-pid", str(parent.pid)])
         parent.kill()
         parent.wait(timeout=15)
         deadline = time.monotonic() + 6
@@ -1210,7 +1226,9 @@ def setup_into_a_scratch_folder(ctx: Context):
         # Only the installed Renium writes into agents' notes, and in this home none is.
         commands = Path(home["HOME"]) / ".renium" / "bin"
         commands.mkdir(parents=True)
-        (commands / "rbx").symlink_to(Path(shutil.which(RBX) or RBX).resolve())
+        program = Path(shutil.which(RBX) or RBX).resolve()
+        beside = program.with_name("renium")  # where rbx is only the script that starts it
+        (commands / "rbx").symlink_to(beside if beside.is_file() else program)
     status = _run(ctx, "setup", "--status", "--dir", str(plugins), env=env, ok=None, timeout=60)
     ctx.expect(status.get("installed") is False, f"setup --status: {status.json}")
     dry = _run(ctx, "setup", "--dir", str(plugins), "--file", str(plugin), "--dry-run", env=env, timeout=60)

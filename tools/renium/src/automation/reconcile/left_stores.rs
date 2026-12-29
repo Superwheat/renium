@@ -92,7 +92,10 @@ impl LeftStores {
         }
         let services = self.files.keys().filter_map(|key| key.split('/').next());
         let sought = SoughtStrings::of(services, std::iter::empty(), std::iter::empty());
-        let rows = rows_led_out(pulled, &sought, |reference| self.key(reference).is_some())?;
+        // What Studio and the files hold alike needs no other path.
+        let rows = rows_led_out(pulled, Some(files), &sought, |reference| {
+            self.key(reference).is_some()
+        })?;
         if rows.is_empty() {
             return Ok(None);
         }

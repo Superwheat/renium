@@ -275,7 +275,9 @@ impl<'p> Created<'p> {
         (path, bytes): (&Path, &[u8]),
         sought: &SoughtStrings,
     ) -> Result<Option<Referring>> {
-        let rows = rows_led_out(bytes, sought, |reference| self.named_by(reference, None))?;
+        let rows = rows_led_out(bytes, None, sought, |reference| {
+            self.named_by(reference, None)
+        })?;
         if rows.is_empty() {
             return Ok(None);
         }

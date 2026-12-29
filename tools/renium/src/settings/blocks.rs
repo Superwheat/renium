@@ -2691,6 +2691,43 @@ impl<'a> BlockStore<'a> {
             .collect()
     }
 
+    /// The blocks that are not, byte for byte, one of `other` with the values
+    /// of the same instances.
+    fn blocks_beyond(&self, other: &BlockStore<'_>) -> Result<Vec<usize>> {
+        let mut held = AHashMap::<[u8; 16], Vec<&Block>>::new();
+        for block in &other.blocks {
+            held.entry(block.frame.digest).or_default().push(block);
+        }
+        let trees = if self.holds_structure_of(other) {
+            None
+        } else {
+            let (mine, theirs) = rayon::join(|| self.held_structure(), || other.held_structure());
+            Some((mine?, theirs?))
+        };
+        let same_rows = |mine: &Block, theirs: &Block| {
+            let Some((tree, other)) = &trees else {
+                return mine.rows() == theirs.rows();
+            };
+            let rows = tree.instances.get(mine.rows());
+            let rows = rows.zip(other.instances.get(theirs.rows()));
+            rows.is_some_and(|(mine, theirs)| {
+                let ids = theirs.iter().map(|row| &row.settings_id);
+                mine.iter().map(|row| &row.settings_id).eq(ids)
+            })
+        };
+        let is_held = |mine: &Block| {
+            let theirs = held.get(&mine.frame.digest);
+            theirs.into_iter().flatten().any(|theirs| {
+                self.holds_frame(mine.frame, (other, theirs.frame)) && same_rows(mine, theirs)
+            })
+        };
+        let blocks = self.blocks.par_iter().enumerate();
+        Ok(blocks
+            .filter(|(_, block)| !is_held(block))
+            .map(|(index, _)| index)
+            .collect())
+    }
+
     /// Whether the two hold the same instances: the same structure frame.
     /// The digest of its instances without their values.
     pub(crate) fn tree(&self) -> [u8; 16] {
@@ -4533,9 +4570,21 @@ impl BlockStore<'_> {
         wanted: impl Fn(&OpenBlock) -> bool + Sync,
         visit: impl Fn(usize, &Map<String, Value>, &mut Vec<T>) -> Result<()> + Sync,
     ) -> Result<Vec<T>> {
+        let every = (0..self.blocks.len()).collect::<Vec<_>>();
+        self.references_in(&every, may_refer, stop, wanted, visit)
+    }
+
+    /// `references` of `blocks` alone.
+    fn references_in<T: Send>(
+        &self,
+        blocks: &[usize],
+        may_refer: fn(&str, u8) -> bool,
+        stop: impl Fn() -> bool + Sync,
+        wanted: impl Fn(&OpenBlock) -> bool + Sync,
+        visit: impl Fn(usize, &Map<String, Value>, &mut Vec<T>) -> Result<()> + Sync,
+    ) -> Result<Vec<T>> {
         let mut gathered = Vec::new();
-        let indices = (0..self.blocks.len()).collect::<Vec<_>>();
-        for batch in indices.chunks(STANDING_BATCH) {
+        for batch in blocks.chunks(STANDING_BATCH) {
             if stop() {
                 break;
             }
@@ -4773,14 +4822,22 @@ impl<'s> SoughtStrings<'s> {
 }
 
 /// The rows of a store with a reference by an id or a path that `leads`
-/// accepts. Only the strings are read of a block without those `sought`.
+/// accepts. Only the strings are read of a block without those `sought`, and
+/// nothing of one that is in the store `beside` too, with the values of the
+/// same instances: none of its rows is given.
 pub(crate) fn rows_led_out(
     bytes: &[u8],
+    beside: Option<&[u8]>,
     sought: &SoughtStrings,
     leads: impl Fn(&Map<String, Value>) -> bool + Sync,
 ) -> Result<Vec<usize>> {
     let store = BlockStore::open(bytes)?;
-    let mut rows = store.references(
+    let blocks = match beside {
+        Some(beside) => store.blocks_beyond(&BlockStore::open(beside)?)?,
+        None => (0..store.blocks.len()).collect(),
+    };
+    let mut rows = store.references_in(
+        &blocks,
         may_refer_out,
         || false,
         |open| sought.may_lead(&store, open),

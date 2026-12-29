@@ -144,7 +144,8 @@ class Context:
         if json_mode:
             argv += ["--output-mode", "json"]
         argv += list(args)
-        if HEADLESS and args[0] == "so" and "--headless" not in args:
+        command = args[2] if args[0] == "--place" else args[0]
+        if HEADLESS and command == "so" and "--headless" not in args:
             argv.append("--headless")
         env = dict(os.environ, RENIUM_PLACE=str(self.root / self.place))
         started = time.monotonic()

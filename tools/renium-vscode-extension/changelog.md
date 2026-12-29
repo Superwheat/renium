@@ -59,6 +59,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 **Live collaboration (`rbx collab`) and Wally**
 
 - **`rbx me` on a script open in Studio.** When a script open in a Studio tab had previously been given shorter text by code, replacing text with `rbx me` left the end of the older, longer text in place without an error (for example `print(1) a a` became `print(2) b b)`). Edits now update the open tab too, and Renium checks the resulting script text afterward.
+- **Pushing a script whose open Studio tab already matches.** When a script open in a Studio tab still showed the exact text being pushed while code had changed the script to different text in the meantime, `rbx ps` and Live Sync failed with `Studio rolled the transaction back` and left the tab with a garbled end. The script now receives the pushed text and the push succeeds.
 - **Deleting a participant's folder no longer empties everyone's.** Deleting or moving the project folder during `rbx collab` previously deleted all files for the host and other guests too; the session now pauses and says so.
 - **Work lost in `rbx collab`.** Fixed cases that kept only one version or applied both back to back silently: multiple saves while offline, two people creating a new file with the same name, one deleting a file while another edited it, and simultaneous saves.
 - **Large projects in `rbx collab`.** Projects over 16 MB no longer leave joining guests waiting forever, and relays no longer drop rooms over 2 MB when Cloudflare puts them away. Run `rbx collab relay deploy` once to update an existing relay; rooms and invites stay.
@@ -159,6 +160,7 @@ This release focuses on stability, live collaboration (`rbx collab`), Wally pack
 - **Opening the same place several times at once.** When several `rbx so` or `rbx ro` calls target one place simultaneously, the first starts Studio and the others attach to it instead of launching duplicates.
 - **Windows that never finish opening.** When a test server or player window stalls while opening, `rbx play` and `rbx test` close it after 20 s and retry once automatically, instead of failing after about 95 s with `Timed out waiting`.
 - **Studio crashes reported immediately.** `rbx play -x` now reports a crash at once instead of waiting 40 s for the test to end.
+- **`rbx status -w` waits as long as asked.** It waited 8 s or less when Renium's background process was already running, so an agent that asked right after an update heard that Studio had not connected while the place was still opening.
 - **Tests beside other Studios.** One Studio's test ending no longer marks another's as ended, fixing `Renium did not start this Play session` from `rbx dev set`, `stopped` in `rbx status`, and forgotten devices in `rbx play -r`.
 - **Stopping a test names `rbx play -x`.** Concurrent commands no longer report the test `ended by itself` while `rbx play -x` is stopping it.
 - **`--setup` stays alive for the test.** Connections and loops started in `--setup` or a fixture's `setup` now keep running for the duration of the test.
