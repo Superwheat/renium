@@ -2948,7 +2948,15 @@ fn push_compared_project(
             .map(FileBytes::from)
     };
     let held = |path: &Path| last.kept(path).or_else(|| before(path));
-    let synced = |path: &Path| held(path).filter(|_| captured(path));
+    // Before any sync the files' own store tells which instance is which.
+    let own = |path: &Path| match compared.entries.get(path) {
+        Some(SnapshotEntry::File(store)) => Some(store.clone()),
+        _ => None,
+    };
+    let synced = |path: &Path| {
+        let is_captured = captured(path);
+        is_captured.then(|| held(path).or_else(|| own(path)))?
+    };
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
     let apart = kept_order(&last.path)?;
     let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, (captured, held))?;
