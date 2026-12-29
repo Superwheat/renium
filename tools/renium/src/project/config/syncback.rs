@@ -1025,6 +1025,14 @@ pub(crate) fn syncback_project_projection(
     let naming = project_script_naming(&loaded.project);
     let keeps_unknown = (loaded.project.root.ignore_unknown_instances).unwrap_or(false);
     let mirrors = loaded.project.filters.is_empty() && !keeps_unknown;
+    // What the project file gave at the last sync is no change of Studio where
+    // it gives nothing now.
+    let project_file = loaded.tree_file();
+    let project_file = project_file.strip_prefix(&loaded.root)?;
+    let gave = |service: &str| {
+        let part = last_sync.and_then(|last| last.kept(&project_file.join(service)));
+        part.is_some_and(|part| *part != *b"{}")
+    };
     let mut plan = ReversePlan::default();
     let mut documents = HashMap::new();
     let mut composed = BTreeSet::new();
@@ -1036,7 +1044,7 @@ pub(crate) fn syncback_project_projection(
         if !settings.is_file() {
             continue;
         }
-        let place = mirrored_place(loaded, stage, service).filter(|_| mirrors);
+        let place = mirrored_place(loaded, stage, service).filter(|_| mirrors && !gave(service));
         if place.is_none() {
             composed.insert(service.to_string());
         }

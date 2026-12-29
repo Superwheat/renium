@@ -5,6 +5,7 @@
 ### Fixes
 
 - **`rbx ps --replace-studio` stays in force when the place opens again.** After a script had moved to another service in the files, a place that was closed without saving brought back the values of Studio that the push had replaced, and the next sync took them into the files. Renium now sends the values of the files again.
+- **Values taken out of `default.project.json`.** `rbx ps` now follows when the project file no longer gives a value: Studio gets the one of the service's store, or the default. Before, it could take the old value for a change made in Studio, leave it there, and report a conflict when the file gave another one later.
 
 ## 0.8.0 - 2026-12-29
 

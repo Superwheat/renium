@@ -8562,6 +8562,81 @@ mod publication_tests {
         Ok(())
     }
 
+    /// A value that a file gave at the last sync and Studio still holds is no
+    /// change of Studio, also where the file no longer gives it.
+    #[test]
+    fn what_a_file_no_longer_gives_is_no_change_of_studio() -> Result<()> {
+        let service = "Lighting".to_string();
+        let services = std::slice::from_ref(&service);
+        let source = Path::new("src");
+        for own in [None, Some(3.0)] {
+            for [before, after] in [
+                [r#"{"Brightness":1.5}"#, "{}"],
+                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":9}"#],
+                [r#"{"Brightness":1.5,"FogEnd":9}"#, r#"{"FogEnd":8}"#],
+            ] {
+                let mut fixture = Fixture::new();
+                drop(fixture.stage.take());
+                let root = &fixture.root;
+                let give = |values: &str| {
+                    let tree = format!(r#"{{"Lighting":{{"$properties":{values}}}}}"#);
+                    let project =
+                        format!(r#"{{"schemaVersion":1,"sourceRoot":"src","tree":{tree}}}"#);
+                    fs::write(root.join("renium.project.jsonc"), project)
+                };
+                give(before)?;
+                let store = crate::project::storage::service_store(&root.join("src/Lighting"));
+                let mut document =
+                    crate::bytecode::add_batch::new_store_document(&store, &service)?;
+                if let Some(own) = own {
+                    (document.instances[0].properties).insert("Brightness".into(), json!(own));
+                }
+                document.write_file(&store)?;
+                let project = root.join("renium.project.jsonc");
+                let _selection =
+                    crate::app::context::select_automation_for_thread(None, project, None);
+                let state = root.join(".renium/reconcile/pair.pull.rmp");
+                let scopes = service_publish_paths(root, source, services)?;
+                SyncedFiles {
+                    path: state.clone(),
+                    ..Default::default()
+                }
+                .remember(
+                    &scopes,
+                    &[],
+                    &collect_publish_hashes(root, &scopes)?,
+                    SettledFiles::new(),
+                )?;
+                let held = ExportProjectStage::create(root, source, services)?;
+                let captured = held.import_project_root.join(&service);
+                give(after)?;
+                let files = SyncedFiles::read(state)?.unwrap();
+                let mut stage = ExportProjectStage::create(root, source, services)?;
+                let copy = stage.import_project_root.join(&service);
+                fs::remove_dir_all(&copy)?;
+                copy_isolated_path(&captured, &copy)?;
+                let copied = crate::system::files::service_settings_path(&copy);
+                let mut document = SettingsBytecode::read_file(&copied)?;
+                (document.instances[0].properties).insert("GlobalShadows".into(), json!(true));
+                document.write_file(&copied)?;
+                stage.pull_guard = Some(files.guard());
+                stage.last_sync = Some(files);
+                stage.unkept = Mutex::new(UnkeptValues::Changed);
+                stage.finish_projection(false)?;
+                let part = Path::new("renium.project.jsonc").join(&service);
+                let part = config::ProjectParts::default().read(&stage.project_root, &part)?;
+                let part: Value = serde_json::from_slice(&part.context("No part")?)?;
+                let held: Value = serde_json::from_str(before)?;
+                assert_eq!(part, json!({ "$properties": held }), "{own:?} {after}");
+                let store = stage.project_root.join(store.strip_prefix(root)?);
+                let store = SettingsBytecode::read_file(&store)?;
+                let held = store.instances[0].properties.get("Brightness");
+                assert_eq!(held.cloned(), own.map(|own| json!(own)), "{after}");
+            }
+        }
+        Ok(())
+    }
+
     /// Beside an edit that waits to be sent, a pull takes no script of a
     /// service in which Studio put same-named instances in another order.
     #[test]
