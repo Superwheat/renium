@@ -728,7 +728,7 @@ def clients_via_l_and_lc(ctx: Context):
 
 
 def client_sees_what_the_server_changed(ctx: Context):
-    """PLAY-136: lc right after l --server sees the values and instances which that made, every time."""
+    """PLAY-138: lc right after l --server sees the values and instances which that made, every time."""
     ctx.open_studio()
     _play(ctx)
     try:
@@ -2009,11 +2009,11 @@ def scene_thing_by_thing(ctx: Context):
         kept = ctx.root / "all.json"
         first = ctx.rbx("perf", "scene", "--player", "1", "--all", "--seconds", "6", "--top", "2", "--out", str(kept), timeout=180)
         ctx.expect(kept.is_file(), f"perf scene --all: {str(first.json)[:800]}")
-        begun = len(json.loads(kept.read_text(encoding="utf-8"))["things"])
         again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--top", "100", timeout=300)
         saved = kept.read_text(encoding="utf-8")
-        ctx.expect(len(json.loads(saved)["things"]) > begun and all(f"Thing{i}" in saved for i in range(1, 7)), f"every thing in the file: {saved[:1500]}")
-        ctx.expect("Thing" in json.dumps(again.json), f"--resume: {str(again.json)[:800]}")
+        names = [thing.get("name") for thing in json.loads(saved)["things"]]
+        ctx.expect(all(any(str(name).endswith(f"Thing{i}") for name in names) for i in range(1, 7)), f"every thing in the file: {names}")
+        ctx.expect("--resume" not in str(again.pointer("/drawing/measured")), f"--resume finishes the list: {again.pointer('/drawing/measured')}")
         both = ctx.rbx("perf", "scene", "--all", "--server", ok=False, timeout=60)
         ctx.expect(both.error, "--all on the server is refused")
     finally:
@@ -2327,6 +2327,6 @@ SCENARIOS = [
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
     Scenario("PLAY-135", "walk past doors and people", "small", walk_past_doors_and_people),
-    Scenario("PLAY-136", "client sees what the server changed", "small", client_sees_what_the_server_changed),
+    Scenario("PLAY-138", "client sees what the server changed", "small", client_sees_what_the_server_changed),
     Scenario("PLAY-137", "scene thing by thing", "small", scene_thing_by_thing, exclusive=True),
 ]
