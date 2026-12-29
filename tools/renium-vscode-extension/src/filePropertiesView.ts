@@ -268,7 +268,7 @@ export class FilePropertiesViewProvider implements vscode.WebviewViewProvider {
       properties: { ...(info.properties ?? {}) },
       attributes: { ...(info.attributes ?? {}) },
     };
-    const data = verdePropertyRowsForNode(node, "");
+    const data = verdePropertyRowsForNode(node, pathSegments.at(-2) ?? "");
     for (const property of data.properties) {
       property.isReadOnly = true;
     }

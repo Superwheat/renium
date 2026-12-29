@@ -1896,6 +1896,7 @@ tree.addEventListener('keydown',function(e){
       tree.focus();
     }
   }
+  if(e.key==='Escape')menu.classList.add('hidden');
   if(e.key==='Escape'&&externalPackageDrag){
     externalPackageDrag=null;
     clearDropTarget();
