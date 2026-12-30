@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -12,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::app::{output, update};
 use crate::automation::{commands::daemon_result, op};
+use crate::studio::audio::{background_command, start_in_background};
 use crate::studio::headless::is_older;
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
@@ -218,23 +218,6 @@ pub(crate) fn helpers_disabled() -> bool {
     std::env::var_os("RENIUM_NO_FPS_HELPERS").is_some()
 }
 
-fn background_command() -> Result<Command> {
-    #[cfg(windows)]
-    crate::studio::audio::keep_standard_handles_private();
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .current_dir(update::lifecycle_state_dir()?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    Ok(command)
-}
-
 fn validate_studio(pid: u32) -> Result<String> {
     #[cfg(windows)]
     let studio = crate::studio::is_studio(&crate::studio::input::process_executable_path(pid)?);
@@ -361,7 +344,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
                 "Studio FPS did not acknowledge the command; run `rbx fps status` before retrying"
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -377,12 +360,10 @@ fn start_worker(pid: u32, identity: &str, action: Action) -> Result<()> {
         std::thread::spawn(move || work(&args, true));
         return Ok(());
     }
-    background_command()?
-        .args(["fps-worker", "--pid", &pid.to_string()])
-        .args(["--identity", identity])
-        .spawn()
-        .context("Could not start Studio FPS control")?;
-    Ok(())
+    let mut worker = background_command()?;
+    worker.args(["fps-worker", "--pid", &pid.to_string()]);
+    worker.args(["--identity", identity]);
+    start_in_background(&mut worker).context("Could not start Studio FPS control")
 }
 
 struct WorkerState {

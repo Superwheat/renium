@@ -272,9 +272,46 @@ fn serves_an_agent() -> bool {
     std::env::args_os().skip(1).eq(["mcp"])
 }
 
+/// Opens the console that Windows opened by itself before Renium's manifest
+/// told it not to, unless whoever started this process takes what it says.
+#[cfg(windows)]
+fn open_expected_console() {
+    use windows_sys::Win32::System::Console::GetConsoleCP;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{
+        GetStartupInfoW, STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+    // SAFETY: nothing is asked for but the console as it was wished for, by a
+    // function that has these two arguments where there is one.
+    unsafe {
+        let mut start: STARTUPINFOW = std::mem::zeroed();
+        GetStartupInfoW(&mut start);
+        if GetConsoleCP() != 0 || start.dwFlags & STARTF_USESTDHANDLES != 0 {
+            return;
+        }
+        let system = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+        let open = GetProcAddress(system, c"AllocConsoleWithOptions".as_ptr().cast());
+        if let Some(open) = open {
+            type Open = unsafe extern "system" fn(*const (), *mut ()) -> i32;
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Open>(open)(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
 fn main_result() -> ExitCode {
     #[cfg(windows)]
-    let ended = studio::native::serializer::host::asked().unwrap_or_else(run_cli);
+    let ended = studio::native::serializer::host::asked().unwrap_or_else(|| {
+        use project::workflows::windows_launch::apart::{Asked, asked};
+        match asked() {
+            Asked::ToStart => return Ok(()),
+            Asked::ToGoOn => {}
+            Asked::Nothing => open_expected_console(),
+        }
+        run_cli()
+    });
     #[cfg(not(windows))]
     let ended = run_cli();
     match ended {
@@ -556,7 +593,7 @@ fn run_cli() -> Result<()> {
     if lost_quotes(&raw_command_line()) {
         anyhow::bail!(lost_quotes_error(std::env::args().skip(1)));
     }
-    run_cli_from_args(std::env::args_os().collect(), None)
+    run_cli_from_args(system::arguments(), None)
 }
 
 #[cfg(windows)]

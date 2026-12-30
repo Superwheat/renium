@@ -352,7 +352,7 @@ pub(crate) fn write_packed_link_project(root: &Path) -> PathBuf {
 }
 
 /// Whether Windows is Wine, which tells no process its private memory.
-pub(crate) fn hides_private_memory() -> bool {
+pub(crate) fn is_wine() -> bool {
     #[cfg(windows)]
     // SAFETY: both names end in a zero, and the library is always loaded.
     return unsafe {

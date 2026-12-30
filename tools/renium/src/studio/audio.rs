@@ -166,34 +166,32 @@ pub(crate) fn helpers_disabled() -> bool {
     std::env::var_os("RENIUM_NO_AUDIO_HELPERS").is_some()
 }
 
-fn background_command() -> Result<Command> {
-    #[cfg(windows)]
-    keep_standard_handles_private();
+pub(super) fn background_command() -> Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .current_dir(update::lifecycle_state_dir()?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
     Ok(command)
 }
 
 /// Outside Windows an ended child stays in the process list until its parent
-/// waits for it, and the global worker lives for weeks.
-fn start_in_background(command: &mut Command) -> Result<()> {
-    let child = command.spawn()?;
+/// waits for it, and the global worker lives for weeks. On Windows it would
+/// keep open what its starter writes to, and end with the chat of an agent.
+pub(super) fn start_in_background(command: &mut Command) -> Result<()> {
     #[cfg(unix)]
-    std::thread::spawn({
-        let mut child = child;
-        move || child.wait()
-    });
-    #[cfg(not(unix))]
-    drop(child);
+    {
+        let mut child = command.spawn()?;
+        std::thread::spawn(move || child.wait());
+    }
+    #[cfg(windows)]
+    crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
+        std::path::Path::new(command.get_program()),
+        &command.get_args().collect::<Vec<_>>(),
+        command.get_current_dir(),
+        &[],
+    )?;
     Ok(())
 }
 
@@ -282,7 +280,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
                 "Studio audio did not acknowledge the command; run `rbx audio status` before retrying"
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

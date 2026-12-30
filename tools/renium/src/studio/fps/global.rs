@@ -79,9 +79,7 @@ fn start_worker(dir: &Path) -> Result<()> {
     let lock = open_lock(&dir.join("worker.lock"))?;
     if lock.try_lock().is_ok() {
         lock.unlock()?;
-        super::background_command()?
-            .arg("fps-global-worker")
-            .spawn()
+        super::start_in_background(super::background_command()?.arg("fps-global-worker"))
             .context("Could not start global Studio FPS control")?;
     }
     Ok(())
@@ -121,6 +119,10 @@ pub(crate) fn command(action: Action) -> Result<Value> {
     }
     let dir = directory()?;
     fs::create_dir_all(&dir)?;
+    #[cfg(windows)]
+    if !worker_running(&dir) {
+        crate::project::workflows::windows_launch::turn_to_explorer();
+    }
     let lock = open_lock(&dir.join("command.lock"))?;
     lock.try_lock()
         .context("Another global FPS command is in progress; retry when it finishes")?;
@@ -166,7 +168,7 @@ pub(crate) fn command(action: Action) -> Result<Value> {
                 "Global Studio FPS did not acknowledge the setting; check `rbx fps status --global`"
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

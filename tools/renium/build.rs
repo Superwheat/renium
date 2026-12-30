@@ -1073,13 +1073,17 @@ fn load_system_libraries_when_used() {
     }
 }
 
+/// A process that inherits no console gets none, from Windows 11 24H2 on: a
+/// hidden one takes twice as long to start as Renium itself, one that Explorer
+/// asks for five times. `main` still opens one that somebody is to see.
 fn embed_windows_manifest(out_dir: &Path) {
     let manifest_path = out_dir.join("renium.exe.manifest");
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings xmlns:ws2="http://schemas.microsoft.com/SMI/2016/WindowsSettings">
+    <windowsSettings xmlns:ws2="http://schemas.microsoft.com/SMI/2016/WindowsSettings" xmlns:ws4="http://schemas.microsoft.com/SMI/2024/WindowsSettings">
       <ws2:longPathAware>true</ws2:longPathAware>
+      <ws4:consoleAllocationPolicy>detached</ws4:consoleAllocationPolicy>
     </windowsSettings>
   </application>
 </assembly>

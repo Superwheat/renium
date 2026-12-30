@@ -9,9 +9,13 @@
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
 - The guide for agents says to publish a game from its own place: open it, push, publish. `rbx publish --as` is for a file that is on Roblox nowhere yet, or for a place you named.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
+- On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.
+- When Studio ends in the middle of your work, the command, `rbx status` and the log now name its exit code and what it means: another program ended it, it crashed, or there was no memory left. On macOS they name the crash report.
 
 ### Fixed
 
+- **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
+- On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.
 - On Linux a command that waited for an update no longer ends with "Could not start the Renium daemon".
 - On Windows, after an update from 0.7.9 or older that opened Studio again, Renium's background process runs from the installed program, no longer from a copy in the temporary folder.
 - In a test with `--saves copy` a save no longer waits several seconds, or fails, while Studio's Edit window does not answer.

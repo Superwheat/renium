@@ -108,7 +108,8 @@ pub(super) fn cursor_poll(_args: CursorPollArgs) -> Result<()> {
 }
 
 /// A daemon that cannot start tells why to the command that started it, which
-/// listens on `report_port`: its own output goes nowhere.
+/// listens on `report_port`: its own output goes nowhere. One that serves comes
+/// there without a word.
 pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let report_port = args.report_port;
     run_bridge_daemon(args).inspect_err(|error| {
@@ -188,6 +189,9 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     record(std::process::id())?;
     crate::project::config::note_since();
     drop(turn);
+    if let Some(port) = args.report_port {
+        let _ = TcpStream::connect(("127.0.0.1", port));
+    }
 
     let resuming = Arc::clone(&automation_state);
     thread::spawn(move || resuming.collab().resume_all());
@@ -1040,6 +1044,12 @@ fn recorded_daemon_endpoints() -> impl Iterator<Item = std::net::SocketAddr> {
     })
 }
 
+/// Whether `rbx so FILE` starts the background process before Studio.
+#[cfg(windows)]
+pub(crate) fn starts_before_studio() -> bool {
+    !is_default_daemon() && !daemon_discovery_paths().iter().any(|path| path.exists())
+}
+
 pub(crate) fn is_default_daemon() -> bool {
     default_daemon_selection(
         std::env::var("RENIUM_DAEMON_NAME").ok().as_deref(),
@@ -1466,6 +1476,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<u3
     crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
         executable,
         arguments,
+        None,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
 }
@@ -1482,6 +1493,8 @@ pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()>
 }
 
 fn start_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {
+    #[cfg(windows)]
+    crate::project::workflows::windows_launch::turn_to_explorer();
     // A killed daemon holds its ports until the system has taken it down. One
     // that starts on others meanwhile is not found by the Studios of the old.
     let deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
@@ -1676,11 +1689,23 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
         if Instant::now() >= deadline {
             bail!("The Renium daemon did not start: {failure}");
         }
-        if let Ok((mut report, _)) = reports.accept() {
+        let looked = Instant::now();
+        let report = loop {
+            match reports.accept() {
+                Ok((report, _)) => break Some(report),
+                Err(_) if looked.elapsed() > Duration::from_millis(25) => break None,
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        if let Some(mut report) = report {
             report.set_nonblocking(false)?;
             report.set_read_timeout(Some(Duration::from_secs(1)))?;
-            failure.clear();
-            let _ = report.read_to_string(&mut failure);
+            let mut told = String::new();
+            let _ = report.read_to_string(&mut told);
+            if told.is_empty() {
+                break;
+            }
+            failure = told;
             if failure.contains(update::INSTALL_RUNS) {
                 bail!(failure);
             }
@@ -1693,7 +1718,6 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
             deadline = Instant::now() + Duration::from_secs(1);
             ended = true;
         }
-        thread::sleep(Duration::from_millis(25));
     }
     Ok(())
 }

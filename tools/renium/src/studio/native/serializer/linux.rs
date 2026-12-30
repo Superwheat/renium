@@ -3,7 +3,7 @@
 //! and the sandbox of that Studio, for as long as both of them run. Every
 //! operation here is passed on to it.
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -415,7 +415,7 @@ impl Host {
         let (words, said) = mpsc::channel();
         thread::spawn({
             let errors = helper.stderr.take();
-            move || words.send(last_words(errors.into_iter().map(BufReader::new)))
+            move || words.send(last_words(pid, errors.into_iter().map(BufReader::new)))
         });
         let (sender, greeting) = mpsc::channel();
         let lines = Arc::new(Mutex::new(Some(HashMap::from([(GREETING, sender)]))));
@@ -501,15 +501,21 @@ fn distribute(mut helper: Child, answers: ChildStdout, lines: &Mutex<Option<Line
 }
 
 /// Passes on what the helper logs, and tells what was said last beside it.
-fn last_words(errors: impl Iterator<Item = impl BufRead>) -> Option<String> {
+fn last_words(pid: u32, errors: impl Iterator<Item = impl BufRead>) -> Option<String> {
     let mut last = None;
+    let note = |code: Option<u32>| EXIT_CODES.lock_recover().insert(pid, code);
+    note(None);
     for line in errors.flat_map(BufRead::lines).map_while(Result::ok) {
-        if line.starts_with("[renium]") {
+        if let Some(code) = line.strip_prefix(wire::ENDED) {
+            note(code.trim().parse().ok());
+        } else if line.starts_with("[renium]") {
             crate::app::output::log_global(3, format_args!("{line}"));
         } else if !line.trim().is_empty() {
             last = Some(line);
         }
     }
+    let mut codes = EXIT_CODES.lock_recover();
+    codes.retain(|of, code| *of != pid || code.is_some());
     last
 }
 
@@ -545,6 +551,24 @@ macro_rules! passed_on {
     )*};
 }
 wire::calls!(passed_on);
+
+/// The codes that Studios in Wine ended with, none while the helper that will
+/// tell it runs.
+static EXIT_CODES: Mutex<BTreeMap<u32, Option<u32>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn exit_code(pid: u32) -> Option<u32> {
+    EXIT_CODES.lock_recover().get(&pid).copied()?
+}
+
+/// Lets the helper of a Studio that has ended tell its code, which takes it a
+/// few milliseconds.
+pub(crate) fn await_exit_code(pid: u32) {
+    let since = Instant::now();
+    let is_awaited = || EXIT_CODES.lock_recover().get(&pid) == Some(&None);
+    while is_awaited() && since.elapsed() < Duration::from_millis(300) {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// The Studios whose helper runs.
 fn served() -> Vec<u32> {

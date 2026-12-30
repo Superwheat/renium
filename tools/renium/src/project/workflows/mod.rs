@@ -1366,6 +1366,8 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
     let open =
         |place: &StudioPlace, check: bool| open_place(place, project, in_project, check, start);
     if !args.check {
+        #[cfg(windows)]
+        let _expected = place.is_none().then(windows_launch::expect_start);
         // A Studio opened for a daemon other than the default one connects to
         // the default ports first. That daemon runs before the launch and is
         // told the Studio's pid after it, so it can bring the window over;

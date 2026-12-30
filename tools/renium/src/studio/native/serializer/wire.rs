@@ -15,6 +15,8 @@ use crate::studio::native::capture::{AmbiguousCaptureUniqueIds, CaptureUnavailab
 pub(crate) const COMMAND: &str = "native-host";
 /// What stands behind that where it logs every step.
 pub(super) const LOGS: &str = "logs";
+/// What the helper logs last, before the code that its Studio ended with.
+pub(super) const ENDED: &str = "[renium] Studio's exit code: ";
 /// The line the helper says on which Studio it serves.
 pub(super) const GREETING: u32 = 0;
 

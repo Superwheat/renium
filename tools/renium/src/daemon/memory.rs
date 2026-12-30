@@ -298,7 +298,7 @@ pub(crate) fn held() -> u64 {
 
 #[test]
 fn what_the_process_holds_counts_memory_in_use() {
-    if crate::tests::support::hides_private_memory() {
+    if crate::tests::support::is_wine() {
         return;
     }
     let test = "daemon::memory::what_the_process_holds_counts_memory_in_use";
