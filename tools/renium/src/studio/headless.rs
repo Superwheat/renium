@@ -860,7 +860,7 @@ pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
         })
 }
 
-fn is_older(file: &Path, limit: Duration) -> bool {
+pub(super) fn is_older(file: &Path, limit: Duration) -> bool {
     let at = fs::metadata(file).and_then(|file| file.modified());
     at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
 }
