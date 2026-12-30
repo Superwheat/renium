@@ -2336,7 +2336,7 @@ mod tests {
         client.send(6, token(&long));
         assert!(client.told(6).starts_with("Nothing goes by this token"));
         // What is done meanwhile waits for its client.
-        client.run(7, &[2]);
+        client.run(7, &[3]);
         let more = token(&client.told(7));
         let mut answers = (8..).map(|id| {
             client.send(id, more.clone());
