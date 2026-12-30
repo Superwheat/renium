@@ -634,8 +634,8 @@ impl Session {
             if is_half {
                 mirror.complete();
             }
+            mirror.follow_inputs();
         }
-        mirror.follow_inputs();
         *self.error.lock_recover() = None;
         self.ready.store(true, Ordering::Release);
         drop(project_access);

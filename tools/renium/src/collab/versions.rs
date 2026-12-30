@@ -4,7 +4,7 @@
 //! come from, whether they met after a second or after a restart.
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -387,7 +387,7 @@ impl Versions {
     pub(crate) fn rename(&mut self, shared: Shared) -> Result<()> {
         self.shared = shared;
         let bytes = serde_json::to_vec(&self.shared)?;
-        self.append(&record(HEAD, "", &Lineage::default(), &bytes))
+        self.append(&[record(HEAD, "", &Lineage::default(), &bytes)])
     }
 
     pub(crate) fn line(&self, key: &str) -> Option<&Lineage> {
@@ -491,12 +491,29 @@ impl Versions {
         line: Lineage,
         content: Option<&Content>,
     ) -> Result<()> {
+        self.note_all(vec![(key, line, content)])
+    }
+
+    /// `note` of many files in one write.
+    pub(crate) fn note_all(&mut self, notes: Vec<(&str, Lineage, Option<&Content>)>) -> Result<()> {
+        let records = (notes.into_iter())
+            .filter_map(|(key, line, content)| self.new_record(key, &line, content))
+            .collect::<Vec<_>>();
+        self.append(&records)?;
+        if self.end > 2 * self.counts + SLACK {
+            self.shorten()?;
+        }
+        Ok(())
+    }
+
+    /// What the log lacks of a file.
+    fn new_record(&self, key: &str, line: &Lineage, content: Option<&Content>) -> Option<Vec<u8>> {
         let (tip, held) = (line.tip(), self.held.get(key));
         let is_held = tip.is_some_and(|tip| {
             held.is_some_and(|held| held.iter().any(|(id, _)| id.hash == tip.hash))
         });
-        if is_held && self.lines.get(key) == Some(&line) {
-            return Ok(());
+        if is_held && self.lines.get(key) == Some(line) {
+            return None;
         }
         let (kind, bytes) = match content {
             Some(_) if is_held => (LINE, &[][..]),
@@ -504,12 +521,7 @@ impl Versions {
             Some(Content::Text(text)) => (TEXT, text.as_bytes()),
             Some(Content::Binary(bytes)) => (BINARY, bytes.as_slice()),
         };
-        let bytes = record(kind, key, &line, bytes);
-        self.append(&bytes)?;
-        if self.end > 2 * self.counts + SLACK {
-            self.shorten()?;
-        }
-        Ok(())
+        Some(record(kind, key, line, bytes))
     }
 
     /// Keeps what somebody else's version held that is merged here: they may go
@@ -523,21 +535,27 @@ impl Versions {
             Content::Text(text) => (OTHER_TEXT, text.as_bytes()),
             Content::Binary(bytes) => (OTHER_BINARY, bytes.as_slice()),
         };
-        self.append(&record(kind, key, &Lineage::of(id), bytes))
+        self.append(&[record(kind, key, &Lineage::of(id), bytes)])
     }
 
-    fn append(&mut self, record: &[u8]) -> Result<()> {
-        let written = (self.file.seek(SeekFrom::Start(self.end)))
-            .and_then(|_| self.file.write_all(record))
+    fn append(&mut self, records: &[Vec<u8>]) -> Result<()> {
+        let mut out = BufWriter::new(&self.file);
+        let written = (out.seek(SeekFrom::Start(self.end)))
+            .and_then(|_| records.iter().try_for_each(|record| out.write_all(record)))
+            .and_then(|()| out.flush())
             .with_context(|| format!("Could not write {}", self.path.display()));
+        drop(out);
         if let Err(error) = written {
             let _ = self.file.set_len(self.end);
             return Err(error);
         }
-        let at = self.end;
-        self.end += record.len() as u64;
-        self.take_in(&record[PREFIX..], at + PREFIX as u64)
-            .context("A version could not be noted")
+        for record in records {
+            let at = self.end;
+            self.end += record.len() as u64;
+            self.take_in(&record[PREFIX..], at + PREFIX as u64)
+                .context("A version could not be noted")?;
+        }
+        Ok(())
     }
 
     /// Takes in one record, whose body lies at `at`.
