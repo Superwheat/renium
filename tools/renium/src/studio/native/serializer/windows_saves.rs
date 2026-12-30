@@ -194,7 +194,11 @@ pub(crate) fn separate_saves(
     let layout = layout(&studio.path)?;
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::SeparateSaves, "")?;
-    if active.is_none() && studio.name.eq_ignore_ascii_case("renium-engine.exe") {
+    if active.is_none()
+        && studio
+            .name
+            .eq_ignore_ascii_case(crate::studio::headless::ENGINE)
+    {
         // It puts a jump of its own there right after a process starts.
         let setopt = studio.base + layout.setopt;
         let started = Instant::now();

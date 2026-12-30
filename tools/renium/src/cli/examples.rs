@@ -178,7 +178,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "mep",
-        "Examples:\n  rbx mep Workspace Lobby.Car --output model.rbxm",
+        "Examples:\n  rbx mep Workspace Lobby.Car --output model.rbxm\n  rbx mep Workspace.Map -o map.rbxm --server   # out of the running test",
     ),
     ("pl", "Examples:\n  rbx pl"),
     ("bd", "Examples:\n  rbx bd"),

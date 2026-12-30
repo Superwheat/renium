@@ -10,6 +10,7 @@
 #include "renium_players_windows.h"
 #include "renium_settings_wait.h"
 #include "renium_test_copy.h"
+#include "renium_player_input.h"
 #include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
 
@@ -850,6 +851,7 @@ static void startTest()
     renium_mesh_wait::install();
     renium_settings_wait::install();
     renium_test_copy::install();
+    renium_player_input::install();
 #endif
     renium_players::start();
 }
@@ -985,6 +987,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumFindPanels(
         renium_mesh_wait::install();
         renium_settings_wait::install();
         renium_test_copy::install();
+        renium_player_input::install();
     }
 #endif
     return CallNextHookEx(nullptr, code, wparam, lparam);

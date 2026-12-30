@@ -959,6 +959,11 @@ mod tests {
     }
 
     #[test]
+    fn a_simulated_phone_keeps_no_keyboard_and_no_mouse() {
+        native_test_passes("renium-player-input-test");
+    }
+
+    #[test]
     fn a_large_shader_cache_leaves_the_working_set_and_still_reads_right() {
         native_test_passes("renium-shader-cache-test");
     }

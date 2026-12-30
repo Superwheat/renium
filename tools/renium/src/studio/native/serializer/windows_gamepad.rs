@@ -253,9 +253,11 @@ pub(crate) fn connect_gamepad_session(
     {
         return Ok(GamepadSessionReady::Connected(slot_name));
     }
-    let connect = native_functions::gamepad_connection(true);
-    invoke_reflected(&memory, session, connect, HELPER_TIMEOUT_MS)
-        .context("Failed to connect virtual gamepad")?;
+    if init.existing_slot.is_none() {
+        let connect = native_functions::gamepad_connection(true);
+        invoke_reflected(&memory, session, connect, HELPER_TIMEOUT_MS)
+            .context("Failed to connect virtual gamepad")?;
+    }
     session.connected = true;
     session.slot = init.existing_slot.clone();
     session.held = HeldControls::default();
@@ -584,7 +586,7 @@ fn discover_session(
 
     let search = memory.search();
     let nonce = (!init.nonce.is_empty()).then_some(init.nonce.as_str());
-    let model = find_play_client_data_model(memory, studio, &layout, (&init.player_name, nonce))?;
+    let model = find_data_model(memory, studio, &layout, (&init.player_name, nonce))?;
     let vim = service_root(memory, &model, "VirtualInputManager")?;
     let bindings = resolve_bindings(memory, studio, &layout, &model, vim.instance);
     let task_context = data_model_task_context(memory, studio, &layout, &model)?;
@@ -780,14 +782,16 @@ fn invoke_helper(
     properties::task_result(exit, parameters)
 }
 
-/// The game of the Play client of `player`, which `nonce` marks.
-fn find_play_client_data_model(
+/// The game that `nonce` marks: that of the Play client of `player`, or of an
+/// Edit window, which has none.
+fn find_data_model(
     memory: &ProcessMemory,
     module: &ModuleEntry,
     layout: &PackageLayout,
     (player, nonce): (&str, Option<&str>),
 ) -> Result<ActiveDataModel> {
     let player_path = ["Players", player, "PlayerScripts"].map(str::to_string);
+    let player_path = (!player.is_empty()).then_some(player_path.as_slice());
     let nonce_path = nonce.map(|nonce| ["VirtualInputManager", nonce].map(str::to_string));
     let nonce_path = nonce_path.as_ref().map(|path| path.as_slice());
     let _search = memory.search();
@@ -809,8 +813,7 @@ fn find_play_client_data_model(
             module,
             outer,
             &mut known_layout,
-            &player_path,
-            nonce_path,
+            [player_path, nonce_path],
         ) {
             pointers.found(outer);
             return Ok(model);
@@ -820,7 +823,7 @@ fn find_play_client_data_model(
         let mentions = all.clone().filter(|at| pointers.to[*at] == outer);
         next.extend(mentions.flat_map(|at| [at + 1, at.wrapping_sub(1)]));
     }
-    bail!("Studio's program points to no Play client of '{player}'")
+    bail!("Studio's program points to no game of '{player}'")
 }
 
 fn inspect_data_model(
@@ -828,8 +831,7 @@ fn inspect_data_model(
     module: &ModuleEntry,
     outer: usize,
     known_layout: &mut Option<InstanceLayout>,
-    player_path: &[String],
-    nonce_path: Option<&[String]>,
+    paths: [Option<&[String]>; 2],
 ) -> Option<ActiveDataModel> {
     let layouts: Vec<(InstanceLayout, Vec<SharedEntry>)> = if let Some(layout) = *known_layout {
         let instance = outer.checked_add(layout.data_model_instance)?;
@@ -879,15 +881,10 @@ fn inspect_data_model(
             classes: classes.into(),
             layout,
         };
-        if properties::resolve_path(memory, &model, player_path, &[]).is_err() {
-            continue;
+        let holds = |path| properties::resolve_path(memory, &model, path, &[]).is_ok();
+        if paths.into_iter().flatten().all(holds) {
+            return Some(model);
         }
-        if let Some(marker) = nonce_path
-            && properties::resolve_path(memory, &model, marker, &[]).is_err()
-        {
-            continue;
-        }
-        return Some(model);
     }
     None
 }

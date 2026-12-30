@@ -434,7 +434,7 @@ fn cut_luau_text(text: &str) -> Option<(&str, &str)> {
 /// What a run's text prints as: the body, its middle left out past the limit
 /// for a line that says how much that is and where `saved` put all of it,
 /// then the closing lines.
-fn shown_luau_text(
+pub(crate) fn shown_luau_text(
     body: &str,
     trailer: &[String],
     saved: impl FnOnce(&str) -> Option<String>,
@@ -478,22 +478,26 @@ fn luau_cache() -> Option<PathBuf> {
 
 /// The files of cut results a project keeps; older ones are removed.
 const LUAU_OVERFLOW_FILES: usize = 8;
+const MODEL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Saves a cut result in the cache of the project the command runs in (the
 /// nearest folder up from the current one that holds a project) and names the
 /// file as the caller can open it; None outside a project. Each run gets a
 /// file of its own, so runs side by side do not point at each other's text.
 fn save_luau_overflow(text: &str) -> Option<String> {
+    save_long_text(&luau_cache()?, text)
+}
+
+pub(crate) fn save_long_text(cache: &Path, text: &str) -> Option<String> {
     let current = std::env::current_dir().ok()?;
-    let cache = luau_cache()?;
-    fs::create_dir_all(&cache).ok()?;
+    fs::create_dir_all(cache).ok()?;
     let file = cache.join(format!(
         "luau-output-{}-{}.txt",
         current_millis(),
         std::process::id()
     ));
     fs::write(&file, format!("{text}\n")).ok()?;
-    let mut kept = fs::read_dir(&cache)
+    let mut kept = fs::read_dir(cache)
         .ok()?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| {
@@ -508,6 +512,25 @@ fn save_luau_overflow(text: &str) -> Option<String> {
     }
     let shown = file.strip_prefix(&current).unwrap_or(&file);
     Some(shown.to_string_lossy().replace('\\', "/"))
+}
+
+/// Writes an instance of a running test as a model file.
+pub(crate) fn play_model(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
+    let output = parameters["output"].as_str().context("No file is named")?;
+    let target = match parameters["client"] == true {
+        true => BridgeTarget::Client,
+        false => BridgeTarget::Server,
+    };
+    let runtime = bridge.runtime_pin_for_selector(target, None)?.runtime_id;
+    let (text, _) =
+        crate::snapshot::export::fetch_text_chunks(MODEL_CHUNK_BYTES, |start, most| {
+            let asked = json!({ "path": parameters["path"], "chunkStart": start, "maxLen": most });
+            bridge.call_chunk_for_runtime("packModel", asked, target, &runtime)
+        })?;
+    let model = base64::decode(&text)?;
+    fs::write(output, &model).with_context(|| format!("Failed to write {output}"))?;
+    let held = rbx_binary::from_reader(model.as_slice())?;
+    Ok(json!({ "ok": true, "output": output, "instances": held.instance_count() - 1 }))
 }
 
 /// Prints a run's text. With `--out FILE` the body goes to the file and one
@@ -8970,9 +8993,7 @@ fn request_play_runtimes_to_stop(
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         .filter_map(|client| client["runtimeId"].as_str().map(str::to_string))
         .collect::<Vec<_>>();
-    if !players.is_empty() {
-        crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
-    }
+    input::end_gamepads(bridge, edit_runtime_id, &players);
     let inventory = bridge.clients_of(edit_runtime_id);
     // The runtimes are told at the same time, with a short wait: a runtime
     // that is already tearing down never answers, and the Edit window's own

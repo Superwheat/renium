@@ -1,10 +1,10 @@
 use std::cell::{Cell, LazyCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -888,6 +888,32 @@ struct NativeConnectionPreparation {
     prepare: Box<NativeContextPrepare>,
 }
 
+/// The Studios whose own calls are being looked up.
+static LOOKUPS: (Mutex<BTreeSet<u32>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+fn find_calls(pid: u32) {
+    LOOKUPS.0.lock_recover().insert(pid);
+    thread::spawn(move || {
+        let _done = OnDrop::new(|| {
+            LOOKUPS.0.lock_recover().remove(&pid);
+            LOOKUPS.1.notify_all();
+        });
+        if let Err(error) = crate::studio::native::serializer::find_panels(pid) {
+            crate::app::output::log_global(
+                4,
+                format_args!("[renium] Studio's own calls: {error:#}"),
+            );
+        }
+    });
+}
+
+/// A lookup takes a moment only in a version of Studio that is new here.
+pub(crate) fn await_calls(pid: u32) {
+    let limit = Duration::from_secs(30);
+    let running = LOOKUPS.0.lock_recover();
+    let _ = (LOOKUPS.1).wait_timeout_while(running, limit, |running| running.contains(&pid));
+}
+
 impl NativeConnectionPreparation {
     /// Once in a process, and without it a test only takes its time.
     fn skip_waits_of_test(&self, pid: u32, launch: &str) {
@@ -927,8 +953,15 @@ impl NativeConnectionPreparation {
         if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
             crate::studio::automation::test_processes::end_with_its_edit(pid);
         }
+        let headless = crate::studio::headless::of(pid);
         if connection.role != BRIDGE_ROLE_EDIT {
             self.skip_waits_of_test(pid, &connection.bridge_info.launch_edit_runtime_id);
+            // The second player of a test without a window has a process of its own.
+            if connection.role == BRIDGE_ROLE_PLAY_CLIENT
+                && headless.as_ref().is_some_and(|it| it.is_windowless())
+            {
+                find_calls(pid);
+            }
         }
         if connection.role != BRIDGE_ROLE_EDIT
             || runtime.is_empty()
@@ -937,18 +970,11 @@ impl NativeConnectionPreparation {
         {
             return;
         }
+        if headless.is_none_or(|it| it.is_windowless()) {
+            find_calls(pid);
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = (self.patch_notices)(pid);
-        if crate::studio::headless::of(pid).is_none() {
-            thread::spawn(move || {
-                if let Err(error) = crate::studio::native::serializer::find_panels(pid) {
-                    crate::app::output::log_global(
-                        4,
-                        format_args!("[renium] Studio's own calls: {error:#}"),
-                    );
-                }
-            });
-        }
         #[cfg(not(target_os = "linux"))]
         if let Ok(studio) = crate::studio::input::process_executable_path(pid) {
             crate::studio::native::patches::set_studio_flags(&studio);

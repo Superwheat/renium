@@ -5303,6 +5303,31 @@ function BridgePluginRuntime.start(context)
 	})
 	Config.bridgeMethodHandlers.editedInterface = playEdits.editedInterface
 	Config.bridgeMethodHandlers.showEditedInterface = playEdits.showEditedInterface
+	-- An instance as a model file, with what the scripts of a test made in it.
+	Config.bridgeMethodHandlers.packModel = function(params)
+		if params.chunkStart == 1 then
+			local target, problem = Config.looks.find(params.path, true)
+			if target == nil then
+				error(problem, 0)
+			end
+			local roots = { target }
+			if target.Parent == game then
+				roots = {}
+				for _, child in target:GetChildren() do
+					if child.Archivable and not (child:IsA("Terrain") or child:IsA("Camera")) then
+						table.insert(roots, child)
+					end
+				end
+			end
+			local model = game:GetService("SerializationService"):SerializeInstancesAsync(roots)
+			Config.packedModel = buffer.tostring(EncodingService:Base64Encode(model))
+		end
+		local chunk = ChunkingModule.chunkEncodedString(Config.packedModel, params.chunkStart, params.maxLen)
+		if chunk.nextStart > chunk.total then
+			Config.packedModel = nil
+		end
+		return chunk
+	end
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
 	Config.bridgeMethodHandlers.groundMoves = Config.looks.ground
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
