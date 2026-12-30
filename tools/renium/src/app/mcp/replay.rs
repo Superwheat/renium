@@ -22,6 +22,7 @@ use crate::project::config::{distrust, may_change};
 use crate::project::experience::resolve_experience_place;
 use crate::project::version_control::ensure_renium_local_state_ignored;
 use crate::project::workflows::project_scripts;
+use crate::studio::headless;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::atomic_write_file;
@@ -132,7 +133,7 @@ struct Settled {
 type Exec<'a> = dyn FnMut(&[String], Option<&str>, bool) -> Step + 'a;
 
 /// Luau in Edit that adds to the place, so a second run would add again.
-fn builds(code: &str) -> bool {
+pub(crate) fn builds(code: &str) -> bool {
     static BUILDS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"Instance\.new|\.Parent\s*=[^=]|\.Source\s*=[^=]|:(?:Destroy|Clone|ClearAllChildren|UpdateSourceAsync|SetAttribute|AddTag|RemoveTag|PivotTo|Fill\w+|WriteVoxels)\(|(?:workspace|game)\b[\w.:()\x22'\[\]]*\.\w+\s*=[^=]",
@@ -154,16 +155,31 @@ fn changes_edit(line: &Line) -> bool {
 
 /// The last step that Studio can undo. Two in a row that chunks made differ,
 /// and one with changes of Studio itself is named after the one below it.
-/// Studio without a window can come without a history, and then keeps steps
-/// only between this and `undo`. Elsewhere there always is one, as a chunk
-/// begins with a waypoint.
-const LAST_CHANGE: &str = "local history = game:GetService('ChangeHistoryService') history:SetEnabled(true) local can, name = history:GetCanUndo() if not can and not history:GetCanRedo() then shared.reniumHistory = true end return `[{string.gsub(tostring(name), ' %(read%)$', '')}]`";
+const LAST_CHANGE: &str = "local _, name = game:GetService('ChangeHistoryService'):GetCanUndo() return `[{string.gsub(tostring(name), ' %(read%)$', '')}]`";
+
+/// Has a Studio that keeps no steps to undo keep them until `undo`.
+const KEEP_STEPS: &str = "local history = game:GetService('ChangeHistoryService') history:SetEnabled(false) history:SetEnabled(true)";
+
+/// Whether the Studio of a place keeps no steps to undo, which only one without
+/// a window says of itself.
+fn keeps_no_steps(exec: &mut Exec, place: &str) -> bool {
+    let status = ["status", "--json"].map(str::to_owned);
+    let status = exec(&with_step_place(&status, Some(place)), None, false);
+    let status = step_output(&status.text).unwrap_or_default();
+    let clients = status["clients"].as_array().into_iter().flatten();
+    let mut pids = clients.filter_map(|client| u32::try_from(client["pid"].as_u64()?).ok());
+    pids.any(|pid| headless::of(pid).is_some_and(|engine| engine.changed_at().is_some()))
+}
 
 /// Undoes so many steps as long as each is one that a chunk made, with those of
-/// Studio on top of them, and gives how many it left.
-fn undo(steps: usize) -> String {
+/// Studio on top of them, and gives how many it left. `forget` ends KEEP_STEPS.
+fn undo(steps: usize, forget: bool) -> String {
+    let forget = match forget {
+        true => "history:SetEnabled(false) history:ResetWaypoints()",
+        false => "",
+    };
     format!(
-        "local history, left = game:GetService('ChangeHistoryService'), {steps} while left > 0 do local _, name = history:GetCanUndo() local step, own = string.gsub(name or '', ' %(read%)$', '') if step ~= 'rbx l' and step ~= 'rbx l ' then break end history:Undo() left += own - 1 end if shared.reniumHistory then shared.reniumHistory = nil history:SetEnabled(false) end return left"
+        "local history, left = game:GetService('ChangeHistoryService'), {steps} while left > 0 do local _, name = history:GetCanUndo() local step, own = string.gsub(name or '', ' %(read%)$', '') if step ~= 'rbx l' and step ~= 'rbx l ' then break end history:Undo() left += own - 1 end {forget} return left"
     )
 }
 
@@ -549,7 +565,7 @@ fn play_round(
     let mut round = Round::default();
     let mut mine = OwnedSteps::default();
     let mut found: HashMap<String, Found> = HashMap::new();
-    let mut changed: HashMap<String, usize> = HashMap::new();
+    let mut changed: HashMap<String, (usize, bool)> = HashMap::new();
     for (index, step) in steps.iter().enumerate() {
         let mut args = step.args.clone();
         let place = place_of(&args);
@@ -607,11 +623,21 @@ fn play_round(
             continue;
         }
         let last_change = |exec: &mut Exec| exec(&in_edit(LAST_CHANGE, &place), None, false).text;
-        let before = changes_edit(step).then(|| last_change(exec));
+        let changes = changes_edit(step);
+        if changes && !changed.contains_key(&place) {
+            let forget = keeps_no_steps(exec, &place);
+            if forget {
+                exec(&in_edit(KEEP_STEPS, &place), None, false);
+            }
+            changed.insert(place.clone(), (0, forget));
+        }
+        let before = changes.then(|| last_change(exec));
         let answered = answer(exec, &mut mine, args, step.stdin.as_deref());
-        if let Some(before) = before {
-            let steps = changed.entry(place.clone()).or_default();
-            *steps += usize::from(before != last_change(exec));
+        if let Some(before) = before
+            && before != last_change(exec)
+            && let Some((steps, _)) = changed.get_mut(&place)
+        {
+            *steps += 1;
         }
         let failed = answered.facts.is_none();
         let sees = matches!(
@@ -648,8 +674,9 @@ fn play_round(
     for end in mine.endings() {
         exec(&end, None, true);
     }
-    for (place, steps) in changed {
-        let undone = exec(&in_edit(&undo(steps), &place), None, true);
+    changed.retain(|_, (steps, forget)| *steps > 0 || *forget);
+    for (place, (steps, forget)) in changed {
+        let undone = exec(&in_edit(&undo(steps, forget), &place), None, true);
         round.stay += undone.text.trim().parse().unwrap_or(steps);
     }
     Ok(round)
@@ -1749,7 +1776,7 @@ mod tests {
         assert_eq!((game.starts(), settled.round.stay), (1, 0));
         assert_eq!(game.changes, 0);
         assert!(game.log.last().unwrap().contains("history:Undo()"));
-        for code in [LAST_CHANGE, &undo(2)] {
+        for code in [LAST_CHANGE, KEEP_STEPS, &undo(2, false), &undo(2, true)] {
             crate::studio::automation::validate_luau_syntax(code).unwrap();
         }
     }

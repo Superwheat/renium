@@ -526,6 +526,12 @@ pub(crate) fn note_use(pid: u32) {
     thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
 }
 
+/// The engine whose Edit window this is, if one of Renium Studio runs it.
+pub(crate) fn of_edit(bridge: &super::bridge::BridgeServer, runtime: &str) -> Option<Session> {
+    let studio = bridge.studio_pid_for_runtime(super::bridge::BridgeTarget::Edit, runtime);
+    studio.ok().and_then(of)
+}
+
 /// Notes that the place in the Studio `pid` was changed. Of one that a tool
 /// wrote the engine misses a change to tags or terrain alone, and it keeps a
 /// copy only of what it knows; a `run` always counts. The engine takes a while
@@ -1074,6 +1080,14 @@ impl Session {
         Some((fs::metadata(&copy).ok()?.modified().ok()?, copy))
     }
 
+    /// When its place was changed last where it keeps no steps to undo, in Unix
+    /// milliseconds, 0 for never. The plugin cannot tell there of attributes,
+    /// tags and terrain.
+    pub(crate) fn changed_at(&self) -> Option<u64> {
+        let status = self.is_windowless().then(|| self.status())?;
+        status.ok()?["changed_at"].as_u64()
+    }
+
     /// Whether it ended because nobody used it. It takes away its own file then,
     /// and the note on its place stays.
     pub(crate) fn closed_unused(&self) -> bool {
@@ -1504,6 +1518,7 @@ mod tests {
                 json!({ "result": {
                     "signed_in": !place.with_file_name("signed-out").exists(),
                     "unsaved": place.with_file_name("changed").exists(),
+                    "changed_at": 7,
                     "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
                     "play": if stopped.exists() { "Stopped" } else { "Running(Solo)" },
                     "ended": "it took 9 GB",
@@ -1914,6 +1929,7 @@ mod tests {
         assert_eq!(session.tests(), [7]);
         a_server_that_has_ended_tells_how_it_closed(&session, &home.0.join("Logs"));
         assert_eq!(session.in_test(), Some(true));
+        assert_eq!(session.changed_at(), Some(7));
         let hangs = home.0.join("hangs");
         fs::write(&hangs, "").unwrap();
         for limit in [STATUS_LIMIT * 2, STATUS_LIMIT / 2] {
