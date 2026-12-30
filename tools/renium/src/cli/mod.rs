@@ -276,6 +276,7 @@ fn typed<'a>(commands: &'a clap::Command, operation: &'a str) -> &'a str {
         "review-reject" => "rv skip",
         "revert" => "rev",
         "ground-moves" => "bs",
+        "play-model" => "mep",
         "place-snapshot" => "cmp studio",
         "update-studios" => "upd",
         "network-simulation" => "net",
