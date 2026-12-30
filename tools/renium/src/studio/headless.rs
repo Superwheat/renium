@@ -532,35 +532,6 @@ pub(crate) fn of_edit(bridge: &super::bridge::BridgeServer, runtime: &str) -> Op
     studio.ok().and_then(of)
 }
 
-/// Notes that the place in the Studio `pid` was changed. Of one that a tool
-/// wrote the engine misses a change to tags or terrain alone, and it keeps a
-/// copy only of what it knows; a `run` always counts. The engine takes a while
-/// to answer, and nobody waits for it but what saves or closes the place.
-pub(crate) fn note_change(pid: u32) {
-    let note = thread::spawn(move || {
-        let engine = of(pid).filter(Session::is_windowless);
-        let is_saved =
-            |engine: &Session| engine.status().is_ok_and(|said| said["unsaved"] == false);
-        if let Some(engine) = engine.filter(is_saved) {
-            let run = json!({ "on": "edit", "code": "return" });
-            let _ = engine.call("run", run, STATUS_LIMIT);
-        }
-    });
-    let mut notes = CHANGES_NOTED.lock_recover();
-    notes.retain(|note| !note.is_finished());
-    notes.push(note);
-}
-
-static CHANGES_NOTED: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
-
-/// Waits until the engines know of every change that was noted.
-fn wait_for_notes() {
-    let notes = std::mem::take(&mut *CHANGES_NOTED.lock_recover());
-    for note in notes {
-        let _ = note.join();
-    }
-}
-
 /// What the engine that had a place before left: why it ended by itself, and
 /// copies of what was not saved, the newest first, with the note on each.
 #[derive(Default)]
@@ -1403,7 +1374,6 @@ impl Session {
     }
 
     pub(crate) fn save(&self) -> Result<()> {
-        wait_for_notes();
         self.call("save", json!({}), OPEN_LIMIT).map(drop)
     }
 
@@ -1415,7 +1385,6 @@ impl Session {
         live: bool,
         limit: Duration,
     ) -> Result<()> {
-        wait_for_notes();
         let mut request = json!({ "live": live, "timeout": limit.as_secs() });
         if let Some((universe, place)) = to {
             request["universeId"] = json!(universe);
@@ -1433,7 +1402,6 @@ impl Session {
     /// Ends the engine with the test it runs. The place is not saved, but the
     /// game gets the time in which it saves, which only a stop gives it.
     pub(crate) fn close(&self) -> Result<()> {
-        wait_for_notes();
         if self.in_test() == Some(true) {
             let asked = Instant::now();
             let mut note = WaitNote::new();
@@ -1517,7 +1485,6 @@ mod tests {
                 }
                 json!({ "result": {
                     "signed_in": !place.with_file_name("signed-out").exists(),
-                    "unsaved": place.with_file_name("changed").exists(),
                     "changed_at": 7,
                     "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
                     "play": if stopped.exists() { "Stopped" } else { "Running(Solo)" },
@@ -1568,12 +1535,6 @@ mod tests {
                     fs::write(finished, "").unwrap();
                 }
                 json!({ "result": {} })
-            }
-            "run" => {
-                let changed = place.with_file_name("changed");
-                assert!(!changed.exists(), "it knows of the change");
-                fs::write(changed, "").unwrap();
-                json!({ "result": { "values": [] } })
             }
             "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
             "publish" => {
@@ -1944,11 +1905,6 @@ mod tests {
             let shown = crate::studio::input::windowless(pid, client).unwrap();
             assert!(shown.unwrap().pid().is_err());
         }
-        note_change(pid);
-        wait_for_notes();
-        assert!(home.0.join("changed").exists());
-        note_change(pid);
-        wait_for_notes();
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());
         assert!(

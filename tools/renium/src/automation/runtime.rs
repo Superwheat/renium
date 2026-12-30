@@ -4142,9 +4142,6 @@ fn report_persistence(
         sessions::scripts(files.filter_map(Value::as_str))
     };
     sessions::outdate(&runtime, changed);
-    if let Ok(pid) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime) {
-        crate::studio::headless::note_change(pid);
-    }
     if team_create != Some(false) || !crate::daemon::request_takes_notices() {
         return;
     }
