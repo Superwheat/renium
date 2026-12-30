@@ -4,6 +4,8 @@
 
 ### Improved
 
+- **A test on a console, a phone or a tablet starts with what such a player has, and with nothing else.** `rbx play -s --device "Xbox One"` has its gamepad from the game's first line on, and on all three keyboard and mouse stay off, also after a key you send, which still arrives. A game that chooses its interface by the player's input showed the one for a keyboard until a button was pressed, and one key brought it back.
+- `changed` in the answer of `rbx inp` has the whole way of a gamepad's selection, and with a gamepad in use it always says whether the virtual cursor is on, when it switched and what it is over.
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.

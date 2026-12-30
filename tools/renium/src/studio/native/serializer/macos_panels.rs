@@ -96,6 +96,7 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
         build.mesh_wait(),
         build.settings_wait(),
         build.test_copy(),
+        build.player_input(),
     ];
     let text = found
         .iter()
@@ -295,6 +296,16 @@ mod tests {
             crate::tests::support::native_test("renium-test-copy-test")
                 .status()
                 .expect("run macOS test copy test")
+                .success()
+        );
+    }
+
+    #[test]
+    fn a_simulated_phone_keeps_no_keyboard_and_no_mouse() {
+        assert!(
+            crate::tests::support::native_test("renium-player-input-test")
+                .status()
+                .expect("run macOS player input test")
                 .success()
         );
     }

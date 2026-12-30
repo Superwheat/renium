@@ -248,6 +248,14 @@ static bool install()
     return installed = redirect(parts, read(program(0)));
 }
 
+static bool hasInput()
+{
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) < 1;
+}
+
+// Somebody types or points into this window.
+static bool isInHands() { return ReniumStudioIsActive() && hasInput(); }
+
 struct Look
 {
     CGPoint pointer{};
@@ -277,7 +285,7 @@ static bool liesOverUs(CGPoint point)
 static bool isUsed(Look& last)
 {
     constexpr int kStays = 3;
-    bool uses = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) < 1;
+    bool uses = hasInput();
     CGPoint pointer = last.pointer;
     if (CGEventRef now = CGEventCreate(nullptr))
     {

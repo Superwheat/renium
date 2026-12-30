@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use super::{
     MAX_KEY_HOLD_MS, VirtualInputFailure, add_screen, call_execute_luau, ensure_luau_ok_in_context,
-    ensure_plugin_api_ok, frames, input_target, merge_virtual_input_results, note_system_ui, pause,
-    put_returned, read_screen, samples, send_virtual_input, virtual_wait_actions,
-    wait_for_player_bridge, walk_target,
+    ensure_plugin_api_ok, frames, input_target, luau_request, merge_virtual_input_results,
+    note_system_ui, pause, put_returned, read_screen, samples, send_virtual_input,
+    virtual_wait_actions, wait_for_player_bridge, walk_target,
 };
 #[cfg(windows)]
 use super::{client_viewport_size, input_delta, os_input_preferred, resolve_player_window};
@@ -22,9 +22,10 @@ use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::input as input_inject;
 use crate::studio::native::serializer::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
-    VIRTUAL_DEVICE_ID, connect_gamepad_session, execute_gamepad_actions, live_gamepad,
-    open_native_input, prune_gamepad_sessions, release_gamepad_inputs, release_native_inputs,
-    send_native_input, set_gamepad_connected, set_gamepad_slot,
+    VIRTUAL_DEVICE_ID, connect_gamepad_session, disconnect_gamepad_runtimes,
+    execute_gamepad_actions, live_gamepad, open_native_input, prune_gamepad_sessions,
+    release_gamepad_inputs, release_native_inputs, send_native_input, set_gamepad_connected,
+    set_gamepad_slot,
 };
 
 #[derive(Clone, Deserialize)]
@@ -712,7 +713,7 @@ fn gamepad_init_luau(nonce: &str, slot_attr: &str) -> String {
     format!(
         "local vim = game:GetService('VirtualInputManager') \
          local p = game:GetService('Players').LocalPlayer \
-         if not p then return nil end \
+         if not p and not game:GetService('RunService'):IsEdit() then return nil end \
          local old = vim:FindFirstChild('{nonce}') if old then old:Destroy() end \
          local marker = Instance.new('Folder') marker.Name = '{nonce}' marker.Archivable = false marker.Parent = vim \
          local uis = game:GetService('UserInputService') \
@@ -740,7 +741,7 @@ fn gamepad_init_luau(nonce: &str, slot_attr: &str) -> String {
              end \
            end \
          end \
-         return {{ player = p.Name, place = game.Name, connectedBefore = before, savedSlot = slot, buttons = buttons, sticks = sticks, triggers = triggers }}"
+         return {{ player = p and p.Name or '', place = game.Name, connectedBefore = before, savedSlot = slot, buttons = buttons, sticks = sticks, triggers = triggers }}"
     )
 }
 
@@ -750,10 +751,8 @@ struct GamepadInitSnapshot {
 }
 
 fn parse_gamepad_initial_state(value: &Value, nonce: String) -> Result<GamepadInitSnapshot> {
-    let player_name = value
-        .get("player")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
+    let player_name = value["player"]
+        .as_str()
         .context("Play client has no LocalPlayer yet; retry once the client has loaded")?
         .to_string();
     let place_name = value["place"].as_str().unwrap_or_default().to_owned();
@@ -833,57 +832,61 @@ fn parse_saved_gamepad_controls(value: &Value) -> Vec<GamepadAction> {
     held
 }
 
-fn fetch_gamepad_init(
-    bridge: &BridgeServer,
-    player: Option<&str>,
-    nonce: &str,
-    slot_attr: &str,
-) -> Result<GamepadInitSnapshot> {
-    let code = gamepad_init_luau(nonce, slot_attr);
-    let init = call_execute_luau(
-        bridge,
-        BridgeTarget::Client,
-        player,
-        &code,
-        "ReniumGamepadInit",
-        10.0,
-        5.0,
-    )?;
-    ensure_luau_ok_in_context(&init, player, None)?;
-    let snapshot = init
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|values| values.first())
-        .filter(|value| !value.is_null())
-        .context("Play client has no LocalPlayer yet; retry once the client has loaded")?;
-    parse_gamepad_initial_state(snapshot, nonce.to_string())
+/// A game whose gamepad is asked for: a Play client's, or that of an Edit window.
+#[derive(Clone, Copy)]
+struct GamepadGame<'a> {
+    bridge: &'a BridgeServer,
+    target: BridgeTarget,
+    player: Option<&'a str>,
+    pid: u32,
+    runtime_id: &'a str,
 }
 
-fn remove_gamepad_nonce(bridge: &BridgeServer, player: Option<&str>, nonce: &str) {
-    let code = format!(
-        "local m = game:GetService('VirtualInputManager'):FindFirstChild('{nonce}') \
-         if m then m:Destroy() end"
-    );
-    let _ = call_execute_luau(
-        bridge,
-        BridgeTarget::Client,
-        player,
-        &code,
-        "ReniumGamepadNonceCleanup",
-        5.0,
-        2.0,
-    );
+impl GamepadGame<'_> {
+    fn run(&self, code: &str, name: &str) -> Result<Value> {
+        let request = luau_request(code, name, self.target, 10.0)?;
+        let answer = self.bridge.call_for_runtime_with_timeout(
+            "executeLuau",
+            request,
+            self.target,
+            self.runtime_id,
+            Some(Duration::from_secs(15)),
+        )?;
+        ensure_luau_ok_in_context(&answer, self.player, None)?;
+        Ok(answer["results"][0].clone())
+    }
+
+    fn mark(&self, nonce: &str) -> Result<GamepadInitSnapshot> {
+        let code = gamepad_init_luau(nonce, &gamepad_slot_attribute());
+        let found = self.run(&code, "ReniumGamepadInit")?;
+        parse_gamepad_initial_state(&found, nonce.to_string())
+    }
+
+    fn unmark(&self, nonce: &str) {
+        let code = format!(
+            "local m = game:GetService('VirtualInputManager'):FindFirstChild('{nonce}') \
+             if m then m:Destroy() end"
+        );
+        let _ = self.run(&code, "ReniumGamepadNonceCleanup");
+    }
+
+    /// What the Edit window of this test connected for its console.
+    fn of_console(&self) -> Option<String> {
+        let info = self
+            .bridge
+            .cached_bridge_info_for_runtime(self.target, self.runtime_id);
+        console_gamepad(self.bridge, &info.ok()?.launch_edit_runtime_id)
+    }
 }
 
 const GAMEPAD_SLOT_WAIT_SECONDS: f64 = 1.0;
 
 fn detect_connected_gamepad_slot(
-    bridge: &BridgeServer,
-    player: Option<&str>,
+    game: &GamepadGame<'_>,
     nonce: &str,
-    slot_attr: &str,
     connected_before: &[String],
 ) -> Result<Option<String>> {
+    let slot_attr = gamepad_slot_attribute();
     let before_entries: String = connected_before
         .iter()
         .filter(|name| name.chars().all(|ch| ch.is_ascii_alphanumeric()))
@@ -908,28 +911,12 @@ fn detect_connected_gamepad_slot(
          if found then vim:SetAttribute('{slot_attr}', found) end \
          return found"
     );
-    let response = call_execute_luau(
-        bridge,
-        BridgeTarget::Client,
-        player,
-        &code,
-        "ReniumGamepadSlot",
-        10.0,
-        5.0,
-    )?;
-    ensure_luau_ok_in_context(&response, player, None)?;
-    Ok(response
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|values| values.first())
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string))
+    let found = game.run(&code, "ReniumGamepadSlot")?;
+    Ok(found.as_str().map(str::to_string))
 }
 
 fn wait_connected_gamepads_after_disconnect(
-    bridge: &BridgeServer,
-    player: Option<&str>,
+    game: &GamepadGame<'_>,
     before: &[String],
 ) -> Result<Vec<String>> {
     let expected_count = before.len();
@@ -948,77 +935,44 @@ fn wait_connected_gamepads_after_disconnect(
          until os.clock() >= deadline \
          return list"
     );
-    let response = call_execute_luau(
-        bridge,
-        BridgeTarget::Client,
-        player,
-        &code,
-        "ReniumGamepadDisconnectWait",
-        10.0,
-        5.0,
-    )?;
-    ensure_luau_ok_in_context(&response, player, None)?;
-    Ok(response
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|values| values.first())
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default())
+    let connected = game.run(&code, "ReniumGamepadDisconnectWait")?;
+    Ok(connected
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect())
 }
 
-fn ensure_gamepad_ready(
-    bridge: &BridgeServer,
-    player: Option<&str>,
-    pid: u32,
-    runtime_id: &str,
-) -> Result<String> {
+fn ensure_gamepad_ready(game: &GamepadGame<'_>) -> Result<String> {
     let _connecting = GAMEPAD_CONNECT
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let (pid, runtime_id) = (game.pid, game.runtime_id);
     if let Some(slot) = live_gamepad(pid, runtime_id)? {
         return Ok(slot);
     }
     let nonce = next_gamepad_nonce();
-    let slot_attr = gamepad_slot_attribute();
-    let snapshot = fetch_gamepad_init(bridge, player, &nonce, &slot_attr)?;
+    let mut snapshot = game.mark(&nonce)?;
+    let before = &snapshot.connected_before;
+    if snapshot.initial.existing_slot.is_none() && !before.is_empty() {
+        snapshot.initial.existing_slot = game.of_console().filter(|slot| before.contains(slot));
+    }
     match connect_gamepad_session(pid, runtime_id, &snapshot.initial) {
         Ok(GamepadSessionReady::Connected(slot)) => {
-            remove_gamepad_nonce(bridge, player, &nonce);
+            game.unmark(&nonce);
             Ok(slot)
         }
         Ok(GamepadSessionReady::NeedsSlotDetection) => {
-            let slot = match detect_connected_gamepad_slot(
-                bridge,
-                player,
-                &nonce,
-                &slot_attr,
-                &snapshot.connected_before,
-            )? {
+            let slot = match detect_connected_gamepad_slot(game, &nonce, before)? {
                 Some(slot) => slot,
-                None if !snapshot.connected_before.is_empty() => {
+                None if !before.is_empty() => {
                     // Device id was already connected from a prior Play session that stopped
                     // outside `rbx play -x`; cycle it once so the slot is uniquely identified.
                     set_gamepad_connected(pid, runtime_id, false)?;
-                    let after_disconnect = wait_connected_gamepads_after_disconnect(
-                        bridge,
-                        player,
-                        &snapshot.connected_before,
-                    )?;
+                    let after_disconnect = wait_connected_gamepads_after_disconnect(game, before)?;
                     set_gamepad_connected(pid, runtime_id, true)?;
-                    detect_connected_gamepad_slot(
-                        bridge,
-                        player,
-                        &nonce,
-                        &slot_attr,
-                        &after_disconnect,
-                    )?
-                    .context(
+                    detect_connected_gamepad_slot(game, &nonce, &after_disconnect)?.context(
                         "Virtual gamepad reconnected but no free gamepad slot appeared on the Play client",
                     )?
                 }
@@ -1030,8 +984,46 @@ fn ensure_gamepad_ready(
             Ok(slot)
         }
         Err(error) => {
-            remove_gamepad_nonce(bridge, player, &nonce);
+            game.unmark(&nonce);
             Err(error)
+        }
+    }
+}
+
+/// Studio keeps its gamepads for all its games: what the Edit window connects
+/// is there from the first line of a test.
+pub(super) fn connect_gamepad(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    runtime_id: &str,
+) -> Result<()> {
+    let game = GamepadGame {
+        bridge,
+        target,
+        player: None,
+        pid: bridge.studio_pid_for_runtime(target, runtime_id)?,
+        runtime_id,
+    };
+    ensure_gamepad_ready(&game).map(drop)
+}
+
+/// The gamepad that the Edit window connected for its console.
+pub(super) fn console_gamepad(bridge: &BridgeServer, edit: &str) -> Option<String> {
+    let pid = bridge
+        .studio_pid_for_runtime(BridgeTarget::Edit, edit)
+        .ok()?;
+    live_gamepad(pid, edit).ok()?
+}
+
+/// Takes the gamepads of a test's clients away as it ends, but for that of a
+/// console which the Edit window goes on simulating.
+pub(super) fn end_gamepads(bridge: &BridgeServer, edit: &str, clients: &[String]) {
+    if clients.is_empty() || console_gamepad(bridge, edit).is_none() {
+        return disconnect_gamepad_runtimes(clients);
+    }
+    for client in clients {
+        if let Ok(pid) = bridge.studio_pid_for_runtime(BridgeTarget::Client, client) {
+            let _ = release_gamepad_inputs(pid, client);
         }
     }
 }
@@ -1040,7 +1032,6 @@ fn play_client(bridge: &BridgeServer, player: Option<&str>) -> Result<(u32, Stri
     let active_runtimes: Vec<String> = bridge
         .list_bridge_clients()
         .into_iter()
-        .filter(|client| client.get("role").and_then(Value::as_str) == Some("play-client"))
         .filter_map(|client| {
             client
                 .get("runtimeId")
@@ -1077,10 +1068,17 @@ pub(super) fn play_natively(
     let _connecting = GAMEPAD_CONNECT
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let game = GamepadGame {
+        bridge,
+        target: BridgeTarget::Client,
+        player,
+        pid,
+        runtime_id: &runtime_id,
+    };
     let nonce = next_gamepad_nonce();
-    let opened = fetch_gamepad_init(bridge, player, &nonce, &gamepad_slot_attribute())
+    let opened = (game.mark(&nonce))
         .and_then(|snapshot| open_native_input(pid, &runtime_id, &snapshot.initial));
-    remove_gamepad_nonce(bridge, player, &nonce);
+    game.unmark(&nonce);
     opened?;
     if only_open {
         return Ok(false);
@@ -1329,9 +1327,14 @@ fn release_all_held_on_failure(bridge: &BridgeServer, player: Option<&str>, rele
     if release_gamepad_inputs(pid, &pin.runtime_id).unwrap_or(false) {
         return;
     }
-    if client_has_held_virtual_gamepad(bridge, player)
-        && ensure_gamepad_ready(bridge, player, pid, &pin.runtime_id).is_ok()
-    {
+    let game = GamepadGame {
+        bridge,
+        target: BridgeTarget::Client,
+        player,
+        pid,
+        runtime_id: &pin.runtime_id,
+    };
+    if client_has_held_virtual_gamepad(bridge, player) && ensure_gamepad_ready(&game).is_ok() {
         let _ = release_gamepad_inputs(pid, &pin.runtime_id);
     }
 }
@@ -1440,7 +1443,13 @@ impl GamepadSequenceState {
         let slot = match &self.slot {
             Some(slot) => slot.clone(),
             None => {
-                let slot = ensure_gamepad_ready(ctx.bridge, ctx.player, ctx.pid, ctx.runtime_id)?;
+                let slot = ensure_gamepad_ready(&GamepadGame {
+                    bridge: ctx.bridge,
+                    target: BridgeTarget::Client,
+                    player: ctx.player,
+                    pid: ctx.pid,
+                    runtime_id: ctx.runtime_id,
+                })?;
                 self.slot = Some(slot.clone());
                 slot
             }

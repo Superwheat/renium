@@ -13,6 +13,7 @@
 #if defined(__arm64__)
 #include "renium_mesh_wait_macos.h"
 #include "renium_panels_macos.h"
+#include "renium_player_input.h"
 #include "renium_saves_macos.h"
 #include "renium_settings_wait.h"
 #endif
@@ -86,6 +87,7 @@ void startPanels()
         renium_mesh_wait::install();
         renium_settings_wait::install();
         renium_test_copy::install();
+        renium_player_input::install();
     }
 #endif
 }
@@ -287,8 +289,8 @@ extern "C" bool ReniumFindPanels()
 {
 #if defined(__arm64__)
     const bool changed[] = {renium_panels::install(), renium_mesh_wait::install(), renium_settings_wait::install(),
-        renium_test_copy::install()};
-    return changed[0] && changed[1] && changed[2] && changed[3];
+        renium_test_copy::install(), renium_player_input::install()};
+    return std::all_of(std::begin(changed), std::end(changed), [](bool each) { return each; });
 #else
     return false;
 #endif

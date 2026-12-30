@@ -91,6 +91,7 @@ pub(super) fn probe_operation(
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
         | NativeOperation::TestCopy
+        | NativeOperation::PlayerInput
             if crate::studio::headless::of(pid).is_some() =>
         {
             Err(Unjudged::Unsupported("This is about Studio's own window").into())
@@ -107,7 +108,8 @@ pub(super) fn probe_operation(
         NativeOperation::TestPanels
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
-        | NativeOperation::TestCopy => {
+        | NativeOperation::TestCopy
+        | NativeOperation::PlayerInput => {
             find_panels(pid)?;
             probe_file(&process_executable_path(pid)?, operation)
         }
@@ -157,7 +159,8 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::TestPanels
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
-        | NativeOperation::TestCopy => {
+        | NativeOperation::TestCopy
+        | NativeOperation::PlayerInput => {
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
                 build.examine(operation, &mut |class, name| build.member(class, name))?;
@@ -170,6 +173,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
                     | NativeOperation::MeshWait
                     | NativeOperation::SettingsWait
                     | NativeOperation::TestCopy
+                    | NativeOperation::PlayerInput
             ) {
                 readings["runningOnly"] = "its open place".into();
             }
@@ -270,6 +274,8 @@ mod lookup;
 mod pace;
 #[path = "macos_panels.rs"]
 mod panels;
+#[path = "macos_player_input.rs"]
+mod player_input;
 #[path = "macos_properties.rs"]
 mod properties;
 #[path = "macos_requests.rs"]

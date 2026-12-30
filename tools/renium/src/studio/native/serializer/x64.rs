@@ -11,6 +11,7 @@ pub(super) mod image;
 pub(super) mod loader;
 pub(super) mod mesh_wait;
 pub(super) mod panels;
+pub(super) mod player_input;
 pub(super) mod reflection;
 pub(super) mod requests;
 #[cfg(test)]

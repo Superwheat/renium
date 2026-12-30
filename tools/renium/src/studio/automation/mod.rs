@@ -8928,9 +8928,7 @@ fn request_play_runtimes_to_stop(
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         .filter_map(|client| client["runtimeId"].as_str().map(str::to_string))
         .collect::<Vec<_>>();
-    if !players.is_empty() {
-        crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
-    }
+    input::end_gamepads(bridge, edit_runtime_id, &players);
     let inventory = bridge.clients_of(edit_runtime_id);
     // The runtimes are told at the same time, with a short wait: a runtime
     // that is already tearing down never answers, and the Edit window's own
