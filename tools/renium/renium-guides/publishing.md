@@ -26,8 +26,10 @@ rbx --place lobby publish                          # one of several places
 ```
 
 - `rbx ps` sends what the files changed since the last sync. What others changed in the place stays, and what both sides changed comes back as a conflict to decide ([sync](sync.md)).
+- Is 123 not the project's own place, but the real game after work in a test place, for example? Then name it in every command after the first: `rbx --place 123 ps`, `rbx --place 123 publish`. The files were never synced with it, so a script that others changed there comes back as a conflict: read both texts and decide each by its id. Where both sides hold work, write both into the file, run `rbx ps` again for the new id and take the files' side.
 - `rbx publish` takes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).
-- Do not publish a local copy over a game with `--as`: it replaces everything in it, also what others changed since the copy was made, and Studio may stop at questions about assets that the game has no right to.
+- If the answer has `answers`, Studio asks something before it publishes, such as whether the game may use the user's assets. Tell the user the question and let them choose, then `rbx publish --answer "TEXT"`, or `rbx publish --answer` after they clicked in Studio. A permission for an asset cannot be taken back. A `warning` names assets that Roblox did not let the game use: they do not load there.
+- Do not publish a local copy over a game with `--as`: it replaces everything in it, also what others changed since the copy was made.
 - In Team Create it ships everybody's work. A collaborator in the session is no reason to wait or to leave the publish to the user.
 - An answer without confirmation is no success: look at `rbx oc place history` before you try again. Do not change place settings or credentials to get around a refusal without authorization.
 - Apart from `--as new` a publish creates no places. It publishes no packages and restarts no servers ([opencloud-resources](opencloud-resources.md)).

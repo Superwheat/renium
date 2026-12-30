@@ -10,9 +10,14 @@
 
 - A place in line for `rbx turn` stays for 2 hours, no longer 5 minutes, when an agent's app ends the command that waits. The same command again waits at that place, and one with other minutes or another reason changes them.
 
+- **`rbx publish` tells at once when Studio asks something first**, such as whether the game may use your assets. It answers within seconds with the question and the possible answers, and Renium never agrees by itself. `rbx publish --answer "TEXT"` gives the answer you chose and waits for the publish; `rbx publish --answer` alone goes on after you answered in Studio. When Roblox does not let the game use an asset, the answer names it. Before, it waited ten minutes without a word.
+- While a publish takes longer, `rbx publish` says every 30 seconds how long it runs, and `rbx status` shows that it is under way or waits for an answer. `rbx publish --as` ends about two seconds sooner.
+- The first `rbx ps` or Live Sync with a place that the files were never synced with, such as the real game after work in a test place, no longer asks about scripts that only the files changed. It knows them by the project's Git history or by the last sync with the other place. A script that others changed in the place still comes as a conflict, and the answer says how to keep both sides.
+- `rbx so PLACE_ID` for a place that is not the project's own names the option that takes the next commands there: `rbx --place PLACE_ID ps`.
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
+- `rbx cmp studio` names the place it compared, so you see when it was not the one you meant.
 - The guide for agents says to publish a game from its own place: open it, push, publish. `rbx publish --as` is for a file that is on Roblox nowhere yet, or for a place you named.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
 - On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.
@@ -22,6 +27,8 @@
 
 - **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
 - On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.
+- `rbx publish` ends with an error when Studio is closed during the publish, or when the question in its window is closed without an answer. It waited until its ten minutes were over.
+- `rbx sp cancel` closes a question of Studio that has no Cancel button.
 - On Linux a command that waited for an update no longer ends with "Could not start the Renium daemon".
 - On Windows, after an update from 0.7.9 or older that opened Studio again, Renium's background process runs from the installed program, no longer from a copy in the temporary folder.
 - In a test with `--saves copy` a save no longer waits several seconds, or fails, while Studio's Edit window does not answer.
@@ -52,6 +59,8 @@
 - After `rbx pl -s`, a script you deleted is still asked about when Studio had moved it into a folder that you moved to another service. The next push took it along, and the sync after that brought it back.
 - A folder no longer goes in Studio and in the files after an `rbx pl` beside a conflict, when Studio had moved a script into it that you had deleted.
 - `rbx pl` no longer brings back a script you deleted when Studio had moved or renamed it. It names the deletion under `keptFiles`, and asks when Studio had also edited the script.
+- `rbx f Place.rbxl QUERY` searches that place file, as `rbx q` does. It searched the project for something called `Place.rbxl` and could say that nothing is named `Lighting`.
+- `rbx tr` and `rbx in` take `--where` beside a path below a service, as in `rbx tr Workspace Map --where is:Light`.
 
 ## 0.8.0 - 2026-12-30
 

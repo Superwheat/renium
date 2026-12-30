@@ -161,7 +161,13 @@ pub(super) fn last_sync(
         let service = services_for_snapshot_paths(context, &HashSet::from([path.to_path_buf()]));
         service.iter().any(|service| services.contains(service))
     };
-    last_sync_of(files, sides, differences, &of_them)
+    let (mut last, studio_unchanged) = last_sync_of(files, sides, differences, &of_them)?;
+    let root = Path::new(&context.root);
+    for path in super::older_texts::older_in_studio(root, files.0, sides, differences) {
+        let held = sides.1.entries.get(&path).cloned();
+        last.entries.extend(held.map(|held| (path, held)));
+    }
+    Ok((last, studio_unchanged))
 }
 
 /// `last_sync` of the services that `within` holds the scripts of.
