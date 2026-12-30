@@ -96,6 +96,12 @@ fn is_running((pid, identity): &(u32, Option<String>)) -> bool {
     identity.is_some() && crate::studio::fps::identity(*pid) == *identity
 }
 
+/// Whether `file` is the place that the turn in the copy `root` opens.
+pub(crate) fn is_place(root: &Path, file: &Path) -> bool {
+    let place = canonical_path(&root.join(PLACE));
+    place.is_ok_and(|place| canonical_path(file).is_ok_and(|file| file == place))
+}
+
 /// Notes the Studio that this daemon opened for the turn in the copy `root`.
 pub(crate) fn note_studio(root: &Path, pid: u32) -> Result<()> {
     let process = |pid| (pid, crate::studio::fps::identity(pid));
@@ -289,10 +295,10 @@ impl Copy {
             let copy = note
                 .is_file()
                 .then(|| read_json_file::<Self>(&note).ok())??;
-            Some(Self {
-                root: canonical_path(root).ok()?,
-                ..copy
-            })
+            let root = canonical_path(root).ok()?;
+            // The files of somebody else's project may hold such a note too.
+            let made = Self::folder(&copy.project).ok()?.join(&copy.name);
+            (canonical_path(&made).ok()? == root).then_some(Self { root, ..copy })
         })
     }
 
@@ -791,6 +797,21 @@ mod tests {
         assert_eq!(text(&copy, model).unwrap(), "\0theirs");
         let kept = copy.root.join(OVERRULED).join(model);
         assert_eq!(fs::read_to_string(kept).unwrap(), "\0mine");
+    }
+
+    #[test]
+    fn a_copy_lies_where_its_project_has_them() {
+        let project = Project::new("foreign");
+        let copy = project.copy("lamps");
+        assert!(
+            Copy::around(&copy.root).is_none(),
+            "a note can be anybody's"
+        );
+        let place = copy.place();
+        fs::write(&place, "").unwrap();
+        fs::write(copy.root.join("other.rbxl"), "").unwrap();
+        assert!(is_place(&copy.root, &place));
+        assert!(!is_place(&copy.root, &copy.root.join("other.rbxl")));
     }
 
     #[test]

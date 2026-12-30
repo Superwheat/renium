@@ -2149,7 +2149,11 @@ fn open_studio_with(
         _ => automation::last_studio(Path::new(&context.root), &target),
     });
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
-    if let (Some(caller), Some(pid)) = (crate::daemon::request_caller(), result["pid"].as_u64()) {
+    // Only the Studio with the place of the turn ends with it.
+    if let (Some(caller), Some(file)) = (crate::daemon::request_caller(), &target.file)
+        && copies::is_place(Path::new(&caller.copy), file)
+        && let Some(pid) = result["pid"].as_u64()
+    {
         line::opened(&caller.copy, u32::try_from(pid)?);
     }
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
