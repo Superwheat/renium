@@ -37,7 +37,7 @@ use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
 use crate::project::storage::store_key;
 use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
-    rewrite_moved_references, store_paths,
+    rewrite_moved_references, store_paths, stores_named_by_id,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
@@ -1272,6 +1272,74 @@ impl ExportProjectStage {
         Ok([updated.into_iter().collect(), unsynced])
     }
 
+    /// The stores the pull writes or leaves alike that the files had otherwise,
+    /// or not at all, at the last sync.
+    fn returned_stores(
+        &self,
+        kept: &[PathBuf],
+        (current, staged): (&PathMap<PublishEntryState>, &PathMap<PublishEntryState>),
+    ) -> Vec<PathBuf> {
+        let Some(last) = (self.last_sync.as_ref()).filter(|last| !last.hashes.is_empty()) else {
+            return Vec::new();
+        };
+        let returned = (current.iter()).filter(|(path, state)| {
+            is_store_path(path)
+                && matches!(staged.get(*path), Some(PublishEntryState::File { .. }))
+                && last.hashes.get(*path).map(String::as_str) != publish_digest(Some(*state))
+                && !kept.contains(*path)
+        });
+        returned.map(|(path, _)| path.clone()).collect()
+    }
+
+    /// Has the `returned` stores name what moved while the files had them
+    /// otherwise by its place after the pull, and answers those that changes.
+    fn refer_out_of_returned(
+        &self,
+        project_root: &Path,
+        returned: Vec<PathBuf>,
+        is_pulled: impl Fn(&Path) -> bool,
+    ) -> Result<Vec<PathBuf>> {
+        let mut referred = Vec::new();
+        if returned.is_empty() {
+            return Ok(referred);
+        }
+        let mut stores = BTreeMap::new();
+        for source_root in self.source_roots(project_root)? {
+            stores.extend(store_paths(&source_root)?);
+        }
+        let placed = stores.values().next();
+        let placed = placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
+        let mut targets = BTreeMap::new();
+        for store in returned {
+            let path = self.project_root.join(&store);
+            let mut document = SettingsBytecode::read_file(&path)?;
+            for key in stores_named_by_id(&document, &placed) {
+                let Some(file) = stores.get(&key).filter(|_| !targets.contains_key(&key)) else {
+                    continue;
+                };
+                let target = file.strip_prefix(project_root)?;
+                let root = match is_pulled(target) {
+                    true => &self.project_root,
+                    false => project_root,
+                };
+                let target = SettingsBytecode::read_structure_file(&root.join(target))?;
+                targets.insert(key, target);
+            }
+            let by_id = NamedById::of([&document], &targets, &placed);
+            let mut changed = false;
+            let rows = document.instances.iter_mut();
+            for row in rows.filter(|row| row.class_name != "PackageLink") {
+                changed |= by_id.refer(&mut row.properties);
+                changed |= by_id.refer(&mut row.attributes);
+            }
+            if changed {
+                write_bytes_if_changed(&path, &encode_settings_bytecode(&document)?)?;
+                referred.push(store);
+            }
+        }
+        Ok(referred)
+    }
+
     /// Has the references of the pulled `stores` name the instances of the
     /// others by the place these have in the files, and answers the stores
     /// that changes.
@@ -1540,6 +1608,11 @@ impl ExportProjectStage {
             // They would count as sent.
             gone.append(&mut unsynced);
         }
+        let returned = self.returned_stores(&kept, (&current, &staged));
+        let referred = self.refer_out_of_returned(project_root, returned, |store| {
+            staged.contains_key(store) && !kept.iter().any(|kept| kept == store)
+        })?;
+        refresh_publish_hashes(&self.project_root, &mut staged, &referred)?;
         log_phase("reference repair", phase);
         let phase = Instant::now();
         let (operation_paths, mut preserved) = split_preserved_paths(
