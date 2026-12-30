@@ -15,6 +15,7 @@
 - A reference in Studio no longer goes empty when a script that holds its target is moved in the files to where Studio has just made a copy of it.
 - Deleting a script's file no longer moves the scripts below it into a copy of it that stands elsewhere.
 - `rbx dev set` and `rbx dev off` right after opening a place keep their choice. The device that the place had before came back a few seconds later.
+- `rbx sc --fov` also shows that field of view with `--size`. When the size was wider than the Studio window, the top and bottom were cut off and less was visible.
 
 ## 0.8.0 - 2026-12-30
 
