@@ -800,11 +800,7 @@ mod tests {
         let turns = project.0.with_file_name("all");
         let folder = turns.join("game");
         fs::create_dir_all(&folder).unwrap();
-        fs::rename(
-            copy.root.parent().unwrap(),
-            &folder.join("..").join("other"),
-        )
-        .unwrap();
+        fs::rename(copy.root.parent().unwrap(), folder.join("..").join("other")).unwrap();
         let root = turns.join("other").join("lamps");
         let own = std::process::id();
         note_studio(&root, own).unwrap();
