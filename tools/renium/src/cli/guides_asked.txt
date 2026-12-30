@@ -169,6 +169,7 @@ shared code across places | links#
 work live with a friend | links#Live collab
 open two studios | advanced#
 studio is frozen | advanced#Studio is busy
+studio shows a window that asks something | advanced#Studio is busy;plugins#
 no window server linux | advanced#;capture-device#Linux
 update renium | advanced#Update
 exclude a folder from sync | configuration#Leave
