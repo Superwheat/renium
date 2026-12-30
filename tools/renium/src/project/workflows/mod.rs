@@ -4449,11 +4449,48 @@ fn stop_all_daemons(force: bool) -> Result<()> {
     )
 }
 
+/// How long an update lets the commands that a daemon serves go on. Those that
+/// begin meanwhile wait for the update, `update::INSTALL_ENDS_WITHIN` at most.
+const LETS_FINISH: Duration = Duration::from_secs(60);
+
+/// Has `daemon` end once it has done what it was asked, or says what the
+/// update cuts off.
+fn let_finish(daemon: &DaemonDiscovery, deadline: Instant) {
+    let Ok(endpoint) = daemon_endpoint(daemon) else {
+        return;
+    };
+    let mut note = WaitNote::new();
+    while let Some(answer) = crate::automation::client::end_when_served(endpoint) {
+        if answer["ends"] == true {
+            let ended = Instant::now() + Duration::from_secs(5);
+            while daemon.is_running() && Instant::now() < ended {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
+        let active = answer["active"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut work = crate::automation::client::serving(active);
+        if work.is_empty() {
+            work = "Live Sync".into();
+        }
+        if Instant::now() >= deadline {
+            eprintln!("[renium] warning: the update cut off {work}, which may be half done");
+            return;
+        }
+        note.tell(|| format!("[renium] the update waits for {work} to finish"));
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub(crate) fn stop_all_daemons_for_update() -> Result<()> {
     let discoveries = read_daemon_discoveries()?
         .into_iter()
         .map(|(_, daemon)| daemon)
         .collect::<Vec<_>>();
+    let deadline = Instant::now() + LETS_FINISH;
+    for daemon in discoveries.iter().filter(|daemon| daemon.is_running()) {
+        let_finish(daemon, deadline);
+    }
     stop_all_daemons_internal(false)?;
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {

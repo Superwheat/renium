@@ -71,6 +71,20 @@ fn queued_operations_retain_their_project_and_leave_on_drop() {
     );
 }
 
+#[test]
+fn a_daemon_ends_after_its_work_and_begins_none() {
+    let test = "daemon::memory::a_daemon_ends_after_its_work_and_begins_none";
+    if !crate::tests::support::runs_in_its_own_process(test) {
+        return;
+    }
+    let works = |operation: &str| operation != "bind";
+    let _waits = begin_request("bind");
+    let work = begin_request("luau");
+    assert!(!stop_serving(Duration::ZERO, works) && !ends());
+    drop(work);
+    assert!(stop_serving(Duration::ZERO, works) && ends());
+}
+
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 static PAYLOAD_CACHES_HELD: AtomicBool = AtomicBool::new(false);
@@ -159,12 +173,13 @@ pub(crate) fn quiet_for() -> Option<Duration> {
 /// Whether this daemon is about to end: it begins no request any more.
 static ENDS: AtomicBool = AtomicBool::new(false);
 
-/// Has no request begin from here on, if none is served and `quiet` has
-/// passed since the last one.
-pub(crate) fn stop_serving(quiet: Duration) -> bool {
+/// Has no request begin from here on, if none that `counts` is served and
+/// `quiet` has passed since the last one.
+pub(crate) fn stop_serving(quiet: Duration, counts: impl Fn(&str) -> bool) -> bool {
     let active = ACTIVE_REQUESTS.lock_recover();
     let passed = LAST_REQUEST.lock_recover().map(|last| last.elapsed());
-    let ends = active.is_empty() && passed.is_none_or(|passed| passed >= quiet);
+    let ends =
+        !active.iter().any(|r| counts(r.operation)) && passed.is_none_or(|passed| passed >= quiet);
     ENDS.store(ends, Ordering::Relaxed);
     ends
 }

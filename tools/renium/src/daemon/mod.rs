@@ -24,7 +24,7 @@ use crate::app::timing::current_millis;
 use crate::app::update;
 use crate::automation;
 use crate::automation::client::{
-    DeadlineReader, run_stdio_proxy, send_request, shared_daemon_available, try_send_request,
+    self, DeadlineReader, run_stdio_proxy, shared_daemon_available, try_send_request,
 };
 use crate::automation::presence::{self, Presence};
 use crate::automation::runtime::{
@@ -1769,16 +1769,63 @@ fn daemon_control_request_inner(
     required: bool,
 ) -> Result<Option<Value>> {
     let started = Instant::now();
-    ask_daemon(operation, project_root, parameters, approved, required)
-        .map_err(|error| crate::automation::client::unanswered(operation, started.elapsed(), error))
+    let mut asks = 0;
+    loop {
+        let mut begun = false;
+        let again = parameters.clone();
+        let answer = ask_daemon(
+            operation,
+            project_root,
+            again,
+            approved,
+            required,
+            &mut begun,
+        );
+        match answer {
+            Err(error) if asks < client::ASKS && left_undone(&error, begun) => {
+                asks += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            answer => {
+                return answer
+                    .map_err(|error| client::unanswered(operation, started.elapsed(), error));
+            }
+        }
+    }
 }
 
+/// Whether a daemon that ended did nothing of a request, `begun` telling
+/// whether it was sent work.
+fn left_undone(error: &anyhow::Error, begun: bool) -> bool {
+    match error.downcast_ref::<automation::DaemonFailure>() {
+        Some(failure) => failure.is_for_another(),
+        None => !begun && client::was_cut_off(error),
+    }
+}
+
+#[test]
+fn only_what_no_daemon_began_is_asked_again() {
+    let failed = |failure: automation::Failure| automation::DaemonFailure::from(failure.0).into();
+    let cut_off = || io::Error::from(io::ErrorKind::ConnectionReset).into();
+    assert!(left_undone(&cut_off(), false) && !left_undone(&cut_off(), true));
+    let changed = automation::Failure::new("stale_cx", "Project identity changed", false, "bind");
+    for (failure, undone) in [
+        (automation::Failure::handed_over(), true),
+        (automation::Failure::of_another_daemon(), true),
+        (changed, false),
+    ] {
+        assert_eq!(left_undone(&failed(failure), true), undone);
+    }
+}
+
+/// Notes in `begun` when it sends more than a question.
 fn ask_daemon(
     operation: u16,
     project_root: Option<&Path>,
     mut parameters: Value,
     approved: bool,
     required: bool,
+    begun: &mut bool,
 ) -> Result<Option<Value>> {
     #[cfg(test)]
     if let Some(answer) = TEST_DAEMON.get() {
@@ -1833,6 +1880,7 @@ fn ask_daemon(
             cx: None,
             p: request_with_notices(std::mem::take(&mut parameters)),
         };
+        *begun = !automation::does_nothing(opcode.name);
         let mut response = try_send_request(&request)?;
         if response.is_none() && required {
             ensure_shared_daemon(&bridge_ports, bridge_wait_seconds)?;
@@ -1903,7 +1951,9 @@ fn ask_daemon(
             scope["waitSeconds"] = json!(until_look.as_secs_f64());
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
-                Err(error) if fits_several(&error) => return Err(error),
+                Err(error) if fits_several(&error) || left_undone(&error, false) => {
+                    return Err(error);
+                }
                 Err(error) => bind_error = Some(error),
             }
             if ready(&context) {
@@ -1918,7 +1968,14 @@ fn ask_daemon(
                 next_look = Instant::now() + presence::look_after(&found);
                 if ends_studio && let Some(pid) = presence::unconnected_studio(&diagnosis)? {
                     parameters["pid"] = json!(pid);
-                    return ask_daemon(operation, project_root, parameters, approved, required);
+                    return ask_daemon(
+                        operation,
+                        project_root,
+                        parameters,
+                        approved,
+                        required,
+                        begun,
+                    );
                 }
                 if let Presence::Absent = found {
                     let since = *absent_since.get_or_insert_with(Instant::now);
@@ -1984,7 +2041,12 @@ fn ask_daemon(
         context_id,
         parameters,
         requires_review,
-        |request| send_request(&request),
+        |request| {
+            *begun = !automation::opcode_by_id(request.op)
+                .is_ok_and(|sent| automation::does_nothing(sent.name));
+            let left = || automation::DaemonFailure::from(automation::Failure::handed_over().0);
+            try_send_request(&request)?.ok_or_else(|| left().into())
+        },
     )?;
     if response.ok == 0 {
         let error = response

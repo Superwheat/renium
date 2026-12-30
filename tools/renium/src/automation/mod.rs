@@ -186,6 +186,13 @@ impl std::fmt::Display for DaemonFailure {
 
 impl std::error::Error for DaemonFailure {}
 
+impl DaemonFailure {
+    /// Whether the daemon did nothing because another one has to serve it.
+    pub fn is_for_another(&self) -> bool {
+        self.code == HANDED_OVER || self.detail.as_ref().is_some_and(|it| it["begun"] == false)
+    }
+}
+
 impl From<ProtocolError> for DaemonFailure {
     fn from(error: ProtocolError) -> Self {
         Self {
@@ -224,9 +231,24 @@ impl Failure {
         let message = "The Renium daemon is being replaced. Run the command again";
         Self::new(HANDED_OVER, message, true, "retry")
     }
+
+    /// Of a request bound by the daemon before, of which nothing was done.
+    pub fn of_another_daemon() -> Self {
+        Self::new("stale_cx", "Context is no longer valid", false, "bind")
+            .detail(json!({ "begun": false }))
+    }
 }
 
 const HANDED_OVER: &str = "handed_over";
+
+/// Whether an operation only waits or looks, so that one that was cut off can
+/// be asked again.
+pub(crate) fn does_nothing(operation: &str) -> bool {
+    matches!(
+        operation,
+        "cap" | "bind" | "studios" | "studio-status" | "review-prepare" | "collab-status" | "turn"
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Response {

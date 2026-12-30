@@ -83,7 +83,7 @@ impl Renewal {
         }
         memory::drop_caches();
         let held = memory::held();
-        if held < self.most_held || works() || !memory::stop_serving(quiet) {
+        if held < self.most_held || works() || !memory::stop_serving(quiet, |_| true) {
             return false;
         }
         let started = start_successor().and_then(record);
@@ -108,6 +108,7 @@ impl Renewal {
 
 /// Time for the commands that still find this daemon to ask it.
 const FOUND: Duration = Duration::from_millis(200);
+const ANSWERED: Duration = Duration::from_millis(50);
 
 /// Whether this daemon has to end because nobody needs it: no record leads to
 /// it, or it has a name of its own and its projects are gone. The next command
@@ -137,7 +138,7 @@ pub(super) fn is_left(
         }
         std::thread::sleep(FOUND);
     }
-    if memory::stop_serving(LEFT_AFTER) {
+    if memory::stop_serving(LEFT_AFTER, |_| true) {
         return true;
     }
     if is_found {
@@ -158,6 +159,14 @@ fn leads_here(path: &Path) -> bool {
 pub(super) fn end_for_another() -> ! {
     std::thread::sleep(FOUND);
     end()
+}
+
+/// Ends once those that asked have their answer.
+pub(crate) fn end_soon() {
+    std::thread::spawn(|| {
+        std::thread::sleep(ANSWERED);
+        end()
+    });
 }
 
 /// Ends without the cleanup of drivers and libraries, during which the system

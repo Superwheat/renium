@@ -51,7 +51,7 @@ mod check;
 #[path = "update/swap.rs"]
 mod swap;
 
-pub(crate) use auto::{NO_STUDIO, install_when_idle, other_processes, subcommand};
+pub(crate) use auto::{END_WHEN_SERVED, NO_STUDIO, install_when_idle, other_processes, subcommand};
 
 #[derive(Args)]
 pub struct UpdateArgs {
