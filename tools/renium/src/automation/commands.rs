@@ -627,6 +627,7 @@ pub(crate) fn studio_reopen(args: StudioReopenArgs, project: Option<&Path>) -> R
         true,
         Some(&args.bridge),
     )?;
+    has_the_window(&result)?;
     if !args.no_wait {
         wait_for_launched_studio(project, &mut result, args.bridge.wait_seconds)?;
         send_lost_work(project, &mut result);
@@ -713,6 +714,20 @@ pub(crate) fn target_name(target: &Value) -> String {
         (None, Some(place)) => format!("place {place} of universe {}", target["gameId"]),
         (None, None) => "a place built from the project".to_string(),
     }
+}
+
+/// Refuses the answer that a place is open already where a window was asked for
+/// and it has none.
+pub(crate) fn has_the_window(result: &Value) -> Result<()> {
+    use crate::studio::renium::Kind;
+    let is_hidden = result["alreadyOpen"] == true
+        && Kind::asked() == Some(Kind::Usual)
+        && Kind::that_opened(result) == Kind::Headless;
+    anyhow::ensure!(
+        !is_hidden,
+        "The place is open in Studio without a window. `rbx sx --save` closes it and keeps its changes, `--terminate` drops them; then this command opens it in a window"
+    );
+    Ok(())
 }
 
 /// What a command that opened a place answers.

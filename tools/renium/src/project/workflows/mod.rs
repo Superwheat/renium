@@ -1392,6 +1392,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         if remember {
             remember_launched_place(project, &result);
         }
+        crate::automation::commands::has_the_window(&result)?;
         if !args.no_wait {
             crate::automation::commands::wait_for_launched_studio(
                 project,
