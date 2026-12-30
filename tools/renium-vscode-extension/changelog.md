@@ -21,6 +21,10 @@
 - `rbx so FILE` says within seconds that the Studio with that place works with another Renium background process, and which one. It waited two minutes before it gave up.
 - `rbx so PLACE_ID` opens a place that `rbx pa` added to the project of a local file. It asked for the universe ID instead.
 - `rbx perf analyze --scope NAME` says when a capture only names a scope that never ran. It answered that there is no such scope and offered the same name as the nearest one.
+- A recording with a view of its own (`rbx rs --look-at`) no longer ends on pictures of the player's camera.
+- `rbx go` no longer reports "missed dropping" for a character that is still falling to where it goes.
+- `rbx status` no longer says `unsaved` right after a save when a test that ran faster than the clock came before it.
+- `rbx ps` counts a changed attribute under `attributes`, no longer under `properties`.
 - After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.

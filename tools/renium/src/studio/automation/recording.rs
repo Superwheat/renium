@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -97,7 +97,7 @@ struct ActiveRecording {
     max_seconds: f64,
     /// It ends by itself some time after this happened.
     event: Option<Arc<Event>>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     /// None where the system lets Renium copy no window: then only the motion
     /// is watched.
     worker: Option<JoinHandle<Result<FinishedRecording>>>,
@@ -224,6 +224,9 @@ fn recording_with_cap_status(
 }
 
 pub(super) type Timed = (Picture, Instant);
+
+/// When a recording was told to end.
+pub(super) type Stop = OnceLock<Instant>;
 
 /// Where the pictures of a recording come from.
 enum Source {
@@ -1153,7 +1156,7 @@ fn acquire_first_frame(
     capture: &mut impl FnMut(Take) -> Result<Option<Timed>>,
     mut first: Timed,
     opened: Instant,
-    stop: &AtomicBool,
+    stop: &Stop,
 ) -> Result<Timed> {
     let size = first.0.size();
     let fits = |frame: &Timed| frame.0.size() == size;
@@ -1167,7 +1170,7 @@ fn acquire_first_frame(
         }
     }
     for _ in 0..FRESH_FRAME_TRIES {
-        if first.1 >= opened || stop.load(Ordering::Relaxed) {
+        if first.1 >= opened || stop.get().is_some() {
             break;
         }
         if let Some(newer) = capture(Take::Next)?
@@ -1187,7 +1190,7 @@ fn record_file(
     capture: impl FnMut(Take) -> Result<Option<Timed>>,
     first: Timed,
     options: &RecordingOptions,
-    stop: &AtomicBool,
+    stop: &Stop,
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
@@ -1213,7 +1216,7 @@ fn drive_recording(
     mut capture: impl FnMut(Take) -> Result<Option<Timed>>,
     first: Timed,
     options: &RecordingOptions,
-    control: (&AtomicBool, mpsc::SyncSender<Result<Instant>>, &Path),
+    control: (&Stop, mpsc::SyncSender<Result<Instant>>, &Path),
 ) -> Result<FinishedRecording> {
     let (stop, ready, temp_path) = control;
     let size = first.0.size();
@@ -1274,10 +1277,12 @@ fn drive_recording(
     let mut resized_frames = 0usize;
     let mut ended = None;
     let mut ended_early = None;
+    let over = || match stop.get() {
+        Some(stopped) => Some(stopped.saturating_duration_since(started).min(limit)),
+        None => (started.elapsed() >= limit).then_some(limit),
+    };
     loop {
-        if ended.is_none() && (stop.load(Ordering::Relaxed) || started.elapsed() >= limit) {
-            ended = Some(started.elapsed().min(limit));
-        }
+        ended = ended.or_else(over);
         let taken = if ended.is_some() {
             capture(Take::Held).ok().flatten()
         } else {
@@ -1289,7 +1294,7 @@ fn drive_recording(
             }
             match capture(Take::Next) {
                 Ok(taken) => taken,
-                Err(_) if stop.load(Ordering::Relaxed) => continue,
+                Err(_) if stop.get().is_some() => continue,
                 Err(error) => {
                     ended = Some(started.elapsed());
                     ended_early = Some(format!("{error:#}"));
@@ -1304,6 +1309,8 @@ fn drive_recording(
             continue;
         };
         let at = at.saturating_duration_since(started);
+        // It may have been drawn after the end, which came meanwhile.
+        ended = ended.or_else(over);
         if ended.is_some_and(|ended| at > ended) {
             break;
         }
@@ -1360,7 +1367,7 @@ fn record(
     shown: (input_inject::StudioWindow, Source),
     first: Timed,
     options: RecordingOptions,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     ready: mpsc::SyncSender<Result<Instant>>,
 ) -> Result<FinishedRecording> {
     let temp_path = temp_path_for(&options.output);
@@ -1375,7 +1382,7 @@ fn record_shown(
     (window, source): (input_inject::StudioWindow, Source),
     first: Timed,
     options: RecordingOptions,
-    stop: &AtomicBool,
+    stop: &Stop,
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
@@ -1488,7 +1495,7 @@ fn record_pipelined(
     produce: impl FnOnce(mpsc::SyncSender<Result<Timed>>, &AtomicBool) -> Captured + Send,
     first: Picture,
     options: &RecordingOptions,
-    stop: &AtomicBool,
+    stop: &Stop,
     ready: mpsc::SyncSender<Result<Instant>>,
     temp_path: &Path,
 ) -> Result<FinishedRecording> {
@@ -1677,11 +1684,11 @@ fn stream_frames(
     window: &input_inject::StudioWindow,
     mut last: Picture,
     sender: mpsc::SyncSender<Result<Timed>>,
-    (stop, done): (&AtomicBool, &AtomicBool),
+    (stop, done): (&Stop, &AtomicBool),
     interval: Duration,
     cost: &CaptureCost,
 ) -> Captured {
-    let ended = || stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed);
+    let ended = || stop.get().is_some() || done.load(Ordering::Relaxed);
     let mut captured = Captured::default();
     let mut capture = match input_inject::Capture::new(window) {
         Ok(capture) => capture,
@@ -1956,7 +1963,7 @@ pub(crate) fn start(
     })
     .inspect_err(|_| give_back(&mut view))?;
     let window_label = window.label.clone();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::<Stop>::default();
     let thread_stop = Arc::clone(&stop);
     let recording_options = RecordingOptions {
         system_encoder: true,
@@ -2127,7 +2134,9 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        _ => active.stop.store(true, Ordering::Relaxed),
+        _ => {
+            let _ = active.stop.set(Instant::now());
+        }
     }
     let screen = (active.client.as_ref())
         .filter(|(runtime, _)| bridge.is_connected(runtime))
@@ -2312,7 +2321,7 @@ mod tests {
 
     struct Pipelined {
         root: PathBuf,
-        stop: AtomicBool,
+        stop: Stop,
     }
 
     impl Pipelined {
@@ -2321,7 +2330,7 @@ mod tests {
             fs::create_dir_all(&root).unwrap();
             Self {
                 root,
-                stop: AtomicBool::new(false),
+                stop: Stop::new(),
             }
         }
 
@@ -2351,7 +2360,7 @@ mod tests {
             .record(|frames, done| {
                 while !done.load(Ordering::Relaxed) {
                     if sent.fetch_add(1, Ordering::Relaxed) == 4 {
-                        run.stop.store(true, Ordering::Relaxed);
+                        run.stop.set(Instant::now()).unwrap();
                     }
                     let frame = picture(64, 32, |x, _| [x as u8, 0, 0, 255]);
                     if frames.send(Ok((frame, Instant::now()))).is_err() {
@@ -2417,7 +2426,7 @@ mod tests {
             started_unix_ms: 0,
             max_seconds: 10.0,
             event: None,
-            stop: AtomicBool::new(false).into(),
+            stop: Arc::default(),
             worker: None,
             view: None,
             client: None,
@@ -2526,7 +2535,9 @@ mod tests {
         let at = Instant::now() - Duration::from_secs(1);
         // Drawn so slowly, though 60 a second were asked for.
         let shown = [0, 300, 500, 900];
-        let mut late = shown[1..].iter();
+        // The view was given back before the last one was drawn.
+        let mut late = shown[1..].iter().chain(&[960]);
+        let stop = Stop::from(at + Duration::from_millis(950));
         let (ready, began) = mpsc::sync_channel(1);
         let finished = drive_recording(
             video,
@@ -2539,11 +2550,11 @@ mod tests {
             },
             (drawn(0), at),
             &options,
-            (&AtomicBool::new(true), ready, &temp),
+            (&stop, ready, &temp),
         )?;
         assert_eq!(began.recv()??, at);
         assert_eq!((finished.frames, finished.ended_early), (4, None));
-        assert!(finished.duration_ms >= 1000);
+        assert_eq!(finished.duration_ms, 950);
         let file = File::open(&output)?;
         let length = file.metadata()?.len();
         let mut read = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), length)?;
@@ -2585,7 +2596,7 @@ mod tests {
             ("blocked", true, true),
         ] {
             let output = root.join(format!("{name}.mp4"));
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = Arc::<Stop>::default();
             let thread_stop = Arc::clone(&stop);
             let options = RecordingOptions {
                 system_encoder: name == "system",
@@ -2602,7 +2613,7 @@ mod tests {
                     }
                     frames += 1;
                     if frames == 5 {
-                        thread_stop.store(true, Ordering::Relaxed);
+                        thread_stop.set(Instant::now()).unwrap();
                     }
                     let (width, height) = if frames == 4 { (97, 65) } else { (65, 33) };
                     let picture = picture(width, height, |_, _| [200, 80, 20, 255]);
@@ -2797,7 +2808,7 @@ mod tests {
         let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 17) % 255) as u8, x as u8, 200, 255]);
         let mut n = 0u32;
-        let stop = &AtomicBool::new(false);
+        let stop = &Stop::new();
         let res = drive_recording(
             video,
             (Some(tap_rx), None, None),
@@ -2807,7 +2818,9 @@ mod tests {
                     Ok(None)
                 } else {
                     n += 1;
-                    stop.store(n >= 12, Ordering::Relaxed);
+                    if n == 12 {
+                        stop.set(Instant::now()).unwrap();
+                    }
                     Ok(Some((frame(n), Instant::now())))
                 }
             },
@@ -2874,7 +2887,7 @@ mod tests {
                 },
                 (frame(0), Instant::now()),
                 &options,
-                (&AtomicBool::new(false), ready_tx, &temp),
+                (&Stop::new(), ready_tx, &temp),
             )
         });
         ready_rx.recv()??;
