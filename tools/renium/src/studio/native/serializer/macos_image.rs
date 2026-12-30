@@ -99,6 +99,8 @@ pub(super) struct Image {
     allocators: Vec<u64>,
     /// Where code calls what writes bytes to a stream.
     pub stream_writers: BTreeSet<u64>,
+    /// The instructions that Renium Studio changed, as the file has them.
+    changed: Vec<(u64, [u8; 4])>,
 }
 
 /// A reflected member: the words of its descriptor and of the objects that
@@ -302,7 +304,40 @@ impl Image {
     pub fn open(path: &Path) -> Result<Self> {
         let bytes = Mapping::open(path);
         let bytes = bytes.with_context(|| format!("Could not read {}", path.display()))?;
-        Self::parse(path, bytes)
+        let mut image = Self::parse(path, bytes)?;
+        let words = path.with_extension("words");
+        if words.is_file() {
+            image.put_back(&std::fs::read(words)?)?;
+        }
+        Ok(image)
+    }
+
+    /// Puts back the instructions that Renium Studio changed in its copy of
+    /// Studio. A file beside that has the address of each and what was there.
+    pub fn put_back(&mut self, words: &[u8]) -> Result<()> {
+        for word in words.chunks_exact(12) {
+            let (address, word) = word.split_at(8);
+            let address = u64::from_le_bytes(address.try_into()?);
+            let section = self.section(address).filter(|section| section.code);
+            let section = section.context("A changed instruction is outside of Studio's code")?;
+            let at = section.offset + usize::try_from(address - section.address)?;
+            let here = &mut self.bytes[at..at + 4];
+            self.changed.push((address, (&*here).try_into()?));
+            here.copy_from_slice(word);
+        }
+        Ok(())
+    }
+
+    /// The code of a function as the file has it, and so a Studio that runs.
+    pub fn running(&self, function: u64) -> Option<Cow<'_, [u8]>> {
+        let mut code = self.function(function)?;
+        for (address, word) in &self.changed {
+            let at = address.checked_sub(function).map(|at| at as usize);
+            if let Some(at) = at.filter(|at| at + 4 <= code.len()) {
+                code.to_mut()[at..at + 4].copy_from_slice(word);
+            }
+        }
+        Some(code)
     }
 
     fn parse(path: &Path, mut bytes: Mapping) -> Result<Self> {
@@ -444,6 +479,7 @@ impl Image {
             initializers: BTreeSet::new(),
             allocators,
             stream_writers: stream_writers.into_iter().collect(),
+            changed: Vec::new(),
             bytes,
         };
         for (section, offsets) in started {
@@ -988,6 +1024,12 @@ pub(super) mod sample {
             assert!(code.len() <= 0x40);
             self.functions.push(code);
             at
+        }
+
+        /// Writes another instruction at an address and gives the one before.
+        pub fn exchange(&mut self, at: u64, word: u32) -> u32 {
+            let at = (at - BASE) as usize - CODE;
+            std::mem::replace(&mut self.functions[at / 0x100][at % 0x100 / 4], word)
         }
 
         pub fn initializer(&mut self, code: impl FnOnce(u64) -> Vec<u32>) {

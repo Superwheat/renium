@@ -83,7 +83,14 @@ pub(crate) fn parse<T: DerefMut<Target = Command>>(
         let error = match root.try_get_matches_from_mut(&arguments) {
             Ok(matches) => {
                 let Some((typed, line)) = other_name(&root, &matches) else {
-                    return Ok((matches, arguments));
+                    if !searches_a_place(&matches) {
+                        return Ok((matches, arguments));
+                    }
+                    let line = Line::new(&root, arguments);
+                    let at = line.command_at;
+                    arguments = line.arguments;
+                    arguments[at] = "q".into();
+                    continue;
                 };
                 if let Some(at) = arguments.iter().position(|word| **word == *typed) {
                     arguments.splice(at..=at, line.split(' ').map(OsString::from));
@@ -130,6 +137,16 @@ fn other_name(root: &Command, matches: &ArgMatches) -> Option<(String, String)> 
     let [line] = <[String; 1]>::try_from(super::jobs::asked(&super::command(), typed).0).ok()?;
     let kind = usual_kind(line.split(' ').next()?);
     (kind.reads() || kind == StepKind::Look).then(|| (typed.to_owned(), line))
+}
+
+/// Whether it is `f Place.rbxl QUERY`, which `q` answers.
+fn searches_a_place(matches: &ArgMatches) -> bool {
+    let Some(("f", asked)) = matches.subcommand() else {
+        return false;
+    };
+    let first = asked.try_get_one::<String>("query_or_service");
+    let first = first.ok().flatten();
+    first.is_some_and(|first| crate::studio::target::names_place_file(first))
 }
 
 struct Line<'a> {
@@ -364,7 +381,10 @@ impl<'a> Line<'a> {
             (self.command.get_name() == *command).then_some((self.command_at + 1 + at, other))
         });
         if let Some((at, other)) = elsewhere {
-            again.remove(at);
+            // `f` takes `--where` as well, beside the path to search below.
+            if again[at] != "--where" {
+                again.remove(at);
+            }
             let other = other.split(' ').map(OsString::from);
             again.splice(self.command_at..=self.command_at, other);
             return Some(again);
@@ -906,7 +926,19 @@ mod tests {
             (&["rs", "stop"], &["re"]),
             (
                 &["in", "Workspace.Map", "--where", "is:Part", "-F", "props"],
-                &["f", "Workspace.Map", "is:Part", "-F", "props"],
+                &["f", "Workspace.Map", "--where", "is:Part", "-F", "props"],
+            ),
+            (
+                &["tr", "Workspace", "Map.Shop", "--where", "is:Light"],
+                &["f", "Workspace", "Map.Shop", "--where", "is:Light"],
+            ),
+            (
+                &["f", "Place.rbxl", "Lighting", "-l", "5"],
+                &["q", "Place.rbxl", "Lighting", "-l", "5"],
+            ),
+            (
+                &["--place", "f", "find", "Place.rbxlx", "is:Light"],
+                &["--place", "f", "q", "Place.rbxlx", "is:Light"],
             ),
             (&["lon", "--stop"], &["lof"]),
             (&["lon", "off"], &["lof"]),

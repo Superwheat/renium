@@ -701,7 +701,7 @@ fn studio_beside_scripts_differs_in_what_was_changed_there() {
     let mut args = args(&["--against", "Mine.rbxl"]);
     args.words = true;
     let sides = crate::project::place_diff_words::Sides {
-        before: "Studio",
+        before: "Studio (Shop.rbxl)",
         after: "files",
     };
     let sheet = |rule: InstanceBuilder| {
@@ -736,7 +736,10 @@ fn studio_beside_scripts_differs_in_what_was_changed_there() {
         let result = compare(studio, files, &services, &args).unwrap();
         crate::project::place_diff_words::text(&result, &sides, None)
     };
-    assert_eq!(words(196.2, 1.0), "Studio and files hold the same");
+    assert_eq!(
+        words(196.2, 1.0),
+        "Studio (Shop.rbxl) and files hold the same"
+    );
     // Rojo writes the hour as the number, Studio as the text.
     let hour = |name: &str, value: Variant| {
         let lighting = InstanceBuilder::new("Lighting").with_property(name, value);
@@ -750,11 +753,20 @@ fn studio_beside_scripts_differs_in_what_was_changed_there() {
     }
     assert_eq!(
         words(100.0, 3.0),
-        "- Studio  + files
+        "- Studio (Shop.rbxl)  + files
 Lighting: Brightness 3 -> 1
 Workspace: Gravity 100 -> 196.2 (default)
 Everything else is the same"
     );
+    // The place's name stands in the first line alone.
+    let [studio, files] = [true, false].map(|has_fog| {
+        let fog = has_fog.then(|| InstanceBuilder::new("Folder").with_name("Fog"));
+        let lighting = InstanceBuilder::new("Lighting").with_children(fog);
+        WeakDom::new(InstanceBuilder::new("DataModel").with_child(lighting))
+    });
+    let result = compare(studio, files, &services, &args).unwrap();
+    let text = crate::project::place_diff_words::text(&result, &sides, None);
+    assert!(text.contains("\nonly in Studio: "), "{text}");
 }
 
 /// The answer in words names every difference on a line and prints the

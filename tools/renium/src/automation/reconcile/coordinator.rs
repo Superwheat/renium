@@ -1,4 +1,5 @@
 use super::common_state::PlacesTaken;
+use super::lost_stores::with_stores_never_had;
 use super::*;
 use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
@@ -256,7 +257,9 @@ fn synced_before(
         return Ok(Some(baseline.load(root, key)?));
     }
     let files = synced_files(context, bridge)?;
-    if files.hashes.is_empty() {
+    if files.hashes.is_empty()
+        && super::older_texts::older_in_studio(root, &files, sides, differences).is_empty()
+    {
         return Ok(None);
     }
     let files = (&files, &LeftAlone::default());
@@ -2007,7 +2010,7 @@ impl Coordinator {
         let comparison = compare_sides(
             setup,
             &record,
-            [standing, &studio],
+            (Path::new(&context.source), [standing, &studio]),
             &side_differences,
             || {
                 let phase = Instant::now();
@@ -3521,7 +3524,7 @@ fn comparison_decisions(setup: &PairSetup, record: &PairRecord) -> ConflictDecis
 fn compare_sides(
     setup: &PairSetup,
     record: &PairRecord,
-    sides: [&ProjectSnapshot; 2],
+    (source, sides): (&Path, [&ProjectSnapshot; 2]),
     side_differences: &HashSet<PathBuf>,
     baseline: impl FnOnce() -> Result<Option<ProjectSnapshot>>,
 ) -> Result<Comparison> {
@@ -3536,7 +3539,16 @@ fn compare_sides(
         }
         return Ok(Comparison::Same);
     }
-    let baseline = baseline()?;
+    let mut baseline = baseline()?;
+    let had = |path: &Path| (baseline.iter()).any(|last| last.entries.contains_key(path));
+    let given = with_stores_never_had(source, &had, (editor, studio), side_differences, &|_| true)?;
+    let (given, stores) = given.unzip();
+    let (editor, stores) = (given.as_ref().unwrap_or(editor), stores.unwrap_or_default());
+    if let Some(last) = &mut baseline {
+        let held = stores.iter();
+        let held = held.map(|store| (store.clone(), studio.entries[store].clone()));
+        last.entries.extend(held);
+    }
     let decisions = comparison_decisions(setup, record);
     log_global(
         5,
@@ -3556,7 +3568,8 @@ fn compare_sides(
         decisions,
         Some(side_differences),
     ) {
-        Ok((merged, conflicts, changes)) => {
+        Ok((merged, conflicts, mut changes)) => {
+            changes.editor.extend(stores);
             return Ok(Comparison::Merged {
                 merged,
                 conflicts,
@@ -3975,7 +3988,8 @@ mod decision_tests {
         [base, files, studio]: &[ProjectSnapshot; 3],
     ) -> Comparison {
         let differences = snapshot_differences(files, studio).unwrap();
-        compare_sides(setup, record, [files, studio], &differences, || {
+        let sides = (Path::new("src"), [files, studio]);
+        compare_sides(setup, record, sides, &differences, || {
             Ok(Some(base.clone()))
         })
         .unwrap()

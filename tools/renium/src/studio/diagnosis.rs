@@ -1175,7 +1175,7 @@ fn connection_verdict(observation: &Observation<'_>) -> String {
             )
         }
         None => format!(
-            "Studio has {open} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), or pass --place.{disconnected}"
+            "Studio has {open} open, but no connected Studio matches this project; `rbx ro` reopens the project's place (`rbx ro --check` names it), and `--place NAME` before the command picks one of those.{disconnected}"
         ),
     }
 }

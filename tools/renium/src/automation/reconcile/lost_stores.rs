@@ -105,31 +105,27 @@ pub(super) fn lost_stores(
 }
 
 /// The files with a store for each of the `differences` where no sync had
-/// one: what `studio` holds, without the scripts that a sync had and the
+/// one: what `studio` holds, without the scripts that a sync `had` and the
 /// files lost, as far as the push `names` them.
 pub(super) fn with_stores_never_had(
     source: &Path,
-    synced: &SyncedFiles,
+    had: &dyn Fn(&Path) -> bool,
     (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     differences: &HashSet<PathBuf>,
     names: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<(ProjectSnapshot, Vec<PathBuf>)>> {
     let mut given = None;
+    let has_file = |file: &Path| project.entries.contains_key(file);
     let gone = |file: &PathBuf| {
-        synced.hashes.contains_key(file) && !project.entries.contains_key(file) && names(file)
+        had(file)
+            && !has_file(file)
+            && !other_file_form(file).is_some_and(|other| has_file(&other))
+            && names(file)
     };
-    if !synced
-        .hashes
-        .keys()
-        .any(|file| is_source_path(file) && gone(file))
-    {
+    if !(differences.iter()).any(|file| is_source_path(file) && gone(file)) {
         return Ok(None);
     }
-    let never_had = |path: &&PathBuf| {
-        is_store_path(path)
-            && !project.entries.contains_key(*path)
-            && !synced.hashes.contains_key(*path)
-    };
+    let never_had = |path: &&PathBuf| is_store_path(path) && !has_file(path) && !had(path);
     for path in differences.iter().filter(never_had) {
         let Some(service) = service_of(path) else {
             continue;

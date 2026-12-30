@@ -592,6 +592,13 @@ fn request_sink() -> Option<NoticeSink> {
     REQUEST_NOTICE_SINK.with(|sink| sink.borrow().clone())
 }
 
+/// For a helper thread that is to tell the caller of this thread's request:
+/// the helper calls what this returns.
+pub(crate) fn sharing_notices() -> impl FnOnce() + Send {
+    let sink = request_sink();
+    move || REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = sink)
+}
+
 /// Has nobody send a notice any more: the answer comes next.
 fn end_notices() {
     if let Some(sink) = REQUEST_NOTICE_SINK.with(|sink| sink.borrow_mut().take()) {

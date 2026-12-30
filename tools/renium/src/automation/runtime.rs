@@ -2211,7 +2211,9 @@ fn open_note(parameters: &Value, (game, place): (i64, i64)) -> String {
         Some(pin) => {
             format!("commands run with the place pin {pin} keep targeting the pinned place")
         }
-        None => "the project's commands keep targeting its own place".to_string(),
+        None => format!(
+            "the project's commands keep targeting its own place, and `--place {place}` before one, as in `rbx --place {place} ps`, takes it there"
+        ),
     };
     format!("Place {place} of universe {game} is not this project's; {target}.")
 }
@@ -2732,6 +2734,9 @@ fn studio_status_result(
         }
         if let Some(runtime_id) = context.runtime_id.as_deref() {
             bridge.status_of_runtime(runtime_id, &state, &mut result);
+            if let Some(publish) = crate::project::publish::progress(runtime_id) {
+                result["publish"] = json!(publish);
+            }
         }
         changed_at = state["changedAt"].as_u64();
         result["studioState"] = state;
@@ -7739,14 +7744,14 @@ mod tests {
                 false,
                 Some("10:123"),
                 json!(format!(
-                    "{not_ours}; the project's commands keep targeting its own place."
+                    "{not_ours}; the project's commands keep targeting its own place, and `--place 123` before one, as in `rbx --place 123 ps`, takes it there."
                 )),
             ),
             (
                 false,
                 Some("123"),
                 json!(format!(
-                    "{not_ours}; the project's commands keep targeting its own place."
+                    "{not_ours}; the project's commands keep targeting its own place, and `--place 123` before one, as in `rbx --place 123 ps`, takes it there."
                 )),
             ),
             (false, None, Value::Null),
