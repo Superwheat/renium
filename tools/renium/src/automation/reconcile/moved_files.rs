@@ -1148,6 +1148,7 @@ impl<'a> Paired<'a> {
         let same =
             scripts.filter_map(|(script, gone)| Some((script, by_digest.get(&gone.digest)?)));
         let same = same.collect::<Vec<_>>();
+        self.likest(self.of_no_known_text(&same).into_iter());
         self.likest(self.edited_beside_copies(&same).into_iter());
         let mut holders = HashMap::<usize, usize>::new();
         for file in same.iter().flat_map(|(_, files)| files.iter()) {
@@ -1170,6 +1171,34 @@ impl<'a> Paired<'a> {
             let scored = files.iter().map(|file| (score(*file), script, *file));
             scored.collect::<Vec<_>>()
         }));
+    }
+
+    /// The scripts whose text no sync tells, each with the one of the `same`
+    /// files that stands more like it than like each script of that text: a copy
+    /// that went along with its folder.
+    fn of_no_known_text(&self, same: &[(usize, &Vec<usize>)]) -> Vec<(usize, usize, usize)> {
+        let unknown = (self.scripts.iter().enumerate())
+            .filter(|(_, script)| script.digest.is_empty())
+            .collect::<Vec<_>>();
+        if unknown.is_empty() {
+            return Vec::new();
+        }
+        let ends = |script: &Script, file: usize| same_ends(&script.at, &self.files[file].at).0;
+        let mut nearest = HashMap::<usize, usize>::new();
+        for (script, files) in same {
+            for file in files.iter() {
+                let near = nearest.entry(*file).or_default();
+                *near = (*near).max(ends(&self.scripts[*script], *file));
+            }
+        }
+        let nearer = nearest.into_iter().flat_map(|(file, near)| {
+            let unknown = unknown.iter();
+            unknown.filter_map(move |(at, script)| {
+                let own = ends(script, file);
+                (own > near).then_some((own, *at, file))
+            })
+        });
+        nearer.collect()
     }
 
     /// Of the scripts whose old text the `same` files hold under other names

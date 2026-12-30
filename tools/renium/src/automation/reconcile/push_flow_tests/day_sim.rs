@@ -4724,6 +4724,46 @@ fn a_script_gone_with_its_store_is_not_what_took_its_folder() -> Result<()> {
 }
 
 #[test]
+fn a_copy_keeps_its_file_when_its_folder_moves_and_an_older_save_opens() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("outer", "Outer", "ModuleScript", "root"),
+            ("inner", "Inner", "Folder", "outer"),
+            ("held", "Held", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "held"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("pl")?;
+        day.save()?;
+        let source = day.root.join("src/ReplicatedStorage");
+        let held = source.join("Held");
+        fs::copy(held.join("Tool.luau"), held.join("Copy.luau"))?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let held = studio.nodes.get_mut("held").context("no folder")?;
+            held.parent = Some("inner".into());
+        }
+        day.run_next("lon")?;
+        fs::remove_file(source.join("Outer/Inner/Held/Tool.luau"))?;
+        fs::rename(source.join("Outer"), source.join("Moved"))?;
+        day.reopen()?;
+        day.run_next(command)?;
+        let place = "ReplicatedStorage/Moved/Inner/Held";
+        let (copy, tool) = (format!("{place}/Copy"), format!("{place}/Tool"));
+        for side in day.stand()? {
+            assert!(
+                side.contains(&copy) && !side.contains(&tool),
+                "{command}: {side:?}"
+            );
+        }
+        let copy = source.join("Moved/Inner/Held/Copy.luau");
+        assert!(copy.is_file(), "{command}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
@@ -7183,10 +7223,10 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 15] = [
-        1660000052, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203, 8600000457,
-        8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534, 1560000671,
-        1550001706,
+    const FAILED: [u64; 16] = [
+        1660000052, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
+        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
+        1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
