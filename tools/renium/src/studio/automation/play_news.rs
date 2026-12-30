@@ -299,8 +299,12 @@ pub(crate) fn tell(
     }
 }
 
-/// What the console of a client says that `rbx play --leave` takes out.
-const LEFT: &str = "Server Kick Message: rbx play --leave";
+/// Errors that are not the game's: what a client says that `rbx play --leave`
+/// takes out, and Studio that could not ask for the user's plugins.
+const NOT_OF_THE_GAME: [&str; 2] = [
+    "Server Kick Message: rbx play --leave",
+    "Failed to load installed plugins from cloud",
+];
 
 fn untold(
     window: &str,
@@ -371,7 +375,7 @@ fn untold(
                     }
                 }
                 Kind::Player | Kind::Ended | Kind::Sound => {}
-                Kind::Error if item.message.contains(LEFT) => {}
+                Kind::Error if NOT_OF_THE_GAME.iter().any(|it| item.message.contains(it)) => {}
                 Kind::Error => {
                     let raw = item.first_line();
                     let shown = own_lines::console_line(raw);
@@ -716,7 +720,8 @@ mod tests {
             json!([
                 error(2, "Main:9: late", 1),
                 { "id": 3, "kind": "player", "message": "Ann died" },
-                error(4, &format!("{LEFT}; Metadata:"), 1),
+                error(4, &format!("{}; Metadata:", NOT_OF_THE_GAME[0]), 1),
+                error(5, &format!("{}: Request timed out", NOT_OF_THE_GAME[1]), 1),
             ]),
         );
         let after = |agent: &str| untold(window, true, None, &Ok(Value::Null), agent, gone);

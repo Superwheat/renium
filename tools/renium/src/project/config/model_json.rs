@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +15,7 @@ use super::projection::{
     projection_settings_id, set_stage_properties, take_service_document,
 };
 use super::projection_references::given_again;
-use super::{keep_stage_document, parse_jsonc_value, take_record_properties};
+use super::{keep_stage_document, read_saved, take_record_properties};
 
 fn validate_model_json_hierarchy(instances: &[Value]) -> Result<Vec<String>> {
     let mut ids = Vec::with_capacity(instances.len());
@@ -87,8 +86,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
     if target.len() < 2 {
         bail!("Model JSON target must be below a Studio service");
     }
-    let text = fs::read_to_string(source)?;
-    let value = parse_jsonc_value(&text)?;
+    let value = read_saved(source)?.1?;
     let object = value
         .as_object()
         .context("Model JSON root must be an object")?;
@@ -503,6 +501,8 @@ pub(super) fn contains_reference_value(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use crate::settings::bytecode::SettingsBytecode;
 
     use super::*;

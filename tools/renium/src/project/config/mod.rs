@@ -2832,9 +2832,9 @@ impl FileValues {
 }
 
 fn read_metadata_sidecar(source: &Path) -> Result<MetadataSidecar> {
-    let text =
-        fs::read_to_string(source).with_context(|| format!("{} is not UTF-8", source.display()))?;
-    let mut metadata = parse_jsonc_value(&text)
+    let (_, value) =
+        read_saved(source).with_context(|| format!("Failed to read {}", source.display()))?;
+    let mut metadata = value
         .and_then(|value| Ok(serde_json::from_value::<MetadataSidecar>(value)?))
         .with_context(|| format!("Invalid metadata sidecar {}", source.display()))?;
     take_record_properties(&mut metadata.properties, &mut metadata.attributes);
@@ -4797,11 +4797,11 @@ fn read_jsonc(path: &Path) -> Result<Value> {
     value.with_context(|| format!("Invalid JSONC in {}", path.display()))
 }
 
-/// How long the save of a project file may take, which is empty or half there
+/// How long the save of a JSON file may take, which is empty or half there
 /// meanwhile, and which Windows may not let others read.
 const ONE_SAVE: Duration = Duration::from_millis(100);
 
-/// The text of the project file `path` and what it says, once a save that is
+/// The text of the JSON file `path` and what it says, once a save that is
 /// under way has ended.
 pub(super) fn read_saved(path: &Path) -> std::io::Result<(Vec<u8>, Result<Value>)> {
     let started = Instant::now();
@@ -5833,6 +5833,35 @@ fn print_json(value: &Value, pretty: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_metadata_or_data_file_is_read_once_its_save_has_ended() {
+        let root = crate::tests::support::temp_dir("half-saved");
+        let [metadata, data] = ["Jobs.meta.json", "Prices.json"].map(|name| root.join(name));
+        let read_while_saved = || {
+            for file in [&metadata, &data] {
+                fs::write(file, "").unwrap();
+            }
+            let saved = [metadata.clone(), data.clone()];
+            let save = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                for file in saved {
+                    fs::write(file, r#"{"attributes":{"Rate":5}}"#).unwrap();
+                }
+            });
+            let read = read_metadata_sidecar(&metadata);
+            let data = adapter_format::render_adapter(&data, AdapterFormat::Json);
+            save.join().unwrap();
+            let data = String::from_utf8(data.ok()?).unwrap();
+            Some((read.ok()?.attributes["Rate"].clone(), data))
+        };
+        // The save takes too long where the computer is busy.
+        let (rate, data) = (0..50).find_map(|_| read_while_saved()).unwrap();
+        assert_eq!(rate, 5);
+        assert!(data.contains("Rate = 5"), "{data}");
+        fs::write(&metadata, "{").unwrap();
+        assert!(read_metadata_sidecar(&metadata).is_err());
+    }
 
     #[test]
     fn a_project_is_loaded_once_while_a_read_lasts() {

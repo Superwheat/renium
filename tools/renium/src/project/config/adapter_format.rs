@@ -16,6 +16,7 @@ use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
 use super::projection::target_segments;
 use super::{
     AdapterSpec, LoadedProject, ScriptExtensionPolicy, load_nested_project, parse_jsonc_value,
+    read_saved,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,6 +116,7 @@ pub(super) fn render_adapter(source: &Path, format: AdapterFormat) -> Result<Vec
         AdapterFormat::Json | AdapterFormat::Jsonc | AdapterFormat::ModelJson => {
             let text = source_text(source_bytes)?;
             let value = parse_jsonc_value(&text)
+                .or_else(|_| read_saved(source)?.1)
                 .with_context(|| format!("Invalid JSON in {}", source.display()))?;
             if format == AdapterFormat::ModelJson {
                 return Ok((serde_json::to_string_pretty(&value)? + "\n").into_bytes());

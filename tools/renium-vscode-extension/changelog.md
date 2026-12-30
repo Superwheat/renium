@@ -32,6 +32,8 @@
 - After two new script files, `rbx ba` for the first and then for the second puts the second script in Studio with its text and only once. It arrived empty there, and a second copy came with the next `rbx ps`.
 - The files that Renium keeps on the sound of each Studio are cleared a day after it closed. They stayed for good.
 - `rbx play -s --mode run` no longer counts a client: there is none in such a test.
+- `rbx ps` no longer stops at a `.meta.json`, `.model.json` or JSON data file that another program is saving at that moment.
+- During a test, an answer no longer brings Studio's "Failed to load installed plugins from cloud" as if it were an error of the game.
 - After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
