@@ -2754,12 +2754,25 @@ impl<'a> Day<'a> {
                 marks.retain(|mark, _| !self.leaving.contains(mark) && !away.contains_key(mark));
                 marks
             };
-            for (after, before) in [
-                (stay(&after[0]), stay(&before[0])),
-                (after[1].clone(), before[1].clone()),
+            let stood_in_studio = &before[1];
+            for (stands_in_files, after, before) in [
+                (true, stay(&after[0]), stay(&before[0])),
+                (false, after[1].clone(), before[1].clone()),
             ] {
                 let marks = before.iter().chain(&after);
                 let changed = marks.filter(|(mark, _)| before.get(*mark) != after.get(*mark));
+                let changed = changed.filter(|(mark, times)| {
+                    // A script that its store lacks gets its row, as both had it.
+                    let studio = self.studio.borrow();
+                    let mut held = studio
+                        .nodes
+                        .values()
+                        .filter(|node| (node.attributes.values()).any(|value| value == *mark));
+                    before.contains_key(*mark)
+                        || !stands_in_files
+                        || stood_in_studio.get(*mark) != Some(*times)
+                        || !held.all(|node| node.source.is_some())
+                });
                 failures.extend(changed.map(|(mark, _)| {
                     let times = [before.get(mark), after.get(mark)];
                     format!(
@@ -7473,11 +7486,11 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 24] = [
-        1680000104, 1640000007, 1630000314, 1610000621, 1610000213, 1542000210, 1570000274,
-        1580000279, 1610000307, 1610000338, 1610000437, 1610000521, 8700000556, 8700001562,
-        8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087, 8900000282,
-        8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 25] = [
+        1680000104, 1670000153, 1640000007, 1630000314, 1610000621, 1610000213, 1542000210,
+        1570000274, 1580000279, 1610000307, 1610000338, 1610000437, 1610000521, 8700000556,
+        8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087,
+        8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
