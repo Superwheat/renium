@@ -4,7 +4,9 @@
 #include "renium_panels_windows.h"
 #include "renium_players_windows.h"
 #else
+#ifdef __arm64__
 #include "renium_panels_macos.h"
+#endif
 #include "renium_players_macos.h"
 #include <dlfcn.h>
 #endif
