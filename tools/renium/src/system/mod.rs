@@ -54,6 +54,38 @@ pub(crate) fn give_way() {
     }
 }
 
+/// When this computer started: what a program wrote before that may be torn.
+pub(crate) fn computer_started() -> std::time::SystemTime {
+    #[cfg(windows)]
+    // SAFETY: the call takes nothing and only reads a counter.
+    let running = std::time::Duration::from_millis(unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64()
+    });
+    #[cfg(unix)]
+    let running = {
+        #[cfg(target_os = "linux")]
+        const RUNNING: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        #[cfg(not(target_os = "linux"))]
+        const RUNNING: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the call writes only the one structure it is given.
+        unsafe { libc::clock_gettime(RUNNING, &raw mut time) };
+        std::time::Duration::from_secs(time.tv_sec.unsigned_abs())
+    };
+    (std::time::SystemTime::now().checked_sub(running)).unwrap_or(std::time::UNIX_EPOCH)
+}
+
+/// Whether the computer still runs since `started`, which `computer_started`
+/// told: two readings of it differ by some seconds at most.
+pub(crate) fn runs_since(started: std::time::SystemTime) -> bool {
+    let now = computer_started();
+    let apart = (now.duration_since(started)).unwrap_or_else(|error| error.duration());
+    apart < std::time::Duration::from_secs(10)
+}
+
 /// The memory of this computer, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Memory {

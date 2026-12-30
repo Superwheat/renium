@@ -7,7 +7,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use crate::system::files::{
     KEPT_STAGE_PREFIX, LEFT_STAGE_PREFIX, canonical_path, resolved_current_executable, sha256_hex,
     unique_name,
 };
+use crate::system::{computer_started, runs_since};
 
 /// The file in a left copy that tells what it is of.
 const RECORD: &str = "left.mpk";
@@ -28,9 +29,6 @@ const RECORD: &str = "left.mpk";
 /// A file written this shortly before its time was read may have changed once
 /// more without another time.
 pub(super) const SETTLED: Duration = Duration::from_secs(2);
-
-/// Two readings of when the computer started differ by less than this.
-const SAME_START: Duration = Duration::from_secs(10);
 
 /// What must still be as it was for a left copy to be of use.
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -86,29 +84,6 @@ fn files_of(copy: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> {
     files
 }
 
-fn started() -> SystemTime {
-    #[cfg(windows)]
-    // SAFETY: the call takes nothing and only reads a counter.
-    let running = Duration::from_millis(unsafe {
-        windows_sys::Win32::System::SystemInformation::GetTickCount64()
-    });
-    #[cfg(unix)]
-    let running = {
-        #[cfg(target_os = "linux")]
-        const RUNNING: libc::clockid_t = libc::CLOCK_BOOTTIME;
-        #[cfg(not(target_os = "linux"))]
-        const RUNNING: libc::clockid_t = libc::CLOCK_MONOTONIC;
-        let mut time = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: the call writes only the one structure it is given.
-        unsafe { libc::clock_gettime(RUNNING, &raw mut time) };
-        Duration::from_secs(time.tv_sec.unsigned_abs())
-    };
-    (SystemTime::now().checked_sub(running)).unwrap_or(UNIX_EPOCH)
-}
-
 /// Whether nobody else can have written the folder: the temporary folder may
 /// be that of every user.
 fn is_own(folder: &Path) -> bool {
@@ -133,7 +108,7 @@ pub(super) fn leave(project: &Path, kept: CachedProjection) -> Result<()> {
     let folder = &kept.copy.0;
     let left = Left {
         of: LeftOf::now(project, &kept.project_hash)?,
-        started: started(),
+        started: computer_started(),
         namings: script_namings_below(folder),
         files: (kept.left_files).unwrap_or_else(|| files_of(folder)),
         lent: lent::below(folder),
@@ -165,9 +140,7 @@ pub(super) fn take(
     let record = copy.0.join(RECORD);
     let left = rmp_serde::from_slice::<Left>(&fs::read(&record).ok()?).ok()?;
     fs::remove_file(&record).ok()?;
-    let start = started();
-    let since = (start.duration_since(left.started)).unwrap_or_else(|error| error.duration());
-    if since > SAME_START
+    if !runs_since(left.started)
         || left.of != LeftOf::now(key, project_hash).ok()?
         || left.files != files_of(&copy.0)
     {

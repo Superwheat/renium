@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -299,6 +299,10 @@ pub(crate) struct Shared {
     /// Names the shared project over all the rooms it was in.
     pub(crate) room: String,
     pub(crate) invite: String,
+    /// When the computer started, while the disk may not hold all files of the
+    /// room that came to this folder: a power cut leaves them torn, and torn
+    /// files are no work of anybody.
+    pub(crate) arriving: Option<SystemTime>,
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +392,13 @@ impl Versions {
         self.shared = shared;
         let bytes = serde_json::to_vec(&self.shared)?;
         self.append(&[record(HEAD, "", &Lineage::default(), &bytes)])
+    }
+
+    /// Notes that the disk holds every file that came with the room.
+    pub(crate) fn settled(&mut self) -> Result<()> {
+        let arriving = None;
+        let shared = self.shared.clone();
+        self.rename(Shared { arriving, ..shared })
     }
 
     pub(crate) fn line(&self, key: &str) -> Option<&Lineage> {

@@ -1120,18 +1120,39 @@ pub(crate) fn atomic_write_note(path: &Path, content: &[u8]) -> Result<()> {
     publish_temp(&write_temp(path, [content], false)?, path)
 }
 
-/// `atomic_write_file` where the file at `path` is one that `check` accepts. A
-/// save that lands while the file is replaced is put back, with the error of
-/// `check`, which is asked again about what was replaced.
+/// What is to stand at a path, written but not in its place yet.
+pub(crate) struct Prepared(PathBuf);
+
+impl Prepared {
+    pub(crate) fn new(path: &Path, content: &[u8], durable: bool) -> Result<Self> {
+        write_temp(path, [content], durable).map(Self)
+    }
+}
+
+/// Has the disk hold the file at `path` as it is now.
+pub(crate) fn settle_file(path: &Path) -> io::Result<()> {
+    // Windows only does so for who may write.
+    let file = File::options().read(true).write(cfg!(windows)).open(path)?;
+    force_to_disk(&file)
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// `atomic_write_file` of what was `prepared` where the file at `path` is one
+/// that `check` accepts. A save that lands while the file is replaced is put
+/// back, with the error of `check`, which is asked again about what was replaced.
 pub(crate) fn atomic_write_file_if(
+    prepared: &Prepared,
     path: &Path,
     content: &[u8],
     check: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
-    let temp_path = write_temp(path, [content], true)?;
     let linked = temp_path_for(path);
-    let written = replace_if(&temp_path, &linked, path, content, check);
-    let _ = fs::remove_file(&temp_path);
+    let written = replace_if(&prepared.0, &linked, path, content, check);
     let _ = fs::remove_file(&linked);
     written
 }
