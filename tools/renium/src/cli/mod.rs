@@ -17,6 +17,7 @@ pub(crate) mod guides;
 pub(crate) mod jobs;
 pub(crate) mod performance;
 pub(crate) mod queue;
+pub(crate) mod rehearse;
 pub(crate) mod respell;
 pub(crate) mod rojo;
 pub(crate) mod syntax;
@@ -119,6 +120,16 @@ pub(crate) fn seed_argument(text: &str) -> Result<Seed, String> {
 
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
     crate::studio::automation::run_limit(value.parse()?)
+}
+
+fn film_seconds(value: &str) -> anyhow::Result<f64> {
+    let most = crate::studio::automation::recording::LONGEST;
+    let seconds = value.parse()?;
+    anyhow::ensure!(
+        (1.0..=most).contains(&seconds),
+        "a film lasts from 1 to {most} seconds"
+    );
+    Ok(seconds)
 }
 
 /// The commands by name, without their options.
@@ -265,6 +276,7 @@ fn typed<'a>(commands: &'a clap::Command, operation: &'a str) -> &'a str {
         "review-reject" => "rv skip",
         "revert" => "rev",
         "ground-moves" => "bs",
+        "play-model" => "mep",
         "place-snapshot" => "cmp studio",
         "update-studios" => "upd",
         "network-simulation" => "net",
@@ -710,7 +722,7 @@ pub(super) enum Commands {
     #[command(
         name = "ck",
         alias = "check",
-        about = "Check Luau syntax offline without executing code, and name the requires that lead to no module and the names defined nowhere"
+        about = "Check Luau syntax and types offline without executing code, name the requires that lead to no module and the names defined nowhere, and rehearse a command (-- COMMAND)"
     )]
     CheckLuau(syntax::CheckArgs),
     #[command(
@@ -1811,6 +1823,13 @@ pub(super) struct PluginConsoleOutputArgs {
         ignore_case = true
     )]
     pub(super) level: Vec<String>,
+    #[arg(
+        help = "Only the errors, of the server and every client unless one is named",
+        short,
+        long,
+        conflicts_with = "level"
+    )]
+    pub(super) errors: bool,
     #[arg(help = "Poll interval while following", long, default_value_t = 200)]
     pub(super) interval_ms: u64,
 }
@@ -2910,7 +2929,7 @@ pub(super) struct TestPlayArgs {
         num_args = 0..,
         value_name = "PATH",
         conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
-        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read its instances and wait in no time; scripts asked for by name also tell what they print and return. What a running game makes needs Studio"
+        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read, make and move instances, cast rays, hear events and wait in no time; scripts asked for by name also tell what they print and return. Physics, animations and Roblox's web services need Studio, or a stand-in with fake(instance, {Member = value})"
     )]
     pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]
@@ -3434,6 +3453,14 @@ pub(super) struct ExportModelCommandArgs {
     pub(super) output: PathBuf,
     #[arg(help = "Output format", long, value_name = "rbxm|rbxmx")]
     pub(super) format: Option<String>,
+    #[arg(
+        help = "Take the instance from the server of the test that runs, with what its scripts made; whole Workspace too. `rbx test --offline` loads the file with model(\"map.rbxm\")",
+        long,
+        conflicts_with = "client"
+    )]
+    pub(super) server: bool,
+    #[arg(help = "Take it from the first player's client of that test", long)]
+    pub(super) client: bool,
 }
 
 #[derive(Parser)]
@@ -4009,7 +4036,7 @@ pub(super) struct RecordStartArgs {
     #[arg(help = "Record a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
     #[arg(
-        help = "Draw and record the view at this size, whatever its window has, at the best graphics level unless --level names one: 4k, 1440p, 1080p, 1080x1920",
+        help = "Draw and record the view at this size, whatever its window has, at the graphics level that is set or --level names, or where Studio chooses it at the best: 4k, 1440p, 1080p, 1080x1920",
         long,
         value_name = "WxH"
     )]
@@ -4017,9 +4044,10 @@ pub(super) struct RecordStartArgs {
     #[arg(help = "Frames per second (1-60)", long, default_value_t = 60.0)]
     pub(super) fps: f64,
     #[arg(
-        help = "Stop after this many seconds (1-300): 60, or with --when 10 after it begins",
+        help = "Stop after this many seconds (1-3600): 60, or with --when 10 after it begins",
         long,
-        value_name = "SECONDS"
+        value_name = "SECONDS",
+        value_parser = film_seconds
     )]
     pub(super) max_seconds: Option<f64>,
     #[arg(

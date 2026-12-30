@@ -1,10 +1,10 @@
 //! What a queue asks about a step's command line: whether it can run at all,
 //! and what it leaves behind for the steps after it.
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use super::{Commands, StartStopPlayArgs};
 use crate::automation::{commands, script_edit};
@@ -351,6 +351,18 @@ pub(crate) fn step_kind(args: &[String]) -> StepKind {
     if reads { Read } else { usual_kind(name) }
 }
 
+/// `check` of a step in the order of its call; the files say what its Luau
+/// finds unless a step before it `writes` them.
+pub(crate) fn check_step(command: Commands, project: Option<&Path>, writes: bool) -> Result<()> {
+    let mut command = super::rehearse::plain(command)?;
+    let chunks = super::rehearse::chunks(&mut command);
+    check(command)?;
+    match chunks.ok().filter(|_| !writes) {
+        Some(chunks) => super::rehearse::refused(project, &chunks).map_or(Ok(()), |why| bail!(why)),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn check(command: Commands) -> Result<()> {
     match command {
         Commands::ExecuteLuau(luau) => check_luau(luau),
@@ -363,6 +375,7 @@ pub(crate) fn check(command: Commands) -> Result<()> {
         Commands::Shot(shot) => commands::check_shot(&shot),
         Commands::ScriptEdit(edit) => script_edit::check(edit),
         Commands::External(args) => crate::plugins::check(args),
+        Commands::Turn(turn) => crate::automation::turn::check(&turn),
         _ => Ok(()),
     }
 }

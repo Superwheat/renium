@@ -24,6 +24,11 @@ const GLOBALS: &str = " _G _VERSION Axes BrickColor CFrame CatalogSearchParams C
     setfenv setmetatable settings shared spawn stats state string table task tick time tonumber tostring \
     type typeof unpack utf8 vector version wait warn workspace xpcall ";
 
+/// What the plugin gives a chunk besides modules and services, in the order of
+/// BridgePlayNames.
+const GIVEN: &str = " me PlayerGui LocalPlayer server skip char hum root stand restream dummy \
+    change till crowd rec fuzz saved ";
+
 const KEEP: &str = "__reniumKeep";
 /// Starts what a returned value that raised an error becomes, until
 /// `explain_fields` shows it as `error: ...`.
@@ -683,6 +688,11 @@ fn is_global(name: &str) -> bool {
     GLOBALS.contains(&format!(" {name} "))
 }
 
+/// Whether every chunk has the name without a module or service of it.
+pub(crate) fn is_given(name: &str) -> bool {
+    is_global(name) || numbered(name).is_some() || GIVEN.contains(&format!(" {name} "))
+}
+
 /// Where the place has modules called `name`, as its Edit window knows it: the
 /// plugin's `findModules`.
 pub(super) fn find_modules(
@@ -722,6 +732,19 @@ pub(super) fn module_side(path: &str) -> Option<BridgeTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_name_the_plugin_gives_is_known() {
+        let plugin = include_str!("../../../../plugin_ws_bridge/BridgePlayNames.module.luau");
+        let steps = plugin.split("\nfunction steps.").skip(1);
+        let steps = steps.map(|step| step.split('(').next().unwrap());
+        let mut count = 0;
+        for name in steps.chain(["me", "p2", "char", "PlayerGui", "server", "skip"]) {
+            assert!(is_given(name), "{name}");
+            count += 1;
+        }
+        assert!(count > 12);
+    }
 
     #[test]
     fn only_names_that_nothing_declares_are_looked_up() {

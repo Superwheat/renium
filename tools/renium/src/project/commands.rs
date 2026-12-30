@@ -1422,10 +1422,37 @@ fn imported(args: &ImportModelCommandArgs, path: &str, ops: Vec<Value>, told: Va
     print_json_output(&result, false)
 }
 
+fn export_model_of_play(args: &ExportModelCommandArgs) -> Result<()> {
+    anyhow::ensure!(
+        args.output.extension().is_some_and(|kind| kind == "rbxm"),
+        "A running test gives a .rbxm file"
+    );
+    let path = [
+        Some(args.target.service.as_str()),
+        args.target.target.as_deref(),
+    ];
+    let path = path.into_iter().flatten().collect::<Vec<_>>().join(".");
+    let answer = crate::automation::commands::daemon_result(
+        crate::automation::op::PLAY_MODEL,
+        None,
+        json!({
+            "path": path,
+            "client": args.client,
+            "output": std::path::absolute(&args.output)?,
+        }),
+        false,
+        None,
+    )?;
+    print_json_output(&answer, false)
+}
+
 pub(crate) fn export_model_command(
     args: ExportModelCommandArgs,
     project: Option<&Path>,
 ) -> Result<()> {
+    if args.server || args.client {
+        return export_model_of_play(&args);
+    }
     let mut target = args.target;
     place_project_target(&mut target, None)?;
     let mut staged = Staged::of(load_structural_project(project, &target.project_root)?)?;

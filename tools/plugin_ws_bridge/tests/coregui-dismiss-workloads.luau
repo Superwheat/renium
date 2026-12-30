@@ -603,14 +603,12 @@ services = {
 	},
 	UserInputService = {
 		MouseBehavior = Enum.MouseBehavior.Default,
+		PreferredInput = { Name = "KeyboardAndMouse" },
 		CreateVirtualInput = function()
 			return virtualInput
 		end,
 		GetFocusedTextBox = function()
 			return engine.focusedTextBox
-		end,
-		GetLastInputType = function()
-			return engine.pad or Enum.UserInputType.MouseMovement
 		end,
 		GetMouseLocation = function()
 			return engine.lastMove
@@ -643,7 +641,14 @@ services = {
 	StudioTestService = { EditModeActive = false, CanLeaveTest = function() return false end },
 	Players = players,
 	GuiService = guiService,
-	GamepadService = {},
+	GamepadService = {
+		GetPropertyChangedSignal = function()
+			return { Connect = function(_, heard)
+				engine.recursored = heard
+				return { Disconnect = function() engine.recursored = nil end }
+			end }
+		end,
+	},
 	TestService = {},
 	ProximityPromptService = { PromptButtonHoldBegan = newSignal(), PromptTriggered = newSignal() },
 	Workspace = new("Workspace", nil, { CurrentCamera = { ViewportSize = Vector2.new(1280, 720), CFrame = CFrame.new() } }),
@@ -1220,20 +1225,37 @@ do
 	select(shop:FindFirstChild("Close"))
 	select(shop:FindFirstChild("Buy"))
 	result = readScreen({ settle = true, changed = true })
-	assert(lines(result) == "selected Main.HUD.Shop -> Main.Window.Close -> Main.Window.Buy", lines(result))
-	assert(engine.reselected == nil, "the selection is followed for one input")
-	engine.pad = Enum.UserInputType.Gamepad1
+	assert(lines(result) == "selected in Main: HUD.Shop -> Window.Close -> Window.Buy", lines(result))
+	assert(engine.reselected == nil and engine.recursored == nil, "the selection is followed for one input")
+	services.UserInputService.PreferredInput = { Name = "Gamepad" }
 	readScreen({ watch = {} })
 	result = readScreen({ settle = true, changed = true })
-	assert(result.changed == NOTHING .. "; selected Main.Window.Buy, as before", lines(result))
+	assert(result.changed == NOTHING .. "; selected Main.Window.Buy, as before; virtual cursor off", lines(result))
+	readScreen({ watch = {} })
+	for step = 1, 23 do
+		select(shop:FindFirstChild(if step % 2 == 1 then "Close" else "Buy"))
+	end
+	result = readScreen({ settle = true, changed = true })
+	local whole = "selected in Main.Window: Buy" .. string.rep(" -> Close -> Buy", 11) .. " -> Close; virtual cursor off"
+	assert(lines(result) == whole, lines(result))
+	readScreen({ watch = {} })
 	select(nil)
 	services.GamepadService.GamepadCursorEnabled = true
+	engine.recursored()
 	engine.lastMove = Vector2.new(50, 378)
-	readScreen({ watch = {} })
 	buy.Text = "Store"
 	result = readScreen({ settle = true, changed = true })
-	assert(lines(result) == "Main.HUD.Shop.Text: 'Shop' -> 'Store'|the gamepad's pointer is on Main.HUD.Shop", lines(result))
-	engine.pad, services.GamepadService.GamepadCursorEnabled = nil, nil
+	assert(
+		lines(result)
+			== "Main.HUD.Shop.Text: 'Shop' -> 'Store'|selected Main.Window.Close -> nothing; virtual cursor off -> on at 50,378 over Main.HUD.Shop",
+		lines(result)
+	)
+	-- A mouse that takes over leaves the cursor on.
+	services.UserInputService.PreferredInput = { Name = "KeyboardAndMouse" }
+	readScreen({ watch = {} })
+	result = readScreen({ settle = true, changed = true })
+	assert(result.changed == NOTHING .. "; virtual cursor on at 50,378 over Main.HUD.Shop", lines(result))
+	services.GamepadService.GamepadCursorEnabled = nil
 
 	stage()
 	local RULES = "The classic. Beat the 15:00 boss to win. Gives "
@@ -1294,6 +1316,12 @@ do
 	end)
 	result = input(click)
 	assert(lines(result) == "played Workspace.Click: 0.02, volume 0.25; Workspace.Gone: 0.02, volume 0.5|wrong with the sounds: Workspace.Gone: never loaded rbxassetid://3", lines(result))
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		wrong = { "Workspace.Gone: never loaded rbxassetid://4 (at 0.4 s)" }
+	end)
+	result = input(click)
+	assert(lines(result) == "played Workspace.Click: 0.02, volume 0.25; Workspace.Gone: 0.02, volume 0.5", `a fault is told once: {lines(result)}`)
 	played, wrong = {}, {}
 	stage()
 	local prompts = services.ProximityPromptService
@@ -1482,6 +1510,7 @@ do
 
 	stage()
 	assert(api.resolveGui(playerGui, "main.WINDOW") == shop, "a path is found in any letter case")
+	assert(api.resolveGui(playerGui, "Players.Player1.PlayerGui.Main.Window") == shop, "a path is taken as answers print it")
 	local other = gui("Frame", main, "window", 0, 0, 10, 10)
 	assert(api.resolveGui(playerGui, "Main.window") == other and api.resolveGui(playerGui, "Main.Window") == shop)
 	other:Destroy()
@@ -1505,8 +1534,14 @@ do
 		fallen.Parent:Destroy()
 	end)
 	result = input(click)
-	assert(lines(result) == "Workspace.Dummy[1] health 100 -> 80|Workspace.Dummy[2] health 5 -> 'gone'", lines(result))
-	npc.Parent:Destroy()
+	assert(lines(result) == "Workspace.Dummy[1] health 100 -> 80|gone from the world: Workspace.Dummy[2]", lines(result))
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		npc.Health = 0
+		npc.Parent:Destroy()
+	end)
+	result = input(click)
+	assert(lines(result) == "Workspace.Dummy health 80 -> 0", lines(result))
 
 	idle(40)
 	stage()

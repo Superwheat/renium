@@ -24,6 +24,7 @@ pub(super) fn from_report(
             | NativeOperation::MeshWait
             | NativeOperation::SettingsWait
             | NativeOperation::TestCopy
+            | NativeOperation::PlayerInput
     ) {
         return Ok(None);
     }

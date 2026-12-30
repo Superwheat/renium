@@ -202,6 +202,7 @@ pub(super) fn console(parameters: &Value) -> Result<PluginConsoleOutputArgs> {
         grep: string(object, "grep"),
         fixed: boolean(object, "fixed")?,
         level: strings(object, "level")?,
+        errors: false,
         interval_ms: number(object, "intervalMs", 200)?,
     })
 }

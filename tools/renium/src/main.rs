@@ -462,6 +462,8 @@ pub(crate) struct WorkerSession {
     refreshed_agent_roots: std::collections::HashSet<(std::path::PathBuf, bool)>,
     /// The project whose map the last command left to refresh.
     maps_left: Option<Option<std::path::PathBuf>>,
+    /// Whether a step before those that are still checked writes files.
+    writes: bool,
 }
 
 impl WorkerSession {
@@ -482,6 +484,7 @@ impl WorkerSession {
             resumed_global_controls: false,
             refreshed_agent_roots: std::collections::HashSet::new(),
             maps_left: None,
+            writes: false,
         }
     }
 
@@ -528,8 +531,11 @@ pub(crate) fn run_worker_step(
     raw_args.extend(args.iter().map(std::ffi::OsString::from));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if check {
-            check_step(raw_args)
+            let checked = check_step(raw_args, session.writes);
+            session.writes |= cli::queue::step_kind(args).writes();
+            checked
         } else {
+            session.writes = false;
             run_cli_from_args(raw_args, Some(session))
         }
     }));
@@ -562,17 +568,28 @@ pub(crate) fn refresh_maps_left(session: &mut WorkerSession) {
     }
 }
 
-fn check_step(raw_arguments: Vec<std::ffi::OsString>) -> Result<()> {
+fn check_step(raw_arguments: Vec<std::ffi::OsString>, writes: bool) -> Result<()> {
+    match read_step(raw_arguments)? {
+        Some((command, project)) => cli::queue::check_step(command, project.as_deref(), writes),
+        None => Ok(()),
+    }
+}
+
+/// The command a step runs, in the folder it runs in, and the project it names.
+pub(crate) fn read_step(
+    raw_arguments: Vec<std::ffi::OsString>,
+) -> Result<Option<(Commands, Option<std::path::PathBuf>)>> {
     let (arguments, root) = rewrite_leading_root_args(raw_arguments)?;
     let Some((cli, _)) = parse_cli_args(arguments, true, root.is_some())? else {
-        return Ok(());
+        return Ok(None);
     };
     if let Some(root) = root {
         let _ = std::env::set_current_dir(root);
     }
     app::output::prime_mode(&cli.output_mode);
     app::output::validate_options(&cli)?;
-    cli::queue::check(cli.command)
+    set_place_filter(chosen_place(&cli));
+    Ok(Some((cli.command, cli.project)))
 }
 
 fn run_cli() -> Result<()> {
@@ -591,9 +608,16 @@ fn run_cli() -> Result<()> {
     }
     #[cfg(windows)]
     if lost_quotes(&raw_command_line()) {
-        anyhow::bail!(lost_quotes_error(std::env::args().skip(1)));
+        let error = anyhow::anyhow!(lost_quotes_error(std::env::args().skip(1)));
+        return match cli::rehearse::folder() {
+            Some(folder) => cli::rehearse::refuse(&folder, error),
+            None => Err(error),
+        };
     }
-    run_cli_from_args(system::arguments(), None)
+    match cli::rehearse::folder() {
+        Some(folder) => cli::rehearse::answer(&folder, system::arguments()),
+        None => run_cli_from_args(system::arguments(), None),
+    }
 }
 
 #[cfg(windows)]
@@ -762,7 +786,7 @@ fn a_number_after_the_client_flag_picks_the_player() {
 fn a_step_the_command_would_refuse_fails_its_check() {
     let check = |args: &[&str]| {
         let arguments = std::iter::once(&"rbx").chain(args).map(Into::into);
-        check_step(arguments.collect())
+        check_step(arguments.collect(), false)
     };
     for args in [
         &["no-such-command"][..],
@@ -1210,8 +1234,10 @@ fn run_cli_from_args(
         given.is_some_and(|given| matches!(given.try_get_one::<bool>(option), Ok(Some(true))))
     };
     daemon::bind_meanwhile(given("push"));
+    // Its program is a link in a temporary folder, which nothing may keep.
+    let rehearses = cli::rehearse::folder().is_some();
     let keeps_agent_files =
-        !is_plugin_child() && !is_rojos && checks_agent_instructions(&cli.command);
+        !rehearses && !is_plugin_child() && !is_rojos && checks_agent_instructions(&cli.command);
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
     let (alone, names_classes) = (session.is_none(), cli::queue::names_classes(running));
@@ -1224,7 +1250,8 @@ fn run_cli_from_args(
     #[cfg(windows)]
     let finishes = false;
     #[cfg(not(windows))]
-    let finishes = !installs_elsewhere(&cli.command)
+    let finishes = !rehearses
+        && !installs_elsewhere(&cli.command)
         && session
             .as_deref_mut()
             .is_none_or(|session| !std::mem::replace(&mut session.finished_update, true));
@@ -1247,7 +1274,9 @@ fn run_cli_from_args(
         finish_update();
     }
     let refreshes_first = refreshes && beside.is_none();
-    run_startup_hooks(&cli, refreshes_first, only_reads, session.as_deref_mut());
+    if !rehearses {
+        run_startup_hooks(&cli, refreshes_first, only_reads, session.as_deref_mut());
+    }
     if !runs_on_an_unsupported_version(&cli.command)
         && let Some(minimum) = update::unsupported_below()
     {

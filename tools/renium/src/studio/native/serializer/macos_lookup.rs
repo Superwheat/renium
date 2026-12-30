@@ -16,9 +16,11 @@ use serde::{Deserialize, Serialize};
 use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
 use super::super::kept::Kept;
-use super::super::probes::{CHUNKS, DOES_TASKS, FETCHES_CONTENT, NativeOperation};
+use super::super::probes::{
+    CHUNKS, DOES_TASKS, FETCHES_CONTENT, NativeOperation, PLATFORM, PLAYS_WITH,
+};
 use super::image::{Image, Member, View, one, template};
-use super::{panels, requests, saves, settings_wait, test_copy};
+use super::{panels, player_input, requests, saves, settings_wait, test_copy};
 use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
@@ -40,6 +42,7 @@ pub(super) struct Build {
     mesh_wait: Found<Vec<panels::Call>>,
     settings_wait: Found<Vec<panels::Call>>,
     test_copy: Found<Vec<panels::Call>>,
+    player_input: Found<Vec<panels::Call>>,
     post: Found<requests::Post>,
     saves: Found<saves::Saves>,
     members: Found<Vec<Result<Arc<Member>, String>>>,
@@ -47,7 +50,7 @@ pub(super) struct Build {
 }
 
 /// The reflected members Renium uses whatever place is open.
-const MEMBERS: [(&str, &str); 27] = [
+const MEMBERS: [(&str, &str); 30] = [
     ("RBX::Instance", "Name"),
     ("RBX::Instance", "UniqueId"),
     ("RBX::Instance", "GetDebugId"),
@@ -69,6 +72,9 @@ const MEMBERS: [(&str, &str); 27] = [
     ("RBX::PackageUIService", "SetPackageVersion"),
     ("RBX::Stats::StatsService", "GetPaginatedMemoryByTexture"),
     ("RBX::Stats::StatsService", "GetTotalMemoryUsageMb"),
+    ("RBX::UserInputService", PLAYS_WITH[0].2),
+    ("RBX::UserInputService", PLAYS_WITH[1].2),
+    ("RBX::UserInputService", PLATFORM),
     ("RBX::VirtualInputManager", PLAYED[0]),
     ("RBX::VirtualInputManager", PLAYED[1]),
     ("RBX::VirtualInputManager", PLAYED[2]),
@@ -225,6 +231,7 @@ impl Build {
             mesh_wait: OnceLock::new(),
             settings_wait: OnceLock::new(),
             test_copy: OnceLock::new(),
+            player_input: OnceLock::new(),
             post: OnceLock::new(),
             saves: OnceLock::new(),
             members: OnceLock::new(),
@@ -247,7 +254,7 @@ impl Build {
     }
 
     /// The member function a reflected function calls.
-    fn function(&self, class: &str, name: &str) -> Result<u64> {
+    pub fn function(&self, class: &str, name: &str) -> Result<u64> {
         Ok(bound(&self.image, &*self.member(class, name)?, None)?.function)
     }
 
@@ -306,6 +313,9 @@ impl Build {
         self.kept(&self.test_copy, || {
             test_copy::test_copy(&self.image).map(|call| vec![call])
         })
+    }
+    pub fn player_input(&self) -> Result<Vec<panels::Call>> {
+        self.kept(&self.player_input, || player_input::player_input(self))
     }
     /// How `DataModel.HttpPostAsync` posts, whose descriptor names no other
     /// function than the one behind it.
@@ -483,12 +493,14 @@ impl Build {
             NativeOperation::TestPanels
             | NativeOperation::MeshWait
             | NativeOperation::SettingsWait
-            | NativeOperation::TestCopy => {
+            | NativeOperation::TestCopy
+            | NativeOperation::PlayerInput => {
                 let calls = match operation {
                     NativeOperation::TestPanels => self.panels()?,
                     NativeOperation::MeshWait => self.mesh_wait()?,
                     NativeOperation::SettingsWait => self.settings_wait()?,
-                    _ => self.test_copy()?,
+                    NativeOperation::TestCopy => self.test_copy()?,
+                    _ => self.player_input()?,
                 };
                 let calls = calls.iter().map(|call| {
                     json!({"name": call.what, "callRva": rva(call.at), "functionRva": rva(call.function)})
@@ -2805,11 +2817,20 @@ mod tests {
             });
             let execute = sample.function(|at| vec![mov(19, 0), call(at + 4, logged), RET]);
             sample.function(|at| vec![load(0, 1, 0), call(at + 4, execute), RET]);
-            assert_eq!(
-                serializer(&sample.image()).ok(),
-                works.then_some(Serializer { factory, execute }),
-                "{form}"
-            );
+            let right = Serializer { factory, execute };
+            let expected = works.then_some(right);
+            assert_eq!(serializer(&sample.image()).ok(), expected, "{form}");
+            // Renium Studio has a call of its own there.
+            let changed = sample.function(|_| vec![RET]);
+            let there = sample.exchange(execute + 4, call(execute + 4, changed));
+            let mut image = sample.image();
+            assert_ne!(serializer(&image).ok(), Some(right), "{form}");
+            let words = [&(execute + 4).to_le_bytes()[..], &there.to_le_bytes()].concat();
+            let running = image.function(execute).unwrap().to_vec();
+            image.put_back(&words).unwrap();
+            assert_eq!(serializer(&image).ok(), expected, "{form}");
+            assert_ne!(image.function(execute).unwrap(), running);
+            assert_eq!(*image.running(execute).unwrap(), running);
         }
     }
 

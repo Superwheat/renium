@@ -22,6 +22,8 @@ const TOLD_WHOLE: usize = 6;
 /// How many of the errors told before a stop names again.
 const TOLD_AGAIN: usize = 3;
 const SHORT: usize = 160;
+/// How many sounds with the same fault a line names.
+const SOUNDS_NAMED: usize = 2;
 const RUNTIMES: usize = 24;
 /// The number of the first error found in a log. A runtime counts from 1.
 const MISSED_IDS: u64 = 1 << 32;
@@ -316,6 +318,8 @@ fn untold(
 ) -> Vec<String> {
     let mut heard = HEARD.lock_recover();
     let mut fresh = Vec::<(String, Value)>::new();
+    // Where each fault is heard.
+    let mut sounds = Vec::<(Vec<String>, String)>::new();
     let mut lines = Vec::new();
     let failure;
     let answer = match answer {
@@ -370,8 +374,15 @@ fn untold(
                 )),
                 Kind::Sound if live && told == 0 => {
                     let line = without_numbers(item.first_line());
-                    if !says_alike(answer, &line) && !told_lately(agent, line) {
-                        lines.push(format!("[sound] {}", item.first_line()));
+                    if says_alike(answer, &line) || told_lately(agent, line) {
+                        continue;
+                    }
+                    let line = item.first_line();
+                    let (place, fault) = line.split_once(": ").unwrap_or((line, ""));
+                    let same = |known: &str| without_numbers(known) == without_numbers(fault);
+                    match sounds.iter_mut().find(|(_, known)| same(known)) {
+                        Some((places, _)) => places.push(place.to_string()),
+                        None => sounds.push((vec![place.to_string()], fault.to_string())),
                     }
                 }
                 Kind::Player | Kind::Ended | Kind::Sound => {}
@@ -412,6 +423,13 @@ fn untold(
         runtime.window != window || runs(&runtime.id) || runtime.items.iter().any(unheard)
     });
     drop(heard);
+    lines.extend(sounds.iter().map(|(places, fault)| {
+        let named = places[..places.len().min(SOUNDS_NAMED)].join(", ");
+        match places.len().saturating_sub(SOUNDS_NAMED) {
+            0 => format!("[sound] {named}: {fault}"),
+            more => format!("[sound] {named} and {more} more: {fault}"),
+        }
+    }));
     if !fresh.is_empty() {
         lines.splice(0..0, whole(fresh, project));
     }
@@ -789,6 +807,20 @@ mod tests {
         assert!(told.is_empty(), "the recording says it");
         play("news-horn3", "0.2");
         assert_eq!(hears("news-horn3", "horn2").len(), 1);
+        let cars = (1..5).map(|id| {
+            let text = format!(
+                "Workspace.Car{}.Engine: cut off at volume 0.{id}",
+                ["A", "B", "C", "D"][id - 1]
+            );
+            json!({ "id": id, "kind": "sound", "message": text })
+        });
+        told_by("news-cars", "news-cars", "play-client", cars.collect());
+        assert_eq!(
+            hears("news-cars", "horn"),
+            [
+                "[sound] Workspace.CarA.Engine, Workspace.CarB.Engine and 2 more: cut off at volume 0.1"
+            ]
+        );
     }
 
     #[test]

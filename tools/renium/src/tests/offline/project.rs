@@ -138,6 +138,53 @@ fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
 }
 
 #[test]
+fn a_changed_copy_is_checked_as_part_of_the_project() {
+    let fx = empty_folder("check-with");
+    write_files(
+        &fx,
+        &[
+            ("game/renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("game/src/ReplicatedStorage/Shop.luau", "return {}\n"),
+            ("game/src/ReplicatedStorage/Old.luau", "return Lost\n"),
+            (
+                "game/src/ServerScriptService/Main.server.luau",
+                "require(game.ReplicatedStorage.Shop) require(game.ReplicatedStorage.Gone)\n",
+            ),
+            ("game/src/ServerStorage/Shop.luau", "return {}\n"),
+            ("new/src/ReplicatedStorage/Price.luau", "return Pric\n"),
+            ("new/src/ReplicatedStorage/Old.luau", "return Lost, 1\n"),
+        ],
+    );
+    let project = fx.path("game/renium.project.jsonc");
+    let new = fx.path("new");
+    let check = |more: &[&str]| fx.json(&[&["ck", "--project", &project], more].concat());
+    // What the project has wrong itself is not told.
+    let told = check(&["--with", &new]).ok();
+    assert_eq!(
+        told["undefinedNames"],
+        json!(["src/ReplicatedStorage/Price.luau:1: Pric"])
+    );
+    assert_eq!(told["brokenRequires"], Value::Null);
+    let told = check(&["--with", &new, "--with", "ReplicatedStorage.Shop="]).ok();
+    let main = "src/ServerScriptService/Main.server.luau:1: require(game.ReplicatedStorage.Shop) require(game.ReplicatedStorage.Gone)";
+    assert_eq!(told["brokenRequires"], json!([main]));
+
+    // A chunk finds the modules of the copy.
+    let price = ["--", "l", "--server", "return Price"];
+    let told = check(&price).value;
+    let named = "line:1: Price is nil: no local, global, service or ModuleScript has that name";
+    assert_eq!(told["undefinedNames"], json!([named]));
+    assert_eq!(
+        check(&[&["--with", &*new], &price[..]].concat()).ok(),
+        json!({"ok": true})
+    );
+    let told = check(&["--", "rbx", "play", "-s", "--until", "Shop.ready()"]).value;
+    let shops = "--until:1: 2 modules are called Shop: ReplicatedStorage.Shop, ServerStorage.Shop; require the one you mean by its path";
+    assert_eq!(told["undefinedNames"], json!([shops]));
+    assert_eq!(told["missingFunctions"], Value::Null);
+}
+
+#[test]
 fn a_check_takes_what_git_has_as_changed_in_the_project() {
     let fx = empty_folder("check-git");
     let script = |name: &str| format!("game/src/ReplicatedStorage/{name}.luau");
@@ -394,7 +441,7 @@ fn test_scripts_run_without_studio_and_name_what_failed() {
             expect(Prices.of(2).X).toBe(5)
         end)
         it("needs a game", function()
-            Instance.new("Part")
+            game:GetService("PathfindingService"):CreatePath()
         end)
         it.skip("waits", error)
     end)
@@ -424,6 +471,58 @@ assert((CFrame.fromRotationBetweenVectors(from, to) * from):FuzzyEq(to, 0.001))
 assert(math.abs(Random.new(5):NextUnitVector().Magnitude - 1) < 0.001)
 assert(frame.lookVector == frame.LookVector and Vector2.new(5, 7) // 2 == Vector2.new(2, 3))
 return true, { near = Ray.new(Vector3.zero, Vector3.xAxis):Distance(Vector3.new(9, 3.5, 0)) }
+"#,
+            ),
+            (
+                "checks/World.client.luau",
+                r#"local HttpService = game:GetService("HttpService")
+local house = Instance.new("Model")
+local function part(class, at, size)
+    local made = Instance.new(class)
+    made.Anchored, made.Size, made.Position, made.Parent = true, size, at, house
+    return made
+end
+local wall = part("Part", Vector3.new(10, 0, 0), Vector3.new(2, 20, 20))
+local ramp = part("WedgePart", Vector3.new(0, 0, 30), Vector3.new(4, 4, 4))
+local heard = {}
+game:GetService("CollectionService"):GetInstanceAddedSignal("Lamp"):Connect(function(lamp)
+    table.insert(heard, lamp.Name)
+end)
+wall:AddTag("Lamp")
+house.Parent = workspace
+task.wait()
+assert(#heard == 1)
+local params = RaycastParams.new()
+params.FilterDescendantsInstances = { char() }
+local hit = workspace:Raycast(Vector3.zero, Vector3.xAxis * 50, params)
+assert(hit.Instance == wall and hit.Distance == 9 and hit.Normal == -Vector3.xAxis)
+assert(workspace:Spherecast(Vector3.zero, 1, Vector3.xAxis * 50, params).Distance == 8)
+local down = workspace:Raycast(Vector3.new(0, 10, 30), Vector3.yAxis * -50, params)
+assert(down.Instance == ramp and down.Position:FuzzyEq(Vector3.new(0, 0, 30), 0.001))
+assert(#workspace:GetPartsInPart(wall) == 0 and wall.Orientation["Y"] == 0)
+house:PivotTo(CFrame.new(0, 100, 0))
+assert(workspace:Raycast(Vector3.zero, Vector3.xAxis * 50, params) == nil)
+hum():TakeDamage(30)
+local frames = 0
+local counted = game:GetService("RunService").RenderStepped:Connect(function()
+    frames += 1
+end)
+task.wait(1)
+counted:Disconnect()
+assert(hum().Health == 70 and frames > 58 and game.Players.LocalPlayer == me)
+local remote, got = Instance.new("RemoteEvent"), nil
+remote.OnServerEvent:Connect(function(player, list)
+    got = { player, list }
+end)
+remote:FireServer({ 1, 2 })
+task.wait()
+assert(got[1] == me and #got[2] == 2)
+local list = HttpService:JSONDecode("[1,null,3]")
+assert(list[2] == nil and list[3] == 3 and HttpService:JSONEncode({ a = { true } }) == '{"a":[true]}')
+local label = Instance.new("TextLabel")
+label.Font = Enum.Font.GothamBold
+assert(label.FontFace.Weight == Enum.FontWeight.Bold)
+return string.rep("x", 20000)
 "#,
             ),
             ("checks/Missing.luau", "CFrame.fromNothing(1)\n"),
@@ -458,6 +557,12 @@ return true, { near = Ray.new(Vector3.zero, Vector3.xAxis):Distance(Vector3.new(
     let values = run(&["checks/Values.luau"]).ok();
     assert_eq!(values["returned"], "true, {near = 3.5}", "{values}");
     assert_eq!(values["printed"], json!(["0.4 -1.1 2.3"]));
+    let world = run(&["checks/World.client.luau"]).ok();
+    let text = world["returned"].as_str().unwrap_or_default();
+    let saved = text.split('"').nth(1).unwrap_or_default();
+    let saved = saved.replace("<root>", &fx.path(""));
+    let saved = std::fs::read_to_string(saved).unwrap_or_default();
+    assert_eq!(saved.trim().len(), 20_000, "{world}");
     let missing = run(&["checks/Missing.luau"]).value;
     let told = missing["failures"].to_string();
     assert!(

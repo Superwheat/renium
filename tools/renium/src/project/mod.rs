@@ -16,7 +16,10 @@ pub(crate) mod sourcemap;
 pub(crate) mod storage;
 pub(crate) mod stores_apart;
 pub(crate) mod structural;
+mod unit_data;
+mod unit_shapes;
 pub(crate) mod unit_tests;
+mod unit_world;
 pub(crate) mod version_control;
 #[cfg(test)]
 mod view_sim;

@@ -111,6 +111,48 @@ def touch_drag_and_gamepad(ctx: Context):
         _stop(ctx)
 
 
+PLAYS_WITH = """local input = game:GetService("UserInputService")
+local KINDS = { "Touch", "Keyboard", "Mouse", "Gamepad" }
+shared.PlaysWith = {}
+local function note()
+	local has = {}
+	for _, kind in KINDS do
+		if input[kind .. "Enabled"] then
+			table.insert(has, kind)
+		end
+	end
+	shared.PlaysWith[input.PreferredInput.Name .. ": " .. table.concat(has, " ")] = true
+end
+note()
+input:GetPropertyChangedSignal("PreferredInput"):Connect(note)
+for _, kind in KINDS do
+	input:GetPropertyChangedSignal(kind .. "Enabled"):Connect(note)
+end
+input.InputBegan:Connect(function(object)
+	shared.Key = shared.Key or object.KeyCode == Enum.KeyCode.E
+end)
+"""
+
+
+def a_device_has_only_its_own_input(ctx: Context):
+    """SESS-008: from its first line on a game sees touch alone on a phone and a tablet and a gamepad alone on a
+    console, also after a key, which arrives; the answer names the selection and the virtual cursor."""
+    ctx.open_studio()
+    ctx.write("src/ReplicatedFirst/PlaysWith.client.luau", PLAYS_WITH)
+    ctx.rbx("ps", "--yes", timeout=120)
+    devices = {"iPhone 16 Pro": "Touch: Touch", "iPad 10th Generation": "Touch: Touch", "Xbox One": "Gamepad: Gamepad"}
+    try:
+        for device, expected in devices.items():
+            ctx.rbx("play", "-r", "--device", device, timeout=300)
+            ctx.rbx("inp", "-p", "1", "wait", "4000", "key", "E", timeout=60)
+            seen = ctx.rbx("lc", "return { shared.Key, shared.PlaysWith }", "1", timeout=60).get("results")[0]
+            ctx.expect(seen == [True, {expected: True}], f"{device}: {seen}")
+        told = ctx.rbx("inp", "-p", "1", "key", "DPadDown", timeout=60).get("changed")
+        ctx.expect("virtual cursor off" in json.dumps(told), f"selection and cursor: {told}")
+    finally:
+        _stop(ctx)
+
+
 def where_memory_and_traffic_go(ctx: Context):
     """SESS-006: perf scene, assets and network answer for a play client, and network names a remote that fires."""
     ctx.open_studio()
@@ -159,4 +201,5 @@ SCENARIOS = [
     Scenario("SESS-005", "touch, drag and gamepad", "small", touch_drag_and_gamepad, exclusive=True),
     Scenario("SESS-006", "where memory and traffic go", "small", where_memory_and_traffic_go),
     Scenario("SESS-007", "queries of the guide", "small", queries_of_the_guide, needs_studio=False),
+    Scenario("SESS-008", "a device has only its own input", "small", a_device_has_only_its_own_input, exclusive=True),
 ]

@@ -32,7 +32,7 @@ use crate::studio::bridge::{
     OLDER_PLUGIN, RuntimeGateGuard, TestClock, for_request, is_response_timeout,
     request_edit_runtime,
 };
-use crate::studio::fps::{self, Lift};
+use crate::studio::fps;
 use crate::studio::input as input_inject;
 use crate::system::captures;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
@@ -52,7 +52,7 @@ pub(crate) mod network;
 mod own_lines;
 mod own_tools;
 pub(crate) mod play_edits;
-mod play_names;
+pub(crate) mod play_names;
 pub(crate) mod play_news;
 pub(crate) mod plugins;
 pub(crate) mod property_access;
@@ -100,7 +100,7 @@ pub(crate) use start_memory::{
     DEFAULT_UNTIL_SECONDS, START_CONDITION_FILE, one_line, start_condition,
 };
 use trial::Trial;
-pub(crate) use wait_parts::{condition_client, screen_condition};
+pub(crate) use wait_parts::{WAITS, condition_client, screen_condition};
 
 fn console_entry_level(entry: &Value) -> &str {
     entry
@@ -110,7 +110,7 @@ fn console_entry_level(entry: &Value) -> &str {
         .unwrap_or("output")
 }
 
-fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
+pub(crate) fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
     if args.code.is_none() {
         args.code = args.inline_code.take();
     }
@@ -434,7 +434,7 @@ fn cut_luau_text(text: &str) -> Option<(&str, &str)> {
 /// What a run's text prints as: the body, its middle left out past the limit
 /// for a line that says how much that is and where `saved` put all of it,
 /// then the closing lines.
-fn shown_luau_text(
+pub(crate) fn shown_luau_text(
     body: &str,
     trailer: &[String],
     saved: impl FnOnce(&str) -> Option<String>,
@@ -478,22 +478,26 @@ fn luau_cache() -> Option<PathBuf> {
 
 /// The files of cut results a project keeps; older ones are removed.
 const LUAU_OVERFLOW_FILES: usize = 8;
+const MODEL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Saves a cut result in the cache of the project the command runs in (the
 /// nearest folder up from the current one that holds a project) and names the
 /// file as the caller can open it; None outside a project. Each run gets a
 /// file of its own, so runs side by side do not point at each other's text.
 fn save_luau_overflow(text: &str) -> Option<String> {
+    save_long_text(&luau_cache()?, text)
+}
+
+pub(crate) fn save_long_text(cache: &Path, text: &str) -> Option<String> {
     let current = std::env::current_dir().ok()?;
-    let cache = luau_cache()?;
-    fs::create_dir_all(&cache).ok()?;
+    fs::create_dir_all(cache).ok()?;
     let file = cache.join(format!(
         "luau-output-{}-{}.txt",
         current_millis(),
         std::process::id()
     ));
     fs::write(&file, format!("{text}\n")).ok()?;
-    let mut kept = fs::read_dir(&cache)
+    let mut kept = fs::read_dir(cache)
         .ok()?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| {
@@ -508,6 +512,25 @@ fn save_luau_overflow(text: &str) -> Option<String> {
     }
     let shown = file.strip_prefix(&current).unwrap_or(&file);
     Some(shown.to_string_lossy().replace('\\', "/"))
+}
+
+/// Writes an instance of a running test as a model file.
+pub(crate) fn play_model(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
+    let output = parameters["output"].as_str().context("No file is named")?;
+    let target = match parameters["client"] == true {
+        true => BridgeTarget::Client,
+        false => BridgeTarget::Server,
+    };
+    let runtime = bridge.runtime_pin_for_selector(target, None)?.runtime_id;
+    let (text, _) =
+        crate::snapshot::export::fetch_text_chunks(MODEL_CHUNK_BYTES, |start, most| {
+            let asked = json!({ "path": parameters["path"], "chunkStart": start, "maxLen": most });
+            bridge.call_chunk_for_runtime("packModel", asked, target, &runtime)
+        })?;
+    let model = base64::decode(&text)?;
+    fs::write(output, &model).with_context(|| format!("Failed to write {output}"))?;
+    let held = rbx_binary::from_reader(model.as_slice())?;
+    Ok(json!({ "ok": true, "output": output, "instances": held.instance_count() - 1 }))
 }
 
 /// Prints a run's text. With `--out FILE` the body goes to the file and one
@@ -656,8 +679,7 @@ fn call_execute_luau(
 }
 
 /// Runs a chunk. `written` is its code when it is the caller's own and may
-/// time frames: the hold on an unfocused window is then lifted until the
-/// returned `Lift` goes.
+/// time frames: Studio is then measured until what is returned goes.
 fn send_luau(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -665,7 +687,7 @@ fn send_luau(
     mut request: Value,
     written: Option<&str>,
     limit: f64,
-) -> Result<(Value, Option<Lift>)> {
+) -> Result<(Value, Option<frames::Measured>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
     request["by"] = json!(crate::daemon::request_caller().unwrap_or_default().agent);
     let mut lift = None;
@@ -695,6 +717,9 @@ fn send_luau(
     frames::say_held(&mut result, player);
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);
+    }
+    if let Some(held) = lift.as_ref().and_then(|lift| lift.held.as_ref()) {
+        result["processors"] = json!(held.said());
     }
     Ok((result, lift))
 }
@@ -931,7 +956,7 @@ fn literal_sleep_seconds(code: &str) -> f64 {
 /// The text of a Luau file to run. A file saved with a UTF-8 byte order mark
 /// loses it, as code read from stdin does; Luau takes the mark for a syntax
 /// error.
-fn read_luau_file(path: &Path) -> Result<String> {
+pub(crate) fn read_luau_file(path: &Path) -> Result<String> {
     let code =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     Ok(code.trim_start_matches('\u{feff}').to_string())
@@ -1380,6 +1405,18 @@ pub(crate) struct PlayFixture {
 }
 
 impl PlayFixture {
+    /// Its Luau, each with its name.
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let chunks = [
+            ("setup", &self.setup),
+            ("ready", &self.ready),
+            ("verify", &self.verify),
+            ("teardown", &self.teardown),
+        ];
+        let chunks = chunks.into_iter();
+        chunks.filter_map(|(name, text)| Some((name, text.as_deref()?)))
+    }
+
     fn load(args: &StartStopPlayArgs) -> Result<Option<Self>> {
         let opt = &args.fixture;
         let fixture = if let Some(file) = &opt.fixture {
@@ -6668,9 +6705,11 @@ fn returning_body(source: &str, label: &str) -> Result<String> {
 /// the observation reaches the daemon through the runner's own serialization.
 /// An unmet one returns `false`, its value or error and whether the loaded
 /// game (only a client tells when it is) gave that same error for the whole
-/// slice; with `strict` the first error ends the slice.
+/// slice; with `strict` the first error ends the slice. After those comes what
+/// `look` returns at the end of the slice, for a condition that does not yield.
 fn wait_probe_code(
     body: &str,
+    look: Option<&str>,
     result_body: Option<&str>,
     slice: f64,
     interval: f64,
@@ -6685,6 +6724,15 @@ fn wait_probe_code(
         ),
         None => format!("\t\t\treturn true, {shown}"),
     };
+    let looked = look.map_or_else(String::new, |look| {
+        format!(
+            "\t\t\tlocal seen\n\
+             \t\t\tif instant then task.spawn(function() seen = table.pack(pcall(function()\n\
+             {look}\n\
+             \t\t\tend)) end) end\n\
+             \t\t\tif seen and seen[1] then return false, value, lastError ~= false, table.unpack(seen, 2, seen.n) end\n"
+        )
+    });
     format!(
         "local deadline = os.clock() + {slice}\n\
          local lastError\n\
@@ -6697,6 +6745,7 @@ fn wait_probe_code(
          \t\t\tend)\n\
          \t\t\treturned = true\n\
          \t\tend)\n\
+         \t\tlocal instant = returned\n\
          \t\twhile not returned and os.clock() < deadline + {WAIT_PROBE_OVERRUN_SECONDS} do task.wait() end\n\
          \t\tif ok and value then\n\
          {met}\n\
@@ -6706,7 +6755,10 @@ fn wait_probe_code(
          \t\tlocal failed = returned and not ok\n\
          \t\tif failed and {strict} then return false, value, true end\n\
          \t\tlastError = failed and isLoaded() and (lastError == nil or lastError == value) and value\n\
-         \t\tif os.clock() >= deadline then return false, value, lastError ~= false end\n\
+         \t\tif os.clock() >= deadline then\n\
+         {looked}\
+         \t\t\treturn false, value, lastError ~= false\n\
+         \t\tend\n\
          \t\ttask.wait(math.min({interval}, deadline - os.clock()))\n\
          \tend",
     )
@@ -6926,6 +6978,10 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     let mut watch = pushed::Watch::default();
     let lane = play.map(|runtime| format!("{runtime}/wait"));
     let mut near_module = None;
+    let parts = (!on_screen).then(|| wait_parts::ConditionParts::read(&body));
+    let parts = parts.flatten();
+    let look = parts.as_ref().map(wait_parts::ConditionParts::probe);
+    let mut went = wait_parts::Went::after(args.waited);
     let read_result = |body: &str| {
         let code = format!("return pcall(function()\n{body}\nend)");
         run_luau_task(bridge, target, player, &code, DEFAULT_LUAU_TIMEOUT_SECONDS)
@@ -6969,7 +7025,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 (outcome, seen)
             })
         } else {
-            let code = wait_probe_code(&body, in_probe, slice, interval, args.strict);
+            let look = look.as_deref();
+            let code = wait_probe_code(&body, look, in_probe, slice, interval, args.strict);
             let limit = wait_probe_run_limit(slice, timeout - elapsed(), in_probe.is_some());
             run_luau_task(bridge, target, player, &code, limit)
                 .map(|outcome| (outcome, Value::Null))
@@ -7025,6 +7082,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let failing = outcome.results.get(2) == Some(&Value::Bool(true));
         let timed_out = waited >= timeout;
         let mut lasting = None;
+        let screen = on_screen.then_some(detail);
+        went.look(parts.as_ref(), &outcome.results, screen, waited, timed_out);
         let missing = seen["missing"]["parent"]
             .as_str()
             .zip(seen["missing"]["name"].as_str());
@@ -7069,7 +7128,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let look = if on_screen {
             wait_parts::Stopped::default()
         } else {
-            look_at_condition(bridge, target, player, &body)
+            look_at_condition(bridge, target, player, parts.as_ref())
         };
         let mut reasons = lasting.unwrap_or_else(|| explain().0);
         if let Some((parent, name)) = &look.missing
@@ -7082,6 +7141,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             .said()
             .into_iter()
             .chain(look.said.filter(|_| !failing))
+            .chain(went.told(waited).filter(|_| !failing))
             .chain(reasons)
             .collect::<Vec<_>>();
         let screen = (target == BridgeTarget::Client)
@@ -7256,11 +7316,9 @@ fn look_at_condition(
     bridge: &BridgeServer,
     target: BridgeTarget,
     player: Option<&str>,
-    body: &str,
+    parts: Option<&wait_parts::ConditionParts>,
 ) -> wait_parts::Stopped {
-    on_luau_parser_stack(|| wait_parts::ConditionParts::of(body))
-        .ok()
-        .flatten()
+    parts
         .and_then(|parts| {
             let limit = WAIT_LOOK_LIMIT.as_secs_f64();
             let looked = run_luau_task(bridge, target, player, &parts.probe(), limit).ok()?;
@@ -7897,8 +7955,11 @@ pub(super) struct View {
     target: BridgeTarget,
     player: Option<String>,
     said: Value,
-    /// How many seconds the game's clock is ahead of this computer's.
-    ahead: f64,
+    /// How many seconds the game's clock is ahead of this computer's, where a
+    /// game runs.
+    ahead: Option<f64>,
+    /// The graphics level it is drawn at, 0 where Studio chooses.
+    level: Option<u8>,
     /// No device was simulated before it was drawn in a size of its own.
     undressed: bool,
 }
@@ -8031,8 +8092,9 @@ impl View {
             );
         }
         let device = said["device"].take();
-        let ahead = said["ahead"].as_f64().unwrap_or_default();
-        for key in ["ok", "token", "held", "at", "clear", "ahead"] {
+        let ahead = said["ahead"].as_f64();
+        let level = said["level"].as_u64().map(|level| level as u8);
+        for key in ["ok", "token", "held", "at", "clear", "ahead", "level"] {
             said[key].take();
         }
         if let Some(from) = said["from"].as_array_mut() {
@@ -8048,6 +8110,7 @@ impl View {
             player: player.map(str::to_string),
             said: compact_json(said),
             ahead,
+            level,
             undressed: device["action"] == "stop",
         };
         if device.is_object()
@@ -8968,9 +9031,7 @@ fn request_play_runtimes_to_stop(
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         .filter_map(|client| client["runtimeId"].as_str().map(str::to_string))
         .collect::<Vec<_>>();
-    if !players.is_empty() {
-        crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
-    }
+    input::end_gamepads(bridge, edit_runtime_id, &players);
     let inventory = bridge.clients_of(edit_runtime_id);
     // The runtimes are told at the same time, with a short wait: a runtime
     // that is already tearing down never answers, and the Edit window's own
@@ -10856,7 +10917,7 @@ mod wait_condition_tests {
         ))
         .exec()
         .unwrap();
-        let code = wait_probe_code(body, None, 10., 1., strict);
+        let code = wait_probe_code(body, None, None, 10., 1., strict);
         let (met, value, lasted) = lua.load(code).eval().unwrap();
         (met, value, lasted, lua.globals().get("now").unwrap())
     }
@@ -10894,6 +10955,55 @@ mod wait_condition_tests {
                 14.
             )
         );
+    }
+
+    #[test]
+    fn a_slice_ends_with_a_look_at_what_the_condition_compares() {
+        let lua = mlua::Lua::new();
+        lua.load(
+            "now = 0 state = 'Idle'
+            task = {
+                wait = function(seconds) now += seconds or 0.5 end,
+                spawn = function(run)
+                    local thread = coroutine.create(run)
+                    coroutine.resume(thread)
+                    return thread
+                end,
+                cancel = coroutine.close,
+            }
+            os = { clock = function() return now end }
+            game = { GetService = function() return { IsServer = function() return true end } end }",
+        )
+        .exec()
+        .unwrap();
+        for (body, value) in [
+            ("return state == 'InRound'", Some("`state` is Idle")),
+            ("coroutine.yield() return state == 'InRound'", None),
+        ] {
+            let parts = wait_parts::ConditionParts::read(body).unwrap();
+            let look = parts.probe();
+            let code = wait_probe_code(body, Some(&look), None, 1., 0.5, false);
+            let results: mlua::Table = lua
+                .load(format!("return table.pack((function() {code} end)())"))
+                .eval()
+                .unwrap();
+            let count: usize = results.get("n").unwrap();
+            let seen = (4..=count)
+                .map(|at| match results.get::<mlua::Value>(at).unwrap() {
+                    mlua::Value::Table(sides) => {
+                        json!(
+                            sides
+                                .sequence_values()
+                                .collect::<mlua::Result<Vec<String>>>()
+                                .unwrap()
+                        )
+                    }
+                    value => serde_json::to_value(value).unwrap(),
+                })
+                .collect::<Vec<_>>();
+            let stopped = parts.stopped_at(&seen).unwrap_or_default();
+            assert_eq!(stopped.values.as_deref(), value, "{body}");
+        }
     }
 
     /// A Play session whose client and server answer as `play(client, request)`,
@@ -11847,13 +11957,14 @@ mod wait_condition_tests {
 
     #[test]
     fn probe_code_returns_the_observation_only_after_the_condition_holds() {
-        let plain = wait_probe_code("return (ready\n)", None, 100.0, 0.25, false);
+        let plain = wait_probe_code("return (ready\n)", None, None, 100.0, 0.25, false);
         validate_luau_syntax(&plain).unwrap();
         assert!(plain.contains("return true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value))"));
         assert_eq!(plain.matches("pcall(function()").count(), 1);
 
         let typed = wait_probe_code(
             "return (ready\n)",
+            None,
             Some("return (shared.RoundHandler:Snapshot()\n)"),
             100.0,
             0.25,

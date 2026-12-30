@@ -248,6 +248,12 @@ pub(crate) fn works_in(name: &str, cwd: &Path) -> Option<PathBuf> {
     copy.in_copy(&crate::system::files::canonical_path(cwd).ok()?)
 }
 
+/// The folder where the command of a turn runs in its copy.
+pub(crate) fn runs_in(args: &TurnArgs, cwd: &Path) -> Option<PathBuf> {
+    let copy = Copy::known(args.name.as_deref()?, cwd).filter(|_| args.copy)?;
+    copy.in_copy(&crate::system::files::canonical_path(cwd).ok()?)
+}
+
 /// The folder of the copy that a Play in the project's Studio tries.
 pub(crate) fn tried_copy() -> Option<Copy> {
     copies::here().filter(|copy| copy.works == Some(Works::InProject))
@@ -456,7 +462,7 @@ fn push_project(project: &Path, files: &[OsString]) -> Result<()> {
 
 /// Runs a command whose `rbx` commands belong to the turn, in `folder` where
 /// it has one.
-fn run(name: &str, folder: Option<&Path>, command: &[OsString]) -> Result<()> {
+pub(crate) fn run(name: &str, folder: Option<&Path>, command: &[OsString]) -> Result<()> {
     let (program, arguments) = command.split_first().context("Name a command after --")?;
     let named = program.to_str().filter(|name| !name.contains(['/', '\\']));
     let path = match named {
@@ -479,7 +485,19 @@ fn run(name: &str, folder: Option<&Path>, command: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a turn with a command says how long that needs.
+pub(crate) fn check(args: &TurnArgs) -> Result<()> {
+    ensure!(
+        args.command.is_empty() || args.minutes.is_some(),
+        "Say how many minutes the command needs: rbx turn {} MINUTES WHY {}-- COMMAND",
+        args.name.as_deref().unwrap_or("NAME"),
+        if args.copy { "--copy " } else { "" }
+    );
+    Ok(())
+}
+
 pub(crate) fn command(args: TurnArgs, project: Option<&Path>) -> Result<()> {
+    check(&args)?;
     let name = args.name.unwrap_or_else(context::turn);
     let cwd = std::env::current_dir()?;
     let start = project.map_or(cwd, Path::to_path_buf);
@@ -529,18 +547,10 @@ pub(crate) fn command(args: TurnArgs, project: Option<&Path>) -> Result<()> {
     let in_copy = args.copy || here.is_some_and(|copy| copy.name == name);
     let runs = !args.command.is_empty();
     if args.copy && args.minutes.is_none() {
-        ensure!(
-            !runs,
-            "Say how many minutes the command needs: rbx turn {name} MINUTES WHY --copy -- COMMAND"
-        );
         let copy = Copy::named(&name, &start)?;
         let (update, _) = copy.update()?;
         return print_json_output(&told_of(&copy, &update), false);
     }
-    ensure!(
-        !runs || args.minutes.is_some(),
-        "Say how many minutes the command needs: rbx turn {name} MINUTES WHY -- COMMAND"
-    );
     let asks = json!({
         "name": name,
         "minutes": args.minutes,

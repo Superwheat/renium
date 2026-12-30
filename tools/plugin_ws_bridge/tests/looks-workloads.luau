@@ -527,10 +527,14 @@ function motion.watch(target)
 		watched = false
 	end
 end
-local watchedViews, raised = 0, nil
+local watchedViews, raised, ownLevel = 0, nil, 0
 view = View.create({
+	level = function()
+		return raised or ownLevel
+	end,
+	bestLevel = 21,
 	enlarge = function(undo, _, level)
-		raised = level or "all"
+		raised = level
 		table.insert(undo, function()
 			raised = nil
 		end)
@@ -1067,15 +1071,18 @@ for _, case in {
 	{ { path = "Workspace.Ridge" }, true, "without the haze or fog of the place, which hides what is %d+ studs away" },
 	{ { path = "Workspace.Ridge", aspect = 1 }, true, "without the haze" },
 	{ { path = "Workspace.Good" }, nil, "^$" },
-	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "^$", "all" },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "^$", 21 },
+	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 } }, nil, "^drawn at graphics level 21, not at the 8 that is set, .*; %-%-level 8 keeps it$", 21, 8 },
 	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, level = 3 }, nil, "^$", 3 },
 	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, watch = true }, nil, "^a low render quality does not draw what is 1004 studs away; `rbx gfx max` does$" },
 	{ { path = "Workspace.Ridge", position = { 0, 90, 8000 }, clear = true }, true, "without the haze" },
 } do
+	ownLevel = case[5] or 0
 	local seen = view.cameraCapture(setmetatable(case[1], { __index = { action = "prepare" } }), nil, "lease")
 	assert(seen.ok and seen.clear == case[2] and string.find(seen.note or "", case[3]), seen.error or `{seen.clear} {seen.note}`)
 	assert(haze.Density == (if case[2] then 0 else 0.4), "The air is as the picture needs it")
-	assert(raised == (if case[2] then "all" else case[4]), `Drawn at {raised}`)
+	assert(raised == (if case[2] then 21 else case[4]), `Drawn at {raised}`)
+	assert(seen.level == (if case[1].watch then 0 else nil), "Only a film tells its level")
 	view.release()
 	assert(haze.Density == 0.4, "and is put back")
 end

@@ -101,17 +101,46 @@ struct Project {
     scripts: Scripts,
 }
 
+/// A script of the project that `--with` replaces, adds or takes out.
+pub(crate) struct Changed {
+    /// As the project names it, also a new one.
+    pub(crate) file: String,
+    pub(crate) from: Option<PathBuf>,
+    /// The project's text, None for a new script.
+    pub(crate) before: Option<String>,
+    /// None where the script is taken out.
+    pub(crate) now: Option<String>,
+    /// The names that lead to each of its places, and its class.
+    pub(crate) places: Vec<(Vec<String>, String)>,
+}
+
+/// The scripts of a project that `with` changes, as a start with these `--with`
+/// runs them, and what an answer says of them.
+pub(crate) fn changed_by(
+    with: &[String],
+    loaded: &LoadedProject,
+    cwd: &Path,
+) -> Result<(Vec<Changed>, String)> {
+    let project = Project::of(&loaded.root, Some(loaded.clone()))?;
+    let (scripts, said) = project.changed(with, cwd)?;
+    Ok((scripts, said.join("; ")))
+}
+
 /// What `--with` says of a project file: the file tried in its place, or none
 /// where the test goes without the script.
 type Tried = BTreeMap<String, Option<PathBuf>>;
 
 impl Project {
     fn at(root: &Path) -> Result<Self> {
-        let loaded = config::try_load_project(None, Some(root))?;
+        Self::of(root, config::try_load_project(None, Some(root))?)
+    }
+
+    fn of(root: &Path, loaded: Option<LoadedProject>) -> Result<Self> {
         let map = build_project_sourcemap_with_loaded(root, loaded.as_ref())?;
+        let source = loaded.as_ref().map(|loaded| &*loaded.project.source_root);
         Ok(Self {
             root: root.to_path_buf(),
-            source: config::source_root(root),
+            source: root.join(source.unwrap_or(Path::new("src"))),
             loaded,
             scripts: Scripts::of(&map),
         })
@@ -128,6 +157,13 @@ impl Project {
             return Some(known.clone());
         }
         both.into_iter().find(|file| self.new_place(file).is_some())
+    }
+
+    /// `file` as the project names it by where it lies in `folder`, which is
+    /// laid out like the project or like a folder of it.
+    fn laid_out(&self, file: &Path, folder: &Path) -> Option<String> {
+        let mut around = folder.ancestors();
+        around.find_map(|around| self.file_of(&relative(around, file)))
     }
 
     /// Where a script would stand whose file the project does not have.
@@ -194,10 +230,15 @@ impl Project {
                 "--with {asked}: a test takes scripts alone, .luau or .lua"
             );
         }
-        let named = script_by_name(&self.root, &self.source, script, "sr");
-        let named = named.map_err(anyhow::Error::msg)?;
-        let project_file = match named {
-            Some(path) => relative(&self.root, &path),
+        let laid_out = file.as_deref().filter(|_| !asked.contains('='));
+        let laid_out = laid_out.and_then(|file| self.laid_out(file, file.parent()?));
+        let by_name = || {
+            let named = script_by_name(&self.root, &self.source, script, "sr");
+            let named = named.map_err(anyhow::Error::msg)?;
+            anyhow::Ok(named.map(|path| relative(&self.root, &path)))
+        };
+        let project_file = match laid_out.map_or_else(by_name, |file| Ok(Some(file)))? {
+            Some(file) => file,
             None => (self.file_of(&script.replace('\\', "/")))
                 .filter(|_| file.is_some())
                 .with_context(|| format!(
@@ -220,8 +261,8 @@ impl Project {
         let is_project = names.any(|name| folder.join(name).is_file());
         let mut there = HashSet::new();
         for file in files {
-            let below = relative(&folder, &file);
-            let Some(project_file) = self.file_of(&below) else {
+            let Some(project_file) = self.laid_out(&file, &folder) else {
+                let below = relative(&folder, &file);
                 // A copy of the project has scripts that are no part of the place.
                 ensure!(
                     is_project,
@@ -252,16 +293,64 @@ impl Project {
         script_text(&self.root.join(file))
     }
 
-    /// The swaps of one project file at each of its places.
-    fn swaps(&self, file: &str, change: &Change) -> Vec<Swap> {
-        let known = self.scripts.files.get(&file.to_lowercase());
-        let placed = match known {
+    /// Where a script file stands in the place, or a new one would.
+    fn places(&self, file: &str) -> Vec<Placed> {
+        match self.scripts.files.get(&file.to_lowercase()) {
             Some((_, placed)) => placed.clone(),
             None => self.new_place(file).into_iter().collect(),
-        };
+        }
+    }
+
+    /// The scripts that differ from the project's with each of `with` laid over
+    /// it, and what an answer says of them.
+    fn changed(&self, with: &[String], cwd: &Path) -> Result<(Vec<Changed>, Vec<String>)> {
+        let mut tried = Tried::new();
+        for asked in with {
+            self.take(asked, cwd, &mut tried)?;
+        }
+        let (mut scripts, mut same) = (Vec::new(), 0);
+        let (mut changed, mut added, mut gone) = (vec![], vec![], vec![]);
+        for (file, from) in tried {
+            let known = self.scripts.files.contains_key(&file.to_lowercase());
+            let before = known.then(|| self.text(&file)).transpose()?;
+            let now = from.as_deref().map(script_text).transpose()?;
+            if now.is_some() && now == before {
+                same += 1;
+                continue;
+            }
+            match (&before, &now) {
+                (_, None) => gone.push(file.clone()),
+                (Some(_), _) => changed.push(file.clone()),
+                (None, _) => added.push(file.clone()),
+            }
+            let places = self.places(&file);
+            scripts.push(Changed {
+                places: places.into_iter().map(|it| (it.path, it.class)).collect(),
+                file,
+                from,
+                before,
+                now,
+            });
+        }
+        let mut said = [("", changed), ("new: ", added), ("taken out: ", gone)]
+            .into_iter()
+            .filter(|(_, files)| !files.is_empty())
+            .map(|(kind, files)| format!("{kind}{}", named(&files)))
+            .collect::<Vec<_>>();
+        if said.is_empty() && !with.is_empty() {
+            said.push("no script that differs from the project's".to_string());
+        } else if same > 0 {
+            said.push(format!("{same} more are the same as the project's"));
+        }
+        Ok((scripts, said))
+    }
+
+    /// The swaps of one project file at each of its places.
+    fn swaps(&self, file: &str, change: &Change) -> Vec<Swap> {
+        let known = self.scripts.files.contains_key(&file.to_lowercase());
         let run_context = self.kind(file).and_then(|(_, _, context)| context);
-        let run_context = run_context.filter(|_| known.is_none());
-        let swaps = placed.into_iter().map(|placed| Swap {
+        let run_context = run_context.filter(|_| !known);
+        let swaps = self.places(file).into_iter().map(|placed| Swap {
             path: placed.path,
             class: placed.class,
             run_context: run_context.map(str::to_string),
@@ -365,49 +454,23 @@ impl Trial {
             "--with and --random start the scripts of a project, and this folder has none",
         )?;
         let project = Project::at(root)?;
-        let mut tried = Tried::new();
-        for asked in with {
-            project.take(asked, cwd, &mut tried)?;
-        }
+        let (tried, mut said) = project.changed(with, cwd)?;
         let mut trial = Self::default();
         let asked = with.iter().map(|asked| format!("--with {asked}"));
         let asked = asked.chain(seed.map(|seed| format!("--random {seed}")));
         trial.asked = asked.collect::<Vec<_>>().join(" ");
         let mut changes = BTreeMap::new();
-        let (mut changed, mut added, mut gone, mut same) = (vec![], vec![], vec![], 0);
-        for (file, from) in tried {
-            let known = project.scripts.files.contains_key(&file.to_lowercase());
-            let mut change = Change {
-                project: known.then(|| project.text(&file)).transpose()?,
+        for script in tried {
+            if let (Some(from), Some(text)) = (script.from, &script.now) {
+                validate_luau_syntax(text).with_context(|| from.display().to_string())?;
+                trial.files.insert(script.file.clone(), from);
+            }
+            let change = Change {
+                project: script.before,
+                tried: script.now,
                 ..Change::default()
             };
-            if let Some(from) = from {
-                let text = script_text(&from)?;
-                validate_luau_syntax(&text).with_context(|| from.display().to_string())?;
-                if change.project.as_ref() == Some(&text) {
-                    same += 1;
-                    continue;
-                }
-                match known {
-                    true => changed.push(file.clone()),
-                    false => added.push(file.clone()),
-                }
-                trial.files.insert(file.clone(), from);
-                change.tried = Some(text);
-            } else {
-                gone.push(file.clone());
-            }
-            changes.insert(file, change);
-        }
-        let mut said = [("", changed), ("new: ", added), ("taken out: ", gone)]
-            .into_iter()
-            .filter(|(_, files)| !files.is_empty())
-            .map(|(kind, files)| format!("{kind}{}", named(&files)))
-            .collect::<Vec<_>>();
-        if said.is_empty() && !with.is_empty() {
-            said.push("no script that differs from the project's".to_string());
-        } else if same > 0 {
-            said.push(format!("{same} more are the same as the project's"));
+            changes.insert(script.file, change);
         }
         if let Some(seed) = seed {
             said.push(trial.fix_random(seed, &project, &mut changes)?);

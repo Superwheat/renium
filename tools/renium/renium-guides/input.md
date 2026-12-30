@@ -12,7 +12,7 @@ rbx inp -p 1 click-if-visible Popup::Close click Main.Play wait-for Main.Lobby 5
 ```
 
 - Write no `wait` before a click, a reading or a picture. A click waits up to 2 s for its target and scrolls it into view, and after the last action the call waits up to 1.5 s for a still screen (`--no-settle` does not).
-- `changed` tells the effect: windows that opened and closed, also one that a later press of the same command put back, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.3 s. What it did to the world is not in it: read that with `--result` or on the server.
+- `changed` tells the effect: windows that opened and closed, also one that a later press of the same command put back, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection and virtual cursor. `nothing on screen or on the player` means the input did nothing there within 0.3 s. Sounds stand loudest first; those too far away to be heard are left out. What vanished near the player is one line, `gone from the world`. What else the input did to the world is not in it: read that with `--result` or on the server.
 - The first action that fails ends the list, and `--read`, `--result` and `--shot` do not run then. `--failure-shot` takes a picture of that moment.
 - `--read PATH...`, `--result LUAU` (on the same client) and `--shot` are options. They run once, after the last action.
 - A click that a button took needs no word. `hits` names what was under the pointer of any other. A button that replaces itself or opens a prompt reports no click: it is counted in `unconfirmedClicks`, and a list of clicks and waits alone fails there.
@@ -108,15 +108,22 @@ rbx inp -p 1 pinch 450,200 80 240 400
 - `touch N T` puts finger N down, `touch-move N T [MS]` slides it (`+60,0` counts from where it is, 300 ms unless you say otherwise), `touch-up N` lifts it. A finger stays down across calls.
 - A `touch-move` goes on while the next actions run. `touch-up` and the next move of the same finger wait for it.
 - `pinch T FROM TO [MS]` moves two fingers from FROM to TO pixels apart.
+- A game on a phone or tablet has touch and neither keyboard nor mouse from its first line on, as on a real one. A `key` you send still arrives and switches nothing on, but Roblox's own controls walk by finger there, so walk with `touch` or `go`.
 
 ## Gamepad
 
 ```powershell
-rbx inp -p 1 key DPadDown wait 200 key DPadDown   # changed: selected Shop.Sword -> Shop.Shield -> Shop.Close
+rbx play -s --device "Xbox One"                    # a gamepad and nothing else from the game's first line on
+rbx inp -p 1 key DPadDown wait 200 key DPadDown   # changed: selected in Shop: Sword -> Shield -> Close; virtual cursor off
 rbx inp -p 1 stick L 0,1 wait 500 stick L 0,0 trigger R2 0.7 trigger R2 0
 ```
 
 Buttons are keys: `ButtonA`, `B`, `X`, `Y`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Start`, `Select` (each with `Button` before it), `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`. `stick L|R X,Y` goes from -1 to 1 with +Y up, `trigger L2|R2` from 0 to 1. Both stay until you set them again.
+
+- On a console no button has to be pressed first to get the game's controller interface. A key or a click you send there arrives, and the game still has only its gamepad.
+- With a gamepad in use every answer has under `changed` what is selected, with the whole way there, and whether the virtual cursor (`GamepadCursorEnabled`) is on: `virtual cursor off -> on at 960,215 over Vote.Map1`. You need no trace of your own for it.
+- While the virtual cursor is on, the left stick moves it, not the character. Roblox and the game switch it on and off, also after a key or a click you send.
+- `--device` with a phone or a PC has no gamepad until the first button.
 
 ## Roblox prompts, purchases and chat
 

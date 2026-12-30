@@ -34,7 +34,7 @@ They work in `l`, `lc`, `wait` and all chunks of `play` and `test`, without `req
 
 - `me` is the client's own player, on the server the first one or the one `-p` names. `p1`, `p2` and so on are the players by the number `-p` takes.
 - `char(p)`, `root(p)`, `hum(p)` give the character, its root part and Humanoid, of `me` without an argument. The first use waits for a respawn.
-- The name of a ModuleScript is what `require` returns for it: `DataService.get(me).Coins`. Services go by name too, and on a client `PlayerGui` and `LocalPlayer`.
+- The name of a ModuleScript is what `require` returns for it: `DataService.get(me).Coins`. Services go by name too, and on a client `PlayerGui` and `LocalPlayer`. A name that two modules have ends the chunk: `require` the one you mean by its path. `rbx ck -- l '...'` tells such mistakes without Studio.
 
 In Edit there are only the modules, the services, `change`, `till`, `saved`, `server` and `skip`.
 

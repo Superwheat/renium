@@ -34,7 +34,7 @@ const PROGRAM: &str = if cfg!(windows) {
 };
 
 /// The engine's program, in small letters.
-const ENGINE: &str = if cfg!(target_os = "macos") {
+pub(crate) const ENGINE: &str = if cfg!(target_os = "macos") {
     "reniumengine"
 } else {
     "renium-engine.exe"

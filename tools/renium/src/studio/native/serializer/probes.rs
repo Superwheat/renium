@@ -54,6 +54,7 @@ pub(crate) enum NativeOperation {
     MeshWait,
     SettingsWait,
     TestCopy,
+    PlayerInput,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -87,8 +88,18 @@ pub(super) const LOADS_COPY: &str = "DataModelLoader::loadPlaySoloServer";
 #[cfg(any(not(target_os = "linux"), test))]
 pub(super) const CHUNKS: [&str; 4] = ["INST", "PROP", "PRNT", "END"];
 
+/// What a player may play with: what Renium calls it, what it calls the field
+/// that keeps it, and the property that tells a game of it.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const PLAYS_WITH: [(&str, &str, &str); 2] = [
+    ("keyboard", "has-keyboard", "KeyboardEnabled"),
+    ("mouse", "has-mouse", "MouseEnabled"),
+];
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const PLATFORM: &str = "GetPlatform";
+
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 35] = [
+    pub(crate) const ALL: [Self; 36] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -124,6 +135,7 @@ impl NativeOperation {
         Self::MeshWait,
         Self::SettingsWait,
         Self::TestCopy,
+        Self::PlayerInput,
     ];
 
     fn fallback(self) -> &'static str {
@@ -187,6 +199,9 @@ impl NativeOperation {
             }
             Self::TestCopy => {
                 "a test with `--with` or `--random` has a server of its own, in two more windows"
+            }
+            Self::PlayerInput => {
+                "the game of a simulated phone or console sees a keyboard and a mouse after some seconds"
             }
         }
     }

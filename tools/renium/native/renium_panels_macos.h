@@ -141,8 +141,12 @@ static Program program(std::size_t room)
 
 static std::filesystem::path placesFile(const Program& studio)
 {
+    const std::string name = "panels-" + studio.id + ".txt";
+    // The folder that Renium shares with a Studio without a window.
+    if (const char* shared = getenv("RENIUM_NATIVE_DIR"))
+        return std::filesystem::path(shared) / name;
     const char* home = getenv("HOME");
-    return std::filesystem::path(home ? home : "") / "Library/Application Support/Renium" / ("panels-" + studio.id + ".txt");
+    return std::filesystem::path(home ? home : "") / "Library/Application Support/Renium" / name;
 }
 
 // A call in Studio's program, or a jump in place of a last one.
@@ -248,6 +252,14 @@ static bool install()
     return installed = redirect(parts, read(program(0)));
 }
 
+static bool hasInput()
+{
+    return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) < 1;
+}
+
+// Somebody types or points into this window.
+static bool isInHands() { return ReniumStudioIsActive() && hasInput(); }
+
 struct Look
 {
     CGPoint pointer{};
@@ -277,7 +289,7 @@ static bool liesOverUs(CGPoint point)
 static bool isUsed(Look& last)
 {
     constexpr int kStays = 3;
-    bool uses = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) < 1;
+    bool uses = hasInput();
     CGPoint pointer = last.pointer;
     if (CGEventRef now = CGEventCreate(nullptr))
     {
