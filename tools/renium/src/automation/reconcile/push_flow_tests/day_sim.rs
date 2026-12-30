@@ -6532,6 +6532,53 @@ fn a_pull_does_not_bring_back_a_removed_script_that_studio_moved() -> Result<()>
     Ok(())
 }
 
+/// A store is away, so its scripts stand as files without a folder, when the
+/// place opens again as it was before Studio took what the files have since.
+#[test]
+fn a_script_keeps_one_file_when_its_store_and_an_older_save_come_back() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("one", "One", "ModuleScript", "root"),
+            ("value", "Value", "StringValue", "one"),
+            ("six", "Six", "ModuleScript", "root"),
+        ],
+    )?;
+    day.run("ps")?;
+    day.save()?;
+    let folder = day.root.join("src/ReplicatedStorage");
+    let edited = "return 'one'\n-- edited\n";
+    fs::write(folder.join("One/init.luau"), edited)?;
+    day.run_next("ps")?;
+    let mut studio = day.studio.borrow_mut();
+    let mut low = studio.nodes["value"].clone();
+    low.parent = Some("six".into());
+    studio.nodes.insert("low".into(), low);
+    drop(studio);
+    day.run_next("lon")?;
+    fs::remove_file(day.root.join("instances/ReplicatedStorage.renium"))?;
+    for name in ["One", "Six"] {
+        let plain = folder.join(format!("{name}.luau"));
+        fs::rename(folder.join(name).join("init.luau"), plain)?;
+        fs::remove_dir(folder.join(name))?;
+    }
+    day.reopen()?;
+    let answer = day.run_next("pl")?;
+    let kept = r#""keptFiles":["src/ReplicatedStorage/One/init.luau"]"#;
+    assert!(answer.contains(kept), "{answer}");
+    let files = day.scripts()?;
+    let expected =
+        ["One/init.luau", "Six.luau"].map(|file| Path::new("src/ReplicatedStorage").join(file));
+    assert_eq!(files, expected, "{answer}");
+    assert_eq!(day.run("lon")?, "");
+    assert_eq!(
+        day.studio.borrow().nodes["one"].source.as_deref(),
+        Some(edited)
+    );
+    Ok(())
+}
+
 /// A push leaves a value of Studio alone, a sync takes it into the files, and
 /// Git puts the files back to before.
 #[test]
@@ -6673,14 +6720,14 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
     run_seeds_and(
         6,
         &[
-            9, 11, 202, 455, 588, 813, 1017, 5000084, 5000089, 5000485, 6000107, 6000285, 6000464,
-            6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
-            6001976, 1054000134, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130,
-            1002000999, 1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538,
-            1003002719, 1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094,
-            6000321, 6000384, 6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587,
-            7300117, 7300303, 7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529,
-            1006014453, 8311181, 8311968, 8312343,
+            1610000117, 9, 11, 202, 455, 588, 813, 1017, 5000084, 5000089, 5000485, 6000107,
+            6000285, 6000464, 6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033,
+            6001276, 6001414, 6001976, 1054000134, 997100011, 998000001, 999000325, 999000677,
+            999000819, 1000001130, 1002000999, 1002001047, 1003001062, 1003001801, 1003002068,
+            1003002188, 1003002538, 1003002719, 1003002802, 1006000935, 1006003489, 1006005375,
+            1006006869, 6000094, 6000321, 6000384, 6000408, 6000581, 6000912, 7100113, 7200064,
+            7200509, 7200587, 7300117, 7300303, 7500062, 7900198, 8000053, 8000261, 8000347,
+            8100589, 8200529, 1006014453, 8311181, 8311968, 8312343,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );
@@ -6713,10 +6760,10 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 20] = [
-        1610000621, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
-        1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
-        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 21] = [
+        1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338,
+        1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634,
+        8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
