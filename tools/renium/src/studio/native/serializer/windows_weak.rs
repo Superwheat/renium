@@ -54,17 +54,13 @@ pub(crate) fn weaken(pid: u32, ask: Weaken) -> Result<[u64; 2]> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn native_weak_player_regression_passes() {
         assert!(
-            crate::system::tools::hidden_command(
-                Path::new(env!("OUT_DIR")).join("renium-weak-test.exe")
-            )
-            .status()
-            .expect("run Windows weak player regression")
-            .success()
+            crate::tests::support::native_test("renium-weak-test")
+                .status()
+                .expect("run Windows weak player regression")
+                .success()
         );
     }
 }

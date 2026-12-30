@@ -268,12 +268,9 @@ fn replaced(bytes: &mut [u8], from: &[u8], to: &[u8]) {
 
 /// The layout of the strings the helper is compiled with.
 fn helper_layout() -> Result<u32> {
-    let helper = crate::system::tools::hidden_command(concat!(
-        env!("OUT_DIR"),
-        "/renium-functions-test.exe"
-    ))
-    .arg("--contract")
-    .output()?;
+    let helper = crate::tests::support::native_test("renium-functions-test")
+        .arg("--contract")
+        .output()?;
     Ok(String::from_utf8(helper.stdout)?.trim().parse()?)
 }
 

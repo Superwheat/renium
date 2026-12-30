@@ -5,10 +5,10 @@ const OBSERVATION_HEADER_SIZE: usize = 320;
 #[test]
 fn attribute_observation_and_its_connections_keep_their_owners() {
     for test in [
-        "renium-attribute-observation-test.exe",
-        "renium-signal-append-test.exe",
+        "renium-attribute-observation-test",
+        "renium-signal-append-test",
     ] {
-        let status = crate::system::tools::hidden_command(Path::new(env!("OUT_DIR")).join(test))
+        let status = crate::tests::support::native_test(test)
             .status()
             .expect("run the native ownership tests");
         assert!(status.success(), "{test} failed: {status}");

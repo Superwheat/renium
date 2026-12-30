@@ -361,12 +361,10 @@ mod tests {
     #[test]
     fn native_fps_helper_regression_passes() {
         assert!(
-            crate::system::tools::hidden_command(
-                Path::new(env!("OUT_DIR")).join("renium-fps-test.exe")
-            )
-            .status()
-            .expect("run Windows FPS helper regression")
-            .success()
+            crate::tests::support::native_test("renium-fps-test")
+                .status()
+                .expect("run Windows FPS helper regression")
+                .success()
         );
     }
 

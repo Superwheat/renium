@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn a_mac_studio_answers_what_its_requests_say() {
         assert!(
-            Command::new(concat!(env!("OUT_DIR"), "/renium-requests-test"))
+            crate::tests::support::native_test("renium-requests-test")
                 .status()
                 .expect("run macOS request test")
                 .success()

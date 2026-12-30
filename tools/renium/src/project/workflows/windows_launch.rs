@@ -829,7 +829,7 @@ mod tests {
     use super::*;
 
     fn native_test_passes(name: &str) {
-        let output = crate::system::tools::hidden_command(Path::new(env!("OUT_DIR")).join(name))
+        let output = crate::tests::support::native_test(name)
             .output()
             .unwrap_or_else(|error| panic!("run {name}: {error}"));
         assert!(
@@ -886,42 +886,42 @@ mod tests {
 
     #[test]
     fn launch_guard_policy_binary_passes() {
-        native_test_passes("renium-launch-policy-test.exe");
+        native_test_passes("renium-launch-policy-test");
     }
 
     #[test]
     fn layout_is_saved_when_the_user_changes_it_and_only_then() {
-        native_test_passes("renium-layout-test.exe");
+        native_test_passes("renium-layout-test");
     }
 
     #[test]
     fn studios_that_start_together_share_one_renewal() {
-        native_test_passes("renium-sign-in-test.exe");
+        native_test_passes("renium-sign-in-test");
     }
 
     #[test]
     fn players_that_started_with_their_server_are_handed_to_it() {
-        native_test_passes("renium-players-test.exe");
+        native_test_passes("renium-players-test");
     }
 
     #[test]
     fn panels_for_people_wait_until_one_comes() {
-        native_test_passes("renium-panels-test.exe");
+        native_test_passes("renium-panels-test");
     }
 
     #[test]
     fn a_task_of_a_test_does_not_wait_for_good_for_a_mesh() {
-        native_test_passes("renium-mesh-wait-test.exe");
+        native_test_passes("renium-mesh-wait-test");
     }
 
     #[test]
     fn the_server_of_a_test_waits_for_the_scripts_it_tries() {
-        native_test_passes("renium-test-copy-test.exe");
+        native_test_passes("renium-test-copy-test");
     }
 
     #[test]
     fn a_large_shader_cache_leaves_the_working_set_and_still_reads_right() {
-        native_test_passes("renium-shader-cache-test.exe");
+        native_test_passes("renium-shader-cache-test");
     }
 
     #[test]
