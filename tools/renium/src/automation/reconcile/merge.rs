@@ -3,7 +3,7 @@ use super::file_edits::is_lost_text;
 use super::kept_scripts::{with_kept_scripts, with_moved_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
 use super::lost_stores::are_script_and_folder;
-use super::moves_across::{MovedAcross, studio_moved_what_the_files_removed};
+use super::moves_across::{MovedAcross, studio_moved_beside_a_removal};
 use super::unlike_rows::unlike_rows;
 use super::*;
 use crate::snapshot::export::is_store_path;
@@ -157,7 +157,7 @@ fn merge_sides_across(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
-    if !studio_moved_what_the_files_removed(sides)? {
+    if !studio_moved_beside_a_removal(sides)? {
         return merge_files_across(sides, decisions, known_differences);
     }
     let turned = SnapshotSides {
