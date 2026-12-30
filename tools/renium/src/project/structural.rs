@@ -1,5 +1,5 @@
 use std::cell::LazyCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ahash::{AHashMap, AHashSet};
@@ -110,6 +110,27 @@ fn named_by_id<'a>(
         placed.store_of(segments)?,
         reference.get("settingsId")?.as_str()?,
     ))
+}
+
+/// The stores that the references of `holder` by an id lead into, by their
+/// `store_key`.
+pub(crate) fn stores_named_by_id(
+    holder: &SettingsBytecode,
+    placed: &PlacedStores,
+) -> BTreeSet<String> {
+    let mut stores = BTreeSet::new();
+    for row in &holder.instances {
+        for value in row.properties.values().chain(row.attributes.values()) {
+            for_each_reference(value, &mut |reference| {
+                if let Some((store, _)) = named_by_id(reference, placed)
+                    && !stores.contains(store)
+                {
+                    stores.insert(store.to_string());
+                }
+            });
+        }
+    }
+    stores
 }
 
 impl<'a> NamedById<'a> {

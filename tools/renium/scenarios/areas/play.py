@@ -378,9 +378,19 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
         _stop(ctx)
 
 
+def _trial(ctx, started, mode):
+    ctx.expect(started.get("mode") == mode, f"mode {mode} with other scripts: {started.json}")
+    said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60).get("matched")
+    for text, count in (("^tried$", 1), ("^extra$", 1), ("^own", 0)):
+        ctx.expect(_poll(ctx, lambda: said(text) == count), f"{text} {count} times in the console of mode {mode}")
+    edit = ctx.rbx("l", "--edit", "return game.ServerScriptService.Main.Source", timeout=60)
+    ctx.expect_in('print("own"', str(edit.json), "the Edit window keeps its script")
+
+
 def a_trial_runs_in_one_test_alone(ctx: Context):
-    """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one test, whose
-    files and Edit window keep theirs; --random gives two starts the same numbers; play -r runs the project's."""
+    """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one ordinary Play
+    or test with a server of its own, while the files and the Edit window keep theirs; --random gives two
+    starts the same numbers; play -r runs the project's."""
     ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
     ctx.rbx("ps", MAIN, "--yes", timeout=120)
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)
@@ -391,10 +401,10 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
             (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
             (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
-        ctx.expect(started.get("mode") == "multi" and started.get("players") == 1, f"play -s --with: {started.json}")
+            _trial(ctx, started, "multi" if HEADLESS else "play")
+            apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
+            _trial(ctx, apart, "multi")
         ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")
-        for text, count in (("^tried$", 1), ("^extra$", 1), ("^own", 0)):
-            ctx.expect(_poll(ctx, lambda: said(text).get("matched") == count), f"{text} {count} times in the test's console")
         ctx.expect_in('print("own"', ctx.read(MAIN), "the project keeps its script")
         again = ctx.rbx("play", "-r", timeout=300)
         ctx.expect(again.get("mode") == "play" and str(again.get("trial")).startswith("none"), f"play -r after a trial: {again.json}")

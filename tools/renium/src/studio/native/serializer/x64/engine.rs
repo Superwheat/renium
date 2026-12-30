@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 
+use super::super::probes::CHUNKS;
 use super::flow::{Kind, Trace, Value, instructions, not_followed, trace};
 use super::image::PeImage;
 
@@ -48,15 +49,12 @@ pub(crate) fn serializer(image: &PeImage<'_>) -> Result<SerializerTrace> {
     let write = image.import(STREAM_WRITE)? as u64;
     let serializer = only(
         "binary writer for a stream",
-        image
-            .users_of_all(&["INST", "PROP", "PRNT", "END"])
-            .into_iter()
-            .filter(|function| {
-                instructions(image, *function as u64).is_some_and(|code| {
-                    code.iter()
-                        .any(|i| i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() == write)
-                })
-            }),
+        image.users_of_all(&CHUNKS).into_iter().filter(|function| {
+            instructions(image, *function as u64).is_some_and(|code| {
+                code.iter()
+                    .any(|i| i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() == write)
+            })
+        }),
     )?;
     let mut queues = BTreeSet::new();
     for callback in image.users(&[serializer]) {
@@ -398,7 +396,7 @@ mod tests {
     fn place_writer(callback: Part, keep: Part, wrapped: bool) -> (Sample, SerializerTrace) {
         let mut sample = Sample::new();
         let write = sample.import("MSVCP140.dll", STREAM_WRITE);
-        let chunks = ["INST", "PROP", "PRNT", "END"].map(|chunk| sample.text(chunk));
+        let chunks = CHUNKS.map(|chunk| sample.text(chunk));
         let serializer = sample.function(|asm| {
             for chunk in chunks {
                 asm.lea_at(rdx, chunk)?;

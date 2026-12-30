@@ -19,8 +19,8 @@ use crate::bytecode::described::{DescribedMoves, Named};
 use crate::bytecode::edit::{
     LUAU_AT, NewInstanceValues, Standing, StudioChunk, bytecode_service_name, change_in_studio,
     clone_store_subtree, given_target, is_unseated_joint, new_script_source,
-    prepare_new_instance_values, reject_package_link_subtree_mutation, studio_paths,
-    taken_in_script,
+    prepare_new_instance_values, reject_package_link_subtree_mutation, standing_script,
+    studio_paths,
 };
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::missing::{
@@ -1112,7 +1112,11 @@ impl BatchState<'_> {
         reject_second_container(document, parent, &item.name, &item.class)?;
         if script
             && item.id.is_none()
-            && let Some(row) = self.stores[store].taken_in(parent, &item.name, &item.class)?
+            && let Some(row) = (self.stores[store]).standing(
+                parent,
+                (&item.name, &item.class),
+                source.as_deref(),
+            )?
         {
             if let (Some(path), Some(given)) = (self.stores[store].before_file(row), &source) {
                 new_script_source(path, Some(given.as_bytes()))?;
@@ -2692,16 +2696,16 @@ impl StoreState {
         path
     }
 
-    /// The script the store has from its file alone and no op took yet.
-    fn taken_in(&self, parent: usize, name: &str, class_name: &str) -> Result<Option<usize>> {
-        let taken_in = taken_in_script(
-            &self.settings_file,
-            &self.document,
-            parent,
-            name,
-            class_name,
-        )?;
-        Ok(taken_in.filter(|row| !self.pushed.contains(row) && !self.index.is_removed(*row)))
+    /// The `standing_script` that no op took yet.
+    fn standing(
+        &self,
+        parent: usize,
+        named: (&str, &str),
+        source: Option<&str>,
+    ) -> Result<Option<usize>> {
+        let document = (&self.document, &self.source_paths_before[..]);
+        let standing = standing_script(&self.settings_file, document, parent, named, source)?;
+        Ok(standing.filter(|row| !self.pushed.contains(row) && !self.index.is_removed(*row)))
     }
 
     fn touch(&mut self, row: usize) {

@@ -90,6 +90,7 @@ pub(super) fn probe_operation(
         | NativeOperation::TestPanels
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
+        | NativeOperation::TestCopy
             if crate::studio::headless::of(pid).is_some() =>
         {
             Err(Unjudged::Unsupported("This is about Studio's own window").into())
@@ -103,7 +104,10 @@ pub(super) fn probe_operation(
             launch_guard(pid, LaunchGuard::SignIn)?;
             Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
         }
-        NativeOperation::TestPanels | NativeOperation::MeshWait | NativeOperation::SettingsWait => {
+        NativeOperation::TestPanels
+        | NativeOperation::MeshWait
+        | NativeOperation::SettingsWait
+        | NativeOperation::TestCopy => {
             find_panels(pid)?;
             probe_file(&process_executable_path(pid)?, operation)
         }
@@ -152,7 +156,8 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::SeparateSaves
         | NativeOperation::TestPanels
         | NativeOperation::MeshWait
-        | NativeOperation::SettingsWait => {
+        | NativeOperation::SettingsWait
+        | NativeOperation::TestCopy => {
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
                 build.examine(operation, &mut |class, name| build.member(class, name))?;
@@ -164,6 +169,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
                     | NativeOperation::TestPanels
                     | NativeOperation::MeshWait
                     | NativeOperation::SettingsWait
+                    | NativeOperation::TestCopy
             ) {
                 readings["runningOnly"] = "its open place".into();
             }
@@ -272,6 +278,8 @@ mod requests;
 mod saves;
 #[path = "macos_settings_wait.rs"]
 mod settings_wait;
+#[path = "macos_test_copy.rs"]
+mod test_copy;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
 #[path = "macos_weak.rs"]

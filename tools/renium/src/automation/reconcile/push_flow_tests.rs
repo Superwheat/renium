@@ -3047,7 +3047,9 @@ fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
         &[200, 440, 911, 1141, 1496, 5382, 997_101_354, 998_008_940],
         run_drawn_start_seed,
     );
-    if std::env::var_os("RENIUM_SIM_SEED").is_some() {
+    // Some chosen starts need not reach each outcome.
+    let chosen = ["RENIUM_SIM_SEED", "RENIUM_SIM_SEEDS"].map(std::env::var_os);
+    if chosen.iter().any(Option::is_some) {
         return;
     }
     assert!(

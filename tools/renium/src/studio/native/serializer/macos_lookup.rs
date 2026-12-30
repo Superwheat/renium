@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
 use super::super::kept::Kept;
-use super::super::probes::{DOES_TASKS, FETCHES_CONTENT, NativeOperation};
+use super::super::probes::{CHUNKS, DOES_TASKS, FETCHES_CONTENT, NativeOperation};
 use super::image::{Image, Member, View, one, template};
-use super::{panels, requests, saves, settings_wait};
+use super::{panels, requests, saves, settings_wait, test_copy};
 use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
@@ -39,6 +39,7 @@ pub(super) struct Build {
     text: Found<Text>,
     mesh_wait: Found<Vec<panels::Call>>,
     settings_wait: Found<Vec<panels::Call>>,
+    test_copy: Found<Vec<panels::Call>>,
     post: Found<requests::Post>,
     saves: Found<saves::Saves>,
     members: Found<Vec<Result<Arc<Member>, String>>>,
@@ -223,6 +224,7 @@ impl Build {
             text: OnceLock::new(),
             mesh_wait: OnceLock::new(),
             settings_wait: OnceLock::new(),
+            test_copy: OnceLock::new(),
             post: OnceLock::new(),
             saves: OnceLock::new(),
             members: OnceLock::new(),
@@ -298,6 +300,11 @@ impl Build {
     pub fn settings_wait(&self) -> Result<Vec<panels::Call>> {
         self.kept(&self.settings_wait, || {
             settings_wait::settings_wait(&self.image).map(|call| vec![call])
+        })
+    }
+    pub fn test_copy(&self) -> Result<Vec<panels::Call>> {
+        self.kept(&self.test_copy, || {
+            test_copy::test_copy(&self.image).map(|call| vec![call])
         })
     }
     /// How `DataModel.HttpPostAsync` posts, whose descriptor names no other
@@ -475,11 +482,13 @@ impl Build {
             }
             NativeOperation::TestPanels
             | NativeOperation::MeshWait
-            | NativeOperation::SettingsWait => {
+            | NativeOperation::SettingsWait
+            | NativeOperation::TestCopy => {
                 let calls = match operation {
                     NativeOperation::TestPanels => self.panels()?,
                     NativeOperation::MeshWait => self.mesh_wait()?,
-                    _ => self.settings_wait()?,
+                    NativeOperation::SettingsWait => self.settings_wait()?,
+                    _ => self.test_copy()?,
                 };
                 let calls = calls.iter().map(|call| {
                     json!({"name": call.what, "callRva": rva(call.at), "functionRva": rva(call.function)})
@@ -1634,7 +1643,7 @@ fn stream_writer(image: &Image) -> Result<u64> {
     let mut found = (image.callers(&image.stream_writers).into_iter())
         .map(|(caller, _, _)| caller)
         .collect::<BTreeSet<_>>();
-    for chunk in ["INST", "PROP", "PRNT", "END"] {
+    for chunk in CHUNKS {
         let users = containing(image, &image.strings(chunk));
         found.retain(|function| users.contains(function));
     }
@@ -2587,7 +2596,6 @@ mod tests {
 
     #[test]
     fn instances_are_written_by_the_function_that_takes_a_stream_and_ten_kept_values() {
-        const CHUNKS: [&str; 4] = ["INST", "PROP", "PRNT", "END"];
         for (form, chunks, last, works) in [
             ("a place to a stream", 4, ZERO, true),
             ("with another argument", 4, 19, false),
