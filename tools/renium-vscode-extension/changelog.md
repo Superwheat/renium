@@ -22,6 +22,7 @@
 - After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
+- The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
 
 ## 0.8.0 - 2026-12-30
 
