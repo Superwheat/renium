@@ -4,6 +4,7 @@
 
 ### New
 
+- **Agents that share one project try their work side by side.** `rbx turn NAME --copy` gives an agent a copy of the project of its own to edit in, and `rbx turn NAME 5 "test the locks" --copy -- bash locks.sh` runs a test there: in the project's Studio when that is free, else in a further one that Renium opens from the copy, as long as the memory has room for it, and closes again. The turn takes in what others finished meanwhile, so a test prepared an hour ago still fits. `rbx turn NAME --keep` merges the work into the project, line by line, and stops where two changed the same. In a trial at ten times the speed of a real day, with 11 agents and the free memory of a computer with 31 GB, a test waited over 40% less for its Studio, 18 ran instead of 11 in the same time, and nobody's work was lost.
 - **`rbx test --offline` now runs most game code without Studio.** Tests make and move instances (`Instance.new`, `Clone`, `PivotTo`, tags, attributes), hear their events in Studio's order, and cast rays, spheres and boxes against the parts of the place by their real shape. Frames, tweens, remotes, players with a character, a client's camera, health, data stores in memory, `RaycastParams`, `Content`, `Font`, `BrickColor`, `EncodingService` and more work too, checked value by value against Studio. `fire` sets off any event and `fake` stands in for what only Roblox has. A test named `NAME.client.spec.luau` runs as the client.
 - **Take a map out of a running test.** `rbx mep Workspace.Map -o map.rbxm --server` writes an instance as it is in Play, with what scripts built, and `model("map.rbxm")` loads it in an offline test.
 - **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
@@ -11,6 +12,8 @@
 
 ### Improved
 
+- A place in line for `rbx turn` stays for 2 hours, no longer 5 minutes, when an agent's app ends the command that waits. The same command again waits at that place, and one with other minutes or another reason changes them.
+- A Play with other scripts (`rbx play --with`) asks its server whether it really has them. Where it does not, it ends and starts once more, and says so if that does not help.
 - `Random` with a seed and `JSONEncode` give the same results in `rbx test --offline` as in Studio.
 - Tests without Studio that compute much with `CFrame` take less than half the time.
 - A long answer of `rbx test --offline` names the file that has all of it, as `rbx l` does.
@@ -36,6 +39,7 @@
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
 - `rbx cmp studio` names the place it compared, so you see when it was not the one you meant.
+- `rbx cmp Before.renium After.renium` compares two stored files of a service, such as one from an older commit, without a project around them. `rbx cmp studio --scripts-only` compares the scripts alone.
 - The guide for agents says to publish a game from its own place: open it, push, publish. `rbx publish --as` is for a file that is on Roblox nowhere yet, or for a place you named.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
 - On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.
@@ -43,6 +47,7 @@
 
 ### Fixed
 
+- On the Mac, macOS keeps your answer about the Documents folder when Studio updates. It used to ask again after every update, and no Studio opened until you answered. It asks one last time after the next update.
 - `vector[axis]` with the name of the axis in a variable no longer ends in "C stack overflow" in `rbx test --offline`.
 - A test script with a syntax error no longer keeps `rbx test --offline` from running the others.
 - Outside a project `rbx ck --types FOLDER` says which command checks the folder. The advice to pass `-r DIR`, which many commands took only in front of their name, now shows where it goes.
@@ -92,6 +97,7 @@
 - `rbx tr` and `rbx in` take `--where` beside a path below a service, as in `rbx tr Workspace Map --where is:Light`.
 - When you had moved a folder with a script to another service, and Studio had put that script into something you then deleted, deciding for the files keeps the script where the files have it. It was removed on both sides.
 - When `rbx ps` left a change of Studio alone, Live Sync or `rbx pl -s` then took it into the files, and Git or an undo took it out again, the next push removes it in Studio. It left it there, and the next sync brought it back into the files.
+- **`rbx prop` and `rbx del` reach the files while several places are open.** With Live Sync on, the change was made in Studio, but the answer said `filesPulled: false` and the files kept the old value. The same happened after an earlier Studio had been ended from outside, with a message that Studio had closed or crashed.
 - When a place opens as it was before you took a script into the files, and that script's file has since changed from a folder to a plain file or back, `rbx pl` keeps one file for it. The files got both, and Live Sync stopped with "Studio did not retain pushed project changes".
 - When you had moved a folder to another service and removed what one of its scripts held, and the file of the service it left is missing, deciding for Studio keeps Studio's text of that script. It got lost, and the script had two files.
 - When Git brings back a service's file from before a script that the last push sent, and that script now holds a new one, it stays a script. `rbx lon` said the files had a folder there, and `rbx pl` could remove its file.

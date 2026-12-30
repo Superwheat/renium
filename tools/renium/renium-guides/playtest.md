@@ -83,7 +83,7 @@ rbx test --with ../old --random 7 --server 'return shared.score'
 - `trial` in the answer names the scripts that differ. `rbx co` shows lines of the files tried.
 - `--random SEED` has the game draw the same random numbers in every such start: `math.random`, `Random.new()` and seeds from the clock. `stillRandom` names lines it cannot reach, such as `GenerateGUID`. The order in which players and loading take their numbers can still differ.
 - To compare old and new give both the same `--random`, and one of them `--with`.
-- With one player it is an ordinary Play in the open Studio, whose player has the saves of your account. `--saves copy` keeps what the scripts tried write out of them. `-p 2` and `-p 1 --mode play` start servers of their own as ever, and so does a Studio without a window, whose one player is then Player1 without your saves.
+- With one player it is an ordinary Play in the open Studio, whose player has the saves of your account. `--saves copy` keeps what the scripts tried write out of them. `-p 2` and `-p 1 --mode play` start servers of their own as ever. An older Studio without a window does so with one player too, who is then Player1 without your saves.
 - `play -r` starts the project's scripts, also after a trial; give `--with` and `--random` again to keep them.
 
 ## Several players, late joins and leaving
@@ -189,6 +189,6 @@ Most game code is tried this way in a second, also while Studio is busy: `return
 
 ## Shared sessions and leftover windows
 
-- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone. Agents that each need a Play of their own take turns with `rbx turn` ([links](links.md)).
+- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone. Agents that each need a Play of their own take turns with `rbx turn NAME MINUTES WHY --copy`, several at once where the memory allows it ([links](links.md)).
 - When Studio closes, its Play is gone too. `play -r` starts the same session again.
 - The windows of a test you started close with their Edit window. Any that stayed (`orphans` in `status`) are closed by `rbx sx` or `rbx play -x` for this place, by `rbx play --kill-orphans` for every place.

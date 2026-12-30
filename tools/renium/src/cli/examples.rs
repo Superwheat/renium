@@ -255,7 +255,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "turn",
-        "Examples:\n  rbx turn lamps 10 \"measure the lamps\" -- bash measure.sh   # waits in line, runs it, gives Studio back\n  rbx turn lamps 5 \"look at the shop\"   # returns when it is your turn\n  rbx play -s --turn lamps               # a command of the turn; RENIUM_TURN=lamps does it for a script\n  rbx turn lamps -x                      # gives Studio back\n  rbx turn                               # who has Studio, for how long, who is next\n\nIn an MCP call `turn lamps 5 \"look at the shop\"` stands first, and the lines below it are the turn.",
+        "Examples:\n  rbx turn lamps 10 \"measure the lamps\" -- bash measure.sh   # waits in line, runs it, gives Studio back\n  rbx turn lamps 5 \"look at the shop\"   # returns when it is your turn\n  rbx play -s --turn lamps               # a command of the turn; RENIUM_TURN=lamps does it for a script\n  rbx turn lamps -x                      # gives Studio back\n  rbx turn                               # who has Studio, for how long, who is next\n\nWith a copy of the project of your own, beside the turns of others:\n  rbx turn lamps --copy                  # makes it or brings it up to date; edit there\n  rbx turn lamps 5 \"test the lamps\" --copy -- bash measure.sh   # runs in the copy, in the next Studio that is free or fits into the memory\n  rbx turn lamps --keep                  # merges your changes into the project\n\nIn an MCP call `turn lamps 5 \"look at the shop\"` stands first, and the lines below it are the turn.",
     ),
     (
         "go",

@@ -460,7 +460,12 @@ pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
         return Err(ReportedFailure.into());
     }
     if let Some(turn) = queue::turn_of(&words).filter(|turn| !turn.command.is_empty()) {
-        return turn::run(&turn.name.unwrap_or_default(), &turn.command);
+        let copy = turn::runs_in(&turn, &std::env::current_dir()?);
+        return turn::run(
+            &turn.name.unwrap_or_default(),
+            copy.as_deref(),
+            &turn.command,
+        );
     }
     match said {
         Some((_, answer)) => println!("{answer}"),

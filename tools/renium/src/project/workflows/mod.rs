@@ -2910,6 +2910,10 @@ pub(crate) fn initialize_place_root(
 }
 
 pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
+    // A copy for a turn has those of its project.
+    if super::copies::project_of(root).is_some() {
+        return Ok(());
+    }
     let instructing = crate::app::profile::span("agent instructions written");
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = root.join(name);

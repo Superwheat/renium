@@ -66,6 +66,12 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
     ("tr", "where", "f"),
 ];
 
+/// An option of a command that others of it stand for.
+const TOGETHER: &[(&str, &str, &[&str])] = &[
+    ("wait", "--client-until", &["--client"]),
+    ("cmp", "--scripts-only", &["--class", "LuaSourceContainer"]),
+];
+
 /// Parses a command line by the commands `commands_for` gives for it and gives
 /// it as it was meant, or refuses it in one line. A call for help or the
 /// version, and a line without a word, come back as clap's own error, which
@@ -372,6 +378,14 @@ impl<'a> Line<'a> {
         }
         if error.kind() != ErrorKind::UnknownArgument {
             return None;
+        }
+        let together = TOGETHER.iter().find_map(|(command, word, others)| {
+            let at = again.iter().position(|argument| *argument == **word)?;
+            (self.command.get_name() == *command).then_some((at, others))
+        });
+        if let Some((at, others)) = together {
+            again.splice(at..=at, others.iter().map(OsString::from));
+            return Some(again);
         }
         let elsewhere = ELSEWHERE.iter().find_map(|(command, word, other)| {
             let mut words = again.iter().skip(self.command_at + 1);
@@ -891,6 +905,14 @@ mod tests {
             (
                 &["wait", "-t", "3", "--until", "Data.Get(me)"],
                 &["wait", "-t", "3", "Data.Get(me)"],
+            ),
+            (
+                &["wait", "--client-until", "Main.Shop", "-t", "3"],
+                &["wait", "--client", "Main.Shop", "-t", "3"],
+            ),
+            (
+                &["cmp", "studio", "--scripts-only"],
+                &["cmp", "studio", "--class", "LuaSourceContainer"],
             ),
             (
                 &["rf", "--file", "a.mp4", "--frames", "1"],

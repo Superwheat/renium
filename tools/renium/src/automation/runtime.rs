@@ -36,7 +36,7 @@ use crate::editor::sync::{
     apply_editor_property_with_warm_bridge, keeps_out_of_undo, load_unsized_meshes,
     push_editor_changes_with_warm_bridge,
 };
-use crate::project::workflows;
+use crate::project::{copies, workflows};
 use crate::snapshot::export::{
     ExportPurpose, PublishedProjectChanges, export_snapshots_with_warm_bridge,
 };
@@ -52,7 +52,7 @@ use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, EditGateGuard, RequestEditRuntime,
     RuntimeGateGuard, bind_request_edit_runtime, ended_text, request_edit_runtime,
 };
-use crate::studio::line::{self, Starts};
+use crate::studio::line::{self, Measures, Starts};
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use crate::system::listing::ListedOnce;
@@ -2149,6 +2149,9 @@ fn open_studio_with(
         _ => automation::last_studio(Path::new(&context.root), &target),
     });
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
+    if let (Some(caller), Some(pid)) = (crate::daemon::request_caller(), result["pid"].as_u64()) {
+        line::opened(&caller.copy, u32::try_from(pid)?);
+    }
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
         let open = automation::OpenStudio::that_opened(target.clone(), &result);
         state.remember_studio(context, open);
@@ -3982,6 +3985,7 @@ fn pull_direct_edit_into_files(
         state.live_sync().resume(context.id, std::iter::empty());
         return;
     };
+    let _selection = select_bridge_context(context, bridge);
     let mut pull_parameters = parameters.clone();
     pull_parameters["services"] = json!([service]);
     let wait = bridge_wait_seconds;
@@ -6509,11 +6513,17 @@ fn in_its_studio<T>(
     act: impl FnOnce(&line::Studio) -> T,
 ) -> T {
     let window = context.runtime_id.as_deref();
+    let copy = crate::daemon::request_caller().map(|caller| caller.copy);
+    let copy = copy.filter(|copy| !copy.is_empty());
+    // The Studio of a copy has no line of its own.
+    let of_copy = (copy.as_ref()).and_then(|_| copies::project_of(Path::new(&context.root)));
+    let of_copy = of_copy.map(|project| project.display().to_string());
     act(&line::Studio {
-        root: &context.root,
-        window,
+        root: of_copy.as_ref().unwrap_or(&context.root),
+        window: window.filter(|_| of_copy.is_none()),
         is_open: &|window| bridge.is_connected(window),
         playing: &|| sessions::playing(bridge, window?),
+        copy: copy.as_deref(),
     })
 }
 
@@ -6552,8 +6562,17 @@ fn enter_studio(
         .clamp(20.0, automation::client::MAX_BRIDGE_WAIT_SECONDS);
     let command = || crate::cli::command_of(operation_name(operation));
     let limit = Duration::from_secs_f64(seconds);
+    let measures = match parameters["action"].as_str() {
+        _ if operation != op::PERFORMANCE_MONITOR => Measures::Nothing,
+        Some("start") => {
+            let seconds = parameters["seconds"].as_f64().unwrap_or(10.0);
+            Measures::Begins(Duration::from_secs_f64(seconds.clamp(0.0, 120.0)))
+        }
+        Some("stop") => Measures::Ends,
+        _ => Measures::Nothing,
+    };
     in_its_studio(context, bridge, |studio| {
-        line::enter(studio, &command, starts, limit, lease).map(Some)
+        line::enter(studio, &command, (starts, measures), limit, lease).map(Some)
     })
 }
 
@@ -8637,6 +8656,38 @@ mod tests {
             .unwrap();
         assert_eq!(stopped["action"], "stop");
         studios.assert_calls_stayed_in_their_studios();
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_direct_edit_is_pulled_from_the_studio_that_took_it() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info};
+        if !runs_in_its_own_process("a_direct_edit_is_pulled_from_the_studio_that_took_it") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        for (window, place) in [("gate-a", 21), ("gate-b", 22)] {
+            fixture_window(
+                connect(&studios.bridge, 1, edit_info(window, place)),
+                window,
+                Arc::clone(&studios.calls),
+                std::sync::mpsc::channel().0,
+            );
+        }
+        let (state, bridge) = (&studios.state, &studios.bridge);
+        for (id, window) in [(studios.b, "gate-b"), (studios.a, "gate-a")] {
+            (state.live_sync()).fixture_writing(id, &studios.root, Some(window));
+            studios.calls.lock_recover().clear();
+            let edit = json!({ "service": "Workspace" });
+            let mut result = json!({ "propertyUpdated": 1 });
+            let context = state.context(id).unwrap();
+            pull_direct_edit_into_files(&context, &edit, state, bridge, 0.1, &mut result);
+            let calls = studios.calls.lock_recover().clone();
+            assert!(!calls.is_empty(), "{result}");
+            for (asked, method, _) in calls {
+                assert_eq!(asked, window, "{method}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 

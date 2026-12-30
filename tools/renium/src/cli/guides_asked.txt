@@ -130,6 +130,7 @@ the frame rate drops when a bomb explodes | performance#What something costs
 spikes | performance#What is slow
 busiest remotes | performance#What costs
 what grows in memory over time | performance#Memory leaks
+what fills the lua memory | performance#Memory leaks
 instances that luau still holds | performance#Memory leaks
 window not focused draws slowly | performance#Unfocused
 microprofiler of a phone | performance#MicroProfiler captures from a phone
@@ -182,6 +183,7 @@ rolling restart of servers | opencloud-resources#Restart
 publish the game | publishing#Publish a game
 publish a copy to another place | publishing#Publish a copy
 publish without studio | publishing#Publish without
+publish asset permissions dialog | publishing#Publish a game
 unsaved changes | publishing#Is the work
 wally packages | projects#Wally;rojo#Packages
 write a plugin for rbx | plugins#Write

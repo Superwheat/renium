@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use full_moon::ast;
 use serde_json::{Map, Value, json};
 
@@ -1604,12 +1604,17 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         op::PLAY_START
     };
     if starts {
-        args.trial = Trial::of(
-            &args.with,
-            args.random,
-            place.as_deref(),
-            &std::env::current_dir()?,
-        )?;
+        let cwd = std::env::current_dir()?;
+        let copy = crate::automation::turn::tried_copy();
+        // What is named beside the copy goes before it.
+        let own = place.iter().filter(|_| copy.is_some());
+        let own = own.map(|place| place.display().to_string());
+        let with = own.chain(args.with.iter().cloned()).collect::<Vec<_>>();
+        let project = copy
+            .zip(place.as_ref())
+            .and_then(|(copy, place)| copy.in_project(place));
+        let project = project.as_deref().or(place.as_deref());
+        args.trial = Trial::of(&with, args.random, project, &cwd)?;
     }
     let mut parameters = json!({
         "trial": args.trial,
@@ -4632,8 +4637,19 @@ enum LaunchOutcome {
 
 enum AttemptOutcome {
     AlreadyRunning(Value),
-    Started { result: Value, requested: Instant },
-    Ignored { reason: String, requested: Instant },
+    Started {
+        result: Value,
+        requested: Instant,
+    },
+    Ignored {
+        reason: String,
+        requested: Instant,
+    },
+    /// Its server did not get the scripts it was to try.
+    OtherScripts {
+        reason: String,
+        requested: Instant,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4671,7 +4687,8 @@ fn start_play_with_retries(
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
     let plan = match plan {
         PlayLaunchPlan::Play
-            if args.trial.is_some() && !edit.as_ref().is_ok_and(|pid| Trial::fits_play(*pid)) =>
+            if (args.trial.as_ref())
+                .is_some_and(|trial| !edit.as_ref().is_ok_and(|pid| trial.fits_play(*pid))) =>
         {
             PlayLaunchPlan::Multi(1)
         }
@@ -4680,6 +4697,7 @@ fn start_play_with_retries(
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
     if plan.players().is_none()
+        && args.trial.is_none()
         && let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
     {
         engine.expect_test(plan == PlayLaunchPlan::Run);
@@ -4718,6 +4736,16 @@ fn start_play_with_retries(
                     result["retryReason"] = json!(last_reason);
                 }
                 result
+            }
+            AttemptOutcome::OtherScripts { reason, requested } => {
+                log_global(1, format_args!("[renium] The test starts again: {reason}"));
+                ensure!(
+                    last_reason != reason,
+                    "The session was ended twice: {reason}"
+                );
+                first_request.get_or_insert(requested);
+                last_reason = reason;
+                continue;
             }
             AttemptOutcome::Ignored { reason, requested } => {
                 log_global(
@@ -4912,7 +4940,7 @@ fn start_attempt(
         .ok();
     if let Some(trial) = &args.trial {
         let studio = studio.context("The process of this Studio is not known yet")?;
-        trial.begin(studio)?;
+        trial.begin(studio, !own_processes)?;
     }
     let requested = Instant::now();
     let launched = launch_play_session(bridge, launch, plan, wait);
@@ -4935,10 +4963,23 @@ fn start_attempt(
         Ok(LaunchOutcome::Started(mut result)) => {
             note();
             let edit = &launch.edit_runtime_id;
+            let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
             if let Some(trial) = &args.trial {
+                let missed = tried.is_ok().then(|| {
+                    let mut missed = servers
+                        .iter()
+                        .map(|server| trial.missed(bridge, &server.id));
+                    missed.find(|missed| !missed.is_empty())
+                });
+                if let Some(missed) = missed.flatten() {
+                    stop_play_session(bridge, edit, Some(&launch.nonce), wait)?;
+                    sessions::failed(edit);
+                    let reason = format!("its server had another text of {}", missed.join(", "));
+                    return Ok(AttemptOutcome::OtherScripts { reason, requested });
+                }
                 sessions::tries(edit, &trial.asked, &trial.said);
                 if let Err(error) = tried {
-                    cancel_test_launch_best_effort(bridge, launch, wait);
+                    stop_play_session(bridge, edit, Some(&launch.nonce), wait)?;
                     sessions::failed(edit);
                     return Err(error.context(format!(
                         "The session was ended, for the scripts of {} are not in it",
@@ -4958,7 +4999,6 @@ fn start_attempt(
                     result["stillRandom"] = json!(trial.varies);
                 }
             }
-            let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
             sessions::runs_in(edit, servers.into_iter().map(|server| server.id).collect());
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
@@ -5022,7 +5062,9 @@ pub(crate) fn start_fixture_launch(
     )? {
         AttemptOutcome::Started { result, .. } => Ok(result),
         AttemptOutcome::AlreadyRunning(status) => bail!("a session already runs: {status}"),
-        AttemptOutcome::Ignored { reason, .. } => bail!("{reason}"),
+        AttemptOutcome::Ignored { reason, .. } | AttemptOutcome::OtherScripts { reason, .. } => {
+            bail!("{reason}")
+        }
     }
 }
 

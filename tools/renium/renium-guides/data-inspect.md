@@ -26,7 +26,7 @@ rbx cmp HEAD Workspace.Map.Door --log           # who changed it, when and how
 rbx cmp Car.rbxm --path Workspace.Cars.Car
 ```
 
-One call says everything that differs, so read nothing again. `-` is the first side and `+` the second, which is the project files when you name one side. A side is a place or model file, a project folder, the alias of a place (`rbx cmp lobby arena`), a Git revision or `studio`. To compare the open place with an old file, run `rbx cmp Old.rbxl studio` and do not open or import the old one.
+One call says everything that differs, so read nothing again. `-` is the first side and `+` the second, which is the project files when you name one side. A side is a place or model file, a project folder, the alias of a place (`rbx cmp lobby arena`), a Git revision or `studio`. Two stored files of a service go together: `rbx cmp Before.renium instances/Workspace.renium` tells what differs but for the text of scripts. To compare the open place with an old file, run `rbx cmp Old.rbxl studio` and do not open or import the old one.
 
 - `--path` limits it to an instance, a script's file or a name only one instance has, and repeats. After a model file it names the instance the model is compared with. A name with a dot needs an array: `--path '["Workspace","Map.v1","Pad[2]"]'`.
 - `--class BasePart` and `--props Position,ClockTime` limit it to a class or to properties, also those the engine manages (`PhysicalConfigData`).

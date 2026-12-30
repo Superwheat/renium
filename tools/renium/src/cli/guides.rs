@@ -24,6 +24,7 @@ background detach
 friend teammate collaborate
 measure benchmark profile time
 same identical
+lua luau
 angle side
 unused unrequired
 unban ban

@@ -82,7 +82,8 @@ impl Process {
 fn told(code: u32) -> String {
     let what = match code {
         0 => "it was closed in its window, or by a Renium of another project",
-        1 => {
+        // PowerShell's Stop-Process and the other programs on .NET end one with -1.
+        1 | u32::MAX => {
             "another program ended it, such as Task Manager, `taskkill` or an agent's program that ends a chat with all it has started"
         }
         0xC000_0017 | 0xC000_012D => "Windows had no memory left for it",
@@ -147,6 +148,7 @@ fn an_exit_code_tells_a_crash_from_an_end_by_another_program() {
         told(0xC000_0005),
         "Its exit code was 0xC0000005: it crashed."
     );
+    assert!(told(u32::MAX).starts_with("Its exit code was 0xFFFFFFFF: another program ended it"));
     assert_eq!(told(7), "Its exit code was 7.");
 }
 

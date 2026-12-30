@@ -5303,6 +5303,7 @@ function BridgePluginRuntime.start(context)
 	})
 	Config.bridgeMethodHandlers.editedInterface = playEdits.editedInterface
 	Config.bridgeMethodHandlers.showEditedInterface = playEdits.showEditedInterface
+	Config.bridgeMethodHandlers.otherScripts = playEdits.otherScripts
 	-- An instance as a model file, with what the scripts of a test made in it.
 	Config.bridgeMethodHandlers.packModel = function(params)
 		if params.chunkStart == 1 then

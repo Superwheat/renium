@@ -3483,6 +3483,13 @@ pub(crate) struct ProjectPlace {
     pub(crate) notes: Vec<String>,
 }
 
+/// The place that has what the project at `root` does not hold, from its import.
+pub(crate) fn kept_base(root: &Path) -> Option<PathBuf> {
+    let recorded = recorded_import_base(root).ok().flatten();
+    let recorded = recorded.map(|(path, _)| path);
+    (recorded.filter(|path| path.is_file())).or_else(|| other_services(root))
+}
+
 impl ProjectPlace {
     /// Builds `services` of the project's `stores` into the place at
     /// `given`, or else into the one the project was imported from, or into

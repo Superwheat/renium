@@ -83,6 +83,23 @@ fn short(total: u64) -> u64 {
     NAMED.unwrap_or_else(|| SHORT.min(total / 8))
 }
 
+/// How much of the memory stays free, so that no Studio ends.
+pub(crate) fn kept_free(total: u64) -> u64 {
+    short(total)
+}
+
+/// What each of these Studios holds with the windows of its test.
+pub(crate) fn held_by(studios: &[u32]) -> HashMap<u32, u64> {
+    if studios.is_empty() {
+        return HashMap::new();
+    }
+    let held = holders(false).into_iter();
+    let held = held.map(|holder| (holder.pid, holder.bytes));
+    let held = held.collect::<HashMap<_, _>>();
+    let of = |pid: &u32| own(*pid).iter().filter_map(|pid| held.get(pid)).sum();
+    studios.iter().map(|pid| (*pid, of(pid))).collect()
+}
+
 fn is_short(memory: &Memory) -> bool {
     memory.free < short(memory.total)
 }
@@ -93,6 +110,10 @@ pub(super) fn watch(bridge: Arc<BridgeServer>) {
     std::thread::spawn(move || {
         while bridge.alive.load(std::sync::atomic::Ordering::Relaxed) {
             look(&bridge);
+            crate::studio::line::look_after(|window| {
+                let edit = crate::studio::bridge::BridgeTarget::Edit;
+                bridge.studio_pid_for_runtime(edit, window).ok()
+            });
             std::thread::sleep(LOOK);
         }
     });
