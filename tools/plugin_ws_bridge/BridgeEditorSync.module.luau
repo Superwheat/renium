@@ -11983,6 +11983,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local stats = {
 			ok = true,
 			propertyUpdated = 0,
+			attributeUpdated = 0,
 			noops = 0,
 			verified = 0,
 			expectedFields = 0,
@@ -12362,6 +12363,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				end
 				activeBulkWrite[1] = nil
 				snapshot[key] = value
+				stats.attributeUpdated += 1
 			end
 
 			local function noteNotKept(col: any, instance: Instance, desired: any)
@@ -12576,7 +12578,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 				end
 				col.rollbackCount = rollbackCount
-				stats.propertyUpdated += updated
+				if isProperty or isTag then
+					stats.propertyUpdated += updated
+				end
 				stats.noops += noops
 				stats.verified += verified
 			end
@@ -12858,6 +12862,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		ctx.stats.lastAtUnix = os.time()
 		ctx.stats.lastOk = true
 		ctx.stats.propertyUpdated += stats.propertyUpdated
+		ctx.stats.attributeUpdated += stats.attributeUpdated
 		ctx.stats.noops += stats.noops
 		if session.mutated then
 			session.state = "prepared"

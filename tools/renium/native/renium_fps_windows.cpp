@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 #include "renium_fps_policy.h"
+#include "renium_slot_windows.h"
 
 namespace {
 using ShouldSkipRenderFn = bool(__fastcall*)(void*, void*, void*, void*);
@@ -39,7 +40,7 @@ struct State {
     std::atomic<std::uint64_t> unthrottled_frames{0};
     SchedulerSlot schedulers[kSchedulerSlotCount]{};
     bool hook_installed = false;
-    void* hooked_slot = nullptr;
+    void** hooked_slot = nullptr;
 };
 
 State& GetState() {
@@ -182,13 +183,10 @@ void ProbeRenderVtable(const Layout& layout) {
 }
 
 void InstallRenderHook(State& state, const Layout& layout) {
-    auto* raw_slot =
-        reinterpret_cast<void*>(static_cast<std::uintptr_t>(layout.vtable_slot_addr));
-    auto* slot = static_cast<void* volatile*>(raw_slot);
-    void* const current = *slot;
-    if (current == reinterpret_cast<void*>(&HookedShouldSkipRender)) {
+    auto* slot = reinterpret_cast<void**>(static_cast<std::uintptr_t>(layout.vtable_slot_addr));
+    if (*slot == reinterpret_cast<void*>(&HookedShouldSkipRender)) {
         state.hook_installed = true;
-        state.hooked_slot = raw_slot;
+        state.hooked_slot = slot;
         return;
     }
     void* const expected =
@@ -199,36 +197,20 @@ void InstallRenderHook(State& state, const Layout& layout) {
     state.throttle_count_offset.store(layout.throttle_count_offset, std::memory_order_release);
     state.reset_counter_value.store(layout.reset_counter_value, std::memory_order_release);
 
-    DWORD old_protect = 0;
-    if (!VirtualProtect(raw_slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
-        throw std::runtime_error("Could not unlock RenderSchedulerState vtable protection");
-    }
-    void* const replaced = InterlockedCompareExchangePointer(
-        slot, reinterpret_cast<void*>(&HookedShouldSkipRender), expected);
-    DWORD unused = 0;
-    VirtualProtect(raw_slot, sizeof(void*), old_protect, &unused);
-    if (replaced != expected) {
-        throw std::runtime_error("RenderSchedulerState vtable slot changed during attachment");
+    if (ExchangeSlot(slot, reinterpret_cast<void*>(&HookedShouldSkipRender), expected) != expected) {
+        throw std::runtime_error("Could not change the RenderSchedulerState vtable slot");
     }
     state.hook_installed = true;
-    state.hooked_slot = raw_slot;
+    state.hooked_slot = slot;
 }
 
 void RestoreRenderHook(State& state) {
     if (!state.hook_installed || !state.hooked_slot) return;
-    auto* raw_slot = state.hooked_slot;
-    auto* slot = static_cast<void* volatile*>(raw_slot);
-    auto* original = state.original_should_skip.load(std::memory_order_acquire);
-    if (original != nullptr && *slot == reinterpret_cast<void*>(&HookedShouldSkipRender)) {
-        DWORD old_protect = 0;
-        if (VirtualProtect(raw_slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
-            InterlockedCompareExchangePointer(
-                slot,
-                reinterpret_cast<void*>(original),
-                reinterpret_cast<void*>(&HookedShouldSkipRender));
-            DWORD unused = 0;
-            VirtualProtect(raw_slot, sizeof(void*), old_protect, &unused);
-        }
+    if (auto* original = state.original_should_skip.load(std::memory_order_acquire)) {
+        ExchangeSlot(
+            state.hooked_slot,
+            reinterpret_cast<void*>(original),
+            reinterpret_cast<void*>(&HookedShouldSkipRender));
     }
     state.hook_installed = false;
     state.hooked_slot = nullptr;

@@ -656,6 +656,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_settings_wait.h".to_string(),
         "native/renium_test_copy.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
+        "native/renium_slot_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
         "native/renium_studio_reader.h".to_string(),

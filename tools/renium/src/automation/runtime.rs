@@ -4033,13 +4033,18 @@ fn persistence(
     if team_create {
         return Some(persistence_label(team_create));
     }
-    let changed_at = changed_at?;
-    let saved = changed_at == 0
-        || saved_since(
-            bridge,
-            &runtime,
-            std::time::UNIX_EPOCH + Duration::from_millis(changed_at),
-        );
+    let changed = match changed_at? {
+        // It may have opened with changes that its file lacks.
+        0 => {
+            let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime);
+            let engine = studio.ok().and_then(crate::studio::headless::of);
+            engine
+                .and_then(|engine| engine.opened_with())
+                .map(|(at, _)| at)
+        }
+        at => Some(std::time::UNIX_EPOCH + Duration::from_millis(at)),
+    };
+    let saved = changed.is_none_or(|changed| saved_since(bridge, &runtime, changed));
     Some(if saved { "saved" } else { UNSAVED })
 }
 

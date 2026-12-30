@@ -95,10 +95,10 @@ int main()
     fs::create_directories(folder);
     check(started("StartClient") < 1s && fs::is_empty(folder), "a player does not wait");
     std::thread renium([&] {
-        while (!fs::exists(folder / "place"))
-            std::this_thread::sleep_for(1ms);
+        // It cannot be read either until the rename that put it there is through.
         std::string named;
-        std::getline(std::ifstream(folder / "place", std::ios::binary), named);
+        while (!std::getline(std::ifstream(folder / "place", std::ios::binary), named))
+            std::this_thread::sleep_for(1ms);
         check(fs::path(std::u8string(named.begin(), named.end())) == place, "the server names its copy");
         fs::rename(folder / "place", folder / "taken");
         std::this_thread::sleep_for(300ms);

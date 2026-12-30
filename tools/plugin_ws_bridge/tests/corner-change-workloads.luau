@@ -852,7 +852,7 @@ do
 	history.OnUndo, history.OnRedo, history.OnRecordingFinished = signal(), signal(), signal()
 	local step, now = nil, 0
 	history.GetCanUndo = function() return step ~= nil, step end
-	trackerEnvironment.DateTime = { now = function() return { UnixTimestampMillis = now } end }
+	dependencies.BridgePace = { unixMillis = function() return now end }
 	testGame.FindService = function(_, name) return services[name] end
 	testGame.ItemChanged = signal()
 	capturedDelays = {}

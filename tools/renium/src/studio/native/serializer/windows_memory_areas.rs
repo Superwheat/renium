@@ -65,17 +65,18 @@ mod tests {
     use super::*;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     use windows_sys::Win32::System::Memory::{
-        MEM_DECOMMIT, MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualAlloc, VirtualFree, VirtualQuery,
+        MEM_DECOMMIT, MEM_FREE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualAlloc, VirtualFree,
+        VirtualProtect, VirtualQuery,
     };
 
     type Free = unsafe extern "system" fn(*mut c_void, usize, u32) -> i32;
 
     #[test]
     fn pages_given_back_stay_in_their_area_until_all_of_it_goes() {
-        let state = |address: *mut c_void| {
+        let region = |address: *mut c_void| {
             let mut found = unsafe { std::mem::zeroed::<MEMORY_BASIC_INFORMATION>() };
             unsafe { VirtualQuery(address, &mut found, size_of_val(&found)) };
-            (found.State, found.RegionSize)
+            found
         };
         // Another test of this process looks for the helper by its name.
         let path = crate::tests::support::temp_dir("pages").join("pages.dll");
@@ -84,15 +85,33 @@ mod tests {
         let library = unsafe { LoadLibraryW(wide(path).as_ptr()) };
         let keep = unsafe { GetProcAddress(library, c"ReniumKeepPages".as_ptr().cast()) }.unwrap();
         let keep: unsafe extern "system" fn(*const *mut Free) -> u32 = unsafe { transmute(keep) };
-        let mut slot: Free = VirtualFree;
-        assert_eq!(unsafe { keep([&raw mut slot, null_mut()].as_ptr()) }, 0);
+        let kinds = MEM_COMMIT | MEM_RESERVE;
+
+        // Each connection of a Studio asks for it, for imports on one page.
+        let imports = unsafe { VirtualAlloc(null(), 4096, kinds, PAGE_READWRITE) };
+        unsafe { imports.cast::<[Free; 4]>().write([VirtualFree; 4]) };
+        assert_ne!(
+            unsafe { VirtualProtect(imports, 4096, PAGE_READONLY, &mut 0) },
+            0
+        );
+        let first = imports as usize;
+        std::thread::scope(|threads| {
+            for at in 0..4 {
+                threads.spawn(move || {
+                    let slots = [(first as *mut Free).wrapping_add(at), null_mut()];
+                    (0..500).for_each(|_| assert_eq!(unsafe { keep(slots.as_ptr()) }, 0));
+                });
+            }
+        });
+        assert_eq!(region(imports).Protect, PAGE_READONLY);
+        let [slot, ..] = unsafe { imports.cast::<[Free; 4]>().read() };
 
         let size = 16 * 4096;
-        let kinds = MEM_COMMIT | MEM_RESERVE;
         let pages = unsafe { VirtualAlloc(null(), size, kinds, PAGE_READWRITE) };
         assert_ne!(unsafe { slot(pages.add(4 * 4096), 4096, MEM_DECOMMIT) }, 0);
-        assert_eq!(state(pages), (MEM_COMMIT, size));
+        let kept = region(pages);
+        assert_eq!((kept.State, kept.RegionSize), (MEM_COMMIT, size));
         assert_ne!(unsafe { slot(pages, 0, MEM_RELEASE) }, 0);
-        assert_eq!(state(pages).0, MEM_FREE);
+        assert_eq!(region(pages).State, MEM_FREE);
     }
 }

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include "renium_saves.h"
+#include "renium_slot_windows.h"
 
 using namespace renium_saves;
 
@@ -155,11 +156,7 @@ HRESULT WINAPI CreateInstanceHook(REFCLSID type, LPUNKNOWN outer, DWORD context,
 }
 
 void SetSlot(void** slot, void* value) {
-    DWORD previous = 0;
-    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &previous))
-        throw std::runtime_error("Cannot change a Studio import");
-    InterlockedExchangePointer(slot, value);
-    VirtualProtect(slot, sizeof(*slot), previous, &previous);
+    if (!ExchangeSlot(slot, value)) throw std::runtime_error("Cannot change a Studio import");
 }
 
 void HookImports() {

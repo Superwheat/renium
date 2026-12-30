@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renium_layout_policy.h"
+#include "renium_slot_windows.h"
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -626,12 +627,7 @@ static void** importSlot(HMODULE importer, const char* name)
 
 static bool replaceImport(void** slot, void* hook)
 {
-    DWORD access = 0;
-    if (!slot || !VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &access))
-        return false;
-    InterlockedExchangePointer(slot, hook);
-    VirtualProtect(slot, sizeof(*slot), access, &access);
-    return true;
+    return slot && ExchangeSlot(slot, hook);
 }
 
 static void readCommandLine()

@@ -1635,12 +1635,7 @@ pub(super) fn try_zero_capture_bulk_restore(
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
     let before_terrain_grids = pushed.summary.remove("_beforeTerrainGrids");
-    let updated = pushed
-        .summary
-        .get("propertyUpdated")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let any_mutated = updated > 0.0
+    let any_mutated = crate::automation::runtime::changed_studio(&pushed.summary)
         || !extracted.extra_mutation_paths.is_empty()
         || extracted.terrain_restore.is_some();
     let has_adapters = zctx
