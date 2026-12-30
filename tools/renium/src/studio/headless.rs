@@ -214,14 +214,17 @@ impl Drawing {
         Ok(self.said.is_some())
     }
 
-    fn finish(&mut self, limit: Duration) -> Result<Value> {
-        if let Some(said) = self.said.take() {
-            return Ok(said);
-        }
-        let drawn = json!({ "on": self.view.on });
-        let _ = (self.view.session).call("finish", drawn, STATUS_LIMIT);
-        let said = self.ended.recv_timeout(limit).ok();
-        said.context("Headless Studio ended in the middle of it")?
+    fn finish(&mut self, limit: Duration) -> Result<&Value> {
+        let said = match self.said.take() {
+            Some(said) => said,
+            None => {
+                let drawn = json!({ "on": self.view.on });
+                let _ = (self.view.session).call("finish", drawn, STATUS_LIMIT);
+                let said = self.ended.recv_timeout(limit).ok();
+                said.context("Headless Studio ended in the middle of it")??
+            }
+        };
+        Ok(self.said.insert(said))
     }
 }
 
@@ -299,9 +302,12 @@ impl Drop for Frames {
 }
 
 impl Film {
-    /// The next frame and when it was drawn; `None` without `wait` where it is
-    /// not drawn yet.
+    /// The next frame and when it was drawn. Without `wait` it ends the
+    /// recording, and `None` comes after its last frame.
     pub(crate) fn next(&mut self, wait: bool) -> Result<Option<(Picture, Instant)>> {
+        if !wait {
+            self.drawing.finish(CAPTURE_LIMIT)?;
+        }
         let (picture, drawn) = loop {
             if let Some(read) = self.read.pop_front() {
                 break read;
@@ -309,10 +315,10 @@ impl Film {
             let over = self.drawing.is_over()?;
             self.read.extend(self.left.take()?);
             if self.read.is_empty() {
-                ensure!(!over, "Play ended");
                 if !wait {
                     return Ok(None);
                 }
+                ensure!(!over, "Play ended");
                 thread::sleep(Duration::from_millis(2));
             }
         };
@@ -450,10 +456,12 @@ fn open_with(
         .join()
         .unwrap_or_else(|_| bail!("Opening the place in headless Studio failed"))
         .and_then(|status| {
-            // On a busy computer it answered nothing before this.
-            let late = engine.is_none().then(|| engine_in(&status)).flatten();
-            late.into_iter().for_each(started);
-            (engine.or(late)).context("Headless Studio names no engine")
+            // Another one than before where Roblox refused that Studio's version.
+            let opened = engine_in(&status).context("Headless Studio names no engine")?;
+            if engine != Some(opened) {
+                started(opened);
+            }
+            Ok(opened)
         });
     if opened.is_err() {
         let _ = session.close();
@@ -1334,104 +1342,129 @@ mod tests {
     /// The drawings that were asked for and ended.
     static DRAWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+    /// It draws five in a second, whatever was asked for.
+    fn write_frame(file: &Path, frame: u64, pixels: &[u8]) {
+        let part = file.with_extension("part");
+        crate::studio::input::write_png(&part, 2, 1, pixels, None).unwrap();
+        let drawn = SystemTime::UNIX_EPOCH + Duration::from_millis(frame * 200);
+        let written = fs::File::options().append(true).open(&part).unwrap();
+        written.set_modified(drawn).unwrap();
+        fs::rename(part, file).unwrap();
+    }
+
     /// Answers as the program does, whose place is `place` and whose engine
     /// has written its number beside it.
     fn answer(listener: TcpListener, place: PathBuf) {
         for stream in listener.incoming().flatten() {
-            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
-            assert_eq!(lines.next().as_deref(), Some("secret"));
-            let request = serde_json::from_str::<Value>(&lines.next().unwrap()).unwrap();
-            while place.with_file_name("hangs").exists() {
+            let place = place.clone();
+            thread::spawn(move || answer_one(&stream, &place));
+        }
+    }
+
+    fn answer_one(mut stream: &std::net::TcpStream, place: &Path) {
+        let wait_while = |is_so: &dyn Fn() -> bool| {
+            while is_so() {
                 thread::sleep(Duration::from_millis(10));
             }
-            let path = format!("Z:{}", place.to_string_lossy().replace('/', "\\"));
-            let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
-            let engine = engine.trim().parse::<u32>().ok();
-            let stopped = place.with_file_name("stopped");
-            let answer = match request["method"].as_str().unwrap() {
-                "status" if place.with_file_name("busy").exists() => json!({ "result": {} }),
-                method @ ("open" | "status") => {
-                    if method == "open" {
-                        assert_eq!(request["params"]["path"], path);
-                        thread::sleep(Duration::from_millis(200));
+        };
+        let mut lines = BufReader::new(stream).lines().map_while(Result::ok);
+        assert_eq!(lines.next().as_deref(), Some("secret"));
+        let request = serde_json::from_str::<Value>(&lines.next().unwrap()).unwrap();
+        let [hangs, refused, finished] =
+            ["hangs", "refused", "finished"].map(|name| place.with_file_name(name));
+        wait_while(&|| hangs.exists());
+        let path = format!("Z:{}", place.to_string_lossy().replace('/', "\\"));
+        let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
+        let engine = engine.trim().parse::<u32>().ok();
+        let stopped = place.with_file_name("stopped");
+        let answer = match request["method"].as_str().unwrap() {
+            "status" if place.with_file_name("busy").exists() => json!({ "result": {} }),
+            "status" if fs::remove_file(&refused).is_ok() => {
+                json!({ "result": { "processes": [{ "name": "edit", "pid": 1, "unix_pid": 1 }] } })
+            }
+            method @ ("open" | "status") => {
+                if method == "open" {
+                    assert_eq!(request["params"]["path"], path);
+                    wait_while(&|| refused.exists());
+                    thread::sleep(Duration::from_millis(200));
+                }
+                json!({ "result": {
+                    "signed_in": !place.with_file_name("signed-out").exists(),
+                    "unsaved": place.with_file_name("changed").exists(),
+                    "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
+                    "play": if stopped.exists() { "Stopped" } else { "Running(Solo)" },
+                    "ended": "it took 9 GB",
+                    "processes": [
+                        { "name": "edit", "pid": 32, "unix_pid": engine },
+                        { "name": "server", "pid": 36, "unix_pid": 7 },
+                    ],
+                } })
+            }
+            "capture" => {
+                let path = request["params"]["path"].as_str().unwrap();
+                let pixels = if request["params"]["on"] == "client" {
+                    [9; 8]
+                } else {
+                    [7; 8]
+                };
+                let file = vinegar::linux_path(path).unwrap();
+                let name = file.file_stem().unwrap().to_string_lossy();
+                let frames = (0..request["params"]["frames"].as_u64().unwrap_or(0).min(5))
+                    .map(|frame| file.with_file_name(format!("{name}-{frame:05}.png")));
+                let files = match frames.collect::<Vec<_>>() {
+                    frames if frames.is_empty() => vec![file.clone()],
+                    frames => frames,
+                };
+                let _ = fs::remove_file(&finished);
+                for (frame, file) in (0..).zip(files) {
+                    // One without sound goes on until it is told to finish.
+                    if frame == 4 && request["params"]["sound"] == false {
+                        wait_while(&|| !finished.exists());
                     }
-                    json!({ "result": {
-                        "signed_in": !place.with_file_name("signed-out").exists(),
-                        "unsaved": place.with_file_name("changed").exists(),
-                        "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
-                        "play": if stopped.exists() { "Stopped" } else { "Running(Solo)" },
-                        "ended": "it took 9 GB",
-                        "processes": [
-                            { "name": "edit", "pid": 32, "unix_pid": engine },
-                            { "name": "server", "pid": 36, "unix_pid": 7 },
-                        ],
-                    } })
+                    write_frame(&file, frame, &pixels);
                 }
-                "capture" => {
-                    let path = request["params"]["path"].as_str().unwrap();
-                    let pixels = if request["params"]["on"] == "client" {
-                        [9; 8]
-                    } else {
-                        [7; 8]
-                    };
-                    let file = vinegar::linux_path(path).unwrap();
-                    let name = file.file_stem().unwrap().to_string_lossy();
-                    let frames = (0..request["params"]["frames"].as_u64().unwrap_or(0).min(5))
-                        .map(|frame| file.with_file_name(format!("{name}-{frame:05}.png")));
-                    let files = match frames.collect::<Vec<_>>() {
-                        frames if frames.is_empty() => vec![file.clone()],
-                        frames => frames,
-                    };
-                    // It draws five in a second, whatever was asked for.
-                    for (frame, file) in (0..).zip(files) {
-                        let part = file.with_extension("part");
-                        crate::studio::input::write_png(&part, 2, 1, &pixels, None).unwrap();
-                        let drawn = SystemTime::UNIX_EPOCH + Duration::from_millis(frame * 200);
-                        let written = fs::File::options().append(true).open(&part).unwrap();
-                        written.set_modified(drawn).unwrap();
-                        fs::rename(part, file).unwrap();
-                    }
-                    if request["params"]["sound"] == true {
-                        let sound = sound::tests::wav(&[[0.5, -0.5]; 480]);
-                        let file = file.with_extension("wav");
-                        fs::write(&file, sound).unwrap();
-                        let written = fs::File::options().append(true).open(&file).unwrap();
-                        written.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-                    }
-                    let sound = path.replace(".png", ".wav");
-                    json!({ "result": { "sound": sound } })
+                if request["params"]["sound"] == true {
+                    let sound = sound::tests::wav(&[[0.5, -0.5]; 480]);
+                    let file = file.with_extension("wav");
+                    fs::write(&file, sound).unwrap();
+                    let written = fs::File::options().append(true).open(&file).unwrap();
+                    written.set_modified(SystemTime::UNIX_EPOCH).unwrap();
                 }
-                method @ ("draw" | "finish") => {
-                    let drawn = format!("{method} {}", request["params"]);
-                    DRAWN.lock_recover().push(drawn);
-                    json!({ "result": {} })
+                let sound = path.replace(".png", ".wav");
+                json!({ "result": { "sound": sound } })
+            }
+            method @ ("draw" | "finish") => {
+                let drawn = format!("{method} {}", request["params"]);
+                DRAWN.lock_recover().push(drawn);
+                if method == "finish" {
+                    fs::write(finished, "").unwrap();
                 }
-                "run" => {
-                    let changed = place.with_file_name("changed");
-                    assert!(!changed.exists(), "it knows of the change");
-                    fs::write(changed, "").unwrap();
-                    json!({ "result": { "values": [] } })
-                }
-                "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
-                "publish" => {
-                    let asked =
-                        json!({ "live": false, "timeout": 60, "universeId": 5, "placeId": 6 });
-                    assert_eq!(request["params"], asked);
-                    json!({ "result": {} })
-                }
-                "stop" => {
-                    fs::write(stopped, "").unwrap();
-                    json!({ "result": {} })
-                }
-                "close" => {
-                    assert!(stopped.exists(), "the game had no time to save");
-                    json!({ "result": {} })
-                }
-                method => json!({ "error": { "message": format!("no {method} here") } }),
-            };
-            // One that hung is no longer listened to.
-            let _ = writeln!(&stream, "{answer}");
-        }
+                json!({ "result": {} })
+            }
+            "run" => {
+                let changed = place.with_file_name("changed");
+                assert!(!changed.exists(), "it knows of the change");
+                fs::write(changed, "").unwrap();
+                json!({ "result": { "values": [] } })
+            }
+            "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
+            "publish" => {
+                let asked = json!({ "live": false, "timeout": 60, "universeId": 5, "placeId": 6 });
+                assert_eq!(request["params"], asked);
+                json!({ "result": {} })
+            }
+            "stop" => {
+                fs::write(stopped, "").unwrap();
+                json!({ "result": {} })
+            }
+            "close" => {
+                assert!(stopped.exists(), "the game had no time to save");
+                json!({ "result": {} })
+            }
+            method => json!({ "error": { "message": format!("no {method} here") } }),
+        };
+        // One that hung is no longer listened to.
+        let _ = writeln!(stream, "{answer}");
     }
 
     fn one_too_busy_to_answer_is_named_by_its_opening(
@@ -1443,6 +1476,19 @@ mod tests {
         let pid = start(&mut |pid| told = Some(pid));
         assert_eq!(told, Some(pid));
         crate::studio::input::terminate_studio_process(pid).unwrap();
+    }
+
+    fn the_engine_that_opened_the_place_is_the_one(
+        home: &StandIn,
+        start: impl Fn(&mut dyn FnMut(u32)) -> u32,
+    ) {
+        fs::write(home.0.join("refused"), "").unwrap();
+        let mut told = Vec::new();
+        let pid = start(&mut |pid| told.push(pid));
+        assert_eq!(told, [1, pid]);
+        let session = of(pid).unwrap();
+        crate::studio::input::terminate_studio_process(pid).unwrap();
+        session.forget();
     }
 
     fn one_that_was_left_half_open_is_not_opened_twice(
@@ -1533,6 +1579,10 @@ mod tests {
         assert!((before - 0.8).abs() < 0.1, "{before}");
         let error = after(5).next(true).unwrap_err().to_string();
         assert!(error.contains("Play ended"), "{error}");
+        let mut stopped = view.film(60.0, 1.0, false);
+        assert!(stopped.next(true).unwrap().is_some());
+        let rest = std::iter::from_fn(|| stopped.next(false).unwrap());
+        assert_eq!(rest.count(), 4, "drawn before it was told to finish");
         let heard = after(2).sound().unwrap();
         assert_eq!(heard.iter().map(|packet| packet.frames).sum::<u32>(), 480);
         let sample = f32::from_le_bytes(heard[0].payload[..4].try_into().unwrap());
@@ -1748,6 +1798,9 @@ mod tests {
         crate::studio::input::terminate_studio_process(engine).unwrap();
         opened.forget();
 
+        the_engine_that_opened_the_place_is_the_one(&home, |told| {
+            start(&home, "My Game.rbxl", told).unwrap()
+        });
         one_too_busy_to_answer_is_named_by_its_opening(&home, |told| {
             start(&home, "My Game.rbxl", told).unwrap()
         });
