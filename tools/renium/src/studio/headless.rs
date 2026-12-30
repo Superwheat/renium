@@ -976,11 +976,17 @@ impl Session {
         Ok(fs::write(self.place_file(), note.to_string())?)
     }
 
+    /// The name of the daemon that the command which started it uses, empty for
+    /// the default one.
+    pub(crate) fn daemon(&self) -> Option<String> {
+        let note = fs::read(self.place_file()).ok()?;
+        let note = serde_json::from_slice::<Value>(&note).ok()?;
+        Some(note[DAEMON].as_str()?.to_owned())
+    }
+
     /// Whether a command that uses the same daemon as this one started it.
     pub(crate) fn is_own(&self) -> bool {
-        let note = fs::read(self.place_file()).ok();
-        let note = note.and_then(|note| serde_json::from_slice::<Value>(&note).ok());
-        note.is_some_and(|note| note[DAEMON] == own_daemon())
+        self.daemon().is_some_and(|name| name == own_daemon())
     }
 
     /// Removes the files of a program that has ended or failed. One that was
@@ -1565,7 +1571,7 @@ mod tests {
         assert!(session.is_own() && session.place().is_some());
         let others = json!({ DAEMON: "another" }).to_string();
         fs::write(session.place_file(), others).unwrap();
-        assert!(!session.is_own());
+        assert!(!session.is_own() && session.daemon().as_deref() == Some("another"));
         let short = Duration::from_millis(100);
         let ends = thread::spawn(|| listener.accept().map(|_| listener).unwrap());
         let ended = session.call("status", json!({}), START_LIMIT).unwrap_err();
