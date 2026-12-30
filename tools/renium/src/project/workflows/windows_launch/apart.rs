@@ -250,7 +250,7 @@ impl Helper {
         let mut helper = Self::new()?;
         let arguments = helper.arguments.join(" ");
         let (sender, refusal) = mpsc::channel();
-        thread::spawn(move || ask_explorer(&program, &arguments).map_err(|e| sender.send(e)));
+        thread::spawn(move || with_com(|| ask_desktop(&program, &arguments)).map_err(|e| sender.send(e)));
         helper.refusal = Some(refusal);
         Some(helper)
     }
@@ -373,26 +373,26 @@ fn is_run_unasked(program: &Path) -> bool {
     is_plain && !Path::new(&origin).exists()
 }
 
-fn ask_explorer(program: &Path, arguments: &str) -> windows::core::Result<()> {
+fn with_com<T>(ask: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
     // SAFETY: what is made between the two calls is gone before the second.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let asked = ask_desktop(program, arguments);
+        let asked = ask();
         CoUninitialize();
         asked
     }
 }
 
-/// Lets the desktop itself open `program`, as browsers do after an update.
-fn ask_desktop(program: &Path, arguments: &str) -> windows::core::Result<()> {
+/// The desktop of this user. There is none before a new user has gone through
+/// the pages Windows shows first.
+fn desktop() -> windows::core::Result<IServiceProvider> {
     // SAFETY: COM is set up in this thread.
     unsafe {
         let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
-        let (place, nothing) = (VARIANT::from(0), VARIANT::default());
         let mut window = 0;
         let desktop = windows.FindWindowSW(
-            &place,
-            &nothing,
+            &VARIANT::from(0),
+            &VARIANT::default(),
             SWC_DESKTOP,
             &mut window,
             SWFO_NEEDDISPATCH,
@@ -400,13 +400,21 @@ fn ask_desktop(program: &Path, arguments: &str) -> windows::core::Result<()> {
         if !has_own_rights(window as isize as HWND) {
             return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
         }
-        let desktop: IServiceProvider = desktop.cast()?;
-        let browser: IShellBrowser = desktop.QueryService(&SID_STopLevelBrowser)?;
+        desktop.cast()
+    }
+}
+
+/// Lets the desktop itself open `program`, as browsers do after an update.
+fn ask_desktop(program: &Path, arguments: &str) -> windows::core::Result<()> {
+    // SAFETY: COM is set up in this thread.
+    unsafe {
+        let browser: IShellBrowser = desktop()?.QueryService(&SID_STopLevelBrowser)?;
         let view = browser.QueryActiveShellView()?;
         // Explorer gives this object out under no other name.
         let view: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
         let view: IShellFolderViewDual = view.cast()?;
         let shell: IShellDispatch2 = view.Application()?.cast()?;
+        let nothing = VARIANT::default();
         shell.ShellExecute(
             &BSTR::from_wide(&program.as_os_str().encode_wide().collect::<Vec<_>>()),
             &VARIANT::from(arguments),
@@ -502,10 +510,8 @@ pub(super) mod tests {
         assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
-    /// Whether there is an Explorer that starts programs for this user.
+    /// Whether Windows names a desktop, whose Explorer then has to start programs.
     pub(in super::super) fn has_explorer() -> bool {
-        // SAFETY: nothing is passed in.
-        let desktop = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow() };
-        super::has_own_rights(desktop)
+        super::with_com(|| super::desktop().map(drop)).is_ok()
     }
 }

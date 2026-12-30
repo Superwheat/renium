@@ -835,6 +835,7 @@ mod tests {
             }
         };
         if let Some(place) = std::env::var_os(PLACE).map(PathBuf::from) {
+            crate::app::output::log_everything();
             wait_for(place.join("go"));
             let system = std::env::var_os("SystemRoot").unwrap();
             let ping = Path::new(&system).join("System32/ping.exe");
@@ -854,7 +855,9 @@ mod tests {
             if !by_job {
                 starter.env("RENIUM_VIA_MCP", "1");
             }
-            let mut starter = starter.stdout(std::process::Stdio::null()).spawn().unwrap();
+            let said = std::fs::File::create(place.join("said")).unwrap();
+            let starter = starter.stdout(std::process::Stdio::null()).stderr(said);
+            let mut starter = starter.spawn().unwrap();
             // SAFETY: the job is a new one without limits, as chats run in, and is closed at last.
             let job = unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -879,8 +882,9 @@ mod tests {
             // SAFETY: the job is open: what stayed in it ends here at the latest.
             unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
             let _ = crate::studio::input::terminate_studio_process(pid);
+            let said = std::fs::read_to_string(place.join("said")).unwrap();
             let _ = std::fs::remove_dir_all(place);
-            assert!(runs || by_job && !has_explorer, "by_job: {by_job}");
+            assert!(runs || by_job && !has_explorer, "by_job: {by_job}, {said}");
         }
     }
 
