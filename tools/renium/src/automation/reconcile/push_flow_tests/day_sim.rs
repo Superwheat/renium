@@ -4609,6 +4609,46 @@ fn a_new_reference_follows_its_target_where_its_holder_moves_beside_it() -> Resu
 }
 
 #[test]
+fn a_removed_instance_is_asked_about_when_what_held_it_is_gone_too() -> Result<()> {
+    for command in ["pl", "pl ReplicatedStorage"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("old", "Old", "Folder", "root"),
+            ("tool", "Tool", "Folder", "old"),
+            ("part", "Part", "Folder", "tool"),
+            ("two", "Two", "ModuleScript", "root"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("pl")?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let tool = studio.nodes.get_mut("tool").context("no tool")?;
+            tool.parent = Some("two".into());
+            tool.attributes.insert("Kept".into(), "yes".into());
+        }
+        day.edit_row(json!({"op": "remove", "service": "ReplicatedStorage", "path": "tool"}))?;
+        day.studio.borrow_mut().nodes.remove("old");
+        day.run_next(command)?;
+        day.arm();
+        let setup = day.start(writing_pair())?;
+        let asked = setup.conflicts.iter().map(|conflict| &conflict.detail);
+        let asked = asked.cloned().collect::<Vec<_>>();
+        assert!(
+            asked.iter().any(|asked| asked.contains("Two/Tool")),
+            "{command}: {asked:?} {:?}",
+            setup.error
+        );
+        let [files, studio] = day.stand()?;
+        let has = |stand: &BTreeSet<String>| stand.iter().any(|place| place.contains("Tool"));
+        assert!(
+            !has(&files) && has(&studio),
+            "{command}: {files:?} {studio:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
@@ -7039,8 +7079,8 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
     run_seeds_and(
         6,
         &[
-            1640000333, 1640000417, 1610000020, 1610000117, 9, 11, 202, 455, 588, 813, 1017,
-            5000084, 5000089, 5000485, 6000107, 6000285, 6000464, 6000589, 6000594, 6000769,
+            1650000228, 1640000333, 1640000417, 1610000020, 1610000117, 9, 11, 202, 455, 588, 813,
+            1017, 5000084, 5000089, 5000485, 6000107, 6000285, 6000464, 6000589, 6000594, 6000769,
             6000891, 6000900, 6000934, 6001033, 6001276, 6001414, 6001976, 1054000134, 997100011,
             998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999, 1002001047,
             1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719, 1003002802,

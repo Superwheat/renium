@@ -3822,6 +3822,13 @@ fn without_own_changes(stores: [&Vec<u8>; 3], removed: &HashSet<String>) -> Resu
     own.retain(|id| had.get(id).is_none());
     own.extend(fell);
     own.extend(removed.iter().cloned());
+    // One to be decided would fall with what held it, which may be gone from
+    // both sides.
+    let is = files.rows()?;
+    for id in removed {
+        let above = std::iter::successors(had.parent(id), |above| had.parent(above));
+        own.extend(above.filter(|above| is.get(above).is_none()).cloned());
+    }
     with_change(&base, [&own_beside, &files], (None, &own))
 }
 

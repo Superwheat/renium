@@ -94,6 +94,7 @@
 - In a service without a store file, `rbx ps` no longer removes a script from Studio when you put a first script below it.
 - When Git brought back a store from before a script, a new script file beside it no longer makes the next `rbx lon` or `rbx ps` take that script out of Studio.
 - A script you moved to another service no longer comes back at its old place too, when Studio had deleted the folder it was in, `rbx pl -s` ran, and Studio opened an older save of the place.
+- An instance you removed in the files is asked about when Studio had moved and changed it and then deleted the folder it came from. After an `rbx pl`, the next `rbx lon` brought it back without asking.
 - A reference you add in Studio leads to its target when the files have moved what holds it to the service of that target and renamed the target. The files kept the old name, which led to nothing.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
 - The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
