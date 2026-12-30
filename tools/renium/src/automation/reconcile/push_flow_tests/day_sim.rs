@@ -4473,6 +4473,40 @@ fn a_built_place_tells_which_scripts_went_where_no_store_is() -> Result<()> {
 }
 
 #[test]
+fn a_script_missing_in_a_returned_store_stays_beside_a_new_one() -> Result<()> {
+    for last in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("one", "One", "ModuleScript", "root"),
+            ("two", "Two", "ModuleScript", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("pl")?;
+        let store = day.root.join("instances/ServerStorage.renium");
+        let held = fs::read(&store)?;
+        let folder = day.root.join("src/ServerStorage");
+        fs::write(folder.join("Three.luau"), "return 'three'\n")?;
+        day.run_next("ps")?;
+        fs::write(&store, held)?;
+        day.run_next("pl")?;
+        fs::write(folder.join("Four.luau"), "return 'four'\n")?;
+        day.run_next(last)?;
+        let expected = [
+            "ReplicatedStorage/One",
+            "ServerStorage/Four",
+            "ServerStorage/Three",
+            "ServerStorage/Two",
+        ];
+        let expected = expected
+            .map(String::from)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(day.stand()?, [expected.clone(), expected], "{last}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
