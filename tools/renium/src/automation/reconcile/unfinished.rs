@@ -514,15 +514,11 @@ mod tests {
     }
 
     /// Leaves the notes as the end of their process does, which removes none. A
-    /// program that another test starts holds the locks too until it runs.
+    /// program that another test starts has the files open too until it runs, so
+    /// closing them alone would not end the locks.
     fn stop(notes: impl IntoIterator<Item = Unfinished>) {
         for note in notes {
-            let path = note.path.clone();
-            drop(note);
-            let is_held = || File::open(&path).unwrap().try_lock().is_err();
-            while is_held() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            note.file.unlock().unwrap();
         }
     }
 
