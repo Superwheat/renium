@@ -256,7 +256,9 @@ fn synced_before(
         return Ok(Some(baseline.load(root, key)?));
     }
     let files = synced_files(context, bridge)?;
-    if files.hashes.is_empty() {
+    if files.hashes.is_empty()
+        && super::older_texts::older_in_studio(root, &files, sides, differences).is_empty()
+    {
         return Ok(None);
     }
     let files = (&files, &LeftAlone::default());

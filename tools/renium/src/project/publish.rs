@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -18,17 +20,27 @@ use crate::cloud;
 use crate::cloud::place_file::{validate_file, validate_size};
 use crate::editor::review::local_place_path_for_pid;
 use crate::rbx::model::RbxPlaceFormat;
+use crate::studio::automation::plugins::{self, OpenQuestion};
 use crate::studio::automation::studio_login::StudioLogin;
 use crate::studio::bridge::{BridgeApplicationError, BridgeServer, BridgeTarget};
 use crate::studio::headless;
+use crate::system::LockRecover;
 use crate::system::files::{absolutize_for_daemon, atomic_write_note, create_unique_directory};
 
 const PUBLISH_SECONDS: u64 = 120;
 const LIVE_SYNC_SETTLE_SECONDS: f64 = 20.0;
+const PUBLISH_AS: &str = "studioPublishAs";
 const STUDIO_PUBLISH_ACTION: &str = "publishToRobloxAction";
 const STUDIO_PUBLISH_WAIT: Duration = Duration::from_secs(600);
 const STUDIO_PUBLISH_VERSION_GRACE: Duration = Duration::from_secs(2);
 const STUDIO_PUBLISH_HISTORY_WAIT: Duration = Duration::from_secs(3);
+const STUDIO_PUBLISH_POLL: Duration = Duration::from_millis(500);
+/// Once a question has its answer, the log tells of the publish going on well
+/// within this time; where the question was closed it tells nothing.
+const STUDIO_ANSWER_WAIT: Duration = Duration::from_secs(10);
+const STUDIO_CANCEL_WAIT: Duration = Duration::from_secs(1);
+/// How long a publish runs before it says so, and between two such notes.
+const STUDIO_PUBLISH_NOTE: Duration = Duration::from_secs(30);
 const NO_DESTINATION: &str = "This place was opened from a file, and Renium has not published that file yet. `rbx publish --as PLACE_ID` publishes it to a place on Roblox, `rbx publish --as new` to a new private experience; from then on `rbx publish` alone takes this file there";
 const NEW_EXPERIENCE_URL: &str = "https://apis.roblox.com/universes/v1/universes/create";
 /// The empty baseplate from which Studio makes a new experience.
@@ -129,6 +141,13 @@ pub(crate) struct PublishArgs {
     allow_play: bool,
     #[arg(
         long,
+        value_name = "TEXT",
+        conflicts_with_all = ["publish_target", "dry_run"],
+        help = "Give this answer of the user to what Studio asked during the last publish, and wait for that publish; without TEXT only wait, after they answered in Studio"
+    )]
+    answer: Option<Option<String>>,
+    #[arg(
+        long,
         requires = "open_cloud",
         value_name = "SECONDS",
         default_value_t = cloud::LIVE_WAIT_DEFAULT_SECONDS,
@@ -154,6 +173,13 @@ fn validate_args(args: &PublishArgs) -> Result<()> {
 pub(crate) fn run(args: PublishArgs, project: Option<&Path>) -> Result<()> {
     validate_args(&args)?;
     let result = match (args.publish_as, args.open_cloud) {
+        _ if args.answer.is_some() => daemon_result(
+            op::PLACE_PUBLISH,
+            project,
+            json!({ "answer": args.answer.clone().flatten().unwrap_or_default(), "allowPending": true }),
+            true,
+            Some(&args.bridge),
+        )?,
         (Some(PublishAs::Place(target)), true) => publish_as_open_cloud(&args, project, target)?,
         (Some(target), _) => publish_as_from_studio(&args, project, target)?,
         (None, true) => open_cloud(&args, project)?,
@@ -170,7 +196,11 @@ pub(crate) fn run(args: PublishArgs, project: Option<&Path>) -> Result<()> {
     if app::output::compact_text_output() {
         compact_publish_result(&mut result);
     }
-    app::output::print_json_output(&result, false)
+    app::output::print_json_output(&result, false)?;
+    if result["ok"] == false {
+        return Err(app::output::ReportedFailure.into());
+    }
+    Ok(())
 }
 
 /// Text mode reports a successful publish by what changed: the version
@@ -387,20 +417,33 @@ pub(crate) fn studio_result(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let on_roblox = info.place_id.is_some_and(|id| id > 0);
     let root = Path::new(&context.root);
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
+    if let Some(answer) = parameters["answer"].as_str() {
+        return answered(context, bridge, runtime, answer);
+    }
+    if !dry_run
+        && windowless(pid).is_none()
+        && let Ok(Some(question)) = plugins::open_question(pid)
+    {
+        return Ok(match ASKED.lock_recover().get(runtime) {
+            Some(publishing) => publishing.asked(&question),
+            None => json!({
+                "ok": false,
+                "published": false,
+                "error": format!("Nothing is published: Studio's window has a question open. {}", question.text),
+                "answers": question.answers,
+                "next": "`rbx sp ANSWER` gives an answer; then publish again. Ask the user where it is theirs to decide",
+            }),
+        });
+    }
     // A place that Studio opened from a file has no destination of its own.
-    let file = match on_roblox {
-        true => None,
-        false => {
-            local_place_path_for_pid(bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?)
-                .and_then(|file| canonical_string(&file).ok())
-        }
-    };
+    let file = if on_roblox { None } else { place_file(pid) };
     let new_experience = parameters["newExperience"] == true;
     let target = match id("targetPlaceId") {
         _ if new_experience && dry_run => {
             return Ok(json!({
                 "ok": true, "published": false, "dryRun": true, "source": "studio",
-                "method": "studioPublishAs", "runtimeId": runtime,
+                "method": PUBLISH_AS, "runtimeId": runtime,
                 "note": "This makes a private experience of the Studio login's account and publishes there",
             }));
         }
@@ -415,9 +458,11 @@ pub(crate) fn studio_result(
             Some((Some(game), place))
         }
     };
+    let began = SystemTime::now();
     if let Some(target) = target {
-        let published =
-            studio_publish_as_result(context, parameters, bridge, runtime, target, dry_run);
+        let published = under_way(runtime, pid, || {
+            studio_publish_as_result(context, parameters, bridge, runtime, target, dry_run)
+        });
         let mut result = match target {
             (Some(game), place) if new_experience => published.with_context(|| {
                 format!(
@@ -426,28 +471,24 @@ pub(crate) fn studio_result(
             })?,
             _ => published?,
         };
-        if let (true, Some(file), Some(game), Some(place)) = (
-            result["published"] == true,
-            file,
-            result["gameId"].as_i64(),
-            result["placeId"].as_i64(),
-        ) {
-            match remember_published_file(root, file, (game, place)) {
-                Ok(false) => {}
-                Ok(true) => {
-                    result["note"] = json!("From now on `rbx publish` alone takes this file there");
-                }
-                Err(error) => {
-                    result["note"] = json!(format!(
-                        "It is published, but Renium could not note where: {error:#}"
-                    ));
-                }
-            }
-        }
+        note_published(root, bridge, runtime, file, began, &mut result);
         return Ok(result);
     }
-    let engine = windowless(bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?);
-    let began = SystemTime::now();
+    let mut result = under_way(runtime, pid, || {
+        publish_open_place(context, bridge, runtime, pid, dry_run)
+    })?;
+    note_published(root, bridge, runtime, None, began, &mut result);
+    Ok(result)
+}
+
+fn publish_open_place(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    runtime: &str,
+    pid: u32,
+    dry_run: bool,
+) -> Result<Value> {
+    let engine = windowless(pid);
     let result = bridge
         .call_for_runtime_with_timeout(
             "publishPlace",
@@ -462,8 +503,8 @@ pub(crate) fn studio_result(
             Some(Duration::from_secs(PUBLISH_SECONDS)),
         )
         .map_err(studio_failure)?;
-    let result = match crate::app::output::ensure_plugin_api_ok(&result) {
-        Ok(()) => match engine.filter(|_| !dry_run) {
+    match crate::app::output::ensure_plugin_api_ok(&result) {
+        Ok(()) => Ok(match engine.filter(|_| !dry_run) {
             Some(engine) => {
                 engine.publish(None, true, STUDIO_PUBLISH_WAIT)?;
                 let mut result = result;
@@ -472,17 +513,52 @@ pub(crate) fn studio_result(
                 result
             }
             None => result,
-        },
+        }),
         Err(error) if !dry_run && save_place_api_refused(&error.to_string()) => {
-            publish_with_studio_action(context, bridge, runtime, &result)?
+            publish_with_studio_action(context, bridge, runtime, &result)
         }
-        Err(error) => return Err(error),
-    };
-    if result["published"] == true {
-        let version = result["versionNumber"].as_u64().unwrap_or(0);
-        bridge.remember_publish(runtime, version, began);
+        Err(error) => Err(error),
     }
-    Ok(result)
+}
+
+/// The file that Studio `pid` opened its place from.
+fn place_file(pid: u32) -> Option<String> {
+    local_place_path_for_pid(pid).and_then(|file| canonical_string(&file).ok())
+}
+
+/// Remembers a publish that went through: where `file` goes from now on, or
+/// that the open place on Roblox has its last changes.
+fn note_published(
+    root: &Path,
+    bridge: &BridgeServer,
+    runtime: &str,
+    file: Option<String>,
+    began: SystemTime,
+    result: &mut Value,
+) {
+    if result["published"] != true {
+        return;
+    }
+    if result["method"] != PUBLISH_AS {
+        let version = result["versionNumber"].as_u64().unwrap_or(0);
+        return bridge.remember_publish(runtime, version, began);
+    }
+    let (Some(file), Some(game), Some(place)) =
+        (file, result["gameId"].as_i64(), result["placeId"].as_i64())
+    else {
+        return;
+    };
+    match remember_published_file(root, file, (game, place)) {
+        Ok(false) => {}
+        Ok(true) => {
+            result["note"] = json!("From now on `rbx publish` alone takes this file there");
+        }
+        Err(error) => {
+            result["note"] = json!(format!(
+                "It is published, but Renium could not note where: {error:#}"
+            ));
+        }
+    }
 }
 
 fn published_files_path(root: &Path) -> PathBuf {
@@ -758,11 +834,7 @@ fn publish_with_studio_action(
                 .unwrap_or("no detail")
         )
     })?;
-    let published = wait_for_studio_publish(&log, started, STUDIO_PUBLISH_WAIT)?;
-    let version = published
-        .version
-        .or_else(|| read_back_published_version(context, before_published));
-    Ok(json!({
+    let result = json!({
         "ok": true,
         "published": true,
         "dryRun": false,
@@ -773,9 +845,17 @@ fn publish_with_studio_action(
         "placeId": context.place_id,
         "window": outcome.window_title,
         "actionMatches": outcome.found,
-        "versionNumber": version,
         "url": format!("https://www.roblox.com/games/{}", context.place_id.unwrap_or_default()),
-    }))
+    });
+    let publishing = Publishing {
+        pid,
+        log,
+        since: started,
+        before: before_published,
+        asked: None,
+        result,
+    };
+    publishing.followed(context, runtime)
 }
 
 /// A Studio without a window has no Publish command, but its engine takes a
@@ -800,12 +880,12 @@ fn studio_publish_as_result(
         .filter(|&id| id > 0)
         .context("Roblox did not tell the universe of that place; pass --universe ID")?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
-    let mut result = json!({
+    let result = json!({
         "ok": true,
         "published": !saved && !dry_run,
         "dryRun": dry_run,
         "source": "studio",
-        "method": "studioPublishAs",
+        "method": PUBLISH_AS,
         "runtimeId": runtime,
         "sourceGameId": context.game_id,
         "sourcePlaceId": context.place_id,
@@ -822,18 +902,18 @@ fn studio_publish_as_result(
         Some(_) => {}
         None => {
             let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-            native_publish_as(pid, &info.place_name, target, &mut result)?;
+            return native_publish_as((context, runtime, pid), &info.place_name, target, result);
         }
     }
     Ok(result)
 }
 
 fn native_publish_as(
-    pid: u32,
+    (context, runtime, pid): (&BoundContext, &str, u32),
     place_name: &str,
     (target_universe, target_place): (i64, i64),
-    result: &mut Value,
-) -> Result<()> {
+    mut result: Value,
+) -> Result<Value> {
     let title = crate::studio::native::serializer::target_name(pid, place_name)?;
     let prepared = crate::studio::native::serializer::prepare_publish_as(
         pid,
@@ -845,7 +925,7 @@ fn native_publish_as(
     .context("Studio's native Publish As API could not be prepared on this Studio process")?;
     if result["dryRun"] == true {
         result["window"] = json!(prepared.window_title);
-        return Ok(());
+        return Ok(result);
     }
     let log = crate::studio::diagnosis::studio_log_for_process(
         pid,
@@ -860,19 +940,238 @@ fn native_publish_as(
     let window = prepared
         .publish()
         .context("Studio's native Publish As API could not be invoked on this Studio process")?;
-    let published = wait_for_studio_publish(&log, started, STUDIO_PUBLISH_WAIT)?;
     result["window"] = json!(window);
-    result["versionNumber"] = json!(published.version);
-    Ok(())
+    let publishing = Publishing {
+        pid,
+        log,
+        since: started,
+        before: None,
+        asked: None,
+        result,
+    };
+    publishing.followed(context, runtime)
 }
 
-struct StudioPublishReport {
-    version: Option<u64>,
+/// The publishes that wait for an answer in Studio's window, by its runtime.
+static ASKED: Mutex<BTreeMap<String, Publishing>> = Mutex::new(BTreeMap::new());
+/// When those began that a command waits for.
+static UNDER_WAY: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// A publish that a Studio with a window makes, whose log tells how it ends.
+struct Publishing {
+    pid: u32,
+    log: PathBuf,
+    since: SystemTime,
+    /// The newest published version before it, where Roblox told.
+    before: Option<Option<u64>>,
+    /// When its question was last seen open.
+    asked: Option<SystemTime>,
+    /// The answer once it has gone through.
+    result: Value,
+}
+
+/// Does `publish` in Studio `pid`, and meanwhile has `progress` know of it and
+/// tells the caller now and then that it still runs.
+fn under_way<T>(runtime: &str, pid: u32, publish: impl FnOnce() -> T) -> T {
+    let began = Instant::now();
+    UNDER_WAY.lock_recover().insert(runtime.to_owned(), began);
+    let share = crate::daemon::sharing_notices();
+    let (over, ended) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            share();
+            while ended.recv_timeout(STUDIO_PUBLISH_NOTE) == Err(RecvTimeoutError::Timeout) {
+                let window = match windowless(pid) {
+                    Some(_) => String::new(),
+                    None => match plugins::open_question(pid) {
+                        Ok(None) => "; its window asks nothing".to_owned(),
+                        Ok(Some(question)) => format!("; its window asks: {}", question.text),
+                        Err(_) => "; its window does not answer at the moment".to_owned(),
+                    },
+                };
+                crate::daemon::tell(&format!(
+                    "Studio has been publishing for {} s{window}",
+                    began.elapsed().as_secs()
+                ));
+            }
+        });
+        let result = publish();
+        drop(over);
+        UNDER_WAY.lock_recover().remove(runtime);
+        result
+    })
+}
+
+enum Outcome {
+    Published(Option<u64>),
+    Asks(OpenQuestion),
+    /// The question is gone and nothing went on from it.
+    Closed,
+    Failed(String),
+    /// The log told nothing in time.
+    Silent,
+}
+
+impl Publishing {
+    /// What came of it. Where Studio asks something first, it waits in `ASKED`
+    /// for `answered`.
+    fn followed(mut self, context: &BoundContext, runtime: &str) -> Result<Value> {
+        let outcome = self.outcome(STUDIO_PUBLISH_WAIT, STUDIO_ANSWER_WAIT)?;
+        self.told(context, runtime, outcome)
+    }
+
+    fn told(mut self, context: &BoundContext, runtime: &str, outcome: Outcome) -> Result<Value> {
+        match outcome {
+            Outcome::Published(version) => {
+                let version = version.or_else(|| read_back_published_version(context, self.before));
+                self.result["versionNumber"] = json!(version);
+                let refused = refused_grants(&fs::read(&self.log)?, self.since);
+                if !refused.is_empty() {
+                    self.result["warning"] = json!(format!(
+                        "It is published, but Roblox did not let the game use these assets, so they do not load there: {}",
+                        refused.into_iter().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                Ok(self.result)
+            }
+            Outcome::Asks(question) => {
+                let asked = self.asked(&question);
+                ASKED.lock_recover().insert(runtime.to_owned(), self);
+                Ok(asked)
+            }
+            Outcome::Closed => bail!(
+                "Nothing is published: Studio's question was closed without an answer, and its log tells of no publish since. {}",
+                self.again()
+            ),
+            Outcome::Failed(detail) => {
+                bail!("Studio reported the publish did not complete: {detail}")
+            }
+            Outcome::Silent => bail!(
+                "Studio's Publish command was triggered but its log reported no result within {} seconds; check the place's Version History before retrying",
+                STUDIO_PUBLISH_WAIT.as_secs()
+            ),
+        }
+    }
+
+    /// How to publish there again. A new experience is made by then.
+    fn again(&self) -> String {
+        match self.result["placeId"].as_i64() {
+            Some(place) if self.result["method"] == PUBLISH_AS => {
+                format!("`rbx publish --as {place}` starts it again")
+            }
+            _ => "`rbx publish` starts it again".to_owned(),
+        }
+    }
+
+    fn asked(&self, question: &OpenQuestion) -> Value {
+        let first = question.answers.first().map_or("ANSWER", String::as_str);
+        json!({
+            "ok": false,
+            "published": false,
+            "gameId": self.result["gameId"],
+            "placeId": self.result["placeId"],
+            "error": format!("Nothing is published yet, Studio asks: {}", question.text),
+            "answers": question.answers,
+            "next": format!(
+                "The user decides that: tell them what Studio asks and the answers. `rbx publish --answer \"{first}\"` gives the one they chose and waits for the publish; `rbx publish --answer` alone waits for it after they answered in Studio"
+            ),
+        })
+    }
+
+    // Windows leaves a log's modified time stale while Studio holds it open, so
+    // the log is re-read and only the timestamps inside the lines decide.
+    fn outcome(&mut self, limit: Duration, answered: Duration) -> Result<Outcome> {
+        let started = Instant::now();
+        let mut open_at = started;
+        let mut succeeded_at: Option<Instant> = None;
+        let mut asked = None;
+        loop {
+            let mut version = None;
+            let mut succeeded = false;
+            let mut goes_on = false;
+            let bytes = fs::read(&self.log)
+                .with_context(|| format!("Could not read {}", self.log.display()))?;
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines().rev().take(4000) {
+                match studio_publish_event(line, self.since) {
+                    Some(StudioPublishEvent::Succeeded { version: found }) => {
+                        succeeded = true;
+                        version = version.or(found);
+                    }
+                    Some(StudioPublishEvent::ToAnotherPlace) => {
+                        return Ok(Outcome::Published(None));
+                    }
+                    Some(StudioPublishEvent::GoesOn(at)) => {
+                        goes_on |= self.asked.is_some_and(|asked| at > asked);
+                    }
+                    Some(StudioPublishEvent::Failed(detail)) => {
+                        return Ok(Outcome::Failed(detail));
+                    }
+                    None => {}
+                }
+            }
+            if succeeded {
+                let first = *succeeded_at.get_or_insert_with(Instant::now);
+                if version.is_some() || first.elapsed() >= STUDIO_PUBLISH_VERSION_GRACE {
+                    return Ok(Outcome::Published(version));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            ensure!(
+                crate::daemon::is_process_alive(self.pid),
+                "Studio closed before its log told how the publish ended; check the place's Version History before retrying"
+            );
+            // One that stays open: Studio closes some by itself.
+            let question = plugins::open_question(self.pid);
+            let answers = question.is_ok();
+            let question = question.ok().flatten();
+            if question.is_some() || !answers {
+                open_at = Instant::now();
+            }
+            if question.is_some() {
+                self.asked = Some(SystemTime::now());
+            }
+            if self.asked.is_some() && !goes_on && open_at.elapsed() >= answered {
+                return Ok(Outcome::Closed);
+            }
+            if let Some(question) = question.clone().filter(|_| question == asked) {
+                return Ok(Outcome::Asks(question));
+            }
+            asked = question;
+            if started.elapsed() >= limit {
+                return Ok(Outcome::Silent);
+            }
+            std::thread::sleep(STUDIO_PUBLISH_POLL);
+        }
+    }
+}
+
+/// The assets, each with the reason, that Roblox did not grant to the game when
+/// the user agreed. Studio publishes without them all the same.
+fn refused_grants(log: &[u8], since: SystemTime) -> BTreeSet<String> {
+    let log = String::from_utf8_lossy(log);
+    let refused = log.lines().rev().take(4000).filter_map(|line| {
+        let (stamp, rest) = line.split_once(',')?;
+        let (_, refused) = rest.split_once("Failed to grant universe [")?;
+        let (asset, reason) = refused
+            .split_once("permission to asset [")?
+            .1
+            .split_once(']')?;
+        let reason = reason.trim_start_matches(':').trim();
+        (humantime_parse(stamp)? >= since).then(|| format!("{asset} ({reason})"))
+    });
+    refused.collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum StudioPublishEvent {
-    Succeeded { version: Option<u64> },
+    Succeeded {
+        version: Option<u64>,
+    },
+    /// It went through to a place that is not the open one: no version follows.
+    ToAnotherPlace,
+    GoesOn(SystemTime),
     Failed(String),
 }
 
@@ -896,6 +1195,9 @@ fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEv
     let stamped = humantime_parse(stamp)?;
     if stamped < since {
         return None;
+    }
+    if rest.contains("[FLog::CreatorOutput] Published ") && rest.contains("you are still editing") {
+        return Some(StudioPublishEvent::ToAnotherPlace);
     }
     if rest.contains("[FLog::PublishSessionStateController] Go to PublishSuccessful")
         || rest.contains("[FLog::CreatorOutput] Place published.")
@@ -926,6 +1228,11 @@ fn studio_publish_event(line: &str, since: SystemTime) -> Option<StudioPublishEv
         || rest.contains("PublishPlaceToRobloxIsCanceled")
     {
         return Some(StudioPublishEvent::Failed(rest.trim().to_string()));
+    }
+    if rest.contains("[FLog::PublishSessionStateController] Go to ")
+        || rest.contains("[FLog::AssetPrivacyPermissionsManager]")
+    {
+        return Some(StudioPublishEvent::GoesOn(stamped));
     }
     None
 }
@@ -1000,66 +1307,53 @@ fn read_back_published_version(
     }
 }
 
-// Windows leaves a log's modified time stale while Studio holds it open, so
-// the log is re-read and only the timestamps inside the lines decide.
-fn wait_for_studio_publish(
-    log: &Path,
-    since: SystemTime,
-    limit: Duration,
-) -> Result<StudioPublishReport> {
-    wait_for_studio_publish_with_grace(
-        log,
-        since,
-        limit,
-        STUDIO_PUBLISH_VERSION_GRACE,
-        Duration::from_millis(200),
-    )
+/// Gives the question of the publish that waits in this Studio its answer, or
+/// none where the user gave it there, and follows that publish.
+fn answered(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    runtime: &str,
+    answer: &str,
+) -> Result<Value> {
+    let mut publishing = (ASKED.lock_recover().remove(runtime))
+        .context("No publish of this Studio waits for an answer. `rbx publish` starts one, and `rbx sp ANSWER` answers any other question of Studio")?;
+    let mut wait = STUDIO_ANSWER_WAIT;
+    if !answer.is_empty() && plugins::open_question(publishing.pid)?.is_some() {
+        publishing.asked = Some(SystemTime::now());
+        match plugins::answer_question(publishing.pid, answer) {
+            Ok(true) => wait = STUDIO_CANCEL_WAIT,
+            Ok(false) => {}
+            Err(error) => {
+                ASKED.lock_recover().insert(runtime.to_owned(), publishing);
+                return Err(error);
+            }
+        }
+    }
+    let (pid, began) = (publishing.pid, publishing.since);
+    let outcome = under_way(runtime, publishing.pid, || {
+        publishing.outcome(STUDIO_PUBLISH_WAIT, wait)
+    })?;
+    if wait == STUDIO_CANCEL_WAIT && matches!(outcome, Outcome::Failed(_) | Outcome::Closed) {
+        let note = format!("Cancelled, nothing is published. {}", publishing.again());
+        return Ok(json!({ "ok": true, "published": false, "note": note }));
+    }
+    let mut result = publishing.told(context, runtime, outcome)?;
+    let root = Path::new(&context.root);
+    note_published(root, bridge, runtime, place_file(pid), began, &mut result);
+    Ok(result)
 }
 
-fn wait_for_studio_publish_with_grace(
-    log: &Path,
-    since: SystemTime,
-    limit: Duration,
-    version_grace: Duration,
-    poll: Duration,
-) -> Result<StudioPublishReport> {
-    let deadline = Instant::now() + limit;
-    let mut version = None;
-    let mut succeeded_at: Option<Instant> = None;
-    loop {
-        let mut succeeded = false;
-        let bytes = fs::read(log).with_context(|| format!("Could not read {}", log.display()))?;
-        let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines().rev().take(4000) {
-            match studio_publish_event(line, since) {
-                Some(StudioPublishEvent::Succeeded { version: found }) => {
-                    succeeded = true;
-                    version = version.or(found);
-                }
-                Some(StudioPublishEvent::Failed(detail)) => {
-                    bail!("Studio reported the publish did not complete: {detail}");
-                }
-                None => {}
-            }
-        }
-        if succeeded {
-            if version.is_some() {
-                return Ok(StudioPublishReport { version });
-            }
-            let first = *succeeded_at.get_or_insert_with(Instant::now);
-            if first.elapsed() >= version_grace || Instant::now() >= deadline {
-                return Ok(StudioPublishReport { version });
-            }
-            std::thread::sleep(poll);
-            continue;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "Studio's Publish command was triggered but its log reported no result within {} seconds; check the place's Version History before retrying",
-            limit.as_secs()
-        );
-        std::thread::sleep(Duration::from_millis(500));
+/// How far the last publish of `runtime` is, while it has not ended.
+pub(crate) fn progress(runtime: &str) -> Option<String> {
+    if let Some(began) = UNDER_WAY.lock_recover().get(runtime) {
+        return Some(format!("under way for {} s", began.elapsed().as_secs()));
     }
+    let pid = ASKED.lock_recover().get(runtime)?.pid;
+    let question = plugins::open_question(pid).ok()??;
+    Some(format!(
+        "waits for an answer (`rbx publish --answer`): {}",
+        question.text
+    ))
 }
 
 fn studio_failure(error: anyhow::Error) -> anyhow::Error {
@@ -1553,6 +1847,11 @@ mod tests {
         }
         assert!(validate_args(&args(&["rbx", "publish", "--as", "new", "--open-cloud"])).is_err());
         assert!(args(&["rbx", "publish", "--dry-run"]).dry_run);
+        assert_eq!(args(&["rbx", "publish", "--answer"]).answer, Some(None));
+        let given = args(&["rbx", "publish", "--answer", "Cancel"]).answer;
+        assert_eq!(given, Some(Some("Cancel".to_owned())));
+        let other = ["rbx", "publish", "--answer", "Cancel", "--as", "5"];
+        assert!(crate::cli::Cli::try_parse_from(other).is_err());
         assert!(args(&["rbx", "publish", "--open-cloud"]).open_cloud);
         for options in [
             vec!["--file", "place.rbxl"],
@@ -1632,6 +1931,68 @@ mod tests {
         assert!(!save_place_api_refused("connection closed"));
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    }
+
+    #[test]
+    fn a_publish_ends_with_what_the_log_of_its_studio_tells() {
+        let root = crate::tests::support::temp_dir("publish-outcome");
+        let log = root.join("studio.log");
+        let line = |text: &str| format!("2026-09-22T13:15:11.403Z,1,a8fc,6,Info {text}\n");
+        let outcome_of = |pid: u32, text: String, asked: bool| {
+            fs::write(&log, text).unwrap();
+            let since = humantime_parse("2026-09-22T13:15:00.000Z").unwrap();
+            let mut publishing = Publishing {
+                pid,
+                log: log.clone(),
+                since,
+                before: None,
+                asked: asked.then_some(since),
+                result: json!({ "gameId": 1, "placeId": 2 }),
+            };
+            publishing.outcome(Duration::ZERO, Duration::ZERO)
+        };
+        let outcome = |pid, text| outcome_of(pid, text, false);
+        let own = std::process::id();
+        let version = line("[FLog::CreatorOutput] Add publish notes to v7");
+        assert!(matches!(
+            outcome(own, version),
+            Ok(Outcome::Published(Some(7)))
+        ));
+        let failed = line("[FLog::PublishSessionStateController] Go to PublishFailed");
+        assert!(matches!(outcome(own, failed), Ok(Outcome::Failed(_))));
+        let elsewhere = line(
+            "[FLog::CreatorOutput] Published \"a.rbxl\" to Roblox, but you are still editing \"a.rbxl\".",
+        );
+        assert!(matches!(
+            outcome(own, elsewhere),
+            Ok(Outcome::Published(None))
+        ));
+        assert!(matches!(outcome(own, String::new()), Ok(Outcome::Silent)));
+        // Its question is gone: the log tells whether the answer published.
+        let goes_on = line("[FLog::PublishSessionStateController] Go to PublishInProgress");
+        assert!(matches!(
+            outcome_of(own, goes_on, true),
+            Ok(Outcome::Silent)
+        ));
+        assert!(matches!(
+            outcome_of(own, String::new(), true),
+            Ok(Outcome::Closed)
+        ));
+        let mut ended = crate::tests::support::sleeper();
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        let closed = outcome(ended.id(), String::new()).err().unwrap();
+        assert!(
+            closed.to_string().starts_with("Studio closed"),
+            "{closed:#}"
+        );
+        let refused = "[FLog::AssetPrivacyPermissionsManager] Failed to grant universe [1] permission to asset [72]: CannotManageAsset";
+        let log = line(refused) + &line("[FLog::CreatorOutput] Place published.");
+        let since = |stamp| humantime_parse(stamp).unwrap();
+        let told = refused_grants(log.as_bytes(), since("2026-09-22T13:15:00.000Z"));
+        assert_eq!(told, BTreeSet::from(["72 (CannotManageAsset)".to_owned()]));
+        assert!(refused_grants(log.as_bytes(), since("2026-09-22T13:16:00.000Z")).is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

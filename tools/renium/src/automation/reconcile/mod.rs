@@ -90,6 +90,7 @@ mod mapped;
 mod merge;
 mod moved_files;
 mod moves_across;
+mod older_texts;
 mod open_place;
 mod own_changes;
 mod pairing;
