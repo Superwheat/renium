@@ -85,6 +85,7 @@ void startPanels()
         renium_panels::start(task);
         renium_mesh_wait::install();
         renium_settings_wait::install();
+        renium_test_copy::install();
     }
 #endif
 }
@@ -285,8 +286,9 @@ extern "C" bool ReniumLaunchGuardInstalled()
 extern "C" bool ReniumFindPanels()
 {
 #if defined(__arm64__)
-    const bool changed[] = {renium_panels::install(), renium_mesh_wait::install(), renium_settings_wait::install()};
-    return changed[0] && changed[1] && changed[2];
+    const bool changed[] = {renium_panels::install(), renium_mesh_wait::install(), renium_settings_wait::install(),
+        renium_test_copy::install()};
+    return changed[0] && changed[1] && changed[2] && changed[3];
 #else
     return false;
 #endif

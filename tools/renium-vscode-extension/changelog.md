@@ -4,6 +4,7 @@
 
 ### Improved
 
+- **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
@@ -20,6 +21,9 @@
 - `rbx so FILE` says within seconds that the Studio with that place works with another Renium background process, and which one. It waited two minutes before it gave up.
 - `rbx so PLACE_ID` opens a place that `rbx pa` added to the project of a local file. It asked for the universe ID instead.
 - `rbx perf analyze --scope NAME` says when a capture only names a scope that never ran. It answered that there is no such scope and offered the same name as the nearest one.
+- After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
+- `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
+- When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
 
 ## 0.8.0 - 2026-12-30
 

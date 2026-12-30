@@ -305,15 +305,22 @@ jobs:
   # Studio on Linux is the Windows program in Wine, and there Renium's Windows
   # program does what it does on Windows. The updater of Renium 0.7.6 fetches no
   # plugin on Linux, so the core brings it and the first run places it.
+  # On an ARM machine, because the build machine cannot start that program.
   linux:
     name: Linux packages
     needs: [verify-tag, cli, integration]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+
+      - name: Start the packaged ARM program
+        run: |
+          version="${{ needs.verify-tag.outputs.version }}"
+          unzip -q "artifacts/cli-Linux-ARM64/renium-$version-linux-arm64.zip" renium -d "$RUNNER_TEMP/arm64"
+          [ "$("$RUNNER_TEMP/arm64/renium" --version)" = "renium $version" ]
 
       - name: Add the plugin and the Windows program
         run: |

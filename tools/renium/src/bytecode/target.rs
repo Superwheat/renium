@@ -392,7 +392,8 @@ impl<'a> Target<'a> {
 
     pub(crate) fn of(selector: &'a BytecodeInstanceSelectorArgs) -> Result<Self> {
         let path = given(selector.path_segments_json.as_deref());
-        let target = given(selector.target.as_deref());
+        // A dot stands for the service itself, as if none were given.
+        let target = given(selector.target.as_deref()).filter(|target| *target != ".");
         if path.is_some() && target.is_some() {
             bail!(ONE_TARGET);
         }

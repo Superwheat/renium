@@ -1808,6 +1808,9 @@ fn set_property_edits_the_service_root_and_references() {
         fx.both(&["bg", "-f", &store, "-p", "Gravity"]),
         json!(100.0)
     );
+    fx.text(&["bs", "-f", &store, ".", "-p", "Gravity=90"]).ok();
+    assert_eq!(fx.both(&["bg", "-f", &store, ".", "Gravity"]), json!(90));
+    fx.text(&["br", "-f", &store, "."]).err();
     let mut lighting = settings_instance("lt", "Lighting", "Lighting", None);
     let style = json!({"_type": "EnumItem", "name": "Soft"});
     lighting.properties.insert("LightingStyle".into(), style);
@@ -1819,6 +1822,18 @@ fn set_property_edits_the_service_root_and_references() {
         refused.contains("`rbx bs Lighting LightingStyle=Realistic`"),
         "{refused}"
     );
+    let has_time = || {
+        let lighting = &fx.read_store("Lighting").instances[0];
+        lighting.properties.contains_key("TimeOfDay")
+    };
+    let clock = |value: &[&str]| {
+        fx.text(&[&["bs", "-f", &lighting, "-p", "ClockTime"], value].concat())
+            .ok()
+    };
+    clock(&["--num", "18"]);
+    assert!(has_time());
+    clock(&["--null"]);
+    assert!(!has_time());
     let set_value =
         |value: &str| fx.text(&["bs", "-f", &store, "Target", "-p", "Value", "-j", value]);
     assert_eq!(
@@ -2073,4 +2088,26 @@ fn inspect_with_a_depth_keeps_the_requested_fields() {
         .find(|node| node["n"] == "Door")
         .unwrap();
     assert_eq!(door["props"], door_props(), "{below}");
+}
+
+#[test]
+fn set_property_takes_a_place_back_to_its_default() {
+    let fx = Fixture::new("set-place-null");
+    let store = fx.store_arg("Workspace");
+    let set = |args: &[&str]| {
+        fx.text(&[&["bs", "-f", &store, "Lobby.Door", "-p"], args].concat())
+            .ok()
+    };
+    let get = |property: &str| fx.both(&["bg", "-f", &store, "Door", property]);
+    set(&["Position", "-j", "[1,2,3]"]);
+    set(&["Orientation", "-j", "[0,90,0]"]);
+    set(&["Position", "--null"]);
+    assert_eq!(
+        get("Position"),
+        json!({"_type": "Vector3", "x": 0.0, "y": 0.0, "z": 0.0})
+    );
+    assert_eq!(
+        get("Orientation"),
+        json!({"_type": "Vector3", "x": 0.0, "y": 90.0, "z": 0.0})
+    );
 }

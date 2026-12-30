@@ -91,7 +91,12 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
     let id = image.uuid.map(|byte| format!("{byte:02x}")).concat();
     let path = crate::app::update::user_data_dir()?.join(format!("panels-{id}.txt"));
     let rva = |address| address - image.base;
-    let found = [build.panels(), build.mesh_wait(), build.settings_wait()];
+    let found = [
+        build.panels(),
+        build.mesh_wait(),
+        build.settings_wait(),
+        build.test_copy(),
+    ];
     let text = found
         .iter()
         .flatten()

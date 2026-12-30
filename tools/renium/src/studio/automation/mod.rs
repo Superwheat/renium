@@ -4638,6 +4638,14 @@ fn start_play_with_retries(
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
+    let plan = match plan {
+        PlayLaunchPlan::Play
+            if args.trial.is_some() && !edit.as_ref().is_ok_and(|pid| Trial::fits_play(*pid)) =>
+        {
+            PlayLaunchPlan::Multi(1)
+        }
+        plan => plan,
+    };
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
     if plan.players().is_none()
@@ -4907,9 +4915,14 @@ fn start_attempt(
                     )));
                 }
                 result["trial"] = json!(trial.said);
-                result["note"] = json!(
-                    "it has a server of its own; the project and Studio's Edit window keep their scripts, and the next start runs those"
-                );
+                let server = if own_processes {
+                    "it has a server of its own; "
+                } else {
+                    ""
+                };
+                result["note"] = json!(format!(
+                    "{server}the project and Studio's Edit window keep their scripts, and the next start runs those"
+                ));
                 if !trial.varies.is_empty() {
                     result["stillRandom"] = json!(trial.varies);
                 }
@@ -5568,11 +5581,6 @@ const RESTART_NOTHING_KNOWN: &str = "No session was running and none started by 
 /// play` beside it asks for a server of its own.
 fn asked_plan(args: &StartStopPlayArgs) -> Option<PlayLaunchPlan> {
     match (args.players, args.mode.as_deref()) {
-        // Only a server of its own opens a copy of the place that can hold
-        // other scripts.
-        (None | Some(1), None | Some("play")) if args.trial.is_some() => {
-            Some(PlayLaunchPlan::Multi(1))
-        }
         (Some(1), None) | (None, Some("play")) => Some(PlayLaunchPlan::Play),
         (Some(players), _) => Some(PlayLaunchPlan::Multi(players)),
         (None, mode) => mode.map(|_| PlayLaunchPlan::Run),
@@ -5588,9 +5596,10 @@ fn restart_plan(
         return (plan, None);
     }
     match previous {
-        // Device and network checks need a client. Keep an existing multiplayer count.
+        // Device and network checks and trials need a client. Keep an existing multiplayer count.
         Some(PlayLaunchPlan::Run)
             if args.net.is_some()
+                || args.trial.is_some()
                 || args
                     .device
                     .as_deref()

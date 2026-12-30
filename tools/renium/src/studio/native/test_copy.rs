@@ -1,5 +1,5 @@
 //! Puts the scripts a test tries into the copy that Studio writes of the place
-//! for it. The copy is a place file; only the parts that name instances and
+//! for it. The copy is a place file, also where Studio keeps it in memory; only the parts that name instances and
 //! hold scripts are read, the others stay as Studio wrote them.
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,9 +36,10 @@ impl Swap {
     }
 }
 
-/// Waits for the server of a test, which names the copy of the place it is
-/// about to open in `folder` and goes on once that folder is gone. An engine
-/// without a window leaves the copy itself there and waits until it is ready.
+/// Waits for a test, whose server names the copy of the place it is about to
+/// open in `folder` and goes on once that folder is gone. An ordinary Play and
+/// an engine without a window leave the copy itself there and wait until it is
+/// ready.
 struct Waiting {
     folder: PathBuf,
     work: JoinHandle<Result<()>>,
@@ -46,8 +47,7 @@ struct Waiting {
 
 static WAITING: Mutex<BTreeMap<u32, Waiting>> = Mutex::new(BTreeMap::new());
 
-/// Has the next test with a server of its own that this Studio starts run
-/// `swaps`.
+/// Has the next test that this Studio starts run `swaps`.
 pub(crate) fn try_scripts(pid: u32, swaps: &[Swap]) -> Result<()> {
     wait_in(format!("test-copy-{pid}"), pid, swaps).map(drop)
 }

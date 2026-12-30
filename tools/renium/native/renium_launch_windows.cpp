@@ -849,6 +849,7 @@ static void startTest()
     renium_panels::start(renium_players::value(own, "-task"), renium_players::value(own, "-parentPid"));
     renium_mesh_wait::install();
     renium_settings_wait::install();
+    renium_test_copy::install();
 #endif
     renium_players::start();
 }
@@ -983,6 +984,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumFindPanels(
         renium_panels::install();
         renium_mesh_wait::install();
         renium_settings_wait::install();
+        renium_test_copy::install();
     }
 #endif
     return CallNextHookEx(nullptr, code, wparam, lparam);

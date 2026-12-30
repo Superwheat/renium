@@ -1,8 +1,17 @@
-// The server of a test waits for Renium only where that left a folder for it.
+// A test waits for Renium only where that left a folder for it.
 #include "../renium_test_copy.h"
 
 #include <cstdio>
 #include <cstdlib>
+#ifdef _M_X64
+#define STUDIO __declspec(noinline)
+static bool holdsForeground() { return false; }
+#elif defined(__arm64__)
+#define STUDIO __attribute__((optnone, noinline))
+#endif
+#ifdef __APPLE__
+extern "C" bool ReniumStudioIsActive() { return false; }
+#endif
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
@@ -23,6 +32,50 @@ static std::chrono::duration<double> started(const char* task)
     renium_test_copy::start({"Studio", "-task", task, "-parentPid", "7"});
     return std::chrono::steady_clock::now() - began;
 }
+
+#ifdef STUDIO
+// Plays Studio, which writes a place into a text for an ordinary Play.
+static STUDIO void* studioWrites(std::string* copy, const std::string* place, int flags, void* a, void* b, void* c, void* d)
+{
+    *copy = flags == 0x240 && !a && !b && !c && d == copy ? *place : "an argument is lost";
+    return copy;
+}
+
+static STUDIO std::string studioPlays(const std::string& place)
+{
+    std::string copy;
+    if (studioWrites(&copy, &place, 0x240, nullptr, nullptr, nullptr, &copy) != &copy)
+        copy = "the answer is lost";
+    // Studio frees it and goes on to write into it as its own.
+    copy += "!";
+    return copy;
+}
+
+static bool leavePlace()
+{
+    const auto to = reinterpret_cast<std::uintptr_t>(studioWrites), from = reinterpret_cast<std::uintptr_t>(studioPlays);
+#ifdef _WIN32
+    const auto* image = reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
+    const auto start = reinterpret_cast<std::uintptr_t>(image);
+    const auto file = renium_panels::placesFile(image);
+    const auto isCall = [&](std::uintptr_t at) {
+        return renium_panels::isAsKnown(
+            image, {"copy", static_cast<std::uint32_t>(at - start), static_cast<std::uint32_t>(to - start)});
+    };
+    constexpr int kStep = 1;
+#else
+    const auto studio = renium_panels::program(0);
+    const auto start = studio.start;
+    const auto file = renium_panels::placesFile(studio);
+    const auto isCall = [&](std::uintptr_t at) { return renium_panels::isAsKnown(studio, {"copy", at, to}); };
+    constexpr int kStep = 4;
+#endif
+    for (auto at = from; at < from + 0x400; at += kStep)
+        if (isCall(at))
+            return static_cast<bool>(std::ofstream(file) << "copy " << std::hex << at - start << ' ' << to - start << '\n');
+    return false;
+}
+#endif
 
 int main()
 {
@@ -60,6 +113,40 @@ int main()
     fs::create_directories(folder);
     const auto alone = started("StartServer");
     check(alone >= 4s && alone < 10s && !fs::exists(folder), "a folder nobody serves holds one server up for seconds");
+#ifdef STUDIO
+    const std::string scripts(100'000, 's'), tried(300'000, 't');
+    const auto own = renium_test_copy::folderOf(std::to_string(renium_players::self()));
+    check(!renium_test_copy::install() && studioPlays(scripts) == scripts + "!", "a call was changed without a file");
+    check(leavePlace() && renium_test_copy::install(), "the call of the file was not found");
+    check(studioPlays(scripts) == scripts + "!", "a Play without a folder keeps its scripts");
+    for (const auto& ready : {std::string("short"), scripts, tried})
+    {
+        fs::create_directories(own);
+        std::thread puts([&] {
+            while (!fs::exists(own / "place.rbxl"))
+                std::this_thread::sleep_for(1ms);
+            fs::rename(own / "place.rbxl", own / "taken.rbxl");
+            std::string text;
+            std::ifstream(own / "taken.rbxl", std::ios::binary) >> text;
+            check(text == scripts, "Renium gets the copy as Studio wrote it");
+            std::ofstream(own / "taken.rbxl", std::ios::binary | std::ios::trunc) << ready;
+            fs::rename(own / "taken.rbxl", own / "ready.rbxl");
+        });
+        check(studioPlays(scripts) == ready + "!" && !fs::exists(own), "an ordinary Play gets its copy back changed");
+        puts.join();
+    }
+    fs::create_directories(own);
+    std::thread stops([&] {
+        while (!fs::exists(own / "place.rbxl"))
+            std::this_thread::sleep_for(1ms);
+        std::this_thread::sleep_for(50ms);
+        std::error_code error;
+        while (fs::exists(own, error))
+            fs::remove_all(own, error);
+    });
+    check(studioPlays(scripts) == scripts + "!", "an ordinary Play goes on where Renium cannot change its copy");
+    stops.join();
+#endif
     std::error_code error;
     fs::remove_all(root, error);
     return failed;
