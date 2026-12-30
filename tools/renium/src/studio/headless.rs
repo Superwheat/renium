@@ -1068,6 +1068,12 @@ impl Session {
         Ok(fs::write(self.place_file(), note.to_string())?)
     }
 
+    /// The copy that it opened with, and from when that is.
+    pub(crate) fn opened_with(&self) -> Option<(SystemTime, PathBuf)> {
+        let copy = PathBuf::from(self.noted(CHANGES)?);
+        Some((fs::metadata(&copy).ok()?.modified().ok()?, copy))
+    }
+
     /// The name of the daemon that the command which started it uses, empty for
     /// the default one.
     pub(crate) fn daemon(&self) -> Option<String> {
@@ -1119,9 +1125,7 @@ impl Session {
             return true;
         }
         let saved = |file: &Path| fs::metadata(file).ok()?.modified().ok();
-        let opened_with = self.noted(CHANGES).map(PathBuf::from);
-        let opened_with = opened_with.and_then(|copy| Some((saved(&copy)?, copy)));
-        let last = folder.and_then(last_copy).max(opened_with);
+        let last = folder.and_then(last_copy).max(self.opened_with());
         let Some((at, copy)) = last else { return false };
         if place.file.as_deref().and_then(saved) > Some(at) {
             return false;
@@ -1673,6 +1677,7 @@ mod tests {
         let told = left(&place).tell(Some(engine)).unwrap();
         assert!(told.contains("came back") && !told.contains("/copy.rbxl"));
         let session = of(engine).unwrap();
+        assert_eq!(session.opened_with().unwrap().1, copies[1]);
         crate::studio::input::terminate_studio_process(engine).unwrap();
         fs::write(&session.0, json!({ "error": KILLED }).to_string()).unwrap();
         let killed = left(&place);
