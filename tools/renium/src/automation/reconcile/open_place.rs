@@ -303,10 +303,16 @@ impl PlaceState {
             let there = opened.instances.iter().zip(&scripts);
             let there = there.filter(|(row, _)| named.contains(&row.settings_id));
             renamed.extend(there.filter_map(|(_, script)| script.clone()));
-            read.extend(scripts.into_iter().flatten().filter_map(|script| {
-                let digest = crate::system::files::sha256_hex(file(&script)?);
-                Some((as_filed(&script), digest))
-            }));
+            for script in scripts.into_iter().flatten() {
+                let Some(text) = file(&script) else {
+                    continue;
+                };
+                let filed = as_filed(&script);
+                if filed != script {
+                    renamed.insert(script);
+                }
+                read.insert(filed, crate::system::files::sha256_hex(text));
+            }
             let digest = held.keep(&path, &encode_settings_bytecode(&opened)?)?;
             read.insert(path, digest);
         }

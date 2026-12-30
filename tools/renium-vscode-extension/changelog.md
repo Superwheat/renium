@@ -46,6 +46,8 @@
 - `rbx do` undoes a change in the Edit window after every run, also when it only sets attributes, tags or terrain. From the second run on such a change stayed in the place.
 - `rbx do` no longer takes "place not saved" for something that changed, and no longer says of a change it had undone that it was not.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
+- After `rbx bep`, the first `rbx lon` no longer brings back a script whose file you deleted, in a service that has no store file.
+- In a service without a store file, `rbx ps` no longer removes a script from Studio when you put a first script below it.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
 - The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
 - A conflict you decided for the files stays decided when Studio opens an older save of the place. What the decision had removed came back or was asked again, and what it had kept could go from the files.
@@ -55,6 +57,11 @@
 - `rbx pl` no longer brings back a script you deleted when Studio had moved or renamed it. It names the deletion under `keptFiles`, and asks when Studio had also edited the script.
 - `rbx f Place.rbxl QUERY` searches that place file, as `rbx q` does. It searched the project for something called `Place.rbxl` and could say that nothing is named `Lighting`.
 - `rbx tr` and `rbx in` take `--where` beside a path below a service, as in `rbx tr Workspace Map --where is:Light`.
+- When you had moved a folder with a script to another service, and Studio had put that script into something you then deleted, deciding for the files keeps the script where the files have it. It was removed on both sides.
+- When `rbx ps` left a change of Studio alone, Live Sync or `rbx pl -s` then took it into the files, and Git or an undo took it out again, the next push removes it in Studio. It left it there, and the next sync brought it back into the files.
+- When a place opens as it was before you took a script into the files, and that script's file has since changed from a folder to a plain file or back, `rbx pl` keeps one file for it. The files got both, and Live Sync stopped with "Studio did not retain pushed project changes".
+- When you had moved a folder to another service and removed what one of its scripts held, and the file of the service it left is missing, deciding for Studio keeps Studio's text of that script. It got lost, and the script had two files.
+- When Git brings back a service's file from before a script that the last push sent, and that script now holds a new one, it stays a script. `rbx lon` said the files had a folder there, and `rbx pl` could remove its file.
 
 ## 0.8.0 - 2026-12-30
 
