@@ -52,7 +52,7 @@ jobs:
   windows-build:
     needs: newest
     if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.windows-verdict == ''
-    runs-on: ${{ fromJSON(vars.BUILD_MACHINE || '"ubuntu-latest"') }}
+    runs-on: ${{ vars.BUILD_MACHINE && fromJSON('["self-hosted", "build", "x86_64-pc-windows-msvc"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
@@ -75,11 +75,11 @@ jobs:
           path: ~/.cache/cargo-xwin/xwin
           key: cargo-xwin-0.25.0
       - name: Build the candidate CLI
-        run: sh tools/cargo-windows.sh x86_64-pc-windows-msvc build --locked --manifest-path tools/renium/Cargo.toml
+        run: sh tools/cargo-windows.sh x86_64-pc-windows-msvc build --locked --profile fast --manifest-path tools/renium/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
           name: native-canary-cli
-          path: tools/renium/target/x86_64-pc-windows-msvc/debug/renium.exe
+          path: tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
   windows:
     needs: [newest, windows-build]
     runs-on: windows-latest
@@ -157,8 +157,9 @@ jobs:
     if: ${{ !cancelled() && (needs.mac-build.result == 'success' || (!vars.BUILD_MACHINE && needs.newest.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.newest.outputs.mac-verdict == ''))) }}
     # The maintainer's Mac, which also runs the tests: GitHub's come late or not
     # at all. It only looks at Studio, and compiles just when nothing else does.
+    # Its own limit counts the wait behind the work of others there, up to 40 minutes.
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
       actions: read

@@ -42,7 +42,7 @@ jobs:
     needs: find
     if: needs.find.outputs.run == github.run_id
     runs-on: ["self-hosted", "macOS", "ARM64"]
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v6
         with:
@@ -66,8 +66,23 @@ jobs:
           tar -czf macos-parts.tar.gz macos-parts
 
       - uses: actions/upload-artifact@v4
+        id: keep
+        continue-on-error: true
         with:
           name: ${{ needs.find.outputs.name }}
           path: macos-parts.tar.gz
           compression-level: 0
           retention-days: 30
+
+      # The network of the maintainer's Mac is sometimes away for longer than an
+      # upload waits.
+      - if: steps.keep.outcome == 'failure'
+        run: sleep 60
+      - uses: actions/upload-artifact@v4
+        if: steps.keep.outcome == 'failure'
+        with:
+          name: ${{ needs.find.outputs.name }}
+          path: macos-parts.tar.gz
+          compression-level: 0
+          retention-days: 30
+          overwrite: true

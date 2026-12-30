@@ -295,8 +295,9 @@ jobs:
   macos-tests:
     name: Rust tests (macOS)
     needs: macos-build
+    # The limit counts the wait behind the work of others there, up to 40 minutes.
     runs-on: ["self-hosted", "macOS", "ARM64"]
-    timeout-minutes: 60
+    timeout-minutes: 75
     permissions:
       contents: read
       actions: read
