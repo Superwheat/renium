@@ -35,6 +35,7 @@ Without a window:
 - It draws only for a picture and [while `perf` measures](performance.md). The first `sc` takes a few seconds, and a picture shows what the player sees, 1280x720 without `--size`.
 - Nobody hears it, and recordings have its sound all the same. `achievedFps` tells how many frames a second the computer drew for them: without a graphics card that can be fewer than 15.
 - After 30 minutes without a command it closes. Changes that were not saved come back with the next `so --headless`; of a published place it names the copy they are in.
+- It keeps no undo history, so `ChangeHistoryService:Undo()` takes nothing back. `rbx rev` takes back pushes as always, and `rbx ps -s SERVICE --replace-studio` puts a service in Studio back to what the files have.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
 - `rbx` looks for `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH` names another place.
 - On Linux its first start fetches Roblox Studio, which takes a few minutes. The user signs in once by starting `renium-studio` on that computer; that needs a display, and headless Studio then uses the same sign-in.
