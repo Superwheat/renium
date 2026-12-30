@@ -236,6 +236,77 @@ fn came_across<'a>(
     took
 }
 
+/// Gives the stores of `studio` the ids that the `last` sync had for what the
+/// files moved to another service since: a pull names an instance of Studio
+/// after the one of the files that stands there now, which may be a copy.
+/// Answers which stores changed.
+pub(crate) fn name_moved_as_last(
+    studio: &mut ProjectSnapshot,
+    files: &ProjectSnapshot,
+    last: &SyncedFiles,
+) -> Result<HashSet<PathBuf>> {
+    let edited = store_paths(files).filter_map(|(service, path)| {
+        let Some(SnapshotEntry::File(now)) = files.entries.get(path) else {
+            return None;
+        };
+        let digest = last.hashes.get(path)?;
+        (digest != now.sha256()).then_some((service, path, now))
+    });
+    let edited = edited.collect::<Vec<_>>();
+    if edited.len() < 2 {
+        return Ok(HashSet::new());
+    }
+    let (mut was, mut now) = (Documents::new(), Documents::new());
+    for (service, path, store) in &edited {
+        if let Some(held) = last.kept(path) {
+            was.insert(service.clone(), SettingsBytecode::held_structure(&held)?);
+            now.insert(service.clone(), SettingsBytecode::held_structure(store)?);
+        }
+    }
+    let mut left = HashMap::<_, HashMap<_, _>>::new();
+    for (to, came) in came_across(&was, &now, &HashSet::new()) {
+        for (row, from) in came {
+            let id = now[to].instances[row].settings_id.clone();
+            let stood = row_of(&was[from], &id).map(|row| {
+                let class = was[from].instances[row].class_name.clone();
+                (names_to(&was[from], row), class)
+            });
+            left.entry(from)
+                .or_default()
+                .extend(stood.map(|stood| (stood, id)));
+        }
+    }
+    let mut named = HashSet::new();
+    for (service, path, _) in &edited {
+        let (Some(mut left), Some(SnapshotEntry::File(store))) =
+            (left.remove(service), studio.entries.get(*path))
+        else {
+            continue;
+        };
+        let there = SettingsBytecode::held_structure(store)?;
+        let held = ids(&there).collect::<HashSet<_>>();
+        left.retain(|_, id| !held.contains(id.as_str()));
+        let known = ids(&was[service]).collect::<HashSet<_>>();
+        let ids = (there.instances.iter().enumerate()).map(|(row, instance)| {
+            let id = &instance.settings_id;
+            let is_new = !left.is_empty() && !known.contains(id.as_str());
+            let stood = is_new.then(|| (names_to(&there, row), instance.class_name.clone()));
+            stood
+                .and_then(|stood| left.remove(&stood))
+                .unwrap_or_else(|| id.clone())
+        });
+        let ids = ids.collect::<Vec<_>>();
+        if !there.instances.iter().map(|row| &row.settings_id).eq(&ids) {
+            let store = super::unlike_rows::with_ids(store, &ids)?;
+            studio
+                .entries
+                .insert((*path).clone(), SnapshotEntry::file(store));
+            named.insert((*path).clone());
+        }
+    }
+    Ok(named)
+}
+
 /// One folder that took instances from another service since the last sync:
 /// both services, its id and the ids of what it took.
 fn taken_across(

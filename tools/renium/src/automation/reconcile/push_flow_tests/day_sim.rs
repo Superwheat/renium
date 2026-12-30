@@ -4764,6 +4764,47 @@ fn a_copy_keeps_its_file_when_its_folder_moves_and_an_older_save_opens() -> Resu
 }
 
 #[test]
+fn a_moved_script_keeps_its_references_when_a_copy_took_its_place() -> Result<()> {
+    let fixture = day_fixture()?;
+    let below = [
+        ("tool", "Tool", "ModuleScript", "root"),
+        ("part", "Part", "Folder", "tool"),
+        ("leads", "Leads", "ObjectValue", "root2"),
+    ];
+    let mut day = day_of(&fixture, &below)?;
+    {
+        let mut studio = day.studio.borrow_mut();
+        let leads = studio.nodes.get_mut("leads").context("no value")?;
+        leads.value = Some("tool".into());
+    }
+    day.run("pl")?;
+    day.save()?;
+    let source = day.root.join("src");
+    let moved = source.join("ServerStorage/Tool");
+    fs::rename(source.join("ReplicatedStorage/Tool"), &moved)?;
+    day.run_next("lon")?;
+    let copy = source.join("ReplicatedStorage/Tool.luau");
+    fs::create_dir_all(source.join("ReplicatedStorage"))?;
+    fs::copy(moved.join("init.luau"), copy)?;
+    day.run_next("lon")?;
+    day.reopen()?;
+    day.run_next("pl")?;
+    {
+        let mut studio = day.studio.borrow_mut();
+        let mut again = studio.nodes["leads"].clone();
+        again.parent = Some("root".into());
+        studio.nodes.insert("again".into(), again);
+    }
+    day.run_next("lon")?;
+    for side in day.references()? {
+        for id in ["leads", "again"] {
+            assert_eq!(side[id].as_deref(), Some("tool"), "{id}: {side:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
@@ -7223,10 +7264,10 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 16] = [
-        1660000052, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
-        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706,
+    const FAILED: [u64; 17] = [
+        1660000052, 1660000181, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062,
+        1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067,
+        1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))

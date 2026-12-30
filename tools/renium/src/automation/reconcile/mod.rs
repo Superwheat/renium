@@ -134,6 +134,7 @@ pub(crate) use moved_files::{
     follow_before_pull, follow_before_push, follow_moved_files, list_where_moved, locked_in_line,
     other_file_form, place_script_files, script_file_form, with_moved,
 };
+pub(crate) use moves_across::name_moved_as_last;
 pub(crate) use open_place::{
     add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
     stores_before, waits_alone,

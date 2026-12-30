@@ -22,7 +22,7 @@ use crate::automation::reconcile::{
     KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken, ProjectSnapshot, PulledEdits,
     ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths,
     capture_snapshot, entry_publish_state, keep_order, kept_order, last_synced_store,
-    places_in_files, pulled_edits, script_folders, sync_services,
+    name_moved_as_last, places_in_files, pulled_edits, script_folders, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -2174,7 +2174,13 @@ impl ExportProjectStage {
     ) -> Result<Option<Merged>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
-        let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
+        let mut studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
+        let named = name_moved_as_last(&mut studio, &project, files)?;
+        apply_snapshot_paths(&self.project_root, &named, &studio)?;
+        for path in named {
+            let state = studio.entries.get(&path).map(entry_publish_state);
+            staged.extend(state.map(|state| (path, state)));
+        }
         let lost = |path: &Path| guard.is_lost(path, current);
         let apart = self.order.iter().filter(|(_, apart)| apart.namesakes);
         let apart = ScopeSet::new(apart.map(|(path, _)| path));
