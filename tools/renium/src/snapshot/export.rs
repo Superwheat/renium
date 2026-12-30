@@ -3330,7 +3330,7 @@ impl PullGuard {
                 false => compared.iter().filter(holds).collect(),
             }
         });
-        paths
+        let gone = paths
             .flat_map(|path| {
                 let mut here = local.at_and_below(path).map(|(path, _)| path).peekable();
                 let synced = files.hashes.at_and_below(path).map(|(path, _)| path);
@@ -3342,7 +3342,15 @@ impl PullGuard {
             .filter(|path| is_source_path(path) && !has(path) && !self.is_lost(path, local))
             .filter(|path| !other_file_form(path).is_some_and(|other| has(&other)))
             .cloned()
-            .collect()
+            .collect::<Vec<_>>();
+        // One that Studio moved has a new or another text where it is now.
+        let told = |(path, state): (&PathBuf, &PublishEntryState)| {
+            is_source_path(path) && local.get(path) != Some(state)
+        };
+        if gone.is_empty() || !incoming.iter().any(told) {
+            return Vec::new();
+        }
+        gone
     }
 
     /// The stores that the last sync knew and Studio still has, and the project
