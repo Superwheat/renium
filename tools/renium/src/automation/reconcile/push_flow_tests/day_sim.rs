@@ -6404,6 +6404,61 @@ fn a_pull_beside_a_conflict_keeps_the_folder_of_a_removed_script() -> Result<()>
     Ok(())
 }
 
+/// The files removed a script that Studio moved. No file says so at either
+/// place, and still a pull does not bring it back.
+#[test]
+fn a_pull_does_not_bring_back_a_removed_script_that_studio_moved() -> Result<()> {
+    for (change, command) in [
+        ("move", "pl"),
+        ("move", "pl ReplicatedStorage"),
+        ("rename", "pl"),
+        ("move and edit", "pl"),
+    ] {
+        let edited = change == "move and edit";
+        let there = if change == "rename" {
+            "Kit"
+        } else {
+            "Box/Code"
+        };
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "root"),
+            ],
+        )?;
+        let source = day.root.join("src/ReplicatedStorage");
+        fs::remove_file(source.join("Code.luau"))?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let code = studio.nodes.get_mut("code").unwrap();
+            match change {
+                "rename" => code.name = "Kit".into(),
+                _ => code.parent = Some("box".into()),
+            }
+            if edited {
+                code.source = Some("return 'studio'\n".into());
+            }
+        }
+        for command in [command, command, "ps"] {
+            let answer = day.run(command)?;
+            assert_eq!(answer.contains("onflict"), edited, "{command}: {answer}");
+            assert!(
+                !source.join(format!("{there}.luau")).exists(),
+                "{command}: {answer}"
+            );
+        }
+        let [_, studio] = day.stand()?;
+        assert!(studio.contains("ReplicatedStorage/Box"));
+        assert_eq!(
+            studio.contains(&format!("ReplicatedStorage/{there}")),
+            edited
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
