@@ -6124,6 +6124,69 @@ fn a_reference_follows_a_script_moved_onto_the_copy_that_studio_made() -> Result
     Ok(())
 }
 
+/// A script goes from the files where a copy of it stands, and what is below it
+/// stays: the copy takes its instance, but nothing that has a file there yet.
+#[test]
+fn what_stays_below_a_script_whose_copy_takes_its_place_stays_there() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (command, had_child) in ["lon", "ps", "pl"]
+        .into_iter()
+        .flat_map(|command| [(command, false), (command, true)])
+    {
+        let fixture = day_fixture()?;
+        let mut tree = vec![
+            ("kit", "Kit", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "kit"),
+            ("item", "Item", "ModuleScript", "tool"),
+        ];
+        tree.extend(had_child.then_some(("old", "Old", "ModuleScript", "item")));
+        let mut day = day_of(&fixture, &tree)?;
+        let source = day.root.join("src/ReplicatedStorage");
+        let files = || {
+            let files = walkdir::WalkDir::new(&source).into_iter().flatten();
+            let files = files.filter(|file| file.file_type().is_file());
+            let files = files.map(|file| file.path().strip_prefix(&source).unwrap().to_path_buf());
+            files.collect::<BTreeSet<_>>()
+        };
+        for file in files() {
+            let copy = source.join("Other").join(&file);
+            fs::create_dir_all(copy.parent().unwrap())?;
+            fs::copy(source.join(&file), copy)?;
+        }
+        let mut child = day.studio.borrow().nodes["item"].clone();
+        (child.name, child.parent) = ("Child".into(), Some("item".into()));
+        (day.studio.borrow_mut().nodes).insert("child".into(), child);
+        day.run("pl")?;
+        fs::remove_file(source.join("Kit/Tool/init.luau"))?;
+        let before = files();
+        let of_file = |file: &PathBuf| {
+            let name = file.with_extension("").to_string_lossy().replace('\\', "/");
+            (name.strip_suffix("/init")).map_or(name.clone(), str::to_string)
+        };
+        let places = before.iter().map(of_file).collect::<BTreeSet<_>>();
+        let answer = day.run(command)?;
+        // A pull takes no new file in, so a script it is in can look childless.
+        if command == "pl" {
+            if files().iter().map(of_file).collect::<BTreeSet<_>>() != places {
+                wrong.push(format!("{command}, {had_child}: {:?} {answer}", files()));
+            }
+            day.run("ps")?;
+        }
+        if files() != before {
+            wrong.push(format!("{command}, {had_child}: {:?} {answer}", files()));
+        }
+        let studio = day.studio.borrow();
+        let scripts = studio.nodes.values().filter(|node| node.source.is_some());
+        let held = scripts.map(|node| names_above(&studio, node)[1..].join("/"));
+        let held = held.collect::<BTreeSet<_>>();
+        if held != places {
+            wrong.push(format!("{command}, {had_child}: Studio has {held:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6178,9 +6241,9 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 8] = [
+    const FAILED: [u64; 9] = [
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671,
+        1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))

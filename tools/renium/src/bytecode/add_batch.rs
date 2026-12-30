@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{done_as_written, print_json_result};
-use crate::automation::reconcile::SentEdit;
+use crate::automation::reconcile::{SentEdit, other_file_form, script_file_form};
 use crate::automation::requires::{Placed, astray_files, note_astray, note_requires};
 use crate::bytecode::answer::{LISTED, Refusals, listed, listed_paths, unshared};
 use crate::bytecode::assign::{
@@ -2961,8 +2961,9 @@ impl StoreState {
     }
 
     /// Takes out of a batch's mutations each move to a place where a file stands
-    /// that does not go itself: that is the instance's already, and the one it
-    /// left another script's.
+    /// that does not go itself, in either form of a script's file: that is the
+    /// instance's already, and the one it left another script's, which keeps
+    /// the files in its folder.
     fn leave_files_in_place(
         &self,
         before: &SourcePathsBefore,
@@ -2979,16 +2980,27 @@ impl StoreState {
         let mut moves = moves.collect::<HashMap<_, _>>();
         let left = moves.values().map(|(was, _)| spelled(was));
         let left = left.collect::<HashSet<_>>();
-        let stands = moves
-            .iter()
-            .filter(|(at, (_, now))| !left.contains(*at) && now.is_file());
-        let mut stands = stands.map(|(at, _)| at.clone()).collect::<Vec<_>>();
-        while let Some(at) = stands.pop() {
-            if let Some((was, now)) = moves.remove(&at) {
-                writes.remove(now);
-                removals.retain(|path| path != was);
-                stands.push(spelled(was));
+        let stands = |path: &Path| !left.contains(&spelled(path)) && path.is_file();
+        let mut stay = (moves.iter())
+            .filter(|(_, (_, now))| {
+                stands(now) || other_file_form(now).is_some_and(|other| stands(&other))
+            })
+            .map(|(at, _)| at.clone())
+            .collect::<Vec<_>>();
+        while !stay.is_empty() {
+            let mut folders = HashSet::new();
+            while let Some(at) = stay.pop() {
+                if let Some((was, now)) = moves.remove(&at) {
+                    writes.remove(now);
+                    removals.retain(|path| path != was);
+                    stay.push(spelled(was));
+                    let holds = script_file_form(was, false).is_some_and(|form| form != *was);
+                    folders.extend(was.parent().filter(|_| holds));
+                }
             }
+            let below = |was: &Path| was.ancestors().skip(1).any(|above| folders.contains(above));
+            let along = moves.iter().filter(|(_, (was, _))| below(was));
+            stay.extend(along.map(|(at, _)| at.clone()));
         }
     }
 
