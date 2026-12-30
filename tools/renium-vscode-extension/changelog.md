@@ -44,7 +44,7 @@
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
 - On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.
 - When Studio ends in the middle of your work, the command, `rbx status` and the log now name its exit code and what it means: another program ended it, it crashed, or there was no memory left. On macOS they name the crash report.
-- **`rbx collab join` brings a big project much faster.** 3,300 files arrive in half a second instead of 5 on Linux, and in 9 seconds instead of 20 on a slow Windows computer. On Linux hundreds of files that somebody else saves at once also arrive in less than half the time.
+- **`rbx collab join` brings a big project much faster.** 3,300 files arrive in half a second instead of 5 on Linux, and in 11 seconds instead of 26 on a slow Windows computer. On Linux hundreds of files that somebody else saves at once also arrive in less than half the time.
 
 ### Fixed
 
