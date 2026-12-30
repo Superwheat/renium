@@ -5,8 +5,9 @@ local host, asked = ...
 
 local rawType, rawTypeof = type, typeof
 
-local function needsStudio(what, level)
-	error(`{what} needs Studio, and this test runs offline: test it with \`rbx test --server\`, or keep it out of the module`, (level or 2) + 1)
+local function needsStudio(what, level, member)
+	local other = if member then `give the instance one: fake(instance, \{ {member} = ... })` else "keep it out of the module"
+	error(`{what} needs Studio, and this test runs offline: test it with \`rbx test --server\`, or {other}`, (level or 2) + 1)
 end
 
 function typeof(value)
@@ -48,9 +49,20 @@ local function valueType(name, fields, parts)
 		elseif proper ~= key and rawget(self, proper) ~= nil then
 			return rawget(self, proper)
 		end
-		error(`{key} is not a member of {name} in a test without Studio`, 2)
+		error(
+			if rawType(key) == "string"
+				then `{key} is not a valid member of {name}`
+				else `invalid argument #2 (string expected, got {typeof(key)})`,
+			2
+		)
+	end
+	function meta.__newindex(_, key)
+		error(`{key} cannot be assigned to`, 2)
 	end
 	function meta.__eq(one, other)
+		if parts.same then
+			return parts.same(one, other)
+		end
 		for _, field in fields do
 			if rawget(one, field) ~= rawget(other, field) then
 				return false
@@ -58,15 +70,26 @@ local function valueType(name, fields, parts)
 		end
 		return true
 	end
+	local function shown(number)
+		if number ~= number then
+			return "NAN"
+		elseif math.abs(number) == math.huge then
+			return if number > 0 then "INF" else "-INF"
+		end
+		return string.format(parts.digits or "%.9g", number)
+	end
 	function meta.__tostring(self)
+		if parts.show then
+			return parts.show(self)
+		end
 		local texts = {}
 		for index, field in fields do
 			local value = rawget(self, field)
-			texts[index] = if rawType(value) == "number" then string.format("%.6g", value) else tostring(value)
+			texts[index] = if rawType(value) == "number" then shown(value) else tostring(value)
 		end
 		return table.concat(texts, ", ")
 	end
-	return function(...)
+	local function make(...)
 		local made = {}
 		for index, field in fields do
 			local value = (select(index, ...))
@@ -76,6 +99,7 @@ local function valueType(name, fields, parts)
 		end
 		return table.freeze(setmetatable(made, meta))
 	end
+	return make, meta
 end
 
 local enums = {}
@@ -127,6 +151,9 @@ getmetatable(makeItem(nil, "", 0)).__tostring = function(item)
 end
 Enum = setmetatable({}, {
 	__type = "Enums",
+	__tostring = function()
+		return "Enums"
+	end,
 	__index = function(_, name)
 		return enumOf(name) or error(`{name} is not a valid member of "Enum"`, 2)
 	end,
@@ -151,16 +178,26 @@ local vectorMembers = {
 }
 host.vectors({
 	__index = function(value, name)
+		if rawType(name) ~= "string" then
+			error(`invalid argument #2 (string expected, got {typeof(name)})`, 2)
+		end
 		local proper = string.gsub(name, "^%l", string.upper)
-		if proper == "Magnitude" then
+		-- By a name in a variable, an axis is asked for here too.
+		if proper == "X" then
+			return value.x
+		elseif proper == "Y" then
+			return value.y
+		elseif proper == "Z" then
+			return value.z
+		elseif proper == "Magnitude" then
 			return vector.magnitude(value)
 		elseif proper == "Unit" then
 			return vector.normalize(value)
 		end
-		local axis = ({ X = "x", Y = "y", Z = "z" })[proper]
-		return axis and value[axis]
-			or vectorMembers[proper]
-			or error(`{name} is not a member of Vector3 in a test without Studio`, 2)
+		return vectorMembers[proper] or error(`{name} is not a valid member of Vector3`, 2)
+	end,
+	__newindex = function(_, name)
+		error(`{name} cannot be assigned to`, 2)
 	end,
 })
 local sidesByName = {
@@ -287,6 +324,7 @@ local function byte(share)
 end
 local makeColor
 makeColor = valueType("Color3", { "R", "G", "B" }, {
+	digits = "%.6g",
 	defaults = { R = 0, G = 0, B = 0 },
 	hasOldNames = true,
 	methods = {
@@ -359,6 +397,9 @@ makeUDim = valueType("UDim", { "Scale", "Offset" }, {
 UDim = library("UDim", { new = makeUDim })
 local makeUDim2
 makeUDim2 = valueType("UDim2", { "X", "Y" }, {
+	show = function(self)
+		return `\{{self.X}}, \{{self.Y}}`
+	end,
 	getters = {
 		Width = function(self)
 			return self.X
@@ -563,8 +604,7 @@ function frameMethods.FuzzyEq(frame, other, off)
 	end
 	return true
 end
-makeFrame = valueType("CFrame", { "X", "Y", "Z", table.unpack(turns) }, {
-	defaults = { X = 0, Y = 0, Z = 0, R00 = 1, R01 = 0, R02 = 0, R10 = 0, R11 = 1, R12 = 0, R20 = 0, R21 = 0, R22 = 1 },
+local _, frameMeta = valueType("CFrame", { "X", "Y", "Z", table.unpack(turns) }, {
 	methods = frameMethods,
 	hasOldNames = true,
 	getters = {
@@ -612,6 +652,28 @@ makeFrame = valueType("CFrame", { "X", "Y", "Z", table.unpack(turns) }, {
 		end,
 	},
 })
+-- By hand, as nothing else is made as often.
+function makeFrame(x, y, z, a, b, c, d, e, f, g, h, i)
+	if a == nil then
+		a, b, c, d, e, f, g, h, i = 1, 0, 0, 0, 1, 0, 0, 0, 1
+	end
+	local at = vector.create(x or 0, y or 0, z or 0)
+	local top, middle, bottom = vector.create(a, b, c), vector.create(d, e, f), vector.create(g, h, i)
+	return table.freeze(setmetatable({
+		X = at.x,
+		Y = at.y,
+		Z = at.z,
+		R00 = top.x,
+		R01 = top.y,
+		R02 = top.z,
+		R10 = middle.x,
+		R11 = middle.y,
+		R12 = middle.z,
+		R20 = bottom.x,
+		R21 = bottom.y,
+		R22 = bottom.z,
+	}, frameMeta))
+end
 -- The rotation of a quaternion of any length.
 local function turnedBy(x, y, z, w)
 	local size = x * x + y * y + z * z + w * w
@@ -696,13 +758,25 @@ CFrame = library("CFrame", {
 	end,
 })
 
-local makeRange = valueType("NumberRange", { "Min", "Max" })
+-- Each number with a blank behind it, as Studio shows ranges and sequences.
+local function numbers(...)
+	return (string.rep("%.9g ", select("#", ...))):format(...)
+end
+local makeRange = valueType("NumberRange", { "Min", "Max" }, {
+	show = function(self)
+		return numbers(self.Min, self.Max)
+	end,
+})
 NumberRange = library("NumberRange", {
 	new = function(low, high)
 		return makeRange(low, high or low)
 	end,
 })
 local makeRay = valueType("Ray", { "Origin", "Direction" }, {
+	show = function(self)
+		local from, way = self.Origin, self.Direction
+		return string.format("{%.9g, %.9g, %.9g}, {%.9g, %.9g, %.9g}", from.x, from.y, from.z, way.x, way.y, way.z)
+	end,
 	getters = {
 		Unit = function(ray)
 			return Ray.new(ray.Origin, vector.normalize(ray.Direction))
@@ -719,13 +793,45 @@ local makeRay = valueType("Ray", { "Origin", "Direction" }, {
 	},
 })
 Ray = library("Ray", { new = makeRay })
-NumberSequenceKeypoint = { new = valueType("NumberSequenceKeypoint", { "Time", "Value", "Envelope" }, { defaults = { Envelope = 0 } }) }
-ColorSequenceKeypoint = { new = valueType("ColorSequenceKeypoint", { "Time", "Value" }) }
+NumberSequenceKeypoint = { new = valueType("NumberSequenceKeypoint", { "Time", "Value", "Envelope" }, {
+	defaults = { Envelope = 0 },
+	show = function(self)
+		return numbers(self.Time, self.Value, self.Envelope)
+	end,
+}) }
+ColorSequenceKeypoint = { new = valueType("ColorSequenceKeypoint", { "Time", "Value" }, {
+	show = function(self)
+		return numbers(self.Time, self.Value.R, self.Value.G, self.Value.B, 0)
+	end,
+}) }
 local function sequenceOf(name, keypoint)
-	local make = valueType(name, { "Keypoints" })
+	local make = valueType(name, { "Keypoints" }, {
+		show = function(self)
+			local texts = {}
+			for index, point in self.Keypoints do
+				texts[index] = tostring(point)
+			end
+			return table.concat(texts)
+		end,
+		same = function(one, other)
+			for index, point in one.Keypoints do
+				if point ~= other.Keypoints[index] then
+					return false
+				end
+			end
+			return #one.Keypoints == #other.Keypoints
+		end,
+	})
 	return {
 		new = function(first, last)
 			if typeof(first) == "table" then
+				if #first < 2 then
+					error(`{name}: requires at least 2 keypoints`, 2)
+				elseif first[1].Time ~= 0 then
+					error(`{name} must start at time=0.0`, 2)
+				elseif first[#first].Time ~= 1 then
+					error(`{name} must end at time=1.0`, 2)
+				end
 				return make(table.freeze(table.clone(first)))
 			end
 			return make(table.freeze({ keypoint.new(0, first), keypoint.new(1, if last == nil then first else last) }))
@@ -744,44 +850,130 @@ TweenInfo = {
 			Reverses = false,
 			DelayTime = 0,
 		},
+		show = function(self)
+			local reverses = if self.Reverses then "True" else "False"
+			return `Time:{self.Time} DelayTime:{self.DelayTime} RepeatCount:{self.RepeatCount} Reverses:{reverses} EasingDirection:{self.EasingDirection.Name} EasingStyle:{self.EasingStyle.Name}`
+		end,
 	}),
 }
 
+local RANDOM_END = 8 + 4 * 64
+local function draw(state)
+	local at = state.at
+	if at == RANDOM_END then
+		host.draw(state.numbers)
+		at = 8
+	end
+	state.at = at + 4
+	return buffer.readu32(state.numbers, at)
+end
+-- A whole number from 0 up to but not `range`, as Studio takes it from what
+-- its generator draws.
+local function drawn(state, range)
+	if range <= 4294967296 then
+		local number = draw(state)
+		return (number * (range // 65536) + number * (range % 65536) // 65536) // 65536
+	end
+	local low = draw(state)
+	return host.wide(low, draw(state), range)
+end
 local randomMethods = {}
 function randomMethods.NextNumber(self, low, high)
 	local state = getmetatable(self).state
-	state.at = (state.at * 1103515245 + 12345) % 2147483648
-	local share = state.at / 2147483648
+	local at, first, second = state.at, nil, nil
+	if at < RANDOM_END - 4 then
+		state.at = at + 8
+		first, second = buffer.readu32(state.numbers, at), buffer.readu32(state.numbers, at + 4)
+	else
+		first, second = draw(state), draw(state)
+	end
+	local share = first / 2 ^ 64 + second / 2 ^ 32
 	return if low then low + (high - low) * share else share
 end
 function randomMethods.NextInteger(self, low, high)
-	return low + math.floor((high - low + 1) * self:NextNumber())
+	if high < low then
+		low, high = high, low
+	end
+	return low + drawn(getmetatable(self).state, high - low + 1)
 end
 function randomMethods.Shuffle(self, list)
+	local state = getmetatable(self).state
 	for index = #list, 2, -1 do
-		local other = self:NextInteger(1, index)
+		local other = drawn(state, index) + 1
 		list[index], list[other] = list[other], list[index]
 	end
 end
 function randomMethods.NextUnitVector(self)
-	local height, angle = self:NextNumber(-1, 1), self:NextNumber(0, 2 * math.pi)
+	local state = getmetatable(self).state
+	local angle = draw(state) / 2 ^ 32 * 2 * math.pi
+	local height = draw(state) / 2 ^ 32 * 2 - 1
 	local wide = math.sqrt(1 - height * height)
-	return vector.create(wide * math.cos(angle), height, wide * math.sin(angle))
+	return vector.create(wide * math.cos(angle), wide * math.sin(angle), height)
+end
+local function newRandom(numbers, at)
+	return setmetatable({}, {
+		__type = "Random",
+		__index = randomMethods,
+		__tostring = function()
+			return "Random"
+		end,
+		state = { numbers = numbers, at = at },
+	})
 end
 function randomMethods.Clone(self)
-	return Random.new(getmetatable(self).state.at)
+	local state = getmetatable(self).state
+	local numbers = buffer.create(RANDOM_END)
+	buffer.copy(numbers, 0, state.numbers)
+	return newRandom(numbers, state.at)
 end
 library("Random", randomMethods)
 Random = library("Random", {
 	new = function(seed)
-		local state = { at = math.floor(seed or os.clock() * 1000) % 2147483648 }
-		return setmetatable({}, { __type = "Random", __index = randomMethods, state = state })
+		return newRandom(host.seeded(seed or math.random(0, 2 ^ 31 - 1)), 8)
 	end,
 })
 
+local kit = { FRAME = 1 / 60, fieldsOf = setmetatable({}, { __mode = "k" }) }
+kit.host, kit.rawType, kit.typeof, kit.type = host, rawType, typeof, type
+kit.valueType, kit.library, kit.enumOf, kit.needsStudio, kit.realOs = valueType, library, enumOf, needsStudio, os
+local makers = {
+	Color3 = makeColor,
+	Vector2 = makeVector2,
+	CFrame = makeFrame,
+	UDim2 = function(...)
+		return UDim2.new(...)
+	end,
+	UDim = makeUDim,
+	Rect = function(...)
+		return Rect.new(...)
+	end,
+	Ray = makeRay,
+	NumberRange = makeRange,
+	NumberSequence = function(...)
+		local points = {}
+		for index = 1, select("#", ...), 3 do
+			local time, value, envelope = select(index, ...)
+			table.insert(points, NumberSequenceKeypoint.new(time, value, envelope))
+		end
+		return NumberSequence.new(points)
+	end,
+	ColorSequence = function(...)
+		local points = {}
+		for index = 1, select("#", ...), 4 do
+			local time, r, g, b = select(index, ...)
+			table.insert(points, ColorSequenceKeypoint.new(time, makeColor(r, g, b)))
+		end
+		return ColorSequence.new(points)
+	end,
+	EnumItem = function(enum, item)
+		return enumOf(enum)[item]
+	end,
+}
+kit.makers = makers
+-- The kinds of value fewer scripts use are made when one asks for the first.
+local LATER = {}
 for _, name in
 	{
-		"Instance",
 		"BrickColor",
 		"Region3",
 		"Region3int16",
@@ -794,14 +986,37 @@ for _, name in
 		"Font",
 		"DateTime",
 		"Content",
-		"SharedTable",
 		"Axes",
 		"Faces",
-		"settings",
+		"SharedTable",
 		"UserSettings",
 	}
 do
-	getfenv()[name] = setmetatable({}, {
+	LATER[name] = true
+end
+local globals = getfenv()
+local function makeLater()
+	setmetatable(globals, nil)
+	setmetatable(makers, nil)
+	for name, value in host.values()(kit) do
+		globals[name] = value
+	end
+end
+local function later(held)
+	setmetatable(held, {
+		__index = function(_, name)
+			if LATER[name] then
+				makeLater()
+				return held[name]
+			end
+			return nil
+		end,
+	})
+end
+later(globals)
+later(makers)
+for _, name in { "settings" } do
+	globals[name] = setmetatable({}, {
 		__index = function(_, member)
 			needsStudio(`{name}.{member}`)
 		end,
@@ -816,10 +1031,17 @@ end
 local realOs = os
 local now, order = 0, 0
 local startedAt, startedClock = os.time(), os.clock()
-local sleeping, stray = {}, {}
-local FRAME = 1 / 60
-local frames, frameAt = {}, FRAME
-local PATIENCE = 24 * 3600
+local stray = {}
+-- Who sleeps, as a heap whose first is the next to wake.
+local sleeping, sleeperOf = {}, setmetatable({}, { __mode = "k" })
+-- What runs once the script that runs now rests: `task.defer` and the events
+-- of a place with deferred signals, in one line.
+local waiting, waitingFrom, waitingTo, depth = {}, 1, 0, 0
+local FRAME = kit.FRAME
+-- How many hear of frames; without any, time jumps to the next who wakes.
+local listeners, frameAt = 0, FRAME
+local PATIENCE, FRAMES_PATIENCE = 24 * 3600, 3600
+local DEEPEST = 80
 
 local function located(problem)
 	return if rawType(problem) == "string" then problem else tostring(problem)
@@ -830,45 +1052,108 @@ local function resume(thread, ...)
 		table.insert(stray, located(problem))
 	end
 end
+local function isSooner(one, other)
+	return one.at < other.at or one.at == other.at and one.order < other.order
+end
 local function sleep(thread, seconds, ...)
 	order += 1
-	table.insert(sleeping, { at = now + math.max(seconds, 0), order = order, thread = thread, given = table.pack(...) })
+	local one = { at = now + math.max(seconds, FRAME), order = order, thread = thread, given = table.pack(...) }
+	sleeperOf[thread] = one
+	local at = #sleeping + 1
+	while at > 1 and isSooner(one, sleeping[at // 2]) do
+		sleeping[at] = sleeping[at // 2]
+		at //= 2
+	end
+	sleeping[at] = one
+end
+local function wakeFirst()
+	local first, last = sleeping[1], table.remove(sleeping)
+	local count, at = #sleeping, 1
+	while count > 0 do
+		local child = at * 2
+		if child < count and isSooner(sleeping[child + 1], sleeping[child]) then
+			child += 1
+		end
+		if child > count or not isSooner(sleeping[child], last) then
+			sleeping[at] = last
+			break
+		end
+		sleeping[at] = sleeping[child]
+		at = child
+	end
+	return first
+end
+local function nextSleeper()
+	while sleeping[1] and sleeping[1].isDropped do
+		wakeFirst()
+	end
+	return sleeping[1]
+end
+local function wake()
+	local one = wakeFirst()
+	sleeperOf[one.thread] = nil
+	resume(one.thread, table.unpack(one.given, 1, one.given.n))
+end
+local function defer(what, ...)
+	local one = table.pack(...)
+	one.what, one.depth = what, depth + 1
+	waitingTo += 1
+	waiting[waitingTo] = one
+	return one
+end
+local function drain()
+	local before = depth
+	while waitingFrom <= waitingTo do
+		local one = waiting[waitingFrom]
+		waiting[waitingFrom] = nil
+		waitingFrom += 1
+		depth = one.depth
+		if one.isDropped then
+			continue
+		elseif rawType(one.what) == "thread" then
+			sleeperOf[one.what] = nil
+			resume(one.what, table.unpack(one, 1, one.n))
+		else
+			one.what(table.unpack(one, 1, one.n))
+		end
+	end
+	waitingFrom, waitingTo, depth = 1, 0, before
 end
 local function threadOf(what)
 	return if rawType(what) == "thread" then what else coroutine.create(what)
 end
 local function step()
-	local first
-	for index, one in sleeping do
-		local best = first and sleeping[first]
-		if best == nil or one.at < best.at or one.at == best.at and one.order < best.order then
-			first = index
-		end
-	end
-	if next(frames) and (first == nil or sleeping[first].at >= frameAt) then
-		now = frameAt
-		frameAt += FRAME
-		for connection in table.clone(frames) do
-			connection.fire(FRAME)
-		end
+	if waitingFrom <= waitingTo then
+		drain()
 		return true
 	end
-	if first == nil then
+	local first = nextSleeper()
+	if listeners > 0 then
+		now = math.max(now, frameAt)
+		frameAt = now + FRAME
+		kit.beforeWaits(FRAME)
+		local last = order
+		first = nextSleeper()
+		while first and first.at <= now + 1e-6 and first.order <= last do
+			wake()
+			drain()
+			first = nextSleeper()
+		end
+		kit.afterWaits(FRAME)
+		return true
+	elseif first == nil then
 		return false
 	end
-	local one = table.remove(sleeping, first)
-	now = math.max(now, one.at)
-	resume(one.thread, table.unpack(one.given, 1, one.given.n))
+	now = math.max(now, first.at)
+	wake()
 	return true
 end
 -- Runs what is due now, and hands over the errors no test has claimed yet.
 local function takeStray()
+	local last = now + FRAME
 	for _ = 1, 1000 do
-		local isDue = false
-		for _, one in sleeping do
-			isDue = isDue or one.at <= now
-		end
-		if not isDue then
+		local first = nextSleeper()
+		if waitingFrom > waitingTo and not (listeners == 0 and first and first.at <= last) then
 			break
 		end
 		step()
@@ -888,7 +1173,7 @@ local function complete(run, ...)
 	)
 	local since = now
 	while outcome == nil do
-		if not step() or now - since > PATIENCE then
+		if not step() or now - since > (if listeners > 0 then FRAMES_PATIENCE else PATIENCE) then
 			return false, "it waits for something that never happens offline"
 		end
 	end
@@ -903,7 +1188,7 @@ task = {
 	end,
 	defer = function(what, ...)
 		local thread = threadOf(what)
-		sleep(thread, 0, ...)
+		sleeperOf[thread] = defer(thread, ...)
 		return thread
 	end,
 	delay = function(seconds, what, ...)
@@ -913,16 +1198,14 @@ task = {
 	end,
 	wait = function(seconds)
 		local since = now
-		sleep(coroutine.running(), math.max(seconds or 0, FRAME))
+		sleep(coroutine.running(), seconds or 0)
 		coroutine.yield()
 		return now - since
 	end,
 	cancel = function(thread)
-		for index, one in sleeping do
-			if one.thread == thread then
-				table.remove(sleeping, index)
-				break
-			end
+		if sleeperOf[thread] then
+			sleeperOf[thread].isDropped = true
+			sleeperOf[thread] = nil
 		end
 		pcall(coroutine.close, thread)
 	end,
@@ -950,293 +1233,45 @@ os = table.freeze({
 	end,
 	difftime = realOs.difftime,
 })
+elapsedTime, ElapsedTime = time, time
 
-local function frameSignal(name)
-	local signal = {}
-	function signal.Connect(_, run)
-		local connection = { Connected = true }
-		function connection.fire(passed)
-			task.spawn(run, passed)
-		end
-		function connection.Disconnect()
-			connection.Connected = false
-			frames[connection] = nil
-		end
-		if next(frames) == nil then
-			frameAt = now + FRAME
-		end
-		frames[connection] = true
-		return connection
+kit.epoch, kit.now, kit.drain = epoch, time, drain
+function kit.count()
+	order += 1
+	return order
+end
+function kit.joinFrames()
+	if listeners == 0 then
+		frameAt = now + FRAME
 	end
-	function signal.Once(_, run)
-		local connection
-		connection = signal:Connect(function(passed)
-			connection:Disconnect()
-			run(passed)
-		end)
-		return connection
+	listeners += 1
+end
+function kit.leaveFrames()
+	listeners -= 1
+end
+-- Runs `what` for an event once the script that runs now rests, but not
+-- without end when events set each other off.
+function kit.deferEvent(name, what, ...)
+	if depth >= DEEPEST then
+		warn(`Maximum event re-entrancy depth exceeded for {name}`)
+	else
+		defer(what, ...)
 	end
-	function signal.Wait()
-		return task.wait()
-	end
-	return setmetatable(signal, {
-		__type = "RBXScriptSignal",
-		__tostring = function()
-			return `Signal {name}`
-		end,
-	})
 end
 
 -- Instances ------------------------------------------------------------------
 
-local nodes, changed = {}, {}
-local ids = setmetatable({}, { __mode = "k" })
-local methods, services = {}, {}
-local instanceMeta = { __type = "Instance" }
-local makers = {
-	Color3 = makeColor,
-	Vector2 = makeVector2,
-	CFrame = makeFrame,
-	UDim2 = function(...)
-		return UDim2.new(...)
-	end,
-	UDim = makeUDim,
-	EnumItem = function(enum, item)
-		return enumOf(enum)[item]
-	end,
-}
-
-local function nodeOf(id)
-	if id == nil then
-		return nil
-	end
-	if nodes[id] == nil then
-		local node = setmetatable({}, instanceMeta)
-		nodes[id], ids[node] = node, id
-	end
-	return nodes[id]
+local notes = {}
+function kit.note(text)
+	table.insert(notes, text)
 end
-makers.Instance = nodeOf
-local function classOf(node)
-	return (select(2, host.describe(ids[node])))
-end
-local function childNamed(node, name)
-	return nodeOf(host.child(ids[node], name))
-end
-local function valueOf(kind, ...)
-	if kind == nil or kind == "value" then
-		return ...
-	end
-	return makers[kind](...)
-end
-local function readMember(node, name)
-	local id = ids[node]
-	local own, class, parent = host.describe(id)
-	if name == "Name" then
-		return own
-	elseif name == "ClassName" then
-		return class
-	elseif name == "Parent" then
-		return nodeOf(parent)
-	end
-	local service = services[class]
-	if service and service[name] then
-		return service[name]
-	elseif methods[name] then
-		return methods[name]
-	elseif changed[id] and changed[id][name] ~= nil then
-		return changed[id][name]
-	end
-	local held = table.pack(host.property(id, name))
-	if held[1] == "unread" then
-		needsStudio(`{class}.{name} (a {held[2]})`, 3)
-	elseif held[1] then
-		return valueOf(table.unpack(held, 2, held.n))
-	end
-	return childNamed(node, name)
-end
-function instanceMeta.__index(node, name)
-	local value = readMember(node, name)
-	if value == nil and not host.property(ids[node], name) and name ~= "Parent" then
-		error(`{name} is not a valid member of {classOf(node)} "{node:GetFullName()}"; events and what a running game makes need Studio`, 2)
-	end
-	return value
-end
-function instanceMeta.__newindex(node, name, value)
-	if name == "Parent" or name == "Name" or not host.property(ids[node], name) then
-		needsStudio(`Setting {classOf(node)}.{name}`)
-	end
-	changed[ids[node]] = changed[ids[node]] or {}
-	changed[ids[node]][name] = value
-end
-function instanceMeta.__tostring(node)
-	return (host.describe(ids[node]))
-end
-
-function methods.GetChildren(node)
-	local children = {}
-	for index, id in host.children(ids[node]) do
-		children[index] = nodeOf(id)
-	end
-	return children
-end
-function methods.GetDescendants(node)
-	local found = {}
-	local function gather(one)
-		for _, child in one:GetChildren() do
-			table.insert(found, child)
-			gather(child)
-		end
-	end
-	gather(node)
-	return found
-end
-function methods.FindFirstChild(node, name, everywhere)
-	local child = childNamed(node, name)
-	if child == nil and everywhere then
-		for _, one in node:GetDescendants() do
-			if one.Name == name then
-				return one
-			end
-		end
-	end
-	return child
-end
-function methods.WaitForChild(node, name, patience)
-	local child = childNamed(node, name)
-	if child == nil and patience == nil then
-		error(`{node:GetFullName()} has no {name} in the project`, 2)
-	end
-	return child
-end
-local function firstChild(matches)
-	return function(node, class)
-		for _, child in node:GetChildren() do
-			if matches(child, class) then
-				return child
-			end
-		end
-		return nil
-	end
-end
-local function firstAncestor(matches)
-	return function(node, what)
-		local above = node.Parent
-		while above and not matches(above, what) do
-			above = above.Parent
-		end
-		return above
-	end
-end
-local function isOfClass(node, class)
-	return node.ClassName == class
-end
-function methods.IsA(node, class)
-	return host.is_a(classOf(node), class)
-end
-methods.FindFirstChildOfClass = firstChild(isOfClass)
-methods.FindFirstChildWhichIsA = firstChild(methods.IsA)
-methods.FindFirstAncestorOfClass = firstAncestor(isOfClass)
-methods.FindFirstAncestorWhichIsA = firstAncestor(methods.IsA)
-methods.FindFirstAncestor = firstAncestor(function(node, name)
-	return node.Name == name
-end)
-function methods.IsDescendantOf(node, above)
-	local parent = node.Parent
-	while parent and parent ~= above do
-		parent = parent.Parent
-	end
-	return parent ~= nil
-end
-function methods.IsAncestorOf(node, below)
-	return below:IsDescendantOf(node)
-end
-function methods.GetFullName(node)
-	local parent = node.Parent
-	return if parent == nil or parent == game then node.Name else `{parent:GetFullName()}.{node.Name}`
-end
-function methods.GetAttributes(node)
-	local own = changed[ids[node]]
-	if own and own["@"] then
-		return table.clone(own["@"])
-	end
-	local attributes = {}
-	for name, value in host.attributes(ids[node]) do
-		attributes[name] = valueOf(table.unpack(value))
-	end
-	return attributes
-end
-function methods.GetAttribute(node, name)
-	return node:GetAttributes()[name]
-end
-function methods.SetAttribute(node, name, value)
-	local attributes = node:GetAttributes()
-	attributes[name] = value
-	changed[ids[node]] = changed[ids[node]] or {}
-	changed[ids[node]]["@"] = attributes
-end
-function methods.GetTags(node)
-	return host.tags(ids[node])
-end
-function methods.HasTag(node, tag)
-	return table.find(node:GetTags(), tag) ~= nil
-end
-
-services.DataModel = {
-	GetService = function(_, name)
-		return nodeOf(host.service(name)) or error(`{name} is not a service`, 2)
-	end,
-	IsLoaded = function()
-		return true
-	end,
-	PlaceId = 0,
-	GameId = 0,
-	JobId = "",
-}
-services.DataModel.FindService = services.DataModel.GetService
-services.RunService = {}
-for name, answer in { IsStudio = true, IsRunning = true, IsServer = true, IsClient = false, IsEdit = false, IsRunMode = true } do
-	services.RunService[name] = function()
-		return answer
-	end
-end
-for _, name in { "Heartbeat", "Stepped", "RenderStepped", "PreRender", "PreAnimation", "PreSimulation", "PostSimulation" } do
-	services.RunService[name] = frameSignal(name)
-end
-services.HttpService = {
-	JSONEncode = function(_, value)
-		return host.encode(value)
-	end,
-	JSONDecode = function(_, text)
-		return host.decode(text)
-	end,
-	GenerateGUID = function(_, braces)
-		local text = string.gsub("xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx", "x", function()
-			return string.format("%X", math.random(0, 15))
-		end)
-		return if braces == false then text else `\{{text}}`
-	end,
-}
-services.Workspace = {
-	GetServerTimeNow = epoch,
-}
-services.CollectionService = {
-	GetTagged = function(_, tag)
-		local found = {}
-		for index, id in host.tagged(tag) do
-			found[index] = nodeOf(id)
-		end
-		return found
-	end,
-	HasTag = function(_, node, tag)
-		return node:HasTag(tag)
-	end,
-	GetTags = function(_, node)
-		return node:GetTags()
-	end,
-}
+host.instances(kit)
+host.services(kit)
+local nodeOf, childNamed = kit.nodeOf, kit.childNamed
 game = nodeOf(1)
+Game = game
 workspace = game:GetService("Workspace")
+Workspace = workspace
 _G, shared = {}, {}
 
 local printed = {}
@@ -1453,12 +1488,29 @@ for _, name in { "beforeAll", "beforeEach", "afterEach", "afterAll" } do
 	end
 end
 for name, value in framework do
-	getfenv()[name] = value
+	globals[name] = value
 end
 
-local globals = getfenv()
-local loaded = {}
+local loaded
 local load
+local SIDES = {
+	StarterPlayer = "client",
+	StarterGui = "client",
+	StarterPack = "client",
+	ReplicatedFirst = "client",
+	ServerScriptService = "server",
+	ServerStorage = "server",
+}
+-- Whether a test runs as a script of the client or the server: by its name,
+-- then by where it lies. One that could be either is the server's.
+local function sideOf(file, own)
+	local named = string.match(`{file.name}.`, "%.(client)%.") or string.match(`{file.name}.`, "%.(server)%.")
+	while named == nil and own and own ~= game do
+		named = SIDES[own.ClassName]
+		own = own.Parent
+	end
+	return named
+end
 local function stepped(from, route)
 	local at = from
 	for index, name in string.split(route, "/") do
@@ -1481,8 +1533,77 @@ local function stepped(from, route)
 	end
 	return at
 end
-local function run(name, source, own)
-	local env = setmetatable({ script = own }, { __index = globals })
+-- The value of the module called so, for a script outside the project.
+local modules
+local function moduleCalled(name)
+	if modules == nil then
+		modules = {}
+		for _, home in { "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage", "StarterPlayer", "StarterGui", "StarterPack" } do
+			for _, one in game:GetService(home):GetDescendants() do
+				if one:IsA("ModuleScript") and not one:FindFirstAncestor("_Index") then
+					modules[one.Name] = modules[one.Name] or {}
+					table.insert(modules[one.Name], one)
+				end
+			end
+		end
+	end
+	local same = modules[name]
+	if same and #same > 1 then
+		local paths = {}
+		for index, one in same do
+			paths[index] = one:GetFullName()
+		end
+		error(`{#same} modules are called {name}: {table.concat(paths, ", ")}; require the one you mean by its path`, 3)
+	end
+	return same and same[1]
+end
+local function bodyPart(find)
+	return function(who)
+		who = who or kit.playerAt(1)
+		return find(if who:IsA("Player") then who.Character else who)
+	end
+end
+local names = {
+	fire = kit.fireAny,
+	fake = kit.fake,
+	model = kit.model,
+	char = bodyPart(function(model)
+		return model
+	end),
+	root = bodyPart(function(model)
+		return model.HumanoidRootPart
+	end),
+	hum = bodyPart(function(model)
+		return model:FindFirstChildOfClass("Humanoid")
+	end),
+}
+-- What the scripts a test run was asked for know beside the globals, as live
+-- Luau does.
+local function named(env, isOutside)
+	return function(_, name)
+		local value = globals[name]
+		if value ~= nil then
+			return value
+		elseif names[name] then
+			return names[name]
+		end
+		local number = if name == "me" then 1 else tonumber(string.match(name, "^p([1-9]%d?)$"))
+		if number then
+			return kit.playerAt(number)
+		elseif not isOutside then
+			return nil
+		end
+		local module = moduleCalled(name)
+		if module then
+			return env.require(module)
+		end
+		local service = host.service(name)
+		return service and game:GetService(name)
+	end
+end
+local function run(name, source, own, isAsked)
+	local env = { script = own }
+	setmetatable(env, { __index = if isAsked then named(env, own == nil) else globals })
 	function env.require(target)
 		local found = target
 		if rawType(target) == "string" then
@@ -1501,28 +1622,41 @@ local function run(name, source, own)
 		end
 		return result.value
 	end
-	return complete(host.compile(name, source, env))
+	local works, chunk = pcall(host.compile, name, source, env)
+	if not works then
+		return false, (string.match(tostring(chunk), "^[^\n]*"))
+	end
+	return complete(chunk)
 end
 function load(node)
-	local id = ids[node]
-	if loaded[id] == nil then
-		loaded[id] = { problem = `{node:GetFullName()} is required again while it still loads: its requires go in a circle` }
+	local id = node[kit.HELD].row
+	if loaded[node] == nil then
+		if id == nil then
+			error(`{node:GetFullName()} has no source`, 0)
+		end
+		loaded[node] = { problem = `{node:GetFullName()} is required again while it still loads: its requires go in a circle` }
 		local name, source = host.script(id)
 		local results = table.pack(run(name, source, node))
 		if not results[1] then
-			loaded[id] = { problem = results[2] }
+			loaded[node] = { problem = results[2] }
 		elseif results.n ~= 2 then
-			loaded[id] = { problem = `{name} returned {results.n - 1} values; a module returns exactly one` }
+			loaded[node] = { problem = `{name} returned {results.n - 1} values; a module returns exactly one` }
 		else
-			loaded[id] = { value = results[2] }
+			loaded[node] = { value = results[2] }
 		end
 	end
-	return loaded[id]
+	return loaded[node]
 end
 
 local report = { passed = 0, skipped = 0, failures = {}, returned = {} }
 failures = report.failures
+-- Each side has modules of its own, as in a game.
+local bySide = { client = {}, server = {} }
 for _, file in asked do
+	local own = file.id and nodeOf(file.id)
+	kit.side = sideOf(file, own)
+	loaded = bySide[if kit.side == "client" then "client" else "server"]
+	kit.start()
 	scope, listed = nil, {}
 	scope = newScope(file.name)
 	local top = scope
@@ -1530,7 +1664,7 @@ for _, file in asked do
 	if file.id then
 		name, source = host.script(file.id)
 	end
-	local results = table.pack(run(name, source, file.id and nodeOf(file.id)))
+	local results = table.pack(run(name, source, own, true))
 	local loads, value = results[1], results[2]
 	local before = #failures
 	if not loads then
@@ -1558,7 +1692,8 @@ for _, file in asked do
 		for index = 2, results.n do
 			table.insert(texts, show(results[index], 0, 1000, 8))
 		end
-		table.insert(report.returned, { file = file.name, text = table.concat(texts, ", ") })
+		local isText = results.n == 2 and rawType(value) == "string"
+		table.insert(report.returned, { file = file.name, text = if isText then value else table.concat(texts, ", ") })
 	end
 	for _, problem in takeStray() do
 		fail(file.name, problem)
@@ -1625,5 +1760,5 @@ for _, file in asked do
 	end
 	scope = top
 end
-report.printed = printed
+report.printed, report.notes = printed, notes
 return report

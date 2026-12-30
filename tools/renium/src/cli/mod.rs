@@ -2928,7 +2928,7 @@ pub(super) struct TestPlayArgs {
         num_args = 0..,
         value_name = "PATH",
         conflicts_with_all = ["push", "restart", "keep_open", "players", "mode", "saves", "until", "client_until", "result", "client_result", "shot", "device"],
-        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read its instances and wait in no time; scripts asked for by name also tell what they print and return. What a running game makes needs Studio"
+        help = "Run scripts on the project's files without Studio, as CI does: these files or folders, in `src` or not, `-` for one on stdin, or every NAME.spec.luau and NAME.test.luau of the project. They have describe, it and expect (TestEZ or Jest style), require the project's modules, read, make and move instances, cast rays, hear events and wait in no time; scripts asked for by name also tell what they print and return. Physics, animations and Roblox's web services need Studio, or a stand-in with fake(instance, {Member = value})"
     )]
     pub(super) offline: Option<Vec<PathBuf>>,
     #[command(flatten)]
@@ -3452,6 +3452,14 @@ pub(super) struct ExportModelCommandArgs {
     pub(super) output: PathBuf,
     #[arg(help = "Output format", long, value_name = "rbxm|rbxmx")]
     pub(super) format: Option<String>,
+    #[arg(
+        help = "Take the instance from the server of the test that runs, with what its scripts made; whole Workspace too. `rbx test --offline` loads the file with model(\"map.rbxm\")",
+        long,
+        conflicts_with = "client"
+    )]
+    pub(super) server: bool,
+    #[arg(help = "Take it from the first player's client of that test", long)]
+    pub(super) client: bool,
 }
 
 #[derive(Parser)]

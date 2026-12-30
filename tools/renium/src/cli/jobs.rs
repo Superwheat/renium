@@ -145,7 +145,7 @@ const JOBS: &[(&str, &str)] = &[
     ("do --accept", "accept update range varies differs expected"),
     (
         "test --offline",
-        "offline unit spec specs pure module without luau files",
+        "offline unit spec specs pure module without luau files mock fake stub",
     ),
     (
         "play -w",

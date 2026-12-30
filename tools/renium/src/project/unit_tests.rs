@@ -7,18 +7,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use mlua::{Lua, LuaSerdeExt, MultiValue, Table, Value};
+use mlua::{Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, Ustr, WeakDom};
 use rbx_reflection::ReflectionDatabase;
 use serde_json::json;
 
-use super::config;
 use super::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
+use super::{config, unit_data, unit_world};
 use crate::app::output::{ReportedFailure, print_json_output, prints_text};
 use crate::cli::syntax::is_luau_source;
-use crate::rbx::decode::rbx_reflection_class_is_a;
 use crate::rbx::encode::{rbx_property_descriptor, rbx_serialized_property_name_for_logical};
+use crate::studio::automation::{save_long_text, shown_luau_text};
 use crate::system::files::path_key;
 
 const LONGEST_RUN: Duration = Duration::from_secs(120);
@@ -29,14 +29,14 @@ const TOLD: usize = 12_000;
 
 /// The project as a place, whose instances the tests know by their row and
 /// one.
-struct Place {
-    dom: WeakDom,
+pub(super) struct Place {
+    pub(super) dom: WeakDom,
     refs: Vec<Ref>,
     rows: HashMap<Ref, usize>,
     /// The files of the scripts, as an answer names them.
     files: HashMap<Ref, String>,
     scripts: HashMap<String, usize>,
-    root: PathBuf,
+    pub(super) root: PathBuf,
 }
 
 impl Place {
@@ -83,13 +83,23 @@ impl Place {
         }
     }
 
-    fn at(&self, row: usize) -> mlua::Result<&rbx_dom_weak::Instance> {
-        let instance = self.refs.get(row - 1);
+    pub(super) fn count(&self) -> usize {
+        self.refs.len()
+    }
+
+    /// Gives an instance of the tree the next row.
+    pub(super) fn add(&mut self, referent: Ref) {
+        self.refs.push(referent);
+        self.rows.insert(referent, self.refs.len());
+    }
+
+    pub(super) fn at(&self, row: usize) -> mlua::Result<&rbx_dom_weak::Instance> {
+        let instance = row.checked_sub(1).and_then(|row| self.refs.get(row));
         let instance = instance.and_then(|referent| self.dom.get_by_ref(*referent));
         instance.ok_or_else(|| mlua::Error::runtime("this instance is gone"))
     }
 
-    fn row(&self, referent: Ref) -> Option<usize> {
+    pub(super) fn row(&self, referent: Ref) -> Option<usize> {
         self.rows.get(&referent).copied()
     }
 
@@ -107,8 +117,7 @@ impl Place {
         }
         let root = self.dom.root_ref();
         let made = self.dom.insert(root, InstanceBuilder::new(name));
-        self.refs.push(made);
-        self.rows.insert(made, self.refs.len());
+        self.add(made);
         self.row(made)
     }
 
@@ -126,8 +135,48 @@ impl Place {
     }
 }
 
+type Compiled = std::thread::JoinHandle<mlua::Result<Vec<u8>>>;
+
+/// Compiles a part of Renium's own side of the tests on a thread of its own, as
+/// it takes longer than most tests.
+fn compiled(name: &'static str) -> Compiled {
+    std::thread::spawn(move || {
+        let source = match name {
+            "values" => include_str!("unit_values.luau"),
+            "instances" => include_str!("unit_instances.luau"),
+            "services" => include_str!("unit_services.luau"),
+            _ => include_str!("unit_tests.luau"),
+        };
+        mlua::Compiler::new().compile(source)
+    })
+}
+
+fn chunk(lua: &Lua, name: &str, compiled: Compiled) -> mlua::Result<mlua::Function> {
+    let code = compiled.join().expect("the compiler ends")?;
+    lua.load(code).set_name(format!("={name}")).into_function()
+}
+
 fn number(value: impl Into<f64>) -> Value {
     Value::Number(value.into())
+}
+
+/// What the files have for a property of an instance, or its class for new ones.
+pub(super) fn saved_value<'held>(
+    database: &'held ReflectionDatabase<'held>,
+    class: &str,
+    instance: Option<&'held rbx_dom_weak::Instance>,
+    name: &str,
+) -> Option<&'held Variant> {
+    let saved = rbx_serialized_property_name_for_logical(database, class, name);
+    let mut names = [Some(name), saved].into_iter().flatten();
+    let held = instance.and_then(|instance| {
+        let mut names = names.clone();
+        names.find_map(|name| instance.properties.get(&Ustr::from(name)))
+    });
+    held.or_else(|| {
+        let class = database.classes.get(class)?;
+        names.find_map(|name| database.find_default_property(class, name))
+    })
 }
 
 /// A saved value as the kind the tests make it of and what they make it from,
@@ -224,14 +273,100 @@ fn told(
             parts.extend([text(name)?, text(&item)?]);
             "EnumItem"
         }
-        other => return Ok(Err(format!("{:?}", other.ty()))),
+        other => match told_more(lua, place, other, &mut parts)? {
+            Some(kind) => kind,
+            None => return Ok(Err(format!("{:?}", other.ty()))),
+        },
     };
     parts.insert(0, text(kind)?);
     Ok(Ok(parts))
 }
 
+/// The kinds of value that fewer properties have.
+fn told_more(
+    lua: &Lua,
+    place: &Place,
+    value: &Variant,
+    parts: &mut Vec<Value>,
+) -> mlua::Result<Option<&'static str>> {
+    use rbx_dom_weak::types::{ContentType, PhysicalProperties};
+    let vector = |v: rbx_dom_weak::types::Vector3| Value::Vector(mlua::Vector::new(v.x, v.y, v.z));
+    Ok(Some(match value {
+        Variant::OptionalCFrame(None)
+        | Variant::PhysicalProperties(PhysicalProperties::Default) => "value",
+        Variant::OptionalCFrame(Some(frame)) => {
+            let Ok(frame) = told(lua, place, &Variant::CFrame(*frame), None)? else {
+                return Ok(None);
+            };
+            parts.extend(frame.into_iter().skip(1));
+            "CFrame"
+        }
+        Variant::PhysicalProperties(PhysicalProperties::Custom(held)) => {
+            let first = [held.density(), held.friction(), held.elasticity()];
+            parts.extend(first.map(number));
+            parts.extend([held.friction_weight(), held.elasticity_weight()].map(number));
+            parts.push(number(held.acoustic_absorption()));
+            "PhysicalProperties"
+        }
+        Variant::BrickColor(color) => {
+            parts.push(number(*color as u16));
+            "BrickColor"
+        }
+        Variant::NumberRange(range) => {
+            parts.extend([range.min, range.max].map(number));
+            "NumberRange"
+        }
+        Variant::NumberSequence(held) => {
+            for point in &held.keypoints {
+                parts.extend([point.time, point.value, point.envelope].map(number));
+            }
+            "NumberSequence"
+        }
+        Variant::ColorSequence(held) => {
+            for point in &held.keypoints {
+                let color = point.color;
+                parts.extend([point.time, color.r, color.g, color.b].map(number));
+            }
+            "ColorSequence"
+        }
+        Variant::Rect(held) => {
+            parts.extend([held.min.x, held.min.y, held.max.x, held.max.y].map(number));
+            "Rect"
+        }
+        Variant::Ray(held) => {
+            parts.extend([held.origin, held.direction].map(vector));
+            "Ray"
+        }
+        Variant::Font(font) => {
+            parts.push(Value::String(lua.create_string(&font.family)?));
+            parts.extend([number(font.weight.as_u16()), number(font.style.as_u8())]);
+            "Font"
+        }
+        Variant::Content(content) => {
+            match content.value() {
+                ContentType::Uri(uri) => parts.push(Value::String(lua.create_string(uri)?)),
+                ContentType::Object(target) => {
+                    let row = place.row(*target).map_or(0, |row| row as i64);
+                    parts.extend([Value::Nil, Value::Integer(row)]);
+                }
+                _ => {}
+            }
+            "Content"
+        }
+        Variant::Faces(held) => {
+            parts.push(number(held.bits()));
+            "Faces"
+        }
+        Variant::Axes(held) => {
+            parts.push(number(held.bits()));
+            "Axes"
+        }
+        _ => return Ok(None),
+    }))
+}
+
 /// Gives the tests a function that reads the place.
-fn on_place<Given: mlua::FromLuaMulti, Made: mlua::IntoLuaMulti>(
+pub(super) fn on_place<Given: mlua::FromLuaMulti, Made: mlua::IntoLuaMulti>(
     lua: &Lua,
     host: &Table,
     place: &Rc<RefCell<Place>>,
@@ -264,30 +399,6 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>) -> mlua::Result<Table> {
                 .iter()
                 .map(|(name, value)| (name.to_string(), *value));
             lua.create_table_from(items).map(Some)
-        })?,
-    )?;
-    host.set(
-        "is_a",
-        lua.create_function(move |_, (class, base): (String, String)| {
-            Ok(class == base || rbx_reflection_class_is_a(database, &class, &base))
-        })?,
-    )?;
-    host.set(
-        "encode",
-        lua.create_function(|lua, value: Value| {
-            let value = lua.from_value::<serde_json::Value>(value)?;
-            Ok(value.to_string())
-        })?,
-    )?;
-    host.set(
-        "decode",
-        lua.create_function(|lua, text: String| {
-            let value = serde_json::from_str::<serde_json::Value>(&text)
-                .map_err(|_| mlua::Error::runtime("Can't parse JSON"))?;
-            let options = mlua::SerializeOptions::new()
-                .serialize_none_to_null(false)
-                .set_array_metatable(false);
-            lua.to_value_with(&value, options)
         })?,
     )?;
     host.set(
@@ -368,20 +479,10 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>) -> mlua::Result<Table> {
         &host,
         place,
         "property",
-        |lua, place, (row, name): (usize, String)| {
-            let instance = place.at(row)?;
-            let class = instance.class.as_str();
-            let descriptor = rbx_property_descriptor(database, class, &name);
-            let saved = rbx_serialized_property_name_for_logical(database, class, &name);
-            let names = [Some(name.as_str()), saved];
-            let mut names = names.into_iter().flatten();
-            let held = names
-                .clone()
-                .find_map(|name| instance.properties.get(&Ustr::from(name)));
-            let value = held.or_else(|| {
-                let class = database.classes.get(class)?;
-                names.find_map(|name| database.find_default_property(class, name))
-            });
+        |lua, place, (row, class, name): (Option<usize>, String, String)| {
+            let instance = row.map(|row| place.at(row)).transpose()?;
+            let descriptor = rbx_property_descriptor(database, &class, &name);
+            let value = saved_value(database, &class, instance, &name);
             let enum_name = descriptor.and_then(|descriptor| match &descriptor.data_type {
                 rbx_reflection::DataType::Enum(name) => Some(&**name),
                 _ => None,
@@ -426,6 +527,13 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>) -> mlua::Result<Table> {
         "beside",
         |_, place, (from, target): (String, String)| Ok(place.beside(&from, &target)),
     )?;
+    host.set(
+        "values",
+        lua.create_function(|lua, ()| chunk(lua, "values", compiled("values")))?,
+    )?;
+    let world = Rc::default();
+    unit_data::add_to(lua, &host, place, &world)?;
+    unit_world::add_to(lua, &host, &(place.clone(), world))?;
     Ok(host)
 }
 
@@ -473,14 +581,11 @@ fn last_lines(printed: &[String], most: usize) -> &[String] {
 }
 
 /// What scripts without tests returned: as it is for one, by file for several.
-fn returned(report: &Table) -> mlua::Result<Option<serde_json::Value>> {
+fn returned(report: &Table, cache: &Path) -> mlua::Result<Option<serde_json::Value>> {
     let mut texts = Vec::new();
     for one in report.get::<Vec<Table>>("returned")? {
-        let mut text = one.get::<String>("text")?;
-        if text.len() > TOLD {
-            text.truncate(text.floor_char_boundary(TOLD));
-            text.push('…');
-        }
+        let text = one.get::<String>("text")?;
+        let text = shown_luau_text(&text, &[], |text| save_long_text(cache, text));
         texts.push((one.get::<String>("file")?, text));
     }
     Ok(match texts.len() {
@@ -511,7 +616,9 @@ fn print_lines(result: &mut serde_json::Value) {
 }
 
 pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
-    let root = std::fs::canonicalize(config::load_project(project, None)?.root)?;
+    let own = ["tests", "instances", "services"].map(compiled);
+    let folder = config::load_project(project, None)?.root;
+    let root = std::fs::canonicalize(&folder)?;
     let mut files = Vec::new();
     let mut given = None;
     for path in asked {
@@ -561,10 +668,11 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         tests.push(test);
     }
     let scripts = tests.len();
+    let [tests_code, instances, services] = own;
     let host = host(&lua, &Rc::new(RefCell::new(place)))?;
-    let code = lua
-        .load(include_str!("unit_tests.luau"))
-        .set_name("=rbx test");
+    host.set("instances", chunk(&lua, "instances", instances)?)?;
+    host.set("services", chunk(&lua, "services", services)?)?;
+    let code = chunk(&lua, "rbx test", tests_code)?;
     let report: Table = code.call((host, tests))?;
     let failures = (report.get::<Vec<Table>>("failures")?.iter())
         .map(|failure| {
@@ -597,6 +705,7 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         result["failed"] = json!(failures.len());
         result["failures"] = json!(told.collect::<Vec<_>>());
     }
+    let cache = folder.join(".renium/cache");
     // A run of all tests that passes says no more than that.
     if !asked.is_empty() || !failures.is_empty() {
         let printed = report.get::<Vec<String>>("printed")?;
@@ -611,10 +720,15 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         }
         if !asked.is_empty() && shown.len() < printed.len() {
             result["printedBefore"] = json!(printed.len() - shown.len());
+            result["allPrintedIn"] = json!(save_long_text(&cache, &printed.join("\n")));
         }
     }
+    let notes = report.get::<Vec<String>>("notes")?;
+    if !notes.is_empty() {
+        result["notes"] = json!(notes);
+    }
     if !asked.is_empty()
-        && let Some(returned) = returned(&report)?
+        && let Some(returned) = returned(&report, &cache)?
     {
         result["returned"] = returned;
     }

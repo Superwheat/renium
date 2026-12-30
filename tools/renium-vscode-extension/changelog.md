@@ -4,6 +4,14 @@
 
 ### New
 
+- **`rbx test --offline` now runs most game code without Studio.** Tests make and move instances (`Instance.new`, `Clone`, `PivotTo`, tags, attributes), hear their events in Studio's order, and cast rays, spheres and boxes against the parts of the place by their real shape. Frames, tweens, remotes, players with a character, a client's camera, health, data stores in memory, `RaycastParams`, `Content`, `Font`, `BrickColor`, `EncodingService` and more work too, checked value by value against Studio. `fire` sets off any event and `fake` stands in for what only Roblox has. A test named `NAME.client.spec.luau` runs as the client.
+- **Take a map out of a running test.** `rbx mep Workspace.Map -o map.rbxm --server` writes an instance as it is in Play, with what scripts built, and `model("map.rbxm")` loads it in an offline test.
+
+### Improved
+
+- `Random` with a seed and `JSONEncode` give the same results in `rbx test --offline` as in Studio.
+- Tests without Studio that compute much with `CFrame` take less than half the time.
+- A long answer of `rbx test --offline` names the file that has all of it, as `rbx l` does.
 - **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
 - **`rbx ck -- COMMAND` checks a command before you have Studio.** Of `rbx l`, `lc`, `wait`, `play` and `test` it checks the options and the Luau: names that are nil where it runs, a module name that several modules have, requires that lead nowhere, functions no script has, and with `--types` how it uses the modules. `rbx ck -- bash turn.sh` runs a whole script with every `rbx` in it only checked, and lists the ones with a mistake.
 
@@ -36,6 +44,8 @@
 
 ### Fixed
 
+- `vector[axis]` with the name of the axis in a variable no longer ends in "C stack overflow" in `rbx test --offline`.
+- A test script with a syntax error no longer keeps `rbx test --offline` from running the others.
 - Outside a project `rbx ck --types FOLDER` says which command checks the folder. The advice to pass `-r DIR`, which many commands took only in front of their name, now shows where it goes.
 - A check kept by an earlier version whose answer was only `<varies>` no longer fails on every run.
 - `rbx inp` tells that a character died also when the game removes it at once. It said only that it was gone.

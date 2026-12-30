@@ -3312,6 +3312,7 @@ fn automation_dispatch_operation(
             ensure_plugin_api_ok(&measured)?;
             Ok(measured)
         }
+        op::PLAY_MODEL => crate::studio::automation::play_model(parameters, bridge),
         op::DEVICE => {
             wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Edit)?;
             crate::studio::automation::device::result(&studio_args::device(parameters)?, bridge)
@@ -5631,6 +5632,7 @@ fn works_in_studio_alone(operation: u16) -> bool {
                 | op::STUDIO_FPS
                 | op::STUDIO_PLUGINS
                 | op::GROUND_MOVES
+                | op::PLAY_MODEL
                 | op::PACKAGE_DESYNC
                 | op::PACKAGE_PUBLISH
                 | op::PACKAGE_UPDATE

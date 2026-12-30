@@ -169,11 +169,19 @@ rbx test --offline                          # every NAME.spec.luau and NAME.test
 rbx test --offline checks/prices.luau       # any script, inside or outside src: what it prints and returns
 ```
 
-What only computes is tried this way in a second, also while Studio is busy: `return require(game.ReplicatedStorage.Prices).of(5)`. `-` in place of a file takes the script below the command. A script outside `src` never reaches Studio.
+Most game code is tried this way in a second, also while Studio is busy: `return require(game.ReplicatedStorage.Prices).of(5)`. `-` in place of a file takes the script below the command. A script outside `src` never reaches Studio.
 
-- Scripts have `require`, services, value types (`CFrame`, `Vector3`, `Random` and so on), `task`, signals and the project's instances with their properties, attributes and tags. Specs also have `describe`, `it` and `expect` as in TestEZ and Jest.
-- Players, data stores, physics and `Instance.new` fail there: pass such things to the function as arguments, or test them in Play.
+- Scripts have the project's instances and those they make themselves, with events, attributes, tags, `Clone`, `PivotTo`, `ScaleTo` and `QueryDescendants`, and Roblox's value types. Values, errors, the order of events and `Random` with a seed come out as in Studio. Specs also have `describe`, `it` and `expect` as in TestEZ and Jest.
+- `Raycast`, `Spherecast`, `Blockcast`, `Shapecast` and the `GetPart...` calls meet the parts of the place by their shape, with filters and collision groups. A union or mesh is met by the collision shape saved with it. `notes` in the answer name what stood in as a box, and say when the place has Terrain, which casts pass through.
+- Also there: frames (`Heartbeat`, `BindToRenderStep`), tweens, `Debris`, bindables and remotes, attribute and tag signals, the camera's points and rays, health and damage, sounds as states, data stores in memory, JSON, Base64 and hashes.
+- `me`, `p2`, `char()`, `root()` and `hum()` make players with a character, as in [live Luau](runtime.md). A script outside the project also has the modules and services by name.
+- A test is the server's. Name it `Camera.client.spec.luau`, or keep it below StarterPlayer or StarterGui, and it is a client's: with `LocalPlayer`, `PlayerGui` and `RenderStepped`. Remotes reach whoever listens in the test, on both sides.
+- `fire(signal, ...)` sets off any event: `fire(part.Touched, root())`, `fire(remote.OnServerEvent, me, "buy")`, `fire(UserInputService.InputBegan, { KeyCode = Enum.KeyCode.E }, false)`.
+- `fake(instance, { Member = value })` stands in for what only a running game or Roblox has: `fake(MarketplaceService, { UserOwnsGamePassAsync = function() return true end })`. Without it such a member fails and says so. Physics, pathfinding, animations and the layout of UI are tested in Play.
+- `model("map.rbxm")` gives the instances of a model file, to put into `workspace`. `rbx mep Workspace.Map -o map.rbxm --server` writes one out of the test that runs, with what scripts built there.
+- Scripts of the game do not run by themselves: require the module you test.
 - Waits take no time, and the clock moves only with them, `os.clock` too. How long code takes is measured in Play ([live Luau](runtime.md)).
+- A long answer is cut in the middle and names the file that has all of it.
 
 ## What a joining player waits for
 
