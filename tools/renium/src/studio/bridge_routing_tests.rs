@@ -24,6 +24,7 @@ pub(crate) fn fixture() -> BridgeServer {
         runtime_pins: Mutex::new(HashMap::new()),
         routing: Default::default(),
         kept_devices: Default::default(),
+        device_reconciled_runtimes: Default::default(),
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
         projects: Mutex::new(HashMap::new()),
@@ -898,9 +899,14 @@ fn a_device_stays_with_its_studio_until_the_place_is_opened_again() {
     assert_eq!(after, Some(device.clone()));
     let (_, due) = taken("clone").unwrap();
     for (chosen, still_due) in [("other", true), ("clone", false)] {
-        *due.lock_recover() = true;
         bridge.choose_device(chosen);
         assert_eq!(*due.lock_recover(), still_due, "{chosen}");
+        assert!(
+            !bridge
+                .device_reconciled_runtimes
+                .lock_recover()
+                .insert(chosen.to_owned())
+        );
     }
 
     let _unsaved = handshake(&bridge, 0, &edit_info("unsaved", 0)).unwrap();

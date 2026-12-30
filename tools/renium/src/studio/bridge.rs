@@ -1031,6 +1031,8 @@ pub(crate) struct BridgeServer {
     pub(crate) runtime_pins: Mutex<HashMap<(Option<String>, RuntimePinKey), RuntimePin>>,
     routing: Arc<Mutex<RuntimeRouting>>,
     kept_devices: KeptDevices,
+    /// The Edit runtimes whose device was put back or chosen.
+    device_reconciled_runtimes: Arc<Mutex<HashSet<String>>>,
     performance_manager: Option<Arc<crate::studio::performance::Manager>>,
     /// Team Create state per Edit runtime as Studio last reported it, which
     /// outranks the value the plugin registered with.
@@ -2280,6 +2282,7 @@ impl BridgeServer {
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
             kept_devices,
+            device_reconciled_runtimes,
             performance_manager,
             team_create: Mutex::new(HashMap::new()),
             projects: Mutex::new(HashMap::new()),
@@ -2589,7 +2592,6 @@ impl BridgeServer {
                                                 .lock_recover()
                                                 .insert(runtime_id.clone())
                                         {
-                                            *due.lock_recover() = true;
                                             Self::apply_desired_device_state(
                                                 runtime_id,
                                                 Arc::clone(&channel),
@@ -2742,9 +2744,12 @@ impl BridgeServer {
         Ok(())
     }
 
-    /// Gives up putting the kept device back in the Studio of `edit`, for a
-    /// command that says which one it simulates.
+    /// Gives up putting the kept device back in the Studio of `edit`, also
+    /// before that has begun, for a command that says which one it simulates.
     pub(crate) fn choose_device(&self, edit: &str) {
+        self.device_reconciled_runtimes
+            .lock_recover()
+            .insert(edit.to_string());
         let devices = self.kept_devices.lock_recover();
         let kept = devices.values().find(|kept| kept.edit == edit);
         let due = kept.map(|kept| Arc::clone(&kept.due));
@@ -2780,6 +2785,7 @@ impl BridgeServer {
             return None;
         }
         kept.edit.clone_from(&info.runtime_id);
+        *kept.due.lock_recover() = true;
         Some((kept.device.clone(), Arc::clone(&kept.due)))
     }
 
