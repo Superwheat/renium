@@ -98,8 +98,15 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
 pub(super) fn probe(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
-    layout: Layout,
+    operation: NativeOperation,
 ) -> Result<serde_json::Value> {
+    let path = &studio.path;
+    let layout = match operation {
+        NativeOperation::TestPanels => layout(path),
+        NativeOperation::MeshWait => mesh_wait(path),
+        NativeOperation::SettingsWait => settings_wait(path),
+        _ => test_copy(path),
+    }?;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
     let mut changed = true;
     for call in layout.calls.iter() {
