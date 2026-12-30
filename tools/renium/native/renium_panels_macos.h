@@ -141,8 +141,12 @@ static Program program(std::size_t room)
 
 static std::filesystem::path placesFile(const Program& studio)
 {
+    const std::string name = "panels-" + studio.id + ".txt";
+    // The folder that Renium shares with a Studio without a window.
+    if (const char* shared = getenv("RENIUM_NATIVE_DIR"))
+        return std::filesystem::path(shared) / name;
     const char* home = getenv("HOME");
-    return std::filesystem::path(home ? home : "") / "Library/Application Support/Renium" / ("panels-" + studio.id + ".txt");
+    return std::filesystem::path(home ? home : "") / "Library/Application Support/Renium" / name;
 }
 
 // A call in Studio's program, or a jump in place of a last one.

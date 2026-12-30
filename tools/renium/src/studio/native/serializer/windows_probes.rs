@@ -124,7 +124,6 @@ fn check_locators(
         | NativeOperation::TestPanels
         | NativeOperation::SettingsWait
         | NativeOperation::TestCopy
-        | NativeOperation::PlayerInput
         | NativeOperation::ShaderCache
             if crate::studio::headless::of(memory.pid).is_some() =>
         {

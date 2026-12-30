@@ -91,7 +91,6 @@ pub(super) fn probe_operation(
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
         | NativeOperation::TestCopy
-        | NativeOperation::PlayerInput
             if crate::studio::headless::of(pid).is_some() =>
         {
             Err(Unjudged::Unsupported("This is about Studio's own window").into())
@@ -544,6 +543,7 @@ enum LaunchGuard {
     SignIn = 2,
     FindPanels = 3,
     HoldPanels = 4,
+    FindPlayerInput = 5,
 }
 
 /// Protect an existing Edit process before it starts or closes Play children.
@@ -577,6 +577,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
                 LaunchGuard::SignIn => "share its sign-in with other Studios at once",
                 LaunchGuard::FindPanels | LaunchGuard::HoldPanels =>
                     "leave out of a test what it can do without",
+                LaunchGuard::FindPlayerInput => "keep a simulated device to its own input",
             }
         );
     }

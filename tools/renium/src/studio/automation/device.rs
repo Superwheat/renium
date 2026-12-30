@@ -121,6 +121,12 @@ fn close_stopped_toolbar(
 /// Connects a console's gamepad, and takes it away with the console. Returns
 /// whether there is one now.
 fn follow(bridge: &BridgeServer, target: BridgeTarget, runtime: &str, answer: &mut Value) -> bool {
+    // Until then Studio gives the device a keyboard and a mouse.
+    if answer["device"].is_object()
+        && let Ok(pid) = bridge.studio_pid_for_runtime(target, runtime)
+    {
+        crate::studio::bridge::await_calls(pid);
+    }
     if answer["device"]["form"] != "Console" {
         let mut runtimes = vec![runtime.to_owned()];
         // An ordinary Play has the gamepad of its Edit window.

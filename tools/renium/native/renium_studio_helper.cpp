@@ -23,6 +23,7 @@
 #include "renium_studio_history.h"
 #include "renium_studio_terrain.h"
 #include "renium_memory_areas_windows.h"
+#include "renium_player_input.h"
 
 #if defined(_M_IX86) || defined(_M_X64)
 #include <immintrin.h>
@@ -31,6 +32,18 @@
 #include "renium_capture_context.h"
 
 extern "C" __declspec(dllexport) const std::uint32_t ReniumSerializerAbiVersion = ReniumSerializerVersion;
+
+// Only a Studio without a window is asked for this here.
+static bool holdsForeground() { return false; }
+
+extern "C" __declspec(dllexport) DWORD WINAPI ReniumKeepPlayerInput(void*)
+{
+#if defined(_M_X64)
+    if (renium_player_input::install())
+        return ERROR_SUCCESS;
+#endif
+    return ERROR_NOT_FOUND;
+}
 
 #include "renium_capture_roots.h"
 

@@ -7,7 +7,6 @@
 use super::*;
 use crate::project::workflows::windows_launch;
 use iced_x86::{Decoder, DecoderOptions};
-use std::fmt::Write as _;
 use x64::panels::Call;
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -82,11 +81,50 @@ pub(super) fn player_input(path: &Path) -> Result<Layout> {
     })
 }
 
+fn lines<'a>(known: impl IntoIterator<Item = &'a Layout>) -> String {
+    let calls = (known.into_iter()).flat_map(|known| known.calls.iter().chain(known.notes.iter()));
+    calls
+        .map(|call| format!("{} {:x} {:x}\n", call.what, call.at, call.function))
+        .collect()
+}
+
+fn places(of: &Layout) -> Result<PathBuf> {
+    let [stamp, size, checksum] = of.image_stamp;
+    let name = format!("panels-{stamp:08x}{size:08x}{checksum:08x}.txt");
+    Ok(crate::app::update::user_data_dir()?.join(name))
+}
+
+/// Of the places, a Studio without a window needs those of its player's input.
+/// It has no window to have it look with, and is the same program to the file.
+fn find_player_input(pid: u32, loaded: &[ModuleEntry], studio: &ModuleEntry) -> Result<()> {
+    let input = player_input(&studio.path)?;
+    let (path, own) = (places(&input)?, lines([&input]));
+    let kept = fs::read_to_string(&path).unwrap_or_default();
+    if !kept.contains(&own) {
+        crate::system::files::atomic_write_file(&path, (kept + &own).as_bytes())?;
+    }
+    let memory = ProcessMemory::open(pid)?;
+    if !lead_elsewhere(&memory, studio, &input)? {
+        memory.verified.set(true);
+        let helper = ensure_helper_loaded(&memory, loaded)?;
+        let keep = helper.export("ReniumKeepPlayerInput")?;
+        memory.allocate(1)?.run(keep, REMOTE_TIMEOUT)?;
+    }
+    memory.authorize(NativeOperation::PlayerInput, "")
+}
+
 /// Leaves the places where a Studio looks for them as it starts, and has this
 /// one look now in case it started before.
 pub(crate) fn find_panels(pid: u32) -> Result<()> {
     let modules = modules(pid)?;
-    let studio = &studio_module(&modules)?.path;
+    let module = studio_module(&modules)?;
+    let studio = &module.path;
+    if module
+        .name
+        .eq_ignore_ascii_case(crate::studio::headless::ENGINE)
+    {
+        return find_player_input(pid, &modules, module);
+    }
     let found = [
         layout(studio),
         mesh_wait(studio),
@@ -95,15 +133,9 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
         player_input(studio),
     ];
     let known = found.iter().flatten().collect::<Vec<_>>();
-    if let Some([stamp, size, checksum]) = known.first().map(|layout| layout.image_stamp) {
-        let path = crate::app::update::user_data_dir()?
-            .join(format!("panels-{stamp:08x}{size:08x}{checksum:08x}.txt"));
-        let mut text = String::new();
-        for layout in known {
-            for call in layout.calls.iter().chain(layout.notes.iter()) {
-                writeln!(text, "{} {:x} {:x}", call.what, call.at, call.function)?;
-            }
-        }
+    if let Some(first) = known.first() {
+        let path = places(first)?;
+        let text = lines(known);
         if fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
             crate::system::files::atomic_write_file(&path, text.as_bytes())?;
         }
@@ -112,19 +144,8 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
     found.into_iter().collect::<Result<Vec<_>>>().map(drop)
 }
 
-pub(super) fn probe(
-    memory: &ProcessMemory,
-    studio: &ModuleEntry,
-    operation: NativeOperation,
-) -> Result<serde_json::Value> {
-    let path = &studio.path;
-    let layout = match operation {
-        NativeOperation::TestPanels => layout(path),
-        NativeOperation::MeshWait => mesh_wait(path),
-        NativeOperation::SettingsWait => settings_wait(path),
-        NativeOperation::TestCopy => test_copy(path),
-        _ => player_input(path),
-    }?;
+/// Whether the calls lead to Renium. Each is where it was found.
+fn lead_elsewhere(memory: &ProcessMemory, studio: &ModuleEntry, layout: &Layout) -> Result<bool> {
     verify_loaded_image(memory, studio, layout.image_stamp)?;
     let mut changed = true;
     for call in layout.calls.iter() {
@@ -143,6 +164,23 @@ pub(super) fn probe(
         anyhow::ensure!(known, "Studio's code at 0x{:X} is another", call.at);
         changed &= now;
     }
+    Ok(changed)
+}
+
+pub(super) fn probe(
+    memory: &ProcessMemory,
+    studio: &ModuleEntry,
+    operation: NativeOperation,
+) -> Result<serde_json::Value> {
+    let path = &studio.path;
+    let layout = match operation {
+        NativeOperation::TestPanels => layout(path),
+        NativeOperation::MeshWait => mesh_wait(path),
+        NativeOperation::SettingsWait => settings_wait(path),
+        NativeOperation::TestCopy => test_copy(path),
+        _ => player_input(path),
+    }?;
+    let changed = lead_elsewhere(memory, studio, &layout)?;
     anyhow::ensure!(
         memory.file.is_some() || changed,
         "This Studio started before Renium knew its calls; open it anew"

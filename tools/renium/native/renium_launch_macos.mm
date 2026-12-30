@@ -296,6 +296,16 @@ extern "C" bool ReniumFindPanels()
 #endif
 }
 
+// A Studio without a window needs nothing else of it.
+extern "C" bool ReniumKeepPlayerInput()
+{
+#if defined(__arm64__)
+    return renium_player_input::install();
+#else
+    return false;
+#endif
+}
+
 // Renium starts a test here from now on, until it closes this connection.
 extern "C" void ReniumHoldPanels()
 {
