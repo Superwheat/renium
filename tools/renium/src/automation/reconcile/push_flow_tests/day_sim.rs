@@ -6373,6 +6373,37 @@ fn a_pull_leaves_a_removed_script_that_studio_moved_to_be_decided() -> Result<()
     Ok(())
 }
 
+/// Studio moved a script into a folder that had none, and the files removed its
+/// file. A pull that merges leaves the folder without it in the files, which
+/// does not say that they removed the folder too.
+#[test]
+fn a_pull_beside_a_conflict_keeps_the_folder_of_a_removed_script() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("code", "Code", "ModuleScript", "root"),
+            ("rest", "Rest", "ModuleScript", "root"),
+        ],
+    )?;
+    let source = day.root.join("src/ReplicatedStorage");
+    fs::remove_file(source.join("Code.luau"))?;
+    fs::write(source.join("Rest.luau"), "return 'files'\n")?;
+    {
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("code").unwrap().parent = Some("box".into());
+        studio.nodes.get_mut("rest").unwrap().source = Some("return 'studio'\n".into());
+    }
+    assert!(day.run("pl ReplicatedStorage")?.contains("onflict"));
+    assert!(!source.join("Box/Code.luau").exists());
+    day.start_deciding(ConflictSide::Editor)?;
+    let left = ["Box", "Rest"].map(|name| format!("ReplicatedStorage/{name}"));
+    let left = BTreeSet::from(left);
+    assert_eq!(day.stand()?, [left.clone(), left]);
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [

@@ -3610,6 +3610,17 @@ pub(crate) fn pulled_edits(
     let kept = (project.entries.iter()).filter(|(path, _)| !changes.editor.contains(*path));
     let kept = kept.map(|(path, entry)| (path.clone(), entry.clone()));
     files.entries.extend(kept);
+    // A folder that is new in Studio stands without the scripts that the files
+    // removed: its instance would seem removed with them.
+    let new = (changes.studio.iter()).filter(|path| {
+        studio.entries.get(*path) == Some(&SnapshotEntry::Directory)
+            && ![&baseline, &project, &files]
+                .iter()
+                .any(|side| side.entries.contains_key(*path))
+    });
+    let new = new.map(|path| (path.clone(), SnapshotEntry::Directory));
+    let new = new.collect::<Vec<_>>();
+    files.entries.extend(new);
     let removed = (conflicts.iter())
         .filter(|conflict| conflict.kind == ConflictKind::Removal)
         .filter_map(|conflict| Some(conflict.instance.as_ref()?.id.clone()))
