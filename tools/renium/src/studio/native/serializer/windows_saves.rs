@@ -271,12 +271,10 @@ mod tests {
     #[test]
     fn native_saves_helper_regression_passes() {
         assert!(
-            crate::system::tools::hidden_command(
-                Path::new(env!("OUT_DIR")).join("renium-saves-test.exe")
-            )
-            .status()
-            .expect("run Windows saves helper regression")
-            .success()
+            crate::tests::support::native_test("renium-saves-test")
+                .status()
+                .expect("run Windows saves helper regression")
+                .success()
         );
     }
 

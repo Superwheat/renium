@@ -1105,12 +1105,10 @@ pub(crate) fn studio_post(
 mod tests {
     #[test]
     fn property_batch_matches_every_target_and_answers_each_field() {
-        let result = crate::system::tools::hidden_command(
-            std::path::Path::new(env!("OUT_DIR")).join("renium-property-exception-test.exe"),
-        )
-        .arg(super::super::publish_as::IDENTITY_TIMEOUT_MS.to_string())
-        .output()
-        .expect("run isolated property batch regression");
+        let result = crate::tests::support::native_test("renium-property-exception-test")
+            .arg(super::super::publish_as::IDENTITY_TIMEOUT_MS.to_string())
+            .output()
+            .expect("run isolated property batch regression");
         assert!(
             result.status.success(),
             "native batch regression: {:?}\n{}",
@@ -1164,11 +1162,9 @@ mod tests {
             "{error}"
         );
 
-        let result = crate::system::tools::hidden_command(
-            std::path::Path::new(env!("OUT_DIR")).join("renium-property-exception-test.exe"),
-        )
-        .output()
-        .expect("run isolated property exception regression");
+        let result = crate::tests::support::native_test("renium-property-exception-test")
+            .output()
+            .expect("run isolated property exception regression");
         assert!(
             result.status.success(),
             "native regression: {:?}\n{}",
@@ -1243,12 +1239,10 @@ mod tests {
 
     #[test]
     fn engine_allocator_preserves_history_strings_and_delayed_callbacks() {
-        let result = crate::system::tools::hidden_command(
-            std::path::Path::new(env!("OUT_DIR")).join("allocator-test/renium-allocator-test.exe"),
-        )
-        .arg(std::path::Path::new(env!("OUT_DIR")).join("renium-studio-helper.dll"))
-        .output()
-        .expect("run isolated allocator regression");
+        let result = crate::tests::support::native_test("allocator-test/renium-allocator-test")
+            .arg(crate::tests::support::built("renium-studio-helper.dll"))
+            .output()
+            .expect("run isolated allocator regression");
         assert!(
             result.status.success(),
             "allocator ownership regression failed: {}\n{}\n{}",

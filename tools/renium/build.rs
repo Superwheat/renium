@@ -807,6 +807,20 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_attribute_observation_macos.h");
 }
 
+/// What a Mac made of `native` before, for a build on another system
+/// (tools/cargo-macos.sh).
+fn take_macos_parts(parts: &Path, out_dir: &Path) {
+    println!("cargo:rerun-if-changed={}", parts.display());
+    println!("cargo:rerun-if-env-changed=RENIUM_MACOS_PARTS");
+    let mut files = Vec::new();
+    collect_files_sorted(parts, &mut files);
+    assert!(!files.is_empty(), "no macOS parts in {}", parts.display());
+    for file in files {
+        std::fs::copy(&file, out_dir.join(file.file_name().unwrap()))
+            .unwrap_or_else(|error| panic!("failed to take {}: {error}", file.display()));
+    }
+}
+
 fn emit_build_metadata() {
     let git_hash = hide_console(Command::new("git").args(["rev-parse", "--short=12", "HEAD"]))
         .output()
@@ -1146,11 +1160,16 @@ fn main() {
     generate_operations(&out_dir);
     generate_config_settings(&out_dir);
     let native_digest = native_tree_digest(&[]);
-    let target = env::var("TARGET").expect("TARGET is missing");
-    if host == target
-        || target_os == "windows"
-        || (target_os == "macos" && host.contains("apple-darwin"))
+    if target_os == "macos"
+        && let Some(parts) = env::var_os("RENIUM_MACOS_PARTS")
     {
+        take_macos_parts(
+            &Path::new(&parts).join(env::var("TARGET").unwrap()),
+            &out_dir,
+        );
+        return;
+    }
+    if target_os != "macos" || host.contains("apple-darwin") {
         let mut tests: Vec<(&str, &Path)> = vec![
             (
                 "terrain-observation",

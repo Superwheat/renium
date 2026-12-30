@@ -273,6 +273,9 @@ pub(super) fn run(
             return run_on_clients(bridge, edit, &clients, &request);
         }
     }
+    if matches!(request["action"].as_str(), Some("set" | "stop")) {
+        bridge.choose_device(edit);
+    }
     let mut result = call(bridge, BridgeTarget::Edit, edit, request)?;
     let configuration = result["configuration"].take();
     if configuration.is_object() {
@@ -311,6 +314,7 @@ pub(super) fn prepare(
         return Ok(None);
     }
     request["session"] = json!(true);
+    bridge.choose_device(edit);
     let applied = call(bridge, BridgeTarget::Edit, edit, request);
     if applied.is_err() {
         let _ = restore(bridge, edit);

@@ -21,7 +21,7 @@ mod tests {
     #[test]
     fn native_weak_player_regression_passes() {
         assert!(
-            std::process::Command::new(concat!(env!("OUT_DIR"), "/renium-weak-test"))
+            crate::tests::support::native_test("renium-weak-test")
                 .status()
                 .expect("run macOS weak player regression")
                 .success()

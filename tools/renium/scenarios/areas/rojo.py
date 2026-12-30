@@ -134,6 +134,8 @@ def called_as_rojo(ctx: Context):
     lines; one that fails ends with an error code."""
     folder = _project(ctx)
     program = Path(shutil.which(RBX) or RBX).resolve()
+    if program.name == "rbx":  # the start script beside it
+        program = program.with_name("renium")
     rojo = ctx.root / "bin" / ("rojo.exe" if os.name == "nt" else "rojo")
     rojo.parent.mkdir()
     shutil.copy2(program, rojo)

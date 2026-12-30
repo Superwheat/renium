@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::studio::headless::same_place;
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use crate::system::files::canonical_path;
@@ -357,6 +358,9 @@ pub struct BoundContext {
     pub fingerprint: String,
 }
 
+/// Of how many places a project remembers in which Studio they were open.
+const MOST_PLACES: usize = 30;
+
 fn studio_target_path_for_root(root: &Path) -> PathBuf {
     root.join(".renium").join("studio-target.json")
 }
@@ -370,9 +374,27 @@ pub(crate) fn studio_target_for_root(root: &Path) -> Option<StudioReopenTarget> 
     target.names_a_place().then_some(target)
 }
 
+/// What is written there: the place opened last, and those before it.
+#[derive(Deserialize, Serialize)]
+struct OpenedPlaces {
+    #[serde(flatten)]
+    last: OpenStudio,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<OpenStudio>,
+}
+
+/// The places that the project opened, the last one first.
+fn opened_places(root: &Path) -> impl Iterator<Item = OpenStudio> + use<> {
+    let opened = std::fs::read(studio_target_path_for_root(root)).unwrap_or_default();
+    let opened = serde_json::from_slice::<OpenedPlaces>(&opened).ok();
+    opened
+        .into_iter()
+        .flat_map(|opened| std::iter::once(opened.last).chain(opened.before))
+        .filter(|open| open.target.names_a_place())
+}
+
 fn last_open(root: &Path) -> Option<OpenStudio> {
-    let open = std::fs::read(studio_target_path_for_root(root)).ok()?;
-    serde_json::from_slice(&open).ok()
+    opened_places(root).next()
 }
 
 /// The place that the project opened last, and the process of the Studio in
@@ -387,15 +409,20 @@ pub(crate) fn opened_studio(root: &Path) -> Option<(StudioReopenTarget, u32)> {
 
 /// The Studio in which a place of the project was last open.
 pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
-    last_open(root)
-        .filter(|open| crate::studio::headless::same_place(&open.target, target))
+    opened_places(root)
+        .find(|open| same_place(&open.target, target))
         .map_or(Kind::Usual, |open| open.studio)
 }
 
 /// Records the place a Studio command opened or closed for this project.
 pub(crate) fn write_studio_target_for_root(root: &Path, open: &OpenStudio) -> anyhow::Result<()> {
     crate::project::version_control::ensure_renium_local_state_ignored(root)?;
-    let bytes = serde_json::to_vec_pretty(open)?;
+    let before = opened_places(root).filter(|other| !same_place(&other.target, &open.target));
+    let opened = OpenedPlaces {
+        before: before.take(MOST_PLACES).collect(),
+        last: open.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&opened)?;
     crate::system::files::atomic_write_file(&studio_target_path_for_root(root), &bytes)
 }
 

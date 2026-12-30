@@ -873,11 +873,12 @@ fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
 fn a_device_stays_with_its_studio_until_the_place_is_opened_again() {
     let bridge = listening_fixture();
     let device = json!({ "action": "set", "device": "iphone_7" });
-    let taken_over = |runtime: &str| {
+    let taken = |runtime: &str| {
         let sockets = bridge.channels[0].sockets.lock_recover().clone();
         let connection = (sockets.values()).find(|other| other.bridge_info.runtime_id == runtime);
         BridgeServer::take_over_device(&bridge.kept_devices, &bridge.channels, connection.unwrap())
     };
+    let taken_over = |runtime: &str| taken(runtime).map(|(device, _)| device);
     let first = handshake(&bridge, 0, &edit_info("first", 7)).unwrap();
     bridge.keep_device("first", device.clone()).unwrap();
     let _clone = handshake(&bridge, 0, &edit_info("clone", 7)).unwrap();
@@ -895,6 +896,12 @@ fn a_device_stays_with_its_studio_until_the_place_is_opened_again() {
         }
     };
     assert_eq!(after, Some(device.clone()));
+    let (_, due) = taken("clone").unwrap();
+    for (chosen, still_due) in [("other", true), ("clone", false)] {
+        *due.lock_recover() = true;
+        bridge.choose_device(chosen);
+        assert_eq!(*due.lock_recover(), still_due, "{chosen}");
+    }
 
     let _unsaved = handshake(&bridge, 0, &edit_info("unsaved", 0)).unwrap();
     bridge.keep_device("unsaved", device).unwrap();

@@ -33,10 +33,27 @@ pub(crate) fn settings_instance(
     )
 }
 
-/// The folder of this crate. A test program built on another system names it
-/// without the drive Windows reads it from.
+/// The folder of this crate: the one cargo names, or the one it was compiled
+/// in. A test program built on another system names that one without the drive
+/// Windows reads it from.
 pub(crate) fn source_dir() -> PathBuf {
-    std::path::absolute(env!("CARGO_MANIFEST_DIR")).unwrap()
+    std::path::absolute(named_by("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// What build.rs made for this crate or its tests, in the folder it made it in,
+/// or in `OUT_DIR` where the tests run on another machine.
+pub(crate) fn built(name: &str) -> PathBuf {
+    named_by("OUT_DIR", env!("OUT_DIR")).join(name)
+}
+
+/// A program build.rs made of `native/tests`.
+pub(crate) fn native_test(name: &str) -> std::process::Command {
+    let program = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    crate::system::tools::hidden_command(built(&program))
+}
+
+fn named_by(variable: &str, compiled_in: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(|| compiled_in.into(), PathBuf::from)
 }
 
 /// Both ends of a new connection within this computer.
