@@ -2053,8 +2053,19 @@ impl Stores<'_> {
             }
             self.restore(&mut document, &service, &files)?;
             let mut index = EditorDocumentIndex::new(&document);
-            self.last(&service)?;
-            let (last, folder) = (&self.last[&service].rows, &self.folders.named[&service]);
+            // Another store may have what went there from this place.
+            for other in self.folders.list().iter().filter(|_| !files.is_empty()) {
+                if self.away.contains(other) || *other == service {
+                    self.last(other)?;
+                } else {
+                    self.store(other)?;
+                }
+            }
+            let is_known = |id: &str| {
+                let mut stores = self.last.values().chain(self.read.values());
+                stores.any(|store| store.rows.contains_key(id))
+            };
+            let folder = &self.folders.named[&service];
             let specs = (files.iter())
                 .filter_map(|file| {
                     infer_editor_source_path_spec_in_service(folder, &service, &file.path)
@@ -2067,12 +2078,7 @@ impl Stores<'_> {
                     let rows = specs[at..].iter().filter_map(held).collect::<Vec<_>>();
                     values.materialize(&mut document, &rows)?;
                 }
-                ensure_editor_source_target_with_index(
-                    &mut document,
-                    spec,
-                    &|id| last.contains_key(id),
-                    &mut index,
-                )?;
+                ensure_editor_source_target_with_index(&mut document, spec, &is_known, &mut index)?;
             }
             let bytes = values.encode_restructured(&document)?;
             apply_file_mutations(&BTreeMap::from([(store, bytes)]), &[])?;

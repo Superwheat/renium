@@ -101,6 +101,7 @@
 - When you moved a script to another service and put a copy in its old place, and Studio opened an older save, a reference added in Studio after an `rbx pl` leads to the script you moved, not to the copy.
 - When Git brings back a store file whose references name a target by an old place, and the files have moved that target since, `rbx lon` and `rbx pl` lead them to where it is now. They kept the old place, and after Studio was closed and opened again the next sync could empty them.
 - When two folders have the same name, you rename or delete the first and rename or add a script in the second, `rbx lon` and `rbx ps` no longer make a third folder with a copy of that script.
+- A script you moved away and then put back at its first place, while the store file it had come to was gone, no longer takes its attributes away in Studio. A new script file there no longer gets the id of the script you had moved.
 - A reference you add in Studio leads to its target when the files have moved what holds it to the service of that target and renamed the target. The files kept the old name, which led to nothing.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
 - The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.

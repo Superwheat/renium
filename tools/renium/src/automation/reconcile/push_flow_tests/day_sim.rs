@@ -4875,6 +4875,77 @@ fn a_folder_that_loses_its_number_takes_its_new_scripts_along() -> Result<()> {
 }
 
 #[test]
+fn a_script_back_at_its_first_place_takes_no_value_from_the_one_left_in_studio() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let nodes = [
+            ("kit", "Kit", "Folder", "root"),
+            ("base", "Base", "ModuleScript", "kit"),
+            ("stay", "Stay", "ModuleScript", "root2"),
+        ];
+        let mut day = day_of(&fixture, &nodes)?;
+        day.run("pl")?;
+        let [first, second] = ["ReplicatedStorage/Kit", "ServerStorage"]
+            .map(|at| day.root.join("src").join(at).join("Code.luau"));
+        fs::write(&first, "return 'code'\n")?;
+        day.run("lon")?;
+        fs::rename(&first, &second)?;
+        day.run("lon")?;
+        let codes = |day: &Day<'_>| {
+            let studio = day.studio.borrow();
+            let codes = studio.nodes.iter().filter(|(_, node)| node.name == "Code");
+            codes.map(|(id, _)| id.clone()).collect::<Vec<_>>()
+        };
+        let id = codes(&day)[0].clone();
+        let marked = BTreeMap::from([("K1".to_string(), "a66".to_string())]);
+        (day.studio.borrow_mut().nodes.get_mut(&id).unwrap())
+            .attributes
+            .clone_from(&marked);
+        day.run("pl")?;
+        fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+        fs::rename(&second, &first)?;
+        day.run(command)?;
+        assert_eq!(codes(&day).len(), 2, "{command}");
+        let studio = day.studio.borrow();
+        let held = &studio.nodes[&id];
+        assert_eq!(held.parent.as_deref(), Some("root2"), "{command}");
+        assert_eq!(held.attributes, marked, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_script_where_another_was_gets_an_id_of_its_own() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let nodes = [
+            ("kit", "Kit", "Folder", "root"),
+            ("base", "Base", "ModuleScript", "kit"),
+            ("stay", "Stay", "ModuleScript", "root2"),
+        ];
+        let mut day = day_of(&fixture, &nodes)?;
+        day.run("pl")?;
+        let [first, second] = ["ReplicatedStorage/Kit", "ServerStorage"]
+            .map(|at| day.root.join("src").join(at).join("Code.luau"));
+        fs::write(&first, "return 'code'\n")?;
+        day.run("lon")?;
+        fs::rename(&first, &second)?;
+        day.run("lon")?;
+        fs::copy(&second, &first)?;
+        day.run(command)?;
+        let mut ids = Vec::new();
+        for service in ["ReplicatedStorage", "ServerStorage"] {
+            let store = SettingsBytecode::read_file(&day.root.join(&day.scopes[service][0]))?;
+            let codes = store.instances.into_iter().filter(|row| row.name == "Code");
+            ids.extend(codes.map(|row| row.settings_id));
+        }
+        assert_eq!(ids.len(), 2, "{command}");
+        assert_ne!(ids[0], ids[1], "{command}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
@@ -7336,13 +7407,13 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 55] = [
-        1650000302, 95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249,
-        32023, 5000292, 6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899,
-        1000000704, 1001000270, 1001000539, 1002000305, 1002000701, 1003002896, 1006005260,
-        6000108, 6000324, 6000364, 6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196,
-        7900406, 7900548, 8100485, 1006014513, 1203000072, 8310189, 8310333, 8310887, 8311958,
-        7310117, 7600209, 8311217, 8313425, 1540000549,
+    const FAILED: [u64; 57] = [
+        1680000131, 1670000006, 1650000302, 95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429,
+        1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228, 6000538, 6001484, 6001503,
+        996000210, 997100899, 1000000704, 1001000270, 1001000539, 1002000305, 1002000701,
+        1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443, 6000589, 7200486, 7400162,
+        7400167, 7400332, 7800196, 7900406, 7900548, 8100485, 1006014513, 1203000072, 8310189,
+        8310333, 8310887, 8311958, 7310117, 7600209, 8311217, 8313425, 1540000549,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
@@ -7376,9 +7447,9 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
-    const FAILED: [u64; 10] = [
-        1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976,
-        1054000995, 1054001033, 8800000509,
+    const FAILED: [u64; 11] = [
+        1670000006, 1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938,
+        1054000976, 1054000995, 1054001033, 8800000509,
     ];
     run_seeds_and(6, &FAILED, |seed, log| {
         run_day(seed, [false, true, false, false], log).map_err(|error| told(&error))
@@ -7389,10 +7460,10 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 20] = [
-        1670000253, 1660000451, 1660000052, 1660000181, 1660000207, 1660000426, 1650000294,
-        1630000179, 1620000059, 1620000062, 1610000203, 8600000457, 8600002152, 1540000567,
-        1540000163, 1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
+    const FAILED: [u64; 21] = [
+        1680000480, 1670000253, 1660000451, 1660000052, 1660000181, 1660000207, 1660000426,
+        1650000294, 1630000179, 1620000059, 1620000062, 1610000203, 8600000457, 8600002152,
+        1540000567, 1540000163, 1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -7402,11 +7473,11 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 23] = [
-        1640000007, 1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279,
-        1610000307, 1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282,
-        8700003568, 8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303,
-        8900000786, 8900000914,
+    const FAILED: [u64; 24] = [
+        1680000104, 1640000007, 1630000314, 1610000621, 1610000213, 1542000210, 1570000274,
+        1580000279, 1610000307, 1610000338, 1610000437, 1610000521, 8700000556, 8700001562,
+        8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087, 8900000282,
+        8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
