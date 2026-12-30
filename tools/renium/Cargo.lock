@@ -1709,6 +1709,7 @@ dependencies = [
  "anyhow",
  "base64 0.13.1",
  "base64 0.23.1",
+ "blake3",
  "cc",
  "clap",
  "ed25519-dalek",

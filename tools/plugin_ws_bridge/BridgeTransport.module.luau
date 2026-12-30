@@ -11,6 +11,7 @@ local RAW_CHUNK_METHODS = {
 	getEditorTransactionState = true,
 	getSourceRangeBatchCompactChunk = true,
 	readPicture = true,
+	packModel = true,
 }
 
 function BridgeTransport.sendEnvelope(client, envelope)
