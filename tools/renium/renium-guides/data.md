@@ -115,7 +115,7 @@ rbx ck --types --with ../new                    # a folder with some of the proj
 rbx ck --types --with Shop=../try/Shop.luau     # one script; the same words as in `rbx play --with`
 ```
 
-They are checked as if they stood in the project, which stays as it is, so a copy needs no project file and nothing else beside it. The answer says what the change does: `types` counts the new type errors in the changed scripts and in those that use them, `typeErrors` lists them, `gone` lists those that went, and `asBefore` counts what the project has anyway (`--all` lists it). A function that others still call and the change took away is among the new errors, also in scripts that are not strict. From another folder: `rbx -r PROJECT ck --types --with FOLDER`.
+They are checked as if they stood in the project, which stays as it is, so a copy needs no project file and nothing else beside it. The answer says what the change does: `types` counts the new type errors in the changed scripts and in those that use them, `typeErrors` lists them, `gone` lists those that went, and `asBefore` counts what the project has anyway (`--all` lists it). A function that others still call and the change took away is among the new errors, also in scripts that are not strict. From another folder: `rbx -r PROJECT ck --types --with FOLDER`, where FOLDER is a whole path or starts at PROJECT.
 
 What the checker found is kept in `.renium` until a script or something it uses changes, for every agent of the project, and checks take turns when little memory is free. So ask again as often as you like.
 

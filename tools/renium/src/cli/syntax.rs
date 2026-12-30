@@ -194,9 +194,8 @@ fn copies_of_scripts(
         if config::try_resolve_project_path(None, folder)?.is_some() {
             return Ok(None);
         }
-        let with = with()
-            .into_iter()
-            .map(|path| format!(" --with {}", quoted(&path)));
+        let with = files.iter().map(|path| path.display().to_string());
+        let with = with.map(|path| format!(" --with {}", quoted(&path)));
         bail!(
             "{} is in no project, and types come from all of a project's scripts. For copies of its scripts: `rbx -r PROJECT ck --types{}`",
             named[0].display(),

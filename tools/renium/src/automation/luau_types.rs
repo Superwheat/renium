@@ -1245,19 +1245,16 @@ impl LastCommit {
     }
 }
 
-/// What is told without how the type checker happened to print it: the parts of
-/// a type stand in any order, and a long one is cut anywhere.
-fn settled(text: &str) -> String {
-    const WHOLE: usize = 1000;
-    static LONG: LazyLock<Regex> = LazyLock::new(|| pattern(r"'[^']{60,}'"));
-    if text.len() > WHOLE {
-        return text.chars().take(40).collect();
-    }
-    let text = LONG.replace_all(text, "''");
-    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
-    let mut words = words.collect::<Vec<_>>();
-    words.sort_unstable();
-    words.join(" ")
+/// What is told without the types in it, which the type checker prints another
+/// way in every run: up to the first sentence, or to a long type.
+fn settled(text: &str) -> &str {
+    const LONG: usize = 60;
+    static TYPE: LazyLock<Regex> = LazyLock::new(|| pattern(r"'([^']*)'|[.:] "));
+    let mut ends = TYPE.captures_iter(text).filter_map(|found| {
+        let is_type = found.get(1).is_none_or(|named| named.len() >= LONG);
+        is_type.then(|| found.get(0).map(|found| found.start()))?
+    });
+    &text[..ends.next().unwrap_or(text.len())]
 }
 
 /// Those of `now` that `then` does not have. Each one there stands for one: in
@@ -1265,11 +1262,11 @@ fn settled(text: &str) -> String {
 /// another script, where the code came from, else in the same line, where only
 /// a type prints otherwise.
 fn new_since(now: &[Known], then: &[Known]) -> Vec<usize> {
-    let ways: [fn(&Known) -> [Cow<str>; 3]; 4] = [
-        |(script, text, line)| [&**script, text, line].map(Cow::Borrowed),
-        |(script, text, _)| [&**script, text, ""].map(Cow::Borrowed),
-        |(_, text, line)| ["", &**text, line].map(Cow::Borrowed),
-        |(script, text, line)| [(&**script).into(), settled(text).into(), (&**line).into()],
+    let ways: [fn(&Known) -> [&str; 3]; 4] = [
+        |(script, text, line)| [script, text, line],
+        |(script, text, _)| [script, text, ""],
+        |(_, text, line)| ["", text, line],
+        |(script, text, line)| [script, settled(text), line],
     ];
     let mut new = (0..now.len()).collect::<Vec<_>>();
     let mut left = then.iter().collect::<Vec<_>>();
@@ -2127,13 +2124,18 @@ mod tests {
                 1,
             ),
             (
-                "A|either: | (B) -> C | (D) -> E|f(x)".into(),
-                "A|either: | (D) -> E | (B) -> C|f(x)".into(),
+                "A|No fit. It was at least: B & nil|f(x)".into(),
+                "A|No fit. It was at most: C|f(x)".into(),
                 0,
             ),
             (
-                "A|either: | (B) -> C | (D) -> E|f(x)".into(),
-                "A|either: | (D) -> E | (B) -> F|f(x)".into(),
+                "A|No fit. It was at least: B & nil|f(x)".into(),
+                "A|No 'K' in 'T'. Did you mean 'k'?|f(x)".into(),
+                1,
+            ),
+            (
+                "A|No 'K' in 'T'|f(x)".into(),
+                "A|No 'L' in 'T'|f(x)".into(),
                 1,
             ),
             (cut("t10"), cut("t9 }"), 0),

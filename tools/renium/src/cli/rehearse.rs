@@ -277,6 +277,28 @@ fn ran_in(folder: &Path) -> Vec<Ran> {
         .collect()
 }
 
+fn note(folder: &Path, ran: &Ran) -> Result<()> {
+    let line = serde_json::to_string(ran)? + "\n";
+    let mut commands = fs::OpenOptions::new();
+    let mut commands = commands
+        .append(true)
+        .create(true)
+        .open(folder.join(COMMANDS))?;
+    Ok(commands.write_all(line.as_bytes())?)
+}
+
+/// Notes a command of a rehearsal that arrived broken.
+#[cfg(windows)]
+pub(crate) fn refuse(folder: &Path, error: anyhow::Error) -> Result<()> {
+    let words = std::env::args().skip(1).collect::<Vec<_>>();
+    let ran = Ran {
+        command: checks::shown(&words),
+        wrong: vec![format!("{error:#}")],
+    };
+    note(folder, &ran)?;
+    Err(error)
+}
+
 /// Runs a program with every `rbx` in it only checked, and tells what is wrong
 /// with those.
 fn program(words: &[OsString], manner: &Manner) -> Result<()> {
@@ -385,13 +407,7 @@ pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
         Err(error) => vec![format!("{error:#}")],
     };
     let ran = Ran { command, wrong };
-    let line = serde_json::to_string(&ran)? + "\n";
-    let mut commands = fs::OpenOptions::new();
-    let mut commands = commands
-        .append(true)
-        .create(true)
-        .open(folder.join(COMMANDS))?;
-    commands.write_all(line.as_bytes())?;
+    note(folder, &ran)?;
     let alike = ran_in(folder)
         .iter()
         .filter(|other| other.command == ran.command)
