@@ -1655,11 +1655,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let ready = json!({ "port": port, "token": "secret", "pid": 1 });
         let tell = r#"f=$(printf %s "${2#Z:}" | tr '\\' /); printf %s"#;
-        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" & echo $! > "${0%/*}/engine"; wait"#;
+        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" & echo $! > "${0%/*}/engine""#;
         let home = StandIn::new(
             "headless",
             PROGRAM,
-            &format!(r#"{tell} '{ready}' > "$f.new"; mv "$f.new" "$f"; {engine}"#),
+            &format!(r#"{engine}; {tell} '{ready}' > "$f.new"; mv "$f.new" "$f"; wait"#),
         );
         let place = home.0.join("My Game.rbxl");
         thread::spawn({
@@ -1734,6 +1734,9 @@ mod tests {
         );
         nobody_waits_for_one_that_closes(&session, pid, &target(&home, "My Game.rbxl"));
         crate::studio::input::terminate_studio_process(pid).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        crate::studio::input::terminate_studio_process(gone.id()).unwrap();
         assert!(of(std::process::id()).is_none());
 
         let engine = one_that_was_left_half_open_is_not_opened_twice(

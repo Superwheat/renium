@@ -544,7 +544,11 @@ pub fn terminate_studio_process(pid: u32) -> Result<()> {
 pub fn terminate_studio_process(pid: u32) -> Result<()> {
     let pid = i32::try_from(pid).map_err(|_| anyhow::anyhow!("Studio PID is out of range"))?;
     if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
+        let error = std::io::Error::last_os_error();
+        // The process may already have exited.
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error.into());
+        }
     }
     Ok(())
 }
