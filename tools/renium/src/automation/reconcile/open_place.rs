@@ -1297,7 +1297,9 @@ pub(super) fn learn_studio(
             let new = !last.hashes.contains_key(*path);
             (!known.contains(path) || new && is_store_path(path))
                 && match compared {
-                    Some((_, by)) => new || !by.studio.contains(*path) || by.editor.contains(*path),
+                    Some((_, by)) => {
+                        new || !by.studio.contains(*path) || by.editor.contains(*path) || by.decided
+                    }
                     None => new,
                 }
         })

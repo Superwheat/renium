@@ -3053,6 +3053,9 @@ pub(crate) struct MergeChanges {
     pub(crate) named: HashSet<PathBuf>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
+    /// Whether a decision or the preference settled a conflict: one that went
+    /// for the files took back what Studio alone had.
+    pub(crate) decided: bool,
     /// The conflicts the preference settled, and what it overwrote as an
     /// answer says it.
     pub(crate) settled: Vec<Conflict>,

@@ -6249,6 +6249,67 @@ fn what_stays_below_a_script_whose_copy_takes_its_place_stays_there() -> Result<
     Ok(())
 }
 
+/// Studio's file was saved before the decision, so it still holds what that took
+/// back. The decision stands: nothing of it comes back, goes, or is asked again.
+#[test]
+fn a_decision_for_the_files_stands_when_studio_opens_an_older_save() -> Result<()> {
+    let last = [
+        &["lon"][..],
+        &["ps", "lon"],
+        &["pl", "ps"],
+        &["pl ReplicatedStorage", "ps", "lon"],
+    ];
+    let cases = last.map(|commands| [(false, commands), (true, commands)]);
+    for (moved, commands) in cases.into_iter().flatten() {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "root"),
+                ("out", "Out", "Folder", "root"),
+                ("mid", "Mid", "StringValue", "out"),
+                ("deep", "Deep", "ModuleScript", "mid"),
+            ],
+        )?;
+        let source = day.root.join("src/ReplicatedStorage");
+        fs::remove_file(source.join("Code.luau"))?;
+        fs::write(source.join("Out/Mid/Deep.luau"), "return 'own'\n")?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("code").unwrap().parent = Some("box".into());
+            for id in ["out", "mid", "deep"] {
+                studio.nodes.remove(id);
+            }
+        }
+        day.save()?;
+        day.start_deciding(ConflictSide::Editor)?;
+        let decided = day.stand()?;
+        assert_eq!(decided[0], decided[1]);
+        assert!(!decided[1].iter().any(|place| place.ends_with("Code")));
+        assert!(decided[1].contains("ReplicatedStorage/Out/Mid/Deep"));
+        if moved {
+            day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        }
+        day.reopen()?;
+        for command in commands {
+            let answer = day.run(command)?;
+            assert!(
+                !answer.contains("onflict"),
+                "{moved} {commands:?}: {answer}"
+            );
+        }
+        let there = (decided[0].iter())
+            .map(|place| match moved {
+                true => place.replace("ReplicatedStorage/Box", "ServerStorage/Box"),
+                false => place.clone(),
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(day.stand()?, [there.clone(), there], "{moved} {commands:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6290,8 +6351,8 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
-    const FAILED: [u64; 9] = [
-        1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976, 1054000995,
+    const FAILED: [u64; 10] = [
+        1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976, 1054000995,
         1054001033, 8800000509,
     ];
     run_seeds_and(6, &FAILED, |seed, log| {
@@ -6315,8 +6376,8 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 13] = [
-        1580000279, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
+    const FAILED: [u64; 14] = [
+        1542000210, 1580000279, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
         8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
