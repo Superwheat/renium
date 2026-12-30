@@ -16,6 +16,7 @@ Good: the mechanic works with a player's real input, and everything else feels a
 
 - `stand` turns the player's camera to where the character faces, a click on something in the world to that.
 - The 10 s spawn shield stops `TakeDamage`: destroy the `ForceField`. A `dummy` has none.
+- A gold coin or star is almost black on the side away from the sun, and a bright Neon turns it plain yellow: Neon in a dark gold (`#aa6e08`, the rim `#8c5500`) is gold from every side.
 - Leave 6 studs of room around kill parts. How far the default character jumps is in the world guide.
 - A held Tool with the default `Grip`: the Handle is 1.5 right, 0.7 up and 1.9 in front of HumanoidRootPart, its -Z points forward and its +Y up.
 

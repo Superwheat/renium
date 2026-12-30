@@ -2,6 +2,7 @@
 //! and what it leaves behind for the steps after it.
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -61,6 +62,18 @@ pub(crate) fn meant(args: Vec<String>) -> Vec<String> {
             .map(|word| word.to_string_lossy().into_owned())
             .collect(),
         Err(_) => args,
+    }
+}
+
+#[test]
+fn a_question_to_the_guides_may_name_an_option() {
+    for (typed, read) in [
+        ("docs --saves copy fails", "docs -- --saves copy fails"),
+        ("docs play --saves copy", "docs play -- --saves copy"),
+        ("docs sync", "docs sync"),
+    ] {
+        let args = typed.split(' ').map(str::to_string).collect();
+        assert_eq!(meant(args).join(" "), read);
     }
 }
 
@@ -217,6 +230,24 @@ pub(crate) fn ground(args: &[String]) -> Ground {
         }
         _ => Ground::Leaves,
     }
+}
+
+/// When a command ends by itself, where it takes such a limit.
+pub(crate) fn time_limit(args: &[String]) -> Option<Duration> {
+    let (cli, matches) = parse(args).ok()?;
+    if let Commands::StartStopPlay(play) = &cli.command
+        && play.until.is_none()
+        && play.client_until.is_none()
+        && play.until_console.is_none()
+    {
+        return None;
+    }
+    let (_, options) = matches.subcommand()?;
+    let mut limits = ["timeout", "until_timeout"].into_iter();
+    limits.find_map(|name| {
+        let seconds = options.try_get_one::<f64>(name).ok()??;
+        Duration::try_from_secs_f64(*seconds).ok()
+    })
 }
 
 /// What a command leaves behind when nothing on its line says otherwise.

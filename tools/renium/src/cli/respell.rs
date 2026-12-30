@@ -391,6 +391,11 @@ impl<'a> Line<'a> {
         if self.command_at == 0 || at < self.command_at {
             return self.behind_its_command(again, at);
         }
+        // A question may name an option (`docs play --saves copy`).
+        if self.command.get_name() == "docs" {
+            again.insert(at, "--".into());
+            return Some(again);
+        }
         let Some(word) = unknown.strip_prefix("--") else {
             if let Some(option) = self.taken_for_a_value(at) {
                 again.remove(option);
