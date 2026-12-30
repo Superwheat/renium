@@ -690,14 +690,10 @@ mod tests {
         project.save("RENIUM/map.md", "made\n");
         project.save("wally.lock", "locked\n");
         let (lamps, doors) = (project.copy("lamps"), project.copy("doors"));
-        let back = project_of(&lamps.root).unwrap();
-        assert_eq!(back.display().to_string(), project.0.display().to_string());
         assert_eq!(text(&lamps, "tools/measure.sh").unwrap(), "echo 1\n");
         assert!(text(&lamps, "captures/shot.png").is_none());
         assert!(text(&lamps, "RENIUM/map.md").is_none());
         assert_eq!(text(&lamps, "wally.lock").unwrap(), "locked\n");
-        crate::project::workflows::refresh_agent_instructions(&lamps.root).unwrap();
-        assert!(!lamps.root.join("RENIUM.md").exists());
 
         save(&lamps.root, MAIN, "ONE\ntwo\nthree\nfour\nfive\n");
         save(&doors.root, MAIN, "one\ntwo\nthree\nfour\nFIVE\n");
@@ -801,12 +797,24 @@ mod tests {
 
     #[test]
     fn a_copy_lies_where_its_project_has_them() {
+        if !crate::tests::support::runs_in_its_own_process(
+            "project::copies::tests::a_copy_lies_where_its_project_has_them",
+        ) {
+            return;
+        }
         let project = Project::new("foreign");
-        let copy = project.copy("lamps");
-        assert!(
-            Copy::around(&copy.root).is_none(),
-            "a note can be anybody's"
-        );
+        for name in ["LOCALAPPDATA", "HOME", "XDG_DATA_HOME"] {
+            // SAFETY: this test is alone in its process.
+            unsafe { std::env::set_var(name, project.0.with_file_name("user")) };
+        }
+        let foreign = project.copy("lamps");
+        assert!(project_of(&foreign.root).is_none(), "anybody can write one");
+        let copy = Copy::named("lamps", &project.0).unwrap();
+        let back = project_of(&copy.root).unwrap();
+        assert_eq!(back.display().to_string(), project.0.display().to_string());
+        crate::project::workflows::refresh_agent_instructions(&copy.root).unwrap();
+        assert!(!copy.root.join("RENIUM.md").exists());
+
         let place = copy.place();
         fs::write(&place, "").unwrap();
         fs::write(copy.root.join("other.rbxl"), "").unwrap();
