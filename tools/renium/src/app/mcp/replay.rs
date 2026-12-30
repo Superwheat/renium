@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::batch::{Queued, named};
-use super::checks::{self, Check, Compared, Line, compare, facts};
+use super::checks::{self, ByChance, Check, Compared, Line, compare, facts};
 use super::turns::{Stop, Turn};
 use super::{
     Images, OwnedSteps, Server, Step, collect_image_paths_from_json, extract_step_images,
@@ -46,8 +46,15 @@ pub(super) struct Memory {
     seen: Mutex<HashMap<PathBuf, Seen>>,
 }
 
-/// The answers of a run and the errors it raised.
-type Seen = (Vec<Line>, Vec<String>);
+/// The answers of a run and what came with them.
+type Seen = (Vec<Line>, Heard);
+
+/// The errors a run raised, and what came with its answers by chance as well.
+#[derive(Clone, Default)]
+struct Heard {
+    errors: Vec<String>,
+    also: Vec<String>,
+}
 
 /// A step of a call and what it answered.
 #[derive(Clone)]
@@ -56,11 +63,15 @@ pub(super) struct Ran {
     pub(super) line: Line,
     /// The errors its answer told.
     pub(super) errors: Vec<String>,
+    /// What came with it by chance as well.
+    pub(super) also: Vec<String>,
 }
 
 #[derive(Default)]
 pub(super) struct Replayed {
     pub(super) text: String,
+    /// The result in a few words.
+    verdict: String,
     pub(super) failed: bool,
     pub(super) images: Vec<replies::Image>,
     /// The steps that ran, for a call that keeps them under another name.
@@ -113,8 +124,14 @@ struct Settled {
     round: Round,
     /// The errors of the runs, also of one before the last, each once.
     errors: Vec<String>,
+    /// What came in one of the runs and is up to chance as well.
+    chance: ByChance,
     /// What the runs said is wrong with sounds.
     sounds: Vec<String>,
+    /// The numbers of the steps whose whole answer is left open, and whether
+    /// any other gave something to compare.
+    open: Vec<usize>,
+    compares: bool,
     differences: Vec<(usize, String)>,
     /// Some of them are not the same in both runs.
     unsteady: bool,
@@ -432,6 +449,7 @@ fn repeatables(ran: &[Ran], mut open: Open, cwd: &Path) -> (Vec<Ran>, Vec<usize>
                     number: step.number,
                     line,
                     errors: Vec::new(),
+                    also: Vec::new(),
                 });
             }
             None => left.push(step.number),
@@ -715,7 +733,15 @@ impl Round {
 
     fn sounds(&self) -> impl Iterator<Item = String> {
         let answers = self.answers.iter();
-        answers.flat_map(|answer| checks::sounds(&answer.text))
+        answers.flat_map(|answer| checks::sounds(&answer.args, &answer.text))
+    }
+
+    fn add_chance(&self, chance: &mut ByChance) {
+        for answer in &self.answers {
+            let found = checks::came_with(&answer.args, &answer.text);
+            chance.is_cut |= found.is_cut;
+            found.add_to(&mut chance.names);
+        }
     }
 }
 
@@ -781,11 +807,14 @@ fn settled(
         false => add_news(&mut steps, &first),
     };
     let mut errors = round.errors();
+    let mut chance = ByChance::default();
+    round.add_chance(&mut chance);
     let mut last = first.clone();
     if round.failed.is_none() && differs(&steps, &first) {
         round = play_round(&steps, true, exec, owned)?;
         errors.extend(round.errors());
         sounds.extend(round.sounds());
+        round.add_chance(&mut chance);
         last = round.facts(steps.len());
     }
     let mut keys = HashSet::new();
@@ -793,7 +822,10 @@ fn settled(
     let mut settled = Settled {
         round,
         errors,
+        chance,
         sounds,
+        open: Vec::new(),
+        compares: false,
         differences: Vec::new(),
         unsteady: false,
         once: Vec::new(),
@@ -809,14 +841,15 @@ fn settled(
         };
         let kept = steps[index].answer.as_ref().unwrap_or(last);
         let found = compare(kept, first, last);
-        let open = renium
-            .is_empty()
-            .then(|| checks::left_open(&found.kept, first, last));
-        settled.note(index, found);
-        if let Some((open, closed)) = open.flatten() {
-            settled.left_open.extend(open);
-            settled.seen[index].answer = Some(closed);
+        match checks::is_open(kept, last) {
+            true => settled.open.push(index + 1),
+            false => settled.compares |= !last.trim().is_empty(),
         }
+        if renium.is_empty() {
+            let open = checks::left_open(&found.kept, first, last);
+            settled.left_open.extend(open);
+        }
+        settled.note(index, found);
     }
     Ok(settled)
 }
@@ -833,8 +866,9 @@ impl Settled {
         self.seen[index].answer = Some(found.seen);
     }
 
-    /// What there is to know beside whether the check passed.
-    fn notes(&self, name: &str, steps: &[Line], accept: bool) -> String {
+    /// What there is to know beside whether the check passed. `taken_over`,
+    /// this version of Renium keeps it from now on.
+    fn notes(&self, name: &str, steps: &[Line], taken_over: bool) -> String {
         let mut notes = String::new();
         if !self.once.is_empty() {
             notes += &format!("\nDiffered in one of two runs: {}", some(&self.once));
@@ -845,16 +879,58 @@ impl Settled {
                 some(&self.news)
             );
         }
-        if accept && !self.left_open.is_empty() {
-            notes += &format!("\nCompared from now on: {}", some(&self.left_open));
-        } else if !self.left_open.is_empty() {
+        if taken_over && !self.left_open.is_empty() {
             notes += &format!(
-                "\nNot compared, an earlier version of Renium left it open: {}. If it is right now: [\"do\",\"{name}\",\"--accept\"]",
-                some(&self.left_open)
+                "\nAn earlier version of Renium left these open, so no change in them is noticed: {}. For one that matters write that value in place of its <varies> in {}/{name}.txt, no run is needed",
+                some(&self.left_open),
+                checks::FOLDER
+            );
+        }
+        // A check that compares nothing says so each time.
+        if !self.open.is_empty() && (taken_over || !self.compares) {
+            let open = self.open.iter().map(usize::to_string);
+            notes += &format!(
+                "\nNo change in the answer of step {} is noticed, all of it is left open. Delete the line `| <varies>` below that step in {}/{name}.txt, and the next run keeps what it answers then",
+                open.collect::<Vec<_>>().join(", "),
+                checks::FOLDER
             );
         }
         notes + &varying_note(&self.varied, steps)
     }
+
+    /// What came with the kept answers and with none of these.
+    fn missing(&self, also: &[String]) -> Vec<String> {
+        let names = self.chance.names.iter();
+        let came = names
+            .map(|name| checks::alike(name))
+            .collect::<HashSet<_>>();
+        let missing = also
+            .iter()
+            .filter(|name| !self.chance.is_cut && !came.contains(&checks::alike(name)));
+        missing.cloned().collect()
+    }
+}
+
+/// The results once more, for whoever reads only the end of an answer. Nothing
+/// where that is what it ends with.
+fn closing(text: &str, verdicts: &[(String, String)]) -> String {
+    let last = text.lines().next_back().unwrap_or_default();
+    if verdicts.is_empty()
+        || text.lines().count() <= verdicts.len()
+        || verdicts.len() == 1 && last.starts_with(&format!("{}: ", verdicts[0].0))
+    {
+        return String::new();
+    }
+    let mut alike = Vec::<(Vec<&str>, &str)>::new();
+    for (name, verdict) in verdicts {
+        match alike.iter_mut().find(|(_, known)| known == verdict) {
+            Some((names, _)) => names.push(name),
+            None => alike.push((vec![name], verdict)),
+        }
+    }
+    let alike = alike.iter();
+    let alike = alike.map(|(names, verdict)| format!("{}: {verdict}", names.join(", ")));
+    format!("\n{}", alike.collect::<Vec<_>>().join("; "))
 }
 
 /// The first of what is told, and how many more there are.
@@ -947,6 +1023,9 @@ pub(super) fn keep(mut check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path)
     ran.sort_by_key(|ran| ran.number);
     let errors = ran.iter().flat_map(|ran| ran.errors.iter().cloned());
     check.errors = error_keys(&errors.collect::<Vec<_>>());
+    let mut also = ByChance::default();
+    also.names = ran.iter().flat_map(|ran| ran.also.clone()).collect();
+    also.add_to(&mut check.also);
     let Prepared {
         check, root, left, ..
     } = prepared(check, &ran, open, cwd)?;
@@ -1061,12 +1140,17 @@ impl Server {
             });
         }
         let mut all = Replayed::default();
+        let mut verdicts = Vec::new();
         for asked in asked {
             if running.turn.is_cancelled() || running.turn.is_ended() {
                 all.failed = true;
                 break;
             }
+            let name = asked.check.name.clone();
             let one = self.run_asked(asked, given.accept, running);
+            if !one.verdict.is_empty() {
+                verdicts.push((name, one.verdict));
+            }
             if !all.text.is_empty() {
                 all.text.push('\n');
             }
@@ -1078,6 +1162,7 @@ impl Server {
         if !all.failed {
             all.text += &left_out(&left);
         }
+        all.text += &closing(&all.text, &verdicts);
         Some(all)
     }
 
@@ -1163,14 +1248,16 @@ impl Server {
         let name = check.name.clone();
         let path = root.as_ref().map(|root| root.join(&name));
         let expected = check.errors.clone();
+        let also = check.also.clone();
         let renium = check.renium.clone();
-        let mut keep_answers = |answers: &[Line], errors: Option<&[String]>| match &root {
+        // `heard` is what counts as normal from now on.
+        let mut keep_answers = |answers: &[Line], heard: Option<Heard>| match &root {
             Some(root) => {
-                if let Some(errors) = errors {
-                    check.errors = error_keys(errors);
-                }
-                if errors.is_some() || !renium.is_empty() {
+                if heard.is_some() || !renium.is_empty() {
                     check.renium = checks::RENIUM.to_owned();
+                }
+                if let Some(heard) = heard {
+                    (check.errors, check.also) = (heard.errors, heard.also);
                 }
                 for (step, answered) in check.steps.iter_mut().zip(answers) {
                     step.answer.clone_from(&answered.answer);
@@ -1181,7 +1268,7 @@ impl Server {
         };
         if accept
             && let Some(path) = &path
-            && let Some((seen, errors)) = self.memory.seen.lock_recover().remove(path)
+            && let Some((seen, heard)) = self.memory.seen.lock_recover().remove(path)
             && seen.len() == steps.len()
             && seen
                 .iter()
@@ -1189,7 +1276,7 @@ impl Server {
                 .all(|(a, b)| (&a.args, &a.stdin) == (&b.args, &b.stdin))
         {
             note_pass(&cwd, &steps, &name);
-            return match keep_answers(&seen, Some(&errors)) {
+            return match keep_answers(&seen, Some(heard)) {
                 Ok(()) => Replayed {
                     text: format!(
                         "{name}: its last result is the right one now{}",
@@ -1243,6 +1330,7 @@ impl Server {
                     told.collect::<Vec<_>>().join("\n"),
                     changed(),
                 ),
+                verdict: format!("step {} of {} failed", index + 1, steps.len()),
                 failed: true,
                 images: self.images(&answers[index..], &cwd, running),
                 lines: Vec::new(),
@@ -1260,8 +1348,16 @@ impl Server {
         let count = counted(steps.len(), "step");
         let errors = settled.errors.iter().filter(new).collect::<Vec<_>>();
         let same = settled.differences.is_empty() && errors.is_empty();
+        let missing = match known {
+            true => settled.missing(&also),
+            false => Vec::new(),
+        };
         if !same && !accept {
             replayed.failed = true;
+            replayed.verdict = match settled.differences.len() {
+                0 => "new errors".into(),
+                count => format!("{count} changed"),
+            };
             let ran = format!("({count}, {took})");
             replayed.text = told_differences(&name, &steps, &settled, &errors, &ran);
             replayed.text += &changed();
@@ -1283,27 +1379,45 @@ impl Server {
             if !replayed.text.is_empty() {
                 replayed.text.push('\n');
             }
+            replayed.verdict = verdict.into();
             replayed.text += &format!("{name}: {verdict} ({count}, {took})");
             if known && accept {
                 replayed.text += &accepted(&steps, &settled.seen);
             }
             note_pass(&cwd, &steps, &name);
         }
-        if !accept && (!same || !settled.left_open.is_empty()) {
-            let seen = path.map(|path| (path, (settled.seen.clone(), settled.errors.clone())));
+        let now = Heard {
+            errors: error_keys(&settled.errors),
+            also: settled.chance.names.clone(),
+        };
+        if !accept && !same {
+            let seen = path.map(|path| (path, (settled.seen.clone(), now.clone())));
             self.memory.seen.lock_recover().extend(seen);
         }
+        let taken_over = known && renium.is_empty() && (same || accept);
         replayed.text += &unpushed;
-        replayed.text += &settled.notes(&name, &steps, accept);
+        if !accept {
+            replayed.text += &did_not_come(&missing, same);
+        }
+        replayed.text += &settled.notes(&name, &steps, taken_over);
         if known {
-            for sound in &settled.sounds {
-                replayed.text += &format!("\n{sound}");
-            }
+            let sounds = checks::shortened(&settled.sounds).into_iter();
+            replayed.text += &sounds.map(|sound| format!("\n{sound}")).collect::<String>();
         }
         let kept = if accept { &settled.seen } else { &settled.kept };
-        let errors = (accept || !known).then_some(&*settled.errors);
-        if (*kept != steps || accept)
-            && let Err(error) = keep_answers(kept, errors)
+        let drops = same && !missing.is_empty();
+        let heard = match accept || !known {
+            true => Some(now),
+            false => (taken_over || drops).then(|| Heard {
+                errors: expected.clone(),
+                also: also
+                    .into_iter()
+                    .filter(|name| !missing.contains(name))
+                    .collect(),
+            }),
+        };
+        if (*kept != steps || heard.is_some())
+            && let Err(error) = keep_answers(kept, heard)
         {
             return refused(format!("{}\n{error:#}", replayed.text));
         }
@@ -1315,6 +1429,16 @@ impl Server {
         }
         replayed
     }
+}
+
+/// What came with an input each time before and now did not, which a check that
+/// passes expects no longer.
+fn did_not_come(missing: &[String], passes: bool) -> String {
+    if missing.is_empty() {
+        return String::new();
+    }
+    let end = if passes { ". No longer expected" } else { "" };
+    format!("\nDid not come this time: {}{end}", some(missing))
 }
 
 /// The folder of the place that the steps run in.
@@ -1410,6 +1534,7 @@ fn typed(text: &str, step: &Queued, place: &str, left: &mut Vec<usize>) -> Resul
             ..line
         },
         errors: Vec::new(),
+        also: Vec::new(),
     });
     let made = prepared(check, &ran.collect::<Vec<_>>(), &Open::new(), &step.cwd)
         .map_err(|error| format!("{error:#}"))?;
@@ -1691,6 +1816,80 @@ mod tests {
     }
 
     #[test]
+    fn a_result_stands_at_both_ends_of_an_answer() {
+        let verdicts = |all: &[(&str, &str)]| {
+            let all = all
+                .iter()
+                .map(|(name, verdict)| ((*name).into(), (*verdict).into()));
+            all.collect::<Vec<(String, String)>>()
+        };
+        let one = verdicts(&[("shop", "same as before")]);
+        let line = "shop: same as before (3 steps, 4 s)";
+        assert_eq!(closing(line, &one), "");
+        assert_eq!(
+            closing(&format!("{line}\n[sound] Horn: cut off"), &one),
+            "\nshop: same as before"
+        );
+        let three = verdicts(&[
+            ("shop", "same as before"),
+            ("bed", "3 changed"),
+            ("far", "same as before"),
+        ]);
+        assert_eq!(closing("shop: a\nbed: b\nfar: c", &three), "");
+        assert_eq!(
+            closing("shop: a\nbed: b\nx\nfar: c", &three),
+            "\nshop, far: same as before; bed: 3 changed"
+        );
+        assert_eq!(closing("Shop is taken", &[]), "");
+    }
+
+    #[test]
+    fn a_check_of_an_earlier_version_is_taken_over_when_it_passes() {
+        let mut game = Game {
+            price: 60,
+            ..Game::default()
+        };
+        let steps = [
+            line("play -s", Some("")),
+            line("inp -p 1 click Shop.Buy", Some("<varies>")),
+            line(
+                "l --server coins",
+                Some(r#"{"Coins":<varies>,"at":<varies>}"#),
+            ),
+        ];
+        let mut exec = |args: &[String], _: Option<&str>, _: bool| {
+            let mut step = game.run(args);
+            if args[0] == "inp" {
+                step.text =
+                    r#"{"changed":["opened Shop","played Shop.Click1: 0, volume 1"]}"#.into();
+            }
+            step
+        };
+        let owned = &mut OwnedSteps::default();
+        let passed = settled(&steps, "", true, &mut exec, owned).unwrap();
+        assert!(passed.differences.is_empty(), "{:?}", passed.differences);
+        assert_eq!(passed.left_open[0], "Coins (now 40)");
+        assert!(
+            passed
+                .notes("shop", &steps, true)
+                .contains("RENIUM/checks/shop.txt")
+        );
+        assert_eq!(passed.notes("shop", &steps, false), "");
+        assert!(passed.notes("shop", &steps, true).contains("step 2 is"));
+        let mut mended = steps[..2].to_vec();
+        let nothing = settled(&mended, "0.8.0", true, &mut exec, owned).unwrap();
+        assert!(nothing.notes("shop", &mended, false).contains("step 2 is"));
+        mended[1].answer = None;
+        let kept = settled(&mended, "0.8.0", true, &mut exec, owned).unwrap();
+        let answer = kept.kept[1].answer.as_deref();
+        assert_eq!(answer, Some(r#"{"changed":["opened Shop"]}"#));
+        assert_eq!(kept.notes("shop", &mended, false), "");
+        assert_eq!(passed.kept, steps);
+        let also = ["played Shop.Click3", "played Shop.Till"].map(str::to_owned);
+        assert_eq!(passed.missing(&also), ["played Shop.Till"]);
+    }
+
+    #[test]
     fn an_open_session_is_used_while_it_answers_the_same_and_stays_open() {
         let mut game = Game {
             price: 60,
@@ -1817,6 +2016,7 @@ mod tests {
             number: index + 1,
             line: line(command, None),
             errors: Vec::new(),
+            also: Vec::new(),
         })
         .collect::<Vec<_>>();
         let (kept, left) = repeatables(&ran, Open::new(), Path::new("."));
@@ -1959,6 +2159,7 @@ mod tests {
                 number,
                 line,
                 errors: Vec::new(),
+                also: Vec::new(),
             });
             let check = checks::read_keep(name).unwrap();
             let told = keep(check, ran.collect(), open, &root).unwrap();

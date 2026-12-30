@@ -302,6 +302,26 @@ do -- what an input played, beside music and steps, one sound still loading
 	same(faults, "4: set in 0.23 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)")
 end
 
+do -- an input beside cars far away: the loudest first, without what does not reach the player
+	local function far(name, volume)
+		return sound(name, { Looped = true, Volume = volume, RollOffMaxDistance = 1000, Parent = new("Part", { Position = Vector3.new(505, 0, 0) }) })
+	end
+	local lines, faults = recorded(function()
+		return { far("1", 0.04), far("2", 0.6), sound("3") }
+	end, function(world)
+		for _, each in world do
+			play(each)
+		end
+		pass(0.5)
+		world[2].Volume = 0.2
+		pass(0.5)
+		halt(world[1])
+		halt(world[2])
+	end, nil, true)
+	same(lines, "3: 0, 2 s long, volume 1\n2: 0-1, 2 s long, looped, volume 0.3, 505 studs away")
+	same(faults, "2: cut off at volume 0.1 in its loop; fade it out first (at 1 s)")
+end
+
 do -- an effect nobody hears under the music, and one that comes through
 	local _, faults = recorded(function()
 		play(sound("1", { Looped = true, PlaybackLoudness = 400 }))

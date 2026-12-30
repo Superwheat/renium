@@ -2655,6 +2655,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 	local function resolveGui(root, path)
 		local node = root
+		path = string.match(path, "^.-%f[%w]PlayerGui%.(.+)$") or path
 		for i, segment in splitAutomationPath(path) do
 			local name, ordinal = parseGuiSegment(segment)
 			if i == 1 and (name == root.Name or name == root.ClassName) then continue end

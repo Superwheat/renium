@@ -10,7 +10,7 @@ rbx sc --studio                               # the Edit view, during ordinary P
 rbx sc --look-at Workspace.Dummy              # one thing from a free side; with -p 1 in Play
 rbx sc --look-at ReplicatedStorage.Props --around    # every side of each thing in it, and what is wrong with their shapes
 rbx sc -p 1 --visit '@Kind=lab' tag:Shop      # several places of a running game, wherever they are in it
-rbx sc -p 1 --crop Main.Shop                  # one GUI element, every pixel
+rbx sc -p 1 --crop Main.Shop                  # one GUI element, every pixel; its path as answers print it works too
 rbx sc --from spawn                           # what a player sees who stands there; also --from PATH
 rbx sc --from 0,60 --look-at -300,-300        # X,Z alone is a player's eyes on the ground there
 rbx sc thumbnail.png --look-at Workspace.Scene --from 10,6,20 --fov 50 --no-ui --size 1920x1080
@@ -143,6 +143,7 @@ Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults 
 - Of a recorded camera it says when the view stays turned after a shake: add the shake to where the camera belongs, not to where it was the frame before.
 - `re` names the faults of the screen that was filmed.
 - `looked` says what a look at a large map has not reached yet. The same call goes on there.
+- `as told before` names, by the end of their paths, faults that still stand and that an earlier picture told in full.
 - No `looksWrong` means none of these faults. Whether it looks good you must see yourself.
 
 ## Sound
@@ -158,7 +159,7 @@ rbx rf src/ReplicatedStorage/Sounds.luau 9120386436 step.ogg     # the sounds a 
 - `sounds` lists what played in the clip, when, how often, how loud at the player's ear and from how far. `soundsWrong` names what did not load, played twice, was cut off or crackles.
 - `heard` is measured from the sound itself: loudness in LUFS, `hits` (the seconds at which something sets in, to compare with the frames) and `silent`, the stretches without a sound. Only it has what `SoundService:PlayLocalSound` and `PlayOnRemove` play.
 - **Sound:** a recording has the game's sound also while Renium mutes Studio and while other windows cover it. Never unmute it to record: the user would hear it. On a Mac only a Studio without a window (`--headless`) records sound; with a window there is no sound track and no `heard`. Read `audio` and `audioError` before you hand over a clip that needs sound. `--no-audio` leaves it out.
-- You need no recording to hear of a fault. A client listens to its own sounds for the whole test, and the next command that touches the test tells it once, as `[sound]`: what plays twice at once, is cut off, reaches no listener, is hardly heard because something else is ten times louder all the while, or is heard far off through a wall because nobody set its `RollOffMaxDistance`.
+- You need no recording to hear of a fault. A client listens to its own sounds for the whole test, and the next command that touches the test tells it once, as `[sound]`: what plays twice at once, is cut off, reaches no listener, is hardly heard because something else is ten times louder all the while, or is heard far off through a wall because nobody set its `RollOffMaxDistance`. Several sounds with the same fault share a line.
 - `rf` and the upload of a sound name files that begin or end in the middle of their wave: these click each time they play.
 - `rf` names sounds far louder or quieter than the rest with the `Volume` that evens them, sounds without the SoundGroup they are kept in, and in `notPublic` those that play only in their owner's games.
 
