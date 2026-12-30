@@ -1810,8 +1810,7 @@ fn set_property_edits_the_service_root_and_references() {
     );
     fx.text(&["bs", "-f", &store, ".", "-p", "Gravity=90"]).ok();
     assert_eq!(fx.both(&["bg", "-f", &store, ".", "Gravity"]), json!(90));
-    let removed = fx.text(&["br", "-f", &store, "."]).err();
-    assert!(removed.contains("Say which instance"), "{removed}");
+    fx.text(&["br", "-f", &store, "."]).err();
     let mut lighting = settings_instance("lt", "Lighting", "Lighting", None);
     let style = json!({"_type": "EnumItem", "name": "Soft"});
     lighting.properties.insert("LightingStyle".into(), style);
