@@ -2560,9 +2560,20 @@ impl<'a> Day<'a> {
             }
         }
         let pulled = answer.text.contains("\"services\":");
-        if answer.one.is_some() && pulled {
+        if let Some(service) = answer.one.filter(|_| pulled) {
             let gone = was.keys().filter(|mark| !files.contains_key(*mark));
             self.taken_out.extend(gone.cloned());
+            // The place may have them by the names and values of its save.
+            let mut saved = self.saved.clone();
+            let studio = self.studio.borrow();
+            saved.nodes.retain(|id, _| !studio.nodes.contains_key(id));
+            self.taken_out.extend(studio_marks(&saved).into_keys());
+            drop(studio);
+            // A target may have another name in the store of its service.
+            let store = self.root.join(&self.scopes[service][0]);
+            if store.is_file() {
+                self.note_outdated(&SettingsBytecode::read_file(&store)?)?;
+            }
         } else if answer.one.is_none() && (pulled || answer.live && !answer.held) {
             self.taken_out.clear();
         }
@@ -4213,6 +4224,68 @@ fn a_reference_of_an_older_store_leads_to_its_target() -> Result<()> {
             "{pushes}"
         );
     }
+    Ok(())
+}
+
+/// A pull of one service writes the name that the target of a reference has in
+/// Studio, and a push of the files gives the target its older name again.
+#[test]
+fn a_reference_of_a_pull_of_one_service_finds_its_target_again() -> Result<()> {
+    let mut wrong = Vec::new();
+    for after in [
+        &["pl"][..],
+        &["lon"],
+        &["ps", "pl"],
+        &["ps --replace-studio", "lon"],
+    ] {
+        for (away, new, taken) in (0..8).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)) {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("kit", "Kit", "Folder", "root"),
+                    ("other", "Other", "Folder", "root"),
+                    ("link", "Link", "ObjectValue", "root2"),
+                ],
+            )?;
+            let refer = |day: &Day<'_>| {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut("link").unwrap().value = Some("kit".into());
+            };
+            if !new {
+                refer(&day);
+            }
+            day.run("pl")?;
+            refer(&day);
+            let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+            let held = fs::read(&store)?;
+            if away {
+                fs::remove_file(&store)?;
+            }
+            day.studio.borrow_mut().nodes.get_mut("kit").unwrap().name = "Two".into();
+            day.run_next("pl ServerStorage")?;
+            fs::write(&store, held)?;
+            if taken {
+                day.edit_row(json!({
+                    "op": "rename", "service": "ReplicatedStorage", "path": "other", "name": "Two",
+                }))?;
+            }
+            let mut answers = vec![day.run_next("ps --replace-studio")?];
+            for command in after {
+                answers.push(day.run_next(command)?);
+            }
+            let path = path_of_reference(&day, "Link");
+            let studio = day.studio.borrow();
+            let value = studio.nodes["link"].value.as_deref();
+            let good = path.as_ref().is_ok_and(|path| path[1..] == ["Kit"]);
+            if !good || value != Some("kit") || studio.nodes["kit"].name != "Kit" {
+                wrong.push(format!(
+                    "{after:?}, away {away}, new {new}, taken {taken}: {path:?}, {value:?}, {answers:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -6628,9 +6701,9 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 9] = [
-        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706,
+    const FAILED: [u64; 10] = [
+        1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067,
+        1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -6640,10 +6713,10 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 18] = [
-        1542000210, 1570000274, 1580000279, 1610000307, 1610000437, 1610000521, 8700000556,
-        8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087,
-        8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 20] = [
+        1610000621, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
+        1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
+        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
