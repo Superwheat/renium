@@ -1079,11 +1079,14 @@ struct Paired<'a> {
     /// Read only where a script is gone, as nothing else is compared.
     texts: Vec<Vec<u8>>,
     file_of: Vec<Option<usize>>,
+    /// Whether the store of each script is gone.
+    is_away: Vec<bool>,
     taken: Vec<bool>,
 }
 
 impl<'a> Paired<'a> {
-    fn new(scripts: &'a [Script], files: &'a [NewFile]) -> Result<Self> {
+    fn new(scripts: &'a [Script], files: &'a [NewFile], away: &HashSet<String>) -> Result<Self> {
+        let is_away = |script: &Script| away.contains(&script.at[0]);
         let compared = files.par_iter().filter(|_| !scripts.is_empty());
         Ok(Self {
             scripts,
@@ -1092,6 +1095,7 @@ impl<'a> Paired<'a> {
                 .map(|file| fs::read(&file.path))
                 .collect::<io::Result<_>>()?,
             file_of: vec![None; scripts.len()],
+            is_away: scripts.iter().map(is_away).collect(),
             taken: vec![false; files.len()],
         })
     }
@@ -1230,7 +1234,10 @@ impl<'a> Paired<'a> {
         let mut along = Vec::new();
         for (script, gone) in self.scripts.iter().enumerate() {
             for (from, to) in &folders {
+                // One whose store is gone may have gone with that, not with
+                // what it held.
                 if let Some(below) = gone.at.strip_prefix(*from)
+                    && !(below.is_empty() && self.is_away[script])
                     && let Some(file) = by_place.get(&place_key(&[*to, below].concat()))
                 {
                     along.push((script, *file));
@@ -1831,7 +1838,7 @@ impl Stores<'_> {
         files: &'a [NewFile],
         bridge: Option<&BridgeServer>,
     ) -> Result<Paired<'a>> {
-        let mut paired = Paired::new(scripts, files)?;
+        let mut paired = Paired::new(scripts, files, &self.away)?;
         paired.by_same_text();
         paired.by_folder();
         let (left, new) = paired.left();
