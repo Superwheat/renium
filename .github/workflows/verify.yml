@@ -34,22 +34,16 @@ concurrency:
 jobs:
   rust-quality:
     name: Rust format and lints
-    # Pushes compile on the maintainer's build machine while the repository
-    # variable BUILD_MACHINE is set; pull requests never reach it. Each kind of
-    # job has a runner of its own there, which keeps its target directory.
-    runs-on: ${{ github.event_name != 'pull_request' && vars.BUILD_MACHINE && fromJSON('["self-hosted", "build", "lints"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
           components: clippy,rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment == 'github-hosted'
         with:
           # A trial branch reads what main saved. What it saved itself nobody would use.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -99,6 +93,9 @@ jobs:
 
   # The programs under test compile in one place and are tested in parts, each
   # on a machine of its own. Verification builds use opt-level 1 without LTO.
+  # They compile on the maintainer's build machine while the repository variable
+  # BUILD_MACHINE is set; pull requests never reach it. Each target has a runner
+  # of its own there, which keeps its target directory.
   linux-build:
     name: Build for Linux (${{ matrix.target }})
     strategy:
@@ -246,11 +243,17 @@ jobs:
     steps: &macos-build-steps
       - uses: actions/checkout@v6
         with:
-          clean: false
+          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
           targets: ${{ env.TARGET }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: tools/renium
 
       - uses: actions/download-artifact@v4
         with:
@@ -282,7 +285,7 @@ jobs:
   macos-intel:
     name: Check the build for Intel Macs
     needs: macos-parts
-    runs-on: ["self-hosted", "build", "x86_64-apple-darwin"]
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       TARGET: x86_64-apple-darwin
