@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
 use crate::system::files::{
-    atomic_write_file, home_directory, read_file_if_present, resolved_current_executable,
+    atomic_write_file, count_as, home_directory, read_file_if_present, resolved_current_executable,
     retry_denied, sha256_hex,
 };
 use crate::system::tools::child_command;
@@ -2246,6 +2246,8 @@ pub fn run_update_helper(args: UpdateHelperArgs) -> Result<()> {
         &fs::read(&args.plan).with_context(|| format!("Failed to read {}", args.plan.display()))?,
     )
     .context("Invalid deferred update plan")?;
+    // The background process it starts has to outlive this file.
+    count_as(plan.target.clone());
     let helper_start_identity = process_start_identity(std::process::id())
         .context("Could not read the update helper process start identity")?;
     let reservation_deadline = Instant::now() + Duration::from_secs(1);
