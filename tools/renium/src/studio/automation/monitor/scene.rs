@@ -460,11 +460,12 @@ impl Survey {
             .retain(|thing| thing.list == List::Kinds || thing.found.is_some());
         self.things
             .sort_by(|a, b| b.found.unwrap_or(1.0).total_cmp(&a.found.unwrap_or(1.0)));
-        let mut listed = 0;
+        let mut listed = [0; 2];
         self.things.retain(|thing| {
             let one_of_many = thing.found.is_some_and(|share| share > 0.0);
-            listed += usize::from(one_of_many);
-            !one_of_many || listed <= top
+            let listed = &mut listed[usize::from(thing.list == List::Looks)];
+            *listed += usize::from(one_of_many);
+            !one_of_many || *listed <= top
         });
         let mut backwards = false;
         loop {
@@ -1284,6 +1285,23 @@ mod tests {
             assert!(all.nothing.is_empty() && all.things.len() > 1);
             assert!(all.things.iter().all(|thing| thing.turns.len() == 1));
             assert!(game.requests < 30, "{}", game.requests);
+        }
+    }
+
+    #[test]
+    fn as_many_looks_as_models_are_told() {
+        let mut game = game(usize::MAX);
+        let mut all = survey(&game);
+        all.timed = false;
+        all.add(vec![Thing {
+            list: List::Looks,
+            ..game.thing(4)
+        }]);
+        all.look(&mut game, 60.0, 1).unwrap();
+        for list in [List::Things, List::Looks] {
+            let of_list = |thing: &&Thing| thing.list == list && thing.found > Some(0.0);
+            let found = Vec::from_iter(all.things.iter().filter(of_list));
+            assert!(found.len() == 1 && found[0].name == "Workspace.Dust");
         }
     }
 
