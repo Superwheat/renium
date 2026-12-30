@@ -4820,6 +4820,61 @@ fn a_moved_script_keeps_its_references_when_a_copy_took_its_place() -> Result<()
 }
 
 #[test]
+fn a_folder_that_loses_its_number_takes_its_new_scripts_along() -> Result<()> {
+    let cases = ["lon", "ps"].into_iter().flat_map(|command| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |goes| ["Last", "New", "In/New"].map(|new| (command, goes, new)))
+    });
+    for (command, goes, new) in cases {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("kit", "Kit", "Folder", "root"),
+                ("one", "One", "ModuleScript", "kit"),
+                ("twin", "Kit", "Folder", "root"),
+                ("two", "Two", "ModuleScript", "twin"),
+                ("in", "In", "Folder", "twin"),
+                ("deep", "Deep", "ModuleScript", "in"),
+            ],
+        )?;
+        for id in ["one", "two", "deep"] {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut(id).unwrap().source = Some(format!("return '{id}'\n"));
+        }
+        day.run("pl")?;
+        let scripts = day.root.join("src/ReplicatedStorage");
+        if goes {
+            fs::remove_dir_all(scripts.join("Kit"))?;
+        } else {
+            fs::rename(scripts.join("Kit"), scripts.join("Box"))?;
+        }
+        let file = scripts.join(format!("Kit_2/{new}.luau"));
+        if new == "Last" {
+            fs::rename(scripts.join("Kit_2/Two.luau"), file)?;
+        } else {
+            fs::write(file, "return 'new'\n")?;
+        }
+        day.run(command)?;
+        let mut stand = ["Kit", "Kit/In", "Kit/In/Deep"].map(String::from).to_vec();
+        stand.push(format!("Kit/{new}"));
+        if new != "Last" {
+            stand.push("Kit/Two".into());
+        }
+        if !goes {
+            stand.extend(["Box", "Box/One"].map(String::from));
+        }
+        let stand = stand.iter().map(|path| format!("ReplicatedStorage/{path}"));
+        let stand = stand.collect::<BTreeSet<_>>();
+        let what = format!("{command}, {goes}, {new}");
+        assert_eq!(day.stand()?, [stand.clone(), stand], "{what}");
+        assert!(!scripts.join("Kit_2").exists(), "{what}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
@@ -7334,10 +7389,10 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 19] = [
-        1660000451, 1660000052, 1660000181, 1660000207, 1660000426, 1650000294, 1630000179,
-        1620000059, 1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163,
-        1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
+    const FAILED: [u64; 20] = [
+        1670000253, 1660000451, 1660000052, 1660000181, 1660000207, 1660000426, 1650000294,
+        1630000179, 1620000059, 1620000062, 1610000203, 8600000457, 8600002152, 1540000567,
+        1540000163, 1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))

@@ -2301,10 +2301,11 @@ impl Stores<'_> {
         let spelled = |file: &Path| path_key(file).to_lowercase();
         let known = self.followed.iter().map(|script| spelled(&script.file));
         let known = known.collect::<HashSet<_>>();
+        let mut came = Vec::new();
         for file in serde_json::from_value::<Vec<PathBuf>>(done.result["changedPaths"].clone())? {
             let is_script = is_source_path(&file);
             if is_script {
-                self.on_disk.push(file.clone());
+                came.push(file.clone());
             }
             let is_sent = is_script || config::is_described_json(&file);
             let folder =
@@ -2319,6 +2320,18 @@ impl Stores<'_> {
                 });
             }
         }
+        // A new file that went along with its folder is looked at again.
+        let went = (self.on_disk.iter())
+            .filter(|path| !came.is_empty() && !self.is_synced(path) && !path.exists());
+        for file in went.cloned().collect::<Vec<_>>() {
+            let Some(at) = self.folders.place(&file) else {
+                continue;
+            };
+            if self.store(&at[0])?.at(&at).is_none() {
+                return Err(FileIsBack(file).into());
+            }
+        }
+        self.on_disk.extend(came);
         Ok(())
     }
 
