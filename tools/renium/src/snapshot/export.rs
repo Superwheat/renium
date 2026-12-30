@@ -34,7 +34,7 @@ use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
-use crate::project::storage::store_key;
+use crate::project::storage::{store_key, store_service_name};
 use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
     rewrite_moved_references, store_paths,
@@ -2186,8 +2186,17 @@ impl ExportProjectStage {
         let apart = ScopeSet::new(apart.map(|(path, _)| path));
         let here = held_snapshot(current, &apart, [project_root, project_root])?;
         let there = held_snapshot(staged, &apart, [&self.project_root, project_root])?;
-        let sides = (project, &studio);
-        let Some(mut pulled) = pulled_edits(files, scope, sides, [&here, &there], &lost)? else {
+        let beside = |service: &str| {
+            let store = (staged.keys()).find(|path| is_store_of(path, service));
+            let Some(store) = store else {
+                return Ok(None);
+            };
+            let bytes = fs::read(self.project_root.join(store))
+                .or_else(|_| fs::read(project_root.join(store)))?;
+            Ok(Some(bytes.into()))
+        };
+        let (sides, apart) = ((project, &studio), [&here, &there]);
+        let Some(mut pulled) = pulled_edits(files, scope, sides, apart, &lost, &beside)? else {
             return Ok(None);
         };
         let mut both = (files.hashes.keys())
@@ -3216,6 +3225,11 @@ pub(crate) fn is_store_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(is_service_settings_file_name)
+}
+
+/// Whether `path` is that of the store of `service`.
+pub(crate) fn is_store_of(path: &Path, service: &str) -> bool {
+    is_store_path(path) && store_service_name(path).as_deref() == Some(service)
 }
 
 /// What `files`, those of a project, hold that no capture of Studio does:

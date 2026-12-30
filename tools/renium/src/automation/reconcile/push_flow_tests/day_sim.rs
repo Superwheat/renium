@@ -4882,6 +4882,61 @@ fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<
 }
 
 #[test]
+fn a_store_that_comes_back_names_what_moved_in_the_files_too() -> Result<()> {
+    let cases = [["lon"].as_slice(), &["pl"], &["pl", "lon"], &["ps", "pl"]]
+        .into_iter()
+        .flat_map(|back| [(back, false), (back, true)]);
+    let mut wrong = Vec::new();
+    for (back, reopened) in cases {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("kit", "Kit", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "kit"),
+                ("part", "Part", "Folder", "code"),
+                ("link", "Link", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some("part".into());
+        day.run("pl")?;
+        let store = day.root.join(&day.scopes["ServerStorage"][0]);
+        let held = fs::read(&store)?;
+        if reopened {
+            day.save()?;
+            day.reopen()?;
+            day.run("lon")?;
+        }
+        let scripts = day.root.join("src/ReplicatedStorage");
+        let own = day.root.join("src/ServerStorage/Own.luau");
+        fs::rename(scripts.join("Kit"), scripts.join("Two"))?;
+        fs::remove_file(&store)?;
+        day.run("ps")?;
+        fs::create_dir_all(own.parent().unwrap())?;
+        fs::write(&own, "return 1\n")?;
+        fs::write(&store, held)?;
+        let mut last = "Code";
+        if back == ["lon"] {
+            fs::rename(scripts.join("Two/Code"), scripts.join("Two/Last"))?;
+            last = "Last";
+        }
+        for command in back {
+            day.run(command)?;
+        }
+        let path = path_of_reference(&day, "Link")?;
+        if path != ["ReplicatedStorage", "Two", last, "Part"] {
+            wrong.push(format!("{back:?}, {reopened}: {path:?}"));
+        }
+        let studio = day.studio.borrow();
+        if studio.nodes["link"].value.as_deref() != Some("part") {
+            wrong.push(format!("{back:?}, {reopened}: Studio's leads nowhere"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+#[test]
 fn a_value_studio_saved_stays_when_a_move_is_sent_again() -> Result<()> {
     for command in ["ps", "lon", "pl"] {
         let fixture = day_fixture()?;
@@ -7279,10 +7334,10 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 18] = [
-        1660000052, 1660000181, 1660000207, 1660000426, 1650000294, 1630000179, 1620000059,
-        1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351,
-        1560000067, 1560000534, 1560000671, 1550001706,
+    const FAILED: [u64; 19] = [
+        1660000451, 1660000052, 1660000181, 1660000207, 1660000426, 1650000294, 1630000179,
+        1620000059, 1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163,
+        1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))

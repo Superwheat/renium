@@ -40,6 +40,7 @@ pub(crate) fn merge_snapshots_with_changes(
         paired: None,
         aligned: None,
         lost: &[],
+        beside: None,
     };
     merge_snapshot_sides(&sides, decisions.into(), known_differences)
 }
@@ -587,12 +588,7 @@ fn merge_each_path(
             conflicts,
             &mut changes,
         )?;
-        reference_settlement::refer_to_where_it_stands(
-            &editor.entries,
-            &mut merged,
-            otherwise,
-            &mut changes,
-        )
+        reference_settlement::refer_to_where_it_stands(sides, &mut merged, otherwise, &mut changes)
     })?;
     keep_directories_implied_by_files(&mut merged, sides, &mut changes);
     pass("merge: script paths settled", || {
