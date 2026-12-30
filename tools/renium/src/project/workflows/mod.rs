@@ -1392,6 +1392,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
         if remember {
             remember_launched_place(project, &result);
         }
+        crate::automation::commands::has_the_window(&result)?;
         if !args.no_wait {
             crate::automation::commands::wait_for_launched_studio(
                 project,
@@ -1733,14 +1734,15 @@ mod studio_place_tests {
             crate::automation::write_studio_target_for_root(folder, &remembered).unwrap();
         }
         answers.extend([checked("999", false), checked("999", true)]);
-        let experience = |place: Value| {
-            let manifest = json!({ "gameId": 77, "places": { "main": place } });
+        let experience = |game: i64, place: Value| {
+            let manifest = json!({ "gameId": game, "places": { "main": place } });
             std::fs::write(outside.join("renium.experience.json"), manifest.to_string()).unwrap();
         };
-        experience(json!({ "root": "main", "placeId": 5 }));
+        experience(77, json!({ "root": "main", "placeId": 5 }));
         answers.push(checked("123", false));
-        experience(json!({ "root": "main", "placeId": 123 }));
+        experience(77, json!({ "root": "main", "placeId": 123 }));
         answers.extend([checked("123", false), checked("123", true)]);
+        experience(0, json!({ "root": "main", "placeId": 888 }));
         let mut looked_up = 0usize;
         let resolved = open_place_with(
             &place("888", None),
@@ -1799,6 +1801,8 @@ pub(crate) fn open_with(
 ) -> Result<Value> {
     crate::daemon::shortage::before_studio();
     let mut result = json!({ "ok": true, "executable": executable, "studio": studio });
+    let left = headless::left_behind(target);
+    let mut back = None;
     let pid = if matches!(studio, Kind::Headless | Kind::Renium) {
         refuse_test_launch()?;
         // Its engine takes turns at the sign-in by itself, elsewhere also with
@@ -1806,7 +1810,11 @@ pub(crate) fn open_with(
         #[cfg(target_os = "linux")]
         let _turn = launch_turn()?;
         if studio == Kind::Headless {
-            headless::open(&executable, target, expect_launched_studio)?
+            let changes = left.changes(target);
+            let changes = changes.as_deref();
+            let pid = headless::open(&executable, target, changes, expect_launched_studio)?;
+            back = changes.map(|_| pid);
+            pid
         } else {
             let pid = renium::open(&executable, target)?;
             expect_launched_studio(pid);
@@ -1835,7 +1843,7 @@ pub(crate) fn open_with(
         pid
     };
     result["pid"] = json!(pid);
-    if let Some(left) = headless::left_behind(target) {
+    if let Some(left) = left.tell(back) {
         result["note"] = json!(left);
     }
     Ok(result)

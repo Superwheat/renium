@@ -15,6 +15,7 @@
 #include <thread>
 #include "renium_film.h"
 #include "renium_film_shader.h"
+#include "renium_slot_windows.h"
 
 namespace {
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
@@ -294,19 +295,11 @@ void FindPresent() {
     g_slot = *reinterpret_cast<void***>(chain.it) + kPresentSlot;
 }
 
-void* Exchange(void* to, void* from) {
-    DWORD old = 0, unused = 0;
-    if (!VirtualProtect(g_slot, sizeof(void*), PAGE_READWRITE, &old)) throw std::runtime_error("The way to the window cannot be changed");
-    void* const was = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(g_slot), to, from);
-    VirtualProtect(g_slot, sizeof(void*), old, &unused);
-    return was;
-}
-
 void Hook() {
     void* const now = *g_slot;
     if (now == reinterpret_cast<void*>(&HookedPresent)) return;
     g_present.store(reinterpret_cast<PresentFn>(now), std::memory_order_release);
-    if (Exchange(reinterpret_cast<void*>(&HookedPresent), now) != now) throw std::runtime_error("Another program changed the way to the window at this moment");
+    if (ExchangeSlot(g_slot, reinterpret_cast<void*>(&HookedPresent), now) != now) throw std::runtime_error("The way to the window cannot be changed");
 }
 
 void End() {
@@ -316,8 +309,7 @@ void End() {
     if (g_film->copier.joinable()) g_film->copier.join();
     delete g_film;
     g_film = nullptr;
-    if (*g_slot == reinterpret_cast<void*>(&HookedPresent))
-        Exchange(reinterpret_cast<void*>(g_present.load(std::memory_order_acquire)), reinterpret_cast<void*>(&HookedPresent));
+    ExchangeSlot(g_slot, reinterpret_cast<void*>(g_present.load(std::memory_order_acquire)), reinterpret_cast<void*>(&HookedPresent));
 }
 
 void Start(const FilmRequest& request) {

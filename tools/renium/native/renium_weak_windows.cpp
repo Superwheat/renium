@@ -8,6 +8,7 @@
 #include <iphlpapi.h>
 #include <winternl.h>
 #include <string_view>
+#include "renium_slot_windows.h"
 #include "renium_weak.h"
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "ntdll.lib")
@@ -138,12 +139,9 @@ bool Install() {
                     const bool same = IMAGE_SNAP_BY_ORDINAL(entry->u1.Ordinal)
                         ? hook.ordinal && IMAGE_ORDINAL(entry->u1.Ordinal) == hook.ordinal
                         : !std::strcmp(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(image + entry->u1.AddressOfData)->Name, hook.name);
-                    DWORD access = 0;
-                    if (!same || !VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &access)) continue;
+                    if (!same) continue;
                     *hook.original = *slot;
-                    InterlockedExchangePointer(slot, hook.replacement);
-                    VirtualProtect(slot, sizeof(*slot), access, &access);
-                    found = true;
+                    found |= ExchangeSlot(slot, hook.replacement) != nullptr;
                 }
         }
         return found;

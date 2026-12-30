@@ -1441,7 +1441,10 @@ function BridgeWalk.create(context)
 					walkOver(aim)
 					done = advance()
 					local landed = not airborne() and (node.jump > 0 or feetNow().Y < spotOf(parent).Y - 1)
-					landed = landed and humanoid:GetState() ~= Enum.HumanoidStateType.Climbing
+					local state = humanoid:GetState()
+					landed = landed and state ~= Enum.HumanoidStateType.Climbing
+					-- Off an edge the state is still Running for 0.1 s.
+					landed = landed and (state ~= Enum.HumanoidStateType.Running or humanoid.FloorMaterial ~= Enum.Material.Air)
 				until done or os.clock() - since > 0.15 and landed or os.clock() - since > 3 and not airborne()
 				local miss = spotOf(node) - feetNow()
 				local problem = if done or flat(miss).Magnitude < 3 and math.abs(miss.Y) < 1.5

@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 #include "renium_pace_process.h"
+#include "renium_slot_windows.h"
 #pragma comment(lib, "synchronization.lib")
 #pragma comment(lib, "ws2_32.lib")
 
@@ -311,14 +312,6 @@ Hook sockets[] = {
     Replaces("closesocket", &OnClose, &realClose),
 };
 
-bool Swap(void** slot, void* value) {
-    DWORD access = 0;
-    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &access)) return false;
-    InterlockedExchangePointer(slot, value);
-    VirtualProtect(slot, sizeof(*slot), access, &access);
-    return true;
-}
-
 template <typename Visit>
 void EachImport(HMODULE module, Visit visit) {
     auto* image = reinterpret_cast<BYTE*>(module);
@@ -353,7 +346,7 @@ Status Install(HMODULE module, std::uint64_t coarse) {
         if (hook.needed && !*hook.original) return kNoImport;
     joined = shared->skipped;
     for (const auto& [slot, hook] : found)
-        if (!Swap(slot, hook->replacement)) return kNoAccess;
+        if (!ExchangeSlot(slot, hook->replacement)) return kNoAccess;
     // Studio also has a clock that moves in steps of a timer. Without the
     // switch it reads the one above.
     if (coarse) InterlockedExchange(reinterpret_cast<volatile LONG*>(coarse), 0);

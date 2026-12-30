@@ -1718,9 +1718,18 @@ impl Study {
         )
     }
 
-    /// Names a filter found nothing for, with the nearest there are.
+    /// Names a filter found nothing for, with the nearest there are. A capture
+    /// also has the names of what never ran in it.
     fn unknown(kind: &str, mask: &str, names: impl Iterator<Item = String>) -> anyhow::Error {
         let names: Vec<_> = names.collect();
+        let idle = names.iter().filter(|name| matches(mask, name)).take(5);
+        let idle = Vec::from_iter(idle.map(String::as_str));
+        if !idle.is_empty() {
+            let idle = idle.join(", ");
+            return anyhow::anyhow!(
+                "Nothing that '{mask}' matches ran in these frames; the capture only names {idle}"
+            );
+        }
         let word = mask.replace(['*', '/', '|'], "");
         let near = crate::bytecode::closest_property_names(&word, names.iter().map(String::as_str));
         let near = match near.is_empty() {
@@ -2594,12 +2603,13 @@ mod tests {
     }
 
     fn recorded(first: u32) -> Segment {
-        const TIMERS: [(&str, &str); 5] = [
+        const TIMERS: [(&str, &str); 6] = [
             ("Render", "Prepare"),
             ("Script", "Script_Pets"),
             ("Runtime", "Sleep"),
             ("Physics", "worldStep"),
             ("User", "popper"),
+            ("User", "never"),
         ];
         let frame = |more: u64| {
             use Did::{Enter, Leave, Took};
@@ -2887,6 +2897,8 @@ mod tests {
         assert_eq!(pets["inside"][1], "  0.2 'popper' allocates 4 KB");
         let missing = studied(Some("popperr"), None).unwrap_err().to_string();
         assert!(missing.contains("near it: 'popper'"), "{missing}");
+        let idle = studied(Some("nev*"), None).unwrap_err().to_string();
+        assert!(idle.ends_with("the capture only names 'never'"), "{idle}");
     }
 
     #[test]

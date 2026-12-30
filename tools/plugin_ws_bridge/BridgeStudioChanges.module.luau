@@ -5,6 +5,7 @@ local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeContent = require(script.Parent.BridgeContent)
 local BridgeFollowers = require(script.Parent.BridgeFollowers)
 local BridgeIdentity = require(script.Parent.BridgeIdentity)
+local BridgePace = require(script.Parent.BridgePace)
 local BridgeParallel = require(script.Parent.BridgeParallel)
 local RbxDomModule = require(script.Parent.RbxDom)
 local CHANGE_TRACKER_VERSION = 4
@@ -5005,7 +5006,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local changedAt: number? = nil
 	local lastStep: string? = nil
 	local function noteChange()
-		changedAt = DateTime.now().UnixTimestampMillis
+		changedAt = BridgePace.unixMillis()
 	end
 	-- The last step to undo that holds more than Studio's own changes.
 	function api.undoStep(): string?

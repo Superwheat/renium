@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include "renium_audio_policy.h"
+#include "renium_slot_windows.h"
 
 DEFINE_GUID(IID_IAudioClient, 0x1cb9ad4c, 0xdbfa, 0x4c32, 0xb1,0x78,0xc2,0xf5,0x68,0xa7,0x03,0xb2);
 DEFINE_GUID(IID_IAudioRenderClient, 0xf294acfc, 0x3146, 0x4483, 0xa7,0xbf,0xad,0xdc,0xa7,0xc2,0x60,0xe2);
@@ -453,7 +454,7 @@ void PinFunction(const void* fn, const char* message) {
 
 template<class Vtbl, class Fn>
 bool InstallSlot(std::atomic<SlotHook<Vtbl, Fn>*>& head, const Vtbl* table, Fn* slot,
-                 Fn replacement, Fn system_fn, const char* protect_err, const char* race_err) {
+                 Fn replacement, Fn system_fn, const char* error) {
     if (auto* existing = FindHook(head, table)) {
         if (system_fn && existing->system_original.load(std::memory_order_acquire) == nullptr) {
             PinFunction(reinterpret_cast<const void*>(system_fn), "Could not retain the system audio implementation");
@@ -467,16 +468,12 @@ bool InstallSlot(std::atomic<SlotHook<Vtbl, Fn>*>& head, const Vtbl* table, Fn* 
     if (system_fn && system_fn != original) {
         PinFunction(reinterpret_cast<const void*>(system_fn), "Could not retain the system audio implementation");
     }
-    DWORD prot = 0, unused = 0;
-    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &prot)) throw std::runtime_error(protect_err);
     auto* hook = new SlotHook<Vtbl, Fn>{table, original, {system_fn}, head.load(std::memory_order_relaxed)};
     head.store(hook, std::memory_order_release);
-    auto replaced = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
-        reinterpret_cast<void*>(replacement), reinterpret_cast<void*>(original));
-    VirtualProtect(slot, sizeof(*slot), prot, &unused);
-    if (replaced != reinterpret_cast<void*>(original)) {
+    if (ExchangeSlot(reinterpret_cast<void**>(slot), reinterpret_cast<void*>(replacement),
+            reinterpret_cast<void*>(original)) != reinterpret_cast<void*>(original)) {
         head.store(hook->next, std::memory_order_release);
-        throw std::runtime_error(race_err);
+        throw std::runtime_error(error);
     }
     return true;
 }
@@ -486,8 +483,7 @@ void Install(IAudioRenderClient* client, decltype(IAudioRenderClientVtbl::Releas
     auto& state = GetState();
     auto* slot = const_cast<decltype(IAudioRenderClientVtbl::ReleaseBuffer)*>(&client->lpVtbl->ReleaseBuffer);
     if (InstallSlot(state.release_hooks, client->lpVtbl, slot, ReleaseBuffer, system_release,
-            "Could not attach Studio output suppression",
-            "Audio output implementation changed during attachment")) {
+            "Could not attach Studio output suppression")) {
         ++state.count;
     }
 }
@@ -498,8 +494,7 @@ void InstallTapRender(IAudioRenderClient* client,
     Install(client, system_release);
     auto* slot = const_cast<decltype(IAudioRenderClientVtbl::GetBuffer)*>(&client->lpVtbl->GetBuffer);
     InstallSlot(GetState().get_hooks, client->lpVtbl, slot, GetBuffer, system_get,
-        "Could not attach Studio output capture",
-        "Audio output implementation changed during attachment");
+        "Could not attach Studio output capture");
 }
 
 bool IsReadable(const void* ptr, std::size_t len) {

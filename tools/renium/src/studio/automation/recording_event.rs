@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 
-use super::recording::{Timed, queue_depth};
+use super::recording::{Stop, Timed, queue_depth};
 use super::{fixed_wait_seconds, screen_condition, wait_condition_body};
 use crate::automation::op;
 use crate::studio::performance::now_ms;
@@ -82,7 +82,7 @@ impl Event {
     pub(super) fn come(
         &self,
         first: Timed,
-        stop: &AtomicBool,
+        stop: &Stop,
         mut next: impl FnMut() -> Result<Option<Timed>>,
     ) -> Result<VecDeque<Timed>> {
         let most = (queue_depth(&first.0) / 2).clamp(1, KEPT);
@@ -92,7 +92,7 @@ impl Event {
                 break news.map_err(|why| anyhow!("Nothing was recorded: {why}"))?;
             }
             ensure!(
-                !stop.load(Ordering::Relaxed),
+                stop.get().is_none(),
                 "Nothing was recorded: the recording ended before `{}` held",
                 self.condition
             );
@@ -137,7 +137,7 @@ mod tests {
         let event = Event::new("Round.State == \"Playing\"".into()).unwrap();
         assert!(event.began().is_none());
         let mut shown = 0;
-        let stop = AtomicBool::new(false);
+        let stop = Stop::new();
         let film = event.come((picture(0), at(0)), &stop, || {
             shown += 1;
             if shown == 30 {
@@ -155,7 +155,7 @@ mod tests {
         let failed = event.come((picture(0), at(0)), &stop, || Ok(None));
         let failed = failed.err().unwrap().to_string();
         assert_eq!(failed, "Nothing was recorded: Timed out after 1s");
-        stop.store(true, Ordering::Relaxed);
+        stop.set(start).unwrap();
         let ended = event.come((picture(0), at(0)), &stop, || Ok(None));
         assert!(ended.err().unwrap().to_string().contains("before `Round"));
         assert!(Event::new("1 +".into()).is_err());
