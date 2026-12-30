@@ -299,6 +299,32 @@ pub(crate) fn refuse(folder: &Path, error: anyhow::Error) -> Result<()> {
     Err(error)
 }
 
+/// Ends all that a process has started, from the top.
+#[cfg(unix)]
+fn end_below(process: u32) {
+    let listed = child_command("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output();
+    let listed = listed.map(|listed| listed.stdout).unwrap_or_default();
+    let listed = String::from_utf8_lossy(&listed);
+    let pairs = listed.lines().filter_map(|line| {
+        let (process, parent) = line.trim().split_once(' ')?;
+        Some((
+            process.parse::<u32>().ok()?,
+            parent.trim().parse::<u32>().ok()?,
+        ))
+    });
+    let pairs = pairs.collect::<Vec<_>>();
+    let mut open = std::collections::VecDeque::from([process]);
+    while let Some(above) = open.pop_front() {
+        for (below, _) in pairs.iter().filter(|(_, parent)| *parent == above) {
+            // SAFETY: kill only takes numbers, and this process started it.
+            unsafe { libc::kill(*below as libc::pid_t, libc::SIGKILL) };
+            open.push_back(*below);
+        }
+    }
+}
+
 /// Runs a program with every `rbx` in it only checked, and tells what is wrong
 /// with those.
 fn program(words: &[OsString], manner: &Manner) -> Result<()> {
@@ -319,6 +345,9 @@ fn program_in(folder: &Path, words: &[OsString], manner: &Manner) -> Result<()> 
     let path = named.map_or_else(|| Ok(program.into()), which)?;
     let around = std::env::var_os("PATH").unwrap_or_default();
     let around = std::iter::once(bin).chain(std::env::split_paths(&around));
+    // Git's bash.exe for Windows only starts the one that runs the script.
+    #[cfg(windows)]
+    let job = crate::app::mcp::CommandJob::whole()?;
     let mut child = child_command(&path)
         .args(arguments)
         .env("PATH", std::env::join_paths(around)?)
@@ -327,17 +356,23 @@ fn program_in(folder: &Path, words: &[OsString], manner: &Manner) -> Result<()> 
         .env("BASH_FUNC_sleep%%", "() { command sleep 0.01; }")
         .spawn()
         .with_context(|| format!("Could not run {}", path.display()))?;
+    #[cfg(windows)]
+    job.adopt(&child);
     let endless = folder.join(ENDLESS);
     let ended = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if endless.exists() {
+            #[cfg(unix)]
+            end_below(child.id());
             child.kill()?;
             break child.wait()?;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    #[cfg(windows)]
+    drop(job);
     let ran = ran_in(folder);
     let wrong = ran.iter().filter(|ran| !ran.wrong.is_empty());
     let mut wrong = wrong
@@ -438,6 +473,37 @@ pub(crate) fn answer(folder: &Path, arguments: Vec<OsString>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_endless_rehearsal_ends_the_scripts_below_it() {
+        let folder = crate::tests::support::temp_dir("endless-rehearsal");
+        fs::create_dir_all(&folder).unwrap();
+        let below = folder.join("below.sh");
+        let endless = format!(
+            "echo $$ > {0}/below; echo l > {0}/{ENDLESS}; while :; do sleep 1; done",
+            folder.display()
+        );
+        fs::write(&below, endless).unwrap();
+        let script = format!("bash {}; true", below.display());
+        let words = ["bash", "-c", &script].map(OsString::from);
+
+        assert!(program_in(&folder, &words, &Manner::default()).is_err());
+
+        let below = fs::read_to_string(folder.join("below")).unwrap();
+        let runs = || {
+            let mut told = child_command("ps");
+            let told = told.args(["-o", "stat=", "-p", below.trim()]).output();
+            let told = told.unwrap().stdout;
+            !told.is_empty() && !told.starts_with(b"Z")
+        };
+        let ended = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            !runs()
+        });
+        discard_directory(&folder);
+        assert!(ended, "{below}");
+    }
 
     #[test]
     fn the_luau_of_a_command_is_checked_for_the_side_it_runs_on() {

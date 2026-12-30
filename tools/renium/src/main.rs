@@ -588,6 +588,7 @@ pub(crate) fn read_step(
     }
     app::output::prime_mode(&cli.output_mode);
     app::output::validate_options(&cli)?;
+    set_place_filter(chosen_place(&cli));
     Ok(Some((cli.command, cli.project)))
 }
 
