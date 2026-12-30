@@ -245,8 +245,7 @@ mod tests {
 
     #[test]
     fn rust_and_cpp_capture_protocol_round_trip_and_bounds() -> Result<()> {
-        let executable = concat!(env!("OUT_DIR"), "/renium-capture-context-test.exe");
-        let output = crate::system::tools::hidden_command(executable).output()?;
+        let output = crate::tests::support::native_test("renium-capture-context-test").output()?;
         anyhow::ensure!(
             output.status.success(),
             "C++ context regression failed: {output:?}"

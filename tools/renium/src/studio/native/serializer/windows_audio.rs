@@ -519,11 +519,9 @@ impl Drop for AudioTap {
 
 #[test]
 fn output_gate_preserves_forwarding_focus_and_crash_expiry() {
-    let output = crate::system::tools::hidden_command(
-        Path::new(env!("OUT_DIR")).join("renium-audio-test.exe"),
-    )
-    .output()
-    .expect("run audio output regression");
+    let output = crate::tests::support::native_test("renium-audio-test")
+        .output()
+        .expect("run audio output regression");
     assert!(
         output.status.success(),
         "renium-audio-test.exe failed with {:?}\nstdout: {}\nstderr: {}",

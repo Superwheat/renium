@@ -21,7 +21,7 @@ mod tests {
     #[test]
     fn native_test_clock_regression_passes() {
         assert!(
-            std::process::Command::new(concat!(env!("OUT_DIR"), "/renium-pace-test"))
+            crate::tests::support::native_test("renium-pace-test")
                 .status()
                 .expect("run macOS test clock regression")
                 .success()

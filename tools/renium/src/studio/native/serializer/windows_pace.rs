@@ -70,12 +70,10 @@ mod tests {
     #[test]
     fn native_test_clock_regression_passes() {
         assert!(
-            crate::system::tools::hidden_command(
-                Path::new(env!("OUT_DIR")).join("renium-pace-test.exe")
-            )
-            .status()
-            .expect("run Windows test clock regression")
-            .success()
+            crate::tests::support::native_test("renium-pace-test")
+                .status()
+                .expect("run Windows test clock regression")
+                .success()
         );
     }
 }

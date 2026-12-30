@@ -137,24 +137,17 @@ fn plugin_fallback_requires_the_typed_locator_verdict() {
 #[cfg(windows)]
 fn native_batch_pacing_finishes_without_a_frame_producer() {
     assert!(
-        crate::system::tools::hidden_command(
-            std::path::Path::new(env!("OUT_DIR")).join("renium-batch-pacer-test.exe")
-        )
-        .status()
-        .expect("run native batch pacing regression")
-        .success()
+        crate::tests::support::native_test("renium-batch-pacer-test")
+            .status()
+            .expect("run native batch pacing regression")
+            .success()
     );
 }
 
 #[test]
 fn context_preparation_does_not_wait_for_the_property_queue() {
-    let name = if cfg!(windows) {
-        "renium-property-task-test.exe"
-    } else {
-        "renium-property-task-test"
-    };
     assert!(
-        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+        crate::tests::support::native_test("renium-property-task-test")
             .status()
             .expect("run property dispatch regression")
             .success()
@@ -163,13 +156,8 @@ fn context_preparation_does_not_wait_for_the_property_queue() {
 
 #[test]
 fn property_batch_matches_many_instances_only_where_all_still_stand() {
-    let name = if cfg!(windows) {
-        "renium-property-many-test.exe"
-    } else {
-        "renium-property-many-test"
-    };
     assert!(
-        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+        crate::tests::support::native_test("renium-property-many-test")
             .status()
             .expect("run property batch regression")
             .success()
@@ -178,13 +166,8 @@ fn property_batch_matches_many_instances_only_where_all_still_stand() {
 
 #[test]
 fn macos_task_context_requires_the_owned_model_and_tagged_callback_contract() {
-    let name = if cfg!(windows) {
-        "renium-macos-task-context-test.exe"
-    } else {
-        "renium-macos-task-context-test"
-    };
     assert!(
-        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+        crate::tests::support::native_test("renium-macos-task-context-test")
             .status()
             .expect("run macOS queue ABI regression")
             .success()
@@ -193,13 +176,8 @@ fn macos_task_context_requires_the_owned_model_and_tagged_callback_contract() {
 
 #[test]
 fn terrain_observation_retains_one_subscription_and_validates_model_ownership() {
-    let name = if cfg!(windows) {
-        "renium-terrain-observation-test.exe"
-    } else {
-        "renium-terrain-observation-test"
-    };
     assert!(
-        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+        crate::tests::support::native_test("renium-terrain-observation-test")
             .status()
             .expect("run native Terrain lifecycle regression")
             .success()
@@ -208,13 +186,8 @@ fn terrain_observation_retains_one_subscription_and_validates_model_ownership() 
 
 #[test]
 fn macos_attribute_observation_hears_the_services_and_ends_with_its_lease() {
-    let name = if cfg!(windows) {
-        "renium-macos-attribute-observation-test.exe"
-    } else {
-        "renium-macos-attribute-observation-test"
-    };
     assert!(
-        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+        crate::tests::support::native_test("renium-macos-attribute-observation-test")
             .status()
             .expect("run macOS attribute observation regression")
             .success()
@@ -225,12 +198,10 @@ fn macos_attribute_observation_hears_the_services_and_ends_with_its_lease() {
 #[test]
 fn studios_that_start_together_share_one_renewal() {
     assert!(
-        crate::system::tools::hidden_command(
-            std::path::Path::new(env!("OUT_DIR")).join("renium-sign-in-test")
-        )
-        .status()
-        .expect("run shared sign-in regression")
-        .success()
+        crate::tests::support::native_test("renium-sign-in-test")
+            .status()
+            .expect("run shared sign-in regression")
+            .success()
     );
 }
 
@@ -238,12 +209,10 @@ fn studios_that_start_together_share_one_renewal() {
 #[test]
 fn code_of_a_page_runs_all_along_while_an_instruction_of_it_changes() {
     assert!(
-        crate::system::tools::hidden_command(
-            std::path::Path::new(env!("OUT_DIR")).join("renium-code-patch-test")
-        )
-        .status()
-        .expect("run code patch regression")
-        .success()
+        crate::tests::support::native_test("renium-code-patch-test")
+            .status()
+            .expect("run code patch regression")
+            .success()
     );
 }
 
@@ -252,7 +221,7 @@ fn code_of_a_page_runs_all_along_while_an_instruction_of_it_changes() {
 fn panels_for_people_wait_until_somebody_uses_the_window() {
     for name in ["renium-panels-test", "renium-panels-studio-test"] {
         assert!(
-            crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+            crate::tests::support::native_test(name)
                 .status()
                 .expect("run panels regression")
                 .success(),
@@ -265,25 +234,18 @@ fn panels_for_people_wait_until_somebody_uses_the_window() {
 #[test]
 fn players_that_started_with_their_server_are_handed_to_it() {
     assert!(
-        crate::system::tools::hidden_command(
-            std::path::Path::new(env!("OUT_DIR")).join("renium-players-test")
-        )
-        .status()
-        .expect("run early players regression")
-        .success()
+        crate::tests::support::native_test("renium-players-test")
+            .status()
+            .expect("run early players regression")
+            .success()
     );
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn terrain_transactions_allow_physics_rebuilds_and_retain_rejected_commit_rollback() {
-    let name = if cfg!(windows) {
-        "renium-terrain-transaction-test.exe"
-    } else {
-        "renium-terrain-transaction-test"
-    };
     assert!(
-        crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+        crate::tests::support::native_test("renium-terrain-transaction-test")
             .status()
             .expect("run native Terrain transaction regression")
             .success()

@@ -69,18 +69,44 @@ jobs:
       - name: Check the scenario runner
         run: python3 -I tools/renium/scenarios/selftest.py
 
-  rust-cross-platform:
-    name: Rust tests (${{ matrix.os }})
+  # The plugin SDK and the vendored rbx-dom compile in seconds, so these tests
+  # need no other machine to compile them.
+  crate-tests:
+    name: Tests of the SDK and rbx-dom (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]') }}
-    # macOS tests for maintainer pushes and the nightly run use the maintainer's
-    # own Mac, which pull requests never reach: hosted macOS machines were often
-    # not assigned before the job was cancelled. Hosted Linux ARM64 runs on pull
-    # requests, manual runs and the nightly schedule.
-    runs-on: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON('["self-hosted", "build", "linux-tests"]') || matrix.os }}
-    timeout-minutes: 60
+        os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "ubuntu-24.04-arm"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            tools/renium-plugin-sdk
+            tools/vendor/rbx-dom
+
+      - name: Run plugin SDK tests
+        run: cargo test --locked --manifest-path tools/renium-plugin-sdk/Cargo.toml
+
+      - name: Run vendored rbx-dom tests
+        run: cargo test --locked --manifest-path tools/vendor/rbx-dom/Cargo.toml -p rbx_binary -p rbx_xml -p rbx_dom_weak -p rbx_types -p rbx_reflection -p rbx_reflection_database
+
+  # The programs under test compile in one place and are tested in parts, each
+  # on a machine of its own. Verification builds use opt-level 1 without LTO.
+  linux-build:
+    name: Build for Linux (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ github.event_name == 'push' && fromJSON('["x86_64-unknown-linux-gnu"]') || fromJSON('["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]') }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.BUILD_MACHINE && fromJSON(format('["self-hosted", "build", "{0}"]', matrix.target)) || 'ubuntu-latest' }}
+    timeout-minutes: 45
     steps:
       # The maintainer's machines keep their target directories between runs; the
       # checkout must not clean them away.
@@ -90,12 +116,299 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
-          targets: ${{ matrix.os == 'macos-latest' && 'x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment == 'github-hosted'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: tools/renium
+          key: ${{ matrix.target }}
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: startsWith(matrix.target, 'aarch64')
+        with:
+          version: 0.17.1
+
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        if: startsWith(matrix.target, 'aarch64')
+        with:
+          tool: cargo-zigbuild@0.25.1
+
+      - name: Build the CLI and its tests
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          case ${{ matrix.target }} in
+            x86_64-*) set -- test --no-run ;;
+            *) set -- zigbuild --bins --tests ;;
+          esac
+          cargo "$@" --target ${{ matrix.target }} --locked --profile fast --manifest-path tools/renium/Cargo.toml --message-format=json-render-diagnostics > built.json
+          sh tools/pack-tests.sh built.json tests.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests-${{ matrix.target }}
+          path: tests.tar.zst
+          compression-level: 0
+
+  linux-tests:
+    name: Rust tests (${{ matrix.machine.os }}, ${{ matrix.parts }})
+    needs: linux-build
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: >-
+          ${{ github.event_name == 'push' && fromJSON('[{"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu"}]') || fromJSON('[{"os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu"}, {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"}]') }}
+        parts: ["edits days", "seeded automation", "rest"]
+    runs-on: ${{ matrix.machine.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: tools/renium-vscode-extension/.node-version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests-${{ matrix.machine.target }}
+
+      - name: Test the CLI
+        env:
+          RUST_TEST_THREADS: "8"
+          RAYON_NUM_THREADS: "2"
+        run: |
+          tar -I zstd -xf tests.tar.zst
+          node tools/renium/tests/compiled.mjs ${{ matrix.parts }}
+
+      - name: Test the launchers and the report store Worker
+        if: matrix.parts == 'rest'
+        run: |
+          node tools/renium/tests/launcher-smoke.mjs
+          node --test tools/renium-reports/test/*.test.mjs
+
+  # Every run above takes the simulations through the same few seeds. The
+  # nightly run takes seeds no run before it had, so the search goes on
+  # between changes; a failure prints the seed that replays it.
+  new-seeds:
+    name: Simulations on new seeds
+    if: github.event_name == 'schedule' || inputs.new_seeds
+    needs: linux-build
+    runs-on: ${{ vars.BUILD_MACHINE && fromJSON('["self-hosted", "build", "x86_64-unknown-linux-gnu"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: false
+          workspaces: tools/renium
+          key: x86_64-unknown-linux-gnu
+
+      - name: Run the simulations on new seeds
+        env:
+          CARGO_INCREMENTAL: "0"
+          RENIUM_SIM_FIRST: ${{ github.run_number }}000000
+        run: |
+          failed=0
+          sims() { RENIUM_SIM_SEEDS=$1 cargo test --target x86_64-unknown-linux-gnu --locked --profile fast --manifest-path tools/renium/Cargo.toml -- "$2" || failed=1; }
+          sims 4000 reconcile::sim
+          sims 150 editor::stage_sim
+          sims 1000 settings::codec_sim::store_documents_keep_the_codec_laws
+          sims 100 settings::codec_sim::parallel_codec_keeps_serial_bytes_and_documents
+          sims 120 tests::offline::row_edits_sim::query_edits_of_stores_in_blocks_match_whole_documents
+          sims 100 project::view_sim::views_by_rows_print_what_the_whole_document_prints
+          exit $failed
+
+  # The build machine compiles for the Mac too. What only Apple's tools make of
+  # such a build changes rarely, so a Mac makes it once and it is kept.
+  macos-parts:
+    name: Look for the Mac's parts
+    if: github.event_name != 'pull_request' && vars.BUILD_MACHINE
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      name: ${{ steps.find.outputs.name }}
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # Pull requests of forks store their artifacts here as well; none of those
+      # is taken.
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=macos-parts-$(git ls-tree -r HEAD .cargo tools/macos-parts.sh tools/renium/build.rs tools/renium/native tools/renium/Cargo.toml tools/renium/Cargo.lock | git hash-object --stdin)
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id).workflow_run.id][0] // empty')
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "run=${run:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "$name of run ${run:-none}"
+
+  macos-make-parts:
+    name: Make the Mac's parts
+    needs: macos-parts
+    if: needs.macos-parts.outputs.run == github.run_id
+    runs-on: ["self-hosted", "macOS", "ARM64"]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        with:
+          targets: x86_64-apple-darwin
+
+      # Self-hosted workspaces keep target directories between runs; prune old
+      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
+      - name: Bound the build cache
+        shell: pwsh
+        run: ./tools/prune-rust-cache.ps1
+
+      - name: Make the parts
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          nice sh tools/macos-parts.sh macos-parts
+          tar -czf macos-parts.tar.gz macos-parts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.macos-parts.outputs.name }}
+          path: macos-parts.tar.gz
+          compression-level: 0
+          retention-days: 30
+
+  macos-build:
+    name: Build for the Mac
+    needs: [macos-parts, macos-make-parts]
+    if: ${{ !cancelled() && needs.macos-parts.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos-make-parts.result) }}
+    runs-on: ["self-hosted", "build", "aarch64-apple-darwin"]
+    timeout-minutes: 45
+    env:
+      TARGET: aarch64-apple-darwin
+    steps: &macos-build-steps
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.macos-parts.outputs.name }}
+          run-id: ${{ needs.macos-parts.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Build the CLI and its tests
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          rm -rf macos-parts
+          tar -xzf macos-parts.tar.gz
+          build() { sh tools/cargo-macos.sh macos-parts "$TARGET" "$@" --locked --profile fast --manifest-path tools/renium/Cargo.toml; }
+          case $TARGET in
+            x86_64-*) build check; exit ;;
+          esac
+          build test --no-run --message-format=json-render-diagnostics > built.json
+          sh tools/pack-tests.sh built.json tests.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(env.TARGET, 'aarch64')
+        with:
+          name: tests-${{ env.TARGET }}
+          path: tests.tar.gz
+          compression-level: 0
+
+  # A release has a program for Intel Macs too, whose native part differs.
+  macos-intel:
+    name: Check the build for Intel Macs
+    needs: [macos-parts, macos-make-parts]
+    if: ${{ !cancelled() && needs.macos-parts.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos-make-parts.result) }}
+    runs-on: ["self-hosted", "build", "x86_64-apple-darwin"]
+    timeout-minutes: 45
+    env:
+      TARGET: x86_64-apple-darwin
+    steps: *macos-build-steps
+
+  # Maintainer pushes, manual runs and the nightly run are tested on the
+  # maintainer's own Mac, which pull requests never reach: hosted macOS machines
+  # were often not assigned before the job was cancelled. Others work on that
+  # Mac, so one part of the tests runs after the other and behind their work.
+  macos-tests:
+    name: Rust tests (macOS)
+    needs: macos-build
+    if: ${{ !cancelled() && needs.macos-build.result == 'success' }}
+    runs-on: ["self-hosted", "macOS", "ARM64"]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: tools/renium-vscode-extension/.node-version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests-aarch64-apple-darwin
+
+      - name: Test the CLI
+        env:
+          RUST_TEST_THREADS: "4"
+          RAYON_NUM_THREADS: "2"
+        run: |
+          tar -xzf tests.tar.gz
+          nice node tools/renium/tests/compiled.mjs edits seeded days automation rest
+
+      - name: Run plugin SDK tests
+        run: nice cargo test --locked --manifest-path tools/renium-plugin-sdk/Cargo.toml
+
+      - name: Run vendored rbx-dom tests
+        run: nice cargo test --locked --manifest-path tools/vendor/rbx-dom/Cargo.toml -p rbx_binary -p rbx_xml -p rbx_dom_weak -p rbx_types -p rbx_reflection -p rbx_reflection_database
+
+      - name: Test the launchers and the report store Worker
+        run: |
+          node tools/renium/tests/launcher-smoke.mjs
+          node --test tools/renium-reports/test/*.test.mjs
+
+  # Pull requests, and every run while there is no build machine.
+  macos-build-and-test:
+    name: Rust build and tests (macOS)
+    if: github.event_name == 'pull_request' || !vars.BUILD_MACHINE
+    runs-on: ${{ github.event_name != 'pull_request' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-latest' }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: false
           workspaces: |
             tools/renium
             tools/renium-plugin-sdk
@@ -105,10 +418,8 @@ jobs:
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
 
-      # Self-hosted workspaces keep target directories between runs; prune old
-      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
-        if: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' }}
+        if: runner.environment == 'self-hosted'
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
@@ -116,24 +427,15 @@ jobs:
       # almost all memory of a Mac with 16 GB. What rustc keeps for the next build
       # is over a gigabyte written to its disk each time.
       - name: Build the CLI for its tests
-        if: matrix.os == 'macos-latest'
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          export CARGO_BUILD_JOBS=4
-          echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
-          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+        run: cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
       - name: Run CLI tests
         env:
-          CARGO_INCREMENTAL: "0"
-          RUST_TEST_THREADS: ${{ matrix.os == 'macos-latest' && '4' || '8' }}
+          RUST_TEST_THREADS: "4"
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
-      # A release has a program for Intel Macs too, whose native part differs.
       - name: Check the build for Intel Macs
-        if: matrix.os == 'macos-latest'
         run: cargo check --locked --profile fast --target x86_64-apple-darwin --manifest-path tools/renium/Cargo.toml
 
       - name: Run plugin SDK tests
@@ -142,29 +444,10 @@ jobs:
       - name: Run vendored rbx-dom tests
         run: cargo test --locked --manifest-path tools/vendor/rbx-dom/Cargo.toml -p rbx_binary -p rbx_xml -p rbx_dom_weak -p rbx_types -p rbx_reflection -p rbx_reflection_database
 
-      - name: Test launchers
-        run: node tools/renium/tests/launcher-smoke.mjs
-
-      - name: Test the report store Worker
-        run: node --test tools/renium-reports/test/*.test.mjs
-
-      # Every run above takes the simulations through the same few seeds. The
-      # nightly run takes seeds no run before it had, so the search goes on
-      # between changes; a failure prints the seed that replays it.
-      - name: Run the simulations on new seeds
-        if: (github.event_name == 'schedule' || inputs.new_seeds) && matrix.os == 'ubuntu-latest'
-        env:
-          RENIUM_SIM_FIRST: ${{ github.run_number }}000000
+      - name: Test the launchers and the report store Worker
         run: |
-          failed=0
-          sims() { RENIUM_SIM_SEEDS=$1 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- "$2" || failed=1; }
-          sims 4000 reconcile::sim
-          sims 150 editor::stage_sim
-          sims 1000 settings::codec_sim::store_documents_keep_the_codec_laws
-          sims 100 settings::codec_sim::parallel_codec_keeps_serial_bytes_and_documents
-          sims 120 tests::offline::row_edits_sim::query_edits_of_stores_in_blocks_match_whole_documents
-          sims 100 project::view_sim::views_by_rows_print_what_the_whole_document_prints
-          exit $failed
+          node tools/renium/tests/launcher-smoke.mjs
+          node --test tools/renium-reports/test/*.test.mjs
 
   windows-build:
     name: Build for Windows (${{ matrix.target }})
@@ -201,39 +484,32 @@ jobs:
           path: ~/.cache/cargo-xwin/xwin
           key: cargo-xwin-0.25.0
 
-      # Verification builds use opt-level 1 without LTO; the integration tests
-      # also build renium.exe, which they and the smoke tests start.
       - name: Build the CLI and its tests
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
           CARGO_INCREMENTAL: "0"
         run: |
-          set -o pipefail
           export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
-          out=tools/renium/target/${{ matrix.target }}/fast
           sh tools/cargo-windows.sh ${{ matrix.target }} test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run --message-format=json-render-diagnostics > built.json
-          jq -r 'select(.executable != null and .profile.test) | .executable' built.json > tests.txt
-          jq -r 'select(.reason == "build-script-executed") | .out_dir | select(contains("/build/renium-"))' built.json > helpers.txt
-          sed -i "s#^$PWD/##" tests.txt helpers.txt
-          pwd > built-at.txt
-          tar -cf - built-at.txt tests.txt $(cat tests.txt) $(ls $(sed 's/exe$/pdb/' tests.txt) 2>/dev/null) $out/renium.exe $(find $(cat helpers.txt) -name '*.exe' -o -name '*.dll') | zstd -q -f -T0 -3 -o windows-tests.tar.zst
+          sh tools/pack-tests.sh built.json tests.tar.zst
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-tests-${{ matrix.target }}
-          path: windows-tests.tar.zst
+          name: tests-${{ matrix.target }}
+          path: tests.tar.zst
           compression-level: 0
 
   windows-tests:
-    name: Rust tests (${{ matrix.os }})
+    name: Rust tests (${{ matrix.machine.os }}, ${{ matrix.part }})
     needs: windows-build
     strategy:
       fail-fast: false
       matrix:
-        include: >-
+        machine: >-
           ${{ github.event_name == 'push' && fromJSON('[{"os": "windows-latest", "target": "x86_64-pc-windows-msvc"}]') || fromJSON('[{"os": "windows-latest", "target": "x86_64-pc-windows-msvc"}, {"os": "windows-11-arm", "target": "aarch64-pc-windows-msvc"}]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+        part: [edits, seeded, days, automation, rest]
+    runs-on: ${{ matrix.machine.os }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -250,19 +526,14 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: windows-tests-${{ matrix.target }}
+          name: tests-${{ matrix.machine.target }}
 
-      # The tests look for their files where they were built.
-      - name: Put the sources and the tests where they were built
+      - name: Unpack the tests
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          zstd -q -d windows-tests.tar.zst -o windows-tests.tar
-          tar -xf windows-tests.tar built-at.txt
-          $root = (Split-Path -Qualifier $PWD) + (Get-Content built-at.txt)
-          git clone -q --no-hardlinks . $root
-          tar -xf windows-tests.tar -C $root
-          Remove-Item windows-tests.tar
-          "BUILT_AT=$root" >> $env:GITHUB_ENV
+          zstd -q -d tests.tar.zst -o tests.tar
+          tar -xf tests.tar
+          Remove-Item tests.tar
 
       # Of a test program that crashes, Windows tells nothing but a number.
       - name: Keep a dump of every crash
@@ -272,31 +543,27 @@ jobs:
           New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value (Join-Path $env:RUNNER_TEMP "dumps") -Force | Out-Null
           New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
 
-      # The tests take 14 to 22 minutes. A test that hangs ends the job here
-      # instead of holding the runner until the job's own limit.
       - name: Test the CLI
-        timeout-minutes: 40
+        timeout-minutes: 20
         env:
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
           RENIUM_SIM_THREADS: "4"
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          Set-Location (Join-Path $env:BUILT_AT "tools/renium")
-          foreach ($test in Get-Content (Join-Path $env:BUILT_AT "tests.txt")) { & (Join-Path $env:BUILT_AT $test) }
+        run: node tools/renium/tests/compiled.mjs ${{ matrix.part }}
 
       - name: Say where a test program crashed
         if: failure()
         run: |
           $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
           Get-ChildItem (Join-Path $env:RUNNER_TEMP "dumps") -Filter *.dmp -ErrorAction Ignore | ForEach-Object {
-            & $cdb -z $_.FullName -y (Join-Path $env:BUILT_AT "tools\renium\target\${{ matrix.target }}\fast\deps") -c ".ecxr; kc 60; ~*kc 25; q"
+            & $cdb -z $_.FullName -y "tools\renium\target\${{ matrix.machine.target }}\fast\deps" -c ".ecxr; kc 60; ~*kc 25; q"
           }
 
       - name: Test the commands, the launchers and the report store Worker
+        if: matrix.part == 'rest'
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $cli = Join-Path $env:BUILT_AT "tools/renium/target/${{ matrix.target }}/fast/renium.exe"
+          $cli = "tools/renium/target/${{ matrix.machine.target }}/fast/renium.exe"
           node tools/renium/tests/automation-replay.mjs $cli
           node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only
           node tools/renium/tests/agent-docs-smoke.mjs $cli
@@ -336,14 +603,14 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: windows-tests-x86_64-pc-windows-msvc
+          name: tests-x86_64-pc-windows-msvc
 
       - name: Unpack the CLI
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          zstd -q -d windows-tests.tar.zst -o windows-tests.tar
-          tar -xf windows-tests.tar tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
-          Remove-Item windows-tests.tar, windows-tests.tar.zst
+          zstd -q -d tests.tar.zst -o tests.tar
+          tar -xf tests.tar tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
+          Remove-Item tests.tar, tests.tar.zst
           "RENIUM_CLI_BUILD=$(Join-Path $PWD 'tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe')" >> $env:GITHUB_ENV
           node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only
 

@@ -384,13 +384,10 @@ mod tests {
     #[test]
     fn helper_reads_the_yield_request_the_daemon_encodes() {
         let helper = |arguments: &[&str]| {
-            let output = crate::system::tools::hidden_command(concat!(
-                env!("OUT_DIR"),
-                "/renium-functions-test.exe"
-            ))
-            .args(arguments)
-            .output()
-            .expect("run the native function test");
+            let output = crate::tests::support::native_test("renium-functions-test")
+                .args(arguments)
+                .output()
+                .expect("run the native function test");
             assert!(output.status.success(), "{arguments:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
@@ -426,13 +423,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_yield_callbacks_return_errors_and_retire_after_timeout() {
-        let output = crate::system::tools::hidden_command(concat!(
-            env!("OUT_DIR"),
-            "/renium-functions-test.exe"
-        ))
-        .arg("--yield")
-        .output()
-        .expect("isolated yield ABI regression");
+        let output = crate::tests::support::native_test("renium-functions-test")
+            .arg("--yield")
+            .output()
+            .expect("isolated yield ABI regression");
         assert!(
             output.status.success(),
             "renium-functions-test.exe --yield failed with {:?}\nstdout: {}\nstderr: {}",
@@ -538,13 +532,10 @@ mod tests {
     #[test]
     fn native_calls_keep_their_receiver_and_refuse_a_replaced_function() {
         assert!(
-            crate::system::tools::hidden_command(concat!(
-                env!("OUT_DIR"),
-                "/renium-functions-test.exe"
-            ))
-            .status()
-            .expect("run native function ABI regression")
-            .success()
+            crate::tests::support::native_test("renium-functions-test")
+                .status()
+                .expect("run native function ABI regression")
+                .success()
         );
     }
 }
