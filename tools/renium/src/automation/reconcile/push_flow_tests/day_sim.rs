@@ -962,6 +962,25 @@ impl<'a> Day<'a> {
             self.synced.remove(mark);
             self.revived.insert(mark.clone());
         }
+        // A script whose file stays gets its row back where the store there is
+        // of before it, with the values of the last sync.
+        for [store, _] in self.scopes.values() {
+            let paths = |side: &ProjectSnapshot| {
+                super::super::merge::script_paths_by_settings_id(&side.entries, store)
+            };
+            let named = paths(&there)?.into_values().collect::<HashSet<_>>();
+            let held = paths(&now)?
+                .into_iter()
+                .filter(|(_, path)| there.entries.contains_key(path) && !named.contains(path));
+            let held = held.map(|(id, _)| id).collect::<HashSet<_>>();
+            let rows = settings_document(now.entries.get(store))?.instances;
+            for row in rows.iter().filter(|row| held.contains(&row.settings_id)) {
+                for mark in row.attributes.values().filter_map(text) {
+                    self.dropped[0].remove(mark);
+                    self.revived.insert(mark.to_string());
+                }
+            }
+        }
         self.leave_fileless()?;
         Ok(format!(
             "Git: {} is switched to {to}",
@@ -1330,10 +1349,22 @@ impl<'a> Day<'a> {
             .filter(|mark| !files.contains_key(mark) && !away.contains_key(mark))
             .filter(|mark| !self.copied.contains(mark))
             .collect::<BTreeSet<_>>();
+        // What Studio has under that name may be one that the files renamed.
+        let mut renamed = HashSet::new();
+        for store in scopes.values().map(|[store, _]| root.join(store)) {
+            if store.is_file() {
+                let studio = self.studio.borrow();
+                for row in SettingsBytecode::read_file(&store)?.instances {
+                    let there = studio.nodes.get(&row.settings_id);
+                    let there = there.filter(|there| there.name != row.name);
+                    renamed.extend(there.map(|there| there.name.clone()));
+                }
+            }
+        }
         let (left, lost) = (lost.into_iter())
             .filter(|mark| !self.dropped[0].contains(mark))
             .partition::<BTreeSet<_>, _>(|mark| {
-                rows.contains_key(mark) && studio.contains_key(mark)
+                rows.contains_key(mark) && studio.contains_key(mark) && !renamed.contains(mark)
             });
         self.dropped[0].extend(lost);
         if !self.away.is_empty() {
@@ -6841,9 +6872,9 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 12] = [
-        1620000059, 1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163,
-        1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
+    const FAILED: [u64; 13] = [
+        1630000179, 1620000059, 1620000062, 1610000203, 8600000457, 8600002152, 1540000567,
+        1540000163, 1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -6853,10 +6884,11 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 21] = [
-        1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338,
-        1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634,
-        8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 22] = [
+        1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
+        1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
+        8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
+        8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
