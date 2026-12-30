@@ -30,7 +30,11 @@ fn is_infinite_yield(entry: &Value) -> bool {
     message.is_some_and(|message| message.starts_with(INFINITE_YIELD))
 }
 
-pub(crate) fn get_console_output_command(args: PluginConsoleOutputArgs) -> Result<()> {
+pub(crate) fn get_console_output_command(mut args: PluginConsoleOutputArgs) -> Result<()> {
+    if args.errors {
+        args.level = vec!["error".into()];
+        args.all = !args.follow && !args.server && !args.client && args.player.is_none();
+    }
     if args.follow {
         anyhow::ensure!(
             !crate::is_mcp_child(),

@@ -11,6 +11,12 @@
 
 - `rbx ck --types` keeps what it found until a script or something it uses changes. A repeated check of a large game takes a fraction of a second, and one after a change reads only the scripts that can tell anything new. Checks of several agents share the results and take turns when little memory is free.
 - In a call with several commands, one whose Luau uses a module name that several modules have is refused before the first command runs.
+- **A kept check fails only when the game is wrong.** The sounds of the moment and things that vanish beside an input no longer fail it: `rbx do` tells them, and says once when one that came each time did not come.
+- After an update the checks of the version before go on as they are, with nothing to accept. A value they never compared is named once, with what it is now.
+- `rbx do` gives its result in the first line, and again in the last one when notes on sounds or memory follow.
+- Answers say less about sounds: the loudest first, none that are too far away to be heard, and one line for all that share a fault. Faults in `looksWrong` that you were told before take a few words each.
+- `rbx wait` and `--until` say how the value went when they end unmet, such as "`State` was Idle, from 12 s on Waiting", and tell after 60 s when nothing has changed yet.
+- `rbx co -e` lists the errors of the server and all clients.
 - **`rbx publish` tells at once when Studio asks something first**, such as whether the game may use your assets. It answers within seconds with the question and the possible answers, and Renium never agrees by itself. `rbx publish --answer "TEXT"` gives the answer you chose and waits for the publish; `rbx publish --answer` alone goes on after you answered in Studio. When Roblox does not let the game use an asset, the answer names it. Before, it waited ten minutes without a word.
 - While a publish takes longer, `rbx publish` says every 30 seconds how long it runs, and `rbx status` shows that it is under way or waits for an answer. `rbx publish --as` ends about two seconds sooner.
 - The first `rbx ps` or Live Sync with a place that the files were never synced with, such as the real game after work in a test place, no longer asks about scripts that only the files changed. It knows them by the project's Git history or by the last sync with the other place. A script that others changed in the place still comes as a conflict, and the answer says how to keep both sides.
@@ -27,6 +33,10 @@
 ### Fixed
 
 - Outside a project `rbx ck --types FOLDER` says which command checks the folder. The advice to pass `-r DIR`, which many commands took only in front of their name, now shows where it goes.
+- A check kept by an earlier version whose answer was only `<varies>` no longer fails on every run.
+- `rbx inp` tells that a character died also when the game removes it at once. It said only that it was gone.
+- `rbx sc --crop` takes the path of a GUI element as answers print it, with `Players.NAME.PlayerGui` in front.
+- `rbx f Lighting` names the command that shows the service. It offered a search that finds nothing.
 - **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
 - On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.
 - `rbx publish` ends with an error when Studio is closed during the publish, or when the question in its window is closed without an answer. It waited until its ten minutes were over.

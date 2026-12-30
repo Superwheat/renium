@@ -100,7 +100,7 @@ pub(crate) use start_memory::{
     DEFAULT_UNTIL_SECONDS, START_CONDITION_FILE, one_line, start_condition,
 };
 use trial::Trial;
-pub(crate) use wait_parts::{condition_client, screen_condition};
+pub(crate) use wait_parts::{WAITS, condition_client, screen_condition};
 
 fn console_entry_level(entry: &Value) -> &str {
     entry
@@ -6640,9 +6640,11 @@ fn returning_body(source: &str, label: &str) -> Result<String> {
 /// the observation reaches the daemon through the runner's own serialization.
 /// An unmet one returns `false`, its value or error and whether the loaded
 /// game (only a client tells when it is) gave that same error for the whole
-/// slice; with `strict` the first error ends the slice.
+/// slice; with `strict` the first error ends the slice. After those comes what
+/// `look` returns at the end of the slice, for a condition that does not yield.
 fn wait_probe_code(
     body: &str,
+    look: Option<&str>,
     result_body: Option<&str>,
     slice: f64,
     interval: f64,
@@ -6657,6 +6659,15 @@ fn wait_probe_code(
         ),
         None => format!("\t\t\treturn true, {shown}"),
     };
+    let looked = look.map_or_else(String::new, |look| {
+        format!(
+            "\t\t\tlocal seen\n\
+             \t\t\tif instant then task.spawn(function() seen = table.pack(pcall(function()\n\
+             {look}\n\
+             \t\t\tend)) end) end\n\
+             \t\t\tif seen and seen[1] then return false, value, lastError ~= false, table.unpack(seen, 2, seen.n) end\n"
+        )
+    });
     format!(
         "local deadline = os.clock() + {slice}\n\
          local lastError\n\
@@ -6669,6 +6680,7 @@ fn wait_probe_code(
          \t\t\tend)\n\
          \t\t\treturned = true\n\
          \t\tend)\n\
+         \t\tlocal instant = returned\n\
          \t\twhile not returned and os.clock() < deadline + {WAIT_PROBE_OVERRUN_SECONDS} do task.wait() end\n\
          \t\tif ok and value then\n\
          {met}\n\
@@ -6678,7 +6690,10 @@ fn wait_probe_code(
          \t\tlocal failed = returned and not ok\n\
          \t\tif failed and {strict} then return false, value, true end\n\
          \t\tlastError = failed and isLoaded() and (lastError == nil or lastError == value) and value\n\
-         \t\tif os.clock() >= deadline then return false, value, lastError ~= false end\n\
+         \t\tif os.clock() >= deadline then\n\
+         {looked}\
+         \t\t\treturn false, value, lastError ~= false\n\
+         \t\tend\n\
          \t\ttask.wait(math.min({interval}, deadline - os.clock()))\n\
          \tend",
     )
@@ -6898,6 +6913,10 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
     let mut watch = pushed::Watch::default();
     let lane = play.map(|runtime| format!("{runtime}/wait"));
     let mut near_module = None;
+    let parts = (!on_screen).then(|| wait_parts::ConditionParts::read(&body));
+    let parts = parts.flatten();
+    let look = parts.as_ref().map(wait_parts::ConditionParts::probe);
+    let mut went = wait_parts::Went::after(args.waited);
     let read_result = |body: &str| {
         let code = format!("return pcall(function()\n{body}\nend)");
         run_luau_task(bridge, target, player, &code, DEFAULT_LUAU_TIMEOUT_SECONDS)
@@ -6941,7 +6960,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
                 (outcome, seen)
             })
         } else {
-            let code = wait_probe_code(&body, in_probe, slice, interval, args.strict);
+            let look = look.as_deref();
+            let code = wait_probe_code(&body, look, in_probe, slice, interval, args.strict);
             let limit = wait_probe_run_limit(slice, timeout - elapsed(), in_probe.is_some());
             run_luau_task(bridge, target, player, &code, limit)
                 .map(|outcome| (outcome, Value::Null))
@@ -6997,6 +7017,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let failing = outcome.results.get(2) == Some(&Value::Bool(true));
         let timed_out = waited >= timeout;
         let mut lasting = None;
+        let screen = on_screen.then_some(detail);
+        went.look(parts.as_ref(), &outcome.results, screen, waited, timed_out);
         let missing = seen["missing"]["parent"]
             .as_str()
             .zip(seen["missing"]["name"].as_str());
@@ -7041,7 +7063,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         let look = if on_screen {
             wait_parts::Stopped::default()
         } else {
-            look_at_condition(bridge, target, player, &body)
+            look_at_condition(bridge, target, player, parts.as_ref())
         };
         let mut reasons = lasting.unwrap_or_else(|| explain().0);
         if let Some((parent, name)) = &look.missing
@@ -7054,6 +7076,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
             .said()
             .into_iter()
             .chain(look.said.filter(|_| !failing))
+            .chain(went.told(waited).filter(|_| !failing))
             .chain(reasons)
             .collect::<Vec<_>>();
         let screen = (target == BridgeTarget::Client)
@@ -7228,11 +7251,9 @@ fn look_at_condition(
     bridge: &BridgeServer,
     target: BridgeTarget,
     player: Option<&str>,
-    body: &str,
+    parts: Option<&wait_parts::ConditionParts>,
 ) -> wait_parts::Stopped {
-    on_luau_parser_stack(|| wait_parts::ConditionParts::of(body))
-        .ok()
-        .flatten()
+    parts
         .and_then(|parts| {
             let limit = WAIT_LOOK_LIMIT.as_secs_f64();
             let looked = run_luau_task(bridge, target, player, &parts.probe(), limit).ok()?;
@@ -10828,7 +10849,7 @@ mod wait_condition_tests {
         ))
         .exec()
         .unwrap();
-        let code = wait_probe_code(body, None, 10., 1., strict);
+        let code = wait_probe_code(body, None, None, 10., 1., strict);
         let (met, value, lasted) = lua.load(code).eval().unwrap();
         (met, value, lasted, lua.globals().get("now").unwrap())
     }
@@ -10866,6 +10887,55 @@ mod wait_condition_tests {
                 14.
             )
         );
+    }
+
+    #[test]
+    fn a_slice_ends_with_a_look_at_what_the_condition_compares() {
+        let lua = mlua::Lua::new();
+        lua.load(
+            "now = 0 state = 'Idle'
+            task = {
+                wait = function(seconds) now += seconds or 0.5 end,
+                spawn = function(run)
+                    local thread = coroutine.create(run)
+                    coroutine.resume(thread)
+                    return thread
+                end,
+                cancel = coroutine.close,
+            }
+            os = { clock = function() return now end }
+            game = { GetService = function() return { IsServer = function() return true end } end }",
+        )
+        .exec()
+        .unwrap();
+        for (body, value) in [
+            ("return state == 'InRound'", Some("`state` is Idle")),
+            ("coroutine.yield() return state == 'InRound'", None),
+        ] {
+            let parts = wait_parts::ConditionParts::read(body).unwrap();
+            let look = parts.probe();
+            let code = wait_probe_code(body, Some(&look), None, 1., 0.5, false);
+            let results: mlua::Table = lua
+                .load(format!("return table.pack((function() {code} end)())"))
+                .eval()
+                .unwrap();
+            let count: usize = results.get("n").unwrap();
+            let seen = (4..=count)
+                .map(|at| match results.get::<mlua::Value>(at).unwrap() {
+                    mlua::Value::Table(sides) => {
+                        json!(
+                            sides
+                                .sequence_values()
+                                .collect::<mlua::Result<Vec<String>>>()
+                                .unwrap()
+                        )
+                    }
+                    value => serde_json::to_value(value).unwrap(),
+                })
+                .collect::<Vec<_>>();
+            let stopped = parts.stopped_at(&seen).unwrap_or_default();
+            assert_eq!(stopped.values.as_deref(), value, "{body}");
+        }
     }
 
     /// A Play session whose client and server answer as `play(client, request)`,
@@ -11819,13 +11889,14 @@ mod wait_condition_tests {
 
     #[test]
     fn probe_code_returns_the_observation_only_after_the_condition_holds() {
-        let plain = wait_probe_code("return (ready\n)", None, 100.0, 0.25, false);
+        let plain = wait_probe_code("return (ready\n)", None, None, 100.0, 0.25, false);
         validate_luau_syntax(&plain).unwrap();
         assert!(plain.contains("return true, (type(value) == 'table' and game:GetService('HttpService'):JSONEncode(value) or tostring(value))"));
         assert_eq!(plain.matches("pcall(function()").count(), 1);
 
         let typed = wait_probe_code(
             "return (ready\n)",
+            None,
             Some("return (shared.RoundHandler:Snapshot()\n)"),
             100.0,
             0.25,

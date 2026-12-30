@@ -1812,6 +1812,13 @@ pub(super) struct PluginConsoleOutputArgs {
         ignore_case = true
     )]
     pub(super) level: Vec<String>,
+    #[arg(
+        help = "Only the errors, of the server and every client unless one is named",
+        short,
+        long,
+        conflicts_with = "level"
+    )]
+    pub(super) errors: bool,
     #[arg(help = "Poll interval while following", long, default_value_t = 200)]
     pub(super) interval_ms: u64,
 }

@@ -211,7 +211,7 @@ pub(super) fn told(
             .any(|(_, place, told)| *place == studio && *told == line);
         if known && named.is_none() {
             if again.len() < MOST_LINES {
-                again.push(place.to_string());
+                again.push(end_of(place).to_string());
             }
             continue;
         }
@@ -249,6 +249,13 @@ pub(super) fn told(
         full.push(format!("as told before: {}", again.join(", ")));
     }
     Some(full)
+}
+
+/// The last two names of a path, enough for whoever was told the whole.
+fn end_of(path: &str) -> &str {
+    let dots = path.rmatch_indices('.').map(|(at, _)| at);
+    let mut dots = dots.filter(|at| !path[..*at].ends_with('\\'));
+    dots.nth(1).map_or(path, |at| &path[at + 1..])
 }
 
 struct Area {
@@ -806,6 +813,18 @@ mod tests {
         assert_eq!(calls[2].1["position"], json!([-4., 5., 6.]));
         assert_eq!(calls[3].1["stand"], "spawn");
         assert_eq!(calls.len(), 4);
+    }
+
+    #[test]
+    fn what_was_told_is_named_by_the_end_of_its_path() {
+        for (path, end) in [
+            ("Main.Shop.List.Row[2].Buy", "Row[2].Buy"),
+            (r"Main.Shop.No\. 1.Buy", r"No\. 1.Buy"),
+            ("Hud.Buy", "Hud.Buy"),
+            ("the light", "the light"),
+        ] {
+            assert_eq!(end_of(path), end);
+        }
     }
 
     #[test]
