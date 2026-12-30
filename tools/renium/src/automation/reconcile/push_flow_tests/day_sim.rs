@@ -231,18 +231,21 @@ fn with_line_ends(source: &str, fresh: u64) -> String {
 
 /// The instance `path` names from its service down.
 fn instance_at<'a>(tree: &'a Tree, path: &[String]) -> Option<&'a String> {
-    let named = |node: &Node| {
-        let mut names = vec![node.name.clone()];
-        let mut above = node.parent.as_ref();
-        while let Some(parent) = above.and_then(|parent| tree.nodes.get(parent)) {
-            names.push(parent.name.clone());
-            above = parent.parent.as_ref();
-        }
-        names.reverse();
-        names
-    };
-    let (id, _) = tree.nodes.iter().find(|(_, node)| named(node) == path)?;
+    let mut nodes = tree.nodes.iter();
+    let (id, _) = nodes.find(|(_, node)| names_above(tree, node) == path)?;
     Some(id)
+}
+
+/// The names from the service down to `node`.
+fn names_above(tree: &Tree, node: &Node) -> Vec<String> {
+    let mut names = vec![node.name.clone()];
+    let mut above = node.parent.as_ref();
+    while let Some(parent) = above.and_then(|parent| tree.nodes.get(parent)) {
+        names.push(parent.name.clone());
+        above = parent.parent.as_ref();
+    }
+    names.reverse();
+    names
 }
 
 /// Studio as `context`'s project lays it out, over the files: the paths of
@@ -723,7 +726,12 @@ fn take_push(
         } else {
             own
         };
-        let target = known.or_else(there).unwrap_or(own);
+        // The plugin tells instances of one name apart by the session's id.
+        let named = session.filter(|id| {
+            let node = placed.nodes.get(*id);
+            node.is_some_and(|node| names_above(&placed, node) == path)
+        });
+        let target = known.or(named).or_else(there).unwrap_or(own);
         *value = (found_by_place.get(target).map(String::as_str))
             .unwrap_or(target)
             .to_string();
@@ -6093,8 +6101,8 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 6] = [
-        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067,
+    const FAILED: [u64; 7] = [
+        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
