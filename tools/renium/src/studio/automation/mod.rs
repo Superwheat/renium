@@ -4637,7 +4637,6 @@ fn start_play_with_retries(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    ensure_can_try(bridge, &edit_runtime_id, args)?;
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
@@ -4828,24 +4827,6 @@ fn ensure_same_session(running: &Value, args: &StartStopPlayArgs) -> Result<()> 
     Ok(())
 }
 
-/// A Studio without a window starts the server of a test in its own way.
-fn ensure_can_try(
-    bridge: &BridgeServer,
-    edit_runtime_id: &str,
-    args: &StartStopPlayArgs,
-) -> Result<()> {
-    let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
-    if let Some(trial) = &args.trial
-        && (studio.ok().and_then(crate::studio::headless::of)).is_some()
-    {
-        bail!(
-            "{} needs a Studio with a window: this one runs headless and starts its tests from the place as it is",
-            trial.asked
-        );
-    }
-    Ok(())
-}
-
 /// One start of `launch` in its Edit window, addressed by the launch's
 /// runtime id throughout.
 fn start_attempt(
@@ -4892,13 +4873,13 @@ fn start_attempt(
         .ok();
     if let Some(trial) = &args.trial {
         let studio = studio.context("The process of this Studio is not known yet")?;
-        crate::studio::native::serializer::try_scripts(studio, &trial.swaps)?;
+        trial.begin(studio)?;
     }
     let requested = Instant::now();
     let launched = launch_play_session(bridge, launch, plan, wait);
     let launched = hold.confirm().and(launched);
     let tried = match (studio, &args.trial) {
-        (Some(studio), Some(_)) => crate::studio::native::serializer::scripts_tried(studio),
+        (Some(studio), Some(_)) => Trial::end(studio),
         _ => Ok(()),
     };
     let note = || {
@@ -5631,7 +5612,6 @@ fn restart_play_result(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
-    ensure_can_try(bridge, &edit_runtime_id, &args)?;
     let state = PlayState::read(bridge, &edit_runtime_id, None)?;
     let running = state.is_running();
     let remembered = sessions::launched_as(&edit_runtime_id);
@@ -7660,6 +7640,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         && args.like.is_none()
         && args.crop.is_none()
         && args.annotate.is_none();
+    wanted.whole = windowless && any_size;
     let window = access.and_then(|()| capture_window(bridge, use_studio, gui_target, player));
     let source = match window {
         Ok(window) => gui_capture::Source::Window(Box::new(match size.filter(|_| any_size) {
@@ -7963,6 +7944,7 @@ impl View {
                 "level": args.level,
                 "clear": args.clear,
                 "aspect": args.aspect,
+                "whole": args.whole,
                 "around": args.around,
                 "visit": args.visit,
                 "spots": spots,

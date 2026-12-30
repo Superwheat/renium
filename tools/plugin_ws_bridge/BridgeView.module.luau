@@ -36,6 +36,8 @@ local SIDES = {
 	Vector3.new(0.6, 1, -0.6), Vector3.new(-0.6, 1, 0.6), Vector3.new(0.6, -1, -0.6), Vector3.new(-0.6, -1, 0.6),
 }
 local AROUND_LENS = 30
+-- The most degrees a camera shows.
+local WIDEST = 120
 local MOST_AROUND = 6
 local MOST_COPIED = 3000
 local SAMPLES = {
@@ -71,18 +73,19 @@ end
 -- a wider lens in a tight room, else the one that shows the most.
 -- `blocker(from, to)` names what is between two points. `inner` and `solid`
 -- are the middle and size of what has to be seen of it, all of it by default:
--- effects may reach into the ground.
-function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?, kept: number?)
+-- effects may reach into the ground. No lens is wider than `widest`.
+function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker, inner: Vector3?, solid: Vector3?, widest: number?)
 	local half = size / 2
 	local middle, core = inner or Vector3.zero, (solid or size) / 2
 	local heights = if size.Y < 0.25 * math.max(size.X, size.Z) then FLAT else STANDING
 	local best
-	for _, lens in if fov then { fov } else { 70, 100 } do
+	for _, wanted in if fov then { fov } else { 70, 100 } do
+		local lens = math.min(wanted, widest or WIDEST)
 		for _, height in heights do
 			for _, yaw in AROUND do
 				local level = math.cos(math.rad(height))
 				local out = Vector3.new(math.sin(math.rad(yaw)) * level, math.sin(math.rad(height)), -math.cos(math.rad(yaw)) * level)
-				local position = out * BridgeView.distance(half, out, lens, aspect, kept)
+				local position = out * BridgeView.distance(half, out, lens, aspect)
 				local seen, hidden = 0, nil
 				for _, sample in SAMPLES do
 					local by = blocker(middle + core * sample, position)
@@ -101,13 +104,27 @@ function BridgeView.choose(size: Vector3, fov: number?, aspect: number, blocker,
 	return best
 end
 
--- The shape of the picture, or of its middle that is cut out as `wanted`, and
--- the share of the height that has.
-local function shapeOf(camera, wanted: number?): (number, number)
+-- The shape of the picture, and the share it has of the height of the view:
+-- `aspect` is cut out of the middle, unless the view is drawn in it as a `whole`.
+local function shapeOf(camera, params): (number, number)
 	local viewport = camera.ViewportSize
-	local whole = viewport.X / math.max(viewport.Y, 1)
-	local shape = wanted or whole
-	return shape, math.min(1, whole / shape)
+	local drawn = viewport.X / math.max(viewport.Y, 1)
+	local shape = params.aspect or drawn
+	return shape, if params.whole then 1 else math.min(1, drawn / shape)
+end
+
+-- The degrees that a share of the height of a view of `fov` degrees shows.
+local function partOf(fov: number, share: number): number
+	return if share == 1 then fov else math.deg(2 * math.atan(math.tan(math.rad(fov) / 2) * share))
+end
+
+-- Gives the view the lens with which the picture, that has the share `kept` of
+-- its height, shows `fov` degrees or the most there are, and says how many. In
+-- 64ths of a degree the camera gives it back as it was set.
+local function shows(view, fov: number, kept: number): number
+	fov = math.min(fov, partOf(WIDEST, kept))
+	view.fov = if kept == 1 then fov else math.round(partOf(fov, 1 / kept) * 64) / 64
+	return fov
 end
 
 local function numbers(value, count: number): boolean
@@ -155,8 +172,8 @@ function BridgeView.create(context)
 	-- space of the box: from outside, or from inside a room that is `visited` or
 	-- that nobody sees from outside. `player` is a character to look past.
 	local function sideOf(params, camera, thing, player, box: CFrame, size: Vector3, inner: Vector3?, solid: Vector3?)
-		local aspect, kept = shapeOf(camera, params.aspect)
-		local chosen = BridgeView.choose(size, params.fov, aspect, blockerFor(box, thing, player), inner, solid, kept)
+		local aspect, kept = shapeOf(camera, params)
+		local chosen = BridgeView.choose(size, params.fov, aspect, blockerFor(box, thing, player), inner, solid, partOf(WIDEST, kept))
 		local covered = 2 * chosen.seen < #SAMPLES
 		if thing == nil or not (params.visit or covered) then
 			return chosen
@@ -466,15 +483,15 @@ function BridgeView.create(context)
 	-- Shows an animation beside every map, as rows of poses or for a recording
 	-- as it runs, with the camera in front of it.
 	local function showStrip(params, view, camera, target)
-		local aspect, kept = shapeOf(camera, params.aspect)
+		local aspect, kept = shapeOf(camera, params)
 		local from = if params.position then target:GetPivot():PointToObjectSpace(pointOf(params.position, "--from")) else STRIP_FROM
 		local strip = context.motion.strip(target, params.play, camera, SHELF, math.atan2(from.X, -from.Z), aspect, params.watch)
 		table.insert(view.undo, strip.remove)
 		view.restart = strip.restart
-		view.fov = params.fov or STRIP_LENS
+		local fov = shows(view, params.fov or STRIP_LENS, kept)
 		local height = math.asin(from.Unit.Y)
 		local out = Vector3.new(0, math.sin(height), -math.cos(height))
-		local start = CFrame.lookAt(strip.box * (out * BridgeView.distance(strip.size / 2, out, view.fov, aspect, kept)), strip.box.Position)
+		local start = CFrame.lookAt(strip.box * (out * BridgeView.distance(strip.size / 2, out, fov, aspect)), strip.box.Position)
 		return function()
 			view.look = strip.box.Position
 			return start
@@ -500,7 +517,7 @@ function BridgeView.create(context)
 		if compass then
 			put(view.undo, compass, "Enabled", false)
 		end
-		local shape = shapeOf(camera)
+		local shape = shapeOf(camera, params)
 		local tall = math.tan(math.rad(AROUND_LENS) / 2)
 		local shelf, names = Instance.new("Model"), {}
 		for index = params.around, last do
@@ -648,9 +665,8 @@ function BridgeView.create(context)
 			from, box = stand.Position, box or stand * CFrame.new(0, 0, -20)
 			table.insert(notes, note)
 		end
-		local offset, toward = nil, Vector3.zero
+		local offset, toward, fov = nil, Vector3.zero, params.fov or camera.FieldOfView
 		if from then
-			view.fov = params.fov or camera.FieldOfView
 			offset = box:PointToObjectSpace(from)
 			local hidden = hiddenFrom(shown, box, if shown then size else Vector3.zero, offset)
 			if hidden then
@@ -658,13 +674,15 @@ function BridgeView.create(context)
 			end
 		else
 			local chosen = sideOf(params, camera, shown, player, box, size, inner, solid)
-			view.fov, offset, toward = chosen.fov, chosen.position, chosen.at or toward
+			fov, offset, toward = chosen.fov, chosen.position, chosen.at or toward
 			if chosen.within then
 				table.insert(notes, if chosen.hidden then `from inside it, as {context.pathOf(chosen.hidden)} hides it from outside` else "from inside it")
 			elseif chosen.hidden then
 				table.insert(notes, `{context.pathOf(chosen.hidden)} hides part of it from every side; this is the clearest`)
 			end
 		end
+		local _, kept = shapeOf(camera, params)
+		fov = shows(view, fov, kept)
 		local away = math.round(offset.Magnitude)
 		local clear = params.clear or from == nil and away > HAZY
 		if clear then
@@ -705,7 +723,7 @@ function BridgeView.create(context)
 			lookAt = if target then context.pathOf(target) else nil,
 			from = { place.X, place.Y, place.Z },
 			at = if origin == Vector3.zero then { view.look.X, view.look.Y, view.look.Z } else nil,
-			fov = view.fov,
+			fov = fov,
 			clear = clear or nil,
 			held = (actual.Position - view.goal.Position).Magnitude < 1 and look:Dot(view.goal.LookVector) > 0.999,
 			note = if #notes > 0 then table.concat(notes, "; ") else nil,

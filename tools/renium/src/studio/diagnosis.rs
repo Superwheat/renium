@@ -1966,6 +1966,15 @@ mod tests {
                 "{case}"
             );
         }
+        TEST_SERVED_BY_OTHERS.set(&[17]);
+        let elsewhere = [17, 15].map(crate::project::workflows::works_elsewhere);
+        assert!(
+            elsewhere[0]
+                .as_ref()
+                .unwrap()
+                .contains("a copy of the place file")
+        );
+        assert_eq!(elsewhere[1], None);
         TEST_SERVED_BY_OTHERS.set(&[]);
         TEST_STUDIO_WINDOWS.set(Some(loose));
         let connected = edit(17);

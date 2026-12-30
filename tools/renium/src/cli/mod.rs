@@ -3949,6 +3949,10 @@ pub(super) struct CameraArgs {
     #[arg(skip)]
     #[serde(skip)]
     pub(super) aspect: Option<f64>,
+    /// Nothing is cut out: the engine draws the picture in that shape.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub(super) whole: bool,
     /// The number of the first thing to show from all sides.
     #[arg(skip)]
     #[serde(skip)]

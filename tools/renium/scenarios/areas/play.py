@@ -381,10 +381,6 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
 def a_trial_runs_in_one_test_alone(ctx: Context):
     """PLAY-136: --with runs other scripts, a new one and none in place of the project's in one test, whose
     files and Edit window keep theirs; --random gives two starts the same numbers; play -r runs the project's."""
-    if HEADLESS:
-        refused = ctx.rbx("play", "-s", "--random", "7", ok=False, timeout=60)
-        ctx.expect_in("needs a Studio with a window", refused.error, "headless")
-        return
     ctx.write(MAIN, 'print("own", math.random(1, 1e9))\n')
     ctx.rbx("ps", MAIN, "--yes", timeout=120)
     said = lambda text: ctx.rbx("co", "--server", "--grep", text, timeout=60)
@@ -1144,8 +1140,8 @@ def console_filters_fold_and_follow(ctx: Context):
         ctx.expect(newer and [e.get("message") for e in newer.get("entries")] == ["again"], f"since-seq: {newer and newer.json}")
         ctx.rbx("l", "--server", "--detach", "ticker", "local L = require(game.ReplicatedStorage.Log) task.wait(1.5) for i = 1, 3 do L.p('follow tick') task.wait(0.3) end", timeout=60)
         streamed = _stream(ctx, 5, "co", "--server", "-f", "--grep", "follow tick")
-        lines = [line for line in streamed.splitlines() if line.strip()]
-        ctx.expect(len(lines) == 3 and all(line.rstrip().endswith("tick") for line in lines), f"co -f: {streamed[:600]!r}")
+        ticks = re.findall(r"follow tick(?: \(x(\d+)\))?\r?$", streamed, re.MULTILINE)
+        ctx.expect(sum(int(times or 1) for times in ticks) == 3, f"co -f: {streamed[:600]!r}")
     finally:
         _stop(ctx)
         _clean(ctx)

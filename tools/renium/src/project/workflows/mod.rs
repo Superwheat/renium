@@ -2108,6 +2108,42 @@ fn is_served_on(pid: u32, ports: &LazyCell<Vec<u16>>) -> bool {
     of_others.any(|port| !DEFAULT_BRIDGE_PORTS.contains(port) || !is_new(pid))
 }
 
+/// Why commands here cannot have the open Studio `pid`: another daemon serves
+/// it, or one with a name started it, for which its plugin also waits once that
+/// has ended.
+pub(crate) fn works_elsewhere(pid: u32) -> Option<String> {
+    let session = headless::of(pid);
+    if session.as_ref().is_some_and(headless::Session::is_own) {
+        return None;
+    }
+    let ports = LazyCell::new(crate::daemon::bridge_ports_of_other_daemons as fn() -> _);
+    let named = session.and_then(|session| session.daemon());
+    let named = named.filter(|name| !name.is_empty());
+    if named.is_none() && !is_served_on(pid, &ports) {
+        return None;
+    }
+    let connected = crate::daemon::transport::ports_connected_from(pid);
+    let serves = |daemon: &DaemonDiscovery| {
+        let ports = &daemon.bridge_ports;
+        daemon.is_running() && ports.iter().any(|port| connected.contains(port))
+    };
+    let serving = || {
+        let daemons = read_daemon_discoveries().unwrap_or_default().into_iter();
+        let mut daemons = daemons.map(|(_, daemon)| daemon);
+        daemons.find(serves).map(|daemon| daemon.name)
+    };
+    let (whose, way) = match named.or_else(serving) {
+        Some(name) => (
+            format!("`{name}`"),
+            format!("Add `--daemon {name}` to your commands to work in that Studio, or open"),
+        ),
+        None => ("of another home folder".to_owned(), "Open".to_owned()),
+    };
+    Some(format!(
+        "Studio (pid {pid}) has the place open for the Renium daemon {whose}. {way} a copy of the place file"
+    ))
+}
+
 /// Whether a Studio runs that no other daemon serves.
 pub(crate) fn a_studio_may_connect() -> bool {
     let ports = LazyCell::new(crate::daemon::bridge_ports_of_other_daemons as fn() -> _);
