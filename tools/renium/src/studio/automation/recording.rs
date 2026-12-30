@@ -2849,7 +2849,6 @@ mod tests {
             err.starts_with("Audio encoding failed; kept video only"),
             "unexpected audio_error: {err}"
         );
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 

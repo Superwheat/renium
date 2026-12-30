@@ -2122,7 +2122,6 @@ mod tests {
         assert!(!container.exists());
         drop(journal);
         finish_request(None)?;
-        fs::remove_dir_all(&around)?;
         Ok(())
     }
 

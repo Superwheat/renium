@@ -2333,7 +2333,6 @@ mod tests {
             };
             let now = decode_settings_bytecode(&fs::read(root.join(store))?)?;
             assert_eq!(now, decode_settings_bytecode(wanted)?);
-            fs::remove_dir_all(root)?;
         }
         Ok(())
     }

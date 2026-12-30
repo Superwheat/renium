@@ -6224,7 +6224,6 @@ mod tests {
         assert_eq!(values(&store)?, both("Studio"));
         assert_eq!(fs::read_to_string(root.join("one.txt"))?, "file");
         assert_eq!(fs::read_to_string(root.join("two.txt"))?, "Studio");
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 

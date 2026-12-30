@@ -456,6 +456,5 @@ mod tests {
         let there = |name: &String| root.join(name).exists();
         assert!(kept.iter().all(there));
         assert!(!left.iter().any(there));
-        fs::remove_dir_all(root).unwrap();
     }
 }

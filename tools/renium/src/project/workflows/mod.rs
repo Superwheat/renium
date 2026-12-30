@@ -5525,7 +5525,6 @@ mod tests {
             let kept = fs::read_to_string(project.join(".gitattributes"))?;
             assert_eq!(kept, said);
         }
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

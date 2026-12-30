@@ -4336,7 +4336,6 @@ fn a_place_is_written_into_a_folder_that_is_not_there_yet() -> Result<()> {
     let dom = RbxWeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
     RbxPlaceFormat::Binary.write(&place, &dom, &[])?;
     assert!(place.is_file());
-    fs::remove_dir_all(root)?;
     Ok(())
 }
 

@@ -169,6 +169,5 @@ fn places_stand_side_by_side_and_the_missing_ones_are_named() -> Result<()> {
         none,
         "@Kind=attic: nothing has @Kind=attic\nLab: the game moved the player away"
     );
-    fs::remove_dir_all(&folder)?;
     Ok(())
 }

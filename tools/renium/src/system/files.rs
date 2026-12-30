@@ -61,7 +61,6 @@ fn a_replaced_program_is_found_in_its_place() {
     assert_eq!(still_there(named.clone()), place);
     fs::write(&named, "its own name").unwrap();
     assert_eq!(still_there(named.clone()), named);
-    fs::remove_dir_all(folder).unwrap();
 }
 
 pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);

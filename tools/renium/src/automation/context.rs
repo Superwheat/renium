@@ -1209,7 +1209,6 @@ mod tests {
             fingerprint(&file, &root).unwrap()
         });
         assert_eq!(first, saved, "a file that is being saved");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

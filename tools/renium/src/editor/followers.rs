@@ -295,7 +295,6 @@ mod tests {
                 assert_eq!(summary.contains_key(key), takes, "{key} {stores:?}");
             }
         }
-        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 

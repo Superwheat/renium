@@ -186,7 +186,6 @@ mod tests {
             assert_eq!(mapped_anew(&root, &state)?.len(), 1, "{place}");
             remember_mapped(&root, &state, &services)?;
         }
-        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

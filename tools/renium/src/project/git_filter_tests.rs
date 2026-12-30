@@ -339,7 +339,6 @@ fn a_clone_is_set_up_and_its_stores_become_files_again() {
     fs::write(&attributes, "*.renium filter=lfs -text\n").unwrap();
     keep_set_up(&root);
     assert!(!is_named_in_clone(&shared));
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -366,7 +365,6 @@ fn a_clone_of_a_project_from_0_7_8_is_set_up_and_its_stores_stay_binary() {
     git(&["add", "-A"]);
     assert_eq!(git(&["ls-files", "-s", "instances"]), held);
     assert_eq!(fs::read(&file).unwrap(), bytes);
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -430,7 +428,6 @@ fn links_two_branches_added_merge_in_the_clone() {
     let (merged, text) = merge(json!([link("a", "A"), link("c", "B")]));
     assert!(merged.is_err());
     assert!(text.contains("<<<<<<< ours"), "{text}");
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -471,7 +468,6 @@ fn a_merge_of_texts_gives_text_and_one_of_files_a_file() {
         let names = merged.instances[1].properties.keys().collect::<Vec<_>>();
         assert_eq!(names, ["CanTouch", "Locked", "Transparency"]);
     }
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

@@ -1241,6 +1241,5 @@ mod tests {
         fs::write(alone.join(PROGRAM), "").unwrap();
         let found = packaged_program(&own, Some(&installed)).unwrap();
         assert_eq!(found, alone.join(PROGRAM));
-        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1232,7 +1232,6 @@ pub(super) mod transaction_recovery_tests {
             "{sent:?}"
         );
         assert!(!sent.contains("Other"), "{sent:?}");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1384,7 +1383,6 @@ pub(super) mod transaction_recovery_tests {
                     vec![(first, true), (Some(2.0), false)]
                 ]
             );
-            fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -12212,7 +12210,6 @@ pub(crate) mod sync_tests {
                 && sources.contains(&format!("ReplicatedStorage.Shared.Lib.{name}")),
             "{sources:?}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12274,7 +12271,6 @@ pub(crate) mod sync_tests {
                 Some(sent),
                 "{file}: {told:?}"
             );
-            fs::remove_dir_all(root).unwrap();
         }
     }
 

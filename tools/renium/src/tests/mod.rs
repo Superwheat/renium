@@ -804,7 +804,6 @@ fn unlink_package_preserves_script_source_when_last_child_is_removed() {
             if !retain_child {
                 assert!(!before_path.exists());
             }
-            fs::remove_dir_all(root).unwrap();
         }
     }
 }

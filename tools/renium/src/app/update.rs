@@ -3028,7 +3028,6 @@ mod result_tests {
             let found = tool_manager_of(&path).map(|(_, file)| file);
             assert_eq!(found, file, "{}", path.display());
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

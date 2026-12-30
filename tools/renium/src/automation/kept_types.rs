@@ -386,7 +386,6 @@ mod tests {
         let kept = results(&root);
         assert_eq!(kept["a"].told, Some(said));
         assert_eq!(kept["b"].told, None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -405,6 +404,5 @@ mod tests {
             [has("0"), has("1"), has("799"), has("new")],
             [true, false, true, true]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }
