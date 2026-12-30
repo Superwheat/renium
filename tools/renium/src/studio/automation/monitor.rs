@@ -184,6 +184,10 @@ struct Parameters {
     /// so it does where a graphics card draws.
     #[serde(skip_serializing_if = "Option::is_none")]
     draw: Option<bool>,
+    /// Whether the view may be drawn without a graphics card. Before, `start`
+    /// only says that there is none, so that the view is made lighter first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ready: bool,
     /// Whether `start` only times scripts and makes no recording.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     scripts_only: bool,
@@ -828,6 +832,11 @@ pub(crate) fn result(
         Some(view) => (!view.has_graphics_card()?).then_some(NO_CARD),
         None => session.map(|_| "Edit draws nothing while a Play runs in it"),
     };
+    // Each frame that the processor draws takes seconds while it is recorded.
+    let only_draws = parameters.draw == Some(true) && undrawn.is_some();
+    if only_draws && starts && !parameters.ready {
+        return Ok(json!({"undrawn": true}));
+    }
     let drawing = match (&view, parameters.action.as_str()) {
         (Some(view), "start") if parameters.draw.unwrap_or(undrawn.is_none()) => {
             Some(view.draw(parameters.seconds.unwrap_or(DEFAULT_SECONDS))?)
@@ -845,8 +854,6 @@ pub(crate) fn result(
         }
         call(request)
     };
-    // Each frame that the processor draws takes seconds while it is recorded.
-    let only_draws = parameters.draw == Some(true) && undrawn.is_some();
     let result = match parameters.action.as_str() {
         "start" | "stop" if only_draws => Ok(json!({})),
         "assets" if !parameters.server => with_texture_memory(pid, ask),

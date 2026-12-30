@@ -392,8 +392,9 @@ for _, breaks in { false, true } do
 			elseif name == "SceneTriangleCount" then shown() * 10 + if cleared and not dust.Enabled then 0 else 100
 			else 0
 	end })
-	local shared = {}
-	luau.load("local TIMED = true " .. fs.readFile("tools/renium/src/studio/automation/monitor/scene.luau"), {
+	local shared, later = {}, nil
+	local code = fs.readFile("tools/renium/src/studio/automation/monitor/scene.luau")
+	local options = {
 		environment = {
 			game = {
 				GetService = function(_, name) return place[name] end, GetChildren = function() return { place.Workspace } end, GetFullName = function() return "Game" end,
@@ -401,13 +402,14 @@ for _, breaks in { false, true } do
 			}, workspace = place.Workspace, shared = shared,
 			typeof = function() return "Instance" end,
 			os = { clock = function() return now end, date = function() end }, Enum = { CameraType = { Scriptable = "Scriptable" }, HumanoidDisplayDistanceType = {} },
-			task = { defer = function(handler) table.insert(deferred, handler) end }, Instance = { new = function(class)
+			task = { defer = function(handler) table.insert(deferred, handler) end, delay = function(_, handler) later = handler end }, Instance = { new = function(class)
 				stills += if class == "Humanoid" then 1 else 0
 				return { Destroy = function() stills -= 1 end }
 			end },
 			NumberSequence = { new = function(value) return value end },
 		},
-	})()
+	}
+	luau.load("local TIMED, DARK = true, false " .. code, options)()
 	local function ask(...) return shared.reniumScene.OnInvoke(...) end
 	local listed = ask("list", {})
 	local numbers = {}
@@ -448,6 +450,19 @@ for _, breaks in { false, true } do
 	assert(close(alone.less[2], { 0, 0, 0, 0, 0 }) and close(alone.whole, { 2.6, 2, 21, 310, 0 }))
 	assert(shown() == 22 and not told.added and stills == 0)
 	assert(not missing and string.find(why, "Workspace.Tree is not on this client: Workspace has no Tree", 1, true), why)
+	turns, awake = false, math.huge
+	luau.load("local TIMED, DARK = false, true " .. code, options)()
+	local function isLit() return lamp.Enabled and place.Lighting.GlobalShadows end
+	assert(not lamp.Enabled and not place.Lighting.GlobalShadows, "the lamps are out before anything is drawn")
+	numbers = {}
+	for _, kind in ask("list", {}).kinds do numbers[kind.name] = kind.number end
+	assert(numbers.lights and numbers["shadows of the sun"] and numbers["shadows of lights"] and not isLit(), "what is out is listed")
+	assert(ask("without", { { numbers["transparent parts"] } }, true).less[1][3] == 1 and not isLit())
+	assert(ask("without", { { numbers.lights } }, false).less[1][5] == 6 and isLit(), "the lamps are lit where their shadows count")
+	ask("without", { { numbers.particles } }, true)
+	assert(not isLit())
+	later()
+	assert(isLit(), "the lamps come back when nobody asks on")
 end
 print("Scene: each thing is hidden by itself, and shown again whatever happens")
 

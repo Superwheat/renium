@@ -551,8 +551,9 @@ struct Client<'a> {
     running: Amounts,
     /// How long one thing took to measure.
     turn_seconds: f64,
-    whole: [f64; 5],
-    wholes: f64,
+    whole: Amounts,
+    /// How many looks each amount of the whole comes from.
+    wholes: Amounts,
     moved: f64,
     held: Value,
     scripts: Scripts,
@@ -592,9 +593,15 @@ impl Stage for Client<'_> {
         let count = sets.len() as f64;
         self.turn_seconds = told.seconds / count;
         self.moved = self.moved.max(told.moved);
-        self.wholes += count;
-        for (whole, now) in self.whole.iter_mut().zip(told.whole) {
-            *whole += (now - *whole) * count / self.wholes;
+        // Shadows are off in a short look at what the processor draws.
+        let known = if short && self.scripts.undrawn {
+            SHADOWS
+        } else {
+            told.whole.len()
+        };
+        for (what, now) in told.whole.into_iter().enumerate().take(known) {
+            self.wholes[what] += count;
+            self.whole[what] += (now - self.whole[what]) * count / self.wholes[what];
         }
         Ok(told.less)
     }
@@ -655,8 +662,16 @@ impl Scripts {
             return Ok(());
         }
         self.end(args)?;
-        let answer = ask(&args.bridge, &recorded(args, false, "start"))?;
-        self.undrawn = !answer["undrawn"].is_null();
+        let start = Parameters {
+            ready: self.undrawn,
+            ..recorded(args, false, "start")
+        };
+        let answer = ask(&args.bridge, &start)?;
+        if !self.undrawn && !answer["undrawn"].is_null() {
+            // Nothing is drawn yet: the next request begins that.
+            self.undrawn = true;
+            return Ok(());
+        }
         // Frames that the processor draws take several times as long while the
         // server is recorded, and no script is told there.
         if !self.undrawn {
@@ -889,7 +904,7 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
             FIRST_TURN_SECONDS
         },
         whole: [0.0; 5],
-        wholes: 0.0,
+        wholes: [0.0; 5],
         moved: 0.0,
         held: Value::Null,
         scripts: Scripts::default(),
@@ -897,6 +912,9 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
         kept: Instant::now(),
     };
     let measured = client.survey(&mut survey, every.then_some(seconds), seconds, top);
+    if measured.is_err() && client.scripts.undrawn {
+        let _ = client.ask("light", "nil", 0.0);
+    }
     let ended = client.scripts.end(args);
     let _ = run_with(args, false, json!({"collect": RUNNER, "stop": true}));
     if let Err(error) = &measured
@@ -983,7 +1001,8 @@ impl Client<'_> {
     ) -> Result<()> {
         self.scripts.keep_on(self.args, 0.0)?;
         survey.timed = !self.scripts.undrawn;
-        let code = format!("local TIMED = {} {SCENE}", survey.timed);
+        let dark = !survey.timed && !self.changing && every.is_none();
+        let code = format!("local TIMED, DARK = {}, {dark} {SCENE}", survey.timed);
         run_with(
             self.args,
             false,

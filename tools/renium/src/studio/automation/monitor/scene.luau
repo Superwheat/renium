@@ -111,6 +111,11 @@ local function settle(count)
 	frames(math.min(SETTLE + count // SETTLED_A_FRAME, FADES))
 end
 
+-- Without a graphics card a frame with lamps and shadows takes several times as
+-- long. So they are off where only draw calls and triangles are asked for, also
+-- between two answers of a look that begins DARK.
+local dimmed = {}
+
 -- What hides an instance and all in it. A gui is hidden as a whole.
 local function add(things, instance)
 	if instance:IsA("GuiObject") then
@@ -126,7 +131,7 @@ local function add(things, instance)
 			things[#things + 1] = { instance, "LocalTransparencyModifier", 1 }
 		end
 	elseif KINDS[instance.ClassName] or instance:IsA("PostEffect") then
-		if instance.Enabled then
+		if instance.Enabled or dimmed[instance] then
 			local size = FADED[instance.ClassName]
 			things[#things + 1] = if size then { instance, size, NumberSequence.new(0) } else { instance, "Enabled", false }
 		end
@@ -143,24 +148,21 @@ local function thingsIn(instance)
 	return things
 end
 
--- Without a graphics card a frame with lamps and shadows takes several times as
--- long. So they are off where only draw calls and triangles are asked for.
-local dimmed = {}
 local function dim()
-	local things = { { Lighting, "GlobalShadows" } }
+	local properties = { [Lighting] = "GlobalShadows" }
 	for _, light in workspace:QueryDescendants("Light") do
-		things[#things + 1] = { light, "Enabled" }
+		properties[light] = "Enabled"
 	end
-	for _, thing in things do
-		if thing[1][thing[2]] then
-			thing[1][thing[2]] = false
-			dimmed[#dimmed + 1] = thing
+	for instance, property in properties do
+		if instance[property] then
+			instance[property] = false
+			dimmed[instance] = property
 		end
 	end
 end
 local function undim()
-	for _, thing in dimmed do
-		thing[1][thing[2]] = true
+	for instance, property in dimmed do
+		instance[property] = true
 	end
 	table.clear(dimmed)
 end
@@ -200,7 +202,9 @@ local function countFaded(things, waits)
 		before = now
 	end
 	bring(faded)
-	undim()
+	if not DARK then
+		undim()
+	end
 	local from = os.clock()
 	while waits and os.clock() - from < math.min(fill, LONGEST_FILL) do
 		frame()
@@ -295,9 +299,8 @@ local function find(path)
 end
 
 local scene = {}
--- The draw calls of all shadows, and the last look at everything without them,
--- which serves so many looks.
-local shaded, unshaded, served, SERVES = 0, nil, 0, 16
+-- The last look at everything without shadows, which serves so many looks.
+local unshaded, served, SERVES = nil, 0, 16
 
 -- What can be measured: the things of the paths, or all there is, with what the
 -- frames take as the game runs by itself.
@@ -336,7 +339,7 @@ function scene.list(paths)
 				end
 			end
 		end
-		if Lighting.GlobalShadows then
+		if Lighting.GlobalShadows or dimmed[Lighting] then
 			sort(byKind, "shadows of the sun", Lighting, { Lighting, "GlobalShadows", false })
 		end
 		for _, lights in { byKind.lights } do
@@ -359,7 +362,6 @@ function scene.list(paths)
 	countFaded(all, #paths > 0)
 	settle(0)
 	local now = look(FRAMES)
-	shaded = now[5]
 	local list = told(things)
 	-- What holds all there is is always opened.
 	for index, node in if #paths == 0 then things else {} do
@@ -370,6 +372,11 @@ end
 
 function scene.open(number)
 	return { things = told(childrenOf(nodes[number])) }
+end
+
+function scene.light()
+	undim()
+	return {}
 end
 
 -- What a frame takes less without each of these. Some follow each other at once
@@ -383,6 +390,8 @@ function scene.without(sets, short)
 	if dark then
 		dim()
 		served += #sets
+	else
+		undim()
 	end
 	if dark and unshaded and served <= SERVES then
 		from = unshaded
@@ -414,7 +423,7 @@ function scene.without(sets, short)
 			for what, value in less[at] do
 				local whole = from[what] + (to[what] - from[what]) * passed
 				less[at][what] = whole - value
-				sums[what] += if dark and what == 5 then shaded / #sets else whole / #sets
+				sums[what] += whole / #sets
 			end
 			for _, number in sets[at] do
 				for _, thing in nodes[number].things do
@@ -710,8 +719,20 @@ function scene.alone(sets)
 	return { less = more, whole = sums, moved = moved }
 end
 
+-- The lamps come back by themselves when nobody asks on.
+local LEFT, answers = 30, 0
+local function waitDark()
+	local last = answers
+	task.delay(LEFT, function()
+		if answers == last then
+			undim()
+		end
+	end)
+end
+
 -- The view stands still while an answer is on its way, whatever the game does.
 local function answer(action, ...)
+	answers += 1
 	local cameraType, started = camera.CameraType, os.clock()
 	camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, view
 	RunService:BindToRenderStep("ReniumScene", -math.huge, function()
@@ -732,7 +753,11 @@ local function answer(action, ...)
 	last:Disconnect()
 	RunService:UnbindFromRenderStep("ReniumScene")
 	show()
-	undim()
+	if DARK then
+		waitDark()
+	else
+		undim()
+	end
 	for model in table.clone(stills) do
 		letGo(model)
 	end
@@ -745,3 +770,7 @@ end
 local asked = Instance.new("BindableFunction")
 asked.OnInvoke = answer
 shared.reniumScene = asked
+if DARK then
+	dim()
+	waitDark()
+end
