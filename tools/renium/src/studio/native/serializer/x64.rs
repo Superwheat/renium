@@ -19,3 +19,4 @@ pub(super) mod saves;
 pub(super) mod settings_wait;
 pub(super) mod signals;
 pub(super) mod terrain;
+pub(super) mod test_copy;

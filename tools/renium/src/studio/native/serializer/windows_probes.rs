@@ -105,6 +105,7 @@ fn check_locators(
         | NativeOperation::BackgroundLaunch
         | NativeOperation::TestPanels
         | NativeOperation::SettingsWait
+        | NativeOperation::TestCopy
         | NativeOperation::ShaderCache
             if crate::studio::headless::of(memory.pid).is_some() =>
         {
@@ -122,6 +123,9 @@ fn check_locators(
         }
         NativeOperation::SettingsWait => {
             return panels::probe(memory, studio, panels::settings_wait(&studio.path)?);
+        }
+        NativeOperation::TestCopy => {
+            return panels::probe(memory, studio, panels::test_copy(&studio.path)?);
         }
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),

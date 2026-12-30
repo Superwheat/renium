@@ -1,7 +1,8 @@
 //! Tells Renium's part in Studio which calls of this Studio it changes: where
 //! it loads its own panels, so that a test Renium starts leaves out those that
-//! only a person looks at, and where it waits for a mesh or for the settings of
-//! the account, so that no test stands still at its end or its start.
+//! only a person looks at, where it waits for a mesh or for the settings of the
+//! account, so that no test stands still at its end or its start, and where it
+//! writes the copy of the place for an ordinary Play, which can try scripts.
 use super::*;
 use crate::project::workflows::windows_launch;
 use iced_x86::{Decoder, DecoderOptions};
@@ -19,6 +20,7 @@ pub(super) struct Layout {
 static PANELS: PerBuild<Layout> = PerBuild::new();
 static MESH_WAIT: PerBuild<Layout> = PerBuild::new();
 static SETTINGS_WAIT: PerBuild<Layout> = PerBuild::new();
+static TEST_COPY: PerBuild<Layout> = PerBuild::new();
 
 pub(super) fn layout(path: &Path) -> Result<Layout> {
     PANELS.get(path, |image| {
@@ -51,12 +53,27 @@ pub(super) fn settings_wait(path: &Path) -> Result<Layout> {
     })
 }
 
+pub(super) fn test_copy(path: &Path) -> Result<Layout> {
+    TEST_COPY.get(path, |image| {
+        Ok(Layout {
+            calls: [x64::test_copy::test_copy(image)?].into(),
+            tasks: None,
+            image_stamp: image.image_stamp,
+        })
+    })
+}
+
 /// Leaves the places where a Studio looks for them as it starts, and has this
 /// one look now in case it started before.
 pub(crate) fn find_panels(pid: u32) -> Result<()> {
     let modules = modules(pid)?;
     let studio = &studio_module(&modules)?.path;
-    let found = [layout(studio), mesh_wait(studio), settings_wait(studio)];
+    let found = [
+        layout(studio),
+        mesh_wait(studio),
+        settings_wait(studio),
+        test_copy(studio),
+    ];
     let known = found.iter().flatten().collect::<Vec<_>>();
     if let Some([stamp, size, checksum]) = known.first().map(|layout| layout.image_stamp) {
         let path = crate::app::update::user_data_dir()?
