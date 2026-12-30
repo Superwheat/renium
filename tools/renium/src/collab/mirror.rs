@@ -225,6 +225,8 @@ pub(crate) struct Mirror {
     versions: Versions,
     watched_files: BTreeSet<PathBuf>,
     watched_directories: BTreeSet<PathBuf>,
+    /// Why the project file could not be read when the mirror was opened.
+    unread: Option<anyhow::Error>,
     watcher: FileWatcher,
     ledger: HashMap<String, Synced>,
     dirty: Arc<Mutex<BTreeMap<String, BTreeSet<ClientID>>>>,
@@ -344,8 +346,11 @@ impl Mirror {
     ) -> Result<Mirror> {
         let versions = Versions::open(root)?;
         // The room may have the repaired project file.
-        let (watched_files, watched_directories) =
-            watch_inputs(root).unwrap_or_else(|_| (root_files(root), BTreeSet::new()));
+        let (inputs, unread) = match watch_inputs(root) {
+            Ok(inputs) => (inputs, None),
+            Err(error) => ((root_files(root), BTreeSet::new()), Some(error)),
+        };
+        let (watched_files, watched_directories) = inputs;
         let mut watcher = FileWatcher::new(4096)?;
         watcher.set_inputs(&watched_files, &watched_directories)?;
         let dirty = Arc::new(Mutex::new(BTreeMap::<String, BTreeSet<ClientID>>::new()));
@@ -412,6 +417,7 @@ impl Mirror {
             versions,
             watched_files,
             watched_directories,
+            unread,
             watcher,
             ledger: HashMap::new(),
             dirty,
@@ -466,7 +472,9 @@ impl Mirror {
 
     /// Fills an empty room with the files of this folder.
     pub(crate) fn seed_from_disk(&mut self, invite: &str) -> Result<usize> {
-        self.refresh_inputs()?;
+        if let Some(error) = self.unread.take() {
+            return Err(error);
+        }
         let snapshot = self.disk_snapshot()?;
         let known = self.versions.shared().clone();
         let shared = Shared {
@@ -496,7 +504,7 @@ impl Mirror {
                 document::set_meta(&mut txn, &meta, "version", "1");
                 document::set_meta(&mut txn, &meta, document::ROOM, &shared.room);
             }
-            let mut size = 0;
+            let (mut size, mut taken) = (0, Vec::new());
             while let Some((key, bytes)) =
                 files.next_if(|(_, bytes)| size == 0 || size + bytes.len() <= SHARED_AT_ONCE)
             {
@@ -512,8 +520,14 @@ impl Mirror {
                     let client = doc.client_id();
                     document::publish_line(&mut txn, &self.lines, client, key, &line);
                 }
-                self.versions.note(key, line, Some(&content))?;
-                self.agree(key, Some(&content), None);
+                taken.push((key, line, content));
+            }
+            let notes = (taken.iter())
+                .map(|(key, line, content)| (key.as_str(), line.clone(), Some(content)))
+                .collect();
+            self.versions.note_all(notes)?;
+            for (key, _, content) in &taken {
+                self.agree(key, Some(content), None);
             }
             if files.peek().is_none() {
                 document::set_meta(&mut txn, &meta, document::COMPLETE, "1");
