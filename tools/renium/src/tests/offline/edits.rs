@@ -98,35 +98,6 @@ fn add_instance_creates_scripts_adopts_files_and_refuses_conflicts() {
         fs::read_to_string(&adopted_file).unwrap(),
         "return 'adopted'\n"
     );
-    // The first of two new files brings the other into the store as well.
-    for (name, text) in [
-        ("Early.luau", "return 1\n"),
-        ("Late.server.luau", "print(1)\n"),
-    ] {
-        fs::write(fx.service_dir("Workspace").join(name), text).unwrap();
-    }
-    let count = |name: &str| {
-        let rows = fx.read_store("Workspace").instances;
-        rows.iter().filter(|row| row.name == name).count()
-    };
-    fx.text(&["ba", "-f", &store, "-n", "Early", "-c", "ModuleScript"])
-        .ok();
-    assert_eq!(count("Late"), 1);
-    let late = ["ba", "-f", &store, "-n", "Late", "-c", "Script"];
-    for source in [&[][..], &["-p", "Source=\"print(1)\\n\""]] {
-        let late = fx.text(&[&late, source].concat()).ok();
-        assert_eq!(
-            late["adoptedSource"],
-            json!("<root>/src/Workspace/Late.server.luau")
-        );
-        assert_eq!(count("Late"), 1);
-    }
-    let batch = r#"[{"op":"add","parent":"Workspace","class":"Script","name":"Late"}]"#;
-    batch_outcome(&fx, batch, false).unwrap();
-    assert_eq!(count("Late"), 1);
-    fx.text(&[&late[..], &["-p", "Source=\"print(2)\""]].concat())
-        .ok();
-    assert_eq!(count("Late"), 2);
     let conflict_file = fx.service_dir("Workspace").join("Conflict.luau");
     fs::write(&conflict_file, "return 'old'\n").unwrap();
     let before = fs::read(fx.store("Workspace")).unwrap();
@@ -4690,3 +4661,38 @@ function children(path)
     return table.concat(out, ',')
 end
 "#;
+
+#[test]
+fn adding_a_script_that_an_earlier_add_took_in_makes_no_second_one() {
+    let fx = Fixture::new("add-script-twice");
+    let store = fx.store_arg("Workspace");
+    // The first of two new files brings the other into the store as well.
+    for (name, text) in [
+        ("Early.luau", "return 1\n"),
+        ("Late.server.luau", "print(1)\n"),
+    ] {
+        fs::write(fx.service_dir("Workspace").join(name), text).unwrap();
+    }
+    let count = |name: &str| {
+        let rows = fx.read_store("Workspace").instances;
+        rows.iter().filter(|row| row.name == name).count()
+    };
+    fx.text(&["ba", "-f", &store, "-n", "Early", "-c", "ModuleScript"])
+        .ok();
+    assert_eq!(count("Late"), 1);
+    let late = ["ba", "-f", &store, "-n", "Late", "-c", "Script"];
+    for source in [&[][..], &["-p", "Source=\"print(1)\\n\""]] {
+        let late = fx.text(&[&late, source].concat()).ok();
+        assert_eq!(
+            late["adoptedSource"],
+            json!("<root>/src/Workspace/Late.server.luau")
+        );
+        assert_eq!(count("Late"), 1);
+    }
+    let batch = r#"[{"op":"add","parent":"Workspace","class":"Script","name":"Late"}]"#;
+    batch_outcome(&fx, batch, false).unwrap();
+    assert_eq!(count("Late"), 1);
+    fx.text(&[&late[..], &["-p", "Source=\"print(2)\""]].concat())
+        .ok();
+    assert_eq!(count("Late"), 2);
+}

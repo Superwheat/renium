@@ -489,17 +489,6 @@ fn set_property_writes_every_value_form() {
             .properties
             .contains_key("Transparency")
     );
-    set(&["Position", "-j", "[1,2,3]"]);
-    set(&["Orientation", "-j", "[0,90,0]"]);
-    set(&["Position", "--null"]);
-    assert_eq!(
-        get("Position"),
-        json!({"_type": "Vector3", "x": 0.0, "y": 0.0, "z": 0.0})
-    );
-    assert_eq!(
-        get("Orientation"),
-        json!({"_type": "Vector3", "x": 0.0, "y": 90.0, "z": 0.0})
-    );
     assert_eq!(
         set(&["Size", "-j", r#"{"_type":"Vector3","x":1,"y":2,"z":3}"#]),
         set_result("Size")
@@ -2100,4 +2089,26 @@ fn inspect_with_a_depth_keeps_the_requested_fields() {
         .find(|node| node["n"] == "Door")
         .unwrap();
     assert_eq!(door["props"], door_props(), "{below}");
+}
+
+#[test]
+fn set_property_takes_a_place_back_to_its_default() {
+    let fx = Fixture::new("set-place-null");
+    let store = fx.store_arg("Workspace");
+    let set = |args: &[&str]| {
+        fx.text(&[&["bs", "-f", &store, "Lobby.Door", "-p"], args].concat())
+            .ok()
+    };
+    let get = |property: &str| fx.both(&["bg", "-f", &store, "Door", property]);
+    set(&["Position", "-j", "[1,2,3]"]);
+    set(&["Orientation", "-j", "[0,90,0]"]);
+    set(&["Position", "--null"]);
+    assert_eq!(
+        get("Position"),
+        json!({"_type": "Vector3", "x": 0.0, "y": 0.0, "z": 0.0})
+    );
+    assert_eq!(
+        get("Orientation"),
+        json!({"_type": "Vector3", "x": 0.0, "y": 90.0, "z": 0.0})
+    );
 }
