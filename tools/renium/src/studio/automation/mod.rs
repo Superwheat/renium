@@ -52,7 +52,7 @@ pub(crate) mod network;
 mod own_lines;
 mod own_tools;
 pub(crate) mod play_edits;
-mod play_names;
+pub(crate) mod play_names;
 pub(crate) mod play_news;
 pub(crate) mod plugins;
 pub(crate) mod property_access;
@@ -110,7 +110,7 @@ fn console_entry_level(entry: &Value) -> &str {
         .unwrap_or("output")
 }
 
-fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
+pub(crate) fn take_inline_luau(args: &mut ExecuteLuauArgs) -> Result<()> {
     if args.code.is_none() {
         args.code = args.inline_code.take();
     }
@@ -933,7 +933,7 @@ fn literal_sleep_seconds(code: &str) -> f64 {
 /// The text of a Luau file to run. A file saved with a UTF-8 byte order mark
 /// loses it, as code read from stdin does; Luau takes the mark for a syntax
 /// error.
-fn read_luau_file(path: &Path) -> Result<String> {
+pub(crate) fn read_luau_file(path: &Path) -> Result<String> {
     let code =
         fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     Ok(code.trim_start_matches('\u{feff}').to_string())
@@ -1382,6 +1382,18 @@ pub(crate) struct PlayFixture {
 }
 
 impl PlayFixture {
+    /// Its Luau, each with its name.
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let chunks = [
+            ("setup", &self.setup),
+            ("ready", &self.ready),
+            ("verify", &self.verify),
+            ("teardown", &self.teardown),
+        ];
+        let chunks = chunks.into_iter();
+        chunks.filter_map(|(name, text)| Some((name, text.as_deref()?)))
+    }
+
     fn load(args: &StartStopPlayArgs) -> Result<Option<Self>> {
         let opt = &args.fixture;
         let fixture = if let Some(file) = &opt.fixture {

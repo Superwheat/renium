@@ -17,6 +17,7 @@ pub(crate) mod guides;
 pub(crate) mod jobs;
 pub(crate) mod performance;
 pub(crate) mod queue;
+pub(crate) mod rehearse;
 pub(crate) mod respell;
 pub(crate) mod rojo;
 pub(crate) mod syntax;
@@ -720,7 +721,7 @@ pub(super) enum Commands {
     #[command(
         name = "ck",
         alias = "check",
-        about = "Check Luau syntax offline without executing code, and name the requires that lead to no module and the names defined nowhere"
+        about = "Check Luau syntax and types offline without executing code, name the requires that lead to no module and the names defined nowhere, and rehearse a command (-- COMMAND)"
     )]
     CheckLuau(syntax::CheckArgs),
     #[command(

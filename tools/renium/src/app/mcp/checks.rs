@@ -36,7 +36,7 @@ pub(super) struct Line {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Check {
+pub(crate) struct Check {
     pub(super) name: String,
     pub(super) proves: String,
     pub(super) values: Values,
@@ -179,7 +179,7 @@ fn kept_name(name: &str) -> Result<String, String> {
 }
 
 /// `do`'s words: names, each followed by the values it takes.
-pub(super) fn read_names(words: &[String]) -> Result<Vec<(String, Values)>, String> {
+pub(crate) fn read_names(words: &[String]) -> Result<Vec<(String, Values)>, String> {
     let mut asked: Vec<(String, Values)> = Vec::new();
     for given in words {
         let mut words = vec![given.clone()];
@@ -222,7 +222,7 @@ impl Line {
     }
 }
 
-pub(super) fn shown(args: &[String]) -> String {
+pub(crate) fn shown(args: &[String]) -> String {
     let args = crate::app::report::without_secrets(args.iter().cloned());
     let words = args.iter().map(|word| quoted(word));
     cut(&words.collect::<Vec<_>>().join(" "), 90)
@@ -482,7 +482,7 @@ pub(crate) fn listing(root: &Path) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn find(root: Option<&Path>, name: &str) -> Result<Check, String> {
+pub(crate) fn find(root: Option<&Path>, name: &str) -> Result<Check, String> {
     let kept = root.map(all).unwrap_or_default();
     if let Some(check) = kept.iter().find(|check| check.name == name) {
         return Ok(check.clone());

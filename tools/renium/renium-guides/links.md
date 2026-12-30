@@ -48,7 +48,7 @@ rbx turn                                             # who has Studio, for how l
 ```
 
 - Take a name of your own: Renium cannot tell the agents of one chat apart. In an MCP call `turn doors` stands first, and the lines below it are the turn's.
-- Agents get Studio in the order in which they asked. Ask for the minutes the work needs, prepare the files before, and give Studio back as soon as you are done. Beside an answer you hear when others wait and when your time is over.
+- Agents get Studio in the order in which they asked. Ask for the minutes the work needs, prepare the files before, rehearse a script with `rbx ck -- bash locks.sh`, and give Studio back as soon as you are done. Beside an answer you hear when others wait and when your time is over.
 - In another agent's turn, a command that needs Studio waits 20 s (`-w 600`: longer) or says at once whose turn it is and for how long. Editing, searching, checking and building files goes on. Run `rbx turn doors 10 WHY` in the background: it ends when it is your turn.
 - Nobody is cut off. A turn begins when the running command and the Play of the one before have ended. It goes on past its time while something runs in it, and as long as nobody else wants Studio; after that, 60 s without a command end it. A turn nobody uses for 2 minutes goes to the next one, and its place in line stays for 5 minutes.
 - For a single `play -s`, `test` or edit of an instance, `-w 300` takes a place in the same line.

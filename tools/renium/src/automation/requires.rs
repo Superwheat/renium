@@ -20,6 +20,7 @@ use super::tools::{
 };
 use crate::app::mcp::checks::{self, Chunk};
 use crate::cli::ScriptGrepArgs;
+use crate::editor::types::EditorSourcePathSpec;
 use crate::project::config;
 use crate::project::package_links::refuse_read_only_copy;
 use crate::project::sourcemap::SourcemapNode;
@@ -387,7 +388,7 @@ fn steps_to(names: &[String], waits: bool) -> String {
     names.iter().map(step).collect()
 }
 
-fn from_service(names: &[String], waits: bool) -> String {
+pub(super) fn from_service(names: &[String], waits: bool) -> String {
     let service = json!(names[0]);
     format!("game:GetService({service}){}", steps_to(&names[1..], waits))
 }
@@ -1474,12 +1475,19 @@ pub(crate) fn astray(
     loaded: &config::LoadedProject,
     scripts: &[Written],
 ) -> Vec<(&'static str, Vec<String>)> {
+    astray_in(loaded, scripts, None)
+}
+
+/// `astray` of scripts laid over the project: `laid` has its instances before
+/// and with them. A require that led nowhere before is left out.
+pub(super) fn astray_in(
+    loaded: &config::LoadedProject,
+    scripts: &[Written],
+    laid: Option<[&SourcemapNode; 2]>,
+) -> Vec<(&'static str, Vec<String>)> {
     let source = loaded.root.join(&loaded.project.source_root);
     let mapping = ScriptMapping::new(&loaded.root, &source);
-    let place = |file: &Path| {
-        let service = file.strip_prefix(&source).ok()?.iter().next()?.to_str()?;
-        crate::editor::paths::infer_editor_source_path_spec(&source, service, file)
-    };
+    let place = |file: &Path| service_path(&source, file);
     // The files tell of most modules without the stores.
     let filed = OnceCell::<Vec<Vec<String>>>::new();
     let is_filed = |target: &Target| {
@@ -1500,7 +1508,11 @@ pub(crate) fn astray(
         };
         let before = script.before.map(&of).unwrap_or_default();
         let mut found = of(script.now);
-        found.retain(|now| before.iter().all(|before| before.target != now.target));
+        if laid.is_none() {
+            found.retain(|now| before.iter().all(|before| before.target != now.target));
+        } else if script.before == Some(script.now) {
+            return (found, Vec::new());
+        }
         let before = script
             .before
             .map(|before| undefined(&script.file.to_string_lossy(), before));
@@ -1512,14 +1524,22 @@ pub(crate) fn astray(
     });
     let read = read.collect::<Vec<_>>();
     let map = OnceCell::new();
+    let of_map = |map| Requires::of_scripts(map, Scripts::of(map, |_| true));
+    let laid = laid.map(|both| both.map(of_map));
     let leads_nowhere = |target: &Target| {
         let is_whole = matches!(target, Target::At(names) if names.len() > 1);
-        if !is_whole || target.is_computed() || is_filed(target) {
+        if !is_whole || target.is_computed() {
+            return false;
+        }
+        if let Some([before, now]) = &laid {
+            return now.leads_nowhere(target) && !before.leads_nowhere(target);
+        }
+        if is_filed(target) {
             return false;
         }
         let map = map.get_or_init(|| {
             let built = mapping.built().ok();
-            built.map(|map| Requires::of_scripts(map, Scripts::of(map, |_| true)))
+            built.map(of_map)
         });
         map.as_ref().is_some_and(|map| map.leads_nowhere(target))
     };
@@ -1538,7 +1558,10 @@ pub(crate) fn astray(
         }));
     }
     let chunks = checks::chunks(&loaded.root);
-    let mut checks = calls_of_none(&mapping, &chunks);
+    let mut checks = match laid {
+        Some(_) => Vec::new(),
+        None => calls_of_none(&mapping, &chunks, &[], |file| told_file(&loaded.root, file)),
+    };
     for chunk in &chunks {
         let (found, _) = requires(&chunk.text, &["ServerScriptService".into(), "".into()]);
         let astray = found.iter().filter(|found| leads_nowhere(&found.target));
@@ -1562,9 +1585,33 @@ pub(super) fn told_file(project: &Path, file: &Path) -> String {
     relative(&around, Path::new(&relative(&project, file)))
 }
 
-/// The lines of kept checks that call a function of a module by a name that no
-/// script of the project has.
-fn calls_of_none(mapping: &ScriptMapping, chunks: &[Chunk]) -> Vec<String> {
+/// Where a script file stands in the place by its folders alone.
+pub(super) fn service_path(source: &Path, file: &Path) -> Option<EditorSourcePathSpec> {
+    let service = file.strip_prefix(source).ok()?.iter().next()?.to_str()?;
+    crate::editor::paths::infer_editor_source_path_spec(source, service, file)
+}
+
+/// The lines of Luau that runs in the game where a `require` leads to no module.
+pub(super) fn required_nowhere(map: &SourcemapNode, text: &str) -> Vec<usize> {
+    let (found, _) = requires(text, &["ServerScriptService".into(), "".into()]);
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let scripts = Requires::of_scripts(map, Scripts::of(map, |_| true));
+    let astray = found
+        .iter()
+        .filter(|found| scripts.leads_nowhere(&found.target));
+    astray.map(|found| found.line).collect()
+}
+
+/// The lines of Luau that runs in the game which call a function of a module by
+/// a name that no script of the project and none of `texts` has.
+pub(super) fn calls_of_none(
+    mapping: &ScriptMapping,
+    chunks: &[Chunk],
+    texts: &[&str],
+    told: impl Fn(&Path) -> String,
+) -> Vec<String> {
     static MODULE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(\w+)\s*(?::[^=\n]+)?=\s*require\b").unwrap());
     static CALL: LazyLock<Regex> = LazyLock::new(|| {
@@ -1593,6 +1640,7 @@ fn calls_of_none(mapping: &ScriptMapping, chunks: &[Chunk]) -> Vec<String> {
     }
     let missing = calls.iter().map(|(_, name)| name.as_str());
     let mut missing = missing.collect::<BTreeSet<_>>();
+    missing.retain(|name| !texts.iter().any(|text| text.contains(name)));
     // Most stand in the modules the checks name.
     let is_named = |file: &&PathBuf| {
         let name = file.file_name().and_then(|name| name.to_str());
@@ -1625,8 +1673,11 @@ fn calls_of_none(mapping: &ScriptMapping, chunks: &[Chunk]) -> Vec<String> {
         .filter(|(_, name)| missing.contains(name.as_str()));
     let gone = gone.map(|(chunk, name)| {
         let line = chunk.text[..name.start()].matches('\n').count() + 1;
-        let file = told_file(mapping.root, &chunk.file);
-        format!("{file}:{line}: no script has {}", name.as_str())
+        format!(
+            "{}:{line}: no script has {}",
+            told(&chunk.file),
+            name.as_str()
+        )
     });
     let mut gone = gone.collect::<Vec<_>>();
     gone.dedup();

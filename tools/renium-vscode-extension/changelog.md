@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
+- **`rbx ck -- COMMAND` checks a command before you have Studio.** Of `rbx l`, `lc`, `wait`, `play` and `test` it checks the options and the Luau: names that are nil where it runs, a module name that several modules have, requires that lead nowhere, functions no script has, and with `--types` how it uses the modules. `rbx ck -- bash turn.sh` runs a whole script with every `rbx` in it only checked, and lists the ones with a mistake.
+
 ### Improved
 
+- `rbx ck --types` keeps what it found until a script or something it uses changes. A repeated check of a large game takes a fraction of a second, and one after a change reads only the scripts that can tell anything new. Checks of several agents share the results and take turns when little memory is free.
+- In a call with several commands, one whose Luau uses a module name that several modules have is refused before the first command runs.
 - **A kept check fails only when the game is wrong.** The sounds of the moment and things that vanish beside an input no longer fail it: `rbx do` tells them, and says once when one that came each time did not come.
 - After an update the checks of the version before go on as they are, with nothing to accept. A value they never compared is named once, with what it is now.
 - `rbx do` gives its result in the first line, and again in the last one when notes on sounds or memory follow.
@@ -29,6 +36,7 @@
 
 ### Fixed
 
+- Outside a project `rbx ck --types FOLDER` says which command checks the folder. The advice to pass `-r DIR`, which many commands took only in front of their name, now shows where it goes.
 - A check kept by an earlier version whose answer was only `<varies>` no longer fails on every run.
 - `rbx inp` tells that a character died also when the game removes it at once. It said only that it was gone.
 - `rbx sc --crop` takes the path of a GUI element as answers print it, with `Players.NAME.PlayerGui` in front.

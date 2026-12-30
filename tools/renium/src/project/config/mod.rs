@@ -4278,7 +4278,7 @@ pub(crate) fn no_project(start: Option<&Path>) -> anyhow::Error {
         );
     }
     anyhow::anyhow!(
-        "No Renium project in {} or its parents; run the command from the project folder, pass -r DIR, or create one with `rbx init`",
+        "No Renium project in {} or its parents; run the command from the project folder, name that in front of it (`rbx -r DIR COMMAND`), or create one with `rbx init`",
         absolute_path(start.unwrap_or_else(|| Path::new("."))).display()
     )
 }
