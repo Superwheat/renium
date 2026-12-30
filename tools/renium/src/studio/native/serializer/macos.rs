@@ -877,6 +877,10 @@ pub fn patched_studio_path() -> Result<PathBuf> {
 }
 
 const PATCH_FORMAT: u32 = 3;
+/// macOS keeps the user's answers, such as the one about the Documents folder,
+/// for the program that meets this requirement. An app signed without a
+/// certificate has its own hash as one otherwise, so each update is asked anew.
+const STUDIO_REQUIREMENT: &str = "-r=designated => identifier \"com.Roblox.RobloxStudio\"";
 const PATCH_MARKER_NAME: &str = "ReniumStudioPatch.version";
 const PATCH_HELPER_NAME: &str = "ReniumStudioHelper.dylib";
 
@@ -1507,6 +1511,7 @@ fn install_studio_patch(studio: &Path, state: &StudioPatchState) -> Result<()> {
                     "-",
                     "--options",
                     "runtime",
+                    STUDIO_REQUIREMENT,
                     "--entitlements",
                 ])
                 .arg(&entitlements)

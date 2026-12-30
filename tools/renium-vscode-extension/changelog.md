@@ -44,6 +44,7 @@
 
 ### Fixed
 
+- On the Mac, macOS keeps your answer about the Documents folder when Studio updates. It used to ask again after every update, and no Studio opened until you answered. It asks one last time after the next update.
 - `vector[axis]` with the name of the axis in a variable no longer ends in "C stack overflow" in `rbx test --offline`.
 - A test script with a syntax error no longer keeps `rbx test --offline` from running the others.
 - Outside a project `rbx ck --types FOLDER` says which command checks the folder. The advice to pass `-r DIR`, which many commands took only in front of their name, now shows where it goes.
