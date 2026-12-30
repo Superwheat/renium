@@ -28,8 +28,9 @@ use crate::automation::tools::script_files;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::lent::read_script;
 use crate::project::config::{
-    LoadedProject, forget_projection, leave_projection, load_project, stage_one_service,
-    stage_project, stage_project_cached, stage_pushed, stage_to_build, stage_to_read,
+    LoadedProject, ProjectionStage, forget_projection, leave_projection, load_project,
+    stage_one_service, stage_project, stage_project_cached, stage_pushed, stage_to_build,
+    stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
@@ -42,7 +43,7 @@ const DEFAULT_SEEDS: u64 = 8;
 const STEPS: usize = 10;
 /// Others write a store during a push that sends new scripts of it, before a
 /// file that makes instances comes to the service or goes.
-const OTHER_STORES: [u64; 2] = [1883, 1919];
+const OTHER_STORES: [u64; 3] = [1883, 1919, 1550001339];
 const PROJECT: &str = r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/Shared"}},"ServerScriptService":{"Server":{"$path":"src/Server"}}}}"#;
 /// Of every second seed, whose folders also hold files that make instances.
 const RULES: &str = r#""syncRules":[{"pattern":"**/*.json","use":"json","suffix":".json"},{"pattern":"**/*.txt","use":"txt","suffix":".txt"}],"tree""#;
@@ -273,11 +274,20 @@ impl Project {
     /// The changes a push of these paths collects, and what it would send to
     /// Studio of them, without the places on disk it was read from.
     fn push(&self, named: &[PathBuf]) -> Result<(EditorChangeSet, Value), String> {
-        let mut args = push_args(&self.root);
-        args.changed_paths = named.to_vec();
-        let (changes, _) = collect_project_editor_changes(&args).map_err(text)?;
+        let (changes, _) = self.collect(named)?;
         let sent = sent_by(&changes);
         Ok((changes, sent))
+    }
+
+    /// The changes a push of these paths collects, with the copy it reads them
+    /// from: a push holds that until it ends.
+    fn collect(
+        &self,
+        named: &[PathBuf],
+    ) -> Result<(EditorChangeSet, Option<ProjectionStage>), String> {
+        let mut args = push_args(&self.root);
+        args.changed_paths = named.to_vec();
+        collect_project_editor_changes(&args).map_err(text)
     }
 
     /// Writes the stores of a push as it ends.
@@ -518,7 +528,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                 (project.push_apart(&named, &mut rng))
                     .map_err(|difference| format!("step {step}: {difference}"))?;
             }
-            let (changes, from_kept) = project.push(&named)?;
+            let (_, from_kept) = project.push(&named)?;
             let loaded = load_project(Some(&project_file), None).map_err(text)?;
             let fresh = stage_project(&loaded).map_err(text)?;
             // What reads leave in the kept copy is part of the service or all
@@ -561,6 +571,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                     ));
                 }
             }
+            let (changes, _held) = project.collect(&named)?;
             for _ in 0..rng.below(3) {
                 let (what, _) = project.edit(&mut rng)?;
                 log.push(format!("step {step}: during the push {what}"));
