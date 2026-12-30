@@ -22,8 +22,9 @@ const LOOK_TURNS: usize = 2;
 /// A recording ends by itself after 120 s, so another begins before a request
 /// that could last longer than this.
 const PART_SECONDS: f64 = 105.0;
-/// How long one request to Studio measures, so that little is lost with it.
-const BATCH_SECONDS: f64 = 2.0;
+/// How long one request to Studio measures: each begins with a look at
+/// everything, but little is to be lost with one.
+const BATCH_SECONDS: f64 = 6.0;
 /// How long one thing is thought to take before any was measured.
 const FIRST_TURN_SECONDS: f64 = 0.6;
 /// The same where the processor draws, and how long the largest of a list are
