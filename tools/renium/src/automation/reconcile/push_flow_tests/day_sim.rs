@@ -6249,6 +6249,216 @@ fn what_stays_below_a_script_whose_copy_takes_its_place_stays_there() -> Result<
     Ok(())
 }
 
+/// Studio's file was saved before the decision, so it still holds what that took
+/// back. The decision stands: nothing of it comes back, goes, or is asked again.
+#[test]
+fn a_decision_for_the_files_stands_when_studio_opens_an_older_save() -> Result<()> {
+    let last = [
+        &["lon"][..],
+        &["ps", "lon"],
+        &["pl", "ps"],
+        &["pl ReplicatedStorage", "ps", "lon"],
+    ];
+    let cases = last.map(|commands| [(false, commands), (true, commands)]);
+    for (moved, commands) in cases.into_iter().flatten() {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "root"),
+                ("out", "Out", "Folder", "root"),
+                ("mid", "Mid", "StringValue", "out"),
+                ("deep", "Deep", "ModuleScript", "mid"),
+            ],
+        )?;
+        let source = day.root.join("src/ReplicatedStorage");
+        fs::remove_file(source.join("Code.luau"))?;
+        fs::write(source.join("Out/Mid/Deep.luau"), "return 'own'\n")?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("code").unwrap().parent = Some("box".into());
+            for id in ["out", "mid", "deep"] {
+                studio.nodes.remove(id);
+            }
+        }
+        day.save()?;
+        day.start_deciding(ConflictSide::Editor)?;
+        let decided = day.stand()?;
+        assert_eq!(decided[0], decided[1]);
+        assert!(!decided[1].iter().any(|place| place.ends_with("Code")));
+        assert!(decided[1].contains("ReplicatedStorage/Out/Mid/Deep"));
+        if moved {
+            day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        }
+        day.reopen()?;
+        for command in commands {
+            let answer = day.run(command)?;
+            assert!(
+                !answer.contains("onflict"),
+                "{moved} {commands:?}: {answer}"
+            );
+        }
+        let there = (decided[0].iter())
+            .map(|place| match moved {
+                true => place.replace("ReplicatedStorage/Box", "ServerStorage/Box"),
+                false => place.clone(),
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(day.stand()?, [there.clone(), there], "{moved} {commands:?}");
+    }
+    Ok(())
+}
+
+/// A pull of one service cannot say whether Studio moved to another what it no
+/// longer has there. What the files had removed too did not move.
+#[test]
+fn what_both_sides_removed_stays_so_when_studio_opens_an_older_save() -> Result<()> {
+    for (row, command) in [(false, "lon"), (false, "ps"), (true, "lon"), (true, "ps")] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "box"),
+                ("rest", "Rest", "ModuleScript", "root"),
+            ],
+        )?;
+        day.save()?;
+        match row {
+            true => day.edit_row(
+                json!({"op": "remove", "service": "ReplicatedStorage", "path": "code"}),
+            )?,
+            false => fs::remove_file(day.root.join("src/ReplicatedStorage/Box/Code.luau"))?,
+        }
+        day.studio.borrow_mut().nodes.remove("code");
+        day.run("pl ReplicatedStorage")?;
+        day.reopen()?;
+        day.run(command)?;
+        let left = ["Box", "Rest"].map(|name| format!("ReplicatedStorage/{name}"));
+        let left = BTreeSet::from(left);
+        assert_eq!(day.stand()?, [left.clone(), left], "{row} {command}");
+    }
+    Ok(())
+}
+
+/// Studio moved the script that the files removed into a folder that they moved
+/// to another service. A pull leaves that to be decided, and so do those after.
+#[test]
+fn a_pull_leaves_a_removed_script_that_studio_moved_to_be_decided() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("code", "Code", "ModuleScript", "root"),
+            ("rest", "Rest", "ModuleScript", "root"),
+        ],
+    )?;
+    fs::remove_file(day.root.join("src/ReplicatedStorage/Code.luau"))?;
+    let into = Some("box".into());
+    (day.studio.borrow_mut().nodes.get_mut("code").unwrap()).parent = into;
+    day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    for command in ["pl ReplicatedStorage", "pl", "ps"] {
+        let answer = day.run(command)?;
+        assert!(answer.contains("onflict"), "{command}: {answer}");
+        let [files, studio] = day.stand()?;
+        assert!(!files.iter().any(|place| place.ends_with("Code")));
+        assert!(studio.contains("ReplicatedStorage/Box/Code"));
+    }
+    day.start_deciding(ConflictSide::Editor)?;
+    let left = ["ReplicatedStorage/Rest", "ServerStorage/Box"].map(String::from);
+    let left = BTreeSet::from(left);
+    assert_eq!(day.stand()?, [left.clone(), left]);
+    Ok(())
+}
+
+/// Studio moved a script into a folder that had none, and the files removed its
+/// file. A pull that merges leaves the folder without it in the files, which
+/// does not say that they removed the folder too.
+#[test]
+fn a_pull_beside_a_conflict_keeps_the_folder_of_a_removed_script() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("code", "Code", "ModuleScript", "root"),
+            ("rest", "Rest", "ModuleScript", "root"),
+        ],
+    )?;
+    let source = day.root.join("src/ReplicatedStorage");
+    fs::remove_file(source.join("Code.luau"))?;
+    fs::write(source.join("Rest.luau"), "return 'files'\n")?;
+    {
+        let mut studio = day.studio.borrow_mut();
+        studio.nodes.get_mut("code").unwrap().parent = Some("box".into());
+        studio.nodes.get_mut("rest").unwrap().source = Some("return 'studio'\n".into());
+    }
+    assert!(day.run("pl ReplicatedStorage")?.contains("onflict"));
+    assert!(!source.join("Box/Code.luau").exists());
+    day.start_deciding(ConflictSide::Editor)?;
+    let left = ["Box", "Rest"].map(|name| format!("ReplicatedStorage/{name}"));
+    let left = BTreeSet::from(left);
+    assert_eq!(day.stand()?, [left.clone(), left]);
+    Ok(())
+}
+
+/// The files removed a script that Studio moved. No file says so at either
+/// place, and still a pull does not bring it back.
+#[test]
+fn a_pull_does_not_bring_back_a_removed_script_that_studio_moved() -> Result<()> {
+    for (change, command) in [
+        ("move", "pl"),
+        ("move", "pl ReplicatedStorage"),
+        ("rename", "pl"),
+        ("move and edit", "pl"),
+    ] {
+        let edited = change == "move and edit";
+        let there = if change == "rename" {
+            "Kit"
+        } else {
+            "Box/Code"
+        };
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "root"),
+            ],
+        )?;
+        let source = day.root.join("src/ReplicatedStorage");
+        fs::remove_file(source.join("Code.luau"))?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let code = studio.nodes.get_mut("code").unwrap();
+            match change {
+                "rename" => code.name = "Kit".into(),
+                _ => code.parent = Some("box".into()),
+            }
+            if edited {
+                code.source = Some("return 'studio'\n".into());
+            }
+        }
+        for command in [command, command, "ps"] {
+            let answer = day.run(command)?;
+            assert_eq!(answer.contains("onflict"), edited, "{command}: {answer}");
+            assert!(
+                !source.join(format!("{there}.luau")).exists(),
+                "{command}: {answer}"
+            );
+        }
+        let [_, studio] = day.stand()?;
+        assert!(studio.contains("ReplicatedStorage/Box"));
+        assert_eq!(
+            studio.contains(&format!("ReplicatedStorage/{there}")),
+            edited
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6290,9 +6500,9 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
-    const FAILED: [u64; 9] = [
-        1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976, 1054000995,
-        1054001033, 8800000509,
+    const FAILED: [u64; 10] = [
+        1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976,
+        1054000995, 1054001033, 8800000509,
     ];
     run_seeds_and(6, &FAILED, |seed, log| {
         run_day(seed, [false, true, false, false], log).map_err(|error| told(&error))
@@ -6315,9 +6525,10 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 13] = [
-        1580000279, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
-        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 15] = [
+        1542000210, 1570000274, 1580000279, 8700000556, 8700001562, 8700002282, 8700003568,
+        8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
+        8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

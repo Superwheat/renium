@@ -34,6 +34,12 @@
 - After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
+- The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
+- A conflict you decided for the files stays decided when Studio opens an older save of the place. What the decision had removed came back or was asked again, and what it had kept could go from the files.
+- A script deleted in the files and in Studio stays deleted when Studio opens an older save of the place. It came back when a pull of one service (`rbx pl -s`) had come before.
+- After `rbx pl -s`, a script you deleted is still asked about when Studio had moved it into a folder that you moved to another service. The next push took it along, and the sync after that brought it back.
+- A folder no longer goes in Studio and in the files after an `rbx pl` beside a conflict, when Studio had moved a script into it that you had deleted.
+- `rbx pl` no longer brings back a script you deleted when Studio had moved or renamed it. It names the deletion under `keptFiles`, and asks when Studio had also edited the script.
 
 ## 0.8.0 - 2026-12-30
 

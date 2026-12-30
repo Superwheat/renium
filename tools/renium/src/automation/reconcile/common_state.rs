@@ -3610,6 +3610,17 @@ pub(crate) fn pulled_edits(
     let kept = (project.entries.iter()).filter(|(path, _)| !changes.editor.contains(*path));
     let kept = kept.map(|(path, entry)| (path.clone(), entry.clone()));
     files.entries.extend(kept);
+    // A folder that is new in Studio stands without the scripts that the files
+    // removed: its instance would seem removed with them.
+    let new = (changes.studio.iter()).filter(|path| {
+        studio.entries.get(*path) == Some(&SnapshotEntry::Directory)
+            && ![&baseline, &project, &files]
+                .iter()
+                .any(|side| side.entries.contains_key(*path))
+    });
+    let new = new.map(|path| (path.clone(), SnapshotEntry::Directory));
+    let new = new.collect::<Vec<_>>();
+    files.entries.extend(new);
     let removed = (conflicts.iter())
         .filter(|conflict| conflict.kind == ConflictKind::Removal)
         .filter_map(|conflict| Some(conflict.instance.as_ref()?.id.clone()))
@@ -3747,7 +3758,7 @@ fn settled_beside(
                 Some(SnapshotEntry::File(files)),
                 _,
             ] if contested => {
-                let held = without_own_changes([base, theirs, files])?;
+                let held = without_own_changes([base, theirs, files], removed)?;
                 let digest = last_sync.keep(store, &held.bytes)?;
                 settled.insert(store.clone(), Some(digest));
                 Some(SnapshotEntry::file(held.bytes.clone()))
@@ -3786,8 +3797,9 @@ fn settled_beside(
 
 /// The store that both sides hold where the files' third one was merged from
 /// the other two, the last sync's and Studio's: without what the files alone
-/// have, and with the last sync's of what both changed.
-fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
+/// have, and with the last sync's of what both changed or, of `removed`, one
+/// changed and the other removed.
+fn without_own_changes(stores: [&Vec<u8>; 3], removed: &HashSet<String>) -> Result<Arc<Store>> {
     let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
     let mut base = with_new_on_both(&base, [&studio, &files])?;
     let with_own = |base: &Arc<Store>| {
@@ -3809,6 +3821,7 @@ fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
     let had = base.rows()?;
     own.retain(|id| had.get(id).is_none());
     own.extend(fell);
+    own.extend(removed.iter().cloned());
     with_change(&base, [&own_beside, &files], (None, &own))
 }
 

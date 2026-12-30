@@ -879,6 +879,34 @@ fn twins_of_both(
         .collect()
 }
 
+/// Whether an instance of the files' copy and Studio's, which stands at that
+/// place, are read although they hold the same.
+type ReadToo<'a> =
+    &'a (dyn Fn(usize, &SettingsBytecodeInstance, &SettingsBytecodeInstance) -> bool + Sync);
+
+/// Whether the check after a push misses in Studio's instance a value that the
+/// comparison of the two passes over, as one its class does not have.
+fn asks_more(
+    _: usize,
+    files: &SettingsBytecodeInstance,
+    studio: &SettingsBytecodeInstance,
+) -> bool {
+    [true, false].into_iter().any(|properties| {
+        let [files_hold, studio_holds] = [files, studio].map(|instance| match properties {
+            true => &instance.properties,
+            false => &instance.attributes,
+        });
+        super::verify::changed_map_mismatch(
+            studio_holds,
+            files_hold,
+            studio_holds,
+            properties,
+            files,
+        )
+        .is_some()
+    })
+}
+
 /// Tells the instances that differ in what they hold from the ones whose
 /// rows two copies of a store only write another way: `differs` keeps each
 /// of `differing`, an instance of the files' copy with Studio's, that holds
@@ -886,18 +914,16 @@ fn twins_of_both(
 /// capture can write a value the other copy leaves out, in every row of a
 /// class. Once more than `MAX_CHANGED_INSTANCES` differ the store is not
 /// compared instance by instance, so the rest are left as they were, and so
-/// are all of a copy that cannot be read by its rows. Of Studio's instances
-/// in `twins`, which an alignment by places pairs as they stand, `differs`
-/// keeps as well, uncounted, each that holds another value the matching
-/// keys an instance by (`holds_exactly`).
+/// are all of a copy that cannot be read by its rows. Of the others `differs`
+/// keeps as well, uncounted, each that `read_too` names.
 fn told_apart(
     (desired_bytes, observed_bytes): (&[u8], &[u8]),
     differing: &[(usize, usize)],
-    (differs, twins): (&mut [bool], Option<&[bool]>),
+    (differs, read_too): (&mut [bool], Option<ReadToo<'_>>),
     moved: Option<&Moved>,
 ) -> Result<usize> {
     use crate::settings::bytecode::property_edit::decode_for_property_edit;
-    use crate::settings::equivalence::{canonicalize_instances, holds_exactly};
+    use crate::settings::equivalence::canonicalize_instances;
 
     let _span = crate::app::profile::span("store rows told apart");
     let (Ok((mut files, mut files_rows)), Ok((mut studio, mut studio_rows))) = rayon::join(
@@ -959,8 +985,8 @@ fn told_apart(
                 let differ = files.name != studio.name
                     || files.parent_index != studio.parent_index
                     || !instance_values_equal(None, files, studio);
-                let twin = twins.is_some_and(|twins| twins[*row]);
-                (differ, differ || twin && !holds_exactly(files, studio))
+                let read = differ || read_too.is_some_and(|too| too(*row, files, studio));
+                (differ, read)
             })
             .collect::<Vec<_>>();
         (of_files.into_par_iter().chain(of_studio)).for_each(drop);
@@ -1932,8 +1958,17 @@ fn changed_instances_placed(
             let ordered_diff = ordered_differing_pairs(by_order, &skeleton, &differs, &files_of);
             if !ordered_diff.is_empty() && ordered_diff.len() <= MAX_CHANGED_INSTANCES {
                 let copies = (desired_bytes.as_slice(), observed_bytes.as_slice());
-                let unlike = told_apart(copies, &ordered_diff, (&mut differs, None), moved)?;
+                let mut checked = differs.clone();
+                let unlike = told_apart(
+                    copies,
+                    &ordered_diff,
+                    (&mut checked, Some(&asks_more)),
+                    moved,
+                )?;
                 if unlike == 0 {
+                    for (_, index) in &ordered_diff {
+                        differs[*index] = false;
+                    }
                     taken = taken_by_order(
                         by_order,
                         (&skeleton, files_instances),
@@ -1941,6 +1976,7 @@ fn changed_instances_placed(
                         (&files_of, &studio_of),
                     );
                 }
+                differs = checked;
             }
         }
         if taken.is_none() {
@@ -1980,7 +2016,12 @@ fn changed_instances_placed(
         // read where they hold what the matching weighs otherwise.
         let twins = beside_run.then(|| twins_of_both((&skeleton, files_instances), files_of));
         let copies = (desired_bytes.as_slice(), observed_bytes.as_slice());
-        let unlike = told_apart(copies, &differing, (&mut differs, twins.as_deref()), moved)?;
+        let twin_apart =
+            |row: usize, files: &SettingsBytecodeInstance, studio: &SettingsBytecodeInstance| {
+                twins.as_ref().is_some_and(|twins| twins[row])
+                    && !crate::settings::equivalence::holds_exactly(files, studio)
+            };
+        let unlike = told_apart(copies, &differing, (&mut differs, Some(&twin_apart)), moved)?;
         if unlike > MAX_CHANGED_INSTANCES && imports_heavy {
             // Neither copy is whole beside the ones the import reads, which
             // start from the files' instances as their digests left them.

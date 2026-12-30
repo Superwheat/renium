@@ -1297,7 +1297,9 @@ pub(super) fn learn_studio(
             let new = !last.hashes.contains_key(*path);
             (!known.contains(path) || new && is_store_path(path))
                 && match compared {
-                    Some((_, by)) => new || !by.studio.contains(*path) || by.editor.contains(*path),
+                    Some((_, by)) => {
+                        new || !by.studio.contains(*path) || by.editor.contains(*path) || by.decided
+                    }
                     None => new,
                 }
         })
@@ -1402,10 +1404,18 @@ pub(crate) fn learn_pulled(
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let now = last_synced(context, &identity.pair_key())?.unwrap_or_default();
+    let changed = changed_digests(&last.hashes, &now.hashes);
     let mut gone = HashSet::new();
     for (path, was) in before {
         if let Some(now) = now.kept(&path) {
-            gone.extend(gone_between([was, now])?);
+            let mut left = gone_between([was.clone(), now])?;
+            leave_removed(
+                &mut left,
+                Path::new(&context.root),
+                (&path, was),
+                (pulled, &changed),
+            )?;
+            gone.extend(left);
         }
     }
     if (all || !gone.is_empty())
@@ -1435,9 +1445,57 @@ pub(crate) fn learn_pulled(
         true => pulled.publish_paths.clone(),
         false => Vec::new(),
     };
-    let changed = changed_digests(&last.hashes, &now.hashes);
     let taken = (changed, compared, &pulled.conflicts[..]);
     learn_taken(context, bridge, &identity, taken)
+}
+
+/// Takes the instances that the files had removed themselves before a pull out
+/// of `gone`, those that it no longer found in Studio of the store that `was` at
+/// `path`.
+fn leave_removed(
+    gone: &mut HashSet<String>,
+    root: &Path,
+    (path, was): (&Path, FileBytes),
+    (pulled, changed): (&crate::snapshot::export::PublishedProjectChanges, &Digests),
+) -> Result<()> {
+    let Some(replaced) = pulled.previous.as_ref().filter(|_| !gone.is_empty()) else {
+        return Ok(());
+    };
+    let replaced = |path: &Path| replaced.root().join(path);
+    let mut store = replaced(path);
+    if !store.exists() {
+        // Of a store that they lost the files say nothing.
+        store = root.join(path);
+        if (pulled.changed_roots.iter()).any(|changed| path.starts_with(changed)) || !store.exists()
+        {
+            return Ok(());
+        }
+    }
+    let had = fs::read(&store)?;
+    if !same_structure_frame(&was, &had) {
+        let had = ids_in(SettingsBytecode::decode_structure(&had)?);
+        gone.retain(|id| had.contains(id));
+    }
+    let removed = (changed.iter())
+        .filter(|(script, digest)| digest.is_none() && is_source_path(script))
+        .map(|(script, _)| script)
+        .filter(|script| {
+            let forms = [Some((*script).clone()), other_file_form(script)];
+            !forms
+                .iter()
+                .flatten()
+                .any(|script| replaced(script).exists())
+        })
+        .collect::<HashSet<_>>();
+    if !gone.is_empty() && !removed.is_empty() {
+        let was = settings_document(Some(&SnapshotEntry::File(was)))?;
+        for (id, script) in script_paths_of(&was, path)? {
+            if removed.contains(&script) {
+                gone.remove(&id);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Takes `changed`, what a sync took from Studio, for what the place file of

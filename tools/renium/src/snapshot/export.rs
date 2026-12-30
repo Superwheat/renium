@@ -1946,8 +1946,12 @@ impl ExportProjectStage {
         };
         let mut merges = !conflicts.is_empty() || !lost.is_empty() || edits_other_form();
         let mut moved = Vec::new();
+        let mut removed = Vec::new();
         if !merges {
-            moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
+            // Studio may have a script that the files removed at another place.
+            removed = guard.gone_on_both_sides(project_root, current, staged);
+            let edited = [&kept[..], &removed].concat();
+            moved = self.moved_beside(project_root, &edited, (current, staged), &naming)?;
             merges = !moved.is_empty();
         }
         let known = kept.len();
@@ -1955,7 +1959,8 @@ impl ExportProjectStage {
         if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
-            let edited = kept.iter().chain(studio).chain(lost).cloned().collect();
+            let edited = (kept.iter().chain(studio).chain(lost).chain(&removed)).cloned();
+            let edited = edited.collect();
             let left = |store: &Path| {
                 guard.leaves_missing_stores
                     && files.hashes.contains_key(store)
@@ -3297,6 +3302,33 @@ impl PullGuard {
             .filter(|path| folders.iter().any(|(_, folder)| path.starts_with(folder)))
             .filter_map(|path| crate::automation::reconcile::other_file_form(path))
             .any(|other| files.hashes.contains_key(&other))
+    }
+
+    /// The scripts of the last sync that neither side has a file for, in the
+    /// services whose stores differ.
+    fn gone_on_both_sides(
+        &self,
+        project_root: &Path,
+        local: &PathMap<PublishEntryState>,
+        incoming: &PathMap<PublishEntryState>,
+    ) -> Vec<PathBuf> {
+        use crate::automation::reconcile::{is_source_path, other_file_form};
+        let differs = |(path, state): &(&PathBuf, &PublishEntryState)| {
+            is_store_path(path) && local.get(*path).is_some_and(|here| here != *state)
+        };
+        let Some(files) = &self.last_sync else {
+            return Vec::new();
+        };
+        let stores = incoming.iter().filter(differs).map(|(path, _)| path);
+        let has = |path: &PathBuf| local.contains_key(path) || incoming.contains_key(path);
+        script_folders(project_root, stores)
+            .iter()
+            .flat_map(|(_, folder)| files.hashes.below(folder))
+            .map(|(path, _)| path)
+            .filter(|path| is_source_path(path) && !has(path) && !self.is_lost(path, local))
+            .filter(|path| !other_file_form(path).is_some_and(|other| has(&other)))
+            .cloned()
+            .collect()
     }
 
     /// The stores that the last sync knew and Studio still has, and the project
