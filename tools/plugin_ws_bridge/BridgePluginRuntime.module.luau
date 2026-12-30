@@ -5665,7 +5665,7 @@ function BridgePluginRuntime.start(context)
 				performance.cleanup()
 				if unloading then
 					networkSimulation.restore()
-					renderQuality.restore()
+					renderQuality.restore(true)
 				end
 			end
 		end,

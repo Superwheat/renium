@@ -653,6 +653,11 @@ do
 	graphics.handle({ action = "restore" })
 	advance(1.1)
 	same(renderSettings.QualityLevel.Value, 4, "the level that `rbx gfx restore` brings back")
+	local film = graphics.handle({ action = "set", values = { play = 5 } })
+	graphics.handle({ action = "restore", guard = film })
+	same(savedLevel, 2, "the step that Studio has saved right after a film")
+	advance(1.1)
+	same(renderSettings.QualityLevel.Value, 4, "the level after a film at the one beside it")
 	looking = false
 	advance(0.6)
 	savedLevel, renderSettings.QualityLevel = 0, levels[0]

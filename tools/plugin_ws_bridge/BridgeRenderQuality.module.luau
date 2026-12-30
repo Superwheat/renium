@@ -65,38 +65,37 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return if level < 3 then 1 elseif level < 6 then 2 else level // 2
 	end
 
-	-- Studio saves the level as one of ten steps, twice a second. Where a new one
-	-- is on the step it saved last, it mostly puts the level before back, so
-	-- another step comes first.
-	local function leaveStep(service, level)
-		local function saved()
-			return getGameSettings().SavedQualityLevel.Value
-		end
-		if level == 0 or saved() ~= stepOf(level) then
-			return
-		end
-		local other = if level > 10 then 5 else 15
-		service.QualityLevel = levelsByValue[other]
+	local function isSaved(level)
+		return getGameSettings().SavedQualityLevel.Value == stepOf(level)
+	end
+
+	local function setSaved(service, level)
+		service.QualityLevel = levelsByValue[level]
 		local giveUpAt = os.clock() + 2
-		while saved() ~= stepOf(other) and os.clock() < giveUpAt do
+		while not isSaved(level) and os.clock() < giveUpAt do
 			task.wait()
 		end
 	end
 
-	local function write(service, name, value, stays)
+	-- Studio saves the level as one of ten steps, twice a second. Where a new one
+	-- is on the step it saved last, it mostly puts the level before back, so
+	-- another step comes first, unless the plugin is `leaving`.
+	local function write(service, name, value, leaving)
 		if name == "QualityLevel" then
-			if lent or frames and service[name].Value == 0 then
+			local present = service.QualityLevel.Value
+			if lent or frames and present == 0 then
 				lend(service, value)
 				return
-			elseif stays then
-				leaveStep(service, value)
+			elseif not leaving and value ~= 0 and value ~= present and isSaved(value) then
+				setSaved(service, if value > 10 then 5 else 15)
+				setSaved(service, value)
 			end
 		end
 		service[name] = levelsByValue[value]
 		assert(service[name].Value == value, `Studio did not apply {name}`)
 	end
 
-	function api.restore(stays)
+	function api.restore(leaving)
 		if next(baseline) == nil then
 			return
 		end
@@ -105,7 +104,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			local key, name = property[1], property[2]
 			if baseline[key] ~= nil then
 				if read(service)[key] == written[key] then
-					write(service, name, baseline[key], stays)
+					write(service, name, baseline[key], leaving)
 				end
 				baseline[key], written[key] = nil, nil
 			end
@@ -157,7 +156,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				end
 				return { ok = true, settings = read(service), restored = restored, skipped = skipped }
 			end
-			api.restore(true)
+			api.restore()
 			return { ok = true, settings = read(service), before = before, restored = true, maximum = maximum }
 		end
 		local changed = {}
@@ -167,7 +166,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 				local value = requested[key]
 				if value ~= nil and before[key] ~= value then
 					changed[#changed + 1] = property
-					write(service, name, value, true)
+					write(service, name, value)
 				end
 			end
 		end)
