@@ -1644,7 +1644,7 @@ def recording_conflicts_and_validation(ctx: Context):
         ctx.rbx("re", ok=None, timeout=120)
         raise
     ctx.expect_in("no recording is active", ctx.rbx("re", ok=False, timeout=60).error, "re without a recording")
-    for args, needle in ((("--fps", "0"), "Invalid record-start fps"), (("--max-seconds", "3601"), "maxSeconds"), (("-o", str(ctx.root / "x.avi")), "expected a .mp4 path")):
+    for args, needle in ((("--fps", "0"), "Invalid record-start fps"), (("--max-seconds", "3601"), "from 1 to 3600 seconds"), (("-o", str(ctx.root / "x.avi")), "expected a .mp4 path")):
         refused = ctx.rbx("rs", "--studio", *args, ok=False, timeout=60)
         ctx.expect_in(needle, refused.error, f"rs {' '.join(args)}")
 
