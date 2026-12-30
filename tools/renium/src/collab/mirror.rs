@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use yrs::sync::Awareness;
 use yrs::types::DeepObservable;
 use yrs::types::{Event, PathSegment};
@@ -20,13 +22,14 @@ use crate::automation::reconcile::is_source_path;
 use crate::bytecode::acquire_settings_file_lock;
 use crate::project::config;
 use crate::snapshot::export::is_store_path;
-use crate::system::LockRecover;
 use crate::system::files::{
-    atomic_write_file_if, fnv1a, is_gone, is_spelled_otherwise, remove_file_if, still_gone,
+    Prepared, atomic_write_file_if, fnv1a, is_gone, is_spelled_otherwise, remove_file_if,
+    settle_file, still_gone,
 };
 use crate::system::listing::Listing;
 use crate::system::project_access;
 use crate::system::watch::FileWatcher;
+use crate::system::{LockRecover, computer_started, give_way, runs_since};
 
 const SETTLE: Duration = Duration::from_millis(60);
 const POLL: Duration = Duration::from_millis(100);
@@ -42,6 +45,10 @@ const REPLACED_TEXTS: usize = 4;
 const MOST_SEEN: usize = 32;
 const MOST_SEEN_BYTES: usize = 1 << 20;
 const REMOTE_LABEL: &str = "room";
+/// How many files wait for the disk at one time, on however many processors.
+const MOST_WAITING: usize = 16;
+/// How many do so while people work.
+const MOST_SETTLING: usize = 4;
 /// What one update of the document carries at most when a project is shared: a
 /// relay takes no message above 32 MB, and one before 0.8.0 stores none above
 /// 2 MB.
@@ -229,6 +236,12 @@ pub(crate) struct Mirror {
     unread: Option<anyhow::Error>,
     watcher: FileWatcher,
     ledger: HashMap<String, Synced>,
+    /// What files are to hold next, by its hash.
+    prepared: HashMap<String, (u64, Prepared)>,
+    /// Whether files come to a folder that was not in the room. They do not
+    /// wait for the disk: until it holds them all the folder counts as new.
+    is_arriving: bool,
+    settling: Option<JoinHandle<()>>,
     dirty: Arc<Mutex<BTreeMap<String, BTreeSet<ClientID>>>>,
     seen: Arc<Mutex<Seen>>,
     /// Changes of others that could not be written, and when to try again.
@@ -420,6 +433,9 @@ impl Mirror {
             unread,
             watcher,
             ledger: HashMap::new(),
+            prepared: HashMap::new(),
+            is_arriving: false,
+            settling: None,
             dirty,
             seen,
             failed: BTreeMap::new(),
@@ -435,6 +451,9 @@ impl Mirror {
     /// is somebody's work and is merged.
     pub(crate) fn was_in(&self, invite: &str) -> bool {
         let known = self.versions.shared();
+        if known.arriving.is_some_and(|started| !runs_since(started)) {
+            return false;
+        }
         match document::room_name(&self.awareness) {
             Some(room) => room == known.room,
             None => !invite.is_empty() && known.invite == invite,
@@ -483,6 +502,7 @@ impl Mirror {
                 false => known.room.clone(),
             },
             invite: invite.to_string(),
+            arriving: None,
         };
         match known.room.is_empty() {
             true => self.versions.begin(shared.clone())?,
@@ -584,6 +604,8 @@ impl Mirror {
         let about = Shared {
             room: document::room_name(&self.awareness).unwrap_or_default(),
             invite: invite.to_string(),
+            arriving: (!belongs || self.versions.shared().arriving.is_some())
+                .then(computer_started),
         };
         match belongs {
             true => self.versions.rename(about)?,
@@ -597,19 +619,36 @@ impl Mirror {
             (keys.into_iter()).partition::<Vec<_>, _>(|key| !entries.contains_key(key));
         let is_whole = deletions && project_file_present(&self.root);
         let mut written = 0;
-        for key in gone.into_iter().chain(there) {
-            let lines = published.remove(&key).unwrap_or_default();
-            let writers = Writers::Published(&lines);
-            let saved =
-                (disk.remove(&key)).map(|bytes| Content::from_bytes(Path::new(&key), bytes));
-            let done = match belongs {
-                true => self.meet_again(&key, saved, &writers, is_whole),
-                false => self.take_over(&key, saved.as_ref(), entries.get(&key), &writers),
-            };
-            match done {
-                Ok(changed) => written += usize::from(changed),
-                Err(error) => self.failed_with(key, BTreeSet::new(), &error),
+        self.is_arriving = !belongs;
+        for keys in [gone, there] {
+            let changed = keys.iter().filter_map(|key| {
+                let content = entries.get(key)?;
+                (disk.get(key).map(Vec::as_slice) != Some(&*content.bytes()))
+                    .then_some((key, content))
+            });
+            if belongs {
+                self.prepare(changed);
             }
+            for key in keys {
+                let lines = published.remove(&key).unwrap_or_default();
+                let writers = Writers::Published(&lines);
+                let saved =
+                    (disk.remove(&key)).map(|bytes| Content::from_bytes(Path::new(&key), bytes));
+                let done = match belongs {
+                    true => self.meet_again(&key, saved, &writers, is_whole),
+                    false => self.take_over(&key, saved.as_ref(), entries.get(&key), &writers),
+                };
+                match done {
+                    Ok(changed) => written += usize::from(changed),
+                    Err(error) => self.failed_with(key, BTreeSet::new(), &error),
+                }
+            }
+        }
+        self.prepared.clear();
+        self.is_arriving = false;
+        if self.versions.shared().arriving.is_some() {
+            let files = entries.keys().filter_map(|key| path_for(&self.root, key));
+            self.settling = Some(settle_files(files.collect())?);
         }
         self.count_files();
         Ok(written)
@@ -738,12 +777,40 @@ impl Mirror {
         };
         if let Some(content) = content {
             clear_other_spelling(&self.root, &path)?;
-            atomic_write_file_if(&path, &content.bytes(), check)?;
+            let (bytes, prepared) = (content.bytes(), self.prepared.remove(key));
+            let prepared = match prepared {
+                Some((hash, prepared)) if hash == hash_of(Some(content)) => prepared,
+                _ => Prepared::new(&path, &bytes, !self.is_arriving)?,
+            };
+            atomic_write_file_if(&prepared, &path, &bytes, check)?;
         } else if is_there(&self.root, &path) {
             remove_file_if(&path, check)?;
         }
         self.agree(key, content, Some(source));
         Ok(())
+    }
+
+    /// Has the disk take in the new content of many files at one time, which
+    /// one after another would each wait for it.
+    fn prepare<'a>(&mut self, files: impl Iterator<Item = (&'a String, &'a Content)>) {
+        let changed = files.filter(|(key, content)| hash_of(Some(content)) != self.agreed(key));
+        let changed = changed.collect::<Vec<_>>();
+        if changed.len() < 2 {
+            return;
+        }
+        let waiting = rayon::ThreadPoolBuilder::new()
+            .num_threads(changed.len().min(MOST_WAITING))
+            .build();
+        let Ok(waiting) = waiting else {
+            return;
+        };
+        let root = &self.root;
+        let prepared = changed.into_par_iter().filter_map(|(key, content)| {
+            let path = path_for(root, key).filter(|path| !is_spelled_otherwise(root, path))?;
+            let prepared = Prepared::new(&path, &content.bytes(), true).ok()?;
+            Some((key.clone(), (hash_of(Some(content)), prepared)))
+        });
+        self.prepared = waiting.install(|| prepared.collect());
     }
 
     fn path_of(&self, key: &str) -> Result<PathBuf> {
@@ -1156,22 +1223,36 @@ impl Mirror {
                 FOLDS_CASE && document::read_entry(&txn, &self.files, key).is_none()
             })
         };
-        for (key, mut writers) in gone.into_iter().chain(there) {
-            let mut settled = self.settle(&key, &mut writers);
-            for _ in 0..5 {
-                if !matches!(&settled, Err(error) if error.is::<SavedMeanwhile>()) {
-                    break;
-                }
-                settled = self.settle(&key, &mut writers);
+        for keys in [gone, there] {
+            if keys.len() > 1 {
+                let shared = {
+                    let guard = self.awareness.lock_recover();
+                    let txn = guard.doc().transact();
+                    let read = |(key, _): &(String, _)| {
+                        Some((key.clone(), document::read_entry(&txn, &self.files, key)?))
+                    };
+                    keys.iter().filter_map(read).collect::<Vec<_>>()
+                };
+                self.prepare(shared.iter().map(|(key, content)| (key, content)));
             }
-            match settled {
-                Ok(is_new) => {
-                    written += u64::from(is_new);
-                    self.stats.problem(&key, None);
+            for (key, mut writers) in keys {
+                let mut settled = self.settle(&key, &mut writers);
+                for _ in 0..5 {
+                    if !matches!(&settled, Err(error) if error.is::<SavedMeanwhile>()) {
+                        break;
+                    }
+                    settled = self.settle(&key, &mut writers);
                 }
-                Err(error) => self.failed_with(key, writers, &error),
+                match settled {
+                    Ok(is_new) => {
+                        written += u64::from(is_new);
+                        self.stats.problem(&key, None);
+                    }
+                    Err(error) => self.failed_with(key, writers, &error),
+                }
             }
         }
+        self.prepared.clear();
         written
     }
 
@@ -1256,6 +1337,10 @@ impl Mirror {
                 }
             };
             let mut outcome = self.flush_remote();
+            if self.settling.as_ref().is_some_and(JoinHandle::is_finished) {
+                self.settling = None;
+                outcome = outcome.and(self.versions.settled());
+            }
             if rescan && last_event.elapsed() >= SETTLE {
                 pending.clear();
                 let scanned = self.rescan();
@@ -1274,6 +1359,10 @@ impl Mirror {
         if self.is_whole() {
             let _ = self.flush_remote();
             let _ = self.rescan();
+        }
+        if let Some(settling) = self.settling.take() {
+            let root = self.root.clone();
+            std::thread::spawn(move || settle_after(&root, settling));
         }
         Ok(())
     }
@@ -1405,6 +1494,30 @@ impl Mirror {
     }
 }
 
+/// Notes what `settling` did for a session that ended before it was done. One
+/// that began in the folder since sees to it itself.
+fn settle_after(root: &Path, settling: JoinHandle<()>) {
+    if settling.join().is_ok()
+        && root.join(".renium").is_dir()
+        && let Ok(mut versions) = Versions::open(root)
+        && versions.shared().arriving.is_some()
+    {
+        _ = versions.settled();
+    }
+}
+
+/// Has the disk hold the files at `paths` while people already work with them.
+fn settle_files(paths: Vec<PathBuf>) -> Result<JoinHandle<()>> {
+    let settle = rayon::ThreadPoolBuilder::new()
+        .num_threads(MOST_SETTLING)
+        .start_handler(|_| give_way())
+        .build()?;
+    Ok(std::thread::spawn(move || {
+        // One that is gone or locked meanwhile is somebody's newer file.
+        settle.install(|| paths.par_iter().for_each(|path| _ = settle_file(path)));
+    }))
+}
+
 pub(crate) fn watch_inputs(root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let mut files = BTreeSet::new();
     let mut directories = BTreeSet::new();
@@ -1510,7 +1623,10 @@ mod tests {
                 };
                 let done = match is_removal {
                     true => remove_file_if(&path, check),
-                    false => atomic_write_file_if(&path, b"new", check),
+                    false => {
+                        let new = Prepared::new(&path, b"new", true).unwrap();
+                        atomic_write_file_if(&new, &path, b"new", check)
+                    }
                 };
                 assert_eq!(done.is_err(), is_saved);
                 let expected = match (is_saved, is_removal) {
@@ -1583,6 +1699,17 @@ mod tests {
             self.mirror.insert(mirror)
         }
 
+        /// Takes in the room and waits for the disk, as Windows leaves a file
+        /// that is deleted there until everybody has closed it.
+        fn take_room(&mut self, belongs: bool) {
+            let mirror = self.mirror();
+            mirror.materialize(belongs, true, "").unwrap();
+            let settling = mirror.settling.as_ref();
+            while settling.is_some_and(|settling| !settling.is_finished()) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         fn mirror(&mut self) -> &mut Mirror {
             self.mirror.as_mut().unwrap()
         }
@@ -1627,6 +1754,34 @@ mod tests {
         let mut txn = document::transact_remote(guard.doc());
         txn.apply_update(Update::decode_v1(&update).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_a_power_cut_caught_while_the_room_came_is_new_to_it() {
+        let (host, mut guest) = joined_pair();
+        assert!(
+            guest.mirror().was_in(""),
+            "a program that ended tears no file"
+        );
+        let earlier = computer_started() - Duration::from_secs(3600);
+        let mut shared = guest.mirror().versions.shared().clone();
+        assert!(shared.arriving.replace(earlier).is_some());
+        guest.mirror().versions.rename(shared).unwrap();
+        assert!(!guest.mirror().was_in(""));
+        guest.mirror().run(&AtomicBool::new(true)).unwrap();
+        guest.mirror = None;
+        let started = Instant::now();
+        while Versions::open(&guest.root)
+            .unwrap()
+            .shared()
+            .arriving
+            .is_some()
+        {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(POLL);
+        }
+        guest.restart(3, &host, "guest");
+        assert_eq!(guest.read(), FIVE);
     }
 
     fn joined_pair() -> (Side, Side) {
@@ -1685,7 +1840,8 @@ mod tests {
     fn join(mut host: Side, mut guest: Side) -> (Side, Side) {
         host.open("host").seed_from_disk("").unwrap();
         send(&host, &guest);
-        guest.open("guest").materialize(false, true, "").unwrap();
+        guest.open("guest");
+        guest.take_room(false);
         (host, guest)
     }
 
@@ -1726,7 +1882,8 @@ mod tests {
         host.open("host").seed_from_disk("").unwrap();
         let mut guest = Side::new("collab-link-guest", 2);
         send(&host, &guest);
-        guest.open("guest").materialize(false, true, "").unwrap();
+        guest.open("guest");
+        guest.take_room(false);
         for file in [
             "renium-link.json",
             "links/shared.renium",
@@ -1836,9 +1993,8 @@ mod tests {
                 client,
             ))));
             send(room, self);
-            let mirror = self.open(name);
-            assert!(mirror.was_in(""));
-            mirror.materialize(true, true, "").unwrap();
+            assert!(self.open(name).was_in(""));
+            self.take_room(true);
         }
     }
 
@@ -1952,28 +2108,27 @@ mod tests {
         std::fs::remove_file(guest.root.join(FILE)).unwrap();
         host.open("host").seed_from_disk("").unwrap();
         send(&host, &guest);
-        guest.open("guest").materialize(false, true, "").unwrap();
+        guest.open("guest");
+        guest.take_room(false);
         let mut mirror = guest.mirror.take().unwrap();
+        let stats = Arc::clone(&mirror.stats);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let task = std::thread::spawn(move || {
-            mirror.run(&stopped).unwrap();
-            mirror
-        });
+        let task = std::thread::spawn(move || mirror.run(&stopped).unwrap());
+        let wait_until = |is_so: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !is_so() {
+                assert!(started.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(POLL);
+            }
+        };
         // One file is deleted for everybody before the rest goes.
-        for name in [FILE, "renium.project.jsonc"] {
-            std::fs::remove_file(guest.root.join(name)).unwrap();
-            std::thread::sleep(POLL * 5);
-        }
+        std::fs::remove_file(guest.root.join(FILE)).unwrap();
+        wait_until(&|| stats.local_changes.load(Ordering::Acquire) == 1);
+        std::fs::remove_file(guest.root.join("renium.project.jsonc")).unwrap();
+        wait_until(&|| stats.trouble().is_some_and(|error| error.contains("gone")));
         stop.store(true, Ordering::Release);
-        let mirror = task.join().unwrap();
-        assert!(
-            mirror
-                .stats
-                .trouble()
-                .is_some_and(|error| error.contains("gone"))
-        );
-        drop(mirror);
+        task.join().unwrap();
         send(&guest, &host);
         host.mirror().flush_remote().unwrap();
         assert_eq!(host.read(), FIVE);
@@ -1992,7 +2147,8 @@ mod tests {
         let mut guest = Side::new("collab-case-guest", 2);
         host.open("host").seed_from_disk("").unwrap();
         send(&host, &guest);
-        guest.open("guest").materialize(false, true, "").unwrap();
+        guest.open("guest");
+        guest.take_room(false);
         guest.mirror().refresh_inputs().unwrap();
         let src = host.root.join("src");
         // Wine does nothing where only the capital letters change.
@@ -2096,10 +2252,8 @@ mod tests {
         send(&sides[0], &room);
         for side in 1..3 {
             send(&room, &sides[side]);
-            sides[side]
-                .open(names[side])
-                .materialize(false, true, "")
-                .unwrap();
+            sides[side].open(names[side]);
+            sides[side].take_room(false);
         }
         let mut last = BTreeMap::<(usize, usize), usize>::new();
         let mut client = 10;

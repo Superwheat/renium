@@ -19,7 +19,7 @@ use crate::project::config;
 use crate::snapshot::export::is_store_path;
 use crate::system::LockRecover;
 use crate::system::files::{
-    atomic_write_file_if, atomic_write_note, canonical_path, discard_directory, path_key,
+    Prepared, atomic_write_file_if, atomic_write_note, canonical_path, discard_directory, path_key,
     read_file_if_present, read_json_file, remove_file_if, sha256_hex,
 };
 use crate::system::listing::Listing;
@@ -252,7 +252,8 @@ fn write(path: &Path, content: &Content, was: Option<&Entry>) -> Result<()> {
         }
         return atomic_write_note(path, &bytes);
     }
-    atomic_write_file_if(path, &bytes, |path| stands(path, was))
+    let new = Prepared::new(path, &bytes, true)?;
+    atomic_write_file_if(&new, path, &bytes, |path| stands(path, was))
 }
 
 /// Whether the file at `path` is still the one that was read.
