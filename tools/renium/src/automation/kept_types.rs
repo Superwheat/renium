@@ -24,6 +24,8 @@ const ROOM: usize = 1 << 30;
 const RUNS: usize = 8;
 /// The results kept, as many times the scripts of the game.
 const KEPT: usize = 8;
+/// Seconds after which a use is noted again where nothing new is kept.
+const NOTED: u64 = 60 * 60;
 
 type Sum = u128;
 
@@ -228,6 +230,11 @@ impl Kept {
     pub(super) fn new(told: Option<Vec<Said>>) -> Self {
         Self { seen: now(), told }
     }
+
+    /// Its last use was noted too long ago.
+    pub(super) fn is_stale(&self) -> bool {
+        self.seen + NOTED < now()
+    }
 }
 
 fn now() -> u64 {
@@ -248,9 +255,14 @@ pub(super) fn results(root: &Path) -> Results {
     read(&root.join(".renium").join("types.json"))
 }
 
-/// Keeps `new` results beside those other agents kept meanwhile, the latest
-/// ones for a game of so many `scripts`.
-pub(super) fn keep(root: &Path, new: Results, scripts: usize) -> Result<()> {
+/// Keeps `new` results beside those other agents kept meanwhile, the last
+/// `used` ones for a game of so many `scripts`.
+pub(super) fn keep<'a>(
+    root: &Path,
+    new: Results,
+    used: impl IntoIterator<Item = &'a String>,
+    scripts: usize,
+) -> Result<()> {
     crate::project::version_control::ensure_renium_local_state_ignored(root)?;
     let folder = root.join(".renium");
     let lock = File::create(folder.join("types.lock"))?;
@@ -258,6 +270,12 @@ pub(super) fn keep(root: &Path, new: Results, scripts: usize) -> Result<()> {
     let file = folder.join("types.json");
     let mut kept = read(&file);
     kept.extend(new);
+    let now = now();
+    for key in used {
+        if let Some(kept) = kept.get_mut(key) {
+            kept.seen = now;
+        }
+    }
     let most = KEPT * scripts.max(100);
     if kept.len() > most {
         let mut seen = kept.values().map(|kept| kept.seen).collect::<Vec<_>>();
@@ -363,11 +381,30 @@ mod tests {
         let root = crate::tests::support::temp_dir("kept-types");
         let one = |key: &str, told| Results::from([(key.to_string(), Kept::new(told))]);
         let said = vec![(3, 9, "TypeError".to_string(), "no".to_string())];
-        keep(&root, one("a", Some(said.clone())), 1).unwrap();
-        keep(&root, one("b", None), 1).unwrap();
+        keep(&root, one("a", Some(said.clone())), [], 1).unwrap();
+        keep(&root, one("b", None), [], 1).unwrap();
         let kept = results(&root);
         assert_eq!(kept["a"].told, Some(said));
         assert_eq!(kept["b"].told, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_store_loses_what_was_not_used_for_longest() {
+        let root = crate::tests::support::temp_dir("full-types");
+        let old = (0..KEPT * 100).map(|at| {
+            let (seen, told) = (at as u64, None);
+            (at.to_string(), Kept { seen, told })
+        });
+        keep(&root, old.collect(), [], 1).unwrap();
+        let new = Results::from([("new".to_string(), Kept::new(None))]);
+        keep(&root, new, [&"0".to_string()], 1).unwrap();
+        let kept = results(&root);
+        let has = |key: &str| kept.contains_key(key);
+        assert_eq!(
+            [has("0"), has("1"), has("799"), has("new")],
+            [true, false, true, true]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

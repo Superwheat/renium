@@ -781,9 +781,11 @@ impl Checker<'_> {
                 old: None,
             }));
         }
-        if !new.is_empty() {
+        let used = || keys.iter().flatten();
+        let mut had = used().filter_map(|key| self.kept.get(key));
+        if !new.is_empty() || had.any(Kept::is_stale) {
             // Where they cannot be kept the next check runs them again.
-            let _ = kept_types::keep(self.keeper, new, self.game.texts.len());
+            let _ = kept_types::keep(self.keeper, new, used(), self.game.texts.len());
         }
         Ok((told, read))
     }
