@@ -102,6 +102,10 @@ struct Thing {
     /// The share of a frame it was found to take, by one look.
     #[serde(skip)]
     found: Option<f64>,
+    /// Whether that look has to do, for others take more: it tells what is drawn
+    /// but no time.
+    #[serde(skip)]
+    counted: bool,
 }
 
 impl Thing {
@@ -411,9 +415,7 @@ impl Survey {
                     match inner.is_empty() {
                         true => {
                             self.things[at].found = Some(share);
-                            if !self.timed {
-                                self.things[at].turns.push(cost);
-                            }
+                            self.things[at].turns.push(cost);
                         }
                         false => sets.extend(split(inner.collect())),
                     }
@@ -442,6 +444,7 @@ impl Survey {
                     opened: true,
                     inner: Vec::new(),
                     found: Some(0.0),
+                    counted: false,
                 });
             }
         }
@@ -462,11 +465,18 @@ impl Survey {
         self.things
             .sort_by(|a, b| b.found.unwrap_or(1.0).total_cmp(&a.found.unwrap_or(1.0)));
         let mut listed = [0; 2];
-        self.things.retain(|thing| {
-            let one_of_many = thing.found.is_some_and(|share| share > 0.0);
+        let timed = self.timed;
+        self.things.retain_mut(|thing| {
+            if thing.found.is_none_or(|share| share <= 0.0) {
+                return true;
+            }
+            thing.counted = timed && listed.iter().sum::<usize>() >= top;
+            if timed && !thing.counted {
+                thing.turns.clear();
+            }
             let listed = &mut listed[usize::from(thing.list == List::Looks)];
-            *listed += usize::from(one_of_many);
-            !one_of_many || *listed <= top
+            *listed += 1;
+            *listed <= top
         });
         let mut backwards = false;
         loop {
@@ -482,6 +492,7 @@ impl Survey {
             };
             let goes_on = self.timed && stage.seconds() < seconds;
             let mut due = Vec::from_iter(0..self.things.len());
+            due.retain(|at| !self.things[*at].counted);
             if !goes_on {
                 due.retain(|at| few(&self.things[*at]));
             }
@@ -537,6 +548,7 @@ fn things(told: Value, list: List) -> Result<Vec<Thing>> {
             holds: told.holds,
             opened: false,
             found: None,
+            counted: false,
         })
     };
     told.into_iter().map(thing).collect()
@@ -766,6 +778,8 @@ impl Survey {
         things.sort_by(|a, b| {
             let size = |thing: &Thing| {
                 let first = match self.timed {
+                    // After all that were timed.
+                    true if thing.counted => f64::MIN,
                     true => thing.surely(&spread),
                     false => self.share(&thing.turns[0], 0.0),
                 };
@@ -782,7 +796,7 @@ impl Survey {
             let [draws, triangles, shadows] =
                 [DRAWS, TRIANGLES, SHADOWS].map(|what| thing.drawn(what).round());
             let mut line = format!("{}: ", thing.name);
-            if self.timed {
+            if self.timed && !thing.counted {
                 line += &format!("GPU {gpu}, CPU {cpu}, ");
             }
             line += &format!("{draws} draw calls, {triangles} triangles");
@@ -791,7 +805,8 @@ impl Survey {
             }
             let count = (thing.things != 1).then(|| format!("{} things", thing.things));
             let beside = Some(&thing.beside).filter(|beside| !beside.is_empty());
-            let more = Vec::from_iter(count.into_iter().chain(beside.cloned()));
+            let counted = thing.counted.then(|| "not timed".into());
+            let more = Vec::from_iter(count.into_iter().chain(beside.cloned()).chain(counted));
             match more.is_empty() {
                 true => line,
                 false => format!("{line} ({})", more.join("; ")),
@@ -832,6 +847,7 @@ impl Survey {
             opened: true,
             inner: Vec::new(),
             found: None,
+            counted: false,
         };
         let spread = self.spread();
         let [gpu, cpu] = [GPU, CPU].map(|what| {
@@ -1102,6 +1118,7 @@ mod tests {
                 opened: false,
                 inner: Vec::new(),
                 found: None,
+                counted: false,
             }
         }
     }
@@ -1295,19 +1312,27 @@ mod tests {
     }
 
     #[test]
-    fn as_many_looks_as_models_are_told() {
-        let mut game = game(usize::MAX);
-        let mut all = survey(&game);
-        all.timed = false;
-        all.add(vec![Thing {
-            list: List::Looks,
-            ..game.thing(4)
-        }]);
-        all.look(&mut game, 60.0, 1).unwrap();
-        for list in [List::Things, List::Looks] {
-            let of_list = |thing: &&Thing| thing.list == list && thing.found > Some(0.0);
-            let found = Vec::from_iter(all.things.iter().filter(of_list));
-            assert!(found.len() == 1 && found[0].name == "Workspace.Dust");
+    fn as_many_looks_as_models_are_told_and_only_the_largest_are_timed() {
+        for timed in [true, false] {
+            let mut game = game(usize::MAX);
+            let mut all = survey(&game);
+            all.timed = timed;
+            all.add(vec![Thing {
+                list: List::Looks,
+                ..game.thing(4)
+            }]);
+            all.look(&mut game, 60.0, 1).unwrap();
+            for list in [List::Things, List::Looks] {
+                let of_list = |thing: &&Thing| thing.list == list && thing.found > Some(0.0);
+                let found = Vec::from_iter(all.things.iter().filter(of_list));
+                assert!(found.len() == 1 && found[0].name == "Workspace.Dust");
+            }
+            let dust = [List::Things, List::Looks].map(|list| all.lines(list, 5).concat());
+            let counted = dust
+                .iter()
+                .filter(|line| line.contains("Dust: 300 draw calls"));
+            assert_eq!(counted.count(), if timed { 1 } else { 2 }, "{dust:?}");
+            assert_eq!(dust.concat().contains("not timed"), timed);
         }
     }
 
