@@ -28,7 +28,7 @@ mod batch;
 pub(crate) mod checks;
 mod given;
 pub(crate) mod register;
-mod replay;
+pub(crate) mod replay;
 mod replies;
 mod turns;
 mod worker;

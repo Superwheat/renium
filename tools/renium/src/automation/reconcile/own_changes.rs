@@ -311,8 +311,14 @@ fn told_by_files(
 /// Whether the open place is a file Renium made that nobody saved since, and
 /// nothing changed in it since it was opened.
 fn is_as_built(context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
+    let changed_in_engine = || {
+        let runtime = context.runtime_id.as_deref().unwrap_or_default();
+        let engine = crate::studio::headless::of_edit(bridge, runtime);
+        engine.and_then(|engine| engine.changed_at()) > Some(0)
+    };
     Ok(super::open_place::is_as_made(context, bridge)?
-        && read_studio_change_state(context, bridge)?["edited"] == false)
+        && read_studio_change_state(context, bridge)?["edited"] == false
+        && !changed_in_engine())
 }
 
 #[test]

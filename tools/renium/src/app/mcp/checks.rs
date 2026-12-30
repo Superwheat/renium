@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use similar::{Algorithm, DiffTag};
 
 use super::step_subcommand;
+use crate::automation::PLACE_NOT_SAVED;
 use crate::daemon::shortage;
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::{find_experience_root, resolve_experience_place};
@@ -553,6 +554,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
             "[renium]",
             "[player]",
             "[ended]",
+            PLACE_NOT_SAVED,
             SOUND,
             shortage::MARK,
         ];
@@ -648,6 +650,7 @@ fn without_notes(text: &str) -> &str {
     let mut text = text.trim_end();
     while let Some((before, last)) = text.rsplit_once('\n')
         && (last.starts_with("note: ")
+            || last == PLACE_NOT_SAVED
             || last.starts_with(SOUND)
             || last.starts_with(shortage::MARK))
     {
@@ -1334,6 +1337,11 @@ mod tests {
                 "lc -f a.luau",
                 "[print] note: mine\n{\"isPut\":true}\nnote: {\"warning\":\"Chunk held Studio for 2.10s\"}\nhint: write less",
                 "[print] note: mine\n{\"isPut\":true}",
+            ),
+            (
+                "l --edit -f a.luau",
+                "place not saved\n5\nplace not saved",
+                "5",
             ),
             ("wait 5s", "{\"ok\":true,\"waitedSeconds\":5.0}", ""),
             (

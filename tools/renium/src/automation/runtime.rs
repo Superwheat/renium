@@ -4033,19 +4033,21 @@ fn persistence(
     if team_create {
         return Some(persistence_label(team_create));
     }
-    let changed = match changed_at? {
-        // It may have opened with changes that its file lacks.
-        0 => {
-            let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime);
-            let engine = studio.ok().and_then(crate::studio::headless::of);
-            engine
-                .and_then(|engine| engine.opened_with())
-                .map(|(at, _)| at)
-        }
-        at => Some(std::time::UNIX_EPOCH + Duration::from_millis(at)),
-    };
-    let saved = changed.is_none_or(|changed| saved_since(bridge, &runtime, changed));
+    let saved = is_saved(bridge, &runtime, changed_at?)
+        && crate::studio::headless::of_edit(bridge, &runtime).is_none_or(|engine| {
+            // It may have opened with changes that its file lacks.
+            let opened = engine.opened_with();
+            opened.is_none_or(|(at, _)| saved_since(bridge, &runtime, at))
+                && is_saved(bridge, &runtime, engine.changed_at().unwrap_or_default())
+        });
     Some(if saved { "saved" } else { UNSAVED })
+}
+
+/// Whether a place that was changed then, in Unix milliseconds and 0 for never,
+/// was saved since.
+fn is_saved(bridge: &BridgeServer, runtime: &str, changed_at: u64) -> bool {
+    let changed = std::time::UNIX_EPOCH + Duration::from_millis(changed_at);
+    changed_at == 0 || saved_since(bridge, runtime, changed)
 }
 
 fn saved_since(bridge: &BridgeServer, runtime: &str, changed: std::time::SystemTime) -> bool {
@@ -4097,7 +4099,13 @@ fn tell_persistence(
     runtime_id: Option<&str>,
     parameters: &Value,
 ) {
-    if studio_edit_persists(operation, writes_studio_directly, result) {
+    // The plugin misses attributes, tags and terrain where Studio keeps no steps
+    // to undo.
+    let unseen = operation == op::LUAU
+        && result["changed"] == false
+        && (parameters["code"].as_str()).is_none_or(crate::app::mcp::replay::builds)
+        && persistence(bridge, runtime_id, Some(0)) == Some(UNSAVED);
+    if unseen || studio_edit_persists(operation, writes_studio_directly, result) {
         report_persistence(result, bridge, runtime_id, parameters);
     }
     if operation == op::PLAY_STOP && parameters["restart"] != true {
@@ -4134,9 +4142,6 @@ fn report_persistence(
         sessions::scripts(files.filter_map(Value::as_str))
     };
     sessions::outdate(&runtime, changed);
-    if let Ok(pid) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime) {
-        crate::studio::headless::note_change(pid);
-    }
     if team_create != Some(false) || !crate::daemon::request_takes_notices() {
         return;
     }
