@@ -2805,11 +2805,20 @@ mod tests {
             });
             let execute = sample.function(|at| vec![mov(19, 0), call(at + 4, logged), RET]);
             sample.function(|at| vec![load(0, 1, 0), call(at + 4, execute), RET]);
-            assert_eq!(
-                serializer(&sample.image()).ok(),
-                works.then_some(Serializer { factory, execute }),
-                "{form}"
-            );
+            let right = Serializer { factory, execute };
+            let expected = works.then_some(right);
+            assert_eq!(serializer(&sample.image()).ok(), expected, "{form}");
+            // Renium Studio has a call of its own there.
+            let changed = sample.function(|_| vec![RET]);
+            let there = sample.exchange(execute + 4, call(execute + 4, changed));
+            let mut image = sample.image();
+            assert_ne!(serializer(&image).ok(), Some(right), "{form}");
+            let words = [&(execute + 4).to_le_bytes()[..], &there.to_le_bytes()].concat();
+            let running = image.function(execute).unwrap().to_vec();
+            image.put_back(&words).unwrap();
+            assert_eq!(serializer(&image).ok(), expected, "{form}");
+            assert_ne!(image.function(execute).unwrap(), running);
+            assert_eq!(*image.running(execute).unwrap(), running);
         }
     }
 
