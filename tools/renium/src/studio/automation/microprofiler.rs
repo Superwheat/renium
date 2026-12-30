@@ -270,6 +270,7 @@ fn withhold_answer(result: &mut Value, captures: &[(String, Value)]) {
         ("viewport", "pictures"),
         ("side", "runtimes"),
         ("device", "devices"),
+        ("processors", "processors"),
     ] {
         let seen: BTreeSet<_> = (captures.iter())
             .filter_map(|(_, measured)| measured[key].as_str())
@@ -378,7 +379,14 @@ pub(super) fn compare_variants(path: &Path, names: &[&str], budget: f64) -> Resu
             "The recording was full before the end: {count} rounds are in it"
         ));
     }
-    for key in ["viewport", "errors", "others", "slowed"] {
+    for key in [
+        "viewport",
+        "errors",
+        "others",
+        "processors",
+        "efficiencyCores",
+        "slowed",
+    ] {
         if measured[key].is_string() {
             result[key] = measured[key].clone();
         }

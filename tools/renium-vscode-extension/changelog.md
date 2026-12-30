@@ -4,6 +4,10 @@
 
 ### Improved
 
+- **`perf` measures Studio on one group of processors.** Where a computer's processors fall into groups with a cache each, as on many Ryzens, Windows and Linux move Studio between them, and one scene measured far apart within minutes. `rbx perf` and chunks that time frames now hold Studio on one group while they measure, and `processors` names it. `others` counts what other programs took of that group. On a Mac, which lets nobody choose, `efficiencyCores` says when much of Studio's work ran on the slow cores.
+- **Films say how they were made.** `rs`, `re` and `rf` name the graphics `level`, and `re` and `rf` tell in `gameTime` from when to when a film runs by `workspace:GetServerTimeNow()`, for `--at-game`.
+- Films last up to an hour (`--max-seconds 3600`), no longer 5 minutes, and a longer time is refused before anything starts.
+- `slowestFrames` of `rbx perf` ranks frames by the game's part. A frame that Renium or Studio made long, as when a command loads, stands under `notTheGames`, and `recorder` says when starting, ending and reading the recording held the game up.
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
@@ -14,6 +18,7 @@
 
 ### Fixed
 
+- **`rbx rs --size` keeps the graphics level you set.** After `rbx gfx set --play 8` it filmed at the best level, 21, and nothing said so. Only where the level is automatic it still takes the best. A picture of something far off, which a low level does not draw, still takes the best and says so.
 - **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
 - On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.
 - On Linux a command that waited for an update no longer ends with "Could not start the Renium daemon".

@@ -2,6 +2,7 @@ pub(crate) mod captures;
 #[cfg(windows)]
 mod card;
 pub(crate) mod contents;
+pub(crate) mod cores;
 #[cfg(target_os = "linux")]
 pub(crate) mod desktop;
 pub(crate) mod files;

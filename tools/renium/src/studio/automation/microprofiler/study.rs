@@ -251,9 +251,14 @@ impl Row {
         self.at / 1000.0
     }
 
+    /// What Studio and Renium did in it, which players do without.
+    fn foreign(&self) -> f64 {
+        self.split[Part::Studio as usize] + self.split[Part::Renium as usize]
+    }
+
     /// What the CPU did for the game: its work without what Studio and Renium did.
     fn game(&self) -> f64 {
-        self.cpu() - self.split[Part::Studio as usize] - self.split[Part::Renium as usize]
+        self.cpu() - self.foreign()
     }
 
     /// What the frame needed, however long a cap or the display made it wait: the
@@ -959,7 +964,8 @@ impl Study {
     /// How much a frame has of what the worst ones are chosen by.
     fn much(&self, row: &Row, touched: &[u32], worst: Option<&Worst>) -> f64 {
         match worst {
-            None | Some(Worst::Frame) => self.length(row),
+            None => self.length(row) - row.foreign(),
+            Some(Worst::Frame) => self.length(row),
             Some(Worst::Game) => row.game(),
             Some(Worst::Gpu) => row.gpu.unwrap_or(0.0),
             Some(Worst::Part(part)) => row.split[*part],
@@ -2117,10 +2123,13 @@ impl Study {
         if self.events > 0 {
             answer["since"] = self.since(&tree, question);
         }
-        let slowest = self.slow.iter().map(|(row, ms, taken)| {
+        if let Some(told) = self.not_the_games() {
+            answer["notTheGames"] = json!(told);
+        }
+        let slowest = self.slow.iter().map(|(row, _, taken)| {
             let row = &self.rows[*row];
             let longer = self.longer(&tree, row, taken);
-            let mut told = json!({"frame": row.id, "s": rounded(row.second()), "ms": rounded(*ms), "gpuMs": shown_gpu(row.gpu), "split": split_words(&row.split), "longer": longer});
+            let mut told = json!({"frame": row.id, "s": rounded(row.second()), "ms": rounded(self.length(row)), "gpuMs": shown_gpu(row.gpu), "split": split_words(&row.split), "longer": longer});
             if let Some(since) = row.since {
                 told["sinceEvent"] = json!(rounded(since));
             }
@@ -2128,6 +2137,34 @@ impl Study {
         });
         answer["slowestFrames"] = slowest.collect();
         Ok(answer)
+    }
+
+    /// The long frames that Studio or Renium made long, not the game.
+    fn not_the_games(&self) -> Option<String> {
+        let usual = quantile(self.rows.iter().map(|row| self.length(row)).collect(), 0.5);
+        let long = |row: &&Row| {
+            let ms = self.length(row);
+            ms > usual * 1.5 && row.foreign() > (ms - usual) / 2.0
+        };
+        let mut long = Vec::from_iter(self.rows.iter().filter(long));
+        long.sort_by(|a, b| self.length(b).total_cmp(&self.length(a)));
+        let told = long.iter().take(SLOW_FRAMES).map(|row| {
+            let [studio, renium] =
+                [Part::Studio, Part::Renium].map(|part| rounded(row.split[part as usize]));
+            format!(
+                "{} at {} s {} ms (Renium {renium}, Studio {studio})",
+                row.id,
+                rounded(row.second()),
+                rounded(self.length(row))
+            )
+        });
+        let told = Vec::from_iter(told).join(", ");
+        (!long.is_empty()).then(|| {
+            format!(
+                "{} long frames come from Renium, the chunks you run included, or from Studio itself, so no player has them: {told}",
+                long.len()
+            )
+        })
     }
 
     /// What a frame took longer than all of them do on average.
@@ -2717,7 +2754,7 @@ mod tests {
     fn a_long_frame_is_explained_by_the_threads_it_waited_for() {
         use Did::{Enter, Leave};
         let timers = [
-            ("Qt", "$Event"),
+            ("Render", "Perform"),
             ("Physics", "worldStep"),
             ("Runtime", "Sleep"),
             ("Http", "Request"),
@@ -2741,13 +2778,43 @@ mod tests {
         let answer = study.summed().answer(&question(None), None).unwrap();
         assert_eq!(
             answer["splitMs"],
-            json!({"physics": 1.0, "studio": 7.0, "waiting": 7.0})
+            json!({"physics": 1.0, "render": 7.0, "waiting": 7.0})
         );
         assert_eq!(
             answer["slowestFrames"][0]["longer"],
-            json!(["+15 main > Qt/$Event (Studio's own, usually 7)"])
+            json!(["+15 main > Render/Perform (usually 8)"])
         );
         assert!(answer["scopes"].to_string().contains("Http/Request"));
+    }
+
+    #[test]
+    fn a_frame_that_renium_made_long_is_not_one_of_the_games() {
+        use Did::{Enter, Leave};
+        let timers = [("Script", "Script_Pets"), ("Script", RENIUM)];
+        let frame = |(pets, renium): (u64, u64)| {
+            let main = vec![
+                Enter(0, 0),
+                Leave(pets, 0),
+                Enter(pets, 1),
+                Leave(pets + renium, 1),
+            ];
+            (pets + renium, vec![main])
+        };
+        let frames = [(400, 0), (400, 10), (900, 0), (400, 10), (400, 2400)].map(frame);
+        let mut study = Study::new();
+        study.segment(sample(&timers, &["RBX Main"], &frames), &question(None));
+        let answer = study.summed().answer(&question(None), None).unwrap();
+        let slowest = &answer["slowestFrames"][0];
+        assert_eq!(
+            (&slowest["ms"], &slowest["split"]),
+            (&json!(9.0), &json!("scripts 9")),
+            "{answer}"
+        );
+        let told = answer["notTheGames"].as_str().unwrap();
+        assert!(
+            told.starts_with("1 long frames") && told.contains(" 28 ms (Renium 24, Studio 0)"),
+            "{told}"
+        );
     }
 
     #[test]

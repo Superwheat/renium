@@ -677,14 +677,20 @@ function BridgePluginRuntime.start(context)
 		inside = whenNeeded("BridgeVisit").inside,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
+		level = function()
+			local settings = renderQuality.handle({}).settings
+			return if RunService:IsEdit() then settings.edit else settings.play
+		end,
+		bestLevel = renderQuality.maximum,
 		enlarge = function(undo, size, level)
 			-- Studio drops a level that was written right before the size changes, so
 			-- the level is read before the size and set after it.
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			local own = renderQuality.handle({}).settings[shown]
+			level = level or (if own > 0 then own else renderQuality.maximum)
 			if shown == "play" and own == 0 then
 				local device = if size then RuntimeApi.enlarge(undo, size) else nil
-				local lent = renderQuality.whileDrawn(undo, level or renderQuality.maximum)
+				local lent = renderQuality.whileDrawn(undo, level)
 				if device then
 					device.quality = lent
 				end
@@ -698,7 +704,7 @@ function BridgePluginRuntime.start(context)
 			end
 			table.insert(undo, putBack)
 			local device = if size then RuntimeApi.enlarge(undo, size) else nil
-			set = renderQuality.handle({ action = "set", values = { [shown] = level or renderQuality.maximum } })
+			set = renderQuality.handle({ action = "set", values = { [shown] = level } })
 			set.before[shown] = own
 			if device then
 				table.insert(undo, putBack)
@@ -736,6 +742,7 @@ function BridgePluginRuntime.start(context)
 		end, os.clock, task.wait),
 		encodeBuffer = function(data) return buffer.tostring(EncodingService:Base64Encode(data)) end,
 		runtimeId = Config.bridgeRuntimeId, client = Config.bridgeRole == "play-client",
+		serverTime = function() return workspace:GetServerTimeNow() end,
 		edit = Config.bridgeRole == "edit",
 		newId = function() return HttpService:GenerateGUID(false) end,
 		delay = task.delay, cancel = task.cancel, spawn = task.spawn, wait = task.wait,

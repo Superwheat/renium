@@ -194,6 +194,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     }
 
     let resuming = Arc::clone(&automation_state);
+    thread::spawn(crate::system::cores::release_left);
     thread::spawn(move || resuming.collab().resume_all());
 
     println!(
