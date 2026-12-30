@@ -480,6 +480,10 @@ int main() {
     check(renium_history::Understood(steps));
     keep(oldest, 4).instance.reset();
     check(!renium_history::Understood(steps));
+    steps.all.clear();
+    check(renium_history::Understood(steps));
+    steps.undone = {};
+    check(!renium_history::Understood(steps));
     steps.~Steps();
 
     // A helper that suppressed in another way is still a predecessor.
