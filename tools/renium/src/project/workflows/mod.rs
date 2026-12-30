@@ -5047,7 +5047,7 @@ mod tests {
             ("work with a friend on one project", "rbx collab: ", ""),
             ("move the character", "rbx go: ", "Roblox: "),
             ("find where a function is used", "rbx sg: ", ""),
-            ("publish the game", "rbx publish: ", "## Publish from"),
+            ("publish the game", "rbx publish: ", "## Publish a game"),
             ("run code on the server", "rbx l: ", ""),
             ("turn off automatic updates", "rbx upd auto: ", ""),
             ("read a datastore in the test", "rbx play --saves: ", ""),
