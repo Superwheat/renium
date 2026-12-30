@@ -499,7 +499,7 @@ fn work(args: &WorkerArgs, passing: bool) -> Result<()> {
     }
 }
 
-fn identity(pid: u32) -> Option<String> {
+pub(crate) fn identity(pid: u32) -> Option<String> {
     update::process_start_identity(pid)
 }
 

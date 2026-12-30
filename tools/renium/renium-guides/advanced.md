@@ -37,6 +37,7 @@ Without a window:
 - After 30 minutes without a command it closes. Changes that were not saved come back with the next `so --headless`; of a published place it names the copy they are in.
 - It keeps no undo history, so `ChangeHistoryService:Undo()` takes nothing back. `rbx rev` takes back pushes as always, and `rbx ps -s SERVICE --replace-studio` puts a service in Studio back to what the files have.
 - Commands of Studio's window (its menus, layout, publishing with Studio's login) say that there is none.
+- `rbx cfg set studioHeadlessTurns true` opens the further Studios of [`rbx turn --copy`](links.md) without a window, so more of them fit. `rbx perf` measures no frames there: `rbx turn NAME 5 WHY --copy --window` waits for one with a window.
 - `rbx` looks for `renium-headless` beside itself and in `renium-engine`; `rbx cfg set studioHeadlessProgram PATH` names another place.
 - On Linux its first start fetches Roblox Studio, which takes a few minutes. The user signs in once by starting `renium-studio` on that computer; that needs a display, and headless Studio then uses the same sign-in.
 

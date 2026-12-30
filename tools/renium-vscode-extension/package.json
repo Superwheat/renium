@@ -545,6 +545,12 @@
           "scope": "resource",
           "description": "Open places in Studio without a window. Shared with rbx cfg set studioHeadless true. Needs headless Renium Studio."
         },
+        "renium.studioHeadlessTurns": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Open the further Studios of rbx turn --copy without a window. Shared with rbx cfg set studioHeadlessTurns true --scope user. Needs headless Renium Studio."
+        },
         "renium.studioProgram": {
           "type": "string",
           "default": "",

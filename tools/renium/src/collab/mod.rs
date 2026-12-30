@@ -1,6 +1,6 @@
 pub(crate) mod command;
 pub(crate) mod document;
-mod merge;
+pub(crate) mod merge;
 pub(crate) mod mirror;
 pub(crate) mod relay;
 pub(crate) mod room;

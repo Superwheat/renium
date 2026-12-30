@@ -79,13 +79,17 @@ end
 mine:add(build("TextLabel", "Row", { TextSize = 18, Size = NARROW }))
 window.Size = WIDE
 
+local function luaScript(name, source)
+	return build("Script", name, { Source = source })
+end
 local services = {
+	ServerScriptService = build("ServerScriptService", "Scripts", {}, luaScript("Main", "new"), luaScript("Twice", "old"), luaScript("Twice", "new"), build("Folder", "Shop", {}, luaScript("Prices", "old"))),
 	StarterGui = starter,
 	Players = { LocalPlayer = { FindFirstChildOfClass = function() return shown end } },
 }
 local PlayEdits = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgePlayEdits.module.luau"), {
 	debugName = "BridgePlayEdits",
-	environment = { game = { GetService = function(_, name) return services[name] end }, typeof = typeof },
+	environment = { game = { GetService = function(_, name) return services[name] end, FindService = function(_, name) return services[name] end }, typeof = typeof },
 })()
 local api = PlayEdits.create({
 	pathOf = Identity.getRefPathParts,
@@ -137,4 +141,14 @@ assert(give("Window.Tip", { Size = NARROW }).missing[1] == "Trade.Window.Tip")
 local kept = give("Window", { Size = UDim2.new(0, 1, 0, 1) })
 assert(kept.shown == 0 and kept.kept[1] == "Trade.Window.Size")
 assert(window.Size == WIDE, "what a script has set stays")
+
+local function others(...)
+	local scripts = {}
+	for _, path in { ... } do
+		table.insert(scripts, { path = string.split(`ServerScriptService.{path}`, "."), class = "Script", source = "new" })
+	end
+	return table.concat(api.otherScripts({ scripts = scripts }).others, " ")
+end
+assert(others("Main", "Twice", "Gone", "Shop.Gone") == "", "a script that is right or gone is no other one")
+assert(others("Main", "Shop.Prices") == "ServerScriptService.Shop.Prices")
 print("Edits of the interface reach a running Play: the element, the clones of a template, nothing a script holds")

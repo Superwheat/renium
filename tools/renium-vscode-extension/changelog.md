@@ -4,6 +4,7 @@
 
 ### New
 
+- **Agents that share one project try their work side by side.** `rbx turn NAME --copy` gives an agent a copy of the project of its own to edit in, and `rbx turn NAME 5 "test the locks" --copy -- bash locks.sh` runs a test there: in the project's Studio when that is free, else in a further one that Renium opens from the copy, as long as the memory has room for it, and closes again. The turn takes in what others finished meanwhile, so a test prepared an hour ago still fits. `rbx turn NAME --keep` merges the work into the project, line by line, and stops where two changed the same. In a trial at ten times the speed of a real day, with 11 agents and the free memory of a computer with 31 GB, a test waited over 40% less for its Studio, 18 ran instead of 11 in the same time, and nobody's work was lost.
 - **`rbx test --offline` now runs most game code without Studio.** Tests make and move instances (`Instance.new`, `Clone`, `PivotTo`, tags, attributes), hear their events in Studio's order, and cast rays, spheres and boxes against the parts of the place by their real shape. Frames, tweens, remotes, players with a character, a client's camera, health, data stores in memory, `RaycastParams`, `Content`, `Font`, `BrickColor`, `EncodingService` and more work too, checked value by value against Studio. `fire` sets off any event and `fake` stands in for what only Roblox has. A test named `NAME.client.spec.luau` runs as the client.
 - **Take a map out of a running test.** `rbx mep Workspace.Map -o map.rbxm --server` writes an instance as it is in Play, with what scripts built, and `model("map.rbxm")` loads it in an offline test.
 - **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
@@ -11,6 +12,8 @@
 
 ### Improved
 
+- A place in line for `rbx turn` stays for 2 hours, no longer 5 minutes, when an agent's app ends the command that waits. The same command again waits at that place, and one with other minutes or another reason changes them.
+- A Play with other scripts (`rbx play --with`) asks its server whether it really has them. Where it does not, it ends and starts once more, and says so if that does not help.
 - `Random` with a seed and `JSONEncode` give the same results in `rbx test --offline` as in Studio.
 - Tests without Studio that compute much with `CFrame` take less than half the time.
 - A long answer of `rbx test --offline` names the file that has all of it, as `rbx l` does.
