@@ -105,12 +105,15 @@ pub(crate) fn live_gamepad(_: u32, runtime: &str) -> Result<Option<String>> {
 }
 
 pub(crate) fn open_native_input(pid: u32, runtime: &str, init: &GamepadInitialState) -> Result<()> {
-    let player = match headless::of(pid) {
-        Some(session) => Player::View(session.view(pid, true)?),
-        None => {
-            let manager = InputManager::of(pid, &init.place_name, &init.nonce)?;
-            Player::Manager(Arc::new(Mutex::new(manager)))
+    let manager = InputManager::of(pid, &init.place_name, &init.nonce);
+    let player = match (manager, headless::of(pid)) {
+        (Ok(manager), _) => Player::Manager(Arc::new(Mutex::new(manager))),
+        // An older Studio without a window takes a player's input only from
+        // the program that runs it.
+        (Err(_), Some(session)) if !init.player_name.is_empty() => {
+            Player::View(session.view(pid, true)?)
         }
+        (Err(error), _) => return Err(error),
     };
     let client = Client {
         player,

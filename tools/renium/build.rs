@@ -655,6 +655,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_players_windows.h".to_string(),
         "native/renium_settings_wait.h".to_string(),
         "native/renium_test_copy.h".to_string(),
+        "native/renium_player_input.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_slot_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
@@ -790,6 +791,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_mesh_wait_macos.h");
     println!("cargo:rerun-if-changed=native/renium_settings_wait.h");
     println!("cargo:rerun-if-changed=native/renium_test_copy.h");
+    println!("cargo:rerun-if-changed=native/renium_player_input.h");
     println!("cargo:rerun-if-changed=native/renium_saves.h");
     println!("cargo:rerun-if-changed=native/renium_saves_macos.h");
     println!("cargo:rerun-if-changed=native/renium_pace_macos.mm");
@@ -1220,6 +1222,7 @@ fn main() {
             tests.push(("requests", Path::new("native/tests/requests_macos.cpp")));
             tests.push(("mesh-wait", Path::new("native/tests/mesh_wait.cpp")));
             tests.push(("test-copy", Path::new("native/tests/test_copy.cpp")));
+            tests.push(("player-input", Path::new("native/tests/player_input.cpp")));
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push(("weak", Path::new("native/tests/weak.cpp")));
@@ -1250,6 +1253,8 @@ fn main() {
             build_native_test(&out_dir, "mesh-wait", mesh_wait, &native_digest);
             let test_copy = Path::new("native/tests/test_copy.cpp");
             build_native_test(&out_dir, "test-copy", test_copy, &native_digest);
+            let player_input = Path::new("native/tests/player_input.cpp");
+            build_native_test(&out_dir, "player-input", player_input, &native_digest);
             build_windows(&out_dir, &native_digest);
             embed_windows_manifest(&out_dir);
         }

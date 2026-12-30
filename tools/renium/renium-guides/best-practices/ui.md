@@ -17,7 +17,7 @@ Good: it looks like the game's other screens and works on the smallest phone.
    - What a script sets (`CellSize`, the camera of a ViewportFrame): try two or three values there, `lc 'me.PlayerGui.Shop.Window.Cards.Dog.View.CurrentCamera.CFrame *= CFrame.new(0, 0, -2)'` and `sc -p 1` after each, and write the one that fits into the file.
    - A design: `sc -p 1 --like design/Shop.html` (or a picture) names every box and text that is off. Fix those and stop.
    - Other languages: `sg --untranslated --in StarterGui.Shop`, the translations as a CSV file (`mip LocalizationService -m Texts.csv --push`, data guide), then `dev set "Samsung Galaxy A06" --preview StarterGui.Shop --language de,ar`.
-   - Gamepad: `inp -p 1 key DPadDown wait 200 key DPadDown`; `changed` has the way of the selection.
+   - Gamepad: `inp -p 1 key DPadDown wait 200 key DPadDown`; `changed` has the way of the selection and the virtual cursor. For a game with a controller interface start with `--device "Xbox One"`.
 
 - Landscape screens: small phones 705x338 and 666x374, tablet 1179x818. The top 58 px belong to Roblox's bar; a ScreenGui starts below it unless `IgnoreGuiInset` is on. With touch the jump button takes 70x70 px, 25 from the right and 20 from the bottom (tablet 120x120, 50 and 90), the thumbstick the lower left 40%.
 - `TextSize` is the CSS size times 1.21 (Fredoka One), 1.22 (Montserrat), 1.26 (Builder Sans) or 1.17 (Roboto), in whole pixels.

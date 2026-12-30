@@ -25,8 +25,9 @@ local MAX_WEAK_LINES = 4
 local MAX_BUTTONS = 6
 local MAX_SOUNDS = 4
 local MAX_GONE = 4
-local MAX_SELECTED = 6
+local MAX_SELECTED = 24
 local MAX_BETWEEN = 10
+local NOTHING_SELECTED = "nothing"
 local TEXT_CHARS = 40
 
 -- The settings a picture of an element depends on, by what a change in one
@@ -47,6 +48,28 @@ local FIELDS = {
 local function excerpt(line: string, from: number): string
 	local cut = if #line - from < TEXT_CHARS then #line + 1 else utf8.offset(line, 0, from + TEXT_CHARS)
 	return `'{if from > 1 then "..." else ""}{string.sub(line, from, cut - 1)}{if cut <= #line then "..." else ""}'`
+end
+
+-- A way through several elements, which names what they all stand in only once.
+local function wayOf(went: { string }): string
+	local within
+	for _, path in went do
+		if path ~= NOTHING_SELECTED then
+			within = within or path
+			while string.sub(path, 1, #within) ~= within do
+				within = string.match(within, "^(.*%.)[^.]+%.?$") or ""
+			end
+		end
+	end
+	local shared = string.match(within or "", "^.+%.$") or ""
+	local steps = {}
+	for index, path in went do
+		steps[index] = if path == NOTHING_SELECTED then path else string.sub(path, #shared + 1)
+	end
+	if #steps > MAX_SELECTED then
+		steps = { steps[1], `{#steps - MAX_SELECTED + 1} more`, table.unpack(steps, #steps - MAX_SELECTED + 3) }
+	end
+	return `{if shared == "" then "" else `in {string.sub(shared, 1, -2)}: `}{table.concat(steps, " -> ")}`
 end
 
 local function brief(value): string
@@ -538,23 +561,21 @@ function BridgeScreen.create(gui, followSounds, followed)
 		return nil
 	end
 
-	-- What a gamepad has selected or points at, and whether that changed.
+	-- What a gamepad has selected, where its virtual cursor is, and whether the
+	-- one or the other changed.
 	local function selection(): (string?, boolean)
-		local went, told = watched.selected, {}
-		local changed = #went > 1
-		if #went > MAX_SELECTED then
-			went = { went[1], `{#went - MAX_SELECTED + 1} more`, table.unpack(went, #went - MAX_SELECTED + 3) }
-		end
-		local pointed = gui.padPointsAt()
-		if changed then
-			table.insert(told, `selected {table.concat(went, " -> ")}`)
-		elseif gui.padInUse() and (pointed == nil or went[1] ~= "nothing") then
+		local went, cursor, told = watched.selected, watched.cursor, {}
+		local reselected, switched = #went > 1, #cursor > 1
+		local inUse, on = gui.padInUse(), cursor[#cursor] == "on"
+		if reselected then
+			table.insert(told, `selected {wayOf(went)}`)
+		elseif inUse and (not on or went[1] ~= NOTHING_SELECTED) then
 			table.insert(told, `selected {went[1]}, as before`)
 		end
-		if pointed then
-			table.insert(told, `the gamepad's pointer is on {pointed}`)
+		if inUse or on or switched then
+			table.insert(told, `virtual cursor {table.concat(cursor, " -> ")}{if on then ` {gui.cursorPlace()}` else ""}`)
 		end
-		return if #told > 0 then table.concat(told, "; ") else nil, changed
+		return if #told > 0 then table.concat(told, "; ") else nil, reselected or switched
 	end
 
 	-- Finds out whether the numbers that went one up or down since `watch` do
@@ -812,22 +833,26 @@ function BridgeScreen.create(gui, followSounds, followed)
 		return if selected then `{nothing}; {selected}` else nothing
 	end
 
-	local following
-	local function followSelection(): { string }
-		local went = { gui.selected() }
-		following = gui.onSelected(function()
-			local now = gui.selected()
+	local following = {}
+	local function follow(read: () -> string, onChange): { string }
+		local went = { read() }
+		local connection = onChange(function()
+			local now = read()
 			if now ~= went[#went] then
 				table.insert(went, now)
 			end
 		end)
+		table.insert(following, connection)
 		return went
 	end
 
 	local function forget()
 		if watched then
 			watched.heard.stop()
-			following:Disconnect()
+			for _, connection in following do
+				connection:Disconnect()
+			end
+			table.clear(following)
 			watched = nil
 		end
 	end
@@ -872,7 +897,8 @@ function BridgeScreen.create(gui, followSounds, followed)
 			facing = workspace.CurrentCamera.CFrame.LookVector,
 			menu = gui.menuOpen(),
 			prompts = gui.prompts(),
-			selected = followSelection(),
+			selected = follow(gui.selected, gui.onSelected),
+			cursor = follow(gui.cursor, gui.onCursor),
 			pressed = gui.lastPress.object,
 			heard = listen(),
 			between = {},

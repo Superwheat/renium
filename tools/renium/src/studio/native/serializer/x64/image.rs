@@ -308,6 +308,26 @@ impl<'a> PeImage<'a> {
         }
     }
 
+    /// The function around an address, whether it has an unwind entry or not.
+    pub(crate) fn around(&self, rva: usize) -> Option<usize> {
+        self.function_of(rva).or_else(|| self.leaf_of(rva))
+    }
+
+    /// The code around an address as it lies there, also what only a jump
+    /// table leads to.
+    pub(crate) fn listing(&self, rva: usize) -> Option<Vec<Instruction>> {
+        let (begin, end) = match self.unwind_entry(rva).ok()? {
+            Ok((begin, end, _)) => (begin as u64, end as u64),
+            Err(_) => {
+                let leaf = self.leaf_of(rva)? as u64;
+                (leaf, instructions(self, leaf)?.last()?.next_ip())
+            }
+        };
+        let bytes = self.bytes(begin, end)?;
+        let code = Decoder::with_ip(64, bytes, begin, DecoderOptions::NONE);
+        Some(code.into_iter().collect())
+    }
+
     pub(crate) fn string(&self, rva: usize) -> Result<&'a str> {
         let start = self.rva_to_offset(rva)?;
         let bytes = &self.bytes[start..];
@@ -421,7 +441,7 @@ impl<'a> PeImage<'a> {
             .references(targets)
             .into_iter()
             .filter_map(|(target, site)| {
-                let function = self.function_of(site).or_else(|| self.leaf_of(site))?;
+                let function = self.around(site)?;
                 Some((target, function))
             })
             .collect::<Vec<_>>();
@@ -486,7 +506,7 @@ impl<'a> PeImage<'a> {
         };
         // The same bytes may be a part of something else.
         let read = |(place, at): (usize, usize)| {
-            let code = instructions(self, self.function_of(at)? as u64)?;
+            let code = self.listing(at)?;
             let mut around = (code.iter()).filter(|i| (i.ip()..i.next_ip()).contains(&(at as u64)));
             let read = around.find(|i| {
                 i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() == place as u64
@@ -503,6 +523,16 @@ impl<'a> PeImage<'a> {
             .filter_map(named)
             .filter_map(read)
             .collect()
+    }
+
+    /// The slots in writable data that point at this from the start.
+    pub(crate) fn variables(&self, target: usize) -> Vec<usize> {
+        let Ok((section, bytes)) = self.section_bytes(b".data") else {
+            return Vec::new();
+        };
+        let address = (self.image_base + target).to_le_bytes();
+        let slots = memmem::find_iter(bytes, &address).map(|at| section.virtual_address + at);
+        slots.filter(|at| at % 8 == 0).collect()
     }
 
     /// The slots in read-only data that point at one of `targets`.

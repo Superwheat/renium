@@ -136,7 +136,8 @@ fn check_locators(
         NativeOperation::TestPanels
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
-        | NativeOperation::TestCopy => return panels::probe(memory, studio, operation),
+        | NativeOperation::TestCopy
+        | NativeOperation::PlayerInput => return panels::probe(memory, studio, operation),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
         NativeOperation::SignIn => return layout::probe_sign_in(memory, loaded, studio),

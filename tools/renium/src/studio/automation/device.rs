@@ -1,5 +1,6 @@
 use super::*;
 use crate::cli::StudioDeviceArgs;
+use crate::studio::native::serializer::disconnect_gamepad_runtimes;
 
 pub(crate) fn parse_action(text: &str) -> std::result::Result<String, String> {
     if ends_simulation(text) {
@@ -117,6 +118,30 @@ fn close_stopped_toolbar(
     Ok(())
 }
 
+/// Connects a console's gamepad, and takes it away with the console. Returns
+/// whether there is one now.
+fn follow(bridge: &BridgeServer, target: BridgeTarget, runtime: &str, answer: &mut Value) -> bool {
+    // Until then Studio gives the device a keyboard and a mouse.
+    if answer["device"].is_object()
+        && let Ok(pid) = bridge.studio_pid_for_runtime(target, runtime)
+    {
+        crate::studio::bridge::await_calls(pid);
+    }
+    if answer["device"]["form"] != "Console" {
+        let mut runtimes = vec![runtime.to_owned()];
+        // An ordinary Play has the gamepad of its Edit window.
+        let info = bridge.cached_bridge_info_for_runtime(target, runtime);
+        runtimes.extend(info.ok().map(|info| info.launch_edit_runtime_id.clone()));
+        disconnect_gamepad_runtimes(&runtimes);
+        return false;
+    }
+    let connected = input::connect_gamepad(bridge, target, runtime);
+    if let Err(error) = &connected {
+        answer["gamepadNote"] = json!(format!("The console has no gamepad: {error:#}"));
+    }
+    connected.is_ok()
+}
+
 fn play_clients(bridge: &BridgeServer, edit: &str, player: Option<&str>) -> Result<Vec<Value>> {
     let mut clients = PlayState::read(bridge, edit, None)?.running;
     if clients.is_empty() {
@@ -219,6 +244,18 @@ fn run_on_clients(
     {
         session(answer["configuration"].clone())?;
     }
+    if switches {
+        for (client, answer) in clients.iter().zip(&mut answers) {
+            let runtime = client["runtimeId"].as_str().unwrap_or_default();
+            if let Ok(answer) = answer
+                && follow(bridge, BridgeTarget::Client, runtime, answer)
+            {
+                let read = json!({ "action": "status" });
+                let status = call(bridge, BridgeTarget::Client, runtime, read);
+                answer["inputCapabilities"] = status?["inputCapabilities"].take();
+            }
+        }
+    }
     if answers.len() == 1 || answers.iter().all(Result::is_err) {
         let mut answer = answers.swap_remove(0)?;
         answer["configuration"].take();
@@ -282,6 +319,9 @@ pub(super) fn run(
         bridge.keep_device(edit, configuration)?;
     }
     close_stopped_toolbar(bridge, BridgeTarget::Edit, edit, &mut result)?;
+    if matches!(result["action"].as_str(), Some("set" | "stop")) {
+        follow(bridge, BridgeTarget::Edit, edit, &mut result);
+    }
     Ok(compact_json(result))
 }
 
@@ -303,6 +343,13 @@ pub(super) fn prepare(
     own_processes: bool,
 ) -> Result<Option<Value>> {
     let Some(mut request) = device.cloned() else {
+        // A test that somebody ended in Studio takes its console along, but not
+        // the gamepad.
+        if input::console_gamepad(bridge, edit).is_some() {
+            let request = json!({ "action": "status" });
+            let mut status = call(bridge, BridgeTarget::Edit, edit, request)?;
+            follow(bridge, BridgeTarget::Edit, edit, &mut status);
+        }
         return Ok(None);
     };
     let stops = request["action"] == "stop";
@@ -323,6 +370,7 @@ pub(super) fn prepare(
     if stops {
         close_toolbar(bridge, BridgeTarget::Edit, edit)?;
     }
+    follow(bridge, BridgeTarget::Edit, edit, &mut result);
     for key in [
         "ok",
         "action",
@@ -419,12 +467,9 @@ pub(super) fn restore_after_play(
 }
 
 pub(super) fn restore(bridge: &BridgeServer, edit: &str) -> Result<()> {
-    let restored = call(
-        bridge,
-        BridgeTarget::Edit,
-        edit,
-        json!({ "action": "restore" }),
-    )?;
+    let request = json!({ "action": "restore" });
+    let mut restored = call(bridge, BridgeTarget::Edit, edit, request)?;
+    follow(bridge, BridgeTarget::Edit, edit, &mut restored);
     if restored["simulating"] == false {
         close_toolbar(bridge, BridgeTarget::Edit, edit)?;
     }

@@ -89,26 +89,33 @@ pub(crate) fn find_panels(pid: u32) -> Result<()> {
     let build = lookup::Build::of(&process_executable_path(pid)?)?;
     let image = &build.image;
     let id = image.uuid.map(|byte| format!("{byte:02x}")).concat();
-    let path = crate::app::update::user_data_dir()?.join(format!("panels-{id}.txt"));
+    let name = format!("panels-{id}.txt");
     let rva = |address| address - image.base;
+    let lines = |calls: &[Call]| {
+        (calls.iter())
+            .map(|call| {
+                let (at, function) = (rva(call.at), rva(call.function));
+                format!("{} {at:x} {function:x}\n", call.what)
+            })
+            .collect::<String>()
+    };
+    // Of the places, a Studio without a window needs those of its player's
+    // input, and it reads no other folder.
+    if let Some(folder) = folder_of(pid) {
+        let own = lines(&build.player_input()?);
+        atomic_write_file(&folder.join(name), own.as_bytes())?;
+        return launch_guard(pid, LaunchGuard::FindPlayerInput).map(drop);
+    }
+    let path = crate::app::update::user_data_dir()?.join(name);
     let found = [
         build.panels(),
         build.mesh_wait(),
         build.settings_wait(),
         build.test_copy(),
+        build.player_input(),
     ];
-    let text = found
-        .iter()
-        .flatten()
-        .flatten()
-        .map(|call| {
-            format!(
-                "{} {:x} {:x}\n",
-                call.what,
-                rva(call.at),
-                rva(call.function)
-            )
-        })
+    let text = (found.iter().flatten())
+        .map(|calls| lines(calls))
         .collect::<String>();
     if fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
         atomic_write_file(&path, text.as_bytes())?;
@@ -295,6 +302,16 @@ mod tests {
             crate::tests::support::native_test("renium-test-copy-test")
                 .status()
                 .expect("run macOS test copy test")
+                .success()
+        );
+    }
+
+    #[test]
+    fn a_simulated_phone_keeps_no_keyboard_and_no_mouse() {
+        assert!(
+            crate::tests::support::native_test("renium-player-input-test")
+                .status()
+                .expect("run macOS player input test")
                 .success()
         );
     }

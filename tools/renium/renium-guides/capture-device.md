@@ -175,7 +175,7 @@ rbx dev off
 
 - `dev set` switches your running test in place, with the open window kept. Several names run in turn, each with its picture, readings and `looksWrong`, `off` among them is Studio without a device, and the last one stays.
 - Without Play it changes the Edit view until `dev off`. A device set for a test ends with it.
-- When the game reads the input type as it starts, begin with `play -s --device NAME` (one player). In a test with several clients the device comes a few seconds after they join.
+- When the game reads the input type as it starts, begin with `play -s --device NAME` (one player): a phone or tablet then has only touch from the first line on, a console only a gamepad. In a test with several clients the device comes a few seconds after they join.
 - With several clients it changes all of them, `-p N` one.
 - `--orientation portrait` works only where `StarterGui.ScreenOrientation` allows it. `--resolution 1280x720` sets a size of your own, and the game lays its interface out for it. `sc --size` only cuts the finished picture. To compare two Studios, give both the same size first: `dev set "Average Windows" --resolution 1280x720 --scaling fit`.
 - `--device` does not make Studio slower: see `rbx pf use NAME -p 1` in [performance-profiler](performance-profiler.md).

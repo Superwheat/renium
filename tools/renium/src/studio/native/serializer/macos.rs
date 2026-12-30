@@ -109,7 +109,8 @@ pub(super) fn probe_operation(
         NativeOperation::TestPanels
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
-        | NativeOperation::TestCopy => {
+        | NativeOperation::TestCopy
+        | NativeOperation::PlayerInput => {
             find_panels(pid)?;
             probe_file(&process_executable_path(pid)?, operation)
         }
@@ -159,7 +160,8 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::TestPanels
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait
-        | NativeOperation::TestCopy => {
+        | NativeOperation::TestCopy
+        | NativeOperation::PlayerInput => {
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
                 build.examine(operation, &mut |class, name| build.member(class, name))?;
@@ -172,6 +174,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
                     | NativeOperation::MeshWait
                     | NativeOperation::SettingsWait
                     | NativeOperation::TestCopy
+                    | NativeOperation::PlayerInput
             ) {
                 readings["runningOnly"] = "its open place".into();
             }
@@ -272,6 +275,8 @@ mod lookup;
 mod pace;
 #[path = "macos_panels.rs"]
 mod panels;
+#[path = "macos_player_input.rs"]
+mod player_input;
 #[path = "macos_properties.rs"]
 mod properties;
 #[path = "macos_requests.rs"]
@@ -540,6 +545,7 @@ enum LaunchGuard {
     SignIn = 2,
     FindPanels = 3,
     HoldPanels = 4,
+    FindPlayerInput = 5,
 }
 
 /// Protect an existing Edit process before it starts or closes Play children.
@@ -573,6 +579,7 @@ fn launch_guard(pid: u32, action: LaunchGuard) -> Result<UnixStream> {
                 LaunchGuard::SignIn => "share its sign-in with other Studios at once",
                 LaunchGuard::FindPanels | LaunchGuard::HoldPanels =>
                     "leave out of a test what it can do without",
+                LaunchGuard::FindPlayerInput => "keep a simulated device to its own input",
             }
         );
     }

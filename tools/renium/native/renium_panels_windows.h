@@ -89,10 +89,11 @@ static std::vector<Call> read(const BYTE* image)
     return calls;
 }
 
+// A call, or a jump in place of a last one.
 static bool isAsKnown(const BYTE* image, const Call& call)
 {
     std::int32_t distance = 0;
-    if (call.at + 5ull > headerOf(image)->OptionalHeader.SizeOfImage || image[call.at] != 0xe8)
+    if (call.at + 5ull > headerOf(image)->OptionalHeader.SizeOfImage || (image[call.at] & 0xfe) != 0xe8)
         return false;
     std::memcpy(&distance, image + call.at + 1, sizeof(distance));
     return call.at + 5 + distance == call.function;
@@ -174,6 +175,16 @@ static bool install()
     return installed = installed || redirect(parts);
 }
 
+static bool hasInput()
+{
+    constexpr DWORD kNow = 1000;
+    LASTINPUTINFO input{sizeof(input)};
+    return GetLastInputInfo(&input) && GetTickCount() - input.dwTime < kNow;
+}
+
+// Somebody types or points into this window.
+static bool isInHands() { return ::holdsForeground() && hasInput(); }
+
 struct Look
 {
     POINT pointer{};
@@ -184,13 +195,11 @@ struct Look
 // not only in passing.
 static bool isUsed(Look& last)
 {
-    constexpr DWORD kNow = 1000;
     constexpr int kStays = 3;
-    LASTINPUTINFO input{sizeof(input)};
     POINT pointer{};
     GetCursorPos(&pointer);
     const POINT before = std::exchange(last.pointer, pointer);
-    bool uses = GetLastInputInfo(&input) && GetTickCount() - input.dwTime < kNow;
+    bool uses = hasInput();
     if (uses && !::holdsForeground())
     {
         DWORD process = 0;

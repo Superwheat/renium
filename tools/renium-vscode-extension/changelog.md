@@ -14,6 +14,8 @@
 - `Random` with a seed and `JSONEncode` give the same results in `rbx test --offline` as in Studio.
 - Tests without Studio that compute much with `CFrame` take less than half the time.
 - A long answer of `rbx test --offline` names the file that has all of it, as `rbx l` does.
+- **A test on a console, a phone or a tablet starts with what such a player has, and with nothing else.** `rbx play -s --device "Xbox One"` has its gamepad from the game's first line on, and on all three keyboard and mouse stay off, also after a key you send, which still arrives. A game that chooses its interface by the player's input showed the one for a keyboard until a button was pressed, and one key brought it back.
+- `changed` in the answer of `rbx inp` has the whole way of a gamepad's selection, and with a gamepad in use it always says whether the virtual cursor is on, when it switched and what it is over.
 - `rbx ck --types` keeps what it found until a script or something it uses changes. A repeated check of a large game takes a fraction of a second, and one after a change reads only the scripts that can tell anything new. Checks of several agents share the results and take turns when little memory is free.
 - In a call with several commands, one whose Luau uses a module name that several modules have is refused before the first command runs.
 - **A kept check fails only when the game is wrong.** The sounds of the moment and things that vanish beside an input no longer fail it: `rbx do` tells them, and says once when one that came each time did not come.
