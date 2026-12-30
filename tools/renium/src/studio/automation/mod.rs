@@ -4671,7 +4671,8 @@ fn start_play_with_retries(
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
     let plan = match plan {
         PlayLaunchPlan::Play
-            if args.trial.is_some() && !edit.as_ref().is_ok_and(|pid| Trial::fits_play(*pid)) =>
+            if (args.trial.as_ref())
+                .is_some_and(|trial| !edit.as_ref().is_ok_and(|pid| trial.fits_play(*pid))) =>
         {
             PlayLaunchPlan::Multi(1)
         }
@@ -4680,6 +4681,7 @@ fn start_play_with_retries(
     let windows = plan.players().map(|players| u64::from(players) + 1);
     shortage::before_play(edit.as_ref().ok().copied(), windows);
     if plan.players().is_none()
+        && args.trial.is_none()
         && let Some(engine) = edit.ok().and_then(crate::studio::headless::of)
     {
         engine.expect_test(plan == PlayLaunchPlan::Run);
@@ -4912,7 +4914,7 @@ fn start_attempt(
         .ok();
     if let Some(trial) = &args.trial {
         let studio = studio.context("The process of this Studio is not known yet")?;
-        trial.begin(studio)?;
+        trial.begin(studio, !own_processes)?;
     }
     let requested = Instant::now();
     let launched = launch_play_session(bridge, launch, plan, wait);
