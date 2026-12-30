@@ -241,7 +241,7 @@ fn standing(target: HWND) -> Option<Place> {
     let (inside_x, inside_y) = (inside_x as i32, inside_y as i32);
     let (x, mut y) = (frame.0 + inside_x, frame.1 + inside_y);
     let scale = scale(target);
-    let edge = (8.0 * scale) as i32;
+    let edge = Place::edge(scale);
     let mut branch = target;
     while !branch.is_null() && branch != root {
         let mut above = unsafe { GetWindow(branch, GW_HWNDPREV) };

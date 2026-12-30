@@ -1,9 +1,11 @@
 // Takes the pictures of a recording where the engine hands them to its window:
 // at the size it draws them in, whatever the window shows of that. The graphics
-// card turns each into NV12, and a thread of its own copies it to Renium.
+// card turns each into NV12, or keeps all colors of a single picture, and a
+// thread of its own copies it to Renium.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -12,7 +14,9 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 #include "renium_film.h"
 #include "renium_film_shader.h"
 #include "renium_slot_windows.h"
@@ -65,6 +69,9 @@ struct Pending {
 
 struct Film {
     Shared shared;
+    std::wstring name;
+    // Whether it takes all colors.
+    bool whole = false;
     std::int64_t interval = 0;
     std::int64_t next = 0;
 
@@ -85,7 +92,12 @@ struct Film {
     std::uint64_t sent = 0;
     std::thread copier;
 
-    std::uint32_t Bytes() const { return pitch * height / 2 * 3; }
+    ~Film() {
+        { std::lock_guard lock(mutex); ends = true; }
+        wake.notify_one();
+        if (copier.joinable()) copier.join();
+    }
+    std::uint32_t Bytes() const { return whole ? pitch * height : pitch * height / 2 * 3; }
     void Copy();
     void Fit(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& back);
     void Collect(ID3D11DeviceContext* context, bool wait);
@@ -95,7 +107,7 @@ struct Film {
 };
 
 std::mutex g_mutex;
-Film* g_film = nullptr;
+std::vector<std::unique_ptr<Film>> g_films;
 void** g_slot = nullptr;
 std::atomic<PresentFn> g_present{nullptr};
 
@@ -148,9 +160,11 @@ void Film::Fit(ID3D11Device* on, const D3D11_TEXTURE2D_DESC& back) {
     if (back.SampleDesc.Count != 1) throw std::runtime_error("Studio hands over pictures with several samples a pixel");
     device = nullptr;
     drawn = back;
-    width = back.Width & ~1u;
-    height = back.Height & ~1u;
-    pitch = (width + 3) & ~3u;
+    // NV12 has one color for each two by two pixels.
+    const UINT odd = whole ? 0 : 1;
+    width = back.Width & ~odd;
+    height = back.Height & ~odd;
+    pitch = whole ? width * 4 : (width + 3) & ~3u;
 
     D3D11_TEXTURE2D_DESC copy = back;
     copy.MipLevels = copy.ArraySize = 1;
@@ -159,7 +173,9 @@ void Film::Fit(ID3D11Device* on, const D3D11_TEXTURE2D_DESC& back) {
     copy.CPUAccessFlags = copy.MiscFlags = 0;
     Check(on->CreateTexture2D(&copy, nullptr, picture.Put()), "No room for a picture");
     Check(on->CreateShaderResourceView(picture.it, nullptr, seen.Put()), "Studio's pictures cannot be read");
-    Check(on->CreateComputeShader(kFilmShader, sizeof(kFilmShader), nullptr, shader.Put()), "This graphics card runs no compute shader");
+    Check(whole ? on->CreateComputeShader(kWholeShader, sizeof(kWholeShader), nullptr, shader.Put())
+                : on->CreateComputeShader(kFilmShader, sizeof(kFilmShader), nullptr, shader.Put()),
+        "This graphics card runs no compute shader");
 
     const std::uint32_t constants[4]{pitch, height, 0, 0};
     const D3D11_SUBRESOURCE_DATA filled{constants, 0, 0};
@@ -216,7 +232,7 @@ void Film::Draw(ID3D11DeviceContext* context, ID3D11Texture2D* back, std::int64_
     context->CSSetShaderResources(0, 1, &seen.it);
     context->CSSetUnorderedAccessViews(0, 1, &written.it, &keep);
     context->CSSetConstantBuffers(0, 1, &size.it);
-    context->Dispatch((pitch / 4 + 7) / 8, (height / 2 + 7) / 8, 1);
+    context->Dispatch((pitch / 4 + 7) / 8, ((whole ? height : height / 2) + 7) / 8, 1);
 
     context->CSSetShader(old_shader.it, classes, class_count);
     context->CSSetShaderResources(0, 1, &old_seen.it);
@@ -253,14 +269,16 @@ void Film::Present(IDXGISwapChain* chain) {
     next = next && now.QuadPart < next + interval ? next + interval : now.QuadPart + interval;
     if (count == kPending) shared.header->lost.fetch_add(1, std::memory_order_relaxed);
     else Draw(context.it, back.it, now.QuadPart);
+    if (whole) Collect(context.it, true);
 }
 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* chain, UINT interval, UINT flags) {
     if (!(flags & DXGI_PRESENT_TEST)) {
         std::unique_lock lock(g_mutex, std::try_to_lock);
-        if (lock && g_film && g_film->Running()) {
-            try { g_film->Present(chain); }
-            catch (const std::exception& error) { Say(*g_film->shared.header, error.what()); }
+        if (lock) for (const auto& film : g_films) {
+            if (!film->Running()) continue;
+            try { film->Present(chain); }
+            catch (const std::exception& error) { Say(*film->shared.header, error.what()); }
         }
     }
     return g_present.load(std::memory_order_acquire)(chain, interval, flags);
@@ -302,14 +320,10 @@ void Hook() {
     if (ExchangeSlot(g_slot, reinterpret_cast<void*>(&HookedPresent), now) != now) throw std::runtime_error("The way to the window cannot be changed");
 }
 
-void End() {
-    if (!g_film) return;
-    { std::lock_guard lock(g_film->mutex); g_film->ends = true; }
-    g_film->wake.notify_one();
-    if (g_film->copier.joinable()) g_film->copier.join();
-    delete g_film;
-    g_film = nullptr;
-    ExchangeSlot(g_slot, reinterpret_cast<void*>(g_present.load(std::memory_order_acquire)), reinterpret_cast<void*>(&HookedPresent));
+// Ends the film of this name and those that nobody takes pictures from.
+void End(const wchar_t* name) {
+    if (std::erase_if(g_films, [&](const auto& film) { return !film->Running() || film->name == name; }) && g_films.empty())
+        ExchangeSlot(g_slot, reinterpret_cast<void*>(g_present.load(std::memory_order_acquire)), reinterpret_cast<void*>(&HookedPresent));
 }
 
 void Start(const FilmRequest& request) {
@@ -317,9 +331,12 @@ void Start(const FilmRequest& request) {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&HookedPresent), &self);
     FindPresent();
     std::lock_guard lock(g_mutex);
-    if (g_film && g_film->Running()) throw std::runtime_error("This Studio is being recorded already");
-    End();
+    End(request.name);
+    if (!request.whole && std::ranges::any_of(g_films, [](const auto& film) { return !film->whole; }))
+        throw std::runtime_error("This Studio is being recorded already");
     auto film = std::make_unique<Film>();
+    film->name = request.name;
+    film->whole = request.whole != 0;
     auto& shared = film->shared;
     shared.host = OpenProcess(SYNCHRONIZE, FALSE, request.host);
     shared.mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, request.name);
@@ -332,7 +349,7 @@ void Start(const FilmRequest& request) {
     film->interval = static_cast<std::int64_t>(frequency.QuadPart / request.fps);
     Hook();
     film->copier = std::thread(&Film::Copy, film.get());
-    g_film = film.release();
+    g_films.push_back(std::move(film));
 }
 }
 
@@ -343,7 +360,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumFilm(void* input) {
         if (request->start) Start(*request);
         else {
             std::lock_guard lock(g_mutex);
-            End();
+            End(request->name);
         }
         request->done = 1;
     } catch (const std::exception& error) {

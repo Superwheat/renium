@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{DrawnSize, StudioWindow, platform};
+use crate::studio::film;
 use crate::system::LockRecover;
 
 /// Width, height and four bytes a pixel: blue, green, red and one without a
@@ -20,6 +21,8 @@ pub(crate) type Pixels = (u32, u32, Vec<u8>);
 
 pub(crate) const COVERED: &str =
     "Studio shows no game view: another tab covers it. Select the viewport tab in Studio";
+
+const CUT: &str = "Studio's window shows only a part of this screen, and all of it could not be taken. `rbx dev set DEVICE --scaling fit` fits a device into the window";
 
 /// Where a view stands in its window, both as the desktop numbers them.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -34,6 +37,17 @@ pub struct Place {
 }
 
 impl Place {
+    /// How many rows at the top of a view Studio's buttons may cover.
+    pub(super) fn edge(scale: f64) -> i32 {
+        (8.0 * scale) as i32
+    }
+
+    /// Whether the window has no room for all of it.
+    fn is_cut(&self) -> bool {
+        let (_, _, width, height) = self.shown;
+        width < self.size.0 || height + Self::edge(self.scale) < self.size.1
+    }
+
     /// Videos have even sides.
     fn even(self) -> Self {
         let (left, top, width, height) = self.shown;
@@ -211,12 +225,15 @@ impl View {
     }
 }
 
-/// One picture of the view, as its window has it.
+/// One picture of the view, all of it where the window shows a part.
 pub(super) fn picture(view: &Mutex<View>, drawn_size: DrawnSize<'_>) -> Result<Pixels> {
     const LIMIT: Duration = Duration::from_secs(3);
     let mut view = view.lock_recover();
     let pid = view.pid;
-    let taken = view.picture(drawn_size, LIMIT, |place| platform::rendered(pid, place))?;
+    let taken = view.picture(drawn_size, LIMIT, |place| match place.is_cut() {
+        true => film::whole(pid, place).context(CUT),
+        false => platform::rendered(pid, place),
+    })?;
     taken.context("Studio's panels kept moving or lay over the viewport while it was captured")
 }
 
@@ -510,7 +527,13 @@ mod tests {
         assert_eq!(below.shown, (shown.0, shown.1 + 3, 400, 297));
         let (_, rows, pixels) = platform::rendered(pid, &below).unwrap();
         assert_eq!((rows, pixels.len()), (297, 400 * 297 * 4));
+        assert!(!below.is_cut());
         unsafe { ShowWindow(buttons, SW_HIDE) };
+        for (width, height) in [(900, 300), (400, 700), (400, 300)] {
+            unsafe { MoveWindow(view, 0, 0, width, height, 0) };
+            let place = platform::place_of(pid, id).unwrap().unwrap();
+            assert_eq!(place.is_cut(), (width, height) != (400, 300));
+        }
 
         let mut settled = View {
             find: |_, _| Ok(None),
