@@ -163,9 +163,13 @@ fn end_with(pid: u32) -> Result<()> {
     let studio = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     anyhow::ensure!(!studio.is_null(), "Studio has ended");
     let studio = studio as usize;
+    let process = crate::studio::ending::Process::of(pid);
     thread::spawn(move || {
         while unsafe { WaitForSingleObject(studio as _, 1000) } == WAIT_TIMEOUT {
             memory::release_when_idle();
+        }
+        if let Some(code) = process.code() {
+            eprintln!("{}{code}", wire::ENDED);
         }
         hang_box::close_left();
         std::process::exit(0);
