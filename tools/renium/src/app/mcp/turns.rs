@@ -36,6 +36,10 @@ pub(super) fn begun(came: Instant, arguments: &Value) -> Instant {
 /// taken `WHOLE_CALL` times as long in all.
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 const WHOLE_CALL: u32 = 5;
+/// How many times as long a command may run that ends by itself at a time limit.
+const LIMITED: u32 = 3;
+/// What a command takes beside its time limit, for its start and its answer.
+const BESIDE_LIMIT: Duration = Duration::from_secs(10);
 /// How many times as long one that is asked for more waits.
 const ASKED_FOR_MORE: u32 = 2;
 /// The time between two looks at the clock while a call waits for another.
@@ -102,9 +106,15 @@ struct State {
     command: String,
     starts_play: bool,
     since: Option<Instant>,
+    /// When the command that runs ends by itself.
+    limit: Duration,
 }
 
 impl State {
+    fn patience(&self, usual: Duration) -> Duration {
+        (self.limit + BESIDE_LIMIT).clamp(usual, usual * LIMITED)
+    }
+
     fn at(&self) -> String {
         match self.step {
             Some(step) => format!("step {step} `{}`", self.command),
@@ -282,6 +292,7 @@ impl Turn {
         let mut state = self.state.lock_recover();
         state.command = shown(args);
         state.starts_play = is_play_start_step(args);
+        state.limit = queue::time_limit(args).unwrap_or_default();
         state.since = Some(Instant::now());
     }
 
@@ -312,10 +323,14 @@ impl Turn {
     pub(super) fn due(&self, patience: Duration) -> Option<Asked> {
         let mut state = self.state.lock_recover();
         let asked = state.asked.as_ref().filter(|_| !self.is_cancelled())?;
-        let passed = |since: Instant, times: u32| since.elapsed() >= patience * times;
+        let passed = |since: Instant, time: Duration| since.elapsed() >= time;
+        let step = state.patience(patience);
         let due = match asked.for_more {
-            true => passed(asked.since, ASKED_FOR_MORE),
-            false => passed(asked.since, WHOLE_CALL) || state.since.is_some_and(|at| passed(at, 1)),
+            true => passed(asked.since, patience * ASKED_FOR_MORE),
+            false => {
+                passed(asked.since, patience * WHOLE_CALL)
+                    || state.since.is_some_and(|at| passed(at, step))
+            }
         };
         if !due {
             return None;
@@ -563,6 +578,26 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
     next.turn.settle();
     drop((stopping, next));
     assert!(turns.arrive(&[], "", later).latest.is_empty());
+}
+
+#[test]
+fn a_command_with_a_time_limit_may_take_it_in_one_call() {
+    for (line, seconds) in [
+        ("ps", 60),
+        ("play -s", 60),
+        ("wait me.Won.Value", 70),
+        ("wait me.Won.Value -t 110", 120),
+        ("go Map.Goal", 180),
+        ("go Map.Goal -t 20", 60),
+        ("l --server print(1)", 60),
+        ("l --server -t 100 print(1)", 110),
+        ("test --until x -t 900", 180),
+    ] {
+        let turn = Turn::default();
+        turn.runs(&line.split(' ').map(str::to_string).collect::<Vec<_>>());
+        let patience = turn.state.lock_recover().patience(PATIENCE);
+        assert_eq!(patience.as_secs(), seconds, "{line}");
+    }
 }
 
 #[test]

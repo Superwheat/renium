@@ -15,11 +15,11 @@ use crate::cli::Seed;
 use crate::system::LockRecover;
 
 /// The longest wait of a save for the real value that it replaces.
-const REPLACED_WAIT: Duration = Duration::from_secs(5);
+const REPLACED_WAIT: Duration = Duration::from_secs(1);
 
 pub(super) trait Real {
     fn object(&self, key: &ObjectKey, wait: Duration) -> Result<Object>;
-    fn number(&self, key: &NumberKey, wait: Duration) -> Result<Value>;
+    fn number(&self, key: &NumberKey) -> Result<Value>;
     fn get(&self, url: &str) -> Result<Value>;
 }
 
@@ -89,7 +89,6 @@ const USED_KEYS: usize = 1000;
 #[derive(Default)]
 pub(super) struct Stores {
     state: Mutex<State>,
-    loading: Mutex<()>,
     user: Mutex<Option<String>>,
 }
 
@@ -381,14 +380,11 @@ impl Stores {
     }
 
     fn touch_object(&self, key: &ObjectKey, real: Option<&dyn Real>, wait: Duration) -> Result<()> {
-        let _one = self.loading.lock_recover();
         if !self.state.lock_recover().objects.contains_key(key) {
             let read = |real: &dyn Real| real.object(key, wait);
             let object = real.map_or_else(|| Ok(Object::default()), read)?;
-            self.state
-                .lock_recover()
-                .objects
-                .insert(key.clone(), object);
+            let mut state = self.state.lock_recover();
+            state.objects.entry(key.clone()).or_insert(object);
         }
         Ok(())
     }
@@ -628,10 +624,8 @@ impl Stores {
         if !matches!((method, action), ("POST", [] | ["increment"] | ["remove"])) {
             return Ok(Reply::Refused);
         }
-        if action.is_empty() {
-            let _ = self.touch_number(&key, real, REPLACED_WAIT);
-        } else {
-            self.touch_number(&key, real, READ_WAIT)?;
+        if !action.is_empty() {
+            self.touch_number(&key, real)?;
         }
         let mut state = self.state.lock_recover();
         let usn = format!("renium-{}", state.next_id());
@@ -671,14 +665,12 @@ impl Stores {
         Ok(Reply::Answer(Answer::json(200, &answer)))
     }
 
-    fn touch_number(&self, key: &NumberKey, real: Option<&dyn Real>, wait: Duration) -> Result<()> {
-        let _one = self.loading.lock_recover();
+    fn touch_number(&self, key: &NumberKey, real: Option<&dyn Real>) -> Result<()> {
         if !self.state.lock_recover().numbers.contains_key(key) {
-            let value = number(real.map_or(Ok(Value::Null), |real| real.number(key, wait))?)?;
-            self.state
-                .lock_recover()
-                .numbers
-                .insert(key.clone(), Number { value, usn: None });
+            let value = number(real.map_or(Ok(Value::Null), |real| real.number(key))?)?;
+            let mut state = self.state.lock_recover();
+            let read = Number { value, usn: None };
+            state.numbers.entry(key.clone()).or_insert(read);
         }
         Ok(())
     }
@@ -1040,7 +1032,7 @@ mod tests {
             Ok(self.objects.get(&key.key).cloned().unwrap_or_default())
         }
 
-        fn number(&self, key: &NumberKey, _: Duration) -> Result<Value> {
+        fn number(&self, key: &NumberKey) -> Result<Value> {
             ensure!(!self.broken, "Studio is busy");
             Ok(json!(self.numbers.get(&key.key)))
         }

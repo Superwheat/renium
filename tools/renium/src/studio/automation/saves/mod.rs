@@ -336,7 +336,7 @@ fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str, wait: Duration) -> R
         request,
         BridgeTarget::Edit,
         &edit,
-        Some(wait + Duration::from_secs(2)),
+        Some(wait + wait.min(Duration::from_secs(2))),
     )?;
     ensure_luau_api_ok(&result)?;
     result["results"]
@@ -700,8 +700,8 @@ impl Real for StudioReal<'_> {
         })
     }
 
-    fn number(&self, key: &NumberKey, wait: Duration) -> Result<Value> {
-        self.value(READ_NUMBER, [&key.store, &key.scope, &key.key], wait)
+    fn number(&self, key: &NumberKey) -> Result<Value> {
+        self.value(READ_NUMBER, [&key.store, &key.scope, &key.key], READ_WAIT)
     }
 
     fn get(&self, url: &str) -> Result<Value> {

@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+### Improved
+
+- An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
+- `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
+
 ### Fixed
 
+- In a test with `--saves copy` a save no longer waits several seconds, or fails, while Studio's Edit window does not answer.
 - A reference in Studio no longer goes empty when a script that holds its target is moved in the files to where Studio has just made a copy of it.
 - Deleting a script's file no longer moves the scripts below it into a copy of it that stands elsewhere.
 
