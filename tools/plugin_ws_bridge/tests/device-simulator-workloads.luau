@@ -215,7 +215,11 @@ local simulatorService = {
 
 local lentMark, savedLevel, lagged = nil, 0, false
 local function quality(frames)
-	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))().create(function()
+	return luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"), {
+		environment = { task = taskLibrary, os = { clock = function()
+			return now
+		end } },
+	})().create(function()
 		return renderSettings
 	end, function()
 		return { SavedQualityLevel = { Value = savedLevel } }
@@ -619,6 +623,44 @@ do
 	hasLevels("the levels after a picture in a size of its own")
 	renderSettings.EditQualityLevel, renderSettings.QualityLevel = levels[0], levels[0]
 	own({ device = "iPhone 7", pixelDensity = 326 })
+end
+
+-- Studio's own look at the level, twice a second.
+do
+	local steps = { 1, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10 }
+	local looking, noted = true, 0
+	taskLibrary.spawn(function()
+		while looking do
+			taskLibrary.wait(0.5)
+			local level = renderSettings.QualityLevel.Value
+			local step = steps[level] or 0
+			if step == savedLevel then
+				renderSettings.QualityLevel = levels[noted]
+			else
+				savedLevel, noted = step, level
+			end
+		end
+	end)
+	local graphics = quality()
+	for _, level in { 9, 8, 20, 21, 3, 4 } do
+		graphics.handle({ action = "set", values = { play = level } })
+		advance(1.1)
+		same(renderSettings.QualityLevel.Value, level, "a level that comes from the one beside it")
+	end
+	graphics = quality()
+	graphics.handle({ action = "set", values = { play = 5 } })
+	advance(1.1)
+	graphics.handle({ action = "restore" })
+	advance(1.1)
+	same(renderSettings.QualityLevel.Value, 4, "the level that `rbx gfx restore` brings back")
+	local film = graphics.handle({ action = "set", values = { play = 5 } })
+	graphics.handle({ action = "restore", guard = film })
+	same(savedLevel, 2, "the step that Studio has saved right after a film")
+	advance(1.1)
+	same(renderSettings.QualityLevel.Value, 4, "the level after a film at the one beside it")
+	looking = false
+	advance(0.6)
+	savedLevel, renderSettings.QualityLevel = 0, levels[0]
 end
 
 do

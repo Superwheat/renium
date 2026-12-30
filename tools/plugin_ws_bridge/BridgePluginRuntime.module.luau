@@ -5660,13 +5660,13 @@ function BridgePluginRuntime.start(context)
 				table.clear(transactionExpectations)
 				RuntimeApi.cleanup(runtimeCleanupGeneration)
 				Config.creatorApi.cleanup()
+				if unloading then
+					networkSimulation.restore()
+					renderQuality.restore(true)
+				end
 				Config.view.release()
 				Config.looks.unwatch()
 				performance.cleanup()
-				if unloading then
-					networkSimulation.restore()
-					renderQuality.restore()
-				end
 			end
 		end,
 	})

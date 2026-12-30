@@ -61,16 +61,41 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		end
 	end
 
-	local function write(service, name, value)
-		if name == "QualityLevel" and (lent or frames and service[name].Value == 0) then
-			lend(service, value)
-			return
+	local function stepOf(level)
+		return if level < 3 then 1 elseif level < 6 then 2 else level // 2
+	end
+
+	local function isSaved(level)
+		return getGameSettings().SavedQualityLevel.Value == stepOf(level)
+	end
+
+	local function setSaved(service, level)
+		service.QualityLevel = levelsByValue[level]
+		local giveUpAt = os.clock() + 2
+		while not isSaved(level) and os.clock() < giveUpAt do
+			task.wait()
+		end
+	end
+
+	-- Studio saves the level as one of ten steps, twice a second. Where a new one
+	-- is on the step it saved last, it mostly puts the level before back, so
+	-- another step comes first, unless the plugin is `leaving`.
+	local function write(service, name, value, leaving)
+		if name == "QualityLevel" then
+			local present = service.QualityLevel.Value
+			if lent or frames and present == 0 then
+				lend(service, value)
+				return
+			elseif not leaving and value ~= 0 and value ~= present and isSaved(value) then
+				setSaved(service, if value > 10 then 5 else 15)
+				setSaved(service, value)
+			end
 		end
 		service[name] = levelsByValue[value]
 		assert(service[name].Value == value, `Studio did not apply {name}`)
 	end
 
-	function api.restore()
+	function api.restore(leaving)
 		if next(baseline) == nil then
 			return
 		end
@@ -79,7 +104,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 			local key, name = property[1], property[2]
 			if baseline[key] ~= nil then
 				if read(service)[key] == written[key] then
-					write(service, name, baseline[key])
+					write(service, name, baseline[key], leaving)
 				end
 				baseline[key], written[key] = nil, nil
 			end

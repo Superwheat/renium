@@ -56,7 +56,7 @@ Studio draws one frame in four in a window nobody focuses. `perf`, recordings, `
 
 ## Studio without a window
 
-[There](advanced.md) nothing holds the frame rate back. With a graphics card `perf` has Studio draw at 1280x720 while it measures, and answers as usual. On a computer without one it measures without drawing: scripts, physics, animation, the server, memory and traffic are right, the counters of drawing are left out, and `scene` counts draw calls and triangles but no times. How fast a player's computer draws can only be measured with a graphics card.
+[There](advanced.md) nothing holds the frame rate back. With a graphics card `perf` has Studio draw at 1920x1080 while it measures, and answers as usual. On a computer without one it measures without drawing: scripts, physics, animation, the server, memory and traffic are right, the counters of drawing are left out, and `scene` counts draw calls and triangles but no times. How fast a player's computer draws can only be measured with a graphics card.
 
 ## Is it faster: `--variant`, `--a` and `--b`
 
