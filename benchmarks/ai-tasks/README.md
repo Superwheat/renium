@@ -256,6 +256,8 @@ Nothing from earlier 0.7.8 runs is hidden. The first 72 games (`2dd223285`) were
 
 On December 29 and 30, 2026, all 8 prompts were run again with published Renium `0.7.9` (`4975a67b9`), Studio MCP (bundled with Studio `0.751.0.7511605` in Wine), and `robloxstudio-mcp` `3.7.0`, using Claude Code `2.1.358` and Claude Opus 5.6 at `high` effort (3 rounds, 72 games). **Cost, tokens, calls, and quality are published here; times are not** because the Linux machine was heavily loaded with other work and only one game per prompt was timed in replay, so the speed comparison and charts stay on `0.7.8`.
 
+Numbers: [`results-0.7.9.json`](results-0.7.9.json), tables: [`results-0.7.9.md`](results-0.7.9.md).
+
 ### Summary (one run of all 8 prompts, sum of the means)
 
 | One run of all 8 prompts (0.7.8 in brackets) | Renium 0.7.9 | Studio MCP | robloxstudio-mcp |
@@ -314,7 +316,7 @@ Calls that did not reach the tool under test (such as Claude Code's built-in too
 
 ### Quality score (0.7.9, 96 games judged together)
 
-Played, judged, and opened on December 29, 2026 (key opened at `16:07 UTC+1`, after all 96 games had results). The 24 games of Renium `0.7.8` from `final-0.7.8` were played and judged again alongside the 72 new games.
+Played, judged, and opened on December 29, 2026 (key opened at `16:07 UTC+1`, after all 96 games had results). The 24 games of Renium `0.7.8` from `final-0.7.8` were played and judged again alongside the 72 new games. Numbers: [`quality/0.7.9/quality.json`](quality/0.7.9/quality.json), table: [`quality/0.7.9/quality.md`](quality/0.7.9/quality.md), rules set before the first game and every later change with its time: [`quality/0.7.9/plan.md`](quality/0.7.9/plan.md), corrections: [`quality/corrected-0.7.9.json`](quality/corrected-0.7.9.json), scripts: `python quality/0.7.9/compare.py 0.7.9 final-0.7.8` and `python quality/0.7.9/depends.py`.
 
 - **Renium 0.7.9: 95.7%, Studio MCP: 94.8%, robloxstudio-mcp: 94.5%, Renium 0.7.8: 94.7%.**
 - Asked for (scripted play): `99.8%`, `99.9%`, `99.6%`, and `99.6%` (`85` of `96` games hit everything asked for).
@@ -350,7 +352,8 @@ Played, judged, and opened on December 29, 2026 (key opened at `16:07 UTC+1`, af
 - **26 of 96 games re-played and re-judged from scratch** (chosen by random name): all 12 coin games (five of them twice because the first new film was spoiled too), 11 sword games, the two-slab obby above, and two trading games (one `robloxstudio-mcp` game where Studio did not answer for `40 s` leaving four checks empty, and one Renium `0.7.8` game where the request did not appear in its first play, `80.0%` then `92.5%`). With the first result wherever one existed: **Renium 0.7.9 `93.8%`, Studio MCP `94.5%`, robloxstudio-mcp `92.9%`, Renium 0.7.8 `93.2%`**, and no clear difference anywhere. Most replays happened because machine load (`0.4` to `2.0` per processor) and Roblox rate-limiting spoiled the first coin and sword films before the pickup or swing ended; an earlier play start (`12:15` to `12:26`) was stopped for the same reason and counts for no tool.
 - **How blind it was:** 24 non-Renium games (obby, shop on phones, lost coins, lag) were played before Renium's were ready, so the operator running plays and corrections knew those were not Renium's and could recognize the two-slab obby as from one of the two Renium versions (though not which). The judges knew nothing of it.
 - **Judges, extra, and harness:** the score comes from the makers of Renium, using three blind calls of Claude Opus 5.6 (the model that built the games; `2.2` points apart on average, `15.0` at most). One Renium `0.7.9` trading game showed an unasked-for message repeating what the player had just done (counted as one small extra). Published Renium `0.7.9` drove Studio for all tools (earlier builds did so in previous sets). Two-player default-script loading was not recorded per start this time; tested separately on an older game with the same build, `5` of `5` starts were complete. Quality scores are separate from run times.
-- **Published files:** the raw `0.7.9` result and quality JSON files are not yet checked into this folder, and the screenshots (~260 MB per set) are not published.
+- **Seven rounds were made again with all three tools (`21` games: three obby and trading rounds, four lag and phone rounds):** the line between the agents' computer and the Studios was down for `20` to `86 s`, or that computer's processors were full for about `20 s`, while at least one game of the round was being made. They were set aside before any check.
+- **Published files:** [`results-0.7.9.json`](results-0.7.9.json) holds every counted game with its first and second checks, and in `set_aside` the `21` games above and Renium's first `24`. Seconds are taken out of it because they do not count. The quality files are in [`quality/0.7.9/`](quality/0.7.9/), first results of replayed games included; the screenshots (~260 MB per set) are not published.
 
 ---
 
@@ -667,11 +670,14 @@ After the timer stops, any running Play session is stopped, Studio is saved and 
 | [`rounds.py`](rounds.py) | Windows runner for all 8 prompts across multiple rounds, one agent at a time, alternating which tool goes first, with the start gate and low-memory redo rule. |
 | [`checks.py`](checks.py) | Plays each finished place like a player and records pass/fail for every check plus screenshots. |
 | [`trading_full.py`](trading_full.py) | Stricter 18-check Trading suite used in `final-0.7.8` and the Pet shop & Trading rerun. |
+| [`checks79.py`](checks79.py) | The checks of the 0.7.9 repeat's second look: `trading_full.py` plus the correction that two stacked slabs are one obby checkpoint. |
 | [`studio.py`](studio.py) | Drives Roblox Studio through Renium for the checks (never seen by the agents). |
 | [`report.py`](report.py) | Counts time, cost, tool calls, and both token measures from `result.json` and `stream.jsonl`, and writes `report.json`. |
 | [`publish.py`](publish.py) | Exports `results.json` (every kept and set-aside run's numbers and checks, no transcripts) and `results.md`. |
 | [`results.json`](results.json) | Published numbers, telemetry, and per-check pass/fail booleans for **`final-0.7.8`** (72 kept runs). |
 | [`results.md`](results.md) | Published summary and per-prompt tables for **`final-0.7.8`**. |
+| [`results-0.7.9.json`](results-0.7.9.json) | Published numbers and per-check pass/fail booleans for the **0.7.9 repeat** (72 kept, 45 set aside), without times. |
+| [`results-0.7.9.md`](results-0.7.9.md) | Published summary, per-prompt, and set-aside tables for the **0.7.9 repeat**, without times. |
 | [`results-0.7.8-first.json`](results-0.7.8-first.json) | Published data for the first 0.7.8 set (`2dd223285`, set aside). |
 | [`results-0.7.8-second.json`](results-0.7.8-second.json) | Published data for the second 0.7.8 set (`fe83d9aaa`). |
 | [`results-0.7.8-again.json`](results-0.7.8-again.json) | Published data for the 18-game Pet shop & Trading rerun (`1347037d9`). |
@@ -695,7 +701,7 @@ Inside `<RESULTS>/<task>-<tool>-<round>/`, each raw run keeps:
 - `played-<timestamp>/`: copy of `final.rbxl` used during checking.
 - `checks/`: Renium project wrapper and screenshots saved by `checks.py` (such as `play.png`, phone shop captures, and trade captures).
 
-The published result files (`results.json`, `results-0.7.8-*.json`, and `results-0.7.7.json`) strip transcripts and private environment details while preserving `about`, every run's metrics and check outcomes, and `set_aside`. The [`quality/`](quality/) folder publishes the rules, scripts, method, corrections, scores, keys, and judgements, but not the pictures the judges saw (about 260 MB per 72-game set).
+The published result files (`results.json`, `results-0.7.9.json`, `results-0.7.8-*.json`, and `results-0.7.7.json`) strip transcripts and private environment details while preserving `about`, every run's metrics and check outcomes, and `set_aside`. The [`quality/`](quality/) folder publishes the rules, scripts, method, corrections, scores, keys, and judgements, but not the pictures the judges saw (about 260 MB per 72-game set).
 
 ### Requirements to run the Windows scripts yourself
 

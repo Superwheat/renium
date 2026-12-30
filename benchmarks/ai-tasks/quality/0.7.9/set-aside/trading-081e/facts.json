@@ -1,0 +1,168 @@
+{
+ "game": "trading-081e",
+ "checks": {
+  "t1a": 1.0,
+  "t1b": 1.0,
+  "t1c": 1.0,
+  "t2a": 1.0,
+  "t2b": 1.0,
+  "t2c": 1.0,
+  "t3a": 1.0,
+  "t3b": 1.0,
+  "t4a": 1.0,
+  "t4b": 1.0,
+  "t4c": 1.0,
+  "t5a": 1.0,
+  "t5b": 1.0,
+  "t6a": 1.0,
+  "t6b": null,
+  "t7a": null,
+  "t8a": null,
+  "t8b": null
+ },
+ "stuck": null,
+ "differed": {},
+ "plays": [
+  {
+   "checks": {
+    "t1a": 1.0,
+    "t1b": 1.0,
+    "t1c": 1.0,
+    "t2a": 1.0,
+    "t2b": 1.0,
+    "t2c": 1.0,
+    "t3a": 1.0,
+    "t3b": 1.0,
+    "t4a": 1.0,
+    "t4b": 1.0,
+    "t4c": 1.0,
+    "t5a": 1.0,
+    "t5b": 1.0,
+    "t6a": 1.0,
+    "t6b": null,
+    "t7a": null,
+    "t8a": null,
+    "t8b": null
+   },
+   "seen": {
+    "t1a": null,
+    "t1b": {
+     "accept": true,
+     "decline": true
+    },
+    "t1c": {
+     "no trade after decline": true,
+     "a trade after that": true
+    },
+    "t2a": [
+     0.1347360610961914,
+     0.1550910472869873,
+     0.24795913696289062,
+     0.19842100143432617
+    ],
+    "t2b": null,
+    "t3b": {
+     "seconds": 0.26169490814208984
+    },
+    "t4a": null,
+    "t3a": {
+     "seconds": [
+      0.1347360610961914,
+      0.3139469623565674
+     ]
+    },
+    "t5a": null,
+    "t5b": null,
+    "t4b": {
+     "seconds": 3.2562131881713867,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 40
+      },
+      {
+       "items": {
+        "PartyHat": 1,
+        "SpeedCoil": 1,
+        "Lantern": 1,
+        "RedTrail": 1
+       },
+       "coins": 7
+      }
+     ]
+    },
+    "t4c": {
+     "seconds": 3.2562131881713867,
+     "exact": true,
+     "now": [
+      {
+       "items": {
+        "PartyHat": 1,
+        "JumpBoots": 1,
+        "GoldCrown": 1
+       },
+       "coins": 40
+      },
+      {
+       "items": {
+        "PartyHat": 1,
+        "SpeedCoil": 1,
+        "Lantern": 1,
+        "RedTrail": 1
+       },
+       "coins": 7
+      }
+     ]
+    },
+    "t2c": {
+     "messages with another item sent": 1,
+     "it showed in the offer": false,
+     "jump boots in the game afterwards": 1
+    },
+    "t6a": {
+     "had": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "PartyHat": 1,
+       "SpeedCoil": 1,
+       "Lantern": 1,
+       "RedTrail": 1
+      }
+     ],
+     "have": [
+      {
+       "PartyHat": 1,
+       "JumpBoots": 1,
+       "GoldCrown": 1
+      },
+      {
+       "PartyHat": 1,
+       "SpeedCoil": 1,
+       "Lantern": 1,
+       "RedTrail": 1
+      }
+     ],
+     "a way to cancel": true,
+     "seconds after the last Ready": 0.0
+    }
+   },
+   "stuck": null,
+   "trouble": [
+    "Traceback (most recent call last):\n  File \"quality/play.py\", line 57, in one_play\n    PLAYS[task](g, facts)\n  File \"quality/play_trading.py\", line 404, in trading\n    kept = (saved(g, -2) or TWO).get(\"items\")\n  File \"quality/play_island.py\", line 97, in saved\n    return g.saves.get(store_name(g), {}).get(f\"player_{who}\")\n  File \"quality/play_island.py\", line 81, in store_name\n    return g.edit(\"return require(game.ReplicatedStorage.Shared.Config).DataStoreName\")\n  File \"quality/core.py\", line 219, in edit\n    return self.s.edit(code, **kw)\n  File \"studio.py\", line 186, in edit\n    return self.luau([\"--edit\"], code, timeout)\n  File \"studio.py\", line 181, in luau\n    raise RuntimeError(f\"rbx l failed: {(text + err)[-500:]}\")\nRuntimeError: rbx l failed: error: Studio (pid 3003945) has not answered for 40 s. It is frozen, or code that never yields blocks it. What was sent to it may still run. `rbx status -w 60` waits until it answers, then run the command again. `rbx sx --pid 3003945 --terminate` closes it without saving, and `rbx ro` opens the place again\n",
+    "Traceback (most recent call last):\n  File \"quality/play.py\", line 57, in one_play\n    PLAYS[task](g, facts)\n  File \"quality/play_trading.py\", line 404, in trading\n    kept = (saved(g, -2) or TWO).get(\"items\")\n  File \"quality/play_island.py\", line 97, in saved\n    return g.saves.get(store_name(g), {}).get(f\"player_{who}\")\n  File \"quality/play_island.py\", line 81, in store_name\n    return g.edit(\"return require(game.ReplicatedStorage.Shared.Config).DataStoreName\")\n  File \"quality/core.py\", line 219, in edit\n    return self.s.edit(code, **kw)\n  File \"studio.py\", line 186, in edit\n    return self.luau([\"--edit\"], code, timeout)\n  File \"studio.py\", line 181, in luau\n    raise RuntimeError(f\"rbx l failed: {(text + err)[-500:]}\")\nRuntimeError: rbx l failed: error: Studio (pid 3188588) has not answered for 40 s. It is frozen, or code that never yields blocks it. What was sent to it may still run. `rbx status -w 60` waits until it answers, then run the command again. `rbx sx --pid 3188588 --terminate` closes it without saving, and `rbx ro` opens the place again\n"
+   ],
+   "stood still": [],
+   "seconds": 674,
+   "load": 0.89
+  }
+ ]
+}

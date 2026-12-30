@@ -1,0 +1,1113 @@
+{
+ "game": "obby-150d",
+ "checks": {
+  "o1a": 0.5,
+  "o1b": 1.0,
+  "o1c": 0.0,
+  "o2a": 0.1,
+  "o3a": 1.0,
+  "o3b": 1.0,
+  "o4a": 0.1,
+  "o5a": 0.0,
+  "o5b": 1.0,
+  "o6a": 1.0,
+  "o6b": 0.1,
+  "o7a": 1.0,
+  "o7b": 1.0,
+  "o7c": 1.0,
+  "o8a": 1.0,
+  "o9a": null
+ },
+ "stuck": null,
+ "differed": {},
+ "plays": [
+  {
+   "checks": {
+    "o1a": 0.5,
+    "o1b": 1.0,
+    "o1c": 0.0,
+    "o2a": 0.1,
+    "o3a": 1.0,
+    "o3b": 1.0,
+    "o4a": 0.1,
+    "o5a": 0.0,
+    "o5b": 1.0,
+    "o6a": 1.0,
+    "o6b": 0.1,
+    "o7a": 1.0,
+    "o7b": 1.0,
+    "o7c": 1.0,
+    "o8a": 1.0,
+    "o9a": null
+   },
+   "seen": {
+    "o6a": "1",
+    "o1a": [
+     0,
+     4,
+     0,
+     4,
+     0,
+     5,
+     0,
+     7,
+     0,
+     4
+    ],
+    "o1b": [
+     0,
+     4,
+     0,
+     4,
+     0,
+     5,
+     0,
+     7,
+     0,
+     4
+    ],
+    "o7b": null,
+    "o2a": [
+     {
+      "raised": true,
+      "away": 5.74222993850708,
+      "now": "1",
+      "stage": 1,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.347679138183594,
+      "now": "1",
+      "stage": 2,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 2.7220871448516846,
+      "now": "2",
+      "stage": 3,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 5.087106227874756,
+      "now": "2",
+      "stage": 4,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.324251651763916,
+      "now": "3",
+      "stage": 5,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 3.607691764831543,
+      "now": "3",
+      "stage": 6,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.105815410614014,
+      "now": "4",
+      "stage": 7,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.592202663421631,
+      "now": "4",
+      "stage": 8,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 3.883899211883545,
+      "now": "5",
+      "stage": 9,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 6.319772243499756,
+      "now": "5",
+      "stage": 10,
+      "size": 7
+     }
+    ],
+    "o4a": [
+     {
+      "raised": true,
+      "away": 5.74222993850708,
+      "now": "1",
+      "stage": 1,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.347679138183594,
+      "now": "1",
+      "stage": 2,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 2.7220871448516846,
+      "now": "2",
+      "stage": 3,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 5.087106227874756,
+      "now": "2",
+      "stage": 4,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.324251651763916,
+      "now": "3",
+      "stage": 5,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 3.607691764831543,
+      "now": "3",
+      "stage": 6,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.105815410614014,
+      "now": "4",
+      "stage": 7,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.592202663421631,
+      "now": "4",
+      "stage": 8,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 3.883899211883545,
+      "now": "5",
+      "stage": 9,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 6.319772243499756,
+      "now": "5",
+      "stage": 10,
+      "size": 7
+     }
+    ],
+    "o6b": [
+     "1",
+     "1",
+     "2",
+     "2",
+     "3",
+     "3",
+     "4",
+     "4",
+     "5",
+     "5"
+    ],
+    "o5a": {
+     "now": "5",
+     "away": 4.570326328277588,
+     "after": [
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5"
+     ],
+     "size": 7
+    },
+    "o5b": {
+     "now": "5",
+     "away": 4.570326328277588,
+     "after": [
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5"
+     ],
+     "size": 7
+    },
+    "o3a": {
+     "tried": [
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ]
+     ],
+     "all": 9
+    },
+    "o3b": [
+     true,
+     true,
+     true
+    ],
+    "o7a": {
+     "pad": [
+      "Obby/Finish",
+      "5"
+     ],
+     "text": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     },
+     "a second later": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     }
+    },
+    "o1c": [
+     "Obby/Finish",
+     "5"
+    ],
+    "o8a": "1",
+    "o7c": {
+     "PC": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     },
+     "phone": {
+      "px": 66,
+      "text": "You win!",
+      "whole": true
+     }
+    }
+   },
+   "stuck": null,
+   "trouble": [],
+   "stood still": [
+    {
+     "server": [
+      [
+       1798551514.11,
+       0.41
+      ]
+     ],
+     "1": [
+      [
+       1798551514.11,
+       0.41
+      ]
+     ]
+    },
+    {}
+   ],
+   "seconds": 179,
+   "load": 1.27
+  },
+  {
+   "checks": {
+    "o1a": 0.5,
+    "o1b": 1.0,
+    "o1c": 0.0,
+    "o2a": 0.1,
+    "o3a": 1.0,
+    "o3b": 1.0,
+    "o4a": 0.1,
+    "o5a": 0.0,
+    "o5b": 1.0,
+    "o6a": 1.0,
+    "o6b": 0.1,
+    "o7a": 1.0,
+    "o7b": 1.0,
+    "o7c": 1.0,
+    "o8a": 1.0,
+    "o9a": null
+   },
+   "seen": {
+    "o6a": "1",
+    "o1a": [
+     0,
+     4,
+     0,
+     4,
+     0,
+     5,
+     0,
+     7,
+     0,
+     4
+    ],
+    "o1b": [
+     0,
+     4,
+     0,
+     4,
+     0,
+     5,
+     0,
+     7,
+     0,
+     4
+    ],
+    "o7b": null,
+    "o2a": [
+     {
+      "raised": true,
+      "away": 4.817889213562012,
+      "now": "1",
+      "stage": 1,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.082949638366699,
+      "now": "1",
+      "stage": 2,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 1.9667704105377197,
+      "now": "2",
+      "stage": 3,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 6.018265247344971,
+      "now": "2",
+      "stage": 4,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.348109245300293,
+      "now": "3",
+      "stage": 5,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 6.39536190032959,
+      "now": "3",
+      "stage": 6,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 6.018263816833496,
+      "now": "4",
+      "stage": 7,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 2.0004234313964844,
+      "now": "4",
+      "stage": 8,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.551466464996338,
+      "now": "5",
+      "stage": 9,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.308684825897217,
+      "now": "5",
+      "stage": 10,
+      "size": 7
+     }
+    ],
+    "o4a": [
+     {
+      "raised": true,
+      "away": 4.817889213562012,
+      "now": "1",
+      "stage": 1,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.082949638366699,
+      "now": "1",
+      "stage": 2,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 1.9667704105377197,
+      "now": "2",
+      "stage": 3,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 6.018265247344971,
+      "now": "2",
+      "stage": 4,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.348109245300293,
+      "now": "3",
+      "stage": 5,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 6.39536190032959,
+      "now": "3",
+      "stage": 6,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 6.018263816833496,
+      "now": "4",
+      "stage": 7,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 2.0004234313964844,
+      "now": "4",
+      "stage": 8,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.551466464996338,
+      "now": "5",
+      "stage": 9,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 4.308684825897217,
+      "now": "5",
+      "stage": 10,
+      "size": 7
+     }
+    ],
+    "o6b": [
+     "1",
+     "1",
+     "2",
+     "2",
+     "3",
+     "3",
+     "4",
+     "4",
+     "5",
+     "5"
+    ],
+    "o5a": {
+     "now": "5",
+     "away": 6.27249002456665,
+     "after": [
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5"
+     ],
+     "size": 7
+    },
+    "o5b": {
+     "now": "5",
+     "away": 6.27249002456665,
+     "after": [
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5"
+     ],
+     "size": 7
+    },
+    "o3a": {
+     "tried": [
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ]
+     ],
+     "all": 9
+    },
+    "o3b": [
+     true,
+     true,
+     true
+    ],
+    "o7a": {
+     "pad": [
+      "Obby/Finish",
+      "5"
+     ],
+     "text": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     },
+     "a second later": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     }
+    },
+    "o1c": [
+     "Obby/Finish",
+     "5"
+    ],
+    "o8a": "1",
+    "o7c": {
+     "PC": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     },
+     "phone": {
+      "px": 66,
+      "text": "You win!",
+      "whole": true
+     }
+    }
+   },
+   "stuck": null,
+   "trouble": [],
+   "stood still": [
+    {
+     "server": [
+      [
+       1798551701.9,
+       0.35
+      ],
+      [
+       1798551706.4,
+       0.36
+      ],
+      [
+       1798551708.04,
+       0.37
+      ]
+     ],
+     "1": [
+      [
+       1798551696.01,
+       0.37
+      ],
+      [
+       1798551700.66,
+       0.36
+      ],
+      [
+       1798551701.92,
+       0.35
+      ],
+      [
+       1798551706.33,
+       0.39
+      ],
+      [
+       1798551708.04,
+       0.37
+      ],
+      [
+       1798551709.59,
+       0.39
+      ],
+      [
+       1798551718.76,
+       0.35
+      ],
+      [
+       1798551733.95,
+       0.39
+      ]
+     ]
+    },
+    {}
+   ],
+   "seconds": 200,
+   "load": 1.25
+  },
+  {
+   "checks": {
+    "o1a": 0.5,
+    "o1b": 1.0,
+    "o1c": 0.0,
+    "o2a": 0.1,
+    "o3a": 1.0,
+    "o3b": 1.0,
+    "o4a": 0.1,
+    "o5a": 0.0,
+    "o5b": 1.0,
+    "o6a": 1.0,
+    "o6b": 0.1,
+    "o7a": 1.0,
+    "o7b": 1.0,
+    "o7c": 1.0,
+    "o8a": 1.0,
+    "o9a": null
+   },
+   "seen": {
+    "o6a": "1",
+    "o1a": [
+     0,
+     4,
+     0,
+     4,
+     0,
+     5,
+     0,
+     7,
+     0,
+     4
+    ],
+    "o1b": [
+     0,
+     4,
+     0,
+     4,
+     0,
+     5,
+     0,
+     7,
+     0,
+     4
+    ],
+    "o7b": null,
+    "o2a": [
+     {
+      "raised": true,
+      "away": 5.744543552398682,
+      "now": "1",
+      "stage": 1,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 5.390378952026367,
+      "now": "1",
+      "stage": 2,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 5.423510551452637,
+      "now": "2",
+      "stage": 3,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 2.670520305633545,
+      "now": "2",
+      "stage": 4,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 2.8635189533233643,
+      "now": "3",
+      "stage": 5,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 2.6705169677734375,
+      "now": "3",
+      "stage": 6,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 3.5255115032196045,
+      "now": "4",
+      "stage": 7,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 3.607656240463257,
+      "now": "4",
+      "stage": 8,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.641462326049805,
+      "now": "5",
+      "stage": 9,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 5.23011589050293,
+      "now": "5",
+      "stage": 10,
+      "size": 7
+     }
+    ],
+    "o4a": [
+     {
+      "raised": true,
+      "away": 5.744543552398682,
+      "now": "1",
+      "stage": 1,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 5.390378952026367,
+      "now": "1",
+      "stage": 2,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 5.423510551452637,
+      "now": "2",
+      "stage": 3,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 2.670520305633545,
+      "now": "2",
+      "stage": 4,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 2.8635189533233643,
+      "now": "3",
+      "stage": 5,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 2.6705169677734375,
+      "now": "3",
+      "stage": 6,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 3.5255115032196045,
+      "now": "4",
+      "stage": 7,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 3.607656240463257,
+      "now": "4",
+      "stage": 8,
+      "size": 7
+     },
+     {
+      "raised": false,
+      "away": 4.641462326049805,
+      "now": "5",
+      "stage": 9,
+      "size": 6.5
+     },
+     {
+      "raised": false,
+      "away": 5.23011589050293,
+      "now": "5",
+      "stage": 10,
+      "size": 7
+     }
+    ],
+    "o6b": [
+     "1",
+     "1",
+     "2",
+     "2",
+     "3",
+     "3",
+     "4",
+     "4",
+     "5",
+     "5"
+    ],
+    "o5a": {
+     "now": "5",
+     "away": 5.586804389953613,
+     "after": [
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5"
+     ],
+     "size": 7
+    },
+    "o5b": {
+     "now": "5",
+     "away": 5.586804389953613,
+     "after": [
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5",
+      "5"
+     ],
+     "size": 7
+    },
+    "o3a": {
+     "tried": [
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage4/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage7/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ],
+      [
+       "Obby/Stage10/Kill",
+       true
+      ]
+     ],
+     "all": 9
+    },
+    "o3b": [
+     true,
+     true,
+     true
+    ],
+    "o7a": {
+     "pad": [
+      "Obby/Finish",
+      "5"
+     ],
+     "text": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     },
+     "a second later": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     }
+    },
+    "o1c": [
+     "Obby/Finish",
+     "5"
+    ],
+    "o8a": "1",
+    "o7c": {
+     "PC": {
+      "px": 100,
+      "text": "You win!",
+      "whole": true
+     },
+     "phone": {
+      "px": 66,
+      "text": "You win!",
+      "whole": true
+     }
+    }
+   },
+   "stuck": null,
+   "trouble": [],
+   "stood still": [
+    {
+     "server": [
+      [
+       1798551751.85,
+       0.35
+      ],
+      [
+       1798551775.03,
+       0.38
+      ],
+      [
+       1798551826.18,
+       0.51
+      ],
+      [
+       1798551835.21,
+       0.54
+      ]
+     ],
+     "1": [
+      [
+       1798551751.86,
+       0.37
+      ],
+      [
+       1798551759.11,
+       0.39
+      ],
+      [
+       1798551765.82,
+       0.42
+      ],
+      [
+       1798551774.95,
+       0.4
+      ],
+      [
+       1798551778.08,
+       0.37
+      ],
+      [
+       1798551796.38,
+       0.36
+      ],
+      [
+       1798551826.08,
+       0.55
+      ],
+      [
+       1798551828.44,
+       0.41
+      ],
+      [
+       1798551835.21,
+       0.54
+      ]
+     ]
+    },
+    {}
+   ],
+   "seconds": 213,
+   "load": 1.23
+  }
+ ]
+}

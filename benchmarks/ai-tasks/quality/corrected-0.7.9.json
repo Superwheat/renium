@@ -1,0 +1,38 @@
+{
+ "../checks.py": {
+  "sha256": "00ae44a9621efd44483e64bab7790aae5e74ca57778b54dd54b6daf37dc4e9a7",
+  "why": "the coin's three seconds count from the moment it disappears, as the prompt says, and no longer from the touch; every game of 0.7.7 passes in both ways",
+  "line": 148,
+  "at": "2026-12-26 22:05"
+ },
+ "play_coins.py": {
+  "sha256": "31f88ff14f8ee838d4e9dcd9864627f53f5ade33e5f4358387a06465014d1145",
+  "why": "the pick-up film starts on the side of the coin that lies towards the middle, so nobody starts beyond the edge of the baseplate, which spoiled the film of one coin game of 0.7.7; no check is concerned. Since 29 December (0.7.9) the player starts 6 studs from the coin for this film and no longer 9: on a full machine the way took longer than the film, so the coin was still there in the last picture of most films, whatever tool had made the game. All 12 coin games of the set were played and judged again from nothing with it, before any key was opened; no check is concerned",
+  "at": "2026-12-27 07:41, 2026-12-29 13:24"
+ },
+ "play_pets.py": {
+  "sha256": "01f8566152c3eb9ef3ab23d7c995e0c38550992cf1e35765aff295e2dac89a40",
+  "why": "coins within 16 studs are hidden for the pictures of the three pets, because one hung in front of a pet in a game of 0.7.7; no check is concerned",
+  "at": "2026-12-27 07:41"
+ },
+ "play_sword.py": {
+  "sha256": "ae5e673c5c1edb596cd087acd954bd29686407bb2c580ca249852439d9e7ac6c",
+  "why": "hitting another player: the script clicked at a spot where Roblox's own chat window lies at some window sizes, so by chance the click never reached the game, and that counted as a miss. It now clicks where no interface lies, and where no click arrives the check stays empty and the game is played anew. In 0.7.8 this had met two games; both were played and judged again from nothing before the key was opened. Since 29 December (0.7.9) the film of one swing lasts 1.3 seconds and no longer 0.8: on a full machine the click reached the game so late that most films ended in the middle of the swing, whatever tool had made the game, and one of a test game before it. All 12 sword games of the set were played and judged again from nothing with it, before any key was opened; no check is concerned",
+  "at": "2026-12-27 18:32, 2026-12-29 14:48"
+ },
+ "play_trading.py": {
+  "sha256": "4f3a83cbce59e6e77af2b5905e4f22e3a5f8dbe699c09cdca7f92df7ec285a82",
+  "why": "a press that did not arrive stopped the play, with the checks behind it empty. Two games of 0.7.8 met that without a fault of theirs: one switches its item buttons off when four items are offered, which now counts as a button that cannot be pressed; in the other the Trade button hangs on the body part that was clicked, and the script holds the players in the air, where their arms wave, so after a miss it now holds the arms still and presses again. Every game that came through before goes the same way as before",
+  "at": "2026-12-27 18:32"
+ },
+ "panel.json": {
+  "sha256": "b29c3e9bd841de4f4e8f5f35fde632f942bf96da6d3ac0353ce1965b2c1aaa81",
+  "why": "two captions. That of the film of one swing says how long the film is now, and that the time between the click and the swing comes from the test machine and says nothing about the game: judges had marked a late swing down, and how late it was depended on how full the machine was. That of the coin's pick-up says the same of a short delay. All coin and sword games of the set were judged from nothing with them. No other caption, no question and no rule changed",
+  "at": "2026-12-29 14:48 and 14:52"
+ },
+ "play_obby.py": {
+  "sha256": "c61d28de4ed028d414bf7ef190e6359ecdab6e626f8af887ce7b8562b094d98c",
+  "why": "one obby of the set builds each checkpoint of two slabs, a wide one on a slightly smaller one, and the script took both for pads. So it saw two stages where there is one, tested only the first half of the course and counted six checks as failed that the game passes, in all three plays alike. A slab under a pad of at least its size belongs to that pad now. The game was chosen by its random name, before any key was opened, and played and judged again from nothing. The other eleven obbies have ten single pads, so nothing changes for them",
+  "at": "2026-12-29 15:41"
+ }
+}

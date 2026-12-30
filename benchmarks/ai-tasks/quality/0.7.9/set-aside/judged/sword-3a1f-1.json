@@ -1,0 +1,28 @@
+{
+ "answers": {
+  "recognise": {
+   "why": "Picture 3 shows a sword with a long blade, brass-colored crossguard and dark grip, readable at first sight. Picture 2 shows a tan blocky figure with a face and the label 'Dummy', clearly a training dummy.",
+   "score": 4
+  },
+  "finish": {
+   "why": "The sword in picture 3 has chosen parts and good proportions, and the dummy in picture 2 is a clean, evenly tan figure. The blade is a plain flat slab with a blunt, angled end and no edge or point, which is the one plain spot.",
+   "score": 3
+  },
+  "response": {
+   "why": "In picture 4 the blade sweeps down from upright into the dummy, and a green health bar appears above the dummy by 0.45 s, so both swing and hit are visible. The answer to the hit is small: only a thin bar over the head, with the dummy itself showing no reaction, and the sword still stands upright in the frame at 0.28 s.",
+   "score": 3
+  },
+  "faults": {
+   "why": "In pictures 1 to 3 the dummy stands properly on the ground facing the spawn, and the sword sits upright in the hand with the grip in the fist. In picture 4 the blade passes into the dummy as a hit should, and nothing floats, is cut off or faces the wrong way.",
+   "score": 4
+  },
+  "extras": {
+   "found": [],
+   "score": 1
+  }
+ },
+ "model": [
+  "claude-opus-5-6"
+ ],
+ "cost": 0.060944
+}

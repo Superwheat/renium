@@ -1,0 +1,28 @@
+{
+ "answers": {
+  "recognise": {
+   "why": "Picture 3 shows a sword with a long blade, dark crossguard and brown grip that reads at first sight. Pictures 1 and 2 show a blocky humanoid with a face and the label 'Dummy', which is just as clear.",
+   "score": 4
+  },
+  "finish": {
+   "why": "The sword in pictures 3 and 4 has a separate grey blade, dark guard and brown grip in sensible proportions, and the dummy in picture 2 has a chosen tan color and a face. The blade is a plain flat slab with a blunt, squared-off end instead of a point, which is the one plain spot.",
+   "score": 3
+  },
+  "response": {
+   "why": "In picture 4 the sword tilts at 0.6 s and is swung down into the dummy at 0.75 s, and a green health bar appears over the dummy's head in that same frame. Both the swing and the hit have a visible answer, though the bar is small and the dummy itself does not react.",
+   "score": 3
+  },
+  "faults": {
+   "why": "In pictures 2 and 3 the dummy stands on the ground and the sword sits properly in the hand, with nothing floating or cut off. In the last frame of picture 4 the blade simply goes into the dummy, which is what a hit looks like.",
+   "score": 4
+  },
+  "extras": {
+   "found": [],
+   "score": 1
+  }
+ },
+ "model": [
+  "claude-opus-5-6"
+ ],
+ "cost": 0.0153774
+}
