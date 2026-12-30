@@ -6216,7 +6216,6 @@ mod publication_tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -6304,7 +6303,6 @@ mod publication_tests {
             there,
             wanted.map(|(name, text)| (name.to_string(), text.to_string()))
         );
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
