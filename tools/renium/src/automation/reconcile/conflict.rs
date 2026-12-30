@@ -915,6 +915,10 @@ impl ConflictLog {
         })
     }
 
+    pub(crate) fn decided(&self) -> bool {
+        !self.applied.is_empty() || !self.preferred.is_empty()
+    }
+
     /// The conflicts the preference settled.
     pub(crate) fn take_preferred(&mut self) -> Vec<Conflict> {
         std::mem::take(&mut self.preferred).into_values().collect()

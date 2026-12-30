@@ -51,8 +51,8 @@ An upload to a place that is open in Team Create fails with HTTP 409 and names t
 ```powershell
 rbx oc fetch --version N -r ./live -o ./live/place.rbxl     # N is the newest save
 rbx cmp ./live/place.rbxl dev.rbxl                         # against your build: what did their saves change?
-rbx so ./live/place.rbxl
 rbx cfg set liveSync.initialSyncPriority verify            # in ./live, so that the first contact overwrites nothing
+rbx so LIVE_PLACE_ID                                       # the place itself, which joins the session
 rbx --place LIVE_PLACE_ID ps src/Path/Changed.luau         # after copying only the changed files there
 rbx --place LIVE_PLACE_ID ps --verify
 rbx --place LIVE_PLACE_ID publish

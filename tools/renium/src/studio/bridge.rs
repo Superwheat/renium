@@ -2213,9 +2213,13 @@ impl BridgeServer {
                 patch_notices: Box::new(
                     crate::studio::native::serializer::suppress_package_notices,
                 ),
-                keep_selection: Box::new(
-                    crate::studio::native::serializer::keep_selection_across_undo,
-                ),
+                keep_selection: Box::new(|pid| {
+                    // Without a window nobody has selected anything.
+                    if crate::studio::headless::of(pid).is_some_and(|it| it.is_windowless()) {
+                        return Ok(());
+                    }
+                    crate::studio::native::serializer::keep_selection_across_undo(pid)
+                }),
                 skip_waits: crate::studio::native::serializer::skip_waits,
                 pending: Default::default(),
                 prepare: Box::new(|pid, place_name| {

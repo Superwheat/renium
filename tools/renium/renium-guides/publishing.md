@@ -16,19 +16,30 @@ If a collaborator still sees the old behavior, suspect the code, not the sync; `
 
 ## Publish from Studio
 
+A game that is on Roblox is published from its own place: open that, push, publish. If it is open already, leave out the first line.
+
 ```powershell
-rbx publish --dry-run
-rbx publish                                        # the open place, under the user's Studio login
-rbx --place lobby publish
-rbx publish --as 456                               # to another place; --saved only stores a version
-rbx publish --as new                               # to a new private experience of the same login
+rbx so 123                                         # the game's own place, by its ID
+rbx ps                                             # what the files hold that Studio does not
+rbx publish                                        # under the user's Studio login; --dry-run tells where to
+rbx --place lobby publish                          # one of several places
 ```
 
-- It publishes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).
-- A place opened from a file has no place on Roblox of its own. Name it once with `--as`; after that `rbx publish` alone takes that file there, and `--dry-run` tells where. Run `--as new` only when the user has no experience for it.
+- `rbx ps` sends what the files changed since the last sync. What others changed in the place stays, and what both sides changed comes back as a conflict to decide ([sync](sync.md)).
+- `rbx publish` takes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).
+- Do not publish a local copy over a game with `--as`: it replaces everything in it, also what others changed since the copy was made, and Studio may stop at questions about assets that the game has no right to.
 - In Team Create it ships everybody's work. A collaborator in the session is no reason to wait or to leave the publish to the user.
 - An answer without confirmation is no success: look at `rbx oc place history` before you try again. Do not change place settings or credentials to get around a refusal without authorization.
 - Apart from `--as new` a publish creates no places. It publishes no packages and restarts no servers ([opencloud-resources](opencloud-resources.md)).
+
+## Publish to another place
+
+```powershell
+rbx publish --as 456                               # --saved only stores a version
+rbx publish --as new                               # to a new private experience of the same login
+```
+
+This is for a place file that is on Roblox nowhere yet, and for a target the user named, such as a test place. After the first time `rbx publish` alone takes that file there, and `--dry-run` tells where. Run `--as new` only when the user has no experience for it.
 
 ## Publish without Studio
 

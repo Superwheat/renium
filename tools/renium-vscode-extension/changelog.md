@@ -7,6 +7,7 @@
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
+- The guide for agents says to publish a game from its own place: open it, push, publish. `rbx publish --as` is for a file that is on Roblox nowhere yet, or for a place you named.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
 - On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.
 - When Studio ends in the middle of your work, the command, `rbx status` and the log now name its exit code and what it means: another program ended it, it crashed, or there was no memory left. On macOS they name the crash report.
@@ -35,9 +36,16 @@
 - `rbx play -s --mode run` no longer counts a client: there is none in such a test.
 - `rbx ps` no longer stops at a `.meta.json`, `.model.json` or JSON data file that another program is saving at that moment.
 - During a test, an answer no longer brings Studio's "Failed to load installed plugins from cloud" as if it were an error of the game.
-- After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
+- `rbx do` undoes a change in the Edit window after every run, also when it only sets attributes, tags or terrain. From the second run on such a change stayed in the place.
+- `rbx do` no longer takes "place not saved" for something that changed, and no longer says of a change it had undone that it was not.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
+- The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
+- A conflict you decided for the files stays decided when Studio opens an older save of the place. What the decision had removed came back or was asked again, and what it had kept could go from the files.
+- A script deleted in the files and in Studio stays deleted when Studio opens an older save of the place. It came back when a pull of one service (`rbx pl -s`) had come before.
+- After `rbx pl -s`, a script you deleted is still asked about when Studio had moved it into a folder that you moved to another service. The next push took it along, and the sync after that brought it back.
+- A folder no longer goes in Studio and in the files after an `rbx pl` beside a conflict, when Studio had moved a script into it that you had deleted.
+- `rbx pl` no longer brings back a script you deleted when Studio had moved or renamed it. It names the deletion under `keptFiles`, and asks when Studio had also edited the script.
 
 ## 0.8.0 - 2026-12-30
 
