@@ -52,7 +52,7 @@ jobs:
   windows-build:
     needs: newest
     if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.windows-verdict == ''
-    runs-on: ${{ fromJSON(vars.BUILD_MACHINE || '"ubuntu-latest"') }}
+    runs-on: ${{ vars.BUILD_MACHINE && fromJSON('["self-hosted", "build", "x86_64-pc-windows-msvc"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
@@ -75,11 +75,11 @@ jobs:
           path: ~/.cache/cargo-xwin/xwin
           key: cargo-xwin-0.25.0
       - name: Build the candidate CLI
-        run: sh tools/cargo-windows.sh x86_64-pc-windows-msvc build --locked --manifest-path tools/renium/Cargo.toml
+        run: sh tools/cargo-windows.sh x86_64-pc-windows-msvc build --locked --profile fast --manifest-path tools/renium/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
           name: native-canary-cli
-          path: tools/renium/target/x86_64-pc-windows-msvc/debug/renium.exe
+          path: tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
   windows:
     needs: [newest, windows-build]
     runs-on: windows-latest
@@ -106,50 +106,119 @@ jobs:
           enableCrossOsArchive: true
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: native-canary-evidence
+          overwrite: true
           include-hidden-files: true
           path: |
             .native-canary/**/probes.json
             .native-canary/**/summary.md
             .native-canary/**/deployment.json
             .native-canary/**/rbxPkgManifest.txt
-  mac:
+  mac-parts:
     needs: newest
-    if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.mac-verdict == ''
-    # The maintainer's Mac, which also runs the tests: GitHub's come late or not
-    # at all, and this one has most of the program compiled.
-    runs-on: [self-hosted, macOS, ARM64]
+    if: vars.BUILD_MACHINE && (github.event_name == 'workflow_dispatch' || needs.newest.outputs.mac-verdict == '')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/macos-parts.yml
+  mac-build:
+    needs: mac-parts
+    runs-on: ["self-hosted", "build", "aarch64-apple-darwin"]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           clean: false
       - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.mac-parts.outputs.name }}
+          run-id: ${{ needs.mac-parts.outputs.run }}
+          github-token: ${{ github.token }}
       - name: Build the candidate CLI
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          rm -rf macos-parts
+          tar -xzf macos-parts.tar.gz
+          sh tools/cargo-macos.sh macos-parts aarch64-apple-darwin build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+          tar -cJf canary-cli.tar.xz -C tools/renium/target/aarch64-apple-darwin/fast renium
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-canary-cli-mac
+          path: canary-cli.tar.xz
+          compression-level: 0
+  mac:
+    needs: [newest, mac-build]
+    if: ${{ !cancelled() && (needs.mac-build.result == 'success' || (!vars.BUILD_MACHINE && needs.newest.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.newest.outputs.mac-verdict == ''))) }}
+    # The maintainer's Mac, which also runs the tests: GitHub's come late or not
+    # at all. It only looks at Studio, and compiles just when nothing else does.
+    # Its own limit counts the wait behind the work of others there, up to 40 minutes.
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      probes: ${{ steps.keep.outputs.probes }}
+      verdict: ${{ steps.probe.outcome }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+      - name: Fetch the candidate CLI
+        if: vars.BUILD_MACHINE
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sh tools/fetch-artifact.sh native-canary-cli-mac
+          mkdir -p tools/renium/target/fast
+          tar -xJf canary-cli.tar.xz -C tools/renium/target/fast
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        if: ${{ !vars.BUILD_MACHINE }}
+      - name: Build the candidate CLI
+        if: ${{ !vars.BUILD_MACHINE }}
         env:
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
-        run: |
-          rm -f probes.json mac.txt
-          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+        run: cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
       - name: Probe the newest Studio executable
         id: probe
-        run: bash tools/renium/tests/native-canary.sh tools/renium/target/fast/renium "${{ needs.newest.outputs.mac }}" "$RUNNER_TEMP/native-canary"
-      - name: Keep the verdict
+        run: |
+          rm -f probes.json
+          nice bash tools/renium/tests/native-canary.sh tools/renium/target/fast/renium "${{ needs.newest.outputs.mac }}" "$RUNNER_TEMP/native-canary"
+      - name: Hand on the evidence
+        id: keep
         if: always() && hashFiles('probes.json') != ''
-        run: echo "${{ steps.probe.outcome }}" > mac.txt
+        run: echo "probes=$(jq -c . probes.json)" >> "$GITHUB_OUTPUT"
+  # Not on the Mac, whose network is sometimes away for longer than an upload
+  # waits.
+  mac-evidence:
+    needs: [newest, mac]
+    if: ${{ !cancelled() && needs.mac.outputs.probes != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          PROBES: ${{ needs.mac.outputs.probes }}
+        run: |
+          jq . <<< "$PROBES" > probes.json
+          echo "${{ needs.mac.outputs.verdict }}" > mac.txt
       - uses: actions/cache/save@v4
-        if: always() && hashFiles('probes.json') != ''
         with:
           path: mac.txt
           key: native-canary-${{ needs.newest.outputs.mac }}-${{ needs.newest.outputs.code }}-${{ github.run_id }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
       - uses: actions/upload-artifact@v4
-        if: always()
+        continue-on-error: true
         with:
           name: native-canary-evidence-mac
           path: probes.json
+          overwrite: true
   verdict:
     needs: newest
     if: github.event_name != 'workflow_dispatch'

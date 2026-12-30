@@ -7649,6 +7649,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         && args.like.is_none()
         && args.crop.is_none()
         && args.annotate.is_none();
+    wanted.whole = windowless && any_size;
     let window = access.and_then(|()| capture_window(bridge, use_studio, gui_target, player));
     let source = match window {
         Ok(window) => gui_capture::Source::Window(Box::new(match size.filter(|_| any_size) {
@@ -7952,6 +7953,7 @@ impl View {
                 "level": args.level,
                 "clear": args.clear,
                 "aspect": args.aspect,
+                "whole": args.whole,
                 "around": args.around,
                 "visit": args.visit,
                 "spots": spots,

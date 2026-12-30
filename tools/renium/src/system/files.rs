@@ -24,16 +24,22 @@ use crate::system::listing::Kind;
 
 pub(crate) const SERVICE_SETTINGS_FILE_NAME: &str = "__roblox_sync_settings.renium";
 
+static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+
 /// The file of the running program, found once: an update puts another file in
 /// its place, and Linux then gives the name the old one had last.
 pub(crate) fn resolved_current_executable() -> io::Result<PathBuf> {
-    static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
     if let Some(known) = EXECUTABLE.get() {
         return Ok(known.clone());
     }
-    let executable = still_there(std::env::current_exe()?);
-    let executable = fs::canonicalize(&executable).unwrap_or(executable);
-    Ok(EXECUTABLE.get_or_init(|| executable).clone())
+    Ok(count_as(still_there(std::env::current_exe()?)))
+}
+
+/// From here on this process counts as the one of `program`, unless its own was
+/// asked for before. Tells which one it is.
+pub(crate) fn count_as(program: PathBuf) -> PathBuf {
+    let program = fs::canonicalize(&program).unwrap_or(program);
+    EXECUTABLE.get_or_init(|| program).clone()
 }
 
 /// Linux names the file of a program so once another one lies in its place.

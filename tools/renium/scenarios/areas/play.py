@@ -401,7 +401,7 @@ def a_trial_runs_in_one_test_alone(ctx: Context):
             (tried / "Main.server.luau").write_text('print("tried")\n', encoding="utf-8")
             (tried / "Extra.server.luau").write_text('print("extra")\n', encoding="utf-8")
             started = ctx.rbx("play", "-s", "--with", other, timeout=300)
-            _trial(ctx, started, "play")
+            _trial(ctx, started, "multi" if HEADLESS else "play")
             apart = ctx.rbx("play", "-r", "-p", "1", "--mode", "play", "--with", other, timeout=300)
             _trial(ctx, apart, "multi")
         ctx.expect_in("new: src/ServerScriptService/Extra.server.luau", str(started.get("trial")), "trial")

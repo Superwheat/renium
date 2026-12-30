@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn a_task_of_a_test_does_not_wait_for_good_for_a_mesh() {
         assert!(
-            std::process::Command::new(concat!(env!("OUT_DIR"), "/renium-mesh-wait-test"))
+            crate::tests::support::native_test("renium-mesh-wait-test")
                 .status()
                 .expect("run macOS mesh wait test")
                 .success()
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn the_server_of_a_test_waits_for_the_scripts_it_tries() {
         assert!(
-            std::process::Command::new(concat!(env!("OUT_DIR"), "/renium-test-copy-test"))
+            crate::tests::support::native_test("renium-test-copy-test")
                 .status()
                 .expect("run macOS test copy test")
                 .success()

@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn a_mac_studio_led_to_the_copy_sends_everything_else_as_before() {
         assert!(
-            Command::new(concat!(env!("OUT_DIR"), "/renium-saves-test"))
+            crate::tests::support::native_test("renium-saves-test")
                 .status()
                 .expect("run macOS separate saves test")
                 .success()

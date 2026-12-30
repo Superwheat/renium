@@ -7,10 +7,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-const RENIUM: &str = env!("CARGO_BIN_EXE_renium");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The program under test, which cargo names here too when it was compiled on
+/// another machine.
+fn renium() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_renium")
+        .map_or_else(|| env!("CARGO_BIN_EXE_renium").into(), PathBuf::from)
+}
 
 /// A scratch folder that is also the home of every process started in it,
 /// so the agent configs of the real home are never touched, the user's
@@ -30,7 +36,7 @@ impl Scratch {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(RENIUM);
+        let mut command = Command::new(renium());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         command
@@ -448,7 +454,7 @@ fn install_registers_claude_code_and_codex_once_and_uninstall_restores_them() {
     let command = installed["command"].as_str().unwrap().to_string();
     assert_eq!(
         fs::canonicalize(&command).unwrap(),
-        fs::canonicalize(RENIUM).unwrap()
+        fs::canonicalize(renium()).unwrap()
     );
     let claude_after: Value =
         serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();

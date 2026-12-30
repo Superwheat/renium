@@ -79,7 +79,7 @@ mod tests {
         };
         // Another test of this process looks for the helper by its name.
         let path = crate::tests::support::temp_dir("pages").join("pages.dll");
-        let helper = Path::new(env!("OUT_DIR")).join("renium-studio-helper.dll");
+        let helper = crate::tests::support::built("renium-studio-helper.dll");
         std::fs::copy(helper, &path).unwrap();
         let library = unsafe { LoadLibraryW(wide(path).as_ptr()) };
         let keep = unsafe { GetProcAddress(library, c"ReniumKeepPages".as_ptr().cast()) }.unwrap();

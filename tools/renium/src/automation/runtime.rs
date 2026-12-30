@@ -7819,8 +7819,10 @@ mod tests {
         // As `sx` and `so` note a file.
         let closed = serde_json::from_value(json!({ "file": file, "gameId": 0, "placeId": 0 }));
         for (last, pin, given, opened) in [
-            (published(10, 5), None, None, "headless"),
             (published(10, 6), None, None, "usual"),
+            (published(10, 5), None, None, "headless"),
+            // The project opened another place since.
+            (published(10, 6), None, None, "headless"),
             (published(10, 5), None, Some("10:5"), "usual"),
             (closed.unwrap(), Some(file.as_str()), None, "headless"),
         ] {

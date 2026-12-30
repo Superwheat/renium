@@ -978,6 +978,9 @@ impl NativeConnectionPreparation {
 struct KeptDevice {
     edit: String,
     device: Value,
+    /// Whether it is still to be put back in the Studio of `edit`, held while
+    /// that happens.
+    due: Arc<Mutex<bool>>,
 }
 
 /// Each by the `place_key` of its place.
@@ -2577,7 +2580,7 @@ impl BridgeServer {
                                             })
                                             .count();
                                         if ready >= expected_channels
-                                            && let Some(request) = Self::take_over_device(
+                                            && let Some((request, due)) = Self::take_over_device(
                                                 &kept_devices,
                                                 &channels,
                                                 &connection,
@@ -2586,11 +2589,13 @@ impl BridgeServer {
                                                 .lock_recover()
                                                 .insert(runtime_id.clone())
                                         {
+                                            *due.lock_recover() = true;
                                             Self::apply_desired_device_state(
                                                 runtime_id,
                                                 Arc::clone(&channel),
                                                 Arc::clone(&next_id),
                                                 request,
+                                                due,
                                                 Arc::clone(&device_reconciled_runtimes),
                                             );
                                         }
@@ -2630,6 +2635,7 @@ impl BridgeServer {
         channel: Arc<BridgeChannel>,
         next_id: Arc<std::sync::atomic::AtomicU64>,
         request: Value,
+        due: Arc<Mutex<bool>>,
         device_reconciled_runtimes: Arc<Mutex<HashSet<String>>>,
     ) {
         thread::spawn(move || {
@@ -2667,15 +2673,22 @@ impl BridgeServer {
                 Ok((result, peer))
             };
             let applied = (|| -> Result<(String, bool)> {
-                let (status, _) = call_device(&json!({
+                let (status, peer) = call_device(&json!({
                     "action": "capture-status",
                     "includeSettle": true,
                 }))?;
+                let windowless = Self::studio_pid_for_peer(&peer, channel.port)
+                    .is_ok_and(|pid| crate::studio::headless::of(pid).is_some());
                 if let Some(settle_seconds) = status.get("settleSeconds").and_then(Value::as_f64)
                     && settle_seconds.is_finite()
                     && settle_seconds > 0.0
+                    && !windowless
                 {
                     thread::sleep(Duration::from_secs_f64(settle_seconds));
+                }
+                let mut due = due.lock_recover();
+                if !std::mem::take(&mut *due) {
+                    return Ok((peer, false));
                 }
 
                 let apply = |request: &Value| -> Result<String> {
@@ -2722,10 +2735,23 @@ impl BridgeServer {
         let pid = self.studio_pid_for_runtime(BridgeTarget::Edit, edit).ok();
         if let Some(place) = info.place_key(pid) {
             let edit = edit.to_string();
+            let due = Arc::default();
             let mut devices = self.kept_devices.lock_recover();
-            devices.insert(place, KeptDevice { edit, device });
+            devices.insert(place, KeptDevice { edit, device, due });
         }
         Ok(())
+    }
+
+    /// Gives up putting the kept device back in the Studio of `edit`, for a
+    /// command that says which one it simulates.
+    pub(crate) fn choose_device(&self, edit: &str) {
+        let devices = self.kept_devices.lock_recover();
+        let kept = devices.values().find(|kept| kept.edit == edit);
+        let due = kept.map(|kept| Arc::clone(&kept.due));
+        drop(devices);
+        if let Some(due) = due {
+            *due.lock_recover() = false;
+        }
     }
 
     /// The device kept for the place of a new Edit connection, unless the Studio
@@ -2734,7 +2760,7 @@ impl BridgeServer {
         devices: &KeptDevices,
         channels: &[Arc<BridgeChannel>],
         connection: &BridgeConnection,
-    ) -> Option<Value> {
+    ) -> Option<(Value, Arc<Mutex<bool>>)> {
         if devices.lock_recover().is_empty() {
             return None;
         }
@@ -2754,7 +2780,7 @@ impl BridgeServer {
             return None;
         }
         kept.edit.clone_from(&info.runtime_id);
-        Some(kept.device.clone())
+        Some((kept.device.clone(), Arc::clone(&kept.due)))
     }
 
     pub(crate) fn performance_profile_command(&self, parameters: &Value) -> Result<Value> {

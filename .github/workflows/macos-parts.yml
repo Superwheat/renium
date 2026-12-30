@@ -1,0 +1,88 @@
+name: macOS parts
+# What only a Mac can compile for a macOS build of the CLI: its native programs
+# and the C libraries of its crates. They stay an artifact for a month, so a Mac
+# makes them again only when one of their sources changes.
+on:
+  workflow_call:
+    outputs:
+      name:
+        description: The artifact with the parts
+        value: ${{ jobs.find.outputs.name }}
+      run:
+        description: The run that holds it
+        value: ${{ jobs.find.outputs.run }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  find:
+    name: Look for kept parts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.find.outputs.name }}
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # Pull requests of forks store their artifacts here as well; none of those
+      # is taken.
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=macos-parts-$(git ls-tree -r HEAD .cargo tools/macos-parts.sh tools/renium/build.rs tools/renium/native tools/renium/Cargo.toml tools/renium/Cargo.lock | git hash-object --stdin)
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id).workflow_run.id][0] // empty')
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "run=${run:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "$name of run ${run:-none}"
+
+  make:
+    name: Make the parts
+    needs: find
+    if: needs.find.outputs.run == github.run_id
+    runs-on: ["self-hosted", "macOS", "ARM64"]
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        with:
+          targets: x86_64-apple-darwin
+
+      # Self-hosted workspaces keep target directories between runs; prune old
+      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
+      - name: Bound the build cache
+        shell: pwsh
+        run: ./tools/prune-rust-cache.ps1
+
+      - name: Make the parts
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          nice sh tools/macos-parts.sh macos-parts
+          tar -czf macos-parts.tar.gz macos-parts
+
+      - uses: actions/upload-artifact@v4
+        id: keep
+        continue-on-error: true
+        with:
+          name: ${{ needs.find.outputs.name }}
+          path: macos-parts.tar.gz
+          compression-level: 0
+          retention-days: 30
+
+      # The network of the maintainer's Mac is sometimes away for longer than an
+      # upload waits.
+      - if: steps.keep.outcome == 'failure'
+        run: sleep 60
+      - uses: actions/upload-artifact@v4
+        if: steps.keep.outcome == 'failure'
+        with:
+          name: ${{ needs.find.outputs.name }}
+          path: macos-parts.tar.gz
+          compression-level: 0
+          retention-days: 30
+          overwrite: true

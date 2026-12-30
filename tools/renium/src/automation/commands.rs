@@ -24,6 +24,10 @@ use crate::system::picture::shares;
 
 const STATUS_DEADLINE: Duration = Duration::from_secs(10);
 
+/// A Studio whose daemon has ended can go to another one first, which passes it
+/// on to the one that asks for it.
+const PASSED_ON_WITHIN: Duration = Duration::from_secs(1);
+
 /// After a launch (or the reuse of an open Studio), waits until that process
 /// is connected as an Edit client or gives up, so the next command finds a
 /// connected runtime. `so` and `ro` return at once with `--no-wait`.
@@ -82,7 +86,11 @@ pub(crate) fn wait_for_launched_studio(
             return Ok(());
         }
         if answers.is_some() {
-            workflows::expect_cut_off_studio(pid);
+            match workflows::works_elsewhere(pid) {
+                None => workflows::expect_launched_studio(pid),
+                Some(why) if started.elapsed() > PASSED_ON_WITHIN => bail!("{why}"),
+                Some(_) => {}
+            }
         }
         thread::sleep(delay.saturating_sub(asked.elapsed()));
         let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);

@@ -976,11 +976,17 @@ impl Session {
         Ok(fs::write(self.place_file(), note.to_string())?)
     }
 
+    /// The name of the daemon that the command which started it uses, empty for
+    /// the default one.
+    pub(crate) fn daemon(&self) -> Option<String> {
+        let note = fs::read(self.place_file()).ok()?;
+        let note = serde_json::from_slice::<Value>(&note).ok()?;
+        Some(note[DAEMON].as_str()?.to_owned())
+    }
+
     /// Whether a command that uses the same daemon as this one started it.
     pub(crate) fn is_own(&self) -> bool {
-        let note = fs::read(self.place_file()).ok();
-        let note = note.and_then(|note| serde_json::from_slice::<Value>(&note).ok());
-        note.is_some_and(|note| note[DAEMON] == own_daemon())
+        self.daemon().is_some_and(|name| name == own_daemon())
     }
 
     /// Removes the files of a program that has ended or failed. One that was
@@ -1565,7 +1571,7 @@ mod tests {
         assert!(session.is_own() && session.place().is_some());
         let others = json!({ DAEMON: "another" }).to_string();
         fs::write(session.place_file(), others).unwrap();
-        assert!(!session.is_own());
+        assert!(!session.is_own() && session.daemon().as_deref() == Some("another"));
         let short = Duration::from_millis(100);
         let ends = thread::spawn(|| listener.accept().map(|_| listener).unwrap());
         let ended = session.call("status", json!({}), START_LIMIT).unwrap_err();
@@ -1649,11 +1655,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let ready = json!({ "port": port, "token": "secret", "pid": 1 });
         let tell = r#"f=$(printf %s "${2#Z:}" | tr '\\' /); printf %s"#;
-        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" & echo $! > "${0%/*}/engine"; wait"#;
+        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" & echo $! > "${0%/*}/engine""#;
         let home = StandIn::new(
             "headless",
             PROGRAM,
-            &format!(r#"{tell} '{ready}' > "$f.new"; mv "$f.new" "$f"; {engine}"#),
+            &format!(r#"{engine}; {tell} '{ready}' > "$f.new"; mv "$f.new" "$f"; wait"#),
         );
         let place = home.0.join("My Game.rbxl");
         thread::spawn({
@@ -1728,6 +1734,9 @@ mod tests {
         );
         nobody_waits_for_one_that_closes(&session, pid, &target(&home, "My Game.rbxl"));
         crate::studio::input::terminate_studio_process(pid).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        crate::studio::input::terminate_studio_process(gone.id()).unwrap();
         assert!(of(std::process::id()).is_none());
 
         let engine = one_that_was_left_half_open_is_not_opened_twice(
