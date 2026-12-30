@@ -26,6 +26,9 @@ const BATCH_SECONDS: f64 = 2.0;
 /// looked for there: a frame can take a third of a second.
 const DRAWN_BATCH_SECONDS: f64 = 15.0;
 const DRAWN_FINDING_SECONDS: f64 = 30.0;
+/// The kinds that are nothing without shadows. Frames without any are drawn much
+/// sooner there, and are enough for all else.
+const LIT: [&str; 3] = ["lights", "shadows of lights", "shadows of the sun"];
 /// The same for things that change: each waits until the lamps rest again.
 const CHANGING_SECONDS: f64 = 30.0;
 /// How long it is watched what changes by itself.
@@ -273,10 +276,10 @@ impl Survey {
     }
 
     /// Measures these things once more each.
-    fn turn(&mut self, stage: &mut impl Stage, due: &[usize]) -> Result<()> {
+    fn turn(&mut self, stage: &mut impl Stage, due: &[usize], short: bool) -> Result<()> {
         for due in due.chunks(stage.at_once()) {
             let sets = Vec::from_iter(due.iter().map(|at| self.things[*at].numbers.clone()));
-            for (at, turn) in due.iter().zip(stage.without(&sets, false)?) {
+            for (at, turn) in due.iter().zip(stage.without(&sets, short)?) {
                 self.things[*at].turns.push(turn);
             }
             self.whole = stage.whole();
@@ -324,7 +327,7 @@ impl Survey {
             }
             backwards = !backwards;
             self.control(stage, due.len())?;
-            self.turn(stage, &due)?;
+            self.turn(stage, &due, false)?;
             let spread = self.spread();
             for at in 0..self.things.len() {
                 let thing = &self.things[at];
@@ -350,7 +353,19 @@ impl Survey {
             let parts = set.chunks(set.len().div_ceil(PARTS).max(1));
             Vec::from_iter(parts.map(<[usize]>::to_vec))
         };
-        let mut sets = VecDeque::from(split(Vec::from_iter(all)));
+        // What holds all there is needs no look.
+        let mut first = Vec::new();
+        for at in all {
+            let inner = match list == List::Things && self.things[at].holds {
+                true => self.open(stage, at)?,
+                false => 0..0,
+            };
+            match inner.is_empty() {
+                true => first.push(at),
+                false => first.extend(inner),
+            }
+        }
+        let mut sets = VecDeque::from(split(first));
         let mut small = Vec::new();
         while !sets.is_empty() && stage.seconds() < until {
             let now = Vec::from_iter(sets.drain(..sets.len().min(stage.at_once())));
@@ -462,7 +477,10 @@ impl Survey {
             }
             backwards = !backwards;
             self.control(stage, due.len())?;
-            self.turn(stage, &due)?;
+            let unlit = |at: &usize| !self.timed && !LIT.contains(&self.things[*at].name.as_str());
+            let (unlit, lit): (Vec<_>, Vec<_>) = due.into_iter().partition(unlit);
+            self.turn(stage, &unlit, true)?;
+            self.turn(stage, &lit, false)?;
         }
         Ok(())
     }
@@ -876,6 +894,10 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
         told["check"] = json!(survey.check());
     } else {
         told["times"] = json!(format!("left out: {NO_CARD}"));
+        if !every {
+            told["shadows"] =
+                json!("counted for the kinds only: `--all` counts them for each thing");
+        }
     }
     for (key, list) in [
         ("models", List::Things),

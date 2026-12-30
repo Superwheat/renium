@@ -319,7 +319,9 @@ for _, breaks in { false, true } do
 	end
 	local rocks = {}
 	for index = 1, 20 do rocks[index] = part(`Rock{index}`, 0, "Slate") end
-	local dust = thing("ParticleEmitter", "Dust", {}, { Enabled = true, Size = 1 })
+	-- Dust without a size is still counted, until it is cleared.
+	local cleared = false
+	local dust = thing("ParticleEmitter", "Dust", {}, { Enabled = true, Size = 1, Lifetime = { Max = 0.02 }, Clear = function() cleared = true end })
 	local blur = thing("BlurEffect", "Blur", {}, { Enabled = true })
 	local lamp = thing("PointLight", "Lamp", {}, { Enabled = true, Shadows = true })
 	-- A fan can turn, which keeps the lamp awake for 30 frames, but not when a
@@ -387,7 +389,7 @@ for _, breaks in { false, true } do
 			elseif name == "RenderCPUFrameTime" then shown() / 10000
 			elseif name == "ShadowsDrawcallCount" then if lit then 6 else 0
 			elseif name == "SceneDrawcallCount" then shown()
-			elseif name == "SceneTriangleCount" then shown() * 10 + if dust.Size == 1 then 100 else 0
+			elseif name == "SceneTriangleCount" then shown() * 10 + if cleared and not dust.Enabled then 0 else 100
 			else 0
 	end })
 	local shared = {}

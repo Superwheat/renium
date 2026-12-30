@@ -14,10 +14,12 @@ local SETTLE, SETTLED_A_FRAME, FRAMES, SHORT, ALONE = 4, 500, 8, 1, 40
 local TOGETHER = 8
 -- How long the lamps are looked at to see whether they rest.
 local RESTED = 15
+-- So many lots of what fades are counted, and so long is waited until it is back.
+local LOTS, LONGEST_FILL = 16, 5
 -- Without a graphics card nothing is timed, and a frame can take a second. What
 -- is drawn is the same in each frame.
 if not TIMED then
-	SETTLE, FRAMES, SHORT, ALONE, RESTED = 2, 1, 1, 4, 4
+	SETTLE, FRAMES, SHORT, ALONE, RESTED, LOTS = 2, 1, 1, 4, 4, 4
 end
 -- What hides a thing at once and brings it back at once. Particles that are only
 -- faded or switched off are drawn on, and those of the old effects can only be
@@ -141,6 +143,70 @@ local function thingsIn(instance)
 	return things
 end
 
+-- Without a graphics card a frame with shadows takes several times as long. So
+-- they are off where only draw calls and triangles are asked for.
+local dimmed = {}
+local function dim()
+	local things = { { Lighting, "GlobalShadows" } }
+	for _, light in workspace:QueryDescendants("Light") do
+		things[#things + 1] = { light, "Shadows" }
+	end
+	for _, thing in things do
+		if thing[1][thing[2]] then
+			thing[1][thing[2]] = false
+			dimmed[#dimmed + 1] = thing
+		end
+	end
+end
+local function undim()
+	for _, thing in dimmed do
+		thing[1][thing[2]] = true
+	end
+	table.clear(dimmed)
+end
+
+-- What faded takes no time but still counts as drawn. So what it draws is counted
+-- once, by how much is missing when it is cleared.
+local drawn = {}
+local function countFaded(things, waits)
+	local faded, fill = {}, 0
+	for _, thing in things do
+		local effect = thing[1]
+		if FADED[effect.ClassName] then
+			faded[#faded + 1] = { effect, "Enabled", false }
+			fill = math.max(fill, if effect:IsA("Trail") then effect.Lifetime else effect.Lifetime.Max)
+		end
+	end
+	if #faded == 0 then
+		return
+	end
+	if not TIMED then
+		dim()
+	end
+	settle(0)
+	local before, size = look(1), math.ceil(#faded / LOTS)
+	for first = 1, #faded, size do
+		local lot = table.move(faded, first, math.min(first + size - 1, #faded), 1, {})
+		for _, thing in lot do
+			hidden[thing] = true
+			thing[1].Enabled = false
+			thing[1]:Clear()
+		end
+		settle(#lot)
+		local now = look(1)
+		for _, thing in lot do
+			drawn[thing[1]] = { math.max(before[3] - now[3], 0) / #lot, math.max(before[4] - now[4], 0) / #lot }
+		end
+		before = now
+	end
+	bring(faded)
+	undim()
+	local from = os.clock()
+	while waits and os.clock() - from < math.min(fill, LONGEST_FILL) do
+		frame()
+	end
+end
+
 local function put(name, instance, things)
 	local node = { name = name, instances = { instance }, things = things }
 	nodes[#nodes + 1] = node
@@ -229,6 +295,9 @@ local function find(path)
 end
 
 local scene = {}
+-- The draw calls of all shadows, and the last look at everything without them,
+-- which serves so many looks.
+local shaded, unshaded, served, SERVES = 0, nil, 0, 16
 
 -- What can be measured: the things of the paths, or all there is, with what the
 -- frames take as the game runs by itself.
@@ -283,8 +352,15 @@ function scene.list(paths)
 			end
 		end
 	end
+	local all = {}
+	for _, node in if #paths == 0 then kinds else things do
+		table.move(node.things, 1, #node.things, #all + 1, all)
+	end
+	countFaded(all, #paths > 0)
 	settle(0)
-	return { things = told(things), looks = told(looks), kinds = told(kinds), now = look(FRAMES) }
+	local now = look(FRAMES)
+	shaded = now[5]
+	return { things = told(things), looks = told(looks), kinds = told(kinds), now = now }
 end
 
 function scene.open(number)
@@ -296,12 +372,24 @@ end
 -- with those before the first. Lamps draw their shadows anew after anything near
 -- them was hidden, so that comes before the first look too.
 function scene.without(sets, short)
-	local count = if short then SHORT else FRAMES
+	local count, dark = if short then SHORT else FRAMES, short and not TIMED
 	local less, sums = {}, { 0, 0, 0, 0, 0 }
-	local before = hide(sets[1])
-	show()
-	settle(before)
-	local from, first = look(if short then 2 * SHORT else FRAMES), 1
+	local before, from, first = 0, nil, 1
+	if dark then
+		dim()
+		served += #sets
+	end
+	if dark and unshaded and served <= SERVES then
+		from = unshaded
+	else
+		before = if dark then 0 else hide(sets[1])
+		show()
+		settle(before)
+		from = look(if short then 2 * SHORT else FRAMES)
+		if dark then
+			unshaded, served = from, #sets
+		end
+	end
 	for index, set in sets do
 		local changed = hide(set)
 		settle(math.max(changed, before))
@@ -321,7 +409,14 @@ function scene.without(sets, short)
 			for what, value in less[at] do
 				local whole = from[what] + (to[what] - from[what]) * passed
 				less[at][what] = whole - value
-				sums[what] += whole / #sets
+				sums[what] += if dark and what == 5 then shaded / #sets else whole / #sets
+			end
+			for _, number in sets[at] do
+				for _, thing in nodes[number].things do
+					for what, count in drawn[thing[1]] or {} do
+						less[at][2 + what] += count
+					end
+				end
 			end
 		end
 		from, first = to, index + 1
@@ -632,6 +727,7 @@ local function answer(action, ...)
 	last:Disconnect()
 	RunService:UnbindFromRenderStep("ReniumScene")
 	show()
+	undim()
 	for model in table.clone(stills) do
 		letGo(model)
 	end
