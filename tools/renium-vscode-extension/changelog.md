@@ -93,6 +93,7 @@
 - After `rbx bep`, the first `rbx lon` no longer brings back a script whose file you deleted, in a service that has no store file.
 - In a service without a store file, `rbx ps` no longer removes a script from Studio when you put a first script below it.
 - When Git brought back a store from before a script, a new script file beside it no longer makes the next `rbx lon` or `rbx ps` take that script out of Studio.
+- A script you moved to another service no longer comes back at its old place too, when Studio had deleted the folder it was in, `rbx pl -s` ran, and Studio opened an older save of the place.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
 - The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
 - A conflict you decided for the files stays decided when Studio opens an older save of the place. What the decision had removed came back or was asked again, and what it had kept could go from the files.

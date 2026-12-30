@@ -390,14 +390,15 @@ impl PlaceState {
     }
 
     /// Takes what went `elsewhere` out of `held` where no file has it since: it
-    /// is in the place file as before, and nobody removed it.
+    /// is in the place file as before, and nobody removed it. Of one that holds
+    /// something the files have at another place, only that it stood there stays.
     fn leave_elsewhere(&self, held: &mut SyncedFiles, elsewhere: &BTreeSet<String>) -> Result<()> {
         let mut left = elsewhere.iter().cloned().collect::<HashSet<_>>();
+        let mut there = HashSet::new();
         for store in storage::store_files(&self.root)? {
-            for id in ids_in(SettingsBytecode::read_structure_file(&store)?) {
-                left.remove(&id);
-            }
+            there.extend(ids_in(SettingsBytecode::read_structure_file(&store)?));
         }
+        left.retain(|id| !there.contains(id));
         let mut changed = Digests::new();
         let stores = held.hashes.keys().filter(|path| is_store_path(path));
         for path in stores.filter(|_| !left.is_empty()) {
@@ -409,9 +410,30 @@ impl PlaceState {
             }
             let mut store = settings_document(Some(&SnapshotEntry::File(store)))?;
             let before = script_paths_of(&store, path)?;
-            remove_others(&mut store, |id| !left.contains(id))?;
+            let mut holds = HashSet::new();
+            for row in store
+                .instances
+                .iter()
+                .filter(|row| there.contains(&row.settings_id))
+            {
+                let mut above = row.parent_index;
+                while let Some(row) = above.filter(|row| holds.insert(*row)) {
+                    above = store.instances[row].parent_index;
+                }
+            }
+            let mut bare = HashSet::new();
+            for row in holds {
+                let row = &mut store.instances[row];
+                if left.contains(&row.settings_id) {
+                    row.properties.clear();
+                    row.attributes.clear();
+                    bare.insert(row.settings_id.clone());
+                }
+            }
+            remove_others(&mut store, |id| !left.contains(id) || bare.contains(id))?;
             let after = script_paths_of(&store, path)?;
-            let gone = before.iter().filter(|(id, _)| !after.contains_key(*id));
+            let gone =
+                (before.iter()).filter(|(id, _)| !after.contains_key(*id) || bare.contains(*id));
             changed.extend(
                 gone.flat_map(|(_, script)| [Some(script.clone()), other_file_form(script)])
                     .flatten()

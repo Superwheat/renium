@@ -4473,6 +4473,61 @@ fn a_built_place_tells_which_scripts_went_where_no_store_is() -> Result<()> {
 }
 
 #[test]
+fn a_script_stays_where_it_moved_when_the_folder_it_left_comes_back() -> Result<()> {
+    for (valued, commands) in [
+        (false, ["lon", "pl ReplicatedStorage", "lon"]),
+        (false, ["ps", "pl ReplicatedStorage", "ps"]),
+        (true, ["lon", "pl ReplicatedStorage", "lon"]),
+    ] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("outer", "Outer", "Folder", "root"),
+            ("inner", "Inner", "Folder", "outer"),
+            ("one", "One", "ModuleScript", "inner"),
+            ("low", "Low", "ModuleScript", "one"),
+            ("two", "Two", "ModuleScript", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        if valued {
+            let mut studio = day.studio.borrow_mut();
+            let inner = studio.nodes.get_mut("inner").context("no folder")?;
+            inner.attributes.insert("Kept".into(), "yes".into());
+        }
+        day.run("pl")?;
+        day.save()?;
+        let source = day.root.join("src");
+        fs::rename(
+            source.join("ReplicatedStorage/Outer/Inner/One"),
+            source.join("ServerStorage/Moved"),
+        )?;
+        day.run_next(commands[0])?;
+        day.studio.borrow_mut().nodes.remove("inner");
+        day.run_next(commands[1])?;
+        day.reopen()?;
+        if valued {
+            // It may have been moved in Studio, so that is asked.
+            day.arm();
+            let setup = day.start(writing_pair())?;
+            assert!(!setup.conflicts.is_empty(), "{:?}", setup.error);
+            continue;
+        }
+        day.run_next(commands[2])?;
+        let expected = [
+            "ReplicatedStorage/Outer",
+            "ServerStorage/Moved",
+            "ServerStorage/Moved/Low",
+            "ServerStorage/Two",
+        ];
+        let expected = expected
+            .map(String::from)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(day.stand()?, [expected.clone(), expected], "{commands:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_missing_in_a_returned_store_stays_beside_a_new_one() -> Result<()> {
     for last in ["lon", "ps"] {
         let fixture = day_fixture()?;
