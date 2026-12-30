@@ -760,11 +760,11 @@ int main(int argc, char** argv) {
         std::memcpy(&pubAddr, &pubFn, sizeof(pubAddr));
         std::memcpy(&faultAddr, &faultFn, sizeof(faultAddr));
         const std::uint64_t fakeVoidType = 0x140001234ull;
-        Check(callPublishAs(pubAddr, 1, 0, 0, 8420907710ll, 112966546347918ll, 0, fakeVoidType)
+        Check(callPublishAs(pubAddr, 1, 0, 0, 2345678901ll, 123456789012345ll, 0, fakeVoidType)
                   ->Wait(std::chrono::milliseconds(1)) == "ok");
         Check(pub.magic == 0x5055424C49534821ull
-            && pub.universe == 8420907710ll
-            && pub.place == 112966546347918ll
+            && pub.universe == 2345678901ll
+            && pub.place == 123456789012345ll
             && pub.group == 0
             && pub.isPublish
             && pub.variant.type == fakeVoidType

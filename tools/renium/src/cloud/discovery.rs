@@ -980,11 +980,11 @@ mod tests {
     fn a_positional_target_wins_over_the_bound_place() {
         let bound = CloudIdentity {
             game_id: Some(10770269346),
-            place_id: Some(125532626377090),
+            place_id: Some(123456789054321),
         };
         assert_eq!(
-            fetch_target(bound, Some("112966546347918")).unwrap(),
-            FetchTarget::Id(112966546347918)
+            fetch_target(bound, Some("123456789012345")).unwrap(),
+            FetchTarget::Id(123456789012345)
         );
         assert_eq!(
             fetch_target(bound, Some(" Drift Tag ")).unwrap(),
@@ -992,7 +992,7 @@ mod tests {
         );
         assert_eq!(
             fetch_target(bound, Some("")).unwrap(),
-            FetchTarget::Place(125532626377090)
+            FetchTarget::Place(123456789054321)
         );
         let universe = CloudIdentity {
             game_id: Some(7),

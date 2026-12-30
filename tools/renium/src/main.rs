@@ -1591,7 +1591,7 @@ mod startup_policy_tests {
         let raw: Vec<std::ffi::OsString> = [
             "rbx",
             "--place",
-            "125532626377090",
+            "123456789054321",
             "-r",
             "scratch/main_proj",
             "in",
@@ -1611,7 +1611,7 @@ mod startup_policy_tests {
             [
                 "rbx",
                 "--place",
-                "125532626377090",
+                "123456789054321",
                 "in",
                 "Workspace",
                 "-r",

@@ -29,7 +29,7 @@ rbx oc --universe 123 --place-id 456 place update --field displayName=Lobby
 ```powershell
 rbx oc games "Brainrot Town"                         # or none: everything the key reaches
 rbx oc fetch "Brainrot Town" -r ./BrainrotTown       # download and import as a project
-rbx oc fetch 112966546347918 -o other.rbxl           # by place or universe id
+rbx oc fetch 1234567890 -o other.rbxl                # by place or universe id
 rbx oc place history                                 # versions of this project's place, with author and time
 rbx oc fetch --version 940 -o old.rbxl
 ```
