@@ -37,7 +37,8 @@ impl Swap {
 }
 
 /// Waits for the server of a test, which names the copy of the place it is
-/// about to open in `folder` and goes on once that folder is gone.
+/// about to open in `folder` and goes on once that folder is gone. An engine
+/// without a window leaves the copy itself there and waits until it is ready.
 struct Waiting {
     folder: PathBuf,
     work: JoinHandle<Result<()>>,
@@ -48,8 +49,18 @@ static WAITING: Mutex<BTreeMap<u32, Waiting>> = Mutex::new(BTreeMap::new());
 /// Has the next test with a server of its own that this Studio starts run
 /// `swaps`.
 pub(crate) fn try_scripts(pid: u32, swaps: &[Swap]) -> Result<()> {
+    wait_in(format!("test-copy-{pid}"), pid, swaps).map(drop)
+}
+
+/// As `try_scripts`, for an engine that is told the folder this returns.
+pub(crate) fn try_in_engine(pid: u32, swaps: &[Swap]) -> Result<PathBuf> {
+    let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
+    wait_in(format!("test-copy-{pid}-{now}"), pid, swaps)
+}
+
+fn wait_in(name: String, pid: u32, swaps: &[Swap]) -> Result<PathBuf> {
     let _ = scripts_tried(pid);
-    let folder = crate::app::update::user_data_dir()?.join(format!("test-copy-{pid}"));
+    let folder = crate::app::update::user_data_dir()?.join(name);
     if folder.exists() {
         fs::remove_dir_all(&folder)?;
     }
@@ -57,11 +68,17 @@ pub(crate) fn try_scripts(pid: u32, swaps: &[Swap]) -> Result<()> {
     let (at, swaps) = (folder.clone(), swaps.to_vec());
     let work = thread::spawn(move || {
         let put = put_into_copy(&at, &swaps);
-        let _ = fs::remove_dir_all(&at);
+        if put.is_err() {
+            let _ = fs::remove_dir_all(&at);
+        }
         put
     });
-    WAITING.lock_recover().insert(pid, Waiting { folder, work });
-    Ok(())
+    let waiting = Waiting {
+        folder: folder.clone(),
+        work,
+    };
+    WAITING.lock_recover().insert(pid, waiting);
+    Ok(folder)
 }
 
 /// Ends what `try_scripts` began, and tells whether the test has the scripts.
@@ -74,8 +91,14 @@ pub(crate) fn scripts_tried(pid: u32) -> Result<()> {
 }
 
 fn put_into_copy(folder: &Path, swaps: &[Swap]) -> Result<()> {
-    let named = folder.join("place");
+    let (named, left) = (folder.join("place"), folder.join("place.rbxl"));
     while !named.exists() {
+        if left.exists() {
+            let taken = folder.join("taken.rbxl");
+            fs::rename(&left, &taken)?;
+            fs::write(&taken, with_swaps(&fs::read(&taken)?, swaps)?)?;
+            return Ok(fs::rename(taken, folder.join("ready.rbxl"))?);
+        }
         ensure!(
             folder.exists(),
             "the server of the test opened its place without waiting for them. Its Studio runs without the current helper of Renium; `rbx ro` opens it again with that"
@@ -89,6 +112,7 @@ fn put_into_copy(folder: &Path, swaps: &[Swap]) -> Result<()> {
     );
     fs::rename(named, folder.join("taken"))?;
     fs::write(&copy, with_swaps(&fs::read(&copy)?, swaps)?)?;
+    let _ = fs::remove_dir_all(folder);
     Ok(())
 }
 
@@ -813,6 +837,10 @@ mod tests {
         put_into_copy(&folder, &swaps).unwrap();
         let used = told(&fs::read(&place).unwrap());
         assert!(used.contains(&"Script /Server/Main: tried".to_string()));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("place.rbxl"), copy()).unwrap();
+        put_into_copy(&folder, &swaps).unwrap();
+        assert_eq!(told(&fs::read(folder.join("ready.rbxl")).unwrap()), used);
         fs::remove_dir_all(&folder).unwrap();
         let error = put_into_copy(&folder, &swaps).unwrap_err();
         assert!(error.to_string().contains("without waiting"), "{error}");

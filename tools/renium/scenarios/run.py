@@ -917,7 +917,7 @@ class Session:
 
         def writable_then(function, path, _info):
             try:
-                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                os.chmod(path, stat.S_IRWXU)
                 function(path)
             except OSError:
                 pass
