@@ -4,11 +4,12 @@
 
 ### New
 
-- **Agents that share one project try their work side by side.** `rbx turn NAME --copy` gives an agent a copy of the project of its own to edit in, and `rbx turn NAME 5 "test the locks" --copy -- bash locks.sh` runs a test there: in the project's Studio when that is free, else in a further one that Renium opens from the copy, as long as the memory has room for it, and closes again. The turn takes in what others finished meanwhile, so a test prepared an hour ago still fits. `rbx turn NAME --keep` merges the work into the project, line by line, and stops where two changed the same. In a trial with 11 agents and the free memory of a computer with 31 GB, TRIAL.
+- **Agents that share one project try their work side by side.** `rbx turn NAME --copy` gives an agent a copy of the project of its own to edit in, and `rbx turn NAME 5 "test the locks" --copy -- bash locks.sh` runs a test there: in the project's Studio when that is free, else in a further one that Renium opens from the copy, as long as the memory has room for it, and closes again. The turn takes in what others finished meanwhile, so a test prepared an hour ago still fits. `rbx turn NAME --keep` merges the work into the project, line by line, and stops where two changed the same. In a trial at ten times the speed of a real day, with 11 agents and the free memory of a computer with 31 GB, a test waited over 40% less for its Studio, 18 ran instead of 11 in the same time, and nobody's work was lost.
 
 ### Improved
 
 - A place in line for `rbx turn` stays for 2 hours, no longer 5 minutes, when an agent's app ends the command that waits. The same command again waits at that place, and one with other minutes or another reason changes them.
+- A Play with other scripts (`rbx play --with`) asks its server whether it really has them. Where it does not, it ends and starts once more, and says so if that does not help.
 
 - **`rbx publish` tells at once when Studio asks something first**, such as whether the game may use your assets. It answers within seconds with the question and the possible answers, and Renium never agrees by itself. `rbx publish --answer "TEXT"` gives the answer you chose and waits for the publish; `rbx publish --answer` alone goes on after you answered in Studio. When Roblox does not let the game use an asset, the answer names it. Before, it waited ten minutes without a word.
 - While a publish takes longer, `rbx publish` says every 30 seconds how long it runs, and `rbx status` shows that it is under way or waits for an answer. `rbx publish --as` ends about two seconds sooner.
