@@ -22,8 +22,9 @@ const LOOK_TURNS: usize = 2;
 /// A recording ends by itself after 120 s, so another begins before a request
 /// that could last longer than this.
 const PART_SECONDS: f64 = 105.0;
-/// How long one request to Studio measures, so that little is lost with it.
-const BATCH_SECONDS: f64 = 2.0;
+/// How long one request to Studio measures: each begins with a look at
+/// everything, but little is to be lost with one.
+const BATCH_SECONDS: f64 = 6.0;
 /// How long one thing is thought to take before any was measured.
 const FIRST_TURN_SECONDS: f64 = 0.6;
 /// The same where the processor draws, and how long the largest of a list are
@@ -460,11 +461,12 @@ impl Survey {
             .retain(|thing| thing.list == List::Kinds || thing.found.is_some());
         self.things
             .sort_by(|a, b| b.found.unwrap_or(1.0).total_cmp(&a.found.unwrap_or(1.0)));
-        let mut listed = 0;
+        let mut listed = [0; 2];
         self.things.retain(|thing| {
             let one_of_many = thing.found.is_some_and(|share| share > 0.0);
-            listed += usize::from(one_of_many);
-            !one_of_many || listed <= top
+            let listed = &mut listed[usize::from(thing.list == List::Looks)];
+            *listed += usize::from(one_of_many);
+            !one_of_many || *listed <= top
         });
         let mut backwards = false;
         loop {
@@ -545,6 +547,8 @@ struct Client<'a> {
     args: &'a MonitorArgs,
     began: Instant,
     changing: bool,
+    /// Whether lamps and particles are out until shadows are counted.
+    dark: bool,
     /// What changes and is nothing that could be hidden.
     others: Value,
     /// What a frame takes as the game runs by itself.
@@ -590,6 +594,7 @@ impl Stage for Client<'_> {
         let given = format!("{}, {short}", luau_literal(&json!(sets)));
         let action = if self.changing { "alone" } else { "without" };
         let told: Told = read(self.ask(action, &given, sets.len() as f64 * self.turn_seconds)?)?;
+        self.dark &= short;
         let count = sets.len() as f64;
         self.turn_seconds = told.seconds / count;
         self.moved = self.moved.max(told.moved);
@@ -896,6 +901,7 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
         args,
         began: Instant::now(),
         changing,
+        dark: false,
         others: Value::Null,
         running: [0.0; 5],
         turn_seconds: if changing {
@@ -912,7 +918,7 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
         kept: Instant::now(),
     };
     let measured = client.survey(&mut survey, every.then_some(seconds), seconds, top);
-    if measured.is_err() && client.scripts.undrawn {
+    if client.dark {
         let _ = client.ask("light", "nil", 0.0);
     }
     let ended = client.scripts.end(args);
@@ -1008,6 +1014,7 @@ impl Client<'_> {
             false,
             json!({"code": code, "detach": RUNNER, "lifetime": MAX_RUN_SECONDS}),
         )?;
+        self.dark = dark;
         let mut told = if self.changing {
             self.ask("changes", &WATCH_SECONDS.to_string(), WATCH_SECONDS)?
         } else {
@@ -1284,6 +1291,23 @@ mod tests {
             assert!(all.nothing.is_empty() && all.things.len() > 1);
             assert!(all.things.iter().all(|thing| thing.turns.len() == 1));
             assert!(game.requests < 30, "{}", game.requests);
+        }
+    }
+
+    #[test]
+    fn as_many_looks_as_models_are_told() {
+        let mut game = game(usize::MAX);
+        let mut all = survey(&game);
+        all.timed = false;
+        all.add(vec![Thing {
+            list: List::Looks,
+            ..game.thing(4)
+        }]);
+        all.look(&mut game, 60.0, 1).unwrap();
+        for list in [List::Things, List::Looks] {
+            let of_list = |thing: &&Thing| thing.list == list && thing.found > Some(0.0);
+            let found = Vec::from_iter(all.things.iter().filter(of_list));
+            assert!(found.len() == 1 && found[0].name == "Workspace.Dust");
         }
     }
 
