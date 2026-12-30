@@ -31,7 +31,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, SYNCHRONIZE};
 use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
-use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+use windows_sys::Win32::System::JobObjects::{
+    IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -108,16 +112,20 @@ impl Start {
         // The MCP server lives as long as its chat, a command does not.
         let is_below_chat = std::env::var_os("RENIUM_VIA_MCP").is_some();
         // SAFETY: the handle always stands for this process.
-        if !is_below_chat && !is_in_job(unsafe { GetCurrentProcess() }) {
+        let is_held = is_in_job(unsafe { GetCurrentProcess() });
+        if !is_below_chat && !is_held {
             return self.here();
         }
-        let near = Helper::below_this();
+        let near = (!is_held || lets_out()).then(Helper::below_this).flatten();
         let started = match near {
             Some((_, true)) => None,
             _ => Helper::below_explorer().and_then(|far| far.run(self)),
         };
         started
-            .or_else(|| near.filter(|_| is_below_chat)?.0.run(self))
+            .or_else(|| {
+                let near = is_below_chat.then(|| near.or_else(Helper::below_this))?;
+                near?.0.run(self)
+            })
             .unwrap_or_else(|| self.here())
     }
 
@@ -319,6 +327,24 @@ fn is_in_job(process: HANDLE) -> bool {
     unsafe { IsProcessInJob(process, std::ptr::null_mut(), &mut is_in) != 0 && is_in != 0 }
 }
 
+/// Whether the job of this process lets out what it starts. One around that
+/// job may still hold it.
+fn lets_out() -> bool {
+    let allowed = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    // SAFETY: Windows writes no more than the size given.
+    unsafe {
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+            std::ptr::null_mut(),
+        ) == 0
+            || limits.BasicLimitInformation.LimitFlags & allowed != 0
+    }
+}
+
 /// Explorer asks the user before it runs a program that came from the web or
 /// lies on another computer. And what a packaged app starts sees a private copy
 /// of the user's files, which nothing below Explorer does.
@@ -452,8 +478,10 @@ pub(super) mod tests {
         super::asked();
     }
 
+    /// Whether there is an Explorer that starts programs for this user.
     pub(in super::super) fn has_explorer() -> bool {
         // SAFETY: nothing is passed in.
-        !unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow() }.is_null()
+        let desktop = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow() };
+        super::has_own_rights(desktop)
     }
 }
