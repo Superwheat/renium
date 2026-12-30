@@ -897,7 +897,7 @@ do
 	local result = bulk(call, tree({ "BigAttrPart", "Part" }, { { 0, 1, 0, 1 } }), {
 		column("BigId", "indexed", { 1 }, 4023948571, "attribute"),
 	})
-	assert(result.ok == true and result.propertyUpdated == 1 and result.noops == 0, "4023948573 vs 4023948571 must not match as noop")
+	assert(result.ok == true and result.attributeUpdated == 1 and result.noops == 0, "4023948573 vs 4023948571 must not match as noop")
 	assert(big:GetAttribute("BigId") == 4023948571, "exact attribute integer must be written")
 	call("commitTransaction")
 end
@@ -1183,7 +1183,7 @@ do
 		column("A", "indexed", { 2 }, 2, "attribute"),
 		column("C", "indexed", { 2 }, 3, "attribute"),
 	})
-	assert(result.ok == true and result.propertyUpdated == 2, "P5: real bulk attribute columns A and C must both update")
+	assert(result.ok == true and result.attributeUpdated == 2 and result.propertyUpdated == 0, "P5: real bulk attribute columns A and C must both update")
 	w.relayChanged.fire(attributed)
 	assert(tracker.serviceGeneration("Workspace") > before, "P5: real applyBulkProperties must not absorb user edit B=99 made between bulk attribute writes A and C")
 	assert(not pcall(call, "commitTransaction"), "P5: commitTransaction must reject concurrent user attribute edit B=99")
