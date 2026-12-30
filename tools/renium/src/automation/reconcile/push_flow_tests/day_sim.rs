@@ -4340,6 +4340,48 @@ fn a_moved_script_keeps_one_file_when_what_it_held_comes_back() -> Result<()> {
     Ok(())
 }
 
+/// A push sent the script while its store was away, Git brings that back from
+/// before it, and the script holds a new one.
+#[test]
+fn a_new_script_below_one_that_no_store_has_leaves_that_a_script() -> Result<()> {
+    // The sync after the one that took the new script in moves the other's file.
+    for commands in [
+        &["lon", "lon"][..],
+        &["ps", "pl", "lon"],
+        &["pl", "lon", "lon"],
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("one", "One", "ModuleScript", "root")])?;
+        day.run("pl")?;
+        let store = day.root.join("instances/ReplicatedStorage.renium");
+        let held = fs::read(&store)?;
+        let folder = Path::new("src/ReplicatedStorage/Two");
+        let files = ["Low/Deep.luau", "init.luau"].map(|file| folder.join(file));
+        fs::create_dir_all(day.root.join(folder).join("Low"))?;
+        fs::write(day.root.join(&files[1]), "return 'two'\n")?;
+        fs::remove_file(&store)?;
+        day.run_next("ps")?;
+        fs::write(&store, held)?;
+        fs::write(day.root.join(&files[0]), "return 'deep'\n")?;
+        for command in commands {
+            let answer = day.run_next(command)?;
+            assert!(!answer.contains("conflict"), "{command}: {answer}");
+        }
+        assert_eq!(day.scripts()?[1..], files, "{commands:?}");
+        let studio = day.studio.borrow();
+        let class = |name: &str| {
+            let mut nodes = studio.nodes.values().filter(|node| node.name == name);
+            let class = nodes.next().map(|node| node.class.as_str());
+            class.filter(|_| nodes.next().is_none())
+        };
+        assert_eq!(
+            ["Two", "Low", "Deep"].map(class),
+            ["ModuleScript", "Folder", "ModuleScript"].map(Some)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
@@ -6799,9 +6841,9 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 11] = [
-        1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351,
-        1560000067, 1560000534, 1560000671, 1550001706,
+    const FAILED: [u64; 12] = [
+        1620000059, 1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163,
+        1550000351, 1560000067, 1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
