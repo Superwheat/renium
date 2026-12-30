@@ -89,6 +89,8 @@ pub(crate) fn load_experience(start: &Path) -> Result<Option<ExperienceLayout>> 
     };
     let path = root.join(EXPERIENCE_FILE);
     let manifest: ExperienceManifest = read_json_file(&path)?;
+    // One that is not known has 0 there, as a place that is not published has.
+    let game_id = manifest.game_id.filter(|id| *id > 0);
     let mut places = Vec::with_capacity(manifest.places.len());
     for (alias, place) in manifest.places {
         if place.root.is_absolute()
@@ -112,11 +114,10 @@ pub(crate) fn load_experience(start: &Path) -> Result<Option<ExperienceLayout>> 
         }
         places.push(ExperiencePlace {
             alias,
-            // A place that is not published has 0 there.
             place_id: place.place_id.filter(|id| *id > 0),
             root: place_root,
             experience_root: root.clone(),
-            game_id: manifest.game_id,
+            game_id,
             name: place.name,
         });
     }
@@ -125,7 +126,7 @@ pub(crate) fn load_experience(start: &Path) -> Result<Option<ExperienceLayout>> 
     }
     Ok(Some(ExperienceLayout {
         root,
-        game_id: manifest.game_id,
+        game_id,
         places,
         shared_links: manifest.shared_links,
     }))

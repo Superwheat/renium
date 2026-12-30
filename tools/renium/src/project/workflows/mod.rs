@@ -1733,14 +1733,15 @@ mod studio_place_tests {
             crate::automation::write_studio_target_for_root(folder, &remembered).unwrap();
         }
         answers.extend([checked("999", false), checked("999", true)]);
-        let experience = |place: Value| {
-            let manifest = json!({ "gameId": 77, "places": { "main": place } });
+        let experience = |game: i64, place: Value| {
+            let manifest = json!({ "gameId": game, "places": { "main": place } });
             std::fs::write(outside.join("renium.experience.json"), manifest.to_string()).unwrap();
         };
-        experience(json!({ "root": "main", "placeId": 5 }));
+        experience(77, json!({ "root": "main", "placeId": 5 }));
         answers.push(checked("123", false));
-        experience(json!({ "root": "main", "placeId": 123 }));
+        experience(77, json!({ "root": "main", "placeId": 123 }));
         answers.extend([checked("123", false), checked("123", true)]);
+        experience(0, json!({ "root": "main", "placeId": 888 }));
         let mut looked_up = 0usize;
         let resolved = open_place_with(
             &place("888", None),
