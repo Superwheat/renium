@@ -285,9 +285,13 @@ local function step(drawn)
 			else
 				character.feet += Vector3.new(0, character.fall * FRAME, 0)
 				character.fall -= 196.2 * FRAME
-				character.state = Enum.HumanoidStateType.Freefall
+				-- Off an edge a Humanoid runs on for 0.1 s.
+				if character.fall < -23 then
+					character.state = Enum.HumanoidStateType.Freefall
+				end
 			end
 		end
+		humanoid.FloorMaterial = if character.floor then Enum.Material.Plastic else Enum.Material.Air
 		local body = overlapping(character.feet + Vector3.new(0, TOP / 2, 0), Vector3.new(2, TOP + 0.2, 2), world.parts)
 		if character.fall <= 0 then
 			-- A Humanoid that walks touches what its middle is over, up to 2 studs down.
@@ -420,7 +424,7 @@ local function spawnCharacter()
 		character.goal = point
 	end
 	function humanoid:ChangeState(state)
-		assert(state == Enum.HumanoidStateType.Jumping and floorUnder(0.05), "jumped in the air")
+		assert(state == Enum.HumanoidStateType.Jumping and character.state == Enum.HumanoidStateType.Running, "jumped in the air")
 		character.jumps += 1
 		character.leaps = true
 	end
@@ -777,6 +781,15 @@ for _, from in { { 54, 0 }, { 34, 20 }, { 7, -12 }, { 7, 12 }, { 8, 0 }, { -16, 
 	arrives(up, 3, `floating steps from {from[1]}, {from[2]}`)
 	assert(up.falls == nil and character.jumps == 3, `{character.jumps} jumps from {from[1]}, {from[2]}`)
 end
+
+scene()
+part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(100, 1, 100))
+part(Workspace, "Deck", Vector3.new(0, 7.5, 0), Vector3.new(12, 1, 12))
+character.feet = Vector3.new(0, 8, 0)
+character.pose()
+local down = go({ { 0, 0, -20 } }, { speedMultiplier = 0.5 })
+arrives(down, 1, "slowly down from a deck")
+assert(down.falls == nil, down.falls and down.falls[1])
 
 scene()
 part(Workspace, "Start", Vector3.new(0, -0.5, 0), Vector3.new(12, 1, 12))
