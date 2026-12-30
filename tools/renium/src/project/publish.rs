@@ -554,11 +554,13 @@ pub(crate) fn snapshot_result(
     let beside = (parameters.get("beside").cloned())
         .map(serde_json::from_value::<Vec<String>>)
         .transpose()?;
+    let place = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime);
+    let place = place.map(|info| info.place_name.clone()).ok();
     if let Some(asked) = beside {
         let folder = output.with_extension("");
         let studio = || reconcile::studio_beside_files(context, bridge, &folder, asked.clone());
         if let Some(services) = reconcile::retry_where_studio_changed(studio)? {
-            return Ok(json!({ "ok": true, "services": services }));
+            return Ok(json!({ "ok": true, "services": services, "place": place }));
         }
     }
     let base = parameters
@@ -583,25 +585,28 @@ pub(crate) fn snapshot_result(
         "instances": instances,
         "gameId": context.game_id,
         "placeId": context.place_id,
+        "place": place,
     }))
 }
 
-/// Saves the open Edit place as it is now to `output`. With `beside`, the
-/// services a comparison with the project's files asks for, it may save a
-/// folder of that name instead and answer the services it holds
-/// (`snapshot_result`).
+/// Saves the open Edit place as it is now to `output` and answers its name.
+/// With `beside`, the services a comparison with the project's files asks for,
+/// it may save a folder of that name instead and answer the services it holds
+/// as well (`snapshot_result`).
 pub(super) fn copy_open_place(
     output: &Path,
     project: Option<&Path>,
     beside: Option<BTreeSet<String>>,
-) -> Result<Option<BTreeSet<String>>> {
+) -> Result<(Option<BTreeSet<String>>, Option<String>)> {
     let mut parameters = json!({ "output": output });
     if let Some(beside) = beside {
         parameters["beside"] = json!(beside);
     }
     let saved = daemon_result(op::PLACE_SNAPSHOT, project, parameters, false, None)?;
     let services = saved.get("services").cloned();
-    Ok(services.map(serde_json::from_value).transpose()?)
+    let services = services.map(serde_json::from_value).transpose()?;
+    let place = saved["place"].as_str().filter(|place| !place.is_empty());
+    Ok((services, place.map(str::to_string)))
 }
 
 fn publish_as_open_cloud(args: &PublishArgs, project: Option<&Path>, target: i64) -> Result<Value> {
