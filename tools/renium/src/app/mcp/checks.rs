@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use similar::{Algorithm, DiffTag};
 
 use super::step_subcommand;
@@ -15,6 +15,7 @@ use crate::automation::PLACE_NOT_SAVED;
 use crate::daemon::shortage;
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::{find_experience_root, resolve_experience_place};
+use crate::studio::automation::WAITS;
 use crate::system::captures::is_image_file_name;
 use crate::system::files::canonical_path;
 
@@ -22,7 +23,7 @@ use crate::system::files::canonical_path;
 /// same game, such as an id.
 const VARIES: &str = "<varies>";
 pub(super) const RENIUM: &str = env!("CARGO_PKG_VERSION");
-const FOLDER: &str = "RENIUM/checks";
+pub(super) const FOLDER: &str = "RENIUM/checks";
 const LONGEST_ANSWER: usize = 20_000;
 
 pub(super) type Values = Vec<(String, String)>;
@@ -47,6 +48,9 @@ pub(super) struct Check {
     pub(super) renium: String,
     /// The errors that came with the kept answers, by `error_key`.
     pub(super) errors: Vec<String>,
+    /// What came with the kept answers and is up to chance as well, by name:
+    /// the sounds an input played and what went from the world meanwhile.
+    pub(super) also: Vec<String>,
     pub(super) steps: Vec<Line>,
 }
 
@@ -249,6 +253,7 @@ pub(super) fn read_steps(text: &str) -> Result<Check, String> {
                 "folder" => check.folder = value.to_owned(),
                 "renium" => check.renium = value.to_owned(),
                 "error" => check.errors.push(value.to_owned()),
+                "also" => check.also.push(value.to_owned()),
                 "values" => {
                     let mut left = value;
                     while let (Some(word), after) = next_word(left)? {
@@ -291,6 +296,7 @@ pub(super) fn read_steps(text: &str) -> Result<Check, String> {
     }
     for step in &mut check.steps {
         if let Some(answer) = &mut step.answer {
+            came_with(&step.args, answer).add_to(&mut check.also);
             *answer = in_todays_words(&step.args, answer);
         }
     }
@@ -322,6 +328,9 @@ impl Check {
         }
         for error in &self.errors {
             out.push_str(&format!("# error: {error}\n"));
+        }
+        for name in &self.also {
+            out.push_str(&format!("# also: {name}\n"));
         }
         for step in &self.steps {
             let words = step.args.iter().map(|word| quoted(word));
@@ -556,6 +565,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
             "[ended]",
             PLACE_NOT_SAVED,
             SOUND,
+            WAITS,
             shortage::MARK,
         ];
         let same = [" console: empty", " console: the same as the server's"];
@@ -597,6 +607,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
                     answer.retain(|key, value| !passing(key, value));
                     if ACTS.contains(&command) {
                         retire(&mut answer);
+                        leave_chance_out(&mut answer);
                     }
                     let items = answer.get_mut("items").and_then(Value::as_array_mut);
                     if command == "ui" {
@@ -633,15 +644,149 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
 /// to chance, and it is told only once in a while.
 const SOUND: &str = "[sound] ";
 
-/// What an answer says is wrong with sounds, or with the computer's memory.
-pub(super) fn sounds(text: &str) -> impl Iterator<Item = String> {
-    let told = |line: &&str| {
-        [SOUND, shortage::MARK]
-            .iter()
-            .any(|mark| line.starts_with(mark))
+/// What an answer says is wrong with sounds, and with the computer's memory.
+pub(super) fn sounds(args: &[String], text: &str) -> Vec<String> {
+    static HEARD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""wrong with the sounds: ([^"]*)""#).unwrap());
+    let marks = [SOUND, shortage::MARK];
+    let lines = text.lines().map(str::trim_end);
+    let lines = lines.filter(|line| marks.iter().any(|mark| line.starts_with(mark)));
+    let of_input = HEARD.captures_iter(text).filter(|_| acts(args));
+    let of_input = of_input.flat_map(|told| told.get(1).unwrap().as_str().split("; "));
+    // One fault may hold the mark between two, as "in its loop; fade it out".
+    let mut faults = Vec::<String>::new();
+    for part in of_input {
+        match faults.last_mut() {
+            Some(last) if !part.contains(": ") => *last = format!("{last}; {part}"),
+            _ => faults.push(format!("{SOUND}{part}")),
+        }
+    }
+    lines.map(str::to_owned).chain(faults).collect()
+}
+
+/// The first few faults of sounds, each once, and the last word on memory.
+pub(super) fn shortened(told: &[String]) -> Vec<&str> {
+    const NAMED: usize = 3;
+    let (mut sounds, mut memory) = (Vec::new(), None);
+    for line in told {
+        if line.starts_with(shortage::MARK) {
+            memory = Some(line.as_str());
+        } else if !sounds.contains(&line.as_str()) {
+            sounds.push(line.as_str());
+        }
+    }
+    if sounds.len() > NAMED {
+        sounds.truncate(NAMED);
+        sounds.push("[sound] and more: `rbx rs -p 1` lists them all in `soundsWrong`");
+    }
+    sounds.extend(memory);
+    sounds
+}
+
+/// What stands in `changed` of an input beside what it did on the screen and
+/// to the player: which sound plays and what goes from the world is often up
+/// to chance, and with it how much of the rest the list has room for.
+const CHANCE: &str = r#"(?:played |wrong with the sounds: |gone from the world: )(?:[^"\\]|\\.)*|\+\d+ more|(?:[^"\\]|\\.)* health (?:[^"\\]|\\.)* -> 'gone'"#;
+
+/// The parts of answers that are up to chance, by name.
+#[derive(Debug, Default)]
+pub(super) struct ByChance {
+    pub(super) names: Vec<String>,
+    /// An answer had no room for all of them.
+    pub(super) is_cut: bool,
+}
+
+impl ByChance {
+    pub(super) fn add_to(self, names: &mut Vec<String>) {
+        for name in self.names {
+            if !names.iter().any(|known| alike(known) == alike(&name)) {
+                names.push(name);
+            }
+        }
+    }
+}
+
+/// `Take2` and `Take3` are the same sound in this.
+pub(super) fn alike(name: &str) -> String {
+    name.replace(|letter: char| letter.is_ascii_digit(), "")
+}
+
+/// What came with an answer and is up to chance as well.
+pub(super) fn came_with(args: &[String], answer: &str) -> ByChance {
+    match acts(args) {
+        true => by_chance(answer),
+        false => ByChance::default(),
+    }
+}
+
+/// The sounds that an input played near the player, and what went from the
+/// world meanwhile.
+fn by_chance(answer: &str) -> ByChance {
+    static TOLD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""(played|gone from the world:) ([^"]*)""#).unwrap());
+    static AWAY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\d+)(?:-\d+)? studs away").unwrap());
+    const NEAR: u32 = 40;
+    let mut found = ByChance::default();
+    for told in TOLD.captures_iter(answer) {
+        let played = &told[1] == "played";
+        for part in told[2].split(if played { "; " } else { ", " }) {
+            if part.starts_with('+') {
+                found.is_cut = true;
+                continue;
+            }
+            let name = if played {
+                let Some((name, how)) = part.split_once(": ") else {
+                    continue;
+                };
+                let away = AWAY.captures(how).and_then(|away| away[1].parse().ok());
+                if away.is_some_and(|away: u32| away > NEAR) {
+                    continue;
+                }
+                let name = name.split_once(" and ").map_or(name, |(name, _)| name);
+                format!("played {name}")
+            } else {
+                format!("gone from the world: {part}")
+            };
+            if !name.contains('<') {
+                found.names.push(name);
+            }
+        }
+    }
+    found
+}
+
+/// Takes out of what an input changed all that is up to chance. What is left
+/// reads the same whether something of that came or not.
+fn leave_chance_out(answer: &mut Map<String, Value>) {
+    static PART: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("^(?:{CHANCE})$")).unwrap());
+    const NOTHING: [&str; 2] = [
+        "nothing on screen or on the player",
+        "nothing but what changes by itself",
+    ];
+    let Some(changed) = answer.get_mut("changed") else {
+        return;
     };
-    let lines = text.lines().filter(told);
-    lines.map(|line| line.trim_end().to_owned())
+    let selected = |told: &str| match told.find("selected ") {
+        Some(at) => json!(["nothing", &told[at..]]),
+        None => json!(["nothing"]),
+    };
+    if let Some(told) = changed.as_str() {
+        if NOTHING.iter().any(|nothing| told.starts_with(nothing)) {
+            *changed = selected(told);
+        }
+    } else if let Some(parts) = changed.as_array_mut() {
+        parts.retain(|part| !part.as_str().is_some_and(|part| PART.is_match(part)));
+        let only = match parts.as_slice() {
+            [] => Some(""),
+            [one] => one.as_str().filter(|one| one.starts_with("selected ")),
+            _ => None,
+        };
+        if let Some(only) = only {
+            *changed = selected(only);
+        }
+    }
 }
 
 /// A text without the lines Renium closes it with, such as how long this run
@@ -659,8 +804,23 @@ fn without_notes(text: &str) -> &str {
     text
 }
 
-/// The commands whose answers 0.7.7 gave with more words.
-const ACTS: [&str; 5] = ["inp", "input", "dev", "device", "studio-device"];
+/// The commands whose answers 0.7.7 gave with more words, and those that say
+/// what an input changed.
+const ACTS: [&str; 9] = [
+    "inp",
+    "input",
+    "pr",
+    "press",
+    "ty",
+    "type",
+    "dev",
+    "device",
+    "studio-device",
+];
+
+fn acts(args: &[String]) -> bool {
+    step_subcommand(args).is_some_and(|(_, command)| ACTS.contains(&command))
+}
 
 /// Leaves out what 0.7.7 said of an input and of a device beyond what this
 /// version does, so that a check kept with it still compares.
@@ -697,10 +857,17 @@ fn retire(answer: &mut serde_json::Map<String, Value>) {
 
 /// A kept answer in the words of this version.
 fn in_todays_words(args: &[String], answer: &str) -> String {
-    if !step_subcommand(args).is_some_and(|(_, command)| ACTS.contains(&command)) {
+    // Where the open places leave no JSON to read.
+    static PART: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r#","(?:{CHANCE})"|"(?:{CHANCE})",?"#)).unwrap());
+    if !acts(args) {
         return without_notes(answer).to_owned();
     }
-    without_quotes(&facts(args, &in_quotes(answer)))
+    let answer = without_quotes(&facts(args, &in_quotes(answer)));
+    match answer.contains(VARIES) {
+        true => PART.replace_all(&answer, "").into_owned(),
+        false => answer,
+    }
 }
 
 /// A kept answer that reads as JSON where it has open places.
@@ -964,18 +1131,31 @@ impl Compared {
     }
 }
 
-/// What a kept answer leaves open and how that is now, and the answer with it.
-/// What the two runs have each in another way stays open.
-pub(super) fn left_open(kept: &str, first: &str, second: &str) -> Option<(Vec<String>, String)> {
+/// Whether a kept answer leaves all of what a run gave open.
+pub(super) fn is_open(kept: &str, seen: &str) -> bool {
+    kept.trim() == VARIES && !seen.trim().is_empty()
+}
+
+/// The values that a kept answer leaves open and how they are now. What has no
+/// name, or is long or another one in each run, proves nothing.
+pub(super) fn left_open(kept: &str, first: &str, second: &str) -> Vec<String> {
+    static VALUE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^([\w.]+) \? -> ([^<]{1,40})$").unwrap());
     if !kept.contains(VARIES) {
-        return None;
+        return Vec::new();
     }
     let closed = compare(&kept.replace(VARIES, "?"), first, second);
-    Some((closed.differences, closed.seen))
+    let values = closed.differences.iter().filter_map(|told| {
+        let value = VALUE.captures(told)?;
+        let steady = !value[2].contains(", then ");
+        steady.then(|| format!("{} (now {})", &value[1], &value[2]))
+    });
+    values.collect()
 }
 
 /// A kept answer with the keys that only this version of Renium gives, and
-/// their names.
+/// their names. One with open places that do not read as JSON has no place for
+/// them.
 pub(super) fn with_news(args: &[String], kept: &str, seen: &str) -> Option<(String, Vec<String>)> {
     if returns_luau(args) {
         return None;
@@ -985,6 +1165,7 @@ pub(super) fn with_news(args: &[String], kept: &str, seen: &str) -> Option<(Stri
     let (line, rest) = kept.split_once('\n').unwrap_or((kept, ""));
     let (mut had, rest) = match object(&in_quotes(line)) {
         Some(had) => (had, rest),
+        None if line.contains(VARIES) => return None,
         None => (Map::new(), kept),
     };
     let news = answer.keys().filter(|key| !had.contains_key(*key));
@@ -1010,7 +1191,15 @@ fn described(old: &[&str], at: Range<usize>, now: &str) -> String {
         let between = old[label + 1..at.start].concat();
         between.contains([':', '=', ' ']) && between.chars().all(|c| "\"':= ".contains(c))
     });
-    let (before, now) = (cut(&old[at].concat(), 80), cut(now, 80));
+    let before = old[at].concat();
+    let part = |text: &str| {
+        let bare = text.trim_matches(|c: char| "\"',[]{} ".contains(c));
+        cut(if bare.is_empty() { text } else { bare }, 80)
+    };
+    let (before, now) = match before.is_empty() || now.is_empty() {
+        true => (part(&before), part(now)),
+        false => (cut(&before, 80), cut(now, 80)),
+    };
     let change = match (before.is_empty(), now.is_empty()) {
         (true, _) => format!("+ {now}"),
         (_, true) => format!("- {before}"),
@@ -1048,6 +1237,7 @@ mod tests {
             folder: "places/lobby".into(),
             renium: RENIUM.into(),
             errors: vec!["Shop:12: no `Coins`: nil".into()],
+            also: vec!["played Shop.Click".into()],
             steps: vec![
                 line(&["play", "-s"], None, Some("")),
                 line(
@@ -1300,12 +1490,13 @@ mod tests {
     fn what_earlier_versions_left_open_and_did_not_say_is_told() {
         let kept = r#"{"at":<varies>,"doubled":<varies>,"n":3}"#;
         let first = r#"{"at":[1,2],"doubled":0,"n":3}"#;
-        let (open, closed) = left_open(kept, first, first).unwrap();
-        assert_eq!(open, ["at ? -> [1,2]", "doubled ? -> 0"]);
-        assert_eq!(closed, first);
-        let (_, closed) = left_open(kept, first, r#"{"at":[1],"doubled":0,"n":3}"#).unwrap();
-        assert_eq!(closed, r#"{"at":<varies>,"doubled":0,"n":3}"#);
-        assert_eq!(left_open(first, first, first), None);
+        let open = left_open(kept, first, first);
+        assert_eq!(open, ["at (now [1,2])", "doubled (now 0)"]);
+        let open = left_open(kept, first, r#"{"at":[1],"doubled":0,"n":3}"#);
+        assert_eq!(open, ["doubled (now 0)"]);
+        for (kept, seen) in [(first, first), ("ok<varies>", "ok"), (VARIES, first)] {
+            assert_eq!(left_open(kept, seen, seen), [""; 0], "{kept}");
+        }
         let news = |command: &str, kept: &str, seen: &str| with_news(&words(command), kept, seen);
         let grown = news(
             "inp key W",
@@ -1321,8 +1512,81 @@ mod tests {
             )
         );
         assert_eq!(news("inp key W", "", "{\"a\":1}").unwrap().0, "{\"a\":1}");
+        for open in [
+            VARIES,
+            "{\"changed\":[<varies>\"closed Hint\"]}",
+            "<varies>\nclient console:\nhi",
+        ] {
+            assert_eq!(news("inp key E", open, "{\"changed\":[],\"n\":2}"), None);
+        }
         assert_eq!(news("inp key W", "{\"b\":1}", "{\"a\":1}"), None);
         assert_eq!(news("l --server x", "{\"b\":1}", "{\"a\":1,\"b\":1}"), None);
+    }
+
+    #[test]
+    fn what_comes_by_chance_with_an_input_is_not_compared() {
+        let input = words("inp -p 1 key E");
+        let told = |parts: &str| facts(&input, &format!("{{\"changed\":{parts},\"result\":true}}"));
+        let calm = told(r#"["opened Shop","me@Coins 40 -> 30"]"#);
+        for parts in [
+            r#"["opened Shop","me@Coins 40 -> 30","played Sounds.Take2: 0.07, volume 1; +2 more","wrong with the sounds: Sounds.Take2: cut off at volume 1 in its loop; fade it out first (at 0.5 s)"]"#,
+            r#"["opened Shop","+6 more","me@Coins 40 -> 30","gone from the world: Workspace.Bed[2]"]"#,
+            r#"["opened Shop","me@Coins 40 -> 30","Workspace.Bed[2] health 100 -> 'gone'"]"#,
+        ] {
+            assert_eq!(told(parts), calm);
+        }
+        assert_ne!(told(r#"["opened Shop","me@Coins 40 -> 40"]"#), calm);
+        assert!(told(r#"["Workspace.Boss health 100 -> 0"]"#).contains("Boss"));
+        let nothing = told(r#""nothing on screen or on the player""#);
+        assert_eq!(told(r#"["played Sounds.Take1: 0.1, volume 1"]"#), nothing);
+        assert_eq!(
+            told(r#""nothing but what changes by itself: Main.Timer.Text '9' -> '8'""#),
+            nothing
+        );
+        assert_eq!(
+            told(r#"["played Sounds.Take1: 0.1","selected nothing, as before"]"#),
+            told(r#""nothing on screen or on the player; selected nothing, as before""#)
+        );
+        let opened = told(r#"["opened Shop 'Swords'"]"#);
+        let broken = compare(&opened, &nothing, &nothing).differences;
+        assert_eq!(broken, ["opened Shop 'Swords' -> nothing"]);
+        let less = told(r#"["opened Shop 'Swords'","me@Coins 40 -> 30"]"#);
+        let broken = compare(&less, &opened, &opened).differences;
+        assert_eq!(broken, ["- me@Coins 40 -> 30"]);
+        let open = r#"{"changed":[<varies>"closed Hint","played Take1: 0.04, volume 1"],"n":1}"#;
+        assert_eq!(
+            in_todays_words(&input, open),
+            r#"{"changed":[<varies>"closed Hint"],"n":1}"#
+        );
+
+        let answer = r#"{"changed":["played Sounds.Take2 and 1 more: 0.07, volume 1; Workspace.Bang: 0.1, volume 1, 3-90 studs away; Workspace.Far: 0.1, volume 1, 75 studs away","gone from the world: Workspace.Bed[2], Workspace.Cat","wrong with the sounds: A.B: cut off at volume 1 in its loop; fade it out first (at 0.5 s); A.C: has no asset to play"]}
+[memory] Only 1.2 of 32 GB
+[sound] A.D: has no asset to play"#;
+        let came = came_with(&input, answer);
+        assert_eq!(
+            came.names,
+            [
+                "played Sounds.Take2",
+                "played Workspace.Bang",
+                "gone from the world: Workspace.Bed[2]",
+                "gone from the world: Workspace.Cat",
+            ]
+        );
+        assert!(!came.is_cut && came_with(&input, r#""played A: 0.1; +2 more""#).is_cut);
+        assert!(came_with(&words("l --server x"), answer).names.is_empty());
+        let faults = sounds(&input, answer);
+        assert_eq!(
+            faults,
+            [
+                "[memory] Only 1.2 of 32 GB",
+                "[sound] A.D: has no asset to play",
+                "[sound] A.B: cut off at volume 1 in its loop; fade it out first (at 0.5 s)",
+                "[sound] A.C: has no asset to play",
+            ]
+        );
+        let twice = [faults.clone(), faults].concat();
+        assert_eq!(shortened(&twice).len(), 4);
+        assert!(shortened(&twice)[3].starts_with("[memory]"));
     }
 
     #[test]
@@ -1356,8 +1620,8 @@ mod tests {
             ),
             (
                 "inp -p 1 key W",
-                "{\"actions\":1,\"changed\":\"nothing\",\"keysObserved\":{\"W\":true},\"verifiedClicks\":0}",
-                "{\"changed\":\"nothing\"}",
+                "{\"actions\":1,\"changed\":[\"nothing\"],\"keysObserved\":{\"W\":true},\"verifiedClicks\":0}",
+                "{\"changed\":[\"nothing\"]}",
             ),
             (
                 "dev off",
@@ -1372,7 +1636,7 @@ mod tests {
             ),
             (
                 "play -s --until X",
-                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console:\n[error] no\n  at Shop:3\nclient console:\n[print] hi\n[player] Ann died\n[sound] Horn: cut off\n[memory] Only 1.2 of 32 GB",
+                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console:\n[error] no\n  at Shop:3\nclient console:\n[print] hi\n[player] Ann died\n[sound] Horn: cut off\n[wait] 60 s and nothing changed yet: x\n[memory] Only 1.2 of 32 GB",
                 "{\"until\":\"true\"}\nclient console:\n[print] hi",
             ),
             (

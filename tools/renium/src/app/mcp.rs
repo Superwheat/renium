@@ -946,10 +946,12 @@ impl Server {
                     }],
                 };
                 let errors = checks::errors(&answer.text);
+                let also = checks::came_with(&args, &answer.text).names;
                 ran.extend(lines.into_iter().map(|line| Ran {
                     number: step.number,
                     line,
                     errors: errors.clone(),
+                    also: also.clone(),
                 }));
             }
             owned.after(&args, &answer);
