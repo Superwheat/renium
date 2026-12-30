@@ -675,7 +675,8 @@ pub(super) fn edits_over_studio(
         true => None,
         false => {
             let named = |file: &Path| !only_named || names(file);
-            with_stores_never_had(source, &files, (&both, studio), differences, &named)?
+            let had = |path: &Path| files.hashes.contains_key(path);
+            with_stores_never_had(source, &had, (&both, studio), differences, &named)?
         }
     };
     for store in given.iter().flat_map(|(_, stores)| stores) {

@@ -14,7 +14,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use super::super::open_place::{OpenStudio, follow_studio};
+use super::super::open_place::{OpenStudio, follow_studio, remember_place};
 use super::super::sim::{
     FOLDER_ONLY, Node, Op, Side, Tree, add_second_service, edit_freely, first_tree,
 };
@@ -4410,6 +4410,65 @@ fn a_new_script_below_one_that_no_store_has_leaves_that_a_script() -> Result<()>
             ["ModuleScript", "Folder", "ModuleScript"].map(Some)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_built_place_tells_which_scripts_went_where_no_store_is() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (edit, command) in [
+        ("deleted", "lon"),
+        ("deleted", "ps"),
+        ("given a child", "lon"),
+        ("given a child", "ps"),
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("one", "One", "ModuleScript", "root")])?;
+        day.run("pl")?;
+        let folder = day.root.join("src/ServerStorage");
+        let two = folder.join("Two.luau");
+        fs::create_dir_all(folder.join("Two"))?;
+        fs::write(&two, "return 'two'\n")?;
+        fs::write(folder.join("Three.luau"), "return 'three'\n")?;
+        day.run("ps")?;
+        let store = day.root.join("instances/ServerStorage.renium");
+        if store.is_file() {
+            fs::remove_file(store)?;
+        }
+        for node in day.studio.borrow_mut().nodes.values_mut() {
+            if node.name == "Two" {
+                node.attributes.insert("Kept".into(), "yes".into());
+            }
+        }
+        day.save()?;
+        let key = day.identity.pair_key();
+        remove_path(&pull_state_path(&day.root, &key))?;
+        write_record(day.context, &key, &no_record(&day.identity))?;
+        let built = ["src", "instances"].map(PathBuf::from);
+        let files = crate::snapshot::export::collect_publish_hashes(&day.root, &built)?;
+        remember_place(&day.root, &day.place, &built, &files)?;
+        day.reopen()?;
+        let mut expected = vec!["ReplicatedStorage/One", "ServerStorage/Three"];
+        if edit == "deleted" {
+            fs::remove_file(&two)?;
+        } else {
+            fs::rename(&two, folder.join("Two/init.luau"))?;
+            fs::write(folder.join("Two/Child.luau"), "return 'child'\n")?;
+            expected.extend(["ServerStorage/Two", "ServerStorage/Two/Child"]);
+        }
+        day.run_next(command)?;
+        let is_kept = (day.studio.borrow().nodes.values())
+            .any(|node| node.name == "Two" && node.attributes.contains_key("Kept"));
+        let expected = expected
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>();
+        let stand = day.stand()?;
+        if stand != [expected.clone(), expected] || is_kept != (edit != "deleted") {
+            wrong.push(format!("{edit}, {command}: {stand:?}, kept {is_kept}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
 
