@@ -6047,6 +6047,83 @@ fn an_edited_script_keeps_its_text_in_the_file_of_one_that_studio_deleted() -> R
     Ok(())
 }
 
+/// The files move a script to where Studio has just put a copy of it: what
+/// refers into it names what stands there now, and Studio has to be told.
+#[test]
+fn a_reference_follows_a_script_moved_onto_the_copy_that_studio_made() -> Result<()> {
+    let cases = ["lon", "ps"].into_iter().flat_map(|command| {
+        [
+            ("root2", false),
+            ("root2", true),
+            ("root", false),
+            ("root", true),
+        ]
+        .into_iter()
+        .flat_map(move |(link_in, edited)| {
+            ["ReplicatedStorage", "ServerStorage/Box"].map(|to| (command, link_in, edited, to))
+        })
+    });
+    let mut lost = Vec::new();
+    for (command, link_in, edited, to) in cases {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root2"),
+                ("tool", "Tool", "ModuleScript", "root2"),
+                ("part", "Part", "Folder", "tool"),
+                ("link", "Link", "ObjectValue", link_in),
+            ],
+        )?;
+        let refer = Some("part".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = refer;
+        day.run("pl")?;
+        {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            let (mut tool, mut part) = (nodes["tool"].clone(), nodes["part"].clone());
+            let above = if to == "ReplicatedStorage" {
+                "root"
+            } else {
+                "box"
+            };
+            tool.parent = Some(above.into());
+            part.parent = Some("tool copied".into());
+            nodes.insert("tool copied".into(), tool);
+            nodes.insert("part copied".into(), part);
+        }
+        let to_folder = day.root.join("src").join(to);
+        fs::create_dir_all(&to_folder)?;
+        fs::rename(
+            day.root.join("src/ServerStorage/Tool"),
+            to_folder.join("Tool"),
+        )?;
+        if edited {
+            let service = if link_in == "root" {
+                "Replicated"
+            } else {
+                "Server"
+            };
+            let store = day.root.join(format!("instances/{service}Storage.renium"));
+            let mut document = SettingsBytecode::read_file(&store)?;
+            let link = (document.instances.iter_mut()).find(|row| row.name == "Link");
+            link.unwrap().attributes.insert("K1".into(), json!("a1"));
+            document.write_file(&store)?;
+        }
+        day.run(command)?;
+        let studio = day.studio.borrow();
+        let link = &studio.nodes["link"];
+        let target = link.value.as_ref().and_then(|id| studio.nodes.get(id));
+        let leads_to = target.map(|target| names_above(&studio, target).join("/"));
+        let is_sent = edited != link.attributes.is_empty();
+        if leads_to != Some(format!("{to}/Tool/Part")) || !is_sent {
+            let case = format!("{command}, link in {link_in}, edited {edited}, to {to}");
+            lost.push(format!("{case}: leads to {leads_to:?}, sent {is_sent}"));
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6101,8 +6178,9 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 7] = [
+    const FAILED: [u64; 8] = [
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
+        1560000671,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
