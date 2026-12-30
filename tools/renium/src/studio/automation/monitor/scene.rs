@@ -217,7 +217,10 @@ impl Survey {
         let calls = |of: &Amounts| of[DRAWS] + of[SHADOWS];
         let drawn = calls(cost) / calls(&self.whole).max(1.0);
         let triangles = cost[TRIANGLES] / self.whole[TRIANGLES].max(1.0);
-        let time = (cost[CPU].max(cost[GPU]) - noise) / self.frame().max(0.1);
+        let time = match self.timed {
+            true => (cost[CPU].max(cost[GPU]) - noise) / self.frame().max(0.1),
+            false => 0.0,
+        };
         drawn.max(triangles).max(time)
     }
 
@@ -327,7 +330,7 @@ impl Survey {
                 let thing = &self.things[at];
                 let large = match self.timed {
                     true => thing.surely(&spread) > self.frame() * LARGE,
-                    false => self.share(&thing.turns[0], f64::INFINITY) > LARGE,
+                    false => self.share(&thing.turns[0], 0.0) > LARGE,
                 };
                 let large = large && thing.turns.len() >= *self.turns(thing.list).start();
                 if large && !thing.opened {
@@ -702,7 +705,7 @@ impl Survey {
             let size = |thing: &Thing| {
                 let first = match self.timed {
                     true => thing.surely(&spread),
-                    false => self.share(&thing.turns[0], f64::INFINITY),
+                    false => self.share(&thing.turns[0], 0.0),
                 };
                 (first, thing.drawn(DRAWS))
             };
@@ -1215,6 +1218,16 @@ mod tests {
             assert!(all.things.iter().all(|thing| thing.turns.len() == 1));
             assert!(game.requests < 30, "{}", game.requests);
         }
+    }
+
+    #[test]
+    fn without_a_graphics_card_times_say_nothing_of_what_is_large() {
+        let all = Survey {
+            whole: [300.0, 0.0, 434.0, 17500.0, 308.0],
+            ..Default::default()
+        };
+        let [fans, board] = [[90.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 118.0, 800.0, 0.0]];
+        assert!(all.share(&fans, 0.0) == 0.0 && all.share(&board, 0.0) > LARGE);
     }
 
     #[test]
