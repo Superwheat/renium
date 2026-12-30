@@ -576,6 +576,8 @@ pub(crate) struct Served {
 pub struct State {
     pub(crate) authority: std::sync::OnceLock<authorization::Authority>,
     pub(crate) property_access: Mutex<property_access::Policy>,
+    /// From the time of the start, so that no number of a daemon before this
+    /// one leads to another project here.
     next_context: AtomicU64,
     next_review: AtomicU64,
     contexts: Mutex<HashMap<u64, BoundContext>>,
@@ -596,7 +598,7 @@ impl Default for State {
         Self {
             authority: std::sync::OnceLock::new(),
             property_access: Mutex::new(property_access::Policy::default()),
-            next_context: AtomicU64::new(1),
+            next_context: AtomicU64::new(crate::app::timing::current_millis() as u64),
             next_review: AtomicU64::new(1),
             contexts: Mutex::new(HashMap::new()),
             studio_reopen_targets: Mutex::new(HashMap::new()),
@@ -993,6 +995,16 @@ mod tests {
         assert!(!state.lost_its_projects());
         std::fs::remove_dir_all(&roots[1]).unwrap();
         assert!(state.lost_its_projects());
+    }
+
+    #[test]
+    fn a_number_of_the_daemon_before_leads_to_no_project() {
+        let before = State::default();
+        let old = before.insert_context(context_in("one", "one", "1"));
+        std::thread::sleep(Duration::from_millis(20));
+        let after = State::default();
+        after.insert_context(context_in("other", "other", "1"));
+        assert!(after.context(old.id).is_none());
     }
 
     #[test]
