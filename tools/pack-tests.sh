@@ -21,6 +21,6 @@ renium=$(jq -r .renium tests.json)
   find "$(jq -r .built tests.json)" -type f \( -name '*.exe' -o -name '*.dll' -o -name '*.dylib' -o -name 'renium-*' ! -name '*.*' \)
 } > packed.txt
 case $2 in
-  *.gz) tar -cf - -T packed.txt | gzip -1 > "$2" ;;
+  *.xz) tar -cf - -T packed.txt | xz -T0 -1 > "$2" ;;
   *) tar -cf - -T packed.txt | zstd -q -f -T0 -3 -o "$2" ;;
 esac

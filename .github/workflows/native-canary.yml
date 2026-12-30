@@ -146,11 +146,11 @@ jobs:
           rm -rf macos-parts
           tar -xzf macos-parts.tar.gz
           sh tools/cargo-macos.sh macos-parts aarch64-apple-darwin build --locked --profile fast --manifest-path tools/renium/Cargo.toml
-          tar -czf canary-cli.tar.gz -C tools/renium/target/aarch64-apple-darwin/fast renium
+          tar -cJf canary-cli.tar.xz -C tools/renium/target/aarch64-apple-darwin/fast renium
       - uses: actions/upload-artifact@v4
         with:
           name: native-canary-cli-mac
-          path: canary-cli.tar.gz
+          path: canary-cli.tar.xz
           compression-level: 0
   mac:
     needs: [newest, mac-build]
@@ -177,7 +177,7 @@ jobs:
         run: |
           sh tools/fetch-artifact.sh native-canary-cli-mac
           mkdir -p tools/renium/target/fast
-          tar -xzf canary-cli.tar.gz -C tools/renium/target/fast
+          tar -xJf canary-cli.tar.xz -C tools/renium/target/fast
       - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         if: ${{ !vars.BUILD_MACHINE }}
       - name: Build the candidate CLI

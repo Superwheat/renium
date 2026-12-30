@@ -272,13 +272,13 @@ jobs:
             x86_64-*) build check; exit ;;
           esac
           build test --no-run --message-format=json-render-diagnostics > built.json
-          sh tools/pack-tests.sh built.json tests.tar.gz
+          sh tools/pack-tests.sh built.json tests.tar.xz
 
       - uses: actions/upload-artifact@v4
         if: startsWith(env.TARGET, 'aarch64')
         with:
           name: tests-${{ env.TARGET }}
-          path: tests.tar.gz
+          path: tests.tar.xz
           compression-level: 0
 
   # A release has a program for Intel Macs too, whose native part differs.
@@ -325,7 +325,7 @@ jobs:
           RUST_TEST_THREADS: "4"
           RAYON_NUM_THREADS: "2"
         run: |
-          tar -xzf tests.tar.gz
+          tar -xJf tests.tar.xz
           nice node tools/renium/tests/compiled.mjs edits seeded days automation rest
 
       - name: Run plugin SDK tests
