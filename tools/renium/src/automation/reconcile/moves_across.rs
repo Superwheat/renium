@@ -31,6 +31,8 @@ struct Away {
     /// one of them.
     to: Vec<String>,
     first: String,
+    /// The names to the parent that one had.
+    was: Vec<String>,
 }
 
 /// The files' side of a merge, with such instances back in their service.
@@ -287,9 +289,9 @@ pub(super) fn crossed(last: &Documents, now: &Documents) -> BTreeSet<[String; 2]
         .collect()
 }
 
-/// Whether Studio has an instance in another service than the last sync, which
-/// the files removed since.
-pub(super) fn studio_moved_what_the_files_removed(sides: &SnapshotSides<'_>) -> Result<bool> {
+/// Whether Studio has an instance in another service than the last sync, and
+/// the files removed it or what Studio put it under.
+pub(super) fn studio_moved_beside_a_removal(sides: &SnapshotSides<'_>) -> Result<bool> {
     let Some(baseline) = sides.baseline else {
         return Ok(false);
     };
@@ -311,11 +313,8 @@ pub(super) fn studio_moved_what_the_files_removed(sides: &SnapshotSides<'_>) -> 
     };
     let mut removed = HashSet::new();
     for path in there.intersection(&changed(sides.editor)) {
-        let [was, files, studio] =
-            [baseline, sides.editor, sides.studio].map(|side| read(side, path));
-        let (files, studio) = (files?, studio?);
-        let held = ids(&files).chain(ids(&studio)).collect::<HashSet<_>>();
-        let was = was?;
+        let (was, files) = (read(baseline, path)?, read(sides.editor, path)?);
+        let held = ids(&files).collect::<HashSet<_>>();
         removed.extend((ids(&was).filter(|id| !held.contains(id))).map(str::to_string));
     }
     if removed.is_empty() {
@@ -326,10 +325,20 @@ pub(super) fn studio_moved_what_the_files_removed(sides: &SnapshotSides<'_>) -> 
             removed.remove(id);
         }
     }
+    let mut came = HashSet::new();
     for path in there.iter().filter(|_| !removed.is_empty()) {
         let (was, studio) = (read(baseline, path)?, read(sides.studio, path)?);
         let was = ids(&was).collect::<HashSet<_>>();
-        if ids(&studio).any(|id| removed.contains(id) && !was.contains(id)) {
+        let id = |row: usize| studio.instances[row].settings_id.as_str();
+        let above = |row: &usize| studio.instances[*row].parent_index;
+        let new = (0..studio.instances.len()).filter(|row| !was.contains(id(*row)));
+        let beside = new.filter(|row| {
+            std::iter::successors(Some(*row), above).any(|row| removed.contains(id(row)))
+        });
+        came.extend(beside.map(|row| id(row).to_string()));
+    }
+    for path in there.iter().filter(|_| !came.is_empty()) {
+        if ids(&*read(baseline, path)?).any(|id| came.contains(id)) {
             return Ok(true);
         }
     }
@@ -457,8 +466,11 @@ impl MovedAcross {
             let above = above.context("A service does not move")?;
             Ok((id.clone(), last.instances[above].settings_id.clone()))
         });
+        let mut was = names_to(last, row(last, &taken[0])?);
+        was.pop();
         self.away.push(Away {
             parents: parents.collect::<Result<_>>()?,
+            was,
             to: names_to(now, row(now, &parent)?),
             first: now.instances[row(now, &taken[0])?].name.clone(),
             from,
@@ -530,12 +542,18 @@ impl MovedAcross {
         }
         // The last first here too: it may have taken from what an earlier one holds.
         for away in self.away.iter().rev() {
+            let last = bench.read(&away.from)?;
+            let goes_back = row_of(&last, &away.parents[0].1).is_some();
+            let back = format!("puts it back under {}", away.was.join("/"));
             let stays = |path: &PathBuf| !holds(path, &away.folder);
             merged.entries.retain(|path, _| stays(path));
             changes.editor.retain(stays);
             changes.studio.retain(stays);
             for conflict in conflicts.iter_mut().chain(&mut changes.settled) {
                 conflict.stands_at(&[away.from.clone(), away.folder.clone()], &away.to);
+                if goes_back && conflict.detail.contains(&away.mark) {
+                    conflict.detail = conflict.detail.replace("removes it", &back);
+                }
                 conflict.stands_at(
                     std::slice::from_ref(&away.mark),
                     std::slice::from_ref(&away.first),

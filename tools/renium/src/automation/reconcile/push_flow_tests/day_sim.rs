@@ -6459,6 +6459,81 @@ fn a_pull_does_not_bring_back_a_removed_script_that_studio_moved() -> Result<()>
     Ok(())
 }
 
+/// One side took a script to another service, the other removed what it was
+/// put under: the script goes back to where it was, or stays with its parent.
+#[test]
+fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Result<()> {
+    let stands = |places: [&str; 3]| {
+        let places = places.into_iter().filter(|place| !place.is_empty());
+        places.map(str::to_string).collect::<BTreeSet<_>>()
+    };
+    let decided = |day: &mut Day<'_>, by_studio: bool, side: ConflictSide| -> Result<_> {
+        day.arm();
+        let setup = day.start(writing_pair())?;
+        let [conflict] = &setup.conflicts[..] else {
+            bail!("{:?}", setup.conflicts);
+        };
+        let (from, to) = ("ServerStorage/Four", "ReplicatedStorage/Five");
+        let back = format!("puts it back under {from}");
+        let keeps = format!("keeps it, bringing {to} back if removed");
+        let ([who, other], [studio, editor]) = match by_studio {
+            true => (["Studio", "the files"], [&keeps, &back]),
+            false => (["the files", "Studio"], [&back, &keeps]),
+        };
+        assert_eq!(
+            conflict.detail,
+            format!(
+                "{to}/Six: {who} put it under a parent {other} removed; \
+                 deciding studio {studio}; deciding editor {editor}"
+            )
+        );
+        day.start_deciding(side)?;
+        Ok(match (side == ConflictSide::Studio) == by_studio {
+            true => stands([from, to, "ReplicatedStorage/Five/Six"]),
+            false => stands([from, "ServerStorage/Four/Six", ""]),
+        })
+    };
+    for side in [ConflictSide::Editor, ConflictSide::Studio] {
+        for command in ["ps -s ServerStorage", "ps"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("four", "Four", "Folder", "root"),
+                    ("six", "Six", "ModuleScript", "four"),
+                    ("five", "Five", "ModuleScript", "root"),
+                ],
+            )?;
+            day.move_row("four", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("six").unwrap().parent = Some("five".into());
+            drop(studio);
+            day.run(command)?;
+            fs::remove_file(day.root.join("src/ReplicatedStorage/Five.luau"))?;
+            let expected = decided(&mut day, true, side)?;
+            assert_eq!(
+                day.stand()?,
+                [expected.clone(), expected],
+                "{command} {side:?}"
+            );
+        }
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("four", "Four", "Folder", "root2"),
+                ("six", "Six", "ModuleScript", "four"),
+                ("five", "Five", "Folder", "root"),
+            ],
+        )?;
+        day.move_row("six", ["ServerStorage", "ReplicatedStorage"], "five")?;
+        day.studio.borrow_mut().nodes.remove("five");
+        let expected = decided(&mut day, false, side)?;
+        assert_eq!(day.stand()?, [expected.clone(), expected], "{side:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6525,10 +6600,10 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 15] = [
-        1542000210, 1570000274, 1580000279, 8700000556, 8700001562, 8700002282, 8700003568,
-        8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914,
+    const FAILED: [u64; 16] = [
+        1542000210, 1570000274, 1580000279, 1610000307, 8700000556, 8700001562, 8700002282,
+        8700003568, 8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303,
+        8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
