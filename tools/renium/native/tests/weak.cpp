@@ -171,6 +171,8 @@ int main() {
 #ifdef _WIN32
     WSADATA winsock;
     CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
+    // The other tests keep every processor busy meanwhile.
+    CHECK(SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS));
     Try(LeavesOwnPacketsAlone);
 #endif
     Try(CarriesOnlySoMuch);

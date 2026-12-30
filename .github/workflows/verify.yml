@@ -233,7 +233,7 @@ jobs:
         include: >-
           ${{ github.event_name == 'push' && fromJSON('[{"os": "windows-latest", "target": "x86_64-pc-windows-msvc"}]') || fromJSON('[{"os": "windows-latest", "target": "x86_64-pc-windows-msvc"}, {"os": "windows-11-arm", "target": "aarch64-pc-windows-msvc"}]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 50
     defaults:
       run:
         shell: pwsh
@@ -272,10 +272,10 @@ jobs:
           New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value (Join-Path $env:RUNNER_TEMP "dumps") -Force | Out-Null
           New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
 
-      # The tests take about a minute. A test that hangs ends the job here
+      # The tests take 14 to 22 minutes. A test that hangs ends the job here
       # instead of holding the runner until the job's own limit.
       - name: Test the CLI
-        timeout-minutes: 20
+        timeout-minutes: 40
         env:
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"

@@ -67,7 +67,7 @@ pub(crate) fn collab_command(args: CollabArgs, project: Option<&Path>) -> Result
         && result["error"].is_null()
         && started.elapsed() < READY_WAIT
     {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
         let parameters = json!({ "root": root.display().to_string() });
         result = daemon_result(op::COLLAB_STATUS, Some(&root), parameters, false, None)?;
     }
