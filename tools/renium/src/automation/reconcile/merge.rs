@@ -1166,6 +1166,9 @@ pub(crate) fn settle_script_paths(
             |path| studio.entries.contains_key(path),
         );
         let no_text = SnapshotEntry::file(Vec::new());
+        let [files_have, studio_has] = [&editor_by_merged_id, &studio_by_merged_id].map(|side| {
+            std::cell::LazyCell::new(|| side.values().map(PathBuf::as_path).collect::<HashSet<_>>())
+        });
         let mut one_sided = Vec::new();
         let mut without_text = HashSet::new();
         let mut unnamed = Vec::new();
@@ -1183,11 +1186,13 @@ pub(crate) fn settle_script_paths(
                     let text = editor.entries.get(path).or(lost.then_some(&no_text));
                     let unknown = text.is_none() && !baseline_paths.contains_key(id);
                     without_text.extend(unknown.then_some(id.as_str()));
-                    one_sided.push((desired, text));
+                    let others = path != desired && files_have.contains(desired.as_path());
+                    one_sided.push((desired, text, others));
                     continue;
                 }
                 (None, Some(path)) => {
-                    one_sided.push((desired, studio.entries.get(path)));
+                    let others = path != desired && studio_has.contains(desired.as_path());
+                    one_sided.push((desired, studio.entries.get(path), others));
                     continue;
                 }
                 (None, None) => continue,
@@ -1255,14 +1260,15 @@ pub(crate) fn settle_script_paths(
         }
         // A script only one side has takes its text from that side: where a
         // preference brought it back against the other side's removal, and
-        // where its path is one a script settled above stood at, so the file
-        // found there is that other script's.
-        for (desired, source) in one_sided {
+        // where its path is one that another script had, so the file found there
+        // is that script's.
+        for (desired, source, others) in one_sided {
             let Some(source @ SnapshotEntry::File(_)) = source else {
                 continue;
             };
             if matches!(merged.get(desired), Some(SnapshotEntry::File(_)))
                 && !settled_by_identity.contains(desired)
+                && !others
             {
                 continue;
             }

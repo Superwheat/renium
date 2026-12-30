@@ -5990,6 +5990,55 @@ fn a_script_keeps_its_text_when_studio_takes_the_first_of_its_name_away() -> Res
     Ok(())
 }
 
+/// The files moved both scripts of one name and edited them, and Studio
+/// deleted them: the one that stays gets the file of the other.
+#[test]
+fn an_edited_script_keeps_its_text_in_the_file_of_one_that_studio_deleted() -> Result<()> {
+    for gone in [&["inner", "first", "second"][..], &["first", "second"]] {
+        for edited in [[true, false], [false, true], [true; 2]] {
+            let fixture = day_fixture()?;
+            let all = [
+                ("outer", "Outer", "Folder", "root"),
+                ("inner", "Inner", "Folder", "outer"),
+                ("first", "Tool", "ModuleScript", "inner"),
+                ("second", "Tool", "ModuleScript", "inner"),
+            ];
+            let mut day = day_of(&fixture, &all)?;
+            let texts = ["return 'one'\n", "return 'two'\n"];
+            for (id, text) in ["first", "second"].into_iter().zip(texts) {
+                let mut studio = day.studio.borrow_mut();
+                studio.nodes.get_mut(id).unwrap().source = Some(text.into());
+            }
+            day.run("pl")?;
+            let folder = day.root.join("src/ReplicatedStorage");
+            fs::rename(folder.join("Outer"), folder.join("New"))?;
+            let mut kept = Vec::new();
+            for path in day.scripts()? {
+                let path = day.root.join(path);
+                let text = fs::read_to_string(&path)?;
+                if edited[usize::from(text == texts[1])] {
+                    kept.push(format!("{text}-- edited\n"));
+                    fs::write(path, kept.last().unwrap())?;
+                }
+            }
+            for id in gone {
+                day.studio.borrow_mut().nodes.remove(*id);
+            }
+            let answer = day.run("pl")?;
+            let files = (day.scripts()?.iter())
+                .map(|path| fs::read_to_string(day.root.join(path)))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            for text in kept {
+                assert!(
+                    files.contains(&text),
+                    "{text:?} left the files, {gone:?} edited {edited:?}: {files:?} {answer}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6044,7 +6093,9 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 5] = [8600000457, 8600002152, 1540000567, 1540000163, 1550000351];
+    const FAILED: [u64; 6] = [
+        8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067,
+    ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
     });
