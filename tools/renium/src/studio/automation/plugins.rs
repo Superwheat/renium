@@ -28,6 +28,8 @@ use crate::system::LockRecover;
 const CANCEL: &str = "cancel";
 /// What the 3D view is called, where the tools of plugins take their clicks.
 const VIEW: &str = "view";
+/// What is said of a question that takes no answer from here.
+pub(crate) const ONLY_A_PERSON: &str = "Only a person can answer it, in Studio";
 const POLL: Duration = Duration::from_millis(100);
 /// A press is over once nothing has changed for this long.
 const QUIET: Duration = Duration::from_millis(300);
@@ -197,7 +199,10 @@ fn words(result: &Value) -> String {
     }
     if let Some(question) = result["question"].as_str() {
         say(format!("Studio asks: {question}"));
-        say(format!("Answers: {}", joined(&result["answers"])));
+        say(match joined(&result["answers"]) {
+            answers if answers.is_empty() => ONLY_A_PERSON.to_owned(),
+            answers => format!("Answers: {answers}"),
+        });
     }
     if let Some(note) = result["note"].as_str() {
         say(note.to_owned());
@@ -301,7 +306,20 @@ fn plain(text: &str) -> String {
             _ => told.push(letter),
         }
     }
-    told.split_whitespace().collect::<Vec<_>>().join(" ")
+    let told = told.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !html {
+        return told;
+    }
+    let marks = [
+        ("&quot;", "\""),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&nbsp;", " "),
+    ];
+    let told = marks
+        .iter()
+        .fold(told, |told, (mark, letter)| told.replace(mark, letter));
+    told.replace("&amp;", "&")
 }
 
 fn told(items: &[Item]) -> Vec<String> {
@@ -314,6 +332,7 @@ fn told(items: &[Item]) -> Vec<String> {
 struct Question {
     /// Whether it is a file dialog.
     file: bool,
+    name: String,
     title: String,
     text: String,
     texts: Vec<String>,
@@ -321,9 +340,35 @@ struct Question {
 }
 
 impl Question {
+    /// Whether Studio draws the window with Luau, so that nobody can read or
+    /// press what is in it from here.
+    fn is_drawn(&self) -> bool {
+        let has_none = |items: &[Item]| items.iter().all(|item| item.id == CANCEL);
+        !self.file && !self.name.is_empty() && self.texts.is_empty() && has_none(&self.answers)
+    }
+
+    /// Studio still waits for the answer when one of these is only hidden.
+    fn is_closed_by_answer_alone(&self) -> bool {
+        self.is_drawn() && self.name.contains("DataModel:Standalone")
+    }
+
+    /// What a window without a title is called, as `_ItemId:SavePlaceDialog`.
+    fn drawn_name(&self) -> String {
+        let name = self.name.rsplit([':', '_']).next().unwrap_or_default();
+        let mut told = String::new();
+        for letter in name.chars() {
+            if letter.is_uppercase() && !told.is_empty() {
+                told.push(' ');
+            }
+            told.push(letter);
+        }
+        told
+    }
+
     /// Whether somebody has to answer it before Studio goes on.
     fn waits(&self) -> bool {
         self.file
+            || self.is_drawn()
             || (self.answers.iter())
                 .any(|answer| answer.enabled != Some(false) && answer.text != "Cancel")
     }
@@ -331,6 +376,9 @@ impl Question {
     fn told(&self) -> String {
         if self.file {
             return format!("{}. Give it with --file PATH", self.title);
+        }
+        if self.is_drawn() && self.title.is_empty() {
+            return self.drawn_name();
         }
         let mut parts = vec![plain(&self.title), plain(&self.text)];
         parts.extend(self.texts.iter().map(|text| plain(text)));
@@ -367,7 +415,10 @@ impl Shown {
             question.answers.iter_mut().for_each(Item::make_plain);
             if question.file {
                 question.answers = vec![cancel()];
-            } else if window && question.answers.iter().all(|item| item.text != "Cancel") {
+            } else if window
+                && !question.is_closed_by_answer_alone()
+                && question.answers.iter().all(|item| item.text != "Cancel")
+            {
                 question.answers.push(cancel());
             }
         }
@@ -508,28 +559,69 @@ pub(crate) fn close_notice(pid: u32) -> Result<()> {
 }
 
 /// What a Studio with a window asks in it and waits for, with its answers.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OpenQuestion {
     pub(crate) text: String,
     pub(crate) answers: Vec<String>,
+    /// Whether nobody can read from here what stands in the window.
+    pub(crate) is_drawn: bool,
 }
 
-/// The question in the window of Studio `pid`. A window that only tells how far
-/// something is has nothing to press, or nothing but Cancel.
+/// The question in the window of Studio `pid`, also of one that has opened no
+/// place yet. A window that only tells how far something is has nothing to
+/// press, or nothing but Cancel.
 pub(crate) fn open_question(pid: u32) -> Result<Option<OpenQuestion>> {
-    let host = Host::Window(pid, serializer::target_name(pid, "")?);
-    let question = host.shown()?.question.filter(Question::waits);
+    let title = serializer::target_name(pid, "").unwrap_or_default();
+    let question = asked_by(&Host::Window(pid, title))?;
+    let question = question.filter(Question::waits);
     Ok(question.map(|question| OpenQuestion {
-        text: question.told(),
+        text: match question.file {
+            true => format!("{} (a file dialog)", question.title),
+            false => question.told(),
+        },
         answers: told(&question.answers),
+        is_drawn: question.is_drawn(),
     }))
+}
+
+/// What the window asks, without a list of all buttons.
+fn asked_by(host: &Host) -> Result<Option<Question>> {
+    let shown = serde_json::from_str::<Shown>(&host.window("question")?)?;
+    Ok(shown.made_plain(true).question)
+}
+
+/// Whether an `rbx sp` with these parameters lists what is open or gives an
+/// answer, and does nothing in a panel.
+pub(crate) fn is_an_answer(parameters: &Value) -> bool {
+    serde_json::from_value::<Asked>(parameters.clone()).is_ok_and(|asked| {
+        let of_a_panel = asked.look || asked.close || !asked.actions.is_empty();
+        !of_a_panel && asked.files.is_empty() && asked.player.is_none()
+    })
+}
+
+/// Serves `rbx sp` while another command keeps Studio, which may stand still
+/// until its window has the answer called `name`. Nothing where it asks none.
+pub(crate) fn answer_beside(pid: u32, name: Option<&str>) -> Result<Option<Value>> {
+    let Some(question) = open_question(pid)? else {
+        return Ok(None);
+    };
+    let Some(name) = name else {
+        return Ok(Some(json!({
+            "ok": true,
+            "question": question.text,
+            "answers": question.answers,
+            "note": "Another command runs in Studio, so its buttons and panels are not listed",
+        })));
+    };
+    answer_question(pid, name)?;
+    Ok(Some(json!({ "ok": true, "pressed": name })))
 }
 
 /// Gives the open question the answer called `name`, and says whether that
 /// closed it without an answer.
 pub(crate) fn answer_question(pid: u32, name: &str) -> Result<bool> {
     let host = Host::Window(pid, serializer::target_name(pid, "")?);
-    let question = host.shown()?.question;
+    let question = asked_by(&host)?;
     let question = question.context("Studio's window asks nothing now")?;
     let answers = told(&question.answers).join(", ");
     let shown = Shown {
@@ -541,7 +633,7 @@ pub(crate) fn answer_question(pid: u32, name: &str) -> Result<bool> {
         .with_context(|| format!("Studio takes no answer \"{name}\" now, only: {answers}"))?;
     host.window(&format!("press\n{}", answer.id))?;
     let until = Instant::now() + SETTLE_LIMIT;
-    while Instant::now() < until && host.shown()?.question.as_ref() == Some(&question) {
+    while Instant::now() < until && asked_by(&host)?.as_ref() == Some(&question) {
         thread::sleep(POLL);
     }
     Ok(answer.id == CANCEL || answer.text == "Cancel")
@@ -829,6 +921,13 @@ fn ensure_known(state: &State, problem: Option<anyhow::Error>, name: &str) -> Re
             "No plugin has a panel \"{name}\", and the buttons cannot be read"
         )));
     }
+    let question = state.shown.iter().find_map(|shown| shown.question.as_ref());
+    if let Some(question) = question.filter(|question| question.answers.is_empty()) {
+        bail!(
+            "Studio asks: {}. {ONLY_A_PERSON}, and nothing else is called \"{name}\"",
+            question.told()
+        );
+    }
     let shown = state.shown.iter().flat_map(|shown| {
         let answers = shown.question.iter().flat_map(|asked| &asked.answers);
         let buttons = shown
@@ -997,6 +1096,20 @@ mod tests {
         assert_eq!(waits(busy), (false, "Grant (disabled), Cancel".to_owned()));
         let cancel = json!([{ "id": "answer:0", "text": "&Cancel", "enabled": true }]);
         assert_eq!(waits(cancel), (false, "Cancel".to_owned()));
+
+        let drawn = |name: &str, title: &str| {
+            let shown = json!({ "question": { "name": name, "title": title } });
+            let shown = serde_json::from_value::<Shown>(shown).unwrap();
+            let question = shown.made_plain(true).question.unwrap();
+            assert!(question.waits() && question.is_drawn());
+            (question.told(), told(&question.answers))
+        };
+        let refused = "<p>No &quot;a&amp;b.rbxl&quot; &lt;&lt; chunk</p>";
+        assert_eq!(plain(refused), "No \"a&b.rbxl\" << chunk");
+        let save = "rplg_sabuiltin_Dialog.rbxm_Dialog_DataModel:Standalone,_ItemId:SavePlaceDialog";
+        assert_eq!(drawn(save, ""), ("Save Place Dialog".to_owned(), vec![]));
+        let publish = drawn("edit_builtin_PublishPlaceAs.rbxm_PublishPlaceAs", "Publish");
+        assert_eq!(publish, ("Publish".to_owned(), vec!["Cancel".to_owned()]));
 
         let state = |shown: &Shown| {
             State {

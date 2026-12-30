@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use super::batch::{Queued, named};
 use super::replies::Image;
 use super::{
-    Outlet, OwnedSteps, Reply, checks, is_play_start_step, option_value, shown, text_content,
-    tool_result,
+    Outlet, OwnedSteps, Reply, checks, is_play_start_step, option_value, shown, step_subcommand,
+    text_content, tool_result,
 };
 use crate::cli::queue::{self, StepKind, step_kind};
+use crate::daemon::questions;
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::resolve_experience_place;
 use crate::system::LockRecover;
@@ -106,6 +107,8 @@ struct State {
     command: String,
     starts_play: bool,
     since: Option<Instant>,
+    /// What its client has read of a window of Studio that waits for an answer.
+    window: Option<String>,
     /// When the command that runs ends by itself.
     limit: Duration,
 }
@@ -133,6 +136,13 @@ impl State {
             _ => format!("{} has run for {time} s", self.at()),
         }
     }
+}
+
+/// What the last words of a command tell of a window in Studio that waits for
+/// an answer.
+fn window_in(said: &str) -> Option<&str> {
+    let mut lines = said.lines().rev();
+    lines.find_map(|line| line.strip_prefix(questions::MARK))
 }
 
 fn told(text: &str) -> Reply {
@@ -319,10 +329,12 @@ impl Turn {
         ))
     }
 
-    /// The request whose client has waited long enough.
-    pub(super) fn due(&self, patience: Duration) -> Option<Asked> {
+    /// The request whose client has waited long enough, or has to know now what
+    /// Studio's window asks by the last words `said` of the command that runs.
+    pub(super) fn due(&self, patience: Duration, said: &str) -> Option<Asked> {
         let mut state = self.state.lock_recover();
         let asked = state.asked.as_ref().filter(|_| !self.is_cancelled())?;
+        let window = window_in(said).filter(|window| state.window.as_deref() != Some(*window));
         let passed = |since: Instant, time: Duration| since.elapsed() >= time;
         let step = state.patience(patience);
         let due = match asked.for_more {
@@ -332,8 +344,11 @@ impl Turn {
                     || state.since.is_some_and(|at| passed(at, step))
             }
         };
-        if !due {
+        if !due && window.is_none() {
             return None;
+        }
+        if let Some(window) = window {
+            state.window = Some(window.to_owned());
         }
         state.let_go = Some(Instant::now());
         state
@@ -353,15 +368,22 @@ impl Turn {
                 told.push_str(&format!(", then {}", named(state.later.iter().copied())));
             }
         }
-        if let Some(line) = said.lines().rfind(|line| !line.trim().is_empty()) {
+        let window = window_in(said);
+        if let Some(window) = window {
+            told.push_str(&format!(". {}", checks::cut(window, 1000)));
+        } else if let Some(line) = said.lines().rfind(|line| !line.trim().is_empty()) {
             told.push_str(&format!(". It says: {}", checks::cut(line, 300)));
         }
         let other = match self.of.as_str() {
             "" => "any other call".to_string(),
             name => format!("any other call of `turn {name}`"),
         };
+        let beside = match window {
+            Some(_) => "`rbx sp` and calls that only look run beside it",
+            None => "Calls that only look run beside it",
+        };
         format!(
-            "{told}. Continue with {} to wait for it. Calls that only look run beside it, {other} ends it first",
+            "{told}. Continue with {} to wait for it. {beside}, {other} ends it first",
             json!({ "more": state.token })
         )
     }
@@ -424,11 +446,13 @@ pub(super) struct Arrival {
     pub(super) ended: Vec<(Arc<Turn>, String)>,
 }
 
-/// Whether one of the steps does more than to look.
-fn acts(steps: &[Queued]) -> bool {
+/// Whether one of the steps does more than to look, or to answer a `window` of
+/// Studio.
+fn acts(steps: &[Queued], window: bool) -> bool {
     steps.iter().any(|step| {
         let kind = step_kind(&step.args);
-        !kind.reads() && kind != StepKind::Look
+        let answers = window && matches!(step_subcommand(&step.args), Some((_, "sp")));
+        !kind.reads() && kind != StepKind::Look && !answers
     })
 }
 
@@ -485,13 +509,13 @@ impl Turns {
         }
         let mut sharing: Vec<&Arc<Turn>> = Vec::new();
         let (mut latest, mut ended) = (Vec::new(), Vec::new());
-        let mut does_more = None;
         for earlier in turns.iter().rev() {
             if !earlier.shares_place_with(&turn) {
                 continue;
             }
             if earlier.is_let_go(began) {
-                match *does_more.get_or_insert_with(|| acts(steps)) {
+                let window = earlier.state.lock_recover().window.is_some();
+                match acts(steps, window) {
                     true => ended.push((Arc::clone(earlier), earlier.end())),
                     false => turn.beside = true,
                 }
@@ -512,6 +536,43 @@ impl Turns {
             ended,
         }
     }
+}
+
+#[test]
+fn a_window_of_studio_ends_the_wait_of_a_client_once() {
+    let steps = |lines: &[&str]| {
+        let steps = lines.iter().map(|line| Queued {
+            number: 1,
+            args: line.split(' ').map(str::to_owned).collect(),
+            stdin: None,
+            cwd: PathBuf::from("."),
+        });
+        steps.collect::<Vec<_>>()
+    };
+    let turns = Turns::default();
+    let push = turns.arrive(&steps(&["ps"]), "", Instant::now()).turn;
+    push.runs(&["ps".to_owned()]);
+    let outlet = || Outlet::Single;
+    assert!(push.ask(json!(1), outlet()).is_none());
+    let window = "Pushing\n[window] Studio asks: Grant?\nWaiting";
+    assert!(push.due(PATIENCE, "Pushing").is_none());
+    assert!(push.due(PATIENCE, window).is_some());
+    let told = push.goes_on(window);
+    assert!(
+        told.contains("goes on. Studio asks: Grant?. Continue with")
+            && told.contains("`rbx sp` and calls that only look run beside it"),
+        "{told}"
+    );
+    // It waits on by its token, and hears of the same window no second time.
+    assert!(push.ask(json!(2), outlet()).is_none());
+    assert!(push.due(PATIENCE, window).is_none());
+
+    let later = Instant::now() + FASTEST_AGENT_TURN * 2;
+    push.state.lock_recover().asked = None;
+    let answers = turns.arrive(&steps(&["sp Grant", "status"]), "", later);
+    assert!(answers.ended.is_empty() && answers.turn.beside);
+    let pushes = turns.arrive(&steps(&["sp Grant", "ps"]), "", later);
+    assert_eq!(pushes.ended.len(), 1);
 }
 
 #[test]

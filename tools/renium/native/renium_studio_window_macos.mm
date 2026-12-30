@@ -50,7 +50,7 @@ void QueueOnUiThread(std::function<void()> task) {
 }
 
 template <typename Fn>
-void RunOnUiThread(Fn&& fn) {
+void RunOnUiThread(Fn&& fn, std::chrono::milliseconds limit = std::chrono::seconds(3)) {
     if ([NSThread isMainThread]) {
         fn();
         return;
@@ -80,7 +80,7 @@ void RunOnUiThread(Fn&& fn) {
         state->cv.notify_one();
     });
     std::unique_lock lock(state->mutex);
-    if (!state->cv.wait_for(lock, std::chrono::seconds(3), [&] { return state->done; })) {
+    if (!state->cv.wait_for(lock, limit, [&] { return state->done; })) {
         state->abandoned = true;
         throw std::runtime_error("Studio UI thread did not respond in time");
     }
@@ -215,7 +215,9 @@ void ReniumStudioAction(const std::string& payload, std::vector<unsigned char>& 
 
 void ReniumStudioPluginsRequest(const std::string& payload, std::vector<unsigned char>& output) {
     auto answer = std::make_shared<std::string>();
-    RunOnUiThread([answer, payload] { *answer = renium_plugins::ReniumStudioPlugins(payload); });
+    // This is asked again and again, and other requests wait for its end.
+    const std::chrono::milliseconds limit(payload == "question" ? 250 : 3000);
+    RunOnUiThread([answer, payload] { *answer = renium_plugins::ReniumStudioPlugins(payload); }, limit);
     output.assign(answer->begin(), answer->end());
 }
 

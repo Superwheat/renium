@@ -12,7 +12,7 @@ use similar::{Algorithm, DiffTag};
 
 use super::step_subcommand;
 use crate::automation::PLACE_NOT_SAVED;
-use crate::daemon::shortage;
+use crate::daemon::{questions, shortage};
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::{find_experience_root, resolve_experience_place};
 use crate::studio::automation::WAITS;
@@ -567,6 +567,7 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
             SOUND,
             WAITS,
             shortage::MARK,
+            questions::MARK,
         ];
         let same = [" console: empty", " console: the same as the server's"];
         let left_out = own.iter().any(|own| line.starts_with(own))
@@ -797,7 +798,8 @@ fn without_notes(text: &str) -> &str {
         && (last.starts_with("note: ")
             || last == PLACE_NOT_SAVED
             || last.starts_with(SOUND)
-            || last.starts_with(shortage::MARK))
+            || last.starts_with(shortage::MARK)
+            || last.starts_with(questions::MARK))
     {
         text = before;
     }

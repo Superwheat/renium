@@ -362,7 +362,10 @@ fn action_probe(
         return Ok(report);
     }
     anyhow::ensure!(complete, "Studio has not loaded its Qt libraries");
-    let (window, _) = memory.window(title)?;
+    let window = match title {
+        "" => any_window(memory.pid, title)?,
+        _ => memory.window(title)?.0,
+    };
     if window == NO_WINDOW {
         return Err(Unjudged::Unsupported(NEEDS_WINDOW).into());
     }

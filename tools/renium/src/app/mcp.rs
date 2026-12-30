@@ -678,11 +678,12 @@ impl Server {
     /// Answers a client that has waited long enough with what there is.
     /// `notes` reads what the command that runs has said.
     fn let_go_of(&self, turn: &Turn, notes: &dyn Fn() -> String) {
-        let Some(asked) = turn.due(self.patience) else {
+        let notes = notes();
+        let Some(asked) = turn.due(self.patience, &notes) else {
             return;
         };
         let mut said = std::mem::take(&mut *turn.said.lock_recover());
-        said.content.push(text_content(turn.goes_on(&notes())));
+        said.content.push(text_content(turn.goes_on(&notes)));
         let answer = (self.replies).finish(said.content, said.images, &said.reasons);
         self.tell(Some((asked, Ok(answer))));
     }

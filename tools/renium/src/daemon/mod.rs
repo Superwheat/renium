@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 mod control_reader;
 pub(crate) mod memory;
+pub(crate) mod questions;
 pub(crate) mod renewal;
 pub(crate) mod shortage;
 pub(crate) mod transport;
@@ -178,6 +179,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     crate::studio::automation::saves::connect(&bridge);
     memory::mark_started();
     shortage::watch(Arc::clone(&bridge));
+    questions::watch(Arc::clone(&bridge));
     spawn_daemon_control_server(
         &bridge_host,
         args.control_port,
@@ -484,6 +486,10 @@ pub(crate) struct Caller {
     /// Whether it passes on what is told beside the answer.
     #[serde(default)]
     pub(crate) hears: bool,
+    /// Whether anybody reads what it writes beside the answer. A Play start
+    /// passes on no news of the Play, and is told of a window all the same.
+    #[serde(default)]
+    pub(crate) is_read: bool,
     /// The name of the turn in Studio it belongs to.
     #[serde(default)]
     pub(crate) turn: String,
@@ -535,6 +541,7 @@ fn this_caller() -> Caller {
         "CODEX_THREAD_ID",
         "RENIUM_VIA_MCP",
     ];
+    let is_read = !crate::system::is_stderr_discarded();
     Caller {
         agent: agents
             .iter()
@@ -542,7 +549,8 @@ fn this_caller() -> Caller {
             .unwrap_or_default(),
         process: std::process::id(),
         command: COMMAND_LINE.lock_recover().clone(),
-        hears: HEARS.get() && !crate::system::is_stderr_discarded(),
+        hears: HEARS.get() && is_read,
+        is_read,
         turn: crate::app::context::turn(),
         is_agent: crate::project::workflows::an_agent_runs_this(),
     }
@@ -652,10 +660,9 @@ pub(crate) fn fixture_early_response() -> impl Drop {
     })
 }
 
-/// Takes the notices this thread's requests send; the returned function
-/// stops and gives their text.
+/// Where a caller hears of notices, and what reads them there.
 #[cfg(test)]
-pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
+fn fixture_sink(caller: Caller) -> (NoticeSink, TcpStream) {
     let (client, stream) = crate::tests::support::tcp_pair();
     let sink = NoticeSink {
         stream: stream.into(),
@@ -663,6 +670,14 @@ pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<St
         caller,
         open: Arc::new(Mutex::new(true)),
     };
+    (sink, client)
+}
+
+/// Takes the notices this thread's requests send; the returned function
+/// stops and gives their text.
+#[cfg(test)]
+pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
+    let (sink, client) = fixture_sink(caller);
     REQUEST_NOTICE_SINK.with(|slot| *slot.borrow_mut() = Some(sink));
     move || {
         REQUEST_NOTICE_SINK.with(|slot| slot.borrow_mut().take());
@@ -1977,6 +1992,7 @@ fn ask_daemon(
         let mut absent_since = None;
         let mut opened = false;
         let mut note = presence::WaitNote::new();
+        let mut window = questions::AtStart::new();
         while !ready(&context) && (diagnosis.is_null() || Instant::now() < deadline) {
             let asked = Instant::now();
             let until_look = next_look.saturating_duration_since(asked);
@@ -2040,6 +2056,7 @@ fn ask_daemon(
                     }
                     let limit = deadline.duration_since(started).as_secs_f64();
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
+                    window.tell_of(&diagnosis);
                 }
             }
             thread::sleep(delay.saturating_sub(asked.elapsed()));
