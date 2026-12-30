@@ -131,7 +131,7 @@ pub(crate) fn for_this_command(project: Option<&Path>, seconds: f64) -> Result<O
 }
 
 /// Runs a command whose `rbx` commands belong to the turn.
-fn run(name: &str, command: &[OsString]) -> Result<()> {
+pub(crate) fn run(name: &str, command: &[OsString]) -> Result<()> {
     let (program, arguments) = command.split_first().context("Name a command after --")?;
     let named = program.to_str().filter(|name| !name.contains(['/', '\\']));
     let path = match named {
@@ -150,7 +150,18 @@ fn run(name: &str, command: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a turn with a command says how long that needs.
+pub(crate) fn check(args: &TurnArgs) -> Result<()> {
+    ensure!(
+        args.command.is_empty() || args.minutes.is_some(),
+        "Say how many minutes the command needs: rbx turn {} MINUTES WHY -- COMMAND",
+        args.name.as_deref().unwrap_or("NAME")
+    );
+    Ok(())
+}
+
 pub(crate) fn command(args: TurnArgs, project: Option<&Path>) -> Result<()> {
+    check(&args)?;
     let name = args.name.unwrap_or_else(context::turn);
     if name.is_empty() {
         ensure!(!args.end, "Name the turn to end: rbx turn NAME -x");
@@ -170,10 +181,6 @@ pub(crate) fn command(args: TurnArgs, project: Option<&Path>) -> Result<()> {
         return print_json_output(&ended?, false);
     }
     let runs = !args.command.is_empty();
-    ensure!(
-        !runs || args.minutes.is_some(),
-        "Say how many minutes the command needs: rbx turn {name} MINUTES WHY -- COMMAND"
-    );
     let asks = json!({
         "name": name,
         "minutes": args.minutes,

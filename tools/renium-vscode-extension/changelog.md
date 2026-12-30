@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
+- **`rbx ck -- COMMAND` checks a command before you have Studio.** Of `rbx l`, `lc`, `wait`, `play` and `test` it checks the options and the Luau: names that are nil where it runs, a module name that several modules have, requires that lead nowhere, functions no script has, and with `--types` how it uses the modules. `rbx ck -- bash turn.sh` runs a whole script with every `rbx` in it only checked, and lists the ones with a mistake.
+
 ### Improved
 
+- `rbx ck --types` keeps what it found until a script or something it uses changes. A repeated check of a large game takes a fraction of a second, and one after a change reads only the scripts that can tell anything new. Checks of several agents share the results and take turns when little memory is free.
+- In a call with several commands, one whose Luau uses a module name that several modules have is refused before the first command runs.
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
@@ -14,6 +21,7 @@
 
 ### Fixed
 
+- Outside a project `rbx ck --types FOLDER` says which command checks the folder. The advice to pass `-r DIR`, which many commands took only in front of their name, now shows where it goes.
 - **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
 - On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.
 - On Linux a command that waited for an update no longer ends with "Could not start the Renium daemon".

@@ -108,6 +108,29 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 
 `rbx ck --types src` adds `typeErrors`, lint `warnings` and `oldApi`, as Studio's Script Analysis would; `--strict` reads every script as `--!strict`. While scripts are changed and not committed it lists only what the last commit does not have and counts the rest in `asBefore` (`--all` lists all). More than 40 errors are counted by message and script; name one script to see each of its own. The first run downloads the checker (6 MB). On Linux it needs Ubuntu 22.04, Debian 12, Fedora 34 or newer; `rbx ck` without `--types` runs on older ones too.
 
+### Check a changed copy
+
+```powershell
+rbx ck --types --with ../new                    # a folder with some of the project's scripts, laid out like it
+rbx ck --types --with Shop=../try/Shop.luau     # one script; the same words as in `rbx play --with`
+```
+
+They are checked as if they stood in the project, which stays as it is, so a copy needs no project file and nothing else beside it. The answer says what the change does: `types` counts the new type errors in the changed scripts and in those that use them, `typeErrors` lists them, `gone` lists those that went, and `asBefore` counts what the project has anyway (`--all` lists it). A function that others still call and the change took away is among the new errors, also in scripts that are not strict. From another folder: `rbx -r PROJECT ck --types --with FOLDER`.
+
+What the checker found is kept in `.renium` until a script or something it uses changes, for every agent of the project, and checks take turns when little memory is free. So ask again as often as you like.
+
+### Rehearse a command or a turn
+
+```powershell
+rbx ck -- l --server 'return Round.state()'     # any command, as you would send it
+rbx ck --types --with ../new -- l -f probe.luau # also how it uses the modules, here with your changed copy
+rbx ck -- bash turn.sh                          # a whole script
+```
+
+- For a command of `rbx` it checks the options and the Luau of `l`, `lc`, `wait`, `play` and `test`: names that are nil on the side where it runs, a module name that several modules have, requires that lead to no module (`brokenRequires`) and functions that no script has (`missingFunctions`). `--types` adds what a module does not have, and calls with too few or too many arguments.
+- Any other program runs, and each `rbx` in it is only checked: commands that read the project's files answer as always, all others answer `{"ok":true,"rehearsed":true}` and neither reach Studio nor change a file. `sleep` in bash takes no time. **What else the script does, it really does.** At the end `wrong` lists the commands with a mistake.
+- Where the script looks into an answer, give one: `--say 'Round.state={"ok":true,"results":["on"]}'` is what every command with the words `Round.state` answers.
+
 A script that holds text other than Luau goes to Studio with `rbx ps FILE --no-check`.
 
 ## Change instances: set properties, add, copy, move, rename, delete
