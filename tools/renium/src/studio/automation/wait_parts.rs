@@ -18,12 +18,14 @@ pub(super) struct ConditionParts {
     parts: Vec<Part>,
 }
 
-/// An operand, the left side of its comparison when it is one, and Luau that
+/// An operand, the left side of its comparison when it is one or several joined
+/// by `or`, and Luau that
 /// finds the GUI element it reads and the child or `@attribute` it looks up and
 /// does not find.
 struct Part {
     text: String,
-    side: Option<String>,
+    /// The left sides of its comparisons, more than one with `or`.
+    sides: Vec<String>,
     element: String,
     lookups: String,
 }
@@ -33,6 +35,8 @@ struct Part {
 #[derive(Default)]
 pub(super) struct Stopped {
     pub(super) said: Option<String>,
+    /// The values it compares.
+    pub(super) values: Option<String>,
     pub(super) element: Option<String>,
     pub(super) missing: Option<(String, String)>,
 }
@@ -118,11 +122,20 @@ fn operands<'a>(expression: &'a Expression, found: &mut Vec<&'a Expression>) {
     }
 }
 
-fn compared_side(operand: &Expression) -> Option<String> {
-    let Expression::BinaryOperator { lhs, binop, .. } = operand else {
-        return None;
+fn compared_sides(operand: &Expression) -> Vec<String> {
+    let Expression::BinaryOperator { lhs, binop, rhs } = unwrapped(operand) else {
+        return Vec::new();
     };
-    matches!(
+    if matches!(binop, BinOp::Or(_) | BinOp::And(_)) {
+        let mut sides = compared_sides(lhs);
+        for side in compared_sides(rhs) {
+            if !sides.contains(&side) {
+                sides.push(side);
+            }
+        }
+        return sides;
+    }
+    let compares = matches!(
         binop,
         BinOp::TwoEqual(_)
             | BinOp::TildeEqual(_)
@@ -130,11 +143,122 @@ fn compared_side(operand: &Expression) -> Option<String> {
             | BinOp::LessThanEqual(_)
             | BinOp::GreaterThan(_)
             | BinOp::GreaterThanEqual(_)
-    )
-    .then(|| lhs.to_string().trim().to_string())
+    );
+    let side = compares.then(|| lhs.to_string().trim().to_string());
+    side.into_iter().collect()
 }
 
+/// The values a condition compared while a wait went on, and since when.
+#[derive(Default)]
+pub(super) struct Went {
+    values: Vec<(f64, String)>,
+    /// How many of them were left out, all after the first ones.
+    more: usize,
+    told: bool,
+    is_rest: bool,
+}
+
+impl Went {
+    const FIRST: usize = 3;
+    const LAST: usize = 3;
+    /// What a shorter wait saw says nothing about how it went.
+    const WORTH: f64 = 2.0;
+    /// How long a wait goes on before it says that nothing changed so far.
+    const PATIENCE: f64 = 60.0;
+
+    /// Of a wait that goes on after `waited` seconds only the rest is seen, and
+    /// nothing is said of that.
+    pub(super) fn after(waited: f64) -> Self {
+        Self {
+            is_rest: waited > 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// Notes what a slice of the wait ended with, `screen` for a condition on
+    /// what is shown, and says it when nothing changes for long.
+    pub(super) fn look(
+        &mut self,
+        parts: Option<&ConditionParts>,
+        results: &[Value],
+        screen: Option<&str>,
+        waited: f64,
+        is_over: bool,
+    ) {
+        if self.is_rest || results.get(2) == Some(&Value::Bool(true)) {
+            return;
+        }
+        let results = results.get(3..).unwrap_or_default();
+        let stopped = parts.and_then(|parts| parts.stopped_at(results));
+        let values = stopped.and_then(|stopped| stopped.values);
+        self.note(waited, values.or(screen.map(str::to_string)));
+        if let Some(told) = self.unchanged(waited).filter(|_| !is_over) {
+            crate::daemon::emit_request_notice(&told);
+        }
+    }
+
+    fn note(&mut self, at: f64, value: Option<String>) {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return;
+        };
+        if self.values.last().is_some_and(|(_, last)| *last == value) {
+            return;
+        }
+        self.values.push((at, value));
+        if self.values.len() > Self::FIRST + Self::LAST {
+            self.values.remove(Self::FIRST);
+            self.more += 1;
+        }
+    }
+
+    /// Says once that a long wait saw the same all along.
+    fn unchanged(&mut self, waited: f64) -> Option<String> {
+        let [(_, value)] = self.values.as_slice() else {
+            return None;
+        };
+        let due = waited >= Self::PATIENCE
+            && !std::mem::replace(&mut self.told, waited >= Self::PATIENCE);
+        due.then(|| format!("{WAITS}{waited:.0} s and nothing changed yet: {value}"))
+    }
+
+    /// `GameState` was Idle, from 12 s on Waiting: how it went until the end.
+    pub(super) fn told(&self, waited: f64) -> Option<String> {
+        let (_, first) = self.values.first().filter(|_| waited >= Self::WORTH)?;
+        if self.values.len() == 1 {
+            return Some(format!("that did not change in all {waited:.0} s"));
+        }
+        let name = first.split_once(" is ").map(|(name, _)| name);
+        let name = name.filter(|name| {
+            let mut values = self.values.iter();
+            values.all(|(_, value)| value.split_once(" is ").is_some_and(|(of, _)| of == *name))
+        });
+        let shown = |value: &str| match name {
+            Some(name) => value[name.len() + " is ".len()..].to_string(),
+            None => value.to_string(),
+        };
+        let mut told = match name {
+            Some(name) => format!("{name} was {}", shown(first)),
+            None => format!("it was {first}"),
+        };
+        for (index, (at, value)) in self.values.iter().enumerate().skip(1) {
+            if index == Self::FIRST && self.more > 0 {
+                told += &format!(", {} more changes", self.more);
+            }
+            told += &format!(", from {at:.0} s on {}", shown(value));
+        }
+        Some(told)
+    }
+}
+
+/// Begins what a wait says while it goes on.
+pub(crate) const WAITS: &str = "[wait] ";
+
 impl ConditionParts {
+    pub(super) fn read(body: &str) -> Option<Self> {
+        let read = super::on_luau_parser_stack(|| Self::of(body));
+        read.ok().flatten()
+    }
+
     /// The parts of a wait's probe body, `return (EXPRESSION)` or a chunk that
     /// returns one.
     pub(super) fn of(body: &str) -> Option<Self> {
@@ -156,7 +280,7 @@ impl ConditionParts {
                 operand.visit(&mut reads);
                 Part {
                     text: operand.to_string().trim().to_string(),
-                    side: compared_side(operand),
+                    sides: compared_sides(operand),
                     element: reads.element(),
                     lookups: reads.missing(),
                 }
@@ -180,7 +304,7 @@ impl ConditionParts {
 
     /// Luau that evaluates the operands in order and returns `true`, the
     /// number of the first that does not hold (0 when all do), its value, the
-    /// value of its compared side, the element it reads and the parent and
+    /// values of its compared sides, the element it reads and the parent and
     /// name of the child it did not find.
     pub(super) fn probe(&self) -> String {
         let mut code = format!(
@@ -188,12 +312,13 @@ impl ConditionParts {
             self.prefix
         );
         for (index, part) in self.parts.iter().enumerate() {
-            let side = match &part.side {
-                Some(side) => format!("(select(2, __read(function() return ({side}\n) end)))"),
-                None => "nil".to_string(),
-            };
+            let sides = part
+                .sides
+                .iter()
+                .map(|side| format!("(select(2, __read(function() return ({side}\n) end)))"));
+            let sides = sides.collect::<Vec<_>>().join(", ");
             code.push_str(&format!(
-                "do\n\tlocal __holds, __text = __read(function() return ({}\n) end)\n\tif not __holds then return true, {}, __text, {side}, {}false, {}__text == 'nil' and ({}false) end\nend\n",
+                "do\n\tlocal __holds, __text = __read(function() return ({}\n) end)\n\tif not __holds then return true, {}, __text, {{ {sides} }}, {}false, {}__text == 'nil' and ({}false) end\nend\n",
                 part.text,
                 index + 1,
                 part.element,
@@ -217,18 +342,25 @@ impl ConditionParts {
             })
         };
         let number = results.get(1).and_then(Value::as_u64)? as usize;
-        let Part { text, side, .. } = self.parts.get(number.checked_sub(1)?)?;
+        let Part { text, sides, .. } = self.parts.get(number.checked_sub(1)?)?;
         let value = shown(results.get(2))?;
-        let said = match (side, shown(results.get(3))) {
-            (Some(side), Some(side_value)) if !value.starts_with("error: ") => {
-                Some(format!("`{text}` does not hold: `{side}` is {side_value}"))
-            }
-            (None, _) if self.parts.len() == 1 => None,
-            _ => Some(format!("`{text}` is {value}")),
+        let compared = sides.iter().enumerate().filter_map(|(index, side)| {
+            let value = shown(results.get(3)?.get(index))?;
+            Some(format!("`{side}` is {value}"))
+        });
+        let compared = compared.collect::<Vec<_>>().join(" and ");
+        let compared = Some(compared).filter(|_| !value.starts_with("error: "));
+        let compared = compared.filter(|compared| !compared.is_empty());
+        let said = match &compared {
+            Some(compared) => Some(format!("`{text}` does not hold: {compared}")),
+            None if sides.is_empty() && self.parts.len() == 1 => None,
+            None => Some(format!("`{text}` is {value}")),
         };
+        let values = compared.or_else(|| (self.parts.len() > 1).then(|| said.clone())?);
         let found = |index: usize| results.get(index).unwrap_or(&Value::Null);
         Some(Stopped {
             said,
+            values,
             element: found(4)["path"]
                 .as_str()
                 .and_then(|path| path.split_once(".PlayerGui."))
@@ -457,10 +589,8 @@ mod tests {
                 .map(|index| match results.get::<mlua::Value>(index).unwrap() {
                     mlua::Value::Table(table) => table.get::<String>("path").map_or_else(
                         |_| {
-                            serde_json::json!([
-                                table.get::<String>(1).unwrap(),
-                                table.get::<String>(2).unwrap()
-                            ])
+                            let items = table.sequence_values::<String>();
+                            serde_json::json!(items.map(Result::unwrap).collect::<Vec<_>>())
                         },
                         |path| serde_json::json!({ "path": path }),
                     ),
@@ -483,6 +613,11 @@ mod tests {
             )
         );
         assert_eq!(deep.element.as_deref(), Some("Main.News"));
+        let either = look("return gui.Main.News.Visible == true or workspace.Lobby.path == 'x'");
+        assert_eq!(
+            either.unwrap().values.as_deref(),
+            Some("`gui.Main.News.Visible` is false and `workspace.Lobby.path` is Workspace.Lobby")
+        );
         let ads = Some(("Workspace.Lobby".to_string(), "Rewarded Ads".to_string()));
         for condition in [
             "return workspace.Lobby:FindFirstChild(\"Rewarded Ads\") ~= nil",
@@ -502,6 +637,45 @@ mod tests {
                 Some(("Workspace.Lobby".to_string(), "@Open".to_string()))
             );
         }
+    }
+
+    #[test]
+    fn a_wait_tells_how_what_it_compares_went() {
+        let went = |values: &[&str]| {
+            let mut went = Went::default();
+            for (at, value) in values.iter().enumerate() {
+                went.note(at as f64, Some((*value).to_string()));
+            }
+            went
+        };
+        let mut idle = went(&["`State` is Idle"; 5]);
+        assert_eq!(idle.told(100.).unwrap(), "that did not change in all 100 s");
+        assert_eq!(idle.unchanged(59.), None);
+        assert_eq!(
+            idle.unchanged(60.).unwrap(),
+            "[wait] 60 s and nothing changed yet: `State` is Idle"
+        );
+        assert_eq!(idle.unchanged(61.), None);
+        assert_eq!(
+            went(&["`State` is Idle", "`State` is Idle", "`State` is Over"])
+                .told(9.)
+                .unwrap(),
+            "`State` was Idle, from 2 s on Over"
+        );
+        assert_eq!(
+            went(&["Shop.Dim is not visible: off", "Shop has no Dim"])
+                .told(9.)
+                .unwrap(),
+            "it was Shop.Dim is not visible: off, from 1 s on Shop has no Dim"
+        );
+        let clock = (0..9).map(|at| format!("`Left` is {}", 9 - at));
+        let clock = clock.collect::<Vec<_>>();
+        let clock = clock.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            went(&clock).told(9.).unwrap(),
+            "`Left` was 9, from 1 s on 8, from 2 s on 7, 3 more changes, from 6 s on 3, from 7 s on 2, from 8 s on 1"
+        );
+        assert_eq!(went(&[]).told(9.), None);
     }
 
     #[test]
