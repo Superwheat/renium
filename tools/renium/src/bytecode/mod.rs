@@ -3746,7 +3746,7 @@ pub(crate) fn property_derived_from(class_name: &str, property: &str) -> Option<
 }
 
 /// Properties Studio derives rather than saves become the saved property
-/// (`property_derived_from`).
+/// (`property_derived_from`). A null gives them the value of a new instance.
 pub(crate) fn fold_derived_property(
     document: &mut SettingsBytecode,
     index: usize,
@@ -3761,9 +3761,17 @@ pub(crate) fn fold_derived_property(
     let Some(saved) = property_derived_from(&instance.class_name, property) else {
         return Ok(());
     };
+    let held = instance.properties.get(saved);
+    let new = match property.to_ascii_lowercase().as_str() {
+        "axis" => json!([1, 0, 0]),
+        "secondaryaxis" => json!([0, 1, 0]),
+        _ => json!([0, 0, 0]),
+    };
     *value = match saved {
+        _ if value.is_null() && (saved == "TimeOfDay" || held.is_none()) => Value::Null,
         "TimeOfDay" => edit::time_of_day_from_hours(value)?,
-        _ => edit::cframe_with_part(instance.properties.get(saved), property, value)?,
+        _ if value.is_null() => edit::cframe_with_part(held, property, &new)?,
+        _ => edit::cframe_with_part(held, property, value)?,
     };
     instance
         .properties

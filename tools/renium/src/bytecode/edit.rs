@@ -1648,10 +1648,8 @@ fn add_store_instance(
     let service_directory = crate::project::storage::source_directory(&settings_file);
     let service_dir = service_directory.as_path();
     let name = name_without_file_ending(&class_name, name, service_dir)?;
-    let sources_before = SourcePathsBefore::capture(
-        &document,
-        &build_editor_source_paths_by_index(&document, &service, service_dir),
-    );
+    let files_before = build_editor_source_paths_by_index(&document, &service, service_dir);
+    let sources_before = SourcePathsBefore::capture(&document, &files_before);
     let mut parent_index = find_parent(&parent, &document, &settings_file)?;
     if let Some(parent_index) = parent_index {
         let links = super::store_link_enforcement(&settings_file, override_packages)?;
@@ -1687,9 +1685,13 @@ fn add_store_instance(
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
     let standing = match (&settings_id, parent_index) {
-        (None, Some(parent)) => {
-            taken_in_script(&settings_file, &document, parent, &name, &class_name)?
-        }
+        (None, Some(parent)) => standing_script(
+            &settings_file,
+            (&document, &files_before),
+            parent,
+            (&name, &class_name),
+            given_source.as_deref(),
+        )?,
         _ => None,
     };
     let added = if let Some(index) = standing {
@@ -1827,6 +1829,37 @@ pub(crate) fn taken_in_script(
         !(stored.iter()).any(|stored| stored.settings_id == instance.settings_id)
     });
     Ok(taken_in.map(|(index, _)| index))
+}
+
+/// The script that an add of one stands for: `taken_in_script`, or else the
+/// only one of that name and class there, which an earlier command or Live Sync
+/// took in from its file. A name that is the class, or another text than
+/// `source`, asks for one more.
+pub(crate) fn standing_script(
+    settings_file: &Path,
+    (document, files): (&SettingsBytecode, &[Option<PathBuf>]),
+    parent_index: usize,
+    (name, class_name): (&str, &str),
+    source: Option<&str>,
+) -> Result<Option<usize>> {
+    let taken_in = taken_in_script(settings_file, document, parent_index, name, class_name)?;
+    if taken_in.is_some() || !is_lua_source_class(class_name) || name == class_name {
+        return Ok(taken_in);
+    }
+    let alike = |(_, instance): &(usize, &SettingsBytecodeInstance)| {
+        instance.parent_index == Some(parent_index)
+            && instance.name == name
+            && instance.class_name == class_name
+    };
+    let mut alike = (document.instances.iter().enumerate()).filter(alike);
+    let (Some((index, _)), None) = (alike.next(), alike.next()) else {
+        return Ok(None);
+    };
+    let file = files.get(index).and_then(Option::as_deref);
+    let has_text = file.is_some_and(|file| {
+        new_script_source(file, source.map(str::as_bytes)).is_ok_and(|bytes| bytes.is_none())
+    });
+    Ok(has_text.then_some(index))
 }
 
 /// The bytes a new script's file receives, or None when a file already at

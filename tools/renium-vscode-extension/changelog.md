@@ -18,6 +18,8 @@
 - `rbx dev set` and `rbx dev off` right after opening a place keep their choice. The device that the place had before came back a few seconds later.
 - `rbx sc --fov` also shows that field of view with `--size`. When the size was wider than the Studio window, the top and bottom were cut off and less was visible.
 - `rbx so FILE` says within seconds that the Studio with that place works with another Renium background process, and which one. It waited two minutes before it gave up.
+- After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
+- `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 
 ## 0.8.0 - 2026-12-30
 
