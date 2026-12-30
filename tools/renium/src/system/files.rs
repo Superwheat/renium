@@ -31,9 +31,31 @@ pub(crate) fn resolved_current_executable() -> io::Result<PathBuf> {
     if let Some(known) = EXECUTABLE.get() {
         return Ok(known.clone());
     }
-    let executable = std::env::current_exe()?;
+    let executable = still_there(std::env::current_exe()?);
     let executable = fs::canonicalize(&executable).unwrap_or(executable);
     Ok(EXECUTABLE.get_or_init(|| executable).clone())
+}
+
+/// Linux names the file of a program so once another one lies in its place.
+fn still_there(program: PathBuf) -> PathBuf {
+    let named = program.to_str();
+    let place = named.and_then(|name| name.strip_suffix(" (deleted)"));
+    match place.map(PathBuf::from) {
+        Some(place) if !program.exists() && place.is_file() => place,
+        _ => program,
+    }
+}
+
+#[test]
+fn a_replaced_program_is_found_in_its_place() {
+    let folder = crate::tests::support::temp_dir("replaced-program");
+    let (place, named) = (folder.join("renium"), folder.join("renium (deleted)"));
+    assert_eq!(still_there(named.clone()), named);
+    fs::write(&place, "new").unwrap();
+    assert_eq!(still_there(named.clone()), place);
+    fs::write(&named, "its own name").unwrap();
+    assert_eq!(still_there(named.clone()), named);
+    fs::remove_dir_all(folder).unwrap();
 }
 
 pub(crate) struct OnDrop<F: FnOnce()>(Option<F>);
