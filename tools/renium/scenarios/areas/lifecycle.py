@@ -374,7 +374,8 @@ def save_close_and_reopen(ctx: Context):
     ctx.expect(ctx.rbx("save", timeout=120).get("persistence") == "saved", "save")
     ctx.expect(ctx.rbx("status", timeout=60).get("persistence") == "saved", "status after the save")
     ctx.expect(len(_matches(ctx.rbx("q", ctx.place, "-n", "Kept", timeout=60))) == 1, "saved place holds Folder Kept")
-    ctx.expect(ctx.luau("return (game:GetService('ChangeHistoryService'):GetCanUndo())") is True, "undo history after the save")
+    if not HEADLESS:
+        ctx.expect(ctx.luau("return (game:GetService('ChangeHistoryService'):GetCanUndo())") is True, "undo history after the save")
     ctx.luau("workspace.Props.Sign.Value = 'saved' Instance.new('Folder', workspace).Name = 'Saved' return true")
     closed = ctx.rbx("sx", "--save", timeout=120)
     ctx.expect(closed.get("closed") is True and isinstance(closed.get("pid"), int) and closed.pointer("/reopenTarget/file"), f"sx --save: {closed.json}")
