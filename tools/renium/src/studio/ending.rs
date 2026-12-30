@@ -7,6 +7,8 @@ pub(crate) struct Process {
     handle: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(not(windows))]
     pid: u32,
+    #[cfg(target_os = "macos")]
+    since: std::time::SystemTime,
 }
 
 // SAFETY: a process handle may be used from any thread.
@@ -56,7 +58,11 @@ impl Drop for Process {
 #[cfg(not(windows))]
 impl Process {
     pub(crate) fn of(pid: u32) -> Self {
-        Self { pid }
+        Self {
+            pid,
+            #[cfg(target_os = "macos")]
+            since: std::time::SystemTime::now(),
+        }
     }
 
     pub(crate) fn why(&self) -> Option<String> {
@@ -66,6 +72,7 @@ impl Process {
         crash_report(
             &crate::system::files::home_directory()?.join("Library/Logs/DiagnosticReports"),
             self.pid,
+            self.since,
         )
     }
 }
@@ -89,21 +96,30 @@ fn told(code: u32) -> String {
     }
 }
 
-/// What macOS wrote down of the crash of the process `pid`: a line about the
-/// report, then the report itself.
-#[cfg(target_os = "macos")]
-fn crash_report(folder: &std::path::Path, pid: u32) -> Option<String> {
+/// What macOS wrote down after `since` of the crash of the process `pid`, whose
+/// number an earlier Studio can have had: a line about the report, then the
+/// report itself.
+#[cfg(any(target_os = "macos", test))]
+fn crash_report(
+    folder: &std::path::Path,
+    pid: u32,
+    since: std::time::SystemTime,
+) -> Option<String> {
     let reports = std::fs::read_dir(folder).ok()?.flatten();
-    let reports = reports.map(|entry| entry.path()).filter(|path| {
-        let name = path.file_name().and_then(|name| name.to_str());
-        name.is_some_and(|name| name.starts_with("RobloxStudio") && name.ends_with(".ips"))
+    let mut reports = reports.filter(|entry| {
+        let name = entry.file_name();
+        let program = name.to_str().and_then(|name| name.split('-').next());
+        let written = entry.metadata().and_then(|told| told.modified());
+        program.is_some_and(crate::studio::is_studio_program)
+            && written.is_ok_and(|written| written >= since)
     });
-    reports.into_iter().find_map(|path| {
-        let text = std::fs::read_to_string(&path).ok()?;
+    reports.find_map(|entry| {
+        let text = std::fs::read_to_string(entry.path()).ok()?;
         let report: serde_json::Value = serde_json::from_str(text.split_once('\n')?.1).ok()?;
         (report["pid"] == pid).then(|| {
             let kind = report["exception"]["type"].as_str();
             let kind = kind.map_or(String::new(), |kind| format!(" ({kind})"));
+            let path = entry.path();
             format!("It crashed{kind}; macOS's report is {}.", path.display())
         })
     })
@@ -132,4 +148,27 @@ fn an_exit_code_tells_a_crash_from_an_end_by_another_program() {
         "Its exit code was 0xC0000005: it crashed."
     );
     assert_eq!(told(7), "Its exit code was 7.");
+}
+
+#[test]
+fn a_crash_report_of_an_earlier_studio_with_the_same_number_is_not_told() {
+    use std::time::{Duration, SystemTime};
+    let folder = crate::tests::support::temp_dir("crash-reports");
+    let report =
+        "{\"bug_type\":\"309\"}\n{\"pid\":94011,\"exception\":{\"type\":\"EXC_BREAKPOINT\"}}";
+    let path = folder.join("ReniumEngine-2026-12-30-095346.ips");
+    std::fs::write(&path, report).unwrap();
+    std::fs::write(folder.join("sockets-2026-12-30-065706.ips"), report).unwrap();
+    let before = SystemTime::now() - Duration::from_secs(60);
+    assert_eq!(
+        crash_report(&folder, 94011, before).unwrap(),
+        format!(
+            "It crashed (EXC_BREAKPOINT); macOS's report is {}.",
+            path.display()
+        )
+    );
+    assert_eq!(crash_report(&folder, 94012, before), None);
+    let after = SystemTime::now() + Duration::from_secs(60);
+    assert_eq!(crash_report(&folder, 94011, after), None);
+    let _ = std::fs::remove_dir_all(folder);
 }
