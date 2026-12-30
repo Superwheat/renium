@@ -20,13 +20,13 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, GetCurrentThreadId, OpenEventW, OpenProcess,
-    WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, GetCurrentThreadId, OpenEventW, OpenProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetPropW, GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindowVisible,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNA, SendMessageTimeoutW, SetPropW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WM_NULL,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetPropW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WM_NULL,
 };
 
 pub(crate) mod apart;
@@ -144,6 +144,16 @@ where
     block
 }
 
+/// For a command that is going to start a process of Renium.
+pub(crate) fn turn_to_explorer() {
+    apart::turn_to_explorer();
+}
+
+/// Has the next program start at once, also where Explorer has to start it.
+pub(crate) fn expect_start() -> crate::system::files::OnDrop<impl FnOnce()> {
+    apart::expect()
+}
+
 /// Starts a hidden program in `folder`, or else where this one runs.
 pub(crate) fn spawn_detached_on_visible_desktop(
     executable: &Path,
@@ -151,16 +161,9 @@ pub(crate) fn spawn_detached_on_visible_desktop(
     folder: Option<&Path>,
     removed_env: &[&str],
 ) -> std::io::Result<u32> {
-    Start::new(
-        executable,
-        arguments,
-        SW_HIDE,
-        CREATE_NO_WINDOW,
-        removed_env,
-    )?
-    .within(folder)
-    .run()
-    .map(|started| started.pid)
+    let start = Start::new(executable, arguments, removed_env)?;
+    let started = start.hidden().within(folder).run()?;
+    Ok(started.pid)
 }
 
 const LAUNCH_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-launch.dll"));
@@ -337,7 +340,7 @@ fn append_argument(output: &mut Vec<u16>, argument: &OsStr) -> Result<()> {
 
 pub(crate) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     let guard = LaunchModule::load(Some(executable));
-    let started = Start::new(executable, arguments, SW_SHOWNA, 0, &[])
+    let started = Start::new(executable, arguments, &[])
         .and_then(|start| start.run())
         .with_context(|| {
             format!(
@@ -758,6 +761,7 @@ fn first_thread_of(pid: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use super::apart::Asked;
     use super::*;
 
     fn native_test_passes(name: &str) {
@@ -781,9 +785,10 @@ mod tests {
         );
         const PLACE: &str = "RENIUM_TEST_DETACHED";
         let program = std::env::current_exe().unwrap();
-        let role = std::env::args().next_back().unwrap();
+        let role = apart::arguments().pop().unwrap();
+        assert_ne!(apart::asked(), Asked::ToStart);
         let place = std::env::var_os(PLACE).map(PathBuf::from);
-        match (role.as_str(), place) {
+        match (role.to_str().unwrap(), place) {
             ("starter", _) => {
                 let arguments = ["--exact", NAME, "detached"].map(OsStr::new);
                 spawn_detached_on_visible_desktop(&program, &arguments, None, &[]).unwrap();
@@ -827,6 +832,9 @@ mod tests {
             "a_detached_process_outlives_the_job_and_the_tree_of_its_starter"
         );
         const PLACE: &str = "RENIUM_TEST_OUTLIVES";
+        const ITSELF: &str = "RENIUM_TEST_ITSELF";
+        let role = apart::arguments().pop().unwrap();
+        assert_ne!(apart::asked(), Asked::ToStart);
         let wait_for = |path: PathBuf| {
             let since = Instant::now();
             while !path.exists() {
@@ -834,26 +842,46 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        if let Some(place) = std::env::var_os(PLACE).map(PathBuf::from) {
+        let write = |path: PathBuf, text: String| {
+            std::fs::write(path.with_extension("part"), text).unwrap();
+            std::fs::rename(path.with_extension("part"), path).unwrap();
+        };
+        let place = std::env::var_os(PLACE).map(PathBuf::from);
+        if role == "detached" {
+            // It knows the place by the environment of its starter alone.
+            write(place.unwrap().join("own"), std::process::id().to_string());
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        if let Some(place) = place {
             crate::app::output::log_everything();
             wait_for(place.join("go"));
             let system = std::env::var_os("SystemRoot").unwrap();
             let ping = Path::new(&system).join("System32/ping.exe");
-            let arguments = ["-n", "60", "127.0.0.1"].map(OsStr::new);
-            let pid = spawn_detached_on_visible_desktop(&ping, &arguments, None, &[]).unwrap();
-            std::fs::write(place.join("pid.part"), pid.to_string()).unwrap();
-            std::fs::rename(place.join("pid.part"), place.join("pid")).unwrap();
+            let (program, arguments) = match std::env::var_os(ITSELF) {
+                Some(_) => (
+                    std::env::current_exe().unwrap(),
+                    ["--exact", NAME, "detached"],
+                ),
+                None => (ping, ["-n", "60", "127.0.0.1"]),
+            };
+            let arguments = arguments.map(OsStr::new);
+            let pid = spawn_detached_on_visible_desktop(&program, &arguments, None, &[]).unwrap();
+            write(place.join("pid"), pid.to_string());
             std::thread::sleep(Duration::from_secs(60));
             return;
         }
         let has_explorer = super::apart::tests::has_explorer();
-        for by_job in [true, false] {
+        for (by_job, itself) in [(true, false), (true, true), (false, false), (false, true)] {
             let place = crate::tests::support::temp_dir("outlives");
             let mut starter =
                 crate::system::tools::hidden_command(std::env::current_exe().unwrap());
             let starter = starter.args(["--exact", NAME]).env(PLACE, &place);
             if !by_job {
                 starter.env("RENIUM_VIA_MCP", "1");
+            }
+            if itself {
+                starter.env(ITSELF, "1");
             }
             let said = std::fs::File::create(place.join("said")).unwrap();
             let starter = starter.stdout(std::process::Stdio::null()).stderr(said);
@@ -867,6 +895,10 @@ mod tests {
             std::fs::write(place.join("go"), "").unwrap();
             wait_for(place.join("pid"));
             let pid = std::fs::read_to_string(place.join("pid")).unwrap();
+            if itself {
+                wait_for(place.join("own"));
+                assert_eq!(std::fs::read_to_string(place.join("own")).unwrap(), pid);
+            }
             let pid = pid.parse::<u32>().unwrap();
             if by_job {
                 // SAFETY: the job is open.
@@ -884,7 +916,10 @@ mod tests {
             let _ = crate::studio::input::terminate_studio_process(pid);
             let said = std::fs::read_to_string(place.join("said")).unwrap();
             let _ = std::fs::remove_dir_all(place);
-            assert!(runs || by_job && !has_explorer, "by_job: {by_job}, {said}");
+            assert!(
+                runs || by_job && !has_explorer,
+                "by_job: {by_job}, itself: {itself}, {said}"
+            );
         }
     }
 

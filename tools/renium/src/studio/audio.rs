@@ -280,7 +280,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
                 "Studio audio did not acknowledge the command; run `rbx audio status` before retrying"
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

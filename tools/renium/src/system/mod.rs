@@ -25,6 +25,15 @@ pub(crate) mod watch;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+/// The arguments this program was given, without what Renium adds for itself.
+pub(crate) fn arguments() -> Vec<std::ffi::OsString> {
+    #[cfg(windows)]
+    let arguments = crate::project::workflows::windows_launch::apart::arguments();
+    #[cfg(not(windows))]
+    let arguments = std::env::args_os().collect();
+    arguments
+}
+
 /// Has this thread give way to all others, for work that no command waits for.
 pub(crate) fn give_way() {
     // SAFETY: each call concerns the calling thread alone.

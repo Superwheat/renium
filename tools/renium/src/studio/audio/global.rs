@@ -167,6 +167,10 @@ fn no_stream_is_idle_but_other_failures_remain_visible() {
 pub(crate) fn command(action: Action) -> Result<Value> {
     let dir = directory()?;
     fs::create_dir_all(&dir)?;
+    #[cfg(windows)]
+    if !worker_running(&dir) {
+        crate::project::workflows::windows_launch::turn_to_explorer();
+    }
     let lock = open_lock(&dir.join("command.lock"))?;
     lock.try_lock()
         .context("Another global audio command is in progress; retry when it finishes")?;
@@ -195,7 +199,7 @@ pub(crate) fn command(action: Action) -> Result<Value> {
                 "Global Studio audio did not acknowledge the setting; check `rbx audio status --global`"
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

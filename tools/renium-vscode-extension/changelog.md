@@ -8,6 +8,7 @@
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
+- On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.
 - When Studio ends in the middle of your work, the command, `rbx status` and the log now name its exit code and what it means: another program ended it, it crashed, or there was no memory left. On macOS they name the crash report.
 
 ### Fixed

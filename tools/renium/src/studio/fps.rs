@@ -344,7 +344,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
                 "Studio FPS did not acknowledge the command; run `rbx fps status` before retrying"
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

@@ -189,7 +189,8 @@ fn start_successor() -> Result<u32> {
     update::refuse_during_install()?;
     let executable = crate::system::files::resolved_current_executable()
         .context("Cannot locate the Renium executable")?;
-    let arguments = successor_arguments(std::env::args_os().skip(1), std::process::id());
+    let arguments = crate::system::arguments().into_iter().skip(1);
+    let arguments = successor_arguments(arguments, std::process::id());
     let arguments = arguments.iter().map(OsString::as_os_str);
     Ok(spawn_shared_daemon(
         &executable,
