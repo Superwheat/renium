@@ -7,6 +7,7 @@
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
+- The guide for agents says to publish a game from its own place: open it, push, publish. `rbx publish --as` is for a file that is on Roblox nowhere yet, or for a place you named.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
 
 ### Fixed
