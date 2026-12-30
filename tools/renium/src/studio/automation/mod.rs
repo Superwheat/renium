@@ -9084,7 +9084,8 @@ pub(crate) fn stop_play_session(
     let mut state = PlayState::read(bridge, edit_runtime_id, None)?;
     let session_device = state.status["sessionDevice"].clone();
     let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
-    let session = engine.ok().and_then(crate::studio::headless::of);
+    let engine = engine.ok();
+    let session = engine.and_then(crate::studio::headless::of);
     let own_processes = state.status["mode"] == "multi";
     let mut ask_runtimes = state.is_running();
     let mut ask_edit = ask_runtimes
@@ -9114,6 +9115,8 @@ pub(crate) fn stop_play_session(
                     .chain(&state.closing)
                     .filter_map(|client| u32::try_from(client["pid"].as_u64()?).ok()),
             );
+            let tests = connected.iter().filter(|pid| Some(**pid) != engine);
+            tests.copied().for_each(shortage::closes);
             if ask_runtimes {
                 ask_runtimes = !request_play_runtimes_to_stop(
                     bridge,
