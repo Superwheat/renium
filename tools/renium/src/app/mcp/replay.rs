@@ -157,7 +157,13 @@ fn changes_edit(line: &Line) -> bool {
 /// and one with changes of Studio itself is named after the one below it.
 const LAST_CHANGE: &str = "local _, name = game:GetService('ChangeHistoryService'):GetCanUndo() return `[{string.gsub(tostring(name), ' %(read%)$', '')}]`";
 
-/// Has a Studio that keeps no steps to undo keep them until `undo`.
+/// Runs before the first change of a check in Edit. While there is something to
+/// redo a chunk gets a step only for a change that the plugin sees, so this drops
+/// it, as the change itself does.
+const NEW_STEPS: &str = "game:GetService('ChangeHistoryService'):SetWaypoint('rbx (read)')";
+
+/// Runs instead in a Studio that keeps no steps to undo: it keeps them until
+/// `undo`.
 const KEEP_STEPS: &str = "local history = game:GetService('ChangeHistoryService') history:SetEnabled(false) history:SetEnabled(true)";
 
 /// Whether the Studio of a place keeps no steps to undo, which only one without
@@ -183,8 +189,11 @@ fn undo(steps: usize, forget: bool) -> String {
     )
 }
 
-fn in_edit(code: &str, place: &str) -> Vec<String> {
-    with_step_place(&["l", "--edit", code].map(str::to_owned), Some(place))
+/// Runs a chunk of a check's own in Edit and gives what it returned.
+fn in_edit(exec: &mut Exec, code: &str, place: &str, ends: bool) -> String {
+    let args = with_step_place(&["l", "--edit", code].map(str::to_owned), Some(place));
+    let told = exec(&args, None, ends).text;
+    checks::facts(&args, &told)
 }
 
 fn without_push(args: &mut Vec<String>) {
@@ -622,13 +631,12 @@ fn play_round(
             });
             continue;
         }
-        let last_change = |exec: &mut Exec| exec(&in_edit(LAST_CHANGE, &place), None, false).text;
+        let last_change = |exec: &mut Exec| in_edit(exec, LAST_CHANGE, &place, false);
         let changes = changes_edit(step);
         if changes && !changed.contains_key(&place) {
             let forget = keeps_no_steps(exec, &place);
-            if forget {
-                exec(&in_edit(KEEP_STEPS, &place), None, false);
-            }
+            let begin = if forget { KEEP_STEPS } else { NEW_STEPS };
+            in_edit(exec, begin, &place, false);
             changed.insert(place.clone(), (0, forget));
         }
         let before = changes.then(|| last_change(exec));
@@ -676,8 +684,8 @@ fn play_round(
     }
     changed.retain(|_, (steps, forget)| *steps > 0 || *forget);
     for (place, (steps, forget)) in changed {
-        let undone = exec(&in_edit(&undo(steps, forget), &place), None, true);
-        round.stay += undone.text.trim().parse().unwrap_or(steps);
+        let left = in_edit(exec, &undo(steps, forget), &place, true);
+        round.stay += left.parse().unwrap_or(steps);
     }
     Ok(round)
 }
@@ -1594,7 +1602,7 @@ mod tests {
                 }
                 "l" if command.contains("history:Undo()") => {
                     self.changes = 0;
-                    "0".into()
+                    "0\nhint: this chunk has now been sent 3 times".into()
                 }
                 "l" if command.contains("GetCanUndo") => format!("[{}]", self.changes),
                 "l" => {
@@ -1776,7 +1784,8 @@ mod tests {
         assert_eq!((game.starts(), settled.round.stay), (1, 0));
         assert_eq!(game.changes, 0);
         assert!(game.log.last().unwrap().contains("history:Undo()"));
-        for code in [LAST_CHANGE, KEEP_STEPS, &undo(2, false), &undo(2, true)] {
+        let codes = [LAST_CHANGE, NEW_STEPS, KEEP_STEPS];
+        for code in codes.into_iter().chain([&*undo(2, false), &undo(2, true)]) {
             crate::studio::automation::validate_luau_syntax(code).unwrap();
         }
     }

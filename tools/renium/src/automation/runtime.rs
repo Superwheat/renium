@@ -4103,7 +4103,7 @@ fn tell_persistence(
     // to undo.
     let unseen = operation == op::LUAU
         && result["changed"] == false
-        && (parameters["code"].as_str()).is_some_and(crate::app::mcp::replay::builds)
+        && (parameters["code"].as_str()).is_none_or(crate::app::mcp::replay::builds)
         && persistence(bridge, runtime_id, Some(0)) == Some(UNSAVED);
     if unseen || studio_edit_persists(operation, writes_studio_directly, result) {
         report_persistence(result, bridge, runtime_id, parameters);

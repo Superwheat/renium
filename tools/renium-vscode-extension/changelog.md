@@ -28,6 +28,8 @@
 - On Linux, Studio no longer crashes, in rare cases, right after a place opens.
 - The files that Renium keeps on the sound of each Studio are cleared a day after it closed. They stayed for good.
 - `rbx play -s --mode run` no longer counts a client: there is none in such a test.
+- `rbx do` undoes a change in the Edit window after every run, also when it only sets attributes, tags or terrain. From the second run on such a change stayed in the place.
+- `rbx do` no longer takes "place not saved" for something that changed, and no longer says of a change it had undone that it was not.
 - After two new script files, `rbx ba` for the first and then for the second no longer puts the second script in the place twice.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
