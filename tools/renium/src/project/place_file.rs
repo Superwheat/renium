@@ -39,6 +39,7 @@ use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance,
 };
+use crate::snapshot::export::is_store_path;
 use crate::system::LockRecover;
 use crate::system::files::{
     create_unique_directory, ensure_existing_ancestor_inside, service_settings_path,
@@ -1314,20 +1315,47 @@ fn split_range(args: &mut ComparePlaceArgs, project: Option<&Path>) -> Result<()
     Ok(())
 }
 
+/// Makes `folder` a project of this store alone.
+fn store_alone(store: &Path, folder: &Path) -> Result<()> {
+    let service = SettingsBytecode::read_structure_file(store)?;
+    let service = service.instances.first();
+    let service = service.with_context(|| format!("{} holds nothing", store.display()))?;
+    ensure!(
+        is_service_class(&service.class_name),
+        "{} holds {} alone. `rbx cmp` compares stores of whole services",
+        store.display(),
+        service.name
+    );
+    let instances = folder.join("instances");
+    fs::create_dir_all(&instances)?;
+    fs::write(
+        folder.join(config::PROJECT_FILE_NAME),
+        "{\"schemaVersion\": 1}\n",
+    )?;
+    fs::copy(store, instances.join(format!("{}.renium", service.name)))?;
+    Ok(())
+}
+
 /// The alias of a place where a place is expected stands for its folder,
-/// `studio` for the open place, and a Git revision for the project as it was
-/// then, the one in the folder beside it if there is one: `copies` gets a copy
-/// of it in `within`, made without touching the place or the project, and its
-/// name. Answers the services that copy holds where it is a folder of the ones
-/// the open place holds otherwise than the project, and those asked for.
+/// `studio` for the open place, a store for a project that has no other, and a
+/// Git revision for the project as it was then, the one in the folder beside
+/// it if there is one: `copies` gets a copy of it in `within`, made without
+/// touching the place or the project, and its name. Answers the services that
+/// copy holds where it is a folder of the ones the open place holds otherwise
+/// than the project, and those asked for.
 fn copy_sides(
     args: &mut ComparePlaceArgs,
     project: Option<&Path>,
     within: &Path,
     copies: &mut Vec<(PathBuf, String)>,
 ) -> Result<Option<BTreeSet<String>>> {
+    let is_store = |side: &Path| side.is_file() && is_store_path(side);
+    ensure!(
+        is_store(&args.input) == args.against.as_deref().is_some_and(is_store),
+        "A store has no text of its scripts, so it is compared with another store: `rbx cmp Before.renium instances/Workspace.renium`"
+    );
     let is_place = |side: &Path| {
-        side.exists()
+        side.exists() && !is_store(side)
             || is_model(side)
             || side
                 .extension()
@@ -1368,6 +1396,10 @@ fn copy_sides(
             *side = if held.is_some() { copy } else { place };
             let open = open.map_or_else(|| STUDIO.to_string(), |open| format!("{STUDIO} ({open})"));
             copies.push((side.clone(), open));
+        } else if is_store(side) {
+            store_alone(side, &copy)?;
+            copies.push((copy.clone(), name));
+            *side = copy;
         } else {
             copies.push((copy.clone(), name.clone()));
             super::version_control::checkout_revision(project, &name, &copy)?;

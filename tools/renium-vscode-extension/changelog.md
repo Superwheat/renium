@@ -36,6 +36,7 @@
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
 - `rbx cmp studio` names the place it compared, so you see when it was not the one you meant.
+- `rbx cmp Before.renium After.renium` compares two stored files of a service, such as one from an older commit, without a project around them. `rbx cmp studio --scripts-only` compares the scripts alone.
 - The guide for agents says to publish a game from its own place: open it, push, publish. `rbx publish --as` is for a file that is on Roblox nowhere yet, or for a place you named.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
 - On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.

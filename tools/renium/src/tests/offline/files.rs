@@ -1444,6 +1444,25 @@ fn a_reference_to_another_namesake(fx: &Fixture, project: &str) {
     assert_eq!(differences(&[]), [moved]);
 }
 
+fn stores_are_compared_with_each_other(fx: &Fixture, store: &str, place: &str) {
+    let before = fx.path("before.renium");
+    std::fs::copy(store, &before).unwrap();
+    fx.text(&["bs", "-f", store, "Snd", "-p", "Volume=0.3"])
+        .ok();
+    let compared = fx.text(&["cmp", &before, store, "--full"]).ok();
+    assert_eq!(
+        [&compared["changed"], &compared["added"]],
+        [1, 0],
+        "{compared}"
+    );
+    assert_eq!(compared["input"], "<root>/before.renium");
+    std::fs::rename(&before, store).unwrap();
+    for sides in [&[store][..], &[store, place]] {
+        let refused = fx.text(&[&["cmp"], sides].concat()).err();
+        assert!(refused.contains("compared with another store"), "{refused}");
+    }
+}
+
 #[test]
 fn export_place_writes_asset_ids_in_the_form_studio_reads() {
     let fx = Fixture::new("export-place-assets");
@@ -1489,6 +1508,7 @@ fn export_place_writes_asset_ids_in_the_form_studio_reads() {
         .text(&["cmp", &place, "--full", "--all", "--project", &project])
         .ok();
     assert_eq!(compared["differences"], json!([]));
+    stores_are_compared_with_each_other(&fx, &store, &place);
     let folder = fx.text(&["cmp", &place, &root, "--full", "--all"]).ok();
     assert_eq!(folder, compared);
     let unowned = fx.text(&["cmp", &fx.path("src")]).err();

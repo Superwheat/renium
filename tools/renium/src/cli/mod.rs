@@ -608,7 +608,7 @@ pub(super) struct ComparePlaceArgs {
     )]
     pub(super) copy: bool,
     #[arg(
-        help = "The before state: a place or model file, a project folder, the alias of one of the project's places, a Git revision of this project such as HEAD or two as main..feature, or `studio` for the open place as it is now",
+        help = "The before state: a place or model file, a project folder, a service's `.renium` file beside another, the alias of one of the project's places, a Git revision of this project such as HEAD or two as main..feature, or `studio` for the open place as it is now",
         value_name = "PLACE.rbxl|FOLDER|ALIAS|REVISION|studio"
     )]
     pub(super) input: PathBuf,
