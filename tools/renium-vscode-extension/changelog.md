@@ -29,6 +29,7 @@
 - A folder no longer goes in Studio and in the files after an `rbx pl` beside a conflict, when Studio had moved a script into it that you had deleted.
 - `rbx pl` no longer brings back a script you deleted when Studio had moved or renamed it. It names the deletion under `keptFiles`, and asks when Studio had also edited the script.
 - When you had moved a folder with a script to another service, and Studio had put that script into something you then deleted, deciding for the files keeps the script where the files have it. It was removed on both sides.
+- When `rbx ps` left a change of Studio alone, Live Sync or `rbx pl -s` then took it into the files, and Git or an undo took it out again, the next push removes it in Studio. It left it there, and the next sync brought it back into the files.
 
 ## 0.8.0 - 2026-12-30
 

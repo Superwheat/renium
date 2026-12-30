@@ -177,7 +177,8 @@ fn named_push(
         return Ok(NamedPush::Part);
     };
     let followed = take_followed_baseline(context, bridge, &plain_input);
-    let Some(mut cached) = followed.and_then(FollowedBaseline::with_files) else {
+    let held = followed.and_then(FollowedBaseline::with_files);
+    let Some(mut cached) = held.and_then(|held| held.beside_syncs(context, bridge)) else {
         return Ok(NamedPush::Part);
     };
     let mut check = || -> Result<NamedPush> {

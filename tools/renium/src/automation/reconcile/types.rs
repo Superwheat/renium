@@ -624,6 +624,28 @@ impl VerifiedFullPush {
         Some(self)
     }
 
+    /// With what a push left alone as nothing but Studio's where a sync has
+    /// taken it into the files since: files without it removed it.
+    pub(super) fn beside_syncs(
+        self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+    ) -> Option<Self> {
+        if self.left.changed.is_empty() {
+            return Some(self);
+        }
+        let last = synced_files(context, bridge).ok()?;
+        if (self.left.changed.iter()).all(|path| self.left.stood(&last, path)) {
+            return Some(self);
+        }
+        Some(Self {
+            left: LeftAlone::default(),
+            pulled: None,
+            sourcemap: None,
+            ..self.settled()?
+        })
+    }
+
     /// Whether the files say nothing that a push would send: `held` tells
     /// whether they are a project, which is the one Studio holds, with what
     /// the push before left alone unless this one `replaces` it.
@@ -1330,6 +1352,7 @@ pub(crate) fn take_baseline(
     take_followed_baseline(context, bridge, input)
         .filter(|followed| followed.held.input[LINKED_PACKAGES] == input[LINKED_PACKAGES])?
         .with_files()?
+        .beside_syncs(context, bridge)?
         .settled()
 }
 
@@ -1340,7 +1363,8 @@ pub(super) fn take_baseline_as_held(
     bridge: &BridgeServer,
     input: &Value,
 ) -> Option<VerifiedFullPush> {
-    let mut held = take_followed_baseline(context, bridge, input)?.with_files()?;
+    let held = take_followed_baseline(context, bridge, input)?.with_files()?;
+    let mut held = held.beside_syncs(context, bridge)?;
     let stands = std::mem::take(&mut held.left.stands);
     held = held.settled()?;
     held.left.stands = stands;
@@ -1390,7 +1414,8 @@ pub(crate) fn take_verified_full_push(
 ) -> Result<Option<VerifiedFullPushCandidate>> {
     let input = full_push_cache_input(args, services)?;
     let followed = take_followed_baseline(context, bridge, &input);
-    let Some(mut cached) = followed.and_then(FollowedBaseline::with_files) else {
+    let held = followed.and_then(FollowedBaseline::with_files);
+    let Some(mut cached) = held.and_then(|held| held.beside_syncs(context, bridge)) else {
         return Ok(None);
     };
     let paths = std::mem::take(&mut cached.paths);

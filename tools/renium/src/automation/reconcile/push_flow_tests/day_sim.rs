@@ -6459,6 +6459,46 @@ fn a_pull_does_not_bring_back_a_removed_script_that_studio_moved() -> Result<()>
     Ok(())
 }
 
+/// A push leaves a value of Studio alone, a sync takes it into the files, and
+/// Git puts the files back to before.
+#[test]
+fn what_a_push_left_alone_goes_once_the_files_had_it_and_lost_it_again() -> Result<()> {
+    for steps in [
+        &["ps", "lon"][..],
+        &["ps", "lon", "ps"],
+        &["ps", "away", "pl ReplicatedStorage"],
+    ] {
+        for last in ["ps", "lon", "pl"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(&fixture, &[("four", "Four", "Folder", "root")])?;
+            day.run("ps")?;
+            let store = day.root.join("instances/ReplicatedStorage.renium");
+            let before = fs::read(&store)?;
+            let mut studio = day.studio.borrow_mut();
+            let four = studio.nodes.get_mut("four").unwrap();
+            four.attributes.insert("Kept".into(), "new".into());
+            drop(studio);
+            for step in steps {
+                match *step {
+                    "away" => fs::remove_file(&store)?,
+                    step => drop(day.run_next(step)?),
+                }
+            }
+            assert_ne!(fs::read(&store)?, before, "{steps:?}");
+            fs::write(&store, &before)?;
+            let answer = day.run_next(last)?;
+            let there = day.studio.borrow().nodes["four"].attributes.len();
+            assert_eq!(
+                there,
+                usize::from(last == "pl"),
+                "{steps:?} {last}: {answer}"
+            );
+            assert_eq!(fs::read(&store)?, before, "{steps:?} {last}: {answer}");
+        }
+    }
+    Ok(())
+}
+
 /// One side took a script to another service, the other removed what it was
 /// put under: the script goes back to where it was, or stays with its parent.
 #[test]
@@ -6600,10 +6640,10 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 16] = [
-        1542000210, 1570000274, 1580000279, 1610000307, 8700000556, 8700001562, 8700002282,
-        8700003568, 8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303,
-        8900000786, 8900000914,
+    const FAILED: [u64; 18] = [
+        1542000210, 1570000274, 1580000279, 1610000307, 1610000437, 1610000521, 8700000556,
+        8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153, 8900000087,
+        8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
