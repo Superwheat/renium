@@ -46,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SW_H
 
 use super::{append_argument, build_unicode_environment, visible_desktop_wide};
 
-/// What the second Renium is told before the port and the word.
+/// What the second Renium is told before the port and the two words.
 #[cfg(not(test))]
 const HELPER: &[&str] = &["start-for"];
 #[cfg(test)]
@@ -176,8 +176,9 @@ impl Start {
         }
     }
 
-    fn over(&self, line: &TcpStream) -> io::Result<Started> {
-        let mut request = serde_json::to_vec(self)?;
+    fn over(&self, line: &TcpStream, word: &str) -> io::Result<Started> {
+        let mut request = word.as_bytes().to_vec();
+        serde_json::to_writer(&mut request, self)?;
         request.push(b'\n');
         line.set_read_timeout(Some(START))?;
         { line }.write_all(&request)?;
@@ -202,10 +203,12 @@ impl Start {
     }
 }
 
-/// A second Renium, which comes to `door` and names `word`.
+/// A second Renium, which comes to `door`. Each of the two names its word
+/// first, so that no other program gives or takes a start in their place.
 struct Helper {
     door: TcpListener,
-    word: String,
+    its_word: String,
+    own_word: String,
     arguments: Vec<String>,
     refusal: Option<mpsc::Receiver<windows::core::Error>>,
 }
@@ -215,12 +218,14 @@ impl Helper {
         let door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
         door.set_nonblocking(true).ok()?;
         let port = door.local_addr().ok()?.port().to_string();
-        let word = crate::automation::authorization::random_id().ok()?;
+        let its_word = crate::automation::authorization::random_id().ok()?;
+        let own_word = crate::automation::authorization::random_id().ok()?;
         let mut arguments: Vec<_> = HELPER.iter().map(|&word| word.to_owned()).collect();
-        arguments.extend([port, word.clone()]);
+        arguments.extend([port, its_word.clone(), own_word.clone()]);
         Some(Self {
             door,
-            word,
+            its_word,
+            own_word,
             arguments,
             refusal: None,
         })
@@ -255,7 +260,9 @@ impl Helper {
         let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline {
             match self.door.accept() {
-                Ok((line, _)) if self.is_known(&line) => return Some(start.over(&line)),
+                Ok((line, _)) if self.is_known(&line) => {
+                    return Some(start.over(&line, &self.own_word));
+                }
                 Ok(_) => {}
                 Err(_) => thread::sleep(Duration::from_millis(1)),
             }
@@ -272,11 +279,11 @@ impl Helper {
     }
 
     fn is_known(&self, mut line: &TcpStream) -> bool {
-        let mut word = vec![0; self.word.len()];
+        let mut word = vec![0; self.its_word.len()];
         line.set_nonblocking(false).is_ok()
             && line.set_read_timeout(Some(PATIENCE)).is_ok()
             && line.read_exact(&mut word).is_ok()
-            && word == self.word.as_bytes()
+            && word == self.its_word.as_bytes()
     }
 }
 
@@ -288,22 +295,26 @@ pub(crate) fn asked() -> Option<anyhow::Result<()>> {
         let port = arguments
             .next()
             .and_then(|port| port.to_str()?.parse().ok());
-        if let (Some(port), Some(word)) = (port, arguments.next()) {
+        let words = arguments.next().zip(arguments.next());
+        if let (Some(port), Some((own, other))) = (port, words) {
             // The other Renium may have found another way, and hears no more.
-            let _ = help(port, &word);
+            let _ = help(port, &own, &other);
         }
         Ok(())
     })
 }
 
-fn help(port: u16, word: &OsStr) -> io::Result<()> {
+fn help(port: u16, own_word: &OsStr, other_word: &OsStr) -> io::Result<()> {
     let line = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
     line.set_read_timeout(Some(START))?;
-    (&line).write_all(word.as_encoded_bytes())?;
+    (&line).write_all(own_word.as_encoded_bytes())?;
     let mut requests = BufReader::new(&line);
     let mut request = String::new();
     requests.read_line(&mut request)?;
-    let started = serde_json::from_str::<Start>(&request)?.here();
+    let start = (request.as_bytes())
+        .strip_prefix(other_word.as_encoded_bytes())
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    let started = serde_json::from_slice::<Start>(start)?.here();
     let answer = started
         .as_ref()
         .map(|started| (started.pid, started.thread))
@@ -476,6 +487,19 @@ pub(super) mod tests {
     #[test]
     fn helper() {
         super::asked();
+    }
+
+    #[test]
+    fn nothing_starts_for_a_program_that_does_not_know_the_word() {
+        use std::io::{Read, Write};
+        let door = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = door.local_addr().unwrap().port();
+        let helper = std::thread::spawn(move || super::help(port, "its".as_ref(), "own".as_ref()));
+        let mut line = door.accept().unwrap().0;
+        line.read_exact(&mut [0; 3]).unwrap();
+        line.write_all(b"its{}\n").unwrap();
+        let refused = helper.join().unwrap().unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// Whether there is an Explorer that starts programs for this user.
