@@ -282,14 +282,18 @@ pub(crate) fn lost(project: &Path) -> Option<String> {
         let of_project = of_project.filter(|(_, studio)| studio.projects.contains(project));
         let (pid, last) = of_project.max_by_key(|(_, studio)| studio.seen)?;
         let ago = last.seen.elapsed();
-        if last.closed || ago > REMEMBERED || crate::daemon::is_process_alive(*pid) {
+        if last.closed || ago > REMEMBERED {
             return None;
         }
         let ago = told_time(ago);
+        // Its process needs a moment more to end.
         if last.engine.as_ref().is_some_and(Session::closed_unused) {
             return Some(format!(
                 "Nobody used it for a while, so its Studio closed {ago} ago."
             ));
+        }
+        if crate::daemon::is_process_alive(*pid) {
+            return None;
         }
         let free = watch.at_end(*pid)?;
         Some(format!("Its Studio ended {ago} ago, not by Renium. {free}"))
