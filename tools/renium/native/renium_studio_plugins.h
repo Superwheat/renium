@@ -254,6 +254,33 @@ inline void ListMenu(std::string& out, const std::string& id, void* menu) {
     out += ']';
 }
 
+inline void ListQuestion(std::string& out) {
+    const auto question = Question();
+    if (!question) return;
+    out += ",\"question\":{\"file\":";
+    out += Is(question, "QFileDialog") ? "true" : "false";
+    Field(out, "name", question, "objectName");
+    Field(out, "title", question, "windowTitle");
+    out += ",\"texts\":[";
+    if (!Is(question, "QFileDialog")) {
+        for (const auto label : Shown(question,
+                RENIUM_QT("Widgets", "?staticMetaObject@QLabel@@2UQMetaObject@@B", "_ZN6QLabel16staticMetaObjectE"))) {
+            QtString text;
+            Property(text, label, "text");
+            if (out.back() == '"') out += ',';
+            Quote(out, text);
+        }
+    }
+    out += "],\"answers\":[";
+    std::size_t at = 0;
+    for (const auto answer : Answers(question)) {
+        if (out.back() == '}') out += ',';
+        ListItem(out, "\"answer:" + std::to_string(at++) + "\"", answer);
+        out += '}';
+    }
+    out += "]}";
+}
+
 inline std::string List() {
     std::string out = "{\"buttons\":[";
     for (const auto action : Actions()) {
@@ -271,29 +298,7 @@ inline std::string List() {
         out += ",\"menu\":";
         ListMenu(out, "menu", menu);
     }
-    if (const auto question = Question()) {
-        out += ",\"question\":{\"file\":";
-        out += Is(question, "QFileDialog") ? "true" : "false";
-        Field(out, "title", question, "windowTitle");
-        out += ",\"texts\":[";
-        if (!Is(question, "QFileDialog")) {
-            for (const auto label : Shown(question,
-                    RENIUM_QT("Widgets", "?staticMetaObject@QLabel@@2UQMetaObject@@B", "_ZN6QLabel16staticMetaObjectE"))) {
-                QtString text;
-                Property(text, label, "text");
-                if (out.back() == '"') out += ',';
-                Quote(out, text);
-            }
-        }
-        out += "],\"answers\":[";
-        std::size_t at = 0;
-        for (const auto answer : Answers(question)) {
-            if (out.back() == '}') out += ',';
-            ListItem(out, "\"answer:" + std::to_string(at++) + "\"", answer);
-            out += '}';
-        }
-        out += "]}";
-    }
+    ListQuestion(out);
     return out + '}';
 }
 
@@ -400,6 +405,11 @@ inline std::string ReniumStudioPlugins(const std::string& request) {
     const auto what = request.substr(0, end);
     const auto with = end == std::string::npos ? "" : request.substr(end + 1);
     if (what == "list") return List();
+    if (what == "question") {
+        std::string out = "{\"buttons\":[]";
+        ListQuestion(out);
+        return out + '}';
+    }
     if (what == "device-toolbar") {
         const auto shown = DeviceToolbar();
         if (shown && with == "close") Later(shown, "trigger");

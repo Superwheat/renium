@@ -46,6 +46,7 @@ pub(crate) fn wait_for_launched_studio(
     let root = daemon_project_root(project);
     let started = Instant::now();
     let mut note = super::presence::WaitNote::new();
+    let mut window = crate::daemon::questions::AtStart::new();
     let wait = if wait_seconds.is_finite() {
         wait_seconds.clamp(STUDIO_CONNECT_WAIT.as_secs_f64(), 3600.0)
     } else {
@@ -153,6 +154,7 @@ pub(crate) fn wait_for_launched_studio(
                 "Waiting up to {wait:.0} s for Studio (pid {pid}) to open the place and connect"
             )
         });
+        window.tell(pid);
         delay = (delay * 2).clamp(Duration::from_millis(250), Duration::from_secs(1));
     }
 }

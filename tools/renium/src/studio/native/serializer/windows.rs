@@ -2573,7 +2573,7 @@ unsafe extern "system" fn capture_window_callback(window: HWND, parameter: LPARA
     let Ok(title) = String::from_utf16(&title[..length as usize]) else {
         return 1;
     };
-    if capture_title_matches(&title, search.title) {
+    if search.title.is_empty() || capture_title_matches(&title, search.title) {
         search.matches.push((window as usize, title));
     }
     1
@@ -2599,7 +2599,7 @@ pub(super) fn platform_studio_plugins(
     const TEXT_OFFSET: usize = 256;
     const CAPACITY: usize = 1 << 20;
     anyhow::ensure!(request.len() <= CAPACITY, "The request is too long");
-    let (window, _) = capture_window(pid, studio_title)?;
+    let window = any_window(pid, studio_title)?;
     anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::StudioActions, studio_title)?;
@@ -2681,6 +2681,22 @@ fn named_in_window(
 /// The window of a Studio that runs without one.
 const NO_WINDOW: usize = 0;
 const NEEDS_WINDOW: &str = "Studio runs without a window here, and this is a command of its window";
+
+/// The window of the document with this title, or one of a Studio that has not
+/// opened any.
+fn any_window(pid: u32, title: &str) -> Result<usize> {
+    if !title.is_empty() {
+        return capture_window(pid, title).map(|(window, _)| window);
+    }
+    let mut search = CaptureWindowSearch {
+        pid,
+        title,
+        matches: Vec::new(),
+    };
+    unsafe { EnumWindows(Some(capture_window_callback), &raw mut search as LPARAM) };
+    let window = search.matches.first().map(|(window, _)| *window);
+    window.with_context(|| format!("Studio process {pid} shows no window"))
+}
 
 /// The document window with this title, and its exact title.
 fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {

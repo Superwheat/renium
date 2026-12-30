@@ -1385,9 +1385,11 @@ fn wait_until_written(
         }
         if Instant::now() >= deadline {
             bail!(
-                "Studio did not write {} within {} s; `rbx sc --studio` shows what its window asks",
+                "Studio did not write {} within {} s{}",
                 file.display(),
-                STUDIO_SAVE_TIMEOUT.as_secs()
+                STUDIO_SAVE_TIMEOUT.as_secs(),
+                crate::daemon::questions::asked(pid)
+                    .map_or_else(String::new, |asks| format!(". {asks}"))
             );
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -2610,6 +2612,7 @@ fn studio_status_result(
     let mut clients = select_clients(&context);
     let mut diagnosis = None;
     let mut note = presence::WaitNote::new();
+    let mut window = crate::daemon::questions::AtStart::new();
     if !has_edit_client(&clients) {
         let reconnect = reconnect_wait(bridge);
         if !reconnect.is_zero()
@@ -2642,6 +2645,7 @@ fn studio_status_result(
             );
             if waiting && Instant::now() < deadline {
                 note.tell(|| crate::studio::diagnosis::awaited(&current, bridge_wait_seconds));
+                window.tell_of(&current);
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -2743,6 +2747,8 @@ fn studio_status_result(
             bridge.status_of_runtime(runtime_id, &state, &mut result);
             if let Some(publish) = crate::project::publish::progress(runtime_id) {
                 result["publish"] = json!(publish);
+            } else if let Some(asks) = asked_of_a_command(bridge, runtime_id) {
+                result["window"] = json!(asks);
             }
         }
         changed_at = state["changedAt"].as_u64();
@@ -6367,6 +6373,10 @@ fn automation_response(
             state.reject_review(id);
             return Ok(result);
         }
+        let lease = request_lease.as_deref();
+        if let Some(answer) = answered_beside(&request, state, bridge, lease) {
+            return answer;
+        }
         if request.op == op::WAIT {
             send_wait_to_its_client(&mut request.p);
         }
@@ -6580,6 +6590,62 @@ fn enter_studio(
     })
 }
 
+/// What the window of a Studio asks while a command works there.
+fn asked_of_a_command(bridge: &BridgeServer, runtime_id: &str) -> Option<String> {
+    bridge.runtime_gate_holder(runtime_id)?;
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id);
+    crate::daemon::questions::seen(pid.ok()?)
+}
+
+/// The answer to an `sp` that can answer Studio's window: the command that
+/// works there may wait for it, and an `sp` behind that would never have its
+/// turn.
+fn answered_beside(
+    request: &automation::Request,
+    state: &automation::State,
+    bridge: &BridgeServer,
+    lease: Option<&BridgeRequestLease>,
+) -> Option<std::result::Result<Value, automation::Failure>> {
+    use crate::studio::automation::plugins;
+
+    if request.op != op::STUDIO_PLUGINS || !plugins::is_an_answer(&request.p) {
+        return None;
+    }
+    let context = bound_context::resolve(state, bridge, request.cx?).ok()?;
+    let runtime_id = context.runtime_id.as_deref()?;
+    bridge.runtime_gate_holder(runtime_id)?;
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id);
+    let pid = pid
+        .ok()
+        .filter(|pid| crate::studio::headless::of(*pid).is_none())?;
+    let _inside = match enter_studio(request, &context, state, bridge, lease) {
+        Ok(inside) => inside,
+        Err(busy) => return Some(Err(busy)),
+    };
+    let answer = plugins::answer_beside(pid, request.p["name"].as_str());
+    answer
+        .transpose()
+        .map(|answer| answer.map_err(automation_failure))
+}
+
+/// Has the caller of this request hear when the window of its Studio waits for
+/// an answer, which `sp` gives.
+fn hears_of_windows(
+    request: &automation::Request,
+    state: &automation::State,
+    pid: impl FnOnce() -> Option<u32>,
+) {
+    let reviewed = (request.op == op::REVIEW_APPLY)
+        .then(|| state.review_operation(request.p["reviewId"].as_str()?))
+        .flatten();
+    let operation = reviewed.unwrap_or(request.op);
+    if operation != op::STUDIO_PLUGINS
+        && let Some(pid) = pid()
+    {
+        crate::daemon::questions::serves(pid, operation == op::PLACE_PUBLISH);
+    }
+}
+
 /// A request that waited longer for its turn had another command before it.
 const BEHIND_ANOTHER: Duration = Duration::from_millis(20);
 
@@ -6618,6 +6684,11 @@ fn execute_gated(
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
     let context = request.cx.and_then(|id| state.context(id));
+    hears_of_windows(request, state, || {
+        let window = context.as_ref()?.runtime_id.as_deref()?;
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, window);
+        pid.ok()
+    });
     let _inside = match context.filter(|_| gate.is_some()) {
         Some(context) => {
             match enter_studio(
@@ -6731,6 +6802,7 @@ fn execute_gated(
     {
         crate::daemon::shortage::serves(pid, Path::new(&context.root));
     }
+    hears_of_windows(request, state, || studio);
     if let Some((_, owner)) = &play {
         for news in sessions::news(owner, false) {
             crate::daemon::emit_request_notice(&news);

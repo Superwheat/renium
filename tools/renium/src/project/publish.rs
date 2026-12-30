@@ -423,7 +423,7 @@ pub(crate) fn studio_result(
     }
     if !dry_run
         && windowless(pid).is_none()
-        && let Ok(Some(question)) = plugins::open_question(pid)
+        && let Ok(Some(question)) = readable_question(pid)
     {
         return Ok(match ASKED.lock_recover().get(runtime) {
             Some(publishing) => publishing.asked(&question),
@@ -975,6 +975,11 @@ struct Publishing {
     result: Value,
 }
 
+/// What Studio asks, where the answer can be given from here.
+fn readable_question(pid: u32) -> Result<Option<OpenQuestion>> {
+    Ok(plugins::open_question(pid)?.filter(|question| !question.is_drawn))
+}
+
 /// Does `publish` in Studio `pid`, and meanwhile has `progress` know of it and
 /// tells the caller now and then that it still runs.
 fn under_way<T>(runtime: &str, pid: u32, publish: impl FnOnce() -> T) -> T {
@@ -1128,7 +1133,7 @@ impl Publishing {
                 "Studio closed before its log told how the publish ended; check the place's Version History before retrying"
             );
             // One that stays open: Studio closes some by itself.
-            let question = plugins::open_question(self.pid);
+            let question = readable_question(self.pid);
             let answers = question.is_ok();
             let question = question.ok().flatten();
             if question.is_some() || !answers {
@@ -1323,7 +1328,7 @@ fn answered(
     let mut publishing = (ASKED.lock_recover().remove(runtime))
         .context("No publish of this Studio waits for an answer. `rbx publish` starts one, and `rbx sp ANSWER` answers any other question of Studio")?;
     let mut wait = STUDIO_ANSWER_WAIT;
-    if !answer.is_empty() && plugins::open_question(publishing.pid)?.is_some() {
+    if !answer.is_empty() && readable_question(publishing.pid)?.is_some() {
         publishing.asked = Some(SystemTime::now());
         match plugins::answer_question(publishing.pid, answer) {
             Ok(true) => wait = STUDIO_CANCEL_WAIT,
@@ -1354,7 +1359,7 @@ pub(crate) fn progress(runtime: &str) -> Option<String> {
         return Some(format!("under way for {} s", began.elapsed().as_secs()));
     }
     let pid = ASKED.lock_recover().get(runtime)?.pid;
-    let question = plugins::open_question(pid).ok()??;
+    let question = readable_question(pid).ok()??;
     Some(format!(
         "waits for an answer (`rbx publish --answer`): {}",
         question.text
