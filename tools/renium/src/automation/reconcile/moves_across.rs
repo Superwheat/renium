@@ -5,6 +5,7 @@
 //! them holds a mark, which the merge keeps, moves or removes with it, and
 //! where that stands afterwards they go.
 
+use super::common_state::PlacesTaken;
 use super::merge::{
     paths_as_held, script_paths_of, scripts_document, settle_placed_scripts,
     source_paths_by_settings_index,
@@ -15,6 +16,7 @@ use crate::bytecode::add_batch::{apply_store_batch, parse_batch_ops};
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::bytecode::target::MappedStores;
 use crate::project::storage::store_service_name;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
 use crate::system::files::create_unique_directory;
@@ -494,6 +496,47 @@ impl MovedAcross {
     /// Moves what still stands in those folders of the merged project to
     /// where the marks are, and names it by that in the conflicts. Where the
     /// folder that took them is gone, they are back where they were.
+    /// Has what the instances leave name targets by their places in the merge.
+    /// `studio` can have added a reference there to what the files renamed in
+    /// the store that these go to, and no store names its own by a path.
+    fn refer_from_there(
+        &self,
+        studio: &ProjectSnapshot,
+        merged: &mut ProjectSnapshot,
+        changes: &MergeChanges,
+    ) -> Result<()> {
+        let left = self.away.iter().map(|away| &away.from);
+        let left = left.collect::<HashSet<_>>();
+        let (left, others) = store_paths(merged)
+            .map(|(service, path)| (service, path.clone()))
+            .partition::<Vec<_>, _>(|(service, _)| left.contains(service));
+        let mut apart = Vec::new();
+        for (_, path) in others {
+            let sides = [studio, merged].map(|side| side.entries.get(&path));
+            if let [
+                Some(SnapshotEntry::File(was)),
+                Some(SnapshotEntry::File(is)),
+            ] = sides
+                && !same_structure_frame(was, is)
+            {
+                let was = match changes.aligned_studio.get(&path) {
+                    Some(aligned) => aligned.bare(),
+                    None => SettingsBytecode::decode_structure(was)?,
+                };
+                apart.push((path, [was, SettingsBytecode::decode_structure(is)?]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        for (_, path) in left.into_iter().filter(|_| !places.is_empty()) {
+            if let Some(SnapshotEntry::File(store)) = merged.entries.get_mut(&path)
+                && let Some(named) = places.named_in_store(store)?
+            {
+                *store = named.into();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn settle(
         self,
         sides: &SnapshotSides<'_>,
@@ -501,6 +544,7 @@ impl MovedAcross {
         conflicts: &mut [Conflict],
         changes: &mut MergeChanges,
     ) -> Result<()> {
+        self.refer_from_there(sides.studio, merged, changes)?;
         let bench = Bench::new(merged)?;
         let (mut placed, mut vacated) = (Vec::new(), self.scripts);
         for away in self.away.iter().rev() {
