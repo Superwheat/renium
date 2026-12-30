@@ -374,20 +374,26 @@ struct Change {
 }
 
 impl Trial {
-    /// Whether an ordinary Play of the Studio `pid` can run other scripts. If
+    /// Whether an ordinary Play of the Studio `pid` can run these scripts. If
     /// not, the test needs a server of its own.
-    pub(super) fn fits_play(pid: u32) -> bool {
+    pub(super) fn fits_play(&self, pid: u32) -> bool {
+        if headless::of(pid).is_some() {
+            let begun = self.begin(pid, true);
+            let _ = test_copy::scripts_tried(pid);
+            return begun.is_ok();
+        }
         let known = || probes::run(pid, "", probes::NativeOperation::TestCopy).is_ok();
-        headless::of(pid).is_none()
-            && (known() || (serializer::find_panels(pid).is_ok() && known()))
+        known() || (serializer::find_panels(pid).is_ok() && known())
     }
 
-    /// Has the next test that the Studio `pid` starts run these scripts.
-    pub(super) fn begin(&self, pid: u32) -> Result<()> {
+    /// Has the next test that the Studio `pid` starts run these scripts: an
+    /// ordinary Play, or else one with a server of its own.
+    pub(super) fn begin(&self, pid: u32, plays_here: bool) -> Result<()> {
         let Some(engine) = headless::of(pid) else {
             return serializer::try_scripts(pid, &self.swaps);
         };
-        let told = engine.expect_copy(&test_copy::try_in_engine(pid, &self.swaps)?);
+        let folder = test_copy::try_in_engine(pid, &self.swaps)?;
+        let told = engine.expect_copy(&folder, plays_here);
         if told.is_err() {
             let _ = test_copy::scripts_tried(pid);
         }

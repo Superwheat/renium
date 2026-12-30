@@ -83,7 +83,7 @@ rbx test --with ../old --random 7 --server 'return shared.score'
 - `trial` in the answer names the scripts that differ. `rbx co` shows lines of the files tried.
 - `--random SEED` has the game draw the same random numbers in every such start: `math.random`, `Random.new()` and seeds from the clock. `stillRandom` names lines it cannot reach, such as `GenerateGUID`. The order in which players and loading take their numbers can still differ.
 - To compare old and new give both the same `--random`, and one of them `--with`.
-- With one player it is an ordinary Play in the open Studio, whose player has the saves of your account. `--saves copy` keeps what the scripts tried write out of them. `-p 2` and `-p 1 --mode play` start servers of their own as ever, and so does a Studio without a window, whose one player is then Player1 without your saves.
+- With one player it is an ordinary Play in the open Studio, whose player has the saves of your account. `--saves copy` keeps what the scripts tried write out of them. `-p 2` and `-p 1 --mode play` start servers of their own as ever. An older Studio without a window does so with one player too, who is then Player1 without your saves.
 - `play -r` starts the project's scripts, also after a trial; give `--with` and `--random` again to keep them.
 
 ## Several players, late joins and leaving

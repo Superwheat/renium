@@ -1345,13 +1345,19 @@ impl Session {
         thread::spawn(move || self.call("prepare", mode, STATUS_LIMIT));
     }
 
-    /// Has the server of the next test leave the copy of the place that it is to
-    /// open in `folder`, and open it as it comes back.
-    pub(crate) fn expect_copy(&self, folder: &Path) -> Result<()> {
-        let copy = json!({ "testCopy": engine_path(folder) });
+    /// Has the next test leave the copy of the place that it is to open in
+    /// `folder`, and open it as it comes back: an ordinary Play in this engine,
+    /// or else a test with a server of its own.
+    pub(crate) fn expect_copy(&self, folder: &Path, plays_here: bool) -> Result<()> {
+        let mut copy = json!({ "testCopy": engine_path(folder) });
+        let mut takes = "testCopy";
+        if plays_here {
+            copy["mode"] = json!("solo");
+            takes = "soloTestCopy";
+        }
         let told = self.call("prepare", copy, STATUS_LIMIT)?;
         ensure!(
-            told["testCopy"] == true,
+            told[takes] == true,
             "This Renium Studio is too old to try other scripts in a test. Install the newest one"
         );
         Ok(())
@@ -1538,6 +1544,8 @@ mod tests {
                 json!({ "result": {} })
             }
             "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
+            // As one whose ordinary Play does not take a copy.
+            "prepare" => json!({ "result": { "testCopy": true } }),
             "publish" => {
                 let asked = json!({ "live": false, "timeout": 60, "universeId": 5, "placeId": 6 });
                 assert_eq!(request["params"], asked);
@@ -1792,6 +1800,8 @@ mod tests {
         assert_eq!(windows(), (vec![pid], vec![]));
         assert!(!session.is_signed_out());
         assert_eq!(session.why_test_ended().as_deref(), Some("it took 9 GB"));
+        session.expect_copy(Path::new("/copy"), false).unwrap();
+        assert!(session.expect_copy(Path::new("/copy"), true).is_err());
         let signed_out = session.0.with_file_name("../signed-out");
         fs::write(&signed_out, "").unwrap();
         assert!(session.is_signed_out());
