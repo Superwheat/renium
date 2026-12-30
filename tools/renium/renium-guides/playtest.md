@@ -178,6 +178,6 @@ What only computes is tried this way in a second, also while Studio is busy: `re
 
 ## Shared sessions and leftover windows
 
-- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone. Agents that each need a Play of their own take turns with `rbx turn` ([links](links.md)).
+- Several agents can work in one Play, and one's `wait` does not hold up the others. When another agent restarts or stops it, your next command says so, and what you had set up is gone. Agents that each need a Play of their own take turns with `rbx turn NAME MINUTES WHY --copy`, several at once where the memory allows it ([links](links.md)).
 - When Studio closes, its Play is gone too. `play -r` starts the same session again.
 - The windows of a test you started close with their Edit window. Any that stayed (`orphans` in `status`) are closed by `rbx sx` or `rbx play -x` for this place, by `rbx play --kill-orphans` for every place.

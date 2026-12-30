@@ -31,13 +31,28 @@ Nothing reserves a script or an instance for one agent. Choose by what the agent
 
 - Files only: any number, each in its own Git worktree and branch (`git worktree add ../game-shop -b shop`).
 - Studio too: one Studio per agent. In the worktree run `rbx bep -o place.rbxl`, then `rbx so place.rbxl`, before the first command that writes to Studio. Until then `ps`, `l` and `lon` act on the window the other agent uses and overwrite its work. `rbx cs` lists each window with its file. `--base ORIGINAL.rbxl` on `bep` keeps what the files do not hold.
-- One Studio and one folder, where there is no Git or no memory for a Studio each: take turns, as below. File edits need no turn. They all go through one Live Sync, never started from a second folder, and of two edits of one value the later stays.
+- One folder, where there is no Git or no memory for a Studio each: take turns with a copy each, as below. Renium opens as many Studios as the memory has room for.
 
-When done, commit in each worktree and merge with Git. The result reaches the main Studio through Live Sync or `rbx ps`.
+With worktrees, when done, commit in each worktree and merge with Git. The result reaches the main Studio through Live Sync or `rbx ps`.
 
 A window does one thing at a time. Requests wait up to 20 seconds, then name the operation that holds it; `-w 60` waits longer.
 
-### Taking turns in one Studio
+### Taking turns, each with a copy of the project
+
+```powershell
+rbx turn doors --copy                                       # makes your copy, or brings what the project got into it; prints its folder
+rbx turn doors 5 "test the locks" --copy -- bash locks.sh   # waits for a Studio, runs the script in the copy, gives Studio back
+rbx turn doors --keep                                       # brings your changes into the project and its Studio
+```
+
+- Edit in the folder that `--copy` prints, never in the project. Nobody sees your work there before `--keep`, and yours does not change under a test. The copy has what the project maps, and other text files up to 1 MB such as tools and notes. It has no pictures, sounds or other binary files that the project does not map: read those in the project.
+- A turn with `--copy` takes in what others kept meanwhile, when you ask and again when it begins, so a turn you prepared an hour ago still fits. If both changed the same lines it says so, with markers in the copy, and your place in line stays.
+- It runs in the project's Studio where that is free and you changed scripts alone: each Play then runs the scripts of the copy, and Edit stays as it is. Else a Studio of its own opens beside the others, from the copy, once the memory has room for it, and closes with the turn. There `ps`, `lon` and changes in Edit are yours too. The answer names which one you got (`studio`); `--own` waits for one of your own, for a turn that changes Edit.
+- `--keep` merges line by line, and store by store per property, and writes nothing where both changed the same lines. Of a value both changed, or a binary file, the project's stands: `projectWon` names it, `yoursBefore` the folder with your version. While somebody has a turn without `--copy`, the project's files may hold what is only being tried, so `--keep` waits with `-w 600`. `onlyInCopy` names pictures and other binary files you made there, which stay in the copy: move what the project needs.
+- What a turn changed in the Edit of a Studio of its own goes with it: `rbx pl` before the end brings it into the copy.
+- `rbx perf` counts frames while other Studios run beside yours. For the seconds of the recording, commands of the other turns wait, and `others` in the answer tells what still ran.
+
+### Taking turns in the project itself
 
 ```powershell
 rbx turn doors 5 "test the locks" -- bash locks.sh   # waits, runs it with Studio to itself, gives Studio back
@@ -47,10 +62,13 @@ rbx turn doors -x                                    # gives Studio back and end
 rbx turn                                             # who has Studio, for how long, who is next
 ```
 
+Without `--copy` a turn works in the files and the Studio of the project, one after another. All edits of its files go through one Live Sync, never started from a second folder, and of two edits of one value the later stays. For both kinds:
+
 - Take a name of your own: Renium cannot tell the agents of one chat apart. In an MCP call `turn doors` stands first, and the lines below it are the turn's.
 - Agents get Studio in the order in which they asked. Ask for the minutes the work needs, prepare the files before, and give Studio back as soon as you are done. Beside an answer you hear when others wait and when your time is over.
 - In another agent's turn, a command that needs Studio waits 20 s (`-w 600`: longer) or says at once whose turn it is and for how long. Editing, searching, checking and building files goes on. Run `rbx turn doors 10 WHY` in the background: it ends when it is your turn.
-- Nobody is cut off. A turn begins when the running command and the Play of the one before have ended. It goes on past its time while something runs in it, and as long as nobody else wants Studio; after that, 60 s without a command end it. A turn nobody uses for 2 minutes goes to the next one, and its place in line stays for 5 minutes.
+- Many agent apps end a command that waits long. Your place in line stays for 2 hours: the same command again waits there, and meanwhile you hold nobody up. With other minutes or another reason it changes them, also while the first one still waits.
+- Nobody is cut off. A turn begins when the running command and the Play of the one before have ended. It goes on past its time while something runs in it, and as long as nobody else wants Studio; after that, 60 s without a command end it. A turn nobody uses for 2 minutes goes to the next one, and its place in line stays.
 - For a single `play -s`, `test` or edit of an instance, `-w 300` takes a place in the same line.
 
 ## Links: one source, several copies

@@ -1115,6 +1115,12 @@ impl Server {
         stop: Stop,
     ) -> Step {
         stop.turn.runs(args);
+        let of_turn = match option_value(args, &["--turn"]) {
+            named if named.is_empty() => stop.turn.carried(),
+            named => named,
+        };
+        let copy = crate::automation::turn::works_in(&of_turn, cwd);
+        let cwd = copy.as_deref().unwrap_or(cwd);
         let args = &stop.turn.carry(args);
         let in_worker = if worker::is_update_command(args) {
             if let Some(active) = worker.take() {

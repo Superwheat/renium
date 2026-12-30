@@ -273,6 +273,7 @@ pub(crate) fn reset_for_step() {
     *CLI_PROJECT.lock_recover() = None;
     *PERSISTENT_PLACE.lock_recover() = None;
     *TURN.lock_recover() = None;
+    crate::project::copies::set_here(None);
     *SELECTED.lock_recover() = SelectedContext::default();
     AUTOMATION_STDIO.store(false, Ordering::Relaxed);
 }

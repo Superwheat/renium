@@ -2910,6 +2910,10 @@ pub(crate) fn initialize_place_root(
 }
 
 pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
+    // A copy for a turn has those of its project.
+    if super::copies::project_of(root).is_some() {
+        return Ok(());
+    }
     let instructing = crate::app::profile::span("agent instructions written");
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = root.join(name);
@@ -5047,7 +5051,7 @@ mod tests {
             ("work with a friend on one project", "rbx collab: ", ""),
             ("move the character", "rbx go: ", "Roblox: "),
             ("find where a function is used", "rbx sg: ", ""),
-            ("publish the game", "rbx publish: ", "## Publish from"),
+            ("publish the game", "rbx publish: ", "## Publish a game"),
             ("run code on the server", "rbx l: ", ""),
             ("turn off automatic updates", "rbx upd auto: ", ""),
             ("read a datastore in the test", "rbx play --saves: ", ""),

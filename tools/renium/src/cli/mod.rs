@@ -3617,11 +3617,35 @@ pub(crate) struct TurnArgs {
         help = "Give Studio back, or leave the line; ends the Play you started in the turn",
         short = 'x',
         long,
-        conflicts_with_all = ["minutes", "command"]
+        conflicts_with_all = ["minutes", "command", "copy", "keep"]
     )]
     pub(crate) end: bool,
     #[arg(
-        help = "Stop waiting after this long; the place in line stays yours for 5 minutes",
+        help = "Work in a copy of the project that is this name's alone: beside other turns, in a Studio of its own where the memory allows it. Without minutes: make the copy, or bring what the project got into it",
+        long
+    )]
+    pub(crate) copy: bool,
+    #[arg(
+        help = "With --copy: never borrow the project's Studio, to change Edit too and not only scripts",
+        long,
+        requires = "copy"
+    )]
+    pub(crate) own: bool,
+    #[arg(
+        help = "With --copy: a Studio with a window, also where further ones open without",
+        long,
+        requires = "copy",
+        hide = true
+    )]
+    pub(crate) window: bool,
+    #[arg(
+        help = "Bring the changes of the copy into the project, merged with those of others",
+        long,
+        conflicts_with_all = ["minutes", "command", "copy"]
+    )]
+    pub(crate) keep: bool,
+    #[arg(
+        help = "Stop waiting after this long; the place in line stays yours for 2 hours",
         short,
         long,
         value_name = "SECONDS"

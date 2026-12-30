@@ -4470,12 +4470,13 @@ fn apply_user_audio_change(scope: ConfigScope, key: Option<&str>) -> Result<()> 
 }
 
 /// The settings that only the user can give, for every Studio here.
-const USER_SETTINGS: [&str; 5] = [
+const USER_SETTINGS: [&str; 6] = [
     reach::SETTING,
     "studioAudioMode",
     "studioFpsMode",
     "studioProgram",
     "studioHeadlessProgram",
+    "studioHeadlessTurns",
 ];
 
 /// Programs the editor starts, which it takes from the user's settings alone.
@@ -4538,6 +4539,12 @@ pub(crate) fn user_studio_program() -> Result<Option<String>> {
 /// The program that runs Studio without a window, where it is not installed.
 pub(crate) fn user_headless_program() -> Result<Option<PathBuf>> {
     Ok(user_program("studioHeadlessProgram")?.map(PathBuf::from))
+}
+
+/// The kind of Studio that a turn opens for itself, where the user chose one.
+pub(crate) fn user_turn_studio() -> Option<crate::studio::renium::Kind> {
+    let config = read_json_object_or_empty(&user_config_path().ok()?).ok()?;
+    (config["studioHeadlessTurns"] == true).then_some(crate::studio::renium::Kind::Headless)
 }
 
 fn user_program(key: &str) -> Result<Option<String>> {
@@ -6481,6 +6488,7 @@ mod tests {
             json!({"studioAudioMode": "auto"}),
             json!({"studioAudioMode": "mute"}),
             json!({"studioProgram": "renium"}),
+            json!({"studioHeadlessTurns": true}),
             json!({"trustedProjects": ["/home/me/shared"]}),
             json!({"studioHeadlessProgram": "/opt/renium-engine/renium-headless"}),
         ] {

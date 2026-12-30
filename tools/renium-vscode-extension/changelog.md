@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### New
+
+- **Agents that share one project try their work side by side.** `rbx turn NAME --copy` gives an agent a copy of the project of its own to edit in, and `rbx turn NAME 5 "test the locks" --copy -- bash locks.sh` runs a test there: in the project's Studio when that is free, else in a further one that Renium opens from the copy, as long as the memory has room for it, and closes again. The turn takes in what others finished meanwhile, so a test prepared an hour ago still fits. `rbx turn NAME --keep` merges the work into the project, line by line, and stops where two changed the same. In a trial with 11 agents and the free memory of a computer with 31 GB, TRIAL.
+
 ### Improved
+
+- A place in line for `rbx turn` stays for 2 hours, no longer 5 minutes, when an agent's app ends the command that waits. The same command again waits at that place, and one with other minutes or another reason changes them.
 
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.

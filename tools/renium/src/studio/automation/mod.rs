@@ -1567,12 +1567,17 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         op::PLAY_START
     };
     if starts {
-        args.trial = Trial::of(
-            &args.with,
-            args.random,
-            place.as_deref(),
-            &std::env::current_dir()?,
-        )?;
+        let cwd = std::env::current_dir()?;
+        let copy = crate::automation::turn::tried_copy();
+        // What is named beside the copy goes before it.
+        let own = place.iter().filter(|_| copy.is_some());
+        let own = own.map(|place| place.display().to_string());
+        let with = own.chain(args.with.iter().cloned()).collect::<Vec<_>>();
+        let project = copy
+            .zip(place.as_ref())
+            .and_then(|(copy, place)| copy.in_project(place));
+        let project = project.as_deref().or(place.as_deref());
+        args.trial = Trial::of(&with, args.random, project, &cwd)?;
     }
     let mut parameters = json!({
         "trial": args.trial,

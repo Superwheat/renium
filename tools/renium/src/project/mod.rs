@@ -1,5 +1,6 @@
 pub(crate) mod commands;
 pub(crate) mod config;
+pub(crate) mod copies;
 pub(crate) mod experience;
 pub(crate) mod git_filter;
 mod json_merge;

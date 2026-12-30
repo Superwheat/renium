@@ -1194,6 +1194,16 @@ fn run_cli_from_args(
     }
     context::set_cli_project(cli.project.clone());
     context::set_turn(cli.turn.take());
+    project::copies::enter(cli.project.as_deref().or(context::named_root().as_deref()));
+    if let Some(copy) = project::copies::here() {
+        if context::turn().is_empty() {
+            context::set_turn(Some(copy.name.clone()));
+        }
+        let is_turn = matches!(cli.command, Commands::Turn(_));
+        if copy.works == Some(project::copies::Works::Beside) && !is_turn {
+            set_place_filter(Some(copy.place().display().to_string()));
+        }
+    }
     context::set_headless(cli.headless);
     let given = |option: &str| {
         let given = matches.subcommand().map(|(_, given)| given);

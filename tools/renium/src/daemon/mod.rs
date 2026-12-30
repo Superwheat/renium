@@ -486,6 +486,9 @@ pub(crate) struct Caller {
     /// The name of the turn in Studio it belongs to.
     #[serde(default)]
     pub(crate) turn: String,
+    /// The copy of a project that it works in.
+    #[serde(default)]
+    pub(crate) copy: String,
     /// Whether it is an agent's, which waits while Studio is another's.
     #[serde(default)]
     pub(crate) is_agent: bool,
@@ -543,6 +546,8 @@ fn this_caller() -> Caller {
         command: COMMAND_LINE.lock_recover().clone(),
         hears: HEARS.get() && !crate::system::is_stderr_discarded(),
         turn: crate::app::context::turn(),
+        copy: crate::project::copies::here()
+            .map_or_else(String::new, |copy| copy.root.display().to_string()),
         is_agent: crate::project::workflows::an_agent_runs_this(),
     }
 }
@@ -1358,6 +1363,13 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
 pub(crate) fn bind_request(project_root: Option<&Path>, scope: &Value) -> Result<Value> {
     let resource_lease = crate::plugins::environment_claim()?;
     let project = crate::app::context::project_override().map(|path| absolutize_for_daemon(&path));
+    let project = project.filter(|_| {
+        // A turn that works in the project's Studio asks from its copy.
+        let project = crate::project::copies::here().map(|copy| copy.project);
+        !project_root
+            .zip(project)
+            .is_some_and(|(root, project)| root.starts_with(project))
+    });
     if project.is_none()
         && let Some(named) = crate::app::context::named_root()
         && !config::holds_project(&named)
@@ -1856,6 +1868,12 @@ fn ask_daemon(
         return Ok(Some(answer(operation, &parameters)).filter(|answer| !answer.is_null()));
     }
     let opcode = automation::opcode_by_id(operation)?;
+    let in_project = match automation::turn::studio_of(operation, &parameters, project_root)? {
+        Some(automation::turn::Reached::Root(root)) => Some(root),
+        Some(automation::turn::Reached::Answer(answer)) => return Ok(Some(answer)),
+        None => None,
+    };
+    let project_root = in_project.as_deref().or(project_root);
     let mut scope = bind_scope(operation, &parameters);
     let bridge_wait_seconds = parameters
         .get("bridgeWaitSeconds")

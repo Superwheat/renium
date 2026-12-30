@@ -244,7 +244,7 @@ pub(crate) struct Mirror {
 /// The contents each file had in the document since it was last written here.
 type Seen = HashMap<String, VecDeque<Content>>;
 
-fn is_ignored(path: &Path) -> bool {
+pub(crate) fn is_ignored(path: &Path) -> bool {
     path.components().any(|component| {
         matches!(
             component.as_os_str().to_str(),
@@ -1405,7 +1405,7 @@ impl Mirror {
     }
 }
 
-fn watch_inputs(root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+pub(crate) fn watch_inputs(root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let mut files = BTreeSet::new();
     let mut directories = BTreeSet::new();
     if project_file_present(root) {
