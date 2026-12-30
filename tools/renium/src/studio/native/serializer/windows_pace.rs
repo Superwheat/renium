@@ -65,8 +65,6 @@ pub(crate) fn skip_waits(pid: u32, test: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn native_test_clock_regression_passes() {
         assert!(

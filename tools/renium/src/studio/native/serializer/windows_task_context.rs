@@ -288,7 +288,7 @@ mod tests {
             put_u32(&mut parameters, PARAM_CAPTURE_MODE, 1);
             binding.encode(&mut parameters)?;
             fs::write(&input, &parameters)?;
-            let status = crate::system::tools::hidden_command(executable)
+            let status = crate::tests::support::native_test("renium-capture-context-test")
                 .arg(&input)
                 .arg(&output)
                 .status()?;

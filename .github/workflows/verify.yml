@@ -229,70 +229,16 @@ jobs:
   # The build machine compiles for the Mac too. What only Apple's tools make of
   # such a build changes rarely, so a Mac makes it once and it is kept.
   macos-parts:
-    name: Look for the Mac's parts
+    name: Parts from a Mac
     if: github.event_name != 'pull_request' && vars.BUILD_MACHINE
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       contents: read
       actions: read
-    outputs:
-      name: ${{ steps.find.outputs.name }}
-      run: ${{ steps.find.outputs.run }}
-    steps:
-      - uses: actions/checkout@v6
-
-      # Pull requests of forks store their artifacts here as well; none of those
-      # is taken.
-      - id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          name=macos-parts-$(git ls-tree -r HEAD .cargo tools/macos-parts.sh tools/renium/build.rs tools/renium/native tools/renium/Cargo.toml tools/renium/Cargo.lock | git hash-object --stdin)
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id).workflow_run.id][0] // empty')
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "run=${run:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
-          echo "$name of run ${run:-none}"
-
-  macos-make-parts:
-    name: Make the Mac's parts
-    needs: macos-parts
-    if: needs.macos-parts.outputs.run == github.run_id
-    runs-on: ["self-hosted", "macOS", "ARM64"]
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          clean: false
-
-      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
-        with:
-          targets: x86_64-apple-darwin
-
-      # Self-hosted workspaces keep target directories between runs; prune old
-      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
-      - name: Bound the build cache
-        shell: pwsh
-        run: ./tools/prune-rust-cache.ps1
-
-      - name: Make the parts
-        env:
-          CARGO_BUILD_JOBS: "4"
-        run: |
-          nice sh tools/macos-parts.sh macos-parts
-          tar -czf macos-parts.tar.gz macos-parts
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ needs.macos-parts.outputs.name }}
-          path: macos-parts.tar.gz
-          compression-level: 0
-          retention-days: 30
+    uses: ./.github/workflows/macos-parts.yml
 
   macos-build:
     name: Build for the Mac
-    needs: [macos-parts, macos-make-parts]
-    if: ${{ !cancelled() && needs.macos-parts.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos-make-parts.result) }}
+    needs: macos-parts
     runs-on: ["self-hosted", "build", "aarch64-apple-darwin"]
     timeout-minutes: 45
     env:
@@ -335,8 +281,7 @@ jobs:
   # A release has a program for Intel Macs too, whose native part differs.
   macos-intel:
     name: Check the build for Intel Macs
-    needs: [macos-parts, macos-make-parts]
-    if: ${{ !cancelled() && needs.macos-parts.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos-make-parts.result) }}
+    needs: macos-parts
     runs-on: ["self-hosted", "build", "x86_64-apple-darwin"]
     timeout-minutes: 45
     env:
@@ -350,9 +295,11 @@ jobs:
   macos-tests:
     name: Rust tests (macOS)
     needs: macos-build
-    if: ${{ !cancelled() && needs.macos-build.result == 'success' }}
     runs-on: ["self-hosted", "macOS", "ARM64"]
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -364,9 +311,10 @@ jobs:
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: tests-aarch64-apple-darwin
+      - name: Fetch the tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh tools/fetch-artifact.sh tests-aarch64-apple-darwin
 
       - name: Test the CLI
         env:

@@ -54,8 +54,6 @@ pub(crate) fn weaken(pid: u32, ask: Weaken) -> Result<[u64; 2]> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn native_weak_player_regression_passes() {
         assert!(
