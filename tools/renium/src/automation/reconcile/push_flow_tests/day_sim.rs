@@ -2620,6 +2620,20 @@ impl<'a> Day<'a> {
         Ok(())
     }
 
+    /// Whether each script of Studio that held the line `mark` is one that the
+    /// files have with another text, so that only its copy is away.
+    fn has_new_text(&self, stood: &Tree, mark: &str) -> Result<bool> {
+        let [files, studio] = self.references()?;
+        let holds = |node: &Node| {
+            let mut lines = node.source.iter().flat_map(|text| text.lines());
+            lines.any(|line| line == mark)
+        };
+        let held = stood.nodes.iter().filter(|(_, node)| holds(node));
+        let mut held = held.map(|(id, _)| id).peekable();
+        Ok(held.peek().is_some()
+            && held.all(|id| files.contains_key(id) && studio.contains_key(id)))
+    }
+
     fn check(&mut self, before: &[Marks; 2], stood: &Tree, answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
@@ -2660,6 +2674,7 @@ impl<'a> Day<'a> {
                 && away.contains_key(mark)
                 && !named_anew.contains(mark)
                 && answer.yields == [false; 2]
+                && !self.has_new_text(stood, mark)?
             {
                 failures.push(format!("{mark} left Studio while it is away"));
             }
@@ -7264,10 +7279,10 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 17] = [
-        1660000052, 1660000181, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062,
-        1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067,
-        1560000534, 1560000671, 1550001706,
+    const FAILED: [u64; 18] = [
+        1660000052, 1660000181, 1660000207, 1660000426, 1650000294, 1630000179, 1620000059,
+        1620000062, 1610000203, 8600000457, 8600002152, 1540000567, 1540000163, 1550000351,
+        1560000067, 1560000534, 1560000671, 1550001706,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
