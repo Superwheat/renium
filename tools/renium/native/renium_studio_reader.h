@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include "renium_batch_pacer.h"
 #include "renium_reader_mutations.h"
+#include "renium_slot_windows.h"
 
 namespace renium_reader {
 using Create = SharedInstance*(__fastcall*)(void*, SharedInstance*, void*, bool);
@@ -133,17 +134,6 @@ class Scope
     std::vector<Created> created;
     std::shared_ptr<const Originals> forwarding;
     bool ownsGate = false, restored = true;
-
-    static void WriteSlot(void** slot, void* value)
-    {
-        DWORD previous = 0;
-        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &previous))
-            throw std::runtime_error("Cannot protect native reader factory slot");
-        InterlockedExchangePointer(slot, value);
-        DWORD ignored = 0;
-        if (!VirtualProtect(slot, sizeof(void*), previous, &ignored))
-            throw std::runtime_error("Cannot restore native reader factory protection");
-    }
 
     __declspec(noinline) static SharedInstance* __fastcall CreateBound(
         void* factory, SharedInstance* result, void* creationContext, bool flag)
@@ -330,7 +320,8 @@ public:
             if (std::find(installed.begin(), installed.end(), slot) != installed.end()) continue;
             installed.push_back(slot);
             restored = false;
-            WriteSlot(slot, reinterpret_cast<void*>(CreateBound));
+            if (!ExchangeSlot(slot, reinterpret_cast<void*>(CreateBound)))
+                throw std::runtime_error("Cannot change a native reader factory slot");
         }
         active.store(this, std::memory_order_release);
     }
@@ -361,13 +352,9 @@ public:
         restored = true;
         for (const auto slot : installed)
         {
-            DWORD previous = 0;
-            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &previous)) { restored = false; continue; }
-            InterlockedCompareExchangePointer(slot, reinterpret_cast<void*>(forwarding->at(slot)),
-                reinterpret_cast<void*>(CreateBound));
-            if (*slot != reinterpret_cast<void*>(forwarding->at(slot))) restored = false;
-            DWORD ignored = 0;
-            if (!VirtualProtect(slot, sizeof(void*), previous, &ignored)) restored = false;
+            const auto original = reinterpret_cast<void*>(forwarding->at(slot));
+            ExchangeSlot(slot, original, reinterpret_cast<void*>(CreateBound));
+            if (*slot != original) restored = false;
         }
         gate.store(restored ? 0 : 2, std::memory_order_release);
         ownsGate = false;

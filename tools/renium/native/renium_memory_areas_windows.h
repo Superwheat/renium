@@ -1,5 +1,5 @@
 #pragma once
-#include <Windows.h>
+#include "renium_slot_windows.h"
 
 // Wine takes pages that a program decommits out of their memory area, and each
 // piece of them that is committed again becomes an area of its own. Pages whose
@@ -15,12 +15,7 @@ static BOOL WINAPI resetPages(void* address, SIZE_T size, DWORD how)
 extern "C" __declspec(dllexport) DWORD WINAPI ReniumKeepPages(void*** slots)
 {
     for (; *slots; ++slots)
-    {
-        DWORD access = 0;
-        if (!VirtualProtect(*slots, sizeof(void*), PAGE_READWRITE, &access))
-            return GetLastError();
-        InterlockedExchangePointer(*slots, reinterpret_cast<void*>(resetPages));
-        VirtualProtect(*slots, sizeof(void*), access, &access);
-    }
+        if (!ExchangeSlot(*slots, reinterpret_cast<void*>(resetPages)))
+            return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
