@@ -55,6 +55,7 @@
 - `rbx inp` tells that a character died also when the game removes it at once. It said only that it was gone.
 - `rbx sc --crop` takes the path of a GUI element as answers print it, with `Players.NAME.PlayerGui` in front.
 - `rbx f Lighting` names the command that shows the service. It offered a search that finds nothing.
+- **`rbx gfx` keeps a level right beside the one before.** After `rbx gfx 9`, `rbx gfx 8` said 8, but Studio went back to 9 within half a second, and so did tests and films. The same happened with 4 after 3 and 21 after 20.
 - **`rbx rs --size` keeps the graphics level you set.** After `rbx gfx set --play 8` it filmed at the best level, 21, and nothing said so. Only where the level is automatic it still takes the best. A picture of something far off, which a low level does not draw, still takes the best and says so.
 - **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
 - On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.

@@ -1742,7 +1742,7 @@ do
 	local levels = { { Value = 0 }, { Value = 1 }, { Value = 2 } }
 	local rendering = { EditQualityLevel = levels[1], QualityLevel = levels[2] }
 	local RenderQuality = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRenderQuality.module.luau"))()
-	local graphics = RenderQuality.create(function() return rendering end, function() return {} end, levels)
+	local graphics = RenderQuality.create(function() return rendering end, function() return { SavedQualityLevel = levels[1] } end, levels)
 	local change = graphics.handle({ action = "set", values = { edit = 2, play = 2 } })
 	rendering.QualityLevel = levels[1]
 	local restored = graphics.handle({ action = "restore", guard = change })
