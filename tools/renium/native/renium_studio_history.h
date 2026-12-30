@@ -195,11 +195,13 @@ static constexpr std::array<Told, sizeof...(Slot)> Tellers(std::index_sequence<S
 }
 static constexpr auto tellers = Tellers(std::make_index_sequence<10>{});
 
-// Whether the history keeps its steps the way Steps says.
+// Whether the history keeps its steps the way Steps says. One that is switched
+// off has none.
 static bool Understood(const Steps& steps) {
     auto step = steps.all.begin();
     while (step != steps.all.end() && step != steps.undone) ++step;
-    if (steps.all.empty() || step != steps.undone) return false;
+    if (step != steps.undone) return false;
+    if (steps.all.empty()) return true;
     const auto& first = *steps.all.front();
     return first.empty() || (first.begin()->second.instance.get() == first.begin()->first
         && first.begin()->second.state >= 1 && first.begin()->second.state <= 4);

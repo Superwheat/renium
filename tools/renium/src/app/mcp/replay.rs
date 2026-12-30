@@ -154,13 +154,16 @@ fn changes_edit(line: &Line) -> bool {
 
 /// The last step that Studio can undo. Two in a row that chunks made differ,
 /// and one with changes of Studio itself is named after the one below it.
-const LAST_CHANGE: &str = "local _, name = game:GetService('ChangeHistoryService'):GetCanUndo() return `[{string.gsub(tostring(name), ' %(read%)$', '')}]`";
+/// Studio without a window can come without a history, and then keeps steps
+/// only between this and `undo`. Elsewhere there always is one, as a chunk
+/// begins with a waypoint.
+const LAST_CHANGE: &str = "local history = game:GetService('ChangeHistoryService') history:SetEnabled(true) local can, name = history:GetCanUndo() if not can and not history:GetCanRedo() then shared.reniumHistory = true end return `[{string.gsub(tostring(name), ' %(read%)$', '')}]`";
 
 /// Undoes so many steps as long as each is one that a chunk made, with those of
 /// Studio on top of them, and gives how many it left.
 fn undo(steps: usize) -> String {
     format!(
-        "local history, left = game:GetService('ChangeHistoryService'), {steps} while left > 0 do local _, name = history:GetCanUndo() local step, own = string.gsub(name or '', ' %(read%)$', '') if step ~= 'rbx l' and step ~= 'rbx l ' then break end history:Undo() left += own - 1 end return left"
+        "local history, left = game:GetService('ChangeHistoryService'), {steps} while left > 0 do local _, name = history:GetCanUndo() local step, own = string.gsub(name or '', ' %(read%)$', '') if step ~= 'rbx l' and step ~= 'rbx l ' then break end history:Undo() left += own - 1 end if shared.reniumHistory then shared.reniumHistory = nil history:SetEnabled(false) end return left"
     )
 }
 
@@ -606,8 +609,9 @@ fn play_round(
         let last_change = |exec: &mut Exec| exec(&in_edit(LAST_CHANGE, &place), None, false).text;
         let before = changes_edit(step).then(|| last_change(exec));
         let answered = answer(exec, &mut mine, args, step.stdin.as_deref());
-        if before.is_some_and(|before| before != last_change(exec)) {
-            *changed.entry(place.clone()).or_default() += 1;
+        if let Some(before) = before {
+            let steps = changed.entry(place.clone()).or_default();
+            *steps += usize::from(before != last_change(exec));
         }
         let failed = answered.facts.is_none();
         let sees = matches!(
