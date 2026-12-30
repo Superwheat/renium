@@ -180,6 +180,17 @@ impl Bench {
     }
 }
 
+/// Takes the script at `path` out of `project`, which may have it in the other
+/// form of its file: where that stands and what it holds.
+fn script_taken(project: &mut ProjectSnapshot, path: PathBuf) -> Option<(PathBuf, SnapshotEntry)> {
+    let path = match project.entries.contains_key(&path) {
+        true => path,
+        false => other_file_form(&path)?,
+    };
+    let source = project.entries.remove(&path)?;
+    Some((path, source))
+}
+
 fn ids(document: &SettingsBytecode) -> impl Iterator<Item = &str> {
     (document.instances.iter()).map(|row| row.settings_id.as_str())
 }
@@ -442,7 +453,7 @@ impl MovedAcross {
             let (Some(was), Some(stands)) = (was, stands) else {
                 continue;
             };
-            let Some(source) = self.files.entries.remove(&was) else {
+            let Some((was, source)) = script_taken(&mut self.files, was) else {
                 continue;
             };
             let folders = (stands.ancestors().skip(1)).take_while(|path| holds(path, &folder));
@@ -532,9 +543,10 @@ impl MovedAcross {
             }
             let mut now = bench.scripts(service, &held)?.into_iter();
             for was in files {
-                let source = was.as_ref().and_then(|was| merged.entries.remove(was));
-                vacated.extend(was);
-                if let (Some(source), Some(Some(now))) = (source, now.next()) {
+                let taken = was.clone().and_then(|was| script_taken(merged, was));
+                let stood = taken.as_ref().map(|(was, _)| was.clone());
+                vacated.extend(stood.or(was));
+                if let (Some((_, source)), Some(Some(now))) = (taken, now.next()) {
                     merged.entries.insert(now.clone(), source);
                     placed.push(now);
                 }

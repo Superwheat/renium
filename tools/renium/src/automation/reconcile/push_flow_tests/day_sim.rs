@@ -4289,6 +4289,54 @@ fn a_reference_of_a_pull_of_one_service_finds_its_target_again() -> Result<()> {
     Ok(())
 }
 
+/// The files moved a folder and removed what its script held, and the store it
+/// left is away, which gives that back to the script.
+#[test]
+fn a_moved_script_keeps_one_file_when_what_it_held_comes_back() -> Result<()> {
+    for edited in [false, true] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("kit", "Kit", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "kit"),
+                ("low", "Low", "ModuleScript", "code"),
+            ],
+        )?;
+        day.run("ps")?;
+        day.move_row("kit", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        day.edit_row(json!({"op": "remove", "service": "ServerStorage", "path": "low"}))?;
+        let kit = Path::new("src/ServerStorage/Kit");
+        if edited {
+            fs::write(day.root.join(kit).join("Code.luau"), "return 'files'\n")?;
+        }
+        let text = "return 'studio'\n";
+        day.studio
+            .borrow_mut()
+            .nodes
+            .get_mut("code")
+            .unwrap()
+            .source = Some(text.into());
+        fs::remove_file(day.root.join("instances/ReplicatedStorage.renium"))?;
+        day.start_deciding(ConflictSide::Studio)?;
+        let files = ["Code/Low.luau", "Code/init.luau"].map(|file| kit.join(file));
+        assert_eq!(day.scripts()?, files, "{edited}");
+        assert_eq!(
+            fs::read_to_string(day.root.join(&files[1]))?,
+            text,
+            "{edited}"
+        );
+        let studio = day.studio.borrow();
+        assert_eq!(
+            studio.nodes["code"].source.as_deref(),
+            Some(text),
+            "{edited}"
+        );
+        assert_eq!(studio.nodes["kit"].parent.as_deref(), Some("root2"));
+    }
+    Ok(())
+}
+
 #[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
@@ -6720,14 +6768,14 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
     run_seeds_and(
         6,
         &[
-            1610000117, 9, 11, 202, 455, 588, 813, 1017, 5000084, 5000089, 5000485, 6000107,
-            6000285, 6000464, 6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033,
-            6001276, 6001414, 6001976, 1054000134, 997100011, 998000001, 999000325, 999000677,
-            999000819, 1000001130, 1002000999, 1002001047, 1003001062, 1003001801, 1003002068,
-            1003002188, 1003002538, 1003002719, 1003002802, 1006000935, 1006003489, 1006005375,
-            1006006869, 6000094, 6000321, 6000384, 6000408, 6000581, 6000912, 7100113, 7200064,
-            7200509, 7200587, 7300117, 7300303, 7500062, 7900198, 8000053, 8000261, 8000347,
-            8100589, 8200529, 1006014453, 8311181, 8311968, 8312343,
+            1610000020, 1610000117, 9, 11, 202, 455, 588, 813, 1017, 5000084, 5000089, 5000485,
+            6000107, 6000285, 6000464, 6000589, 6000594, 6000769, 6000891, 6000900, 6000934,
+            6001033, 6001276, 6001414, 6001976, 1054000134, 997100011, 998000001, 999000325,
+            999000677, 999000819, 1000001130, 1002000999, 1002001047, 1003001062, 1003001801,
+            1003002068, 1003002188, 1003002538, 1003002719, 1003002802, 1006000935, 1006003489,
+            1006005375, 1006006869, 6000094, 6000321, 6000384, 6000408, 6000581, 6000912, 7100113,
+            7200064, 7200509, 7200587, 7300117, 7300303, 7500062, 7900198, 8000053, 8000261,
+            8000347, 8100589, 8200529, 1006014453, 8311181, 8311968, 8312343,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );

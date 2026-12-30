@@ -31,6 +31,7 @@
 - When you had moved a folder with a script to another service, and Studio had put that script into something you then deleted, deciding for the files keeps the script where the files have it. It was removed on both sides.
 - When `rbx ps` left a change of Studio alone, Live Sync or `rbx pl -s` then took it into the files, and Git or an undo took it out again, the next push removes it in Studio. It left it there, and the next sync brought it back into the files.
 - When a place opens as it was before you took a script into the files, and that script's file has since changed from a folder to a plain file or back, `rbx pl` keeps one file for it. The files got both, and Live Sync stopped with "Studio did not retain pushed project changes".
+- When you had moved a folder to another service and removed what one of its scripts held, and the file of the service it left is missing, deciding for Studio keeps Studio's text of that script. It got lost, and the script had two files.
 
 ## 0.8.0 - 2026-12-30
 
