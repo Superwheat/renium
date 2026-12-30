@@ -143,13 +143,13 @@ local function thingsIn(instance)
 	return things
 end
 
--- Without a graphics card a frame with shadows takes several times as long. So
--- they are off where only draw calls and triangles are asked for.
+-- Without a graphics card a frame with lamps and shadows takes several times as
+-- long. So they are off where only draw calls and triangles are asked for.
 local dimmed = {}
 local function dim()
 	local things = { { Lighting, "GlobalShadows" } }
 	for _, light in workspace:QueryDescendants("Light") do
-		things[#things + 1] = { light, "Shadows" }
+		things[#things + 1] = { light, "Enabled" }
 	end
 	for _, thing in things do
 		if thing[1][thing[2]] then
@@ -360,7 +360,12 @@ function scene.list(paths)
 	settle(0)
 	local now = look(FRAMES)
 	shaded = now[5]
-	return { things = told(things), looks = told(looks), kinds = told(kinds), now = now }
+	local list = told(things)
+	-- What holds all there is is always opened.
+	for index, node in if #paths == 0 then things else {} do
+		list[index].inner = told(childrenOf(node))
+	end
+	return { things = list, looks = told(looks), kinds = told(kinds), now = now }
 end
 
 function scene.open(number)
