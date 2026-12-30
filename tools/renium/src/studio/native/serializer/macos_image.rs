@@ -99,6 +99,8 @@ pub(super) struct Image {
     allocators: Vec<u64>,
     /// Where code calls what writes bytes to a stream.
     pub stream_writers: BTreeSet<u64>,
+    /// The instructions that Renium Studio changed, as the file has them.
+    changed: Vec<(u64, [u8; 4])>,
 }
 
 /// A reflected member: the words of its descriptor and of the objects that
@@ -319,9 +321,23 @@ impl Image {
             let section = self.section(address).filter(|section| section.code);
             let section = section.context("A changed instruction is outside of Studio's code")?;
             let at = section.offset + usize::try_from(address - section.address)?;
-            self.bytes[at..at + 4].copy_from_slice(word);
+            let here = &mut self.bytes[at..at + 4];
+            self.changed.push((address, (&*here).try_into()?));
+            here.copy_from_slice(word);
         }
         Ok(())
+    }
+
+    /// The code of a function as the file has it, and so a Studio that runs.
+    pub fn running(&self, function: u64) -> Option<Cow<'_, [u8]>> {
+        let mut code = self.function(function)?;
+        for (address, word) in &self.changed {
+            let at = address.checked_sub(function).map(|at| at as usize);
+            if let Some(at) = at.filter(|at| at + 4 <= code.len()) {
+                code.to_mut()[at..at + 4].copy_from_slice(word);
+            }
+        }
+        Some(code)
     }
 
     fn parse(path: &Path, mut bytes: Mapping) -> Result<Self> {
@@ -463,6 +479,7 @@ impl Image {
             initializers: BTreeSet::new(),
             allocators,
             stream_writers: stream_writers.into_iter().collect(),
+            changed: Vec::new(),
             bytes,
         };
         for (section, offsets) in started {

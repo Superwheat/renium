@@ -375,7 +375,7 @@ impl Memory {
             .map(|function| {
                 self.build
                     .image
-                    .function(*function)
+                    .running(*function)
                     .context("Studio's function is outside its executable; refusing the call")
             })
             .collect::<Result<Vec<_>>>()?;

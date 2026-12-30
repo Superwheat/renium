@@ -2814,8 +2814,11 @@ mod tests {
             let mut image = sample.image();
             assert_ne!(serializer(&image).ok(), Some(right), "{form}");
             let words = [&(execute + 4).to_le_bytes()[..], &there.to_le_bytes()].concat();
+            let running = image.function(execute).unwrap().to_vec();
             image.put_back(&words).unwrap();
             assert_eq!(serializer(&image).ok(), expected, "{form}");
+            assert_ne!(image.function(execute).unwrap(), running);
+            assert_eq!(*image.running(execute).unwrap(), running);
         }
     }
 
