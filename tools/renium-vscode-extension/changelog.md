@@ -6,17 +6,14 @@
 
 - **`rbx test --offline` now runs most game code without Studio.** Tests make and move instances (`Instance.new`, `Clone`, `PivotTo`, tags, attributes), hear their events in Studio's order, and cast rays, spheres and boxes against the parts of the place by their real shape. Frames, tweens, remotes, players with a character, a client's camera, health, data stores in memory, `RaycastParams`, `Content`, `Font`, `BrickColor`, `EncodingService` and more work too, checked value by value against Studio. `fire` sets off any event and `fake` stands in for what only Roblox has. A test named `NAME.client.spec.luau` runs as the client.
 - **Take a map out of a running test.** `rbx mep Workspace.Map -o map.rbxm --server` writes an instance as it is in Play, with what scripts built, and `model("map.rbxm")` loads it in an offline test.
+- **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
+- **`rbx ck -- COMMAND` checks a command before you have Studio.** Of `rbx l`, `lc`, `wait`, `play` and `test` it checks the options and the Luau: names that are nil where it runs, a module name that several modules have, requires that lead nowhere, functions no script has, and with `--types` how it uses the modules. `rbx ck -- bash turn.sh` runs a whole script with every `rbx` in it only checked, and lists the ones with a mistake.
 
 ### Improved
 
 - `Random` with a seed and `JSONEncode` give the same results in `rbx test --offline` as in Studio.
 - Tests without Studio that compute much with `CFrame` take less than half the time.
 - A long answer of `rbx test --offline` names the file that has all of it, as `rbx l` does.
-- **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
-- **`rbx ck -- COMMAND` checks a command before you have Studio.** Of `rbx l`, `lc`, `wait`, `play` and `test` it checks the options and the Luau: names that are nil where it runs, a module name that several modules have, requires that lead nowhere, functions no script has, and with `--types` how it uses the modules. `rbx ck -- bash turn.sh` runs a whole script with every `rbx` in it only checked, and lists the ones with a mistake.
-
-### Improved
-
 - `rbx ck --types` keeps what it found until a script or something it uses changes. A repeated check of a large game takes a fraction of a second, and one after a change reads only the scripts that can tell anything new. Checks of several agents share the results and take turns when little memory is free.
 - In a call with several commands, one whose Luau uses a module name that several modules have is refused before the first command runs.
 - **A kept check fails only when the game is wrong.** The sounds of the moment and things that vanish beside an input no longer fail it: `rbx do` tells them, and says once when one that came each time did not come.
