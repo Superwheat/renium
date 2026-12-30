@@ -179,6 +179,8 @@ upload a sound | opencloud-assets#Upload images
 make a model with ai | opencloud-assets#Generate
 unban | opencloud-resources#Bans
 rolling restart of servers | opencloud-resources#Restart
+publish the game | publishing#Publish a game
+publish a copy to another place | publishing#Publish a copy
 publish without studio | publishing#Publish without
 unsaved changes | publishing#Is the work
 wally packages | projects#Wally;rojo#Packages

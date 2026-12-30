@@ -14,7 +14,7 @@ Players get changes only from a publish, and a publish needs the user's authoriz
 
 If a collaborator still sees the old behavior, suspect the code, not the sync; `rbx oc fetch` shows what the cloud holds. Team Create undoes a move out of `Workspace.Terrain`: clone to the new parent and destroy the original.
 
-## Publish from Studio
+## Publish a game
 
 A game that is on Roblox is published from its own place: open that, push, publish. If it is open already, leave out the first line.
 
@@ -32,7 +32,7 @@ rbx --place lobby publish                          # one of several places
 - An answer without confirmation is no success: look at `rbx oc place history` before you try again. Do not change place settings or credentials to get around a refusal without authorization.
 - Apart from `--as new` a publish creates no places. It publishes no packages and restarts no servers ([opencloud-resources](opencloud-resources.md)).
 
-## Publish to another place
+## Publish a copy to another place
 
 ```powershell
 rbx publish --as 456                               # --saved only stores a version
