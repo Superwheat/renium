@@ -3982,6 +3982,7 @@ fn pull_direct_edit_into_files(
         state.live_sync().resume(context.id, std::iter::empty());
         return;
     };
+    let _selection = select_bridge_context(context, bridge);
     let mut pull_parameters = parameters.clone();
     pull_parameters["services"] = json!([service]);
     let wait = bridge_wait_seconds;
@@ -8637,6 +8638,38 @@ mod tests {
             .unwrap();
         assert_eq!(stopped["action"], "stop");
         studios.assert_calls_stayed_in_their_studios();
+        let _ = std::fs::remove_dir_all(&studios.root);
+    }
+
+    #[test]
+    fn a_direct_edit_is_pulled_from_the_studio_that_took_it() {
+        use crate::studio::bridge::routing_tests::{connect, edit_info};
+        if !runs_in_its_own_process("a_direct_edit_is_pulled_from_the_studio_that_took_it") {
+            return;
+        }
+        let studios = TwoStudios::open();
+        for (window, place) in [("gate-a", 21), ("gate-b", 22)] {
+            fixture_window(
+                connect(&studios.bridge, 1, edit_info(window, place)),
+                window,
+                Arc::clone(&studios.calls),
+                std::sync::mpsc::channel().0,
+            );
+        }
+        let (state, bridge) = (&studios.state, &studios.bridge);
+        for (id, window) in [(studios.b, "gate-b"), (studios.a, "gate-a")] {
+            (state.live_sync()).fixture_writing(id, &studios.root, Some(window));
+            studios.calls.lock_recover().clear();
+            let edit = json!({ "service": "Workspace" });
+            let mut result = json!({ "propertyUpdated": 1 });
+            let context = state.context(id).unwrap();
+            pull_direct_edit_into_files(&context, &edit, state, bridge, 0.1, &mut result);
+            let calls = studios.calls.lock_recover().clone();
+            assert!(!calls.is_empty(), "{result}");
+            for (asked, method, _) in calls {
+                assert_eq!(asked, window, "{method}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
