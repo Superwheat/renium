@@ -24,7 +24,7 @@ use crate::studio::headless::{self, Session};
 use crate::studio::native::serializer;
 use crate::system::LockRecover;
 
-/// The ID of what closes a menu or a file dialog.
+/// The ID of what closes a menu, a question or a file dialog.
 const CANCEL: &str = "cancel";
 /// What the 3D view is called, where the tools of plugins take their clicks.
 const VIEW: &str = "view";
@@ -321,6 +321,13 @@ struct Question {
 }
 
 impl Question {
+    /// Whether somebody has to answer it before Studio goes on.
+    fn waits(&self) -> bool {
+        self.file
+            || (self.answers.iter())
+                .any(|answer| answer.enabled != Some(false) && answer.text != "Cancel")
+    }
+
     fn told(&self) -> String {
         if self.file {
             return format!("{}. Give it with --file PATH", self.title);
@@ -343,7 +350,9 @@ struct Shown {
 }
 
 impl Shown {
-    fn made_plain(mut self) -> Self {
+    /// With a way to close what is open, which a question in a `window` always
+    /// has.
+    fn made_plain(mut self, window: bool) -> Self {
         let items = self.buttons.iter_mut().chain(&mut self.menu);
         items.for_each(Item::make_plain);
         let cancel = || Item {
@@ -358,6 +367,8 @@ impl Shown {
             question.answers.iter_mut().for_each(Item::make_plain);
             if question.file {
                 question.answers = vec![cancel()];
+            } else if window && question.answers.iter().all(|item| item.text != "Cancel") {
+                question.answers.push(cancel());
             }
         }
         self
@@ -409,7 +420,7 @@ impl Host {
             Self::Window(..) => serde_json::from_str(&self.window("list")?)?,
             Self::Engine(..) => serde_json::from_value(self.engine("plugins", json!({}))?)?,
         };
-        Ok(shown.made_plain())
+        Ok(shown.made_plain(matches!(self, Self::Window(..))))
     }
 
     /// What it shows at first: an engine that has just opened its place loads the
@@ -485,14 +496,55 @@ pub(crate) fn close_notice(pid: u32) -> Result<()> {
     let host = Host::Window(pid, serializer::target_name(pid, "")?);
     let until = Instant::now() + SETTLE_LIMIT;
     loop {
-        if let Some(question) = host.shown()?.question
-            && let ([answer], false) = (question.answers.as_slice(), question.file)
-        {
-            return host.window(&format!("press\n{}", answer.id)).map(drop);
+        if let Some(mut question) = host.shown()?.question {
+            question.answers.retain(|answer| answer.id != CANCEL);
+            if let [answer] = question.answers.as_slice() {
+                return host.window(&format!("press\n{}", answer.id)).map(drop);
+            }
         }
         ensure!(Instant::now() < until, "it was not found");
         thread::sleep(POLL);
     }
+}
+
+/// What a Studio with a window asks in it and waits for, with its answers.
+#[derive(Clone, PartialEq)]
+pub(crate) struct OpenQuestion {
+    pub(crate) text: String,
+    pub(crate) answers: Vec<String>,
+}
+
+/// The question in the window of Studio `pid`. A window that only tells how far
+/// something is has nothing to press, or nothing but Cancel.
+pub(crate) fn open_question(pid: u32) -> Result<Option<OpenQuestion>> {
+    let host = Host::Window(pid, serializer::target_name(pid, "")?);
+    let question = host.shown()?.question.filter(Question::waits);
+    Ok(question.map(|question| OpenQuestion {
+        text: question.told(),
+        answers: told(&question.answers),
+    }))
+}
+
+/// Gives the open question the answer called `name`, and says whether that
+/// closed it without an answer.
+pub(crate) fn answer_question(pid: u32, name: &str) -> Result<bool> {
+    let host = Host::Window(pid, serializer::target_name(pid, "")?);
+    let question = host.shown()?.question;
+    let question = question.context("Studio's window asks nothing now")?;
+    let answers = told(&question.answers).join(", ");
+    let shown = Shown {
+        question: Some(question.clone()),
+        ..Shown::default()
+    };
+    let answer = find(&shown, name)?
+        .filter(|answer| answer.enabled != Some(false))
+        .with_context(|| format!("Studio takes no answer \"{name}\" now, only: {answers}"))?;
+    host.window(&format!("press\n{}", answer.id))?;
+    let until = Instant::now() + SETTLE_LIMIT;
+    while Instant::now() < until && host.shown()?.question.as_ref() == Some(&question) {
+        thread::sleep(POLL);
+    }
+    Ok(answer.id == CANCEL || answer.text == "Cancel")
 }
 
 #[derive(Default, Deserialize)]
@@ -911,7 +963,9 @@ mod tests {
                 "answers": [{ "id": "answer:1", "text": "&Yes" }],
             },
         });
-        let mut shown = serde_json::from_value::<Shown>(shown).unwrap().made_plain();
+        let mut shown = serde_json::from_value::<Shown>(shown)
+            .unwrap()
+            .made_plain(false);
         let found = |shown: &Shown, name: &str| {
             let item = find(shown, name).unwrap()?;
             Some(item.id.clone())
@@ -928,6 +982,21 @@ mod tests {
         assert_eq!(found(&shown, "Sort"), None);
         let twins = find(&shown, "Twin").err().unwrap().to_string();
         assert!(twins.ends_with("lua_Tools_a, user_Fruit.v2.lua_Tools_b"));
+
+        let waits = |answers: Value| {
+            let shown = json!({ "question": { "text": "Uploading", "answers": answers } });
+            let shown = serde_json::from_value::<Shown>(shown)
+                .unwrap()
+                .made_plain(true);
+            let question = shown.question.unwrap();
+            (question.waits(), told(&question.answers).join(", "))
+        };
+        let grant = json!([{ "id": "answer:0", "text": "&Grant" }]);
+        assert_eq!(waits(grant), (true, "Grant, Cancel".to_owned()));
+        let busy = json!([{ "id": "answer:0", "text": "&Grant", "enabled": false }]);
+        assert_eq!(waits(busy), (false, "Grant (disabled), Cancel".to_owned()));
+        let cancel = json!([{ "id": "answer:0", "text": "&Cancel", "enabled": true }]);
+        assert_eq!(waits(cancel), (false, "Cancel".to_owned()));
 
         let state = |shown: &Shown| {
             State {
@@ -946,7 +1015,7 @@ mod tests {
         let id = found(&shown, "Fruit");
         assert_eq!(id.as_deref(), Some("user_Fruit.v2.lua_Tools_open"));
         shown.question = serde_json::from_value(json!({ "file": true, "title": "Open" })).unwrap();
-        shown = shown.made_plain();
+        shown = shown.made_plain(false);
         assert_eq!(found(&shown, "cancel").as_deref(), Some("cancel"));
 
         let lines = |lines: &[&str]| {

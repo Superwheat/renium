@@ -1094,6 +1094,11 @@ pub(super) fn unsent_answer(
     } else {
         "Studio differs, and no sync of these yet tells which side is newer"
     };
+    let first = if synced {
+        ""
+    } else {
+        "Others may have changed this place: before a choice for all of it, see what only Studio has, as the side not taken is lost. Where both hold work, write both into the file, then take the files' side by the id that a new `rbx ps` gives. "
+    };
     let counts = conflict_counts(conflicts);
     Map::from_iter([
         ("ok".into(), json!(false)),
@@ -1106,7 +1111,7 @@ pub(super) fn unsent_answer(
         (
             "next".into(),
             json!(format!(
-                "`rbx lon --resolve ID=studio|editor` (files = editor) decides each conflict and syncs, `--prefer studio|editor` all of them; `rbx cmp studio` shows the differences; `rbx ps FILE` sends another file by itself; `rbx pl -s {list} --replace-local` takes Studio's whole service, `rbx ps -s {list} --replace-studio` the files'."
+                "{first}`rbx lon --resolve ID=studio|editor` (files = editor) decides each conflict and syncs, `--prefer studio|editor` all of them; `rbx cmp studio` shows the differences; `rbx ps FILE` sends another file by itself; `rbx pl -s {list} --replace-local` takes Studio's whole service, `rbx ps -s {list} --replace-studio` the files'."
             )),
         ),
     ])
