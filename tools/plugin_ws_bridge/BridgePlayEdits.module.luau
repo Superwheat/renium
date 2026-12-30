@@ -303,6 +303,40 @@ function BridgePlayEdits.create(context)
 		return { ok = true, shown = shown, clones = clones, kept = kept, missing = missing }
 	end
 
+	-- In a test: which of these scripts have another text here. One that is not
+	-- there any more may have gone in the game itself.
+	function api.otherScripts(params)
+		local others = {}
+		for _, wanted in params.scripts do
+			local known, service = pcall(game.FindService, game, wanted.path[1])
+			local found = if known then { service } else {}
+			for index = 2, #wanted.path do
+				local below = {}
+				for _, parent in found do
+					for _, child in parent:GetChildren() do
+						if child.Name == wanted.path[index] then
+							table.insert(below, child)
+						end
+					end
+				end
+				found = below
+			end
+			local differs = false
+			for _, instance in found do
+				if instance.ClassName == wanted.class then
+					differs = (instance :: any).Source ~= wanted.source
+					if not differs then
+						break
+					end
+				end
+			end
+			if differs then
+				table.insert(others, table.concat(wanted.path, "."))
+			end
+		end
+		return { ok = true, others = others }
+	end
+
 	return api
 end
 

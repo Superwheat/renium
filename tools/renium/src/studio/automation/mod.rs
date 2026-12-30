@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use full_moon::ast;
 use serde_json::{Map, Value, json};
 
@@ -4600,8 +4600,19 @@ enum LaunchOutcome {
 
 enum AttemptOutcome {
     AlreadyRunning(Value),
-    Started { result: Value, requested: Instant },
-    Ignored { reason: String, requested: Instant },
+    Started {
+        result: Value,
+        requested: Instant,
+    },
+    Ignored {
+        reason: String,
+        requested: Instant,
+    },
+    /// Its server did not get the scripts it was to try.
+    OtherScripts {
+        reason: String,
+        requested: Instant,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4686,6 +4697,16 @@ fn start_play_with_retries(
                     result["retryReason"] = json!(last_reason);
                 }
                 result
+            }
+            AttemptOutcome::OtherScripts { reason, requested } => {
+                log_global(1, format_args!("[renium] The test starts again: {reason}"));
+                ensure!(
+                    last_reason != reason,
+                    "The session was ended twice: {reason}"
+                );
+                first_request.get_or_insert(requested);
+                last_reason = reason;
+                continue;
             }
             AttemptOutcome::Ignored { reason, requested } => {
                 log_global(
@@ -4903,10 +4924,23 @@ fn start_attempt(
         Ok(LaunchOutcome::Started(mut result)) => {
             note();
             let edit = &launch.edit_runtime_id;
+            let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
             if let Some(trial) = &args.trial {
+                let missed = tried.is_ok().then(|| {
+                    let mut missed = servers
+                        .iter()
+                        .map(|server| trial.missed(bridge, &server.id));
+                    missed.find(|missed| !missed.is_empty())
+                });
+                if let Some(missed) = missed.flatten() {
+                    stop_play_session(bridge, edit, Some(&launch.nonce), wait)?;
+                    sessions::failed(edit);
+                    let reason = format!("its server had another text of {}", missed.join(", "));
+                    return Ok(AttemptOutcome::OtherScripts { reason, requested });
+                }
                 sessions::tries(edit, &trial.asked, &trial.said);
                 if let Err(error) = tried {
-                    cancel_test_launch_best_effort(bridge, launch, wait);
+                    stop_play_session(bridge, edit, Some(&launch.nonce), wait)?;
                     sessions::failed(edit);
                     return Err(error.context(format!(
                         "The session was ended, for the scripts of {} are not in it",
@@ -4926,7 +4960,6 @@ fn start_attempt(
                     result["stillRandom"] = json!(trial.varies);
                 }
             }
-            let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
             sessions::runs_in(edit, servers.into_iter().map(|server| server.id).collect());
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
@@ -4990,7 +5023,9 @@ pub(crate) fn start_fixture_launch(
     )? {
         AttemptOutcome::Started { result, .. } => Ok(result),
         AttemptOutcome::AlreadyRunning(status) => bail!("a session already runs: {status}"),
-        AttemptOutcome::Ignored { reason, .. } => bail!("{reason}"),
+        AttemptOutcome::Ignored { reason, .. } | AttemptOutcome::OtherScripts { reason, .. } => {
+            bail!("{reason}")
+        }
     }
 }
 

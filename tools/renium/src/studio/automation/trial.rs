@@ -6,10 +6,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::validate_luau_syntax;
 use crate::automation::luau_random as random;
@@ -17,6 +19,7 @@ use crate::automation::tools::{has_script_extension, relative, script_by_name, s
 use crate::editor::paths::infer_source_script;
 use crate::project::config::{self, LoadedProject};
 use crate::project::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
+use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::headless;
 use crate::studio::native::serializer::{self, probes};
 use crate::studio::native::test_copy::{self, Swap};
@@ -24,6 +27,10 @@ use crate::system::files::atomic_write_file;
 
 /// How many scripts an answer names.
 const NAMED: usize = 6;
+/// How many scripts the server of a test is asked for, and up to which size.
+const LOOKS_AT: usize = 8;
+const LOOKED_THROUGH: usize = 1 << 18;
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What a start runs in place of the project's scripts.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -316,6 +323,32 @@ impl Trial {
             engine.expect_test(false);
         }
         tried
+    }
+
+    /// Which of these scripts the server of a test that has begun does not have.
+    pub(super) fn missed(&self, bridge: &BridgeServer, server: &str) -> Vec<String> {
+        let mut left = LOOKED_THROUGH;
+        let scripts = self.swaps.iter().filter_map(|swap| {
+            let source = swap.source.as_ref()?;
+            left = left.checked_sub(source.len())?;
+            Some(json!({ "path": swap.path, "class": swap.class, "source": source }))
+        });
+        let scripts = scripts.take(LOOKS_AT).collect::<Vec<_>>();
+        if scripts.is_empty() {
+            return Vec::new();
+        }
+        let answer = bridge.call_for_runtime_with_timeout(
+            "otherScripts",
+            json!({ "scripts": scripts }),
+            BridgeTarget::Server,
+            server,
+            Some(PATIENCE),
+        );
+        // A server that is busy does not end a test that may well be right.
+        let others = answer.ok().map(|mut answer| answer["others"].take());
+        others
+            .and_then(|others| serde_json::from_value(others).ok())
+            .unwrap_or_default()
     }
 
     /// What a start with these `--with` and `--random` runs, None with neither.

@@ -5296,6 +5296,7 @@ function BridgePluginRuntime.start(context)
 	})
 	Config.bridgeMethodHandlers.editedInterface = playEdits.editedInterface
 	Config.bridgeMethodHandlers.showEditedInterface = playEdits.showEditedInterface
+	Config.bridgeMethodHandlers.otherScripts = playEdits.otherScripts
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
 	Config.bridgeMethodHandlers.groundMoves = Config.looks.ground
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
