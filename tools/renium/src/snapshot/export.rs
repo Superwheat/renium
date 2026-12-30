@@ -37,7 +37,7 @@ use crate::project::sourcemap::{generate_project_sourcemap, is_left_to_rojo};
 use crate::project::storage::store_key;
 use crate::project::structural::{
     MovedReference, NamedById, is_to_moved, moved_references_between_documents,
-    rewrite_moved_references, store_paths, stores_named_by_id,
+    rewrite_moved_references, store_paths,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
@@ -1225,7 +1225,7 @@ impl ExportProjectStage {
                 else {
                     continue;
                 };
-                let by_id = NamedById::of([&document], &taken.stores, &taken.placed);
+                let by_id = NamedById::of(&document.instances, &taken.stores, &taken.placed);
                 let is_it = is_to_moved(&taken.stores);
                 let mut changed = false;
                 for instance in &mut document.instances {
@@ -1309,31 +1309,31 @@ impl ExportProjectStage {
         }
         let placed = stores.values().next();
         let placed = placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
-        let mut targets = BTreeMap::new();
+        let target = |key: &str| {
+            let Some(file) = stores.get(key) else {
+                return Ok(None);
+            };
+            let store = file.strip_prefix(project_root)?;
+            let root = match is_pulled(store) {
+                true => &self.project_root,
+                false => project_root,
+            };
+            SettingsBytecode::held_structure(&fs::read(root.join(store))?).map(Some)
+        };
         for store in returned {
             let path = self.project_root.join(&store);
-            let mut document = SettingsBytecode::read_file(&path)?;
-            for key in stores_named_by_id(&document, &placed) {
-                let Some(file) = stores.get(&key).filter(|_| !targets.contains_key(&key)) else {
-                    continue;
-                };
-                let target = file.strip_prefix(project_root)?;
-                let root = match is_pulled(target) {
-                    true => &self.project_root,
-                    false => project_root,
-                };
-                let target = SettingsBytecode::read_structure_file(&root.join(target))?;
-                targets.insert(key, target);
-            }
-            let by_id = NamedById::of([&document], &targets, &placed);
-            let mut changed = false;
-            let rows = document.instances.iter_mut();
-            for row in rows.filter(|row| row.class_name != "PackageLink") {
-                changed |= by_id.refer(&mut row.properties);
-                changed |= by_id.refer(&mut row.attributes);
-            }
-            if changed {
-                write_bytes_if_changed(&path, &encode_settings_bytecode(&document)?)?;
+            let last = (self.last_sync.as_ref()).and_then(|last| last.kept(&store));
+            let services = stores.keys().filter_map(|key| key.split('/').next());
+            let pulled = fs::read(&path)?;
+            let named = crate::automation::reconcile::led_to_their_targets(
+                &pulled,
+                last.as_deref().map(Vec::as_slice),
+                services,
+                &placed,
+                target,
+            )?;
+            if let Some(named) = named {
+                write_bytes_if_changed(&path, &named)?;
                 referred.push(store);
             }
         }

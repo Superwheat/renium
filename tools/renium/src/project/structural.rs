@@ -1,5 +1,6 @@
+use std::borrow::Borrow;
 use std::cell::LazyCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ahash::{AHashMap, AHashSet};
@@ -101,7 +102,7 @@ pub(crate) struct NamedById<'a> {
 }
 
 /// The store a reference by an id leads into, and that id.
-fn named_by_id<'a>(
+pub(crate) fn named_by_id<'a>(
     reference: &'a Map<String, Value>,
     placed: &'a PlacedStores,
 ) -> Option<(&'a str, &'a str)> {
@@ -112,36 +113,15 @@ fn named_by_id<'a>(
     ))
 }
 
-/// The stores that the references of `holder` by an id lead into, by their
-/// `store_key`.
-pub(crate) fn stores_named_by_id(
-    holder: &SettingsBytecode,
-    placed: &PlacedStores,
-) -> BTreeSet<String> {
-    let mut stores = BTreeSet::new();
-    for row in &holder.instances {
-        for value in row.properties.values().chain(row.attributes.values()) {
-            for_each_reference(value, &mut |reference| {
-                if let Some((store, _)) = named_by_id(reference, placed)
-                    && !stores.contains(store)
-                {
-                    stores.insert(store.to_string());
-                }
-            });
-        }
-    }
-    stores
-}
-
 impl<'a> NamedById<'a> {
     /// Those of the `stores` that the references of the `holders` name so.
     pub(crate) fn of<'d>(
-        holders: impl IntoIterator<Item = &'d SettingsBytecode>,
-        stores: &BTreeMap<String, SettingsBytecode>,
+        holders: impl IntoIterator<Item = &'d SettingsBytecodeInstance>,
+        stores: &BTreeMap<String, impl Borrow<SettingsBytecode>>,
         placed: &'a PlacedStores,
     ) -> Self {
         let mut named = BTreeMap::<String, HashSet<String>>::new();
-        for row in holders.into_iter().flat_map(|holder| &holder.instances) {
+        for row in holders {
             for value in row.properties.values().chain(row.attributes.values()) {
                 for_each_reference(value, &mut |reference| {
                     let named_by_id = named_by_id(reference, placed);
@@ -155,12 +135,13 @@ impl<'a> NamedById<'a> {
             }
         }
         let places = named.into_iter().map(|(store, ids)| {
-            let instances = &stores[&store].instances;
+            let document: &SettingsBytecode = stores[&store].borrow();
+            let instances = &document.instances;
             let rows = (instances.iter().enumerate())
                 .filter(|(_, instance)| ids.contains(&instance.settings_id))
                 .map(|(row, _)| row)
                 .collect::<Vec<_>>();
-            let places = placed.paths(&stores[&store], &store, &rows).into_iter();
+            let places = placed.paths(document, &store, &rows).into_iter();
             let places = places.map(|(row, place)| (instances[row].settings_id.clone(), place));
             (store, places.collect())
         });
