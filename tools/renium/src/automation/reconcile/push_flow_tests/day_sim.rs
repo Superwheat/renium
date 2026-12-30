@@ -6310,6 +6310,38 @@ fn a_decision_for_the_files_stands_when_studio_opens_an_older_save() -> Result<(
     Ok(())
 }
 
+/// A pull of one service cannot say whether Studio moved to another what it no
+/// longer has there. What the files had removed too did not move.
+#[test]
+fn what_both_sides_removed_stays_so_when_studio_opens_an_older_save() -> Result<()> {
+    for (row, command) in [(false, "lon"), (false, "ps"), (true, "lon"), (true, "ps")] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("code", "Code", "ModuleScript", "box"),
+                ("rest", "Rest", "ModuleScript", "root"),
+            ],
+        )?;
+        day.save()?;
+        match row {
+            true => day.edit_row(
+                json!({"op": "remove", "service": "ReplicatedStorage", "path": "code"}),
+            )?,
+            false => fs::remove_file(day.root.join("src/ReplicatedStorage/Box/Code.luau"))?,
+        }
+        day.studio.borrow_mut().nodes.remove("code");
+        day.run("pl ReplicatedStorage")?;
+        day.reopen()?;
+        day.run(command)?;
+        let left = ["Box", "Rest"].map(|name| format!("ReplicatedStorage/{name}"));
+        let left = BTreeSet::from(left);
+        assert_eq!(day.stand()?, [left.clone(), left], "{row} {command}");
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6376,8 +6408,8 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 14] = [
-        1542000210, 1580000279, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
+    const FAILED: [u64; 15] = [
+        1542000210, 1570000274, 1580000279, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
         8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
