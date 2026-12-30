@@ -25,6 +25,7 @@
 - The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
 - A conflict you decided for the files stays decided when Studio opens an older save of the place. What the decision had removed came back or was asked again, and what it had kept could go from the files.
 - A script deleted in the files and in Studio stays deleted when Studio opens an older save of the place. It came back when a pull of one service (`rbx pl -s`) had come before.
+- After `rbx pl -s`, a script you deleted is still asked about when Studio had moved it into a folder that you moved to another service. The next push took it along, and the sync after that brought it back.
 
 ## 0.8.0 - 2026-12-30
 

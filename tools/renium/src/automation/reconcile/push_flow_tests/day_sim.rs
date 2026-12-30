@@ -6342,6 +6342,37 @@ fn what_both_sides_removed_stays_so_when_studio_opens_an_older_save() -> Result<
     Ok(())
 }
 
+/// Studio moved the script that the files removed into a folder that they moved
+/// to another service. A pull leaves that to be decided, and so do those after.
+#[test]
+fn a_pull_leaves_a_removed_script_that_studio_moved_to_be_decided() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("code", "Code", "ModuleScript", "root"),
+            ("rest", "Rest", "ModuleScript", "root"),
+        ],
+    )?;
+    fs::remove_file(day.root.join("src/ReplicatedStorage/Code.luau"))?;
+    let into = Some("box".into());
+    (day.studio.borrow_mut().nodes.get_mut("code").unwrap()).parent = into;
+    day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    for command in ["pl ReplicatedStorage", "pl", "ps"] {
+        let answer = day.run(command)?;
+        assert!(answer.contains("onflict"), "{command}: {answer}");
+        let [files, studio] = day.stand()?;
+        assert!(!files.iter().any(|place| place.ends_with("Code")));
+        assert!(studio.contains("ReplicatedStorage/Box/Code"));
+    }
+    day.start_deciding(ConflictSide::Editor)?;
+    let left = ["ReplicatedStorage/Rest", "ServerStorage/Box"].map(String::from);
+    let left = BTreeSet::from(left);
+    assert_eq!(day.stand()?, [left.clone(), left]);
+    Ok(())
+}
+
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     const FAILED: [u64; 54] = [
@@ -6384,8 +6415,8 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
     const FAILED: [u64; 10] = [
-        1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976, 1054000995,
-        1054001033, 8800000509,
+        1590000551, 1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976,
+        1054000995, 1054001033, 8800000509,
     ];
     run_seeds_and(6, &FAILED, |seed, log| {
         run_day(seed, [false, true, false, false], log).map_err(|error| told(&error))
@@ -6409,8 +6440,9 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
     const FAILED: [u64; 15] = [
-        1542000210, 1570000274, 1580000279, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
-        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
+        1542000210, 1570000274, 1580000279, 8700000556, 8700001562, 8700002282, 8700003568,
+        8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
+        8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
