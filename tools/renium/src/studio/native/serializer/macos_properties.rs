@@ -1,6 +1,5 @@
 //! macOS reflection discovery lives in the Rust host. The in-process helper
 //! performs bounded memory copies and owns only the engine's C++ ABI calls.
-use super::super::arm64_flow::Source as _;
 use super::super::functions::FunctionInput;
 use super::super::macos_deadline;
 use super::super::{NativeOperationUnavailable, TaskContextUnavailable};
