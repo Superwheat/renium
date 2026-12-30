@@ -1394,6 +1394,11 @@ impl Word {
         }
         let mut classes = rbx_reflection_database::get().ok()?.classes.keys();
         if let Some(class) = classes.find(|name| name.eq_ignore_ascii_case(text)) {
+            if super::target::check_service(class).is_ok() {
+                return Some(format!(
+                    "Nothing in a service is named {class}; `rbx tr {class}` shows the service itself"
+                ));
+            }
             return Some(format!(
                 "Nothing is named {class}; is:{class} finds instances of that class"
             ));

@@ -2,13 +2,35 @@
 
 ## Unreleased
 
+### New
+
+- **`rbx ck --types --with FOLDER` says what a changed copy of some scripts does to the project.** The folder needs only the changed scripts, laid out like the project; `Shop=try/Shop.luau` names one. You see the type errors the change adds, also in the scripts that use what changed, and those that went. What the project has anyway is only counted. Git is not needed, and the project stays as it is.
+- **`rbx ck -- COMMAND` checks a command before you have Studio.** Of `rbx l`, `lc`, `wait`, `play` and `test` it checks the options and the Luau: names that are nil where it runs, a module name that several modules have, requires that lead nowhere, functions no script has, and with `--types` how it uses the modules. `rbx ck -- bash turn.sh` runs a whole script with every `rbx` in it only checked, and lists the ones with a mistake.
+
 ### Improved
 
 - **A test on a console, a phone or a tablet starts with what such a player has, and with nothing else.** `rbx play -s --device "Xbox One"` has its gamepad from the game's first line on, and on all three keyboard and mouse stay off, also after a key you send, which still arrives. A game that chooses its interface by the player's input showed the one for a keyboard until a button was pressed, and one key brought it back.
 - `changed` in the answer of `rbx inp` has the whole way of a gamepad's selection, and with a gamepad in use it always says whether the virtual cursor is on, when it switched and what it is over.
+- `rbx ck --types` keeps what it found until a script or something it uses changes. A repeated check of a large game takes a fraction of a second, and one after a change reads only the scripts that can tell anything new. Checks of several agents share the results and take turns when little memory is free.
+- In a call with several commands, one whose Luau uses a module name that several modules have is refused before the first command runs.
+- **A kept check fails only when the game is wrong.** The sounds of the moment and things that vanish beside an input no longer fail it: `rbx do` tells them, and says once when one that came each time did not come.
+- After an update the checks of the version before go on as they are, with nothing to accept. A value they never compared is named once, with what it is now.
+- `rbx do` gives its result in the first line, and again in the last one when notes on sounds or memory follow.
+- Answers say less about sounds: the loudest first, none that are too far away to be heard, and one line for all that share a fault. Faults in `looksWrong` that you were told before take a few words each.
+- `rbx wait` and `--until` say how the value went when they end unmet, such as "`State` was Idle, from 12 s on Waiting", and tell after 60 s when nothing has changed yet.
+- `rbx co -e` lists the errors of the server and all clients.
+- **`perf` measures Studio on one group of processors.** Where a computer's processors fall into groups with a cache each, as on many Ryzens, Windows and Linux move Studio between them, and one scene measured far apart within minutes. `rbx perf` and chunks that time frames now hold Studio on one group while they measure, and `processors` names it. `others` counts what other programs took of that group. On a Mac, which lets nobody choose, `efficiencyCores` says when much of Studio's work ran on the slow cores.
+- **Films say how they were made.** `rs`, `re` and `rf` name the graphics `level`, and `re` and `rf` tell in `gameTime` from when to when a film runs by `workspace:GetServerTimeNow()`, for `--at-game`.
+- Films last up to an hour (`--max-seconds 3600`), no longer 5 minutes, and a longer time is refused before anything starts.
+- `slowestFrames` of `rbx perf` ranks frames by the game's part. A frame that Renium or Studio made long, as when a command loads, stands under `notTheGames`, and `recorder` says when starting, ending and reading the recording held the game up.
+- **`rbx publish` tells at once when Studio asks something first**, such as whether the game may use your assets. It answers within seconds with the question and the possible answers, and Renium never agrees by itself. `rbx publish --answer "TEXT"` gives the answer you chose and waits for the publish; `rbx publish --answer` alone goes on after you answered in Studio. When Roblox does not let the game use an asset, the answer names it. Before, it waited ten minutes without a word.
+- While a publish takes longer, `rbx publish` says every 30 seconds how long it runs, and `rbx status` shows that it is under way or waits for an answer. `rbx publish --as` ends about two seconds sooner.
+- The first `rbx ps` or Live Sync with a place that the files were never synced with, such as the real game after work in a test place, no longer asks about scripts that only the files changed. It knows them by the project's Git history or by the last sync with the other place. A script that others changed in the place still comes as a conflict, and the answer says how to keep both sides.
+- `rbx so PLACE_ID` for a place that is not the project's own names the option that takes the next commands there: `rbx --place PLACE_ID ps`.
 - **`rbx play --with` and `--random` run in an ordinary Play.** With one player they no longer start a server of their own and two more Studios: the test runs in the open Studio, starts as fast as any Play, and its player has the saves of your account (`--saves copy` keeps them as they are). The project and the Edit window stay untouched as before.
 - An agent's call waits up to three minutes, not one, for `rbx go`, `rbx wait` and other commands with a time limit of their own, so a long walk or wait no longer takes a second call.
 - `rbx docs` takes questions that name an option, such as `rbx docs play --saves copy`.
+- `rbx cmp studio` names the place it compared, so you see when it was not the one you meant.
 - The guide for agents says to publish a game from its own place: open it, push, publish. `rbx publish --as` is for a file that is on Roblox nowhere yet, or for a place you named.
 - An update lets commands that are running finish first, for a minute at most, and says what it waits for. Before, it cut them off.
 - On Windows the first command of a new agent chat takes about half as long: Renium's background process no longer ends with the chat before. It also needs up to 10 MB less memory.
@@ -16,8 +38,16 @@
 
 ### Fixed
 
+- Outside a project `rbx ck --types FOLDER` says which command checks the folder. The advice to pass `-r DIR`, which many commands took only in front of their name, now shows where it goes.
+- A check kept by an earlier version whose answer was only `<varies>` no longer fails on every run.
+- `rbx inp` tells that a character died also when the game removes it at once. It said only that it was gone.
+- `rbx sc --crop` takes the path of a GUI element as answers print it, with `Players.NAME.PlayerGui` in front.
+- `rbx f Lighting` names the command that shows the service. It offered a search that finds nothing.
+- **`rbx rs --size` keeps the graphics level you set.** After `rbx gfx set --play 8` it filmed at the best level, 21, and nothing said so. Only where the level is automatic it still takes the best. A picture of something far off, which a low level does not draw, still takes the best and says so.
 - **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
 - On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.
+- `rbx publish` ends with an error when Studio is closed during the publish, or when the question in its window is closed without an answer. It waited until its ten minutes were over.
+- `rbx sp cancel` closes a question of Studio that has no Cancel button.
 - On Linux a command that waited for an update no longer ends with "Could not start the Renium daemon".
 - On Windows, after an update from 0.7.9 or older that opened Studio again, Renium's background process runs from the installed program, no longer from a copy in the temporary folder.
 - In a test with `--saves copy` a save no longer waits several seconds, or fails, while Studio's Edit window does not answer.
@@ -41,6 +71,8 @@
 - `rbx do` undoes a change in the Edit window after every run, also when it only sets attributes, tags or terrain. From the second run on such a change stayed in the place.
 - `rbx do` no longer takes "place not saved" for something that changed, and no longer says of a change it had undone that it was not.
 - `rbx bs StarterPlayer .` sets the service itself again, and `--null` takes a `Position`, an `Orientation` or a `ClockTime` back to its default. Both were refused.
+- After `rbx bep`, the first `rbx lon` no longer brings back a script whose file you deleted, in a service that has no store file.
+- In a service without a store file, `rbx ps` no longer removes a script from Studio when you put a first script below it.
 - When Git took a store away while something its references name was renamed, `rbx pl` now gives those references the new path. Before, they kept the old one, and a later pull changed the store without anybody's edit.
 - The check after a push now also finds a value that Studio did not take in one of several instances with the same name and the same content.
 - A conflict you decided for the files stays decided when Studio opens an older save of the place. What the decision had removed came back or was asked again, and what it had kept could go from the files.
@@ -48,6 +80,13 @@
 - After `rbx pl -s`, a script you deleted is still asked about when Studio had moved it into a folder that you moved to another service. The next push took it along, and the sync after that brought it back.
 - A folder no longer goes in Studio and in the files after an `rbx pl` beside a conflict, when Studio had moved a script into it that you had deleted.
 - `rbx pl` no longer brings back a script you deleted when Studio had moved or renamed it. It names the deletion under `keptFiles`, and asks when Studio had also edited the script.
+- `rbx f Place.rbxl QUERY` searches that place file, as `rbx q` does. It searched the project for something called `Place.rbxl` and could say that nothing is named `Lighting`.
+- `rbx tr` and `rbx in` take `--where` beside a path below a service, as in `rbx tr Workspace Map --where is:Light`.
+- When you had moved a folder with a script to another service, and Studio had put that script into something you then deleted, deciding for the files keeps the script where the files have it. It was removed on both sides.
+- When `rbx ps` left a change of Studio alone, Live Sync or `rbx pl -s` then took it into the files, and Git or an undo took it out again, the next push removes it in Studio. It left it there, and the next sync brought it back into the files.
+- When a place opens as it was before you took a script into the files, and that script's file has since changed from a folder to a plain file or back, `rbx pl` keeps one file for it. The files got both, and Live Sync stopped with "Studio did not retain pushed project changes".
+- When you had moved a folder to another service and removed what one of its scripts held, and the file of the service it left is missing, deciding for Studio keeps Studio's text of that script. It got lost, and the script had two files.
+- When Git brings back a service's file from before a script that the last push sent, and that script now holds a new one, it stays a script. `rbx lon` said the files had a folder there, and `rbx pl` could remove its file.
 
 ## 0.8.0 - 2026-12-30
 

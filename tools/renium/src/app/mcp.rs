@@ -276,11 +276,24 @@ unsafe impl Sync for CommandJob {}
 
 #[cfg(windows)]
 impl CommandJob {
+    /// Only the command itself stays in the job: the daemon or the Studio it
+    /// starts must outlive the server.
     pub(crate) fn new() -> io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+
+        Self::limited(JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+    }
+
+    /// A job that everything a command starts stays in.
+    pub(crate) fn whole() -> io::Result<Self> {
+        Self::limited(0)
+    }
+
+    fn limited(flags: u32) -> io::Result<Self> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         };
 
         // SAFETY: both arguments are optional; null asks for an unnamed job
@@ -292,10 +305,7 @@ impl CommandJob {
         let job = Self(job);
         // SAFETY: the structure is plain data for which all zeroes means no limits.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        // Only the command itself stays in the job: the daemon or the Studio
-        // it starts must outlive the server.
-        limits.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | flags;
         // SAFETY: the pointer and the size describe `limits`, which outlives the call.
         let set = unsafe {
             SetInformationJobObject(
@@ -946,10 +956,12 @@ impl Server {
                     }],
                 };
                 let errors = checks::errors(&answer.text);
+                let also = checks::came_with(&args, &answer.text).names;
                 ran.extend(lines.into_iter().map(|line| Ran {
                     number: step.number,
                     line,
                     errors: errors.clone(),
+                    also: also.clone(),
                 }));
             }
             owned.after(&args, &answer);

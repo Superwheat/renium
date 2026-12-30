@@ -1363,9 +1363,11 @@ fn copy_sides(
         let copy = within.join(copies.len().to_string());
         if name == "studio" {
             let place = copy.with_extension("rbxl");
-            held = super::publish::copy_open_place(&place, project, beside.clone())?;
+            let open;
+            (held, open) = super::publish::copy_open_place(&place, project, beside.clone())?;
             *side = if held.is_some() { copy } else { place };
-            copies.push((side.clone(), STUDIO.to_string()));
+            let open = open.map_or_else(|| STUDIO.to_string(), |open| format!("{STUDIO} ({open})"));
+            copies.push((side.clone(), open));
         } else {
             copies.push((copy.clone(), name.clone()));
             super::version_control::checkout_revision(project, &name, &copy)?;
@@ -1375,8 +1377,20 @@ fn copy_sides(
     Ok(held)
 }
 
-/// The name of the open place as a side of a comparison.
+/// The name of the open place as a side of a comparison, which that of the
+/// place follows in brackets.
 const STUDIO: &str = "Studio";
+
+/// Whether this side is the open place. No Git revision has a space.
+fn is_studio(side: &str) -> bool {
+    side.strip_prefix(STUDIO)
+        .is_some_and(|place| place.is_empty() || place.starts_with(" ("))
+}
+
+/// The side's name where it has stood in full before.
+pub(super) fn short_side(side: &str) -> &str {
+    if is_studio(side) { STUDIO } else { side }
+}
 
 /// What a comparison found, and that in words where it was asked for them.
 type Compared = (Value, Option<String>);
@@ -1604,7 +1618,7 @@ fn compare_places(
     }
     let mut not_in_git = BTreeMap::new();
     for (copy, name) in copies {
-        if name != STUDIO && copy.is_dir() {
+        if !is_studio(name) && copy.is_dir() {
             for (folder, missing) in config::make_missing_folders(copy)? {
                 *not_in_git.entry(folder).or_insert(true) &= missing;
             }
@@ -1739,7 +1753,7 @@ fn compare_places(
     } else {
         // A sync brings what Studio has into a project that lacks it, but
         // nothing Studio makes itself.
-        let of_studio = |(copy, name): &(PathBuf, String)| *copy == args.input && name == STUDIO;
+        let of_studio = |(copy, name): &(PathBuf, String)| *copy == args.input && is_studio(name);
         let of_studio = copies.iter().any(of_studio);
         let against_project = |only: Option<BTreeSet<String>>| -> Result<(Value, PathBuf)> {
             let beside_project = args.input.is_dir();

@@ -171,6 +171,7 @@ fn find_filters_by_name_class_tag_property_attribute_and_fields() {
         ),
         ("is:Part,is:Folder", "write is:Part or is:Folder"),
         ("Part", "is:Part finds instances of that class"),
+        ("Lighting", "`rbx tr Lighting` shows the service itself"),
         ("Locked", "Locked=VALUE"),
         ("is:Part !Locked", "Locked=VALUE"),
         ("Doorway|Window", "`Doorway or Window`"),

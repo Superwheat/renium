@@ -149,8 +149,10 @@ end
 -- `load(target, seconds)` waits for its meshes and says how many are missing,
 -- `inTheWay(camera, place, fov)` says what fills most of the picture from too near,
 -- `set` writes a property and `move` a parent without a Live Sync change,
+-- `level()` is the graphics level that is set, 0 where Studio chooses, and
 -- `enlarge(undo, size, level)` draws the view in that size, if any, at that
--- graphics level or as well as Studio can and tells which device it showed,
+-- level, or without one at the level set or else `bestLevel`, and tells which
+-- device it showed,
 -- `effects` is BridgeEffects, `motion` BridgeMotion, and `sounds` follows what
 -- plays as BridgeSounds does.
 function BridgeView.create(context)
@@ -695,7 +697,11 @@ function BridgeView.create(context)
 		if away > LOWEST_QUALITY_DRAWS and params.watch then
 			table.insert(notes, `a low render quality does not draw what is {away} studs away; \`rbx gfx max\` does`)
 		elseif away > LOWEST_QUALITY_DRAWS and not (params.size or params.level) then
-			context.enlarge(view.undo)
+			local own = context.level()
+			if own > 0 and own < context.bestLevel then
+				table.insert(notes, `drawn at graphics level {context.bestLevel}, not at the {own} that is set, as a low one does not draw what is {away} studs away; --level {own} keeps it`)
+			end
+			context.enlarge(view.undo, nil, context.bestLevel)
 			view.frames = LEVEL_FRAMES
 		end
 		local start = CFrame.lookAt(box * offset, box * toward)
@@ -810,6 +816,9 @@ function BridgeView.create(context)
 		result.token, result.device = token, view.device
 		if params.watch and RunService:IsRunning() then
 			result.ahead = workspace:GetServerTimeNow() - context.unixMs() / 1000
+		end
+		if params.watch then
+			result.level = context.level()
 		end
 		return result
 	end

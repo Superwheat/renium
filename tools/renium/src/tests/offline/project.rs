@@ -138,6 +138,53 @@ fn check_luau_parses_files_folders_and_reports_failures_in_both_modes() {
 }
 
 #[test]
+fn a_changed_copy_is_checked_as_part_of_the_project() {
+    let fx = empty_folder("check-with");
+    write_files(
+        &fx,
+        &[
+            ("game/renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("game/src/ReplicatedStorage/Shop.luau", "return {}\n"),
+            ("game/src/ReplicatedStorage/Old.luau", "return Lost\n"),
+            (
+                "game/src/ServerScriptService/Main.server.luau",
+                "require(game.ReplicatedStorage.Shop) require(game.ReplicatedStorage.Gone)\n",
+            ),
+            ("game/src/ServerStorage/Shop.luau", "return {}\n"),
+            ("new/src/ReplicatedStorage/Price.luau", "return Pric\n"),
+            ("new/src/ReplicatedStorage/Old.luau", "return Lost, 1\n"),
+        ],
+    );
+    let project = fx.path("game/renium.project.jsonc");
+    let new = fx.path("new");
+    let check = |more: &[&str]| fx.json(&[&["ck", "--project", &project], more].concat());
+    // What the project has wrong itself is not told.
+    let told = check(&["--with", &new]).ok();
+    assert_eq!(
+        told["undefinedNames"],
+        json!(["src/ReplicatedStorage/Price.luau:1: Pric"])
+    );
+    assert_eq!(told["brokenRequires"], Value::Null);
+    let told = check(&["--with", &new, "--with", "ReplicatedStorage.Shop="]).ok();
+    let main = "src/ServerScriptService/Main.server.luau:1: require(game.ReplicatedStorage.Shop) require(game.ReplicatedStorage.Gone)";
+    assert_eq!(told["brokenRequires"], json!([main]));
+
+    // A chunk finds the modules of the copy.
+    let price = ["--", "l", "--server", "return Price"];
+    let told = check(&price).value;
+    let named = "line:1: Price is nil: no local, global, service or ModuleScript has that name";
+    assert_eq!(told["undefinedNames"], json!([named]));
+    assert_eq!(
+        check(&[&["--with", &*new], &price[..]].concat()).ok(),
+        json!({"ok": true})
+    );
+    let told = check(&["--", "rbx", "play", "-s", "--until", "Shop.ready()"]).value;
+    let shops = "--until:1: 2 modules are called Shop: ReplicatedStorage.Shop, ServerStorage.Shop; require the one you mean by its path";
+    assert_eq!(told["undefinedNames"], json!([shops]));
+    assert_eq!(told["missingFunctions"], Value::Null);
+}
+
+#[test]
 fn a_check_takes_what_git_has_as_changed_in_the_project() {
     let fx = empty_folder("check-git");
     let script = |name: &str| format!("game/src/ReplicatedStorage/{name}.luau");

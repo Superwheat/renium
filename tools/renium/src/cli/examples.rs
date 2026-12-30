@@ -41,7 +41,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "ck",
-        "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  rbx ck src --types\n  rbx ck Shop --strict\n  Get-Content -Raw script.luau | rbx ck -",
+        "Examples:\n  rbx ck\n  rbx ck src/ServerScriptService\n  rbx ck src/ServerScriptService/Main.server.luau src/ReplicatedStorage/Config.luau\n  rbx ck src --types\n  rbx ck Shop --strict\n  Get-Content -Raw script.luau | rbx ck -\n\nA changed copy of some scripts, kept outside the project:\n  rbx ck --types --with ../new          which type errors it adds to the project, which go\n  rbx ck --types --with Shop=../try/Shop.luau\n\nBefore you have Studio:\n  rbx ck -- l --server 'return Round.state()'   names, requires and functions that are not there\n  rbx ck --types --with ../new -- l -f probe.luau\n  rbx ck -- bash turn.sh                the script runs, each rbx in it is only checked\n  rbx ck --say 'Round.state={\"ok\":true,\"results\":[\"on\"]}' -- bash turn.sh",
     ),
     (
         "terrain",

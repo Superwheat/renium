@@ -6,22 +6,41 @@ use std::path::Path;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::recording_jumps::Jump;
 
 /// A box of a kind of its own, which is this name.
 const NAME: &[u8; 24] = b"uuidrenium-notes-of-film";
-const LARGEST: u64 = 1 << 20;
+const LARGEST: u64 = 1 << 24;
 
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct Notes {
-    /// What `workspace:GetServerTimeNow()` said when the film began.
+    /// What `workspace:GetServerTimeNow()` said when the film began, 0 where no
+    /// game ran.
     pub(super) server_time: f64,
+    /// The graphics level it was drawn at, 0 where Studio chose.
+    pub(super) level: Option<u8>,
     pub(super) jumps: Vec<Jump>,
 }
 
+/// A graphics level as an answer tells it.
+pub(super) fn level_said(level: u8) -> Value {
+    match level {
+        0 => json!("automatic"),
+        level => json!(level),
+    }
+}
+
 impl Notes {
+    /// From when to when it runs by the clock of its game.
+    pub(super) fn game_time(&self, duration_ms: u64) -> Option<[f64; 2]> {
+        let ends = self.server_time + duration_ms as f64 / 1000.0;
+        let thousandths = |time: f64| (time * 1000.0).round() / 1000.0;
+        (self.server_time > 0.0).then(|| [self.server_time, ends].map(thousandths))
+    }
+
     pub(super) fn add_to(&self, film: &Path) -> Result<()> {
         let notes = serde_json::to_vec(self)?;
         let size = u32::try_from(4 + NAME.len() + notes.len())?;

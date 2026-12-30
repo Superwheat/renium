@@ -1316,6 +1316,12 @@ do
 	end)
 	result = input(click)
 	assert(lines(result) == "played Workspace.Click: 0.02, volume 0.25; Workspace.Gone: 0.02, volume 0.5|wrong with the sounds: Workspace.Gone: never loaded rbxassetid://3", lines(result))
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		wrong = { "Workspace.Gone: never loaded rbxassetid://4 (at 0.4 s)" }
+	end)
+	result = input(click)
+	assert(lines(result) == "played Workspace.Click: 0.02, volume 0.25; Workspace.Gone: 0.02, volume 0.5", `a fault is told once: {lines(result)}`)
 	played, wrong = {}, {}
 	stage()
 	local prompts = services.ProximityPromptService
@@ -1504,6 +1510,7 @@ do
 
 	stage()
 	assert(api.resolveGui(playerGui, "main.WINDOW") == shop, "a path is found in any letter case")
+	assert(api.resolveGui(playerGui, "Players.Player1.PlayerGui.Main.Window") == shop, "a path is taken as answers print it")
 	local other = gui("Frame", main, "window", 0, 0, 10, 10)
 	assert(api.resolveGui(playerGui, "Main.window") == other and api.resolveGui(playerGui, "Main.Window") == shop)
 	other:Destroy()
@@ -1527,8 +1534,14 @@ do
 		fallen.Parent:Destroy()
 	end)
 	result = input(click)
-	assert(lines(result) == "Workspace.Dummy[1] health 100 -> 80|Workspace.Dummy[2] health 5 -> 'gone'", lines(result))
-	npc.Parent:Destroy()
+	assert(lines(result) == "Workspace.Dummy[1] health 100 -> 80|gone from the world: Workspace.Dummy[2]", lines(result))
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		npc.Health = 0
+		npc.Parent:Destroy()
+	end)
+	result = input(click)
+	assert(lines(result) == "Workspace.Dummy health 80 -> 0", lines(result))
 
 	idle(40)
 	stage()

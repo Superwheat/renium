@@ -1,13 +1,14 @@
 //! What Studio's Script Analysis says of the scripts, without Studio: their
 //! type errors, by luau-lsp's analyzer, and the names of Roblox's API they use
 //! that have a newer one.
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -16,16 +17,20 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::chunk_names;
+use super::kept_types::{self, Kept, Keys, Place, Results};
 use super::luau_constants::{Constant, Constants};
 use super::luau_names::{Names, with_names};
-use super::requires::{note_astray, told_file};
-use super::tools::{ScriptMapping, read_script, relative};
+use super::requires::{Written, astray_in, note_astray, told_file};
+use super::tools::{ScriptMapping, has_script_extension, read_script, relative};
 use crate::app::mcp::checks::{Chunk, quoted};
 use crate::project::config;
 use crate::project::sourcemap::SourcemapNode;
 use crate::project::unit_tests::is_test;
 use crate::project::version_control::{Repository, commit_id};
 use crate::settings::bytecode::SettingsBytecode;
+use crate::studio::automation::trial::Changed;
+use crate::system::LockRecover;
 use crate::system::files::{discard_directory, path_key, service_settings_path};
 use crate::system::tools::{fetched, fetched_program};
 
@@ -267,6 +272,7 @@ impl Head {
 }
 
 /// A script to check: its file, the name an answer gives it and its text.
+#[derive(Clone)]
 pub(crate) struct Checked {
     file: PathBuf,
     /// It is no script of the game but Luau that a kept check runs in it, so
@@ -376,7 +382,7 @@ fn copy_of(text: &str, strict: bool) -> String {
 
 /// What the analyzer printed of the copies of these scripts, and which of them
 /// it read.
-fn read_told(printed: &str, scripts: &[Checked]) -> (Vec<Told>, BTreeSet<usize>) {
+fn read_told(printed: &str, scripts: &[&Checked]) -> (Vec<Told>, BTreeSet<usize>) {
     static LINE: LazyLock<Regex> = LazyLock::new(|| {
         pattern(r"renium_checked_(\d+)\.luau(?: \[game/.*\])?:\d+\.\d+-(\d+)\.(\d+): (\w+): (.*)$")
     });
@@ -408,7 +414,7 @@ fn read_told(printed: &str, scripts: &[Checked]) -> (Vec<Told>, BTreeSet<usize>)
             checked.insert(script);
         } else if script < scripts.len() && seen.insert(line) {
             // A test finds describe, it and expect where it runs.
-            let checked = &scripts[script];
+            let checked = scripts[script];
             goes_on = !(found[5].starts_with("Unknown global '")
                 && (checked.of_check || is_test(&checked.file)));
         }
@@ -465,12 +471,12 @@ struct Reading {
 /// Runs the analyzer over copies of the scripts: what it tells, and which of
 /// them it read.
 fn analyze(
-    root: &Path,
-    map: &SourcemapNode,
-    scripts: &[Checked],
+    game: &Game,
+    scripts: &[&Checked],
     Reading { strict, old_solver }: Reading,
-    (program, types): (&Path, &str),
+    (program, types): &(PathBuf, String),
 ) -> Result<(Vec<Told>, BTreeSet<usize>)> {
+    let root = game.root;
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
     let work = std::env::temp_dir().join(format!("renium-types-{}-{run}", std::process::id()));
@@ -485,11 +491,25 @@ fn analyze(
             fs::write(&copy, copy_of(&script.text, strict))?;
             copies.insert(path_key(&script.file), copy);
         }
+        // What these require is read as it is laid over the project.
+        let (beside, mut made) = (work.join("beside"), HashMap::new());
+        for (index, (file, text)) in game.texts.iter().enumerate() {
+            let file = root.join(file);
+            let key = path_key(&file);
+            if !game.laid.contains(&key) || copies.contains_key(&key) {
+                continue;
+            }
+            fs::create_dir_all(&beside)?;
+            let copy = copies_of(file.parent().unwrap_or(root), (&beside, strict), &mut made)?;
+            let copy = copy.join(format!("{index}.luau"));
+            fs::write(&copy, text)?;
+            copies.insert(key, copy);
+        }
         // One script more, which has nothing else to read and nothing to stop at.
         let last = scripts.len();
         let proof = folder.join(format!("renium_checked_{last}.luau"));
         fs::write(proof, copy_of("--!strict\n", true))?;
-        let mut map = map.clone();
+        let mut map = game.map.clone().into_owned();
         place_files(&mut map, root, &mut copies);
         let of_checks = scripts.iter().filter(|script| script.of_check);
         let of_checks = of_checks.filter_map(|script| copies.remove(&path_key(&script.file)));
@@ -548,6 +568,227 @@ fn analyze(
     })();
     let _ = fs::remove_dir_all(&work);
     checked
+}
+
+/// The scripts of a project and the instances they stand in, as the files have
+/// them or with others laid over them.
+#[derive(Clone)]
+struct Game<'a> {
+    root: &'a Path,
+    map: Cow<'a, SourcemapNode>,
+    /// The texts of the scripts by their files, as `map` names those.
+    texts: Vec<(String, String)>,
+    /// The files whose text here is not the one on the disk.
+    laid: HashSet<String>,
+}
+
+/// The files of the instances below `node` that are modules without a script,
+/// such as those of data.
+fn data_files<'a>(node: &'a SourcemapNode, files: &mut Vec<&'a str>) {
+    for child in &node.children {
+        let is_script = |file: &String| has_script_extension(Path::new(file));
+        if child.class_name == "ModuleScript" && !child.file_paths.iter().any(is_script) {
+            files.extend(child.file_paths.iter().map(String::as_str));
+        }
+        data_files(child, files);
+    }
+}
+
+/// The instance at `path` below `node`, made where there is none.
+fn at_path<'n>(node: &'n mut SourcemapNode, path: &[String]) -> &'n mut SourcemapNode {
+    let Some((name, below)) = path.split_first() else {
+        return node;
+    };
+    let mut children = node.children.iter();
+    let at = children.position(|child| child.name == *name);
+    let at = at.unwrap_or_else(|| {
+        node.children.push(SourcemapNode {
+            name: name.clone(),
+            class_name: "Folder".into(),
+            file_paths: Vec::new(),
+            children: Vec::new(),
+        });
+        node.children.len() - 1
+    });
+    at_path(&mut node.children[at], below)
+}
+
+/// Takes the instances of a script file out, with all they hold.
+fn take_out(node: &mut SourcemapNode, file: &str) {
+    let has_file = |child: &SourcemapNode| child.file_paths.iter().any(|path| path == file);
+    node.children.retain(|child| !has_file(child));
+    node.children
+        .iter_mut()
+        .for_each(|child| take_out(child, file));
+}
+
+impl<'a> Game<'a> {
+    fn of(mapping: &'a ScriptMapping) -> Result<Self> {
+        let failed = |failure: super::Failure| anyhow::anyhow!(failure.0.m);
+        let map = mapping.built().map_err(failed)?;
+        let mut texts = mapping.texts(|_| true).map_err(failed)?;
+        let mut data = Vec::new();
+        data_files(map, &mut data);
+        texts.extend(data.into_iter().filter_map(|file| {
+            let bytes = fs::read(mapping.root.join(file)).ok()?;
+            Some((file.into(), String::from_utf8_lossy(&bytes).into_owned()))
+        }));
+        Ok(Self {
+            root: mapping.root,
+            map: Cow::Borrowed(map),
+            texts,
+            laid: HashSet::new(),
+        })
+    }
+
+    fn with(&self, changed: &[Changed]) -> Self {
+        let mut game = self.clone();
+        for Changed {
+            file, now, places, ..
+        } in changed
+        {
+            let key = path_key(Path::new(file));
+            game.texts
+                .retain(|(known, _)| path_key(Path::new(known)) != key);
+            let Some(now) = now else {
+                take_out(game.map.to_mut(), file);
+                continue;
+            };
+            game.texts.push((file.clone(), now.clone()));
+            game.laid.insert(path_key(&self.root.join(file)));
+            for (path, class) in places {
+                let place = at_path(game.map.to_mut(), path);
+                if !place.file_paths.contains(file) {
+                    place.class_name.clone_from(class);
+                    place.file_paths.insert(0, file.clone());
+                }
+            }
+        }
+        game
+    }
+
+    fn keys(&self) -> Keys<'_> {
+        let texts = self.texts.iter();
+        let texts = texts.map(|(file, text)| (path_key(Path::new(file)), &**text));
+        let texts = texts.collect::<HashMap<_, _>>();
+        let folders = self.texts.iter().flat_map(|(file, _)| {
+            let file = self.root.join(file);
+            let folders = file.ancestors().skip(1).map(Path::to_path_buf);
+            folders.collect::<Vec<_>>()
+        });
+        let settings = folders.collect::<BTreeSet<_>>().into_iter();
+        let settings = settings.filter_map(|folder| settings_of(&folder, false));
+        let settings = settings.collect::<Vec<_>>().join("\n");
+        let version = env!("CARGO_PKG_VERSION").as_bytes();
+        let pins = include_bytes!("../../type-checker.json");
+        Keys::new(
+            &self.map,
+            &[version, &pins[..], settings.as_bytes()],
+            |file| texts.get(&path_key(Path::new(file))).copied(),
+        )
+    }
+}
+
+/// What the type checker tells of the scripts of a game: what an earlier run
+/// told, and a new one for the others.
+struct Checker<'a> {
+    game: &'a Game<'a>,
+    keys: &'a Keys<'a>,
+    /// The project that keeps the results.
+    keeper: &'a Path,
+    kept: &'a Results,
+    tools: &'a Tools,
+}
+
+#[derive(Default)]
+struct Tools {
+    fetching: Mutex<()>,
+    had: OnceLock<(PathBuf, String)>,
+}
+
+impl Tools {
+    fn get(&self) -> Result<&(PathBuf, String)> {
+        let _one_at_a_time = self.fetching.lock_recover();
+        if let Some(had) = self.had.get() {
+            return Ok(had);
+        }
+        let tools = tools()?;
+        Ok(self.had.get_or_init(|| tools))
+    }
+}
+
+impl Checker<'_> {
+    /// None for a script that is not in the game, which nothing is told of.
+    fn key(&self, script: &Checked, reading: Reading) -> Option<String> {
+        let key = match script.of_check {
+            true => self.keys.of_chunk(&script.text),
+            false => (self.keys).of_script(&relative(self.game.root, &script.file))?,
+        };
+        let Reading { strict, old_solver } = reading;
+        Some(format!("{key}{}{}", u8::from(strict), u8::from(old_solver)))
+    }
+
+    /// What is told of the scripts, and which of them were read.
+    fn told(&self, scripts: &[Checked], reading: Reading) -> Result<(Vec<Told>, BTreeSet<usize>)> {
+        let keys = scripts.par_iter().map(|script| self.key(script, reading));
+        let keys = keys.collect::<Vec<_>>();
+        let missing = |kept: &Results| {
+            let open = keys.iter().enumerate().filter_map(|(at, key)| {
+                let key = key.as_ref()?;
+                (!kept.contains_key(key)).then_some(at)
+            });
+            open.collect::<Vec<_>>()
+        };
+        let (mut later, mut new) = (None, Results::new());
+        let mut open = missing(self.kept);
+        if !open.is_empty() {
+            let tools = self.tools.get()?;
+            let folder = tools.0.parent().unwrap_or(&tools.0);
+            let (_place, waited) = Place::wait(folder);
+            if waited {
+                open = missing(later.insert(kept_types::results(self.keeper)));
+            }
+            if !open.is_empty() {
+                let asked = open.iter().map(|at| &scripts[*at]).collect::<Vec<_>>();
+                let (told, read) = analyze(self.game, &asked, reading, tools)?;
+                for (index, at) in open.into_iter().enumerate() {
+                    let of_script = told.iter().filter(|told| told.script == index);
+                    let said = of_script
+                        .map(|told| (told.line, told.column, told.kind.clone(), told.text.clone()));
+                    let said = read.contains(&index).then(|| said.collect());
+                    new.extend(keys[at].clone().map(|key| (key, Kept::new(said))));
+                }
+            }
+        }
+        let mut told = Vec::new();
+        let mut read = BTreeSet::new();
+        for (script, key) in keys.iter().enumerate() {
+            let Some(key) = key else {
+                continue;
+            };
+            let kept = [Some(&new), later.as_ref(), Some(self.kept)];
+            let kept = kept.into_iter().flatten().find_map(|kept| kept.get(key));
+            let Some(said) = kept.and_then(|kept| kept.told.as_ref()) else {
+                continue;
+            };
+            read.insert(script);
+            told.extend(said.iter().map(|(line, column, kind, text)| Told {
+                script,
+                line: *line,
+                column: *column,
+                kind: kind.clone(),
+                text: text.clone(),
+                old: None,
+            }));
+        }
+        let used = || keys.iter().flatten();
+        let mut had = used().filter_map(|key| self.kept.get(key));
+        if !new.is_empty() || had.any(Kept::is_stale) {
+            // Where they cannot be kept the next check runs them again.
+            let _ = kept_types::keep(self.keeper, new, used(), self.game.texts.len());
+        }
+        Ok((told, read))
+    }
 }
 
 /// An old name a script uses.
@@ -992,7 +1233,7 @@ impl LastCommit {
             let project = folder.join(loaded.path.file_name().context("no project file")?);
             let files = crate::cli::syntax::project_luau_files(Some(&project), &folder)?;
             let then = config::load_project(Some(&project), None)?;
-            Ok(Analysis::of(&then, &files, strict)?.known())
+            Ok(Analysis::kept_by(&loaded.root, &then, &files, strict)?.known())
         })();
         discard_directory(&folder);
         let last = Self {
@@ -1006,14 +1247,28 @@ impl LastCommit {
     }
 }
 
+/// What is told without the types in it, which the type checker prints another
+/// way in every run: up to the first sentence, or to a long type.
+fn settled(text: &str) -> &str {
+    const LONG: usize = 60;
+    static TYPE: LazyLock<Regex> = LazyLock::new(|| pattern(r"'([^']*)'|[.:] "));
+    let mut ends = TYPE.captures_iter(text).filter_map(|found| {
+        let is_type = found.get(1).is_none_or(|named| named.len() >= LONG);
+        is_type.then(|| found.get(0).map(|found| found.start()))?
+    });
+    &text[..ends.next().unwrap_or(text.len())]
+}
+
 /// Those of `now` that `then` does not have. Each one there stands for one: in
 /// the same script and line, else in the same script, else in the same line of
-/// another script, where the code came from.
-fn new_since(now: Vec<Known>, then: &[Known]) -> Vec<usize> {
-    let ways: [fn(&Known) -> [&str; 3]; 3] = [
+/// another script, where the code came from, else in the same line, where only
+/// a type prints otherwise.
+fn new_since(now: &[Known], then: &[Known]) -> Vec<usize> {
+    let ways: [fn(&Known) -> [&str; 3]; 4] = [
         |(script, text, line)| [script, text, line],
         |(script, text, _)| [script, text, ""],
         |(_, text, line)| ["", text, line],
+        |(script, text, line)| [script, settled(text), line],
     ];
     let mut new = (0..now.len()).collect::<Vec<_>>();
     let mut left = then.iter().collect::<Vec<_>>();
@@ -1077,14 +1332,21 @@ fn add_checks(root: &Path, source: &Path, scripts: &mut Vec<Checked>) {
     }
 }
 
+/// The kind of an error that is told of a script only as if it was strict.
+const OF_STRICT: &str = "StrictError";
+
+/// Whether it is told of a use of what a module does not have, or of a call
+/// with fewer or more than a function takes.
+fn breaks(told: &Told) -> bool {
+    let is_gone = told.text.starts_with("Key '") && !told.text.contains("external type");
+    is_gone || told.text.starts_with("Argument count mismatch")
+}
+
 /// Of what is told of the Luau of kept checks the places that use what a
 /// module does not have, or otherwise than it takes it.
 fn broken_by(told: &[Told], scripts: &[Checked]) -> Vec<String> {
     let told = told.iter().filter(|told| scripts[told.script].of_check);
-    let broken = told.filter(|told| {
-        let is_gone = told.text.starts_with("Key '") && !told.text.contains("external type");
-        is_gone || told.text.starts_with("Argument count mismatch")
-    });
+    let broken = told.filter(|told| breaks(told));
     let broken = broken.map(|told| {
         let Checked { name, .. } = &scripts[told.script];
         format!("{name}:{}: {}", told.line, ends(&told.text))
@@ -1092,8 +1354,37 @@ fn broken_by(told: &[Told], scripts: &[Checked]) -> Vec<String> {
     broken.collect()
 }
 
+/// Adds to what is told of the scripts the old names it tells of.
+fn note_olds(told: &mut [Told], scripts: &[Checked]) {
+    let of_scripts = told.par_chunk_by_mut(|one, other| one.script == other.script);
+    of_scripts.for_each(|told| {
+        let text = &scripts[told[0].script].text;
+        let lines = Lines::of(text);
+        for told in told {
+            told.old = old_name(told, text, &lines);
+        }
+    });
+}
+
+/// The reading in which the type checker knows the most types, and so tells
+/// the most old names: by the new solver, with each script strict.
+const MOST: Reading = Reading {
+    strict: true,
+    old_solver: false,
+};
+
 impl Analysis {
     pub(crate) fn of(
+        loaded: &config::LoadedProject,
+        files: &[PathBuf],
+        strict: bool,
+    ) -> Result<Self> {
+        Self::kept_by(&loaded.root, loaded, files, strict)
+    }
+
+    /// `of` a project whose results the one at `keeper` keeps.
+    fn kept_by(
+        keeper: &Path,
         loaded: &config::LoadedProject,
         files: &[PathBuf],
         strict: bool,
@@ -1114,39 +1405,31 @@ impl Analysis {
         let mut scripts = files.par_iter().map(read).collect::<Result<Vec<_>>>()?;
         let asked_for = scripts.len();
         add_checks(root, &source, &mut scripts);
-        let (program, types) = tools()?;
-        let map = mapping.built().map_err(failed)?;
-        let all = mapping.texts(|_| true).map_err(failed)?;
-        let run = |scripts, reading| analyze(root, map, scripts, reading, (&program, &types));
-        // The new solver knows the most types where each script is strict, and
-        // so tells the most old names.
-        let most = Reading {
-            strict: true,
-            old_solver: false,
+        let game = Game::of(&mapping)?;
+        let (keys, kept) = rayon::join(|| game.keys(), || kept_types::results(keeper));
+        let checker = Checker {
+            game: &game,
+            keys: &keys,
+            keeper,
+            kept: &kept,
+            tools: &Tools::default(),
         };
         let asked = Reading {
             strict,
             old_solver: has_old_solver(&source)?,
         };
         let (of_types, as_asked) = rayon::join(
-            || run(&scripts, most),
-            || (!strict || asked.old_solver).then(|| run(&scripts[..asked_for], asked)),
+            || checker.told(&scripts, MOST),
+            || {
+                let differs = !strict || asked.old_solver;
+                differs.then(|| checker.told(&scripts[..asked_for], asked))
+            },
         );
-        let with_olds = |told: &mut [Told]| {
-            let of_scripts = told.par_chunk_by_mut(|one, other| one.script == other.script);
-            of_scripts.for_each(|told| {
-                let text = &scripts[told[0].script].text;
-                let lines = Lines::of(text);
-                for told in told {
-                    told.old = old_name(told, text, &lines);
-                }
-            });
-        };
         let (mut of_types, read) = of_types?;
         let checks = broken_by(&of_types, &scripts);
         of_types.retain(|told| told.script < asked_for);
-        with_olds(&mut of_types);
-        let own = own_names(&all);
+        note_olds(&mut of_types, &scripts);
+        let own = own_names(&game.texts);
         let olds = scripts[..asked_for].par_iter().enumerate();
         let olds = olds.flat_map_iter(|(at, script)| {
             let of_script = of_types.iter().filter(|told| told.script == at);
@@ -1155,7 +1438,7 @@ impl Analysis {
         let olds = olds.collect();
         let (told, read) = match as_asked.transpose()? {
             Some((mut told, read)) => {
-                with_olds(&mut told);
+                note_olds(&mut told, &scripts);
                 (told, read)
             }
             None => (of_types, read),
@@ -1262,14 +1545,29 @@ impl Analysis {
         asked: Option<Vec<String>>,
         last: Option<&LastCommit>,
     ) {
+        let last = last.map(|last| {
+            let who = format!("the last commit ({})", &last.commit[..9]);
+            (&*last.told, who)
+        });
+        self.tell_since(result, asked, last);
+    }
+
+    /// Of the errors and warnings only what is not among those of `last`, which
+    /// whoever it names has too.
+    fn tell_since(
+        &self,
+        result: &mut Value,
+        asked: Option<Vec<String>>,
+        last: Option<(&[Known], String)>,
+    ) {
         let mut in_last = Vec::new();
         let mut new_of = |kind: &str, fits: fn(&str) -> bool| {
             let told = self.of_kind(fits);
-            let Some(last) = last else {
+            let Some((last, _)) = &last else {
                 return told;
             };
-            let now = told.iter().map(|told| self.known_as(told)).collect();
-            let new = new_since(now, &last.told);
+            let now = told.iter().map(|told| self.known_as(told));
+            let new = new_since(&now.collect::<Vec<_>>(), last);
             let known = told.len() - new.len();
             if known > 0 {
                 let more = if known == 1 { "" } else { "s" };
@@ -1279,12 +1577,9 @@ impl Analysis {
         };
         let errors = new_of("type error", is_error);
         let warnings = new_of("warning", is_warning);
-        if let Some(last) = last.filter(|_| !in_last.is_empty()) {
-            result["asBefore"] = json!(format!(
-                "{} the last commit ({}) has too; --all lists them",
-                in_last.join(" and "),
-                &last.commit[..9]
-            ));
+        if let Some((_, who)) = last.filter(|_| !in_last.is_empty()) {
+            let known = in_last.join(" and ");
+            result["asBefore"] = json!(format!("{known} {who} has too; --all lists them"));
         }
         if !errors.is_empty() {
             result["ok"] = json!(false);
@@ -1339,6 +1634,256 @@ impl Analysis {
             ));
         }
     }
+}
+
+/// What is wrong with Luau that commands run in the game, by the key an answer
+/// lists it under, once `changed` is laid over the project; with `types` also
+/// what it uses otherwise than the modules have it.
+pub(crate) fn check_chunks(
+    loaded: &config::LoadedProject,
+    changed: &[Changed],
+    chunks: &[chunk_names::Chunk],
+    types: bool,
+) -> Result<Vec<(&'static str, Vec<String>)>> {
+    let root = loaded.root.as_path();
+    let source = root.join(&loaded.project.source_root);
+    let mapping = ScriptMapping::new(root, &source);
+    let game = Game::of(&mapping)?.with(changed);
+    let texts = changed.iter().filter_map(|script| script.now.as_deref());
+    let texts = texts.collect::<Vec<_>>();
+    let (mut told, whole) = chunk_names::astray(&mapping, &game.map, &texts, chunks);
+    if types {
+        let scripts = whole
+            .into_iter()
+            .enumerate()
+            .map(|(number, chunk)| Checked {
+                name: chunk.file.display().to_string(),
+                file: root.join(format!("chunk/{number}")),
+                of_check: true,
+                text: chunk.text,
+            });
+        let scripts = scripts.collect::<Vec<_>>();
+        let checker = Checker {
+            game: &game,
+            keys: &game.keys(),
+            keeper: root,
+            kept: &kept_types::results(root),
+            tools: &Tools::default(),
+        };
+        let (found, read) = checker.told(&scripts, MOST)?;
+        anyhow::ensure!(
+            read.len() == scripts.len(),
+            "The type checker failed at this Luau"
+        );
+        let broken = broken_by(&found, &scripts);
+        if !broken.is_empty() {
+            told.push(("typeErrors", broken));
+        }
+    }
+    Ok(told)
+}
+
+/// What scripts laid over a project change in what is told of it.
+pub(crate) struct Comparison {
+    astray: Vec<(&'static str, Vec<String>)>,
+    /// What the type checker tells before and with them.
+    types: Option<[Analysis; 2]>,
+    changed: usize,
+    /// How many others reach something that changed.
+    others: usize,
+}
+
+impl Comparison {
+    /// With `strict` types are compared too, as each script has them or as if
+    /// all were strict.
+    pub(crate) fn of(
+        loaded: &config::LoadedProject,
+        changed: &[Changed],
+        strict: Option<bool>,
+    ) -> Result<Self> {
+        let root = loaded.root.as_path();
+        let source = root.join(&loaded.project.source_root);
+        let mapping = ScriptMapping::new(root, &source);
+        let before = Game::of(&mapping)?;
+        let now = before.with(changed);
+        let (was, is) = rayon::join(|| before.keys(), || now.keys());
+        let files = before.texts.iter().chain(&now.texts).map(|(file, _)| file);
+        let files = files.filter(|file| has_script_extension(Path::new(file)));
+        let files = files.collect::<BTreeSet<_>>().into_par_iter();
+        let files = files.filter(|file| was.of_script(file) != is.of_script(file));
+        let files = files.collect::<HashSet<_>>();
+        let scripts_of = |game: &Game| {
+            let texts = game.texts.iter().filter(|(file, _)| files.contains(file));
+            let scripts = texts.map(|(file, text)| Checked {
+                file: root.join(file),
+                of_check: false,
+                name: file.clone(),
+                text: text.clone(),
+            });
+            let mut scripts = scripts.collect::<Vec<_>>();
+            scripts.sort_by(|one, other| one.name.cmp(&other.name));
+            scripts
+        };
+        let scripts = [scripts_of(&before), scripts_of(&now)];
+        let texts = scripts[0]
+            .iter()
+            .map(|script| (&script.name, &*script.text));
+        let texts = texts.collect::<HashMap<_, _>>();
+        let written = scripts[1].iter().map(|script| Written {
+            file: &script.file,
+            before: texts.get(&script.name).copied(),
+            now: &script.text,
+            globals: None,
+        });
+        let written = written.collect::<Vec<_>>();
+        let astray = astray_in(loaded, &written, Some([&before.map, &now.map]));
+        let types = |strict: bool| -> Result<_> {
+            let chunks = crate::app::mcp::checks::chunks(root).into_iter();
+            let chunks = chunks.filter(|chunk| {
+                !chunk.file.starts_with(&source)
+                    && was.of_chunk(&chunk.text) != is.of_chunk(&chunk.text)
+            });
+            let chunks = chunks
+                .enumerate()
+                .map(|(number, Chunk { file, text })| Checked {
+                    name: told_file(root, &file),
+                    file: file.join(number.to_string()),
+                    of_check: true,
+                    text,
+                });
+            let chunks = chunks.collect::<Vec<_>>();
+            let asked = Reading {
+                strict,
+                old_solver: has_old_solver(&source)?,
+            };
+            let (kept, tools) = (kept_types::results(root), Tools::default());
+            let side = |game, keys, scripts: Vec<Checked>| -> Result<_> {
+                let checker = Checker {
+                    game,
+                    keys,
+                    keeper: root,
+                    kept: &kept,
+                    tools: &tools,
+                };
+                let count = scripts.len();
+                let mut all = scripts;
+                all.extend(chunks.iter().map(Checked::clone));
+                let (asked, most) = rayon::join(
+                    || checker.told(&all[..count], asked),
+                    || checker.told(&all, MOST),
+                );
+                let ((mut told, read), (most, _)) = (asked?, most?);
+                let checks = broken_by(&most, &all);
+                // Also a script that is not strict breaks at these.
+                let places = told
+                    .iter()
+                    .map(|told| (told.script, told.line, told.column));
+                let places = places.collect::<HashSet<_>>();
+                let most = most.into_iter().filter(|told| {
+                    told.script < count
+                        && breaks(told)
+                        && !places.contains(&(told.script, told.line, told.column))
+                });
+                told.extend(most.map(|told| Told {
+                    kind: OF_STRICT.into(),
+                    ..told
+                }));
+                told.sort_by_key(|told| (told.script, told.line));
+                all.truncate(count);
+                let scripts = all;
+                note_olds(&mut told, &scripts);
+                Ok(Analysis {
+                    unchecked: (0..scripts.len()).filter(|at| !read.contains(at)).collect(),
+                    checks,
+                    olds: Vec::new(),
+                    scripts,
+                    told,
+                })
+            };
+            let [of_before, of_now] = scripts;
+            let (then, now) = rayon::join(
+                || side(&before, &was, of_before),
+                || side(&now, &is, of_now),
+            );
+            Ok([then?, now?])
+        };
+        let types = strict.map(types).transpose()?;
+        let changed = changed.iter().map(|script| &script.file);
+        let changed = changed.collect::<HashSet<_>>();
+        let others = files.iter().filter(|file| !changed.contains(*file)).count();
+        Ok(Self {
+            astray,
+            types: types.map(|sides| sides_told(sides, &changed)),
+            changed: changed.len(),
+            others,
+        })
+    }
+
+    /// Adds to an answer what the scripts change, and with `all` also what the
+    /// project tells of them without them.
+    pub(crate) fn tell(self, result: &mut Value, all: bool) {
+        note_astray(result, self.astray);
+        let Some([before, now]) = self.types else {
+            return;
+        };
+        let (known, of_now) = (before.known(), now.known());
+        let last = (!all).then(|| (&*known, "the project".to_string()));
+        now.tell_since(result, None, last);
+        let of_errors = |analysis: &Analysis| {
+            let told = analysis.of_kind(is_error);
+            let told = told.into_iter().map(|told| analysis.known_as(told));
+            told.collect::<Vec<_>>()
+        };
+        let errors = [&before, &now].map(of_errors);
+        let new = new_since(&errors[1], &known).len();
+        let scripts = scripts_of(self.changed);
+        let others = match self.others {
+            0 => String::new(),
+            1 => " and 1 other that may use them".to_string(),
+            others => format!(" and {others} others that may use them"),
+        };
+        result["types"] = json!(match new {
+            0 => format!("no new type error in {scripts}{others}"),
+            1 => format!("1 new type error in {scripts}{others}"),
+            new => format!("{new} new type errors in {scripts}{others}"),
+        });
+        let gone = new_since(&errors[0], &of_now);
+        if !gone.is_empty() {
+            let told = before.of_kind(is_error);
+            let gone = gone.into_iter().map(|at| told[at]).collect::<Vec<_>>();
+            result["gone"] = before.rows(&gone);
+        }
+    }
+}
+
+/// Leaves of what is told with changed scripts what the kept checks did not
+/// have before, and of the scripts not read those that changed or were read.
+/// What only strict scripts are told of counts where it is new or gone.
+fn sides_told([mut before, mut now]: [Analysis; 2], changed: &HashSet<&String>) -> [Analysis; 2] {
+    let (then, of_now) = (before.known(), now.known());
+    let differ = [new_since(&then, &of_now), new_since(&of_now, &then)];
+    for (analysis, differ) in [&mut before, &mut now].into_iter().zip(differ) {
+        let told =
+            |told: &Told| told.old.is_none() && (is_error(&told.kind) || is_warning(&told.kind));
+        let mut at = 0;
+        analysis.told.retain(|one| {
+            let number = at;
+            at += usize::from(told(one));
+            one.kind != OF_STRICT || differ.contains(&number)
+        });
+    }
+    now.checks.retain(|check| !before.checks.contains(check));
+    let not_read = |analysis: &Analysis| {
+        let names = analysis.unchecked.iter();
+        let names = names.map(|at| analysis.scripts[*at].name.clone());
+        names.collect::<HashSet<_>>()
+    };
+    let not_before = not_read(&before);
+    now.unchecked.retain(|at| {
+        let name = &now.scripts[*at].name;
+        changed.contains(name) || !not_before.contains(name)
+    });
+    [before, now]
 }
 
 #[cfg(test)]
@@ -1549,7 +2094,8 @@ mod tests {
         }
         fn new<'a>(now: &[&'a str], then: &[&str]) -> Vec<&'a str> {
             let then = then.iter().map(|told| known(told)).collect::<Vec<_>>();
-            let new = new_since(now.iter().map(|told| known(told)).collect(), &then);
+            let known = now.iter().map(|told| known(told)).collect::<Vec<_>>();
+            let new = new_since(&known, &then);
             new.into_iter().map(|at| now[at]).collect()
         }
         let then = ["A|no number|f(x)", "A|no number|g(x)", "B|no key|t.a"];
@@ -1561,6 +2107,43 @@ mod tests {
         assert_eq!(new(&["A|no number|f(y)", "C|no key|t.a"], &then), [""; 0]);
         let now = ["A|no number|f(x)", "A|no text|f(x)", "C|no key|t.b"];
         assert_eq!(new(&now, &then), ["A|no text|f(x)", "C|no key|t.b"]);
+        // Only a type prints otherwise.
+        let cut = |end: &str| {
+            format!(
+                "A|Expected this to be 'nil', but got '{}{end}|g(y)",
+                "{ a: b } ".repeat(200)
+            )
+        };
+        for (then, now, count) in [
+            (
+                format!("A|no 'K' in '{}'|t.K", "a, ".repeat(30)),
+                format!("A|no 'K' in '{}'|t.K", "b, ".repeat(30)),
+                0,
+            ),
+            (
+                format!("A|no 'K' in '{}'|t.K", "a, ".repeat(30)),
+                format!("A|no 'K' in '{}'|u.K", "b, ".repeat(30)),
+                1,
+            ),
+            (
+                "A|No fit. It was at least: B & nil|f(x)".into(),
+                "A|No fit. It was at most: C|f(x)".into(),
+                0,
+            ),
+            (
+                "A|No fit. It was at least: B & nil|f(x)".into(),
+                "A|No 'K' in 'T'. Did you mean 'k'?|f(x)".into(),
+                1,
+            ),
+            (
+                "A|No 'K' in 'T'|f(x)".into(),
+                "A|No 'L' in 'T'|f(x)".into(),
+                1,
+            ),
+            (cut("t10"), cut("t9 }"), 0),
+        ] {
+            assert_eq!(new(&[&*now], &[&*then]).len(), count, "{now}");
+        }
     }
 
     #[test]
@@ -1574,7 +2157,7 @@ mod tests {
             of(1),
             mark + 6
         );
-        let (told, checked) = read_told(&printed, &scripts);
+        let (told, checked) = read_told(&printed, &scripts.each_ref());
         let told = told.iter().map(|told| {
             let Told {
                 script,

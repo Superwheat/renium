@@ -19,6 +19,8 @@ local DROWNS = 10
 -- From here on it is odd to hear something through a wall.
 local FAR = 40
 local FAR_AUDIBLE = 0.05
+-- From so far off only a break as loud as this is heard as one.
+local FAR_CUT = 0.2
 local ENDLESS = 10000
 -- So long the plays of a game wait to be judged when nobody asks anything.
 local UNASKED = 30
@@ -26,6 +28,7 @@ local LOADING = 0.3
 local SOUNDS_TOLD = 12
 local FAULTS_TOLD = 8
 local TIMES_TOLD = 12
+local TIMES_BRIEF = 4
 local VOLUMES_TOLD = 16
 
 -- Not the files of a project that `rbx iu --stage` puts beside Roblox's own.
@@ -174,9 +177,10 @@ end
 
 -- Follows every sound of this client until stopped. Gives what tells of the
 -- seconds after `start`, what stops it, and all plays so far. With `fresh` it
--- tells only of the game's own sounds that began after `start`, not of what
--- played before and the engine's steps. `pathOf` names an instance. It looks
--- each frame, or where that is enough not before `pause` is over.
+-- tells only of the game's own sounds that began after `start` and that a
+-- player hears, the loudest first, not of what played before and the engine's
+-- steps. `pathOf` names an instance. It looks each frame, or where that is
+-- enough not before `pause` is over.
 function BridgeSounds.follow(pathOf, pause: number?)
 	local from, plays, playing, connections, looked = os.clock(), {}, {}, {}, 0
 
@@ -312,13 +316,13 @@ function BridgeSounds.follow(pathOf, pause: number?)
 	end)
 
 	-- The line of the plays of one asset, between `zero` and `last`.
-	local function told(group, zero: number, last: number): string
+	local function told(group, zero: number, last: number, isBrief: boolean?): string
 		local first, times, paths = group[1], {}, {}
 		local near, far, loudest = math.huge, 0, 0
 		for _, play in group do
 			near, far, loudest = math.min(near, play.near), math.max(far, play.far), math.max(loudest, play.loudest)
 			paths[play.path] = true
-			if #times < TIMES_TOLD then
+			if #times < (if isBrief then TIMES_BRIEF else TIMES_TOLD) then
 				table.insert(times, if play.before or play.at < zero - 0.01 then "from before" else short(math.max(play.at - zero, 0)))
 			end
 		end
@@ -343,7 +347,7 @@ function BridgeSounds.follow(pathOf, pause: number?)
 			least = math.min(least, first.volumes[index])
 			table.insert(volumes, short(first.volumes[index]))
 		end
-		table.insert(parts, if #group == 1 and #volumes > 1 and short(least) ~= short(loudest) and loudest - least > 0.1 * loudest
+		table.insert(parts, if not isBrief and #group == 1 and #volumes > 1 and short(least) ~= short(loudest) and loudest - least > 0.1 * loudest
 			then `volume every {short(every * EVERY)} s: {table.concat(volumes, " ")}`
 			else `volume {short(loudest)}`)
 		if far > 0 then
@@ -356,6 +360,11 @@ function BridgeSounds.follow(pathOf, pause: number?)
 
 	local function isFresh(play, start: number): boolean
 		return not play.before and play.at >= from + start and not ofRoblox(play.id)
+	end
+
+	-- Something far away that hardly reaches the player.
+	local function isLost(play): boolean
+		return play.near > FAR and play.near < math.huge and play.loudest < FAR_AUDIBLE
 	end
 
 	return function(start: number, seconds: number, fresh: boolean?)
@@ -379,7 +388,7 @@ function BridgeSounds.follow(pathOf, pause: number?)
 		end
 		local byAsset, groups, latest = {}, {}, {}
 		for _, play in plays do
-			if play.at > last or play.till and play.till < zero or fresh and not isFresh(play, start) then
+			if play.at > last or play.till and play.till < zero or fresh and (not isFresh(play, start) or isLost(play)) then
 				continue
 			end
 			local key = keyOf(play)
@@ -398,9 +407,22 @@ function BridgeSounds.follow(pathOf, pause: number?)
 		table.sort(faults, function(left, right)
 			return left.rank < right.rank
 		end)
+		if fresh then
+			local rank = {}
+			for index, group in groups do
+				local loudest = 0
+				for _, play in group do
+					loudest = math.max(loudest, play.loudest)
+				end
+				rank[group] = index / 1000 - loudest
+			end
+			table.sort(groups, function(left, right)
+				return rank[left] < rank[right]
+			end)
+		end
 		local lines, texts = {}, {}
 		for index = 1, math.min(#groups, SOUNDS_TOLD) do
-			lines[index] = told(groups[index], zero, last)
+			lines[index] = told(groups[index], zero, last, fresh)
 		end
 		if #groups > SOUNDS_TOLD then
 			table.insert(lines, `and {#groups - SOUNDS_TOLD} more`)
@@ -442,7 +464,7 @@ function BridgeSounds.watch(pathOf, news)
 				local fault = `{play.path} {rank}`
 				if
 					rank ~= 1 and rank ~= 4
-					and (rank ~= 5 or play.volume > FAR_AUDIBLE)
+					and (rank ~= 5 or play.volume > if play.place and play.near > FAR then FAR_CUT else FAR_AUDIBLE)
 					and not known[fault]
 					and not play.before
 					and not ofRoblox(play.id)

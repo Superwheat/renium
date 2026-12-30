@@ -69,6 +69,18 @@ pub(super) fn probe_operation(
             }
             Ok(json!({"contract":"process-local Core Audio interface","sessions":status.sessions}))
         }
+        NativeOperation::BackgroundLaunch
+        | NativeOperation::SignIn
+        | NativeOperation::TestPanels
+        | NativeOperation::MeshWait
+        | NativeOperation::SettingsWait
+        | NativeOperation::TestCopy
+        | NativeOperation::ViewportCapture
+        | NativeOperation::StudioActions
+            if crate::studio::headless::of(pid).is_some() =>
+        {
+            Err(Unjudged::Unsupported("This is about Studio's own window").into())
+        }
         NativeOperation::ViewportCapture => {
             let executable = process_executable_path(pid)?;
             anyhow::ensure!(
@@ -85,16 +97,6 @@ pub(super) fn probe_operation(
         NativeOperation::Recording => film::probe(pid),
         NativeOperation::Pace => pace::probe(pid),
         NativeOperation::WeakPlayer => weak::probe(pid),
-        NativeOperation::BackgroundLaunch
-        | NativeOperation::SignIn
-        | NativeOperation::TestPanels
-        | NativeOperation::MeshWait
-        | NativeOperation::SettingsWait
-        | NativeOperation::TestCopy
-            if crate::studio::headless::of(pid).is_some() =>
-        {
-            Err(Unjudged::Unsupported("This is about Studio's own window").into())
-        }
         NativeOperation::BackgroundLaunch => {
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))

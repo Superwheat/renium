@@ -5,8 +5,8 @@ use super::microprofiler::{LISTED, TOP_TAKES};
 use super::*;
 use crate::daemon::shortage;
 use crate::studio::native::serializer::with_texture_memory;
-use crate::system::LockRecover;
 use crate::system::load::Load;
+use crate::system::{LockRecover, cores};
 use anyhow::ensure;
 use clap::Args;
 use rayon::prelude::*;
@@ -204,6 +204,32 @@ struct Recording {
     stopped_by: Option<u32>,
     /// What each program had taken of this computer when it began.
     load: Option<thread::JoinHandle<Load>>,
+    /// The processors that Studio is held on.
+    processors: Option<String>,
+    worked: Option<cores::Worked>,
+}
+
+impl Recording {
+    fn begin(stopped_by: Option<u32>, held: Option<&cores::Held>, pid: u32) -> Self {
+        let on = held.map(|held| held.processors.clone());
+        Self {
+            stopped_by,
+            load: Some(thread::spawn(|| Load::now(on))),
+            processors: held.map(cores::Held::said),
+            worked: cores::worked(pid),
+        }
+    }
+
+    fn beside(self, pid: u32) -> thread::JoinHandle<Beside> {
+        let worked = self.worked.zip(cores::worked(pid));
+        let slowed = worked.and_then(|(before, now)| cores::slowed(before, now));
+        thread::spawn(move || Beside {
+            others: (self.load).and_then(|load| load.join().ok()?.others(&of_game(pid))),
+            memory: shortage::summary(pid),
+            processors: self.processors,
+            slowed,
+        })
+    }
 }
 
 static RECORDING: Mutex<BTreeMap<String, Recording>> = Mutex::new(BTreeMap::new());
@@ -816,7 +842,7 @@ pub(crate) fn result(
     // lift as well.
     let recording = format!("recording {runtime_id}");
     let lift = match parameters.action.as_str() {
-        "start" => fps::lift(pid).ok(),
+        "start" => Some(super::frames::Measured::begin(pid)),
         _ => None,
     };
     let measures = matches!(
@@ -845,6 +871,7 @@ pub(crate) fn result(
         (Some(view), "assets") => Some(view.draw(ASSETS_TIMEOUT.as_secs_f64())?),
         _ => None,
     };
+    let asked = Instant::now();
     let ask = || {
         let mut request = serde_json::to_value(&parameters)?;
         if let Some(why) = undrawn {
@@ -863,22 +890,14 @@ pub(crate) fn result(
     if parameters.action == "stop" {
         fps::put_back(&recording);
         let ended = RECORDING.lock_recover().remove(&runtime_id);
-        let load = ended.and_then(|ended| ended.load);
-        beside = Some(thread::spawn(move || Beside {
-            others: load.and_then(|load| load.join().ok()?.others(&of_game(pid))),
-            memory: shortage::summary(pid),
-        }));
+        beside = Some(ended.unwrap_or_default().beside(pid));
     }
     let mut result = result?;
-    if starts {
-        let load = Some(thread::spawn(Load::now));
-        let recording = Recording { stopped_by, load };
-        RECORDING
-            .lock_recover()
-            .insert(runtime_id.clone(), recording);
-    }
     match parameters.action.as_str() {
         "start" => {
+            let held = lift.as_ref().and_then(|lift| lift.held.as_ref());
+            let begun = Recording::begin(stopped_by, held, pid);
+            RECORDING.lock_recover().insert(runtime_id.clone(), begun);
             let seconds = parameters.seconds.unwrap_or(DEFAULT_SECONDS);
             fps::leave_on((lift, drawing), recording, seconds);
             if undrawn.is_some() {
@@ -912,13 +931,15 @@ pub(crate) fn result(
         }
     }
     result["pid"] = json!(pid);
-    let Some(path) = output_path.filter(|_| result["bytes"].is_u64()) else {
+    let saved = output_path.filter(|_| result["bytes"].is_u64());
+    let bytes = (saved.is_some().then(|| download(&result, call))).transpose()?;
+    say_recorder(&mut result, asked.elapsed());
+    let Some((path, bytes)) = saved.zip(bytes) else {
         let answer = ["measured", "assets"]
             .iter()
             .find_map(|part| result.get_mut(*part).map(Value::take));
         return Ok(answer.unwrap_or(result));
     };
-    let bytes = download(&result, call)?;
     if heap {
         super::heap::save_report(&path, &bytes, parameters.target.as_deref(), parameters.top)
     } else {
@@ -926,10 +947,47 @@ pub(crate) fn result(
     }
 }
 
+/// Puts into words when the recorder itself held frames up, which a game that
+/// times its own frames sees as well. What was measured leaves them out.
+fn say_recorder(result: &mut Value, read_in: Duration) {
+    let Some(measured) = result.get_mut("measured") else {
+        return;
+    };
+    let recorder = measured["recorder"].take();
+    let usual = measured["heartbeat"]["p50Ms"].as_f64().unwrap_or_default();
+    let said = ["began", "ended"].map(|when| {
+        let [from, seconds, longest] = ["from", "seconds", "longestMs"]
+            .map(|key| recorder[when][key].as_f64().unwrap_or_default());
+        (longest > 2.0 * usual && longest >= 10.0).then(|| {
+            format!(
+                "one of {longest:.0} ms as it {when}, {from:.2} to {:.2}",
+                from + seconds
+            )
+        })
+    });
+    let read = recorder["read"].as_f64().map(|from| {
+        format!(
+            "some as it was read, {from:.2} to {:.2}",
+            from + read_in.as_secs_f64()
+        )
+    });
+    let said = Vec::from_iter(said.into_iter().flatten().chain(read));
+    if said.is_empty() {
+        measured.as_object_mut().unwrap().remove("recorder");
+    } else {
+        measured["recorder"] = json!(format!(
+            "held frames up before and after what was measured: {}, by workspace:GetServerTimeNow(). They are not the game's where it times its own frames",
+            said.join(", ")
+        ));
+    }
+}
+
 /// What the computer had to do beside the game.
 struct Beside {
     others: Option<String>,
     memory: Option<String>,
+    processors: Option<String>,
+    slowed: Option<String>,
 }
 
 /// Adds what else can explain the numbers: what other programs took of the
@@ -941,7 +999,12 @@ fn add_beside(
     beside: Option<thread::JoinHandle<Beside>>,
 ) {
     if let Some(beside) = beside.and_then(|beside| beside.join().ok()) {
-        for (key, told) in [("others", beside.others), ("memory", beside.memory)] {
+        for (key, told) in [
+            ("others", beside.others),
+            ("memory", beside.memory),
+            ("processors", beside.processors),
+            ("efficiencyCores", beside.slowed),
+        ] {
             if let Some(told) = told {
                 measured[key] = json!(told);
             }
@@ -1089,6 +1152,30 @@ mod tests {
         assert_eq!(unnamed.extension(), Some("json".as_ref()));
         assert!(unnamed.is_absolute() && !unnamed.starts_with(&here));
         assert_eq!(named, here.join("heap.json"));
+    }
+
+    #[test]
+    fn frames_that_the_recorder_held_up_are_told_with_their_time() {
+        let told = |began: f64, ended: f64, read: Option<f64>| {
+            let part = |from: f64, longest: f64| json!({"from": from, "seconds": 0.5, "longestMs": longest});
+            let mut result = json!({"measured": {"heartbeat": {"p50Ms": 16.7}, "recorder": {"read": read, "began": part(100.0, began), "ended": part(200.25, ended)}}});
+            say_recorder(&mut result, Duration::from_millis(400));
+            result["measured"]["recorder"].take()
+        };
+        assert_eq!(told(20.0, 30.0, None), Value::Null);
+        let said = told(105.4, 20.0, None);
+        let said = said.as_str().unwrap();
+        assert!(
+            said.contains(": one of 105 ms as it began, 100.00 to 100.50, by"),
+            "{said}"
+        );
+        let all = told(105.4, 289.8, Some(203.0));
+        assert!(
+            all.as_str()
+                .unwrap()
+                .contains(", one of 290 ms as it ended, 200.25 to 200.75, some as it was read, 203.00 to 203.40, by"),
+            "{all}"
+        );
     }
 
     #[test]

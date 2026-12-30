@@ -1017,6 +1017,9 @@ function BridgeMotion.create(context)
 			end
 			local lines, say = linesOf(target)
 			local facts = {}
+			if #frames >= MOST_FRAMES and clock - start > frames[#frames].t + 1 then
+				facts.judged = `only the first {math.round(frames[#frames].t)} s`
+			end
 			if #kept >= 5 and rig == nil then
 				facts.shots, facts.shake = BridgeMotion.camera(kept, say)
 				facts.follows = followings(kept, say)

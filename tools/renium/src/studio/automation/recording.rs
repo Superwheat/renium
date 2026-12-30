@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use super::recording_audio::{AudioSource, FilmSound, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE};
 use super::recording_event::Event;
 use super::recording_jumps::Jumps;
-use super::recording_notes::Notes;
+use super::recording_notes::{Notes, level_said};
 #[cfg(not(target_os = "macos"))]
 use super::recording_nvidia::{Nvidia, Session};
 use super::recording_picture::Picture;
@@ -259,6 +259,8 @@ struct Captured {
     lost: u32,
 }
 
+/// How many seconds a film lasts at most.
+pub(crate) const LONGEST: f64 = 3600.0;
 /// What H.264 encoders on graphics cards take on a side.
 const LARGEST: u32 = 4096;
 const QUEUE_BYTES: usize = 256 << 20;
@@ -341,7 +343,8 @@ struct RecordingOptions {
     audio_pid: Option<u32>,
     audio_tap: Cell<Option<AudioSourceRx>>,
     /// How many seconds the game's clock is ahead of this computer's.
-    ahead: f64,
+    ahead: Option<f64>,
+    level: Option<u8>,
     event: Option<Arc<Event>>,
 }
 
@@ -1337,7 +1340,8 @@ fn drive_recording(
     let encoder = video.name();
     video.end()?;
     let notes = Notes {
-        server_time: began + options.ahead,
+        server_time: options.ahead.map_or(0.0, |ahead| began + ahead),
+        level: options.level,
         jumps: jumps.end(),
     };
     (notes.add_to(temp_path))
@@ -1807,9 +1811,10 @@ pub(crate) fn start(
     );
     let own = if request.when.is_some() { 10.0 } else { 60.0 };
     let max_seconds = request.max_seconds.unwrap_or(own);
-    if !(1.0..=300.0).contains(&max_seconds) {
-        bail!("Invalid record-start maxSeconds; expected a number from 1 through 300");
-    }
+    ensure!(
+        (1.0..=LONGEST).contains(&max_seconds),
+        "Invalid record-start maxSeconds; expected a number from 1 through {LONGEST}"
+    );
     let event = request.when.map(Event::new).transpose()?;
     if !request.quality.is_finite() || !(0.0..=100.0).contains(&request.quality) {
         bail!("Invalid record-start quality; expected a number from 0 through 100");
@@ -1950,6 +1955,7 @@ pub(crate) fn start(
         .map(|size| window.in_view(size))
         .transpose()?;
     let mut view = View::take(bridge, view_target, player, &request.view, watched(drawn))?;
+    let level = view.as_ref().and_then(|view| view.level);
     let judged = request.play && request.view.play.is_empty();
     let faults = (view.as_ref().filter(|_| judged)).and_then(|view| view.faults(bridge));
     let give_back = |view: &mut Option<View>| {
@@ -1978,7 +1984,8 @@ pub(crate) fn start(
         audio: request.audio,
         audio_pid,
         audio_tap: Cell::new(audio_tap.map(attached)),
-        ahead: view.as_ref().map_or(0.0, |view| view.ahead),
+        ahead: view.as_ref().and_then(|view| view.ahead),
+        level,
         event: event.clone(),
     };
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -2052,6 +2059,7 @@ pub(crate) fn start(
         "maxSeconds": max_seconds,
         "mimeType": "video/mp4",
         "client": view_target == BridgeTarget::Client,
+        "level": level.map(level_said),
     });
     let begins = event.map(|_| {
         result["startedUnixMs"].take();
@@ -2309,12 +2317,13 @@ mod tests {
             cost: Arc::default(),
             output: output.to_path_buf(),
             fps: 60.0,
-            max_seconds: 5.0,
+            max_seconds: 60.0,
             quality: 80.0,
             audio: false,
             audio_pid: None,
             audio_tap: Cell::new(None),
-            ahead: 0.0,
+            ahead: None,
+            level: None,
             event: None,
         }
     }
@@ -2360,6 +2369,7 @@ mod tests {
             .record(|frames, done| {
                 while !done.load(Ordering::Relaxed) {
                     if sent.fetch_add(1, Ordering::Relaxed) == 4 {
+                        thread::sleep(Duration::from_millis(100));
                         run.stop.set(Instant::now()).unwrap();
                     }
                     let frame = picture(64, 32, |x, _| [x as u8, 0, 0, 255]);

@@ -311,7 +311,7 @@ pub(crate) struct InputArgs {
         value_name = "LUAU",
         allow_hyphen_values = true
     )]
-    result: Option<String>,
+    pub(crate) result: Option<String>,
     #[arg(
         help = "While the actions run, read this expression on the same client every frame: its values over time, the highest, the lowest and the end, beside the first run of the same call. Give a table for several, or repeat it",
         long,
@@ -1367,7 +1367,7 @@ struct TrailingInputOptions {
     failure_shot: Option<Option<PathBuf>>,
     actions: Vec<String>,
     player: Option<String>,
-    result: Option<String>,
+    pub(crate) result: Option<String>,
     sample: Vec<String>,
     view: CameraArgs,
     read: Vec<String>,

@@ -758,6 +758,8 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
     if result["matches"] == true {
         return format!("{before} and {after} hold the same{unread}");
     }
+    let heading = format!("- {before}  + {after}\n");
+    let [before, after] = [before, after].map(|side| super::place_file::short_side(side));
     let mut parts = Parts {
         all: limit.is_none(),
         ..Parts::default()
@@ -798,7 +800,7 @@ pub(super) fn text(result: &Value, sides: &Sides<'_>, limit: Option<usize>) -> S
         }
     }
     parts.moves.extend(joint.into_iter().filter(are_several));
-    let mut text = format!("- {before}  + {after}\n");
+    let mut text = heading;
     if limit.is_some() {
         take_repeated(&mut parts.scripts, &mut text);
     }

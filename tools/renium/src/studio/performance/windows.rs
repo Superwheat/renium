@@ -225,6 +225,10 @@ pub(super) fn process_allowed_affinity(
     if let Some(identity) = expected_identity {
         ensure_process_identity(&process, identity)?;
     }
+    // A measurement gives them back when it ends.
+    if let Some(before) = crate::system::cores::before(pid) {
+        return Ok(Some(before.iter().fold(0, |mask, one| mask | 1 << one)));
+    }
     let mut process_mask = 0usize;
     let mut system_mask = 0usize;
     // SAFETY: process is valid and both masks point to initialized writable storage.

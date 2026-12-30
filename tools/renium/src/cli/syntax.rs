@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,14 @@ use clap::Args;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
+use super::rehearse::{self, Manner, answer_argument};
+use crate::app::mcp::checks::quoted;
 use crate::app::output::{ReportedFailure, print_json_output};
 use crate::automation::luau_names::{Globals, globals};
-use crate::automation::luau_types::{Analysis, LastCommit};
+use crate::automation::luau_types::{Analysis, Comparison, LastCommit};
 use crate::automation::requires::{astray_sources, note_astray};
-use crate::project::config;
+use crate::project::config::{self, LoadedProject};
+use crate::studio::automation::trial::{Changed, changed_by};
 use crate::studio::automation::validate_luau_syntax;
 use crate::system::files::canonical_path;
 use crate::system::listing::{Kind, is_folder};
@@ -31,15 +34,45 @@ pub(crate) struct CheckArgs {
     /// Find the type errors each script would have under --!strict
     #[arg(long)]
     strict: bool,
-    /// With --types or --strict: list every type error and warning, also those the last commit has too
+    /// With --types or --strict: list every type error and warning, also those the last commit has too, or with --with the project
     #[arg(long)]
     all: bool,
+    /// Check changed copies of scripts as part of the project, which stays as it is: a folder laid out like it, or one script, as in Shop=try/Shop.luau; Shop= checks the project without it. Only what the project itself does not have is told: with --types the type errors the change adds, also in the scripts that use what changed. Repeatable
+    #[arg(long, value_name = "FOLDER|SCRIPT=FILE", conflicts_with = "files")]
+    with: Vec<String>,
+    /// In a rehearsal: what the commands with these words answer, for a script that looks into it. Repeatable
+    #[arg(long, value_name = "WORDS=ANSWER", requires = "command", value_parser = answer_argument)]
+    say: Vec<(String, String)>,
+    /// Check a command before you have Studio: for one of rbx its options, its Luau and what that names; with --types also how it uses the modules. Any other program, such as `bash turn.sh`, runs with every rbx in it only checked: nothing reaches Studio or changes a file through them, and sleep takes no time
+    #[arg(last = true, value_name = "COMMAND", conflicts_with = "files")]
+    command: Vec<OsString>,
 }
 
 pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
+    if !args.command.is_empty() {
+        let manner = Manner {
+            with: args.with,
+            folder: current_folder()?,
+            types: args.types,
+            project: project.map(std::path::absolute).transpose()?,
+            say: args.say,
+        };
+        return rehearse::command(&args.command, &manner);
+    }
     let mut whole_project = None;
     let named = args.files.clone();
     let of_project = args.types || args.strict;
+    if !args.with.is_empty() {
+        let loaded = config::load_project(project, None)?;
+        return compare(
+            &args,
+            &loaded,
+            changed_by(&args.with, &loaded, &current_folder()?)?,
+        );
+    }
+    if of_project && let Some((loaded, changed)) = copies_of_scripts(&named, project)? {
+        return compare(&args, &loaded, changed);
+    }
     if of_project && named.iter().any(|file| file == Path::new("-")) {
         bail!(
             "Types come from the whole project, so --types and --strict take no stdin: write the script into the project (rbx se FILE --new) and give its path"
@@ -77,12 +110,7 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         let files = expand_folders(named_scripts(args.files, project)?)?;
         crate::app::context::with_stdin_reader(|stdin| check(files, stdin))?
     };
-    let told = checked.iter().map(|script| match &script.error {
-        None => json!({"file": script.file.to_string_lossy(), "ok": true}),
-        Some(error) => json!({"file": script.file.to_string_lossy(), "ok": false, "error": error}),
-    });
-    let ok = checked.iter().all(|script| script.error.is_none());
-    let mut result = json!({"ok": ok, "files": told.collect::<Vec<_>>()});
+    let mut result = syntax_of(&checked);
     let read = checked.iter().filter_map(|script| {
         let source = script.source.as_deref().ok()?;
         Some((&*script.file, source, script.globals.as_ref()))
@@ -112,25 +140,123 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         let asked = asked.map(|asked| asked.into_iter().map(shown).collect());
         analysis.tell(&mut result, asked, last.flatten().as_ref());
     }
-    let mut printed = result.clone();
-    if crate::app::output::compact_text_output() {
-        compact_check_result(&mut printed);
-    }
     if let Some(why) = whole_project {
-        printed["note"] = json!(format!("{why}: checked every script of the project"));
+        result["note"] = json!(format!("{why}: checked every script of the project"));
     }
-    print_json_output(&printed, false)?;
+    answer(result)
+}
+
+fn syntax_of(checked: &[Checked]) -> Value {
+    let told = checked.iter().map(|script| match &script.error {
+        None => json!({"file": script.file.to_string_lossy(), "ok": true}),
+        Some(error) => json!({"file": script.file.to_string_lossy(), "ok": false, "error": error}),
+    });
+    let ok = checked.iter().all(|script| script.error.is_none());
+    json!({"ok": ok, "files": told.collect::<Vec<_>>()})
+}
+
+fn answer(mut result: Value) -> Result<()> {
+    if crate::app::output::compact_text_output() {
+        compact_check_result(&mut result);
+    }
+    print_json_output(&result, false)?;
     if result["ok"] == false {
         return Err(ReportedFailure.into());
     }
     Ok(())
 }
 
+fn current_folder() -> Result<PathBuf> {
+    std::env::current_dir().context("Failed to read the current directory")
+}
+
+/// The scripts that copies change in a project, and which those are.
+type Copies = (Vec<Changed>, String);
+
+/// The project that the files and folders `named` hold changed copies of the
+/// scripts of: the one of this folder, where they lie in none themselves.
+fn copies_of_scripts(
+    named: &[PathBuf],
+    project: Option<&Path>,
+) -> Result<Option<(LoadedProject, Copies)>> {
+    let files = named.iter().filter(|path| path.exists());
+    let files = files.map(|path| canonical_path(path).unwrap_or_else(|_| path.clone()));
+    let files = files.collect::<Vec<_>>();
+    if files.is_empty() || files.len() < named.len() {
+        return Ok(None);
+    }
+    let with = || {
+        let with = named.iter().map(|path| path.to_string_lossy().into_owned());
+        with.collect::<Vec<_>>()
+    };
+    let Some(loaded) = config::try_load_project(project, None)? else {
+        let folder = files[0].parent();
+        if config::try_resolve_project_path(None, folder)?.is_some() {
+            return Ok(None);
+        }
+        let with = files.iter().map(|path| path.display().to_string());
+        let with = with.map(|path| format!(" --with {}", quoted(&path)));
+        bail!(
+            "{} is in no project, and types come from all of a project's scripts. For copies of its scripts: `rbx -r PROJECT ck --types{}`",
+            named[0].display(),
+            with.collect::<String>()
+        );
+    };
+    let root = canonical_path(&loaded.root)?;
+    let is_script = |file: &PathBuf| {
+        let source = root.join(&loaded.project.source_root);
+        file.starts_with(&source)
+            || source.starts_with(file)
+            || config::project_source_to_staged_relatives(&loaded, file)
+                .is_ok_and(|places| !places.is_empty())
+    };
+    if files.iter().any(is_script) {
+        return Ok(None);
+    }
+    if files.iter().all(|file| !file.starts_with(&root)) {
+        let own = |file: &PathBuf| {
+            let folder = if file.is_dir() {
+                Some(&**file)
+            } else {
+                file.parent()
+            };
+            config::try_resolve_project_path(None, folder)
+        };
+        if project.is_none() && own(&files[0])?.is_some() {
+            return Ok(None);
+        }
+        let changed = changed_by(&with(), &loaded, &current_folder()?)?;
+        return Ok(Some((loaded, changed)));
+    }
+    let changed = changed_by(&with(), &loaded, &current_folder()?).ok();
+    Ok(changed.map(|changed| (loaded, changed)))
+}
+
+/// Checks changed copies of scripts as part of their project.
+fn compare(args: &CheckArgs, loaded: &LoadedProject, (changed, said): Copies) -> Result<()> {
+    let tried = changed.iter().filter_map(|script| {
+        let (file, now) = (script.from.clone()?, script.now.clone()?);
+        Some(Checked::of(file, Ok(now)))
+    });
+    let mut result = syntax_of(&tried.collect::<Vec<_>>());
+    result["with"] = json!(said);
+    if !changed.is_empty() {
+        let of_types = args.types || args.strict;
+        let parses = result["ok"] == true;
+        let strict = (of_types && parses).then_some(args.strict);
+        Comparison::of(loaded, &changed, strict)?.tell(&mut result, args.all);
+        if of_types && !parses {
+            result["types"] = json!("not compared before every script parses");
+        }
+    }
+    answer(result)
+}
+
 /// Something that is no file or folder here becomes the scripts it names in
 /// the project (`HonkHandler`, `ReplicatedStorage.Shared`). `-` stays as it is,
 /// and so does a missing script file that no project can be asked for.
 fn named_scripts(files: Vec<PathBuf>, project: Option<&Path>) -> Result<Vec<PathBuf>> {
-    let in_project = crate::project::config::try_resolve_project_path(project, None)?.is_some();
+    let in_project = config::try_resolve_project_path(project, None)?.is_some();
     let mut named = Vec::new();
     for file in files {
         let name = file.to_str().unwrap_or("-");
@@ -278,7 +404,6 @@ fn project_scripts<T: Send>(
     left: &AtomicBool,
     of: &(impl Fn(PathBuf) -> T + Sync),
 ) -> Result<Vec<T>> {
-    use crate::project::config;
     let Some(loaded) = config::try_load_project(project, None)? else {
         bail!(
             "{} is not in a git repository and has no Renium project file; pass the files or folders to check",

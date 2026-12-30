@@ -17,6 +17,7 @@ pub(crate) mod guides;
 pub(crate) mod jobs;
 pub(crate) mod performance;
 pub(crate) mod queue;
+pub(crate) mod rehearse;
 pub(crate) mod respell;
 pub(crate) mod rojo;
 pub(crate) mod syntax;
@@ -119,6 +120,16 @@ pub(crate) fn seed_argument(text: &str) -> Result<Seed, String> {
 
 fn run_limit_argument(value: &str) -> anyhow::Result<f64> {
     crate::studio::automation::run_limit(value.parse()?)
+}
+
+fn film_seconds(value: &str) -> anyhow::Result<f64> {
+    let most = crate::studio::automation::recording::LONGEST;
+    let seconds = value.parse()?;
+    anyhow::ensure!(
+        (1.0..=most).contains(&seconds),
+        "a film lasts from 1 to {most} seconds"
+    );
+    Ok(seconds)
 }
 
 /// The commands by name, without their options.
@@ -710,7 +721,7 @@ pub(super) enum Commands {
     #[command(
         name = "ck",
         alias = "check",
-        about = "Check Luau syntax offline without executing code, and name the requires that lead to no module and the names defined nowhere"
+        about = "Check Luau syntax and types offline without executing code, name the requires that lead to no module and the names defined nowhere, and rehearse a command (-- COMMAND)"
     )]
     CheckLuau(syntax::CheckArgs),
     #[command(
@@ -1811,6 +1822,13 @@ pub(super) struct PluginConsoleOutputArgs {
         ignore_case = true
     )]
     pub(super) level: Vec<String>,
+    #[arg(
+        help = "Only the errors, of the server and every client unless one is named",
+        short,
+        long,
+        conflicts_with = "level"
+    )]
+    pub(super) errors: bool,
     #[arg(help = "Poll interval while following", long, default_value_t = 200)]
     pub(super) interval_ms: u64,
 }
@@ -3985,7 +4003,7 @@ pub(super) struct RecordStartArgs {
     #[arg(help = "Record a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
     #[arg(
-        help = "Draw and record the view at this size, whatever its window has, at the best graphics level unless --level names one: 4k, 1440p, 1080p, 1080x1920",
+        help = "Draw and record the view at this size, whatever its window has, at the graphics level that is set or --level names, or where Studio chooses it at the best: 4k, 1440p, 1080p, 1080x1920",
         long,
         value_name = "WxH"
     )]
@@ -3993,9 +4011,10 @@ pub(super) struct RecordStartArgs {
     #[arg(help = "Frames per second (1-60)", long, default_value_t = 60.0)]
     pub(super) fps: f64,
     #[arg(
-        help = "Stop after this many seconds (1-300): 60, or with --when 10 after it begins",
+        help = "Stop after this many seconds (1-3600): 60, or with --when 10 after it begins",
         long,
-        value_name = "SECONDS"
+        value_name = "SECONDS",
+        value_parser = film_seconds
     )]
     pub(super) max_seconds: Option<f64>,
     #[arg(

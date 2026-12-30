@@ -24,6 +24,7 @@ local MAX_LINES = 12
 local MAX_WEAK_LINES = 4
 local MAX_BUTTONS = 6
 local MAX_SOUNDS = 4
+local MAX_GONE = 4
 local MAX_SELECTED = 24
 local MAX_BETWEEN = 10
 local NOTHING_SELECTED = "nothing"
@@ -254,8 +255,10 @@ function BridgeScreen.create(gui, followSounds, followed)
 		return names
 	end
 
+	local toldWrong = {}
+
 	-- The sounds that begin and the prompts that are pressed from now on, and
-	-- what is wrong with them.
+	-- what is wrong with them, each fault once.
 	local function listen()
 		local from, start = os.clock(), 0
 		local tell, stop = followSounds()
@@ -284,13 +287,23 @@ function BridgeScreen.create(gui, followSounds, followed)
 			table.clear(took)
 			table.clear(paths)
 		end
-		function heard.addTo(lines)
+		function heard.addPrompts(lines)
 			for _, prompt in pressed do
 				table.insert(lines, if took[prompt]
 					then `triggered {paths[prompt]}`
 					else `{paths[prompt]} was let go too early; it takes \`hold {prompt.KeyboardKeyCode.Name} {math.ceil(prompt.HoldDuration * 1000) + 200}\``)
 			end
-			local sounds, wrong = tell(start, math.huge, true)
+		end
+		function heard.addSounds(lines)
+			local sounds, faults = tell(start, math.huge, true)
+			local wrong = {}
+			for _, fault in faults do
+				local known = string.gsub(string.gsub(fault, " %([^%(]*%)$", ""), "[%d%.]+", "")
+				if not toldWrong[known] then
+					toldWrong[known] = true
+					table.insert(wrong, fault)
+				end
+			end
 			for index, said in { sounds, wrong } do
 				if #said > 0 then
 					table.insert(lines, `{if index == 1 then "played" else "wrong with the sounds:"} {table.concat(listed(said, MAX_SOUNDS), "; ")}`)
@@ -336,7 +349,8 @@ function BridgeScreen.create(gui, followSounds, followed)
 		end
 		values["the camera follows"] = followed(workspace.CurrentCamera)
 		for name, humanoid in others do
-			values[name] = if humanoid:IsDescendantOf(workspace) then humanoid.Health else "gone"
+			-- What was killed goes too, and says so by its health.
+			values[name] = if humanoid:IsDescendantOf(workspace) or humanoid.Health <= 0 then humanoid.Health else "gone"
 		end
 		return values
 	end
@@ -501,9 +515,11 @@ function BridgeScreen.create(gui, followSounds, followed)
 				table.insert(weak, change)
 			end
 		end
-		local values = {}
+		local values, gone = {}, {}
 		local function compare(name, before, now)
-			if differs(before, now) then
+			if others[name] and now == "gone" then
+				table.insert(gone, (string.gsub(name, " health$", "")))
+			elseif differs(before, now) then
 				table.insert(if isRestless(name) then restless else values, `{name} {transition(before, now)}`)
 			end
 		end
@@ -516,12 +532,14 @@ function BridgeScreen.create(gui, followSounds, followed)
 			end
 		end
 		table.sort(values)
+		table.sort(gone)
 		local menu = gui.menuOpen()
 		return {
 			shown = shown,
 			texts = texts,
 			weak = weak,
 			values = values,
+			gone = gone,
 			restless = restless,
 			ownLook = ownLook,
 			menu = if menu ~= watched.menu then menu else nil,
@@ -787,9 +805,14 @@ function BridgeScreen.create(gui, followSounds, followed)
 			end
 		end
 		local values = listed(found.values, MAX_LINES // 2)
-		watched.heard.addTo(values)
+		watched.heard.addPrompts(values)
 		texts = listed(texts, MAX_LINES - #values)
 		table.move(values, 1, #values, #texts + 1, texts)
+		-- What chance has a part in takes no line from the rest.
+		if #found.gone > 0 then
+			table.insert(texts, `gone from the world: {table.concat(listed(found.gone, MAX_GONE), ", ")}`)
+		end
+		watched.heard.addSounds(texts)
 		-- What the menu brings along would pass for a prompt.
 		local over = if found.menu == nil then promptSince(watched.prompts)
 			elseif found.menu then `a Roblox menu opened over the game and has the keyboard; {gui.menuWay}`

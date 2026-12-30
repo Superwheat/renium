@@ -105,9 +105,30 @@ pub(crate) fn times() -> Option<(f64, f64)> {
     read.then(|| (seconds(idle), seconds(kernel) + seconds(user)))
 }
 
-/// The seconds that all processors together have worked.
-pub(super) fn busy() -> Option<f64> {
-    times().map(|(idle, all)| all - idle)
+/// The seconds that all processors together have worked, or these of them.
+pub(super) fn busy(on: Option<&[usize]>) -> Option<f64> {
+    use windows_sys::Wdk::System::SystemInformation::SystemProcessorPerformanceInformation;
+    let Some(on) = on else {
+        return times().map(|(idle, all)| all - idle);
+    };
+    /// The times idle, in the kernel, which holds that, and in programs, and three
+    /// more numbers.
+    type Times = [i64; 6];
+    let mut told = [[0i64; 6]; 64];
+    let mut length = 0;
+    // SAFETY: Windows writes no more than the size it is given.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemProcessorPerformanceInformation,
+            told.as_mut_ptr().cast(),
+            size_of_val(&told) as u32,
+            &mut length,
+        )
+    };
+    let worked = |[idle, kernel, programs, ..]: &Times| (kernel + programs - idle) as f64 / TICKS;
+    let known = length as usize / size_of::<Times>();
+    let of = |one: &usize| told[..known].get(*one).map(worked);
+    (status >= 0).then(|| on.iter().filter_map(of).sum())
 }
 
 /// How often Windows counts in a second where it tells times.
