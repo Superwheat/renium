@@ -860,7 +860,7 @@ pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
         })
 }
 
-fn is_older(file: &Path, limit: Duration) -> bool {
+pub(super) fn is_older(file: &Path, limit: Duration) -> bool {
     let at = fs::metadata(file).and_then(|file| file.modified());
     at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
 }
@@ -1073,6 +1073,12 @@ impl Session {
     pub(crate) fn opened_with(&self) -> Option<(SystemTime, PathBuf)> {
         let copy = PathBuf::from(self.noted(CHANGES)?);
         Some((fs::metadata(&copy).ok()?.modified().ok()?, copy))
+    }
+
+    /// Whether it ended because nobody used it. It takes away its own file then,
+    /// and the note on its place stays.
+    pub(crate) fn closed_unused(&self) -> bool {
+        self.is_windowless() && !self.0.exists() && self.place_file().exists()
     }
 
     /// The name of the daemon that the command which started it uses, empty for
@@ -1680,6 +1686,9 @@ mod tests {
         let session = of(engine).unwrap();
         assert_eq!(session.opened_with().unwrap().1, copies[1]);
         crate::studio::input::terminate_studio_process(engine).unwrap();
+        assert!(!session.closed_unused());
+        fs::remove_file(&session.0).unwrap();
+        assert!(session.closed_unused());
         fs::write(&session.0, json!({ "error": KILLED }).to_string()).unwrap();
         let killed = left(&place);
         let kept = killed.changes(&place).unwrap();

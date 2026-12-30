@@ -250,7 +250,9 @@ impl Helper {
         let mut helper = Self::new()?;
         let arguments = helper.arguments.join(" ");
         let (sender, refusal) = mpsc::channel();
-        thread::spawn(move || with_com(|| ask_desktop(&program, &arguments)).map_err(|e| sender.send(e)));
+        thread::spawn(move || {
+            with_com(|| ask_desktop(&program, &arguments)).map_err(|e| sender.send(e))
+        });
         helper.refusal = Some(refusal);
         Some(helper)
     }

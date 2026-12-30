@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Action, Reply, Status};
-use crate::app::{timing::current_millis, update};
+use crate::app::timing::current_millis;
 use crate::studio::renium::Kind;
 use crate::system::files::atomic_write_file;
 
@@ -47,9 +47,7 @@ const ASKED: &str = "asked";
 const OLDER_COMMANDS_WAIT_MILLIS: u128 = 5_000;
 
 fn directory() -> Result<PathBuf> {
-    Ok(update::lifecycle_state_dir()?
-        .join("studio-audio")
-        .join("global"))
+    Ok(super::state_root()?.join("global"))
 }
 
 fn setting_from_value(value: Value) -> Result<Setting> {

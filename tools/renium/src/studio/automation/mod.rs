@@ -2837,16 +2837,10 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
                     .collect::<Vec<_>>()
             )
         } else {
-            // Ordinary Play lists the server and the one client; the count
-            // that matters is the players.
-            let players = clients
-                .iter()
-                .filter(|client| {
-                    client.get("role").and_then(Value::as_str) != Some("server")
-                        && client.get("playerName").is_some()
-                })
-                .count();
-            json!(if players > 0 { players } else { clients.len() })
+            // The list has the server too, but only players count.
+            let players = clients.iter();
+            let players = players.filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT);
+            json!(players.count())
         };
         map.insert("clients".to_string(), value);
     }
@@ -10478,7 +10472,7 @@ mod compact_result_tests {
                 "waitedForStudioMs": 812, "retriedAfterMs": 1000,
                 "startAttempts": 2, "retryReason": "busy", "restarted": false,
                 "appliedPending": {"pendingChanges": 0, "settled": true},
-                "clients": [{"role": "server"}, {"role": "client", "playerName": "Player1"}],
+                "clients": [{"role": "play-server"}, {"role": "play-client", "playerName": "Player1"}],
             });
             for (key, value) in extra.as_object().unwrap() {
                 result[key] = value.clone();
@@ -10487,6 +10481,11 @@ mod compact_result_tests {
             result
         };
         assert_eq!(started(json!({}), false), json!({"clients": 1, "ok": true}));
+        let run = json!({"mode": "run", "clients": [{"role": "play-server"}]});
+        assert_eq!(
+            started(run, false),
+            json!({"clients": 0, "mode": "run", "ok": true})
+        );
         assert_eq!(
             started(
                 json!({
@@ -10507,7 +10506,7 @@ mod compact_result_tests {
         );
         let multi = |players: u32| {
             let clients = (1..=players)
-                .map(|n| json!({"role": "client", "playerName": format!("Player{n}")}))
+                .map(|n| json!({"role": "play-client", "playerName": format!("Player{n}")}))
                 .collect::<Vec<_>>();
             started(
                 json!({

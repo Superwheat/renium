@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::app::output::log_global;
 use crate::studio::bridge::BridgeServer;
 use crate::studio::ending;
+use crate::studio::headless::{self, Session};
 use crate::system::held::{Holder, holders};
 use crate::system::{LockRecover, Memory, memory};
 
@@ -56,6 +57,7 @@ struct Studio {
     /// Whether Renium closed it, so that nobody has to wonder.
     closed: bool,
     process: ending::Process,
+    engine: Option<Session>,
     projects: HashSet<PathBuf>,
 }
 
@@ -172,8 +174,7 @@ fn own(pid: u32) -> Vec<u32> {
 pub(crate) fn serves(pid: u32, project: &Path) {
     let sink = super::request_sink();
     with(|watch| {
-        let studio = watch.studios.entry(pid);
-        let studio = studio.or_insert_with(|| Studio::new(pid));
+        let studio = watch.studio(pid);
         studio.projects.insert(project.to_path_buf());
         watch.served.retain(|(sink, _)| sink.is_open());
         watch.served.extend(sink.map(|sink| (sink, pid)));
@@ -251,8 +252,7 @@ pub(crate) fn known(own: &[u32]) -> Option<String> {
     let memory = memory();
     let is_old = with(|watch| {
         for pid in own {
-            let studio = watch.studios.entry(*pid);
-            studio.or_insert_with(|| Studio::new(*pid));
+            watch.studio(*pid);
         }
         watch.lists.back().is_none_or(|last| {
             let lacks = own.iter().any(|pid| !last.studios.contains_key(pid));
@@ -270,8 +270,7 @@ pub(crate) fn known(own: &[u32]) -> Option<String> {
 /// Notes that Renium itself ends this Studio.
 pub(crate) fn closes(pid: u32) {
     with(|watch| {
-        let studio = watch.studios.entry(pid);
-        studio.or_insert_with(|| Studio::new(pid)).closed = true;
+        watch.studio(pid).closed = true;
     });
 }
 
@@ -292,14 +291,21 @@ pub(crate) fn lost(project: &Path) -> Option<String> {
         let of_project = of_project.filter(|(_, studio)| studio.projects.contains(project));
         let (pid, last) = of_project.max_by_key(|(_, studio)| studio.seen)?;
         let ago = last.seen.elapsed();
-        if ago > REMEMBERED || crate::daemon::is_process_alive(*pid) {
+        if last.closed || ago > REMEMBERED {
+            return None;
+        }
+        let ago = told_time(ago);
+        // Its process needs a moment more to end.
+        if last.engine.as_ref().is_some_and(Session::closed_unused) {
+            return Some(format!(
+                "Nobody used it for a while, so its Studio closed {ago} ago."
+            ));
+        }
+        if crate::daemon::is_process_alive(*pid) {
             return None;
         }
         let why = watch.lost(*pid)?;
-        Some(format!(
-            "Its Studio ended {} ago, not by Renium. {why}",
-            told_time(ago)
-        ))
+        Some(format!("Its Studio ended {ago} ago, not by Renium. {why}"))
     })?
 }
 
@@ -324,6 +330,7 @@ impl Studio {
     fn new(pid: u32) -> Self {
         Self {
             process: ending::Process::of(pid),
+            engine: headless::of(pid),
             seen: Instant::now(),
             ended: false,
             told: None,
@@ -334,11 +341,15 @@ impl Studio {
 }
 
 impl Watch {
+    fn studio(&mut self, pid: u32) -> &mut Studio {
+        let studio = self.studios.entry(pid);
+        studio.or_insert_with(|| Studio::new(pid))
+    }
+
     /// Returns the Studios that have ended since the last look.
     fn look(&mut self, now: Instant, memory: Memory, running: &HashSet<u32>) -> Vec<u32> {
         for pid in running {
-            let studio = self.studios.entry(*pid);
-            studio.or_insert_with(|| Studio::new(*pid));
+            self.studio(*pid);
         }
         let mut gone = Vec::new();
         for (pid, studio) in &mut self.studios {
@@ -367,9 +378,12 @@ impl Watch {
         gone
     }
 
-    /// Why this Studio ended, unless Renium closed it.
+    /// Why this Studio ended, unless Renium closed it or nobody used it.
     fn lost(&self, pid: u32) -> Option<String> {
         let studio = self.studios.get(&pid).filter(|studio| !studio.closed)?;
+        if studio.engine.as_ref().is_some_and(Session::closed_unused) {
+            return None;
+        }
         let told = [studio.process.why(), self.at_end(pid)];
         let told = Vec::from_iter(told.into_iter().flatten());
         (!told.is_empty()).then(|| told.join(" "))
