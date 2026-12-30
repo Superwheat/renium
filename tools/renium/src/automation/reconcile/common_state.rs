@@ -1614,7 +1614,7 @@ impl PlacesTaken {
         let (mut document, mut stored) = decode_for_property_edit(store)?;
         materialize_referrers(&mut document, &mut stored, &self.services)?;
         // The files can name one where they moved it after the last sync.
-        let by_id = NamedById::of([&document], &self.taken, &self.placed);
+        let by_id = NamedById::of(&document.instances, &self.taken, &self.placed);
         let is_it = is_to_moved(&self.taken);
         let mut renamed = false;
         for row in &mut document.instances {

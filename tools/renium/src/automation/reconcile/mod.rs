@@ -122,7 +122,7 @@ pub(crate) use coordinator::*;
 pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
-pub(crate) use left_stores::LeftStores;
+pub(crate) use left_stores::{LeftStores, led_to_their_targets};
 pub(crate) use lost_stores::*;
 pub(crate) use mapped::{
     Mapped, mapped_anew, refuse_unmapped, remember_mapped, unmapped_in_studio, unmapped_message,

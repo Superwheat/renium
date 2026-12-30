@@ -8,8 +8,9 @@ use super::unlike_rows::store_changed;
 use super::*;
 use crate::bytecode::edit::{path_ordinals_from_value, path_segments_from_value};
 use crate::bytecode::references::PlacedStores;
+use crate::project::structural::{NamedById, named_by_id};
 use crate::settings::bytecode::blocks::{
-    SoughtStrings, decode_rows_with_structure, reads_in_blocks, rows_led_out,
+    SoughtStrings, decode_rows_with_structure, reads_in_blocks, rows_led_out, same_structure_frame,
 };
 use crate::settings::bytecode::{for_each_reference, for_each_reference_mut};
 use crate::settings::instance::rows_by_id;
@@ -165,4 +166,71 @@ impl LeftStores {
         }
         Ok(changed)
     }
+}
+
+fn references_of(row: &SettingsBytecodeInstance) -> Vec<Reference> {
+    let mut references = Vec::new();
+    for value in row.properties.values().chain(row.attributes.values()) {
+        for_each_reference(value, &mut |reference| references.push(reference.clone()));
+    }
+    references
+}
+
+/// The store `pulled` whose references by an id into one of the `services`
+/// that are not as the `last` sync had them say the path at which the `target`
+/// store has the instance. `None` where that changes none.
+pub(crate) fn led_to_their_targets<'s>(
+    pulled: &[u8],
+    last: Option<&[u8]>,
+    services: impl Iterator<Item = &'s str>,
+    placed: &PlacedStores,
+    mut target: impl FnMut(&str) -> Result<Option<Arc<SettingsBytecode>>>,
+) -> Result<Option<Vec<u8>>> {
+    if !reads_in_blocks(pulled) {
+        return Ok(None);
+    }
+    let last = last.filter(|last| reads_in_blocks(last));
+    let sought = SoughtStrings::of(services, std::iter::empty(), std::iter::empty());
+    let rows = rows_led_out(pulled, last, &sought, |reference| {
+        named_by_id(reference, placed).is_some()
+    })?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let structure = SettingsBytecode::held_structure(pulled)?;
+    let read = |store: &[u8]| decode_rows_with_structure(store, &structure.instances, &rows);
+    let was = last.filter(|last| same_structure_frame(last, pulled));
+    let was = was.map(read).transpose()?;
+    let (rows, mut now) = (rows.iter().zip(read(pulled)?).enumerate())
+        .filter(|(at, (_, now))| {
+            let was = was.as_ref().map(|was| references_of(&was[*at]));
+            now.class_name != "PackageLink" && was != Some(references_of(now))
+        })
+        .map(|(_, (row, now))| (*row, now))
+        .unzip::<_, _, Vec<_>, Vec<_>>();
+    let mut targets = BTreeMap::new();
+    for reference in now.iter().flat_map(references_of) {
+        if let Some((key, _)) = named_by_id(&reference, placed)
+            && !targets.contains_key(key)
+            && let Some(store) = target(key)?
+        {
+            targets.insert(key.to_string(), store);
+        }
+    }
+    let by_id = NamedById::of(&now, &targets, placed);
+    let mut changed = false;
+    for row in &mut now {
+        changed |= by_id.refer(&mut row.properties);
+        changed |= by_id.refer(&mut row.attributes);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let named = store_changed(pulled, &structure, &rows, |document| {
+        for (row, instance) in rows.iter().zip(now) {
+            document.instances[*row] = instance;
+        }
+        Ok(())
+    })?;
+    Ok(Some(named))
 }
