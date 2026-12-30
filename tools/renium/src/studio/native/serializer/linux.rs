@@ -1193,13 +1193,20 @@ pub(crate) struct FilmHook(#[allow(dead_code)] Kept);
 
 impl FilmHook {
     pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
-        let (kept, (ticks, a_second)) = Desk::open(pid)?.prepare("film", (memory, fps))?;
+        let film = Desk::open(pid)?.prepare("film", (memory, Some(fps)))?;
+        let (kept, (ticks, a_second)) = film;
         let clock = Clock {
             ticks,
             a_second,
             now: Instant::now(),
         };
         Ok((Self(kept), clock))
+    }
+
+    /// The next picture goes to `memory` with all its colors.
+    pub(crate) fn whole(pid: u32, memory: &str) -> Result<Self> {
+        let (kept, ()) = Desk::open(pid)?.prepare("film", (memory, None::<f64>))?;
+        Ok(Self(kept))
     }
 }
 

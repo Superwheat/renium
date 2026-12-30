@@ -136,7 +136,8 @@ end)
 
 def a_device_has_only_its_own_input(ctx: Context):
     """SESS-008: from its first line on a game sees touch alone on a phone and a tablet and a gamepad alone on a
-    console, also after a key, which arrives; the answer names the selection and the virtual cursor."""
+    console, also after a key, which arrives; a picture has the whole screen; the answer names the selection and
+    the virtual cursor."""
     ctx.open_studio()
     ctx.write("src/ReplicatedFirst/PlaysWith.client.luau", PLAYS_WITH)
     ctx.rbx("ps", "--yes", timeout=120)
@@ -147,6 +148,8 @@ def a_device_has_only_its_own_input(ctx: Context):
             ctx.rbx("inp", "-p", "1", "wait", "4000", "key", "E", timeout=60)
             seen = ctx.rbx("lc", "return { shared.Key, shared.PlaysWith }", "1", timeout=60).get("results")[0]
             ctx.expect(seen == [True, {expected: True}], f"{device}: {seen}")
+            picture = ctx.rbx("sc", "-p", "1", timeout=60)
+            ctx.expect(picture.get("clickAs"), f"the whole screen of {device}: {picture.json}")
         told = ctx.rbx("inp", "-p", "1", "key", "DPadDown", timeout=60).get("changed")
         ctx.expect("virtual cursor off" in json.dumps(told), f"selection and cursor: {told}")
     finally:

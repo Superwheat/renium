@@ -4,7 +4,8 @@
 #include <cstdint>
 
 // The memory a recording shares with Studio: this header, then the pictures in
-// NV12, each at a place of its own. src/studio/film.rs reads the same layout.
+// NV12, or with all their colors, each at a place of its own. src/studio/film.rs
+// reads the same layout.
 constexpr std::uint32_t kFilmVersion = 1;
 constexpr std::uint32_t kFilmSlots = 120;
 constexpr std::size_t kFilmPictures = 8192;
@@ -40,7 +41,7 @@ inline std::uint8_t* FilmPicture(FilmHeader* header, std::size_t slot) {
 struct FilmRequest {
     std::uint32_t size, version, start, host;
     double fps;
-    std::uint32_t done, reserved;
+    std::uint32_t done, whole;
     wchar_t name[128];
     char error[256];
 };

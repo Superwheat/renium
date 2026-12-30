@@ -1,7 +1,8 @@
-//! The pictures of a recording, taken where the engine hands them to its
-//! window: at the size it draws them in, whatever the window shows of that.
-//! Studio turns them into NV12 on the graphics card and leaves them in memory
-//! that it shares with Renium. native/renium_film.h describes that memory.
+//! The pictures of a recording, and single ones, taken where the engine hands
+//! them to its window: at the size it draws them in, whatever the window shows
+//! of that. Studio turns those of a recording into NV12 on the graphics card and
+//! leaves them in memory that it shares with Renium. native/renium_film.h
+//! describes that memory.
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -173,7 +174,6 @@ impl Clock {
 
 /// The next picture that Studio draws of the view at `place`, with all its
 /// colors.
-#[cfg(target_os = "macos")]
 pub(crate) fn whole(pid: u32, place: &super::input::Place) -> Result<super::input::Pixels> {
     const LIMIT: Duration = Duration::from_secs(5);
     let asked = Instant::now();

@@ -34,3 +34,11 @@ void main(uint3 group : SV_DispatchThreadID) {
     planes.Store((at.y + 1) * pitch + at.x, bottom);
     planes.Store((height + group.y) * pitch + at.x, Chroma(at) | Chroma(at + int2(2, 0)) << 16);
 }
+
+// The same picture with all its colors, blue first.
+[numthreads(8, 8, 1)]
+void keep(uint3 at : SV_DispatchThreadID) {
+    if (at.x * 4 >= pitch || at.y >= height) return;
+    const uint3 color = (uint3)(saturate(picture.Load(int3(at.xy, 0)).bgr) * 255.0 + 0.5);
+    planes.Store(at.y * pitch + at.x * 4, color.x | color.y << 8 | color.z << 16 | 0xff000000);
+}

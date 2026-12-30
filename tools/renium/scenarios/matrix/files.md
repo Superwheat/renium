@@ -90,4 +90,4 @@ Size small = baseplate fixture. All rows run on Windows, macOS and Linux.
 | SESS-005 | input | two touches, a drag, a gamepad's button and stick, `--sample`, `--read` | the game counts each |
 | SESS-006 | cost | `perf scene`, `assets`, `network` | the busy remote by name |
 | SESS-007 | queries | classes, values, parts of values, parents, `or`; `--count-by` | exactly those instances |
-| SESS-008 | input of a device | a phone, a tablet and a console, a key on each | touch or a gamepad alone from the game's first line on; the key arrives |
+| SESS-008 | input of a device | a phone, a tablet and a console, a key and a picture on each | touch or a gamepad alone from the game's first line on; the key arrives; the picture has the whole screen |
