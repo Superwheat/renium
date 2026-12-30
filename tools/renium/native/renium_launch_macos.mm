@@ -15,9 +15,9 @@
 #include "renium_panels_macos.h"
 #include "renium_saves_macos.h"
 #include "renium_settings_wait.h"
-#include "renium_test_copy.h"
 #endif
 #include "renium_players_macos.h"
+#include "renium_test_copy.h"
 
 // Studio's calls of Qt, which this library is not linked with.
 extern "C" bool studioRead(void* stream)

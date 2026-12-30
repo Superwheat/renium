@@ -124,7 +124,9 @@ fn note_key(path: &Path) -> Result<SigningKey> {
 
 fn note_key_path() -> Result<PathBuf> {
     #[cfg(test)]
-    return Ok(std::env::temp_dir().join(format!("renium-notes-{}.key", std::process::id())));
+    return Ok(std::env::temp_dir()
+        .join(format!("renium-notes-{}", std::process::id()))
+        .join("notes.key"));
     #[cfg(not(test))]
     Ok(crate::app::update::user_data_dir()?
         .join("private")
