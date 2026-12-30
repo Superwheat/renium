@@ -66,7 +66,7 @@ use crate::system::files::{
     retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed, written_place,
 };
 use crate::system::listing::{Kind, Listing, standing_at};
-use crate::system::path_map::PathMap;
+use crate::system::path_map::{PathMap, in_order};
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
 pub(crate) const LARGE_SERVICE_DETERMINISTIC_FETCH_MIN_INSTANCES: usize = 20_000;
@@ -1949,7 +1949,8 @@ impl ExportProjectStage {
         let mut removed = Vec::new();
         if !merges {
             // Studio may have a script that the files removed at another place.
-            removed = guard.gone_on_both_sides(project_root, current, staged);
+            removed =
+                guard.gone_on_both_sides(project_root, &self.publish_paths, [current, staged]);
             let edited = [&kept[..], &removed].concat();
             moved = self.moved_beside(project_root, &edited, (current, staged), &naming)?;
             merges = !moved.is_empty();
@@ -3304,13 +3305,13 @@ impl PullGuard {
             .any(|other| files.hashes.contains_key(&other))
     }
 
-    /// The scripts of the last sync that neither side has a file for, in the
-    /// services whose stores differ.
+    /// The scripts of the last sync that neither side has a file for, of those
+    /// at or below the `compared` paths in the services whose stores differ.
     fn gone_on_both_sides(
         &self,
         project_root: &Path,
-        local: &PathMap<PublishEntryState>,
-        incoming: &PathMap<PublishEntryState>,
+        compared: &[PathBuf],
+        [local, incoming]: [&PathMap<PublishEntryState>; 2],
     ) -> Vec<PathBuf> {
         use crate::automation::reconcile::{is_source_path, other_file_form};
         let differs = |(path, state): &(&PathBuf, &PublishEntryState)| {
@@ -3321,10 +3322,23 @@ impl PullGuard {
         };
         let stores = incoming.iter().filter(differs).map(|(path, _)| path);
         let has = |path: &PathBuf| local.contains_key(path) || incoming.contains_key(path);
-        script_folders(project_root, stores)
-            .iter()
-            .flat_map(|(_, folder)| files.hashes.below(folder))
-            .map(|(path, _)| path)
+        let folders = script_folders(project_root, stores);
+        let paths = folders.iter().flat_map(|(_, folder)| {
+            let holds = |path: &&PathBuf| path.starts_with(folder);
+            match compared.iter().any(|path| folder.starts_with(path)) {
+                true => vec![folder],
+                false => compared.iter().filter(holds).collect(),
+            }
+        });
+        paths
+            .flat_map(|path| {
+                let mut here = local.at_and_below(path).map(|(path, _)| path).peekable();
+                let synced = files.hashes.at_and_below(path).map(|(path, _)| path);
+                synced.filter(move |path| {
+                    while here.next_if(|at| in_order(at, path).is_lt()).is_some() {}
+                    here.next_if_eq(path).is_none()
+                })
+            })
             .filter(|path| is_source_path(path) && !has(path) && !self.is_lost(path, local))
             .filter(|path| !other_file_form(path).is_some_and(|other| has(&other)))
             .cloned()
