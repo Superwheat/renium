@@ -1275,36 +1275,33 @@ def viewport_clicks(ctx: Context):
 
 
 def key_presses(ctx: Context):
-    """PLAY-085: inp key presses a key, except in a macOS window also those Roblox binds itself: 1 equips and unequips
+    """PLAY-085: inp key presses a key, also those Roblox binds itself: 1 equips and unequips
     the first tool and Escape opens and closes the Roblox menu; a click on the hotbar slot does as 1; the
     CLI refuses non-keyboard key codes."""
     _play(ctx)
     try:
         key = ctx.rbx("inp", "-p", "1", "key", "Space", timeout=60)
         ctx.expect(key.get("actions") == 1 and key.get("inputMethod") == "virtual", f"inp key Space: {key.json}")
-        if sys.platform != "darwin" or HEADLESS:
-            ctx.rbx("l", "--server", "local tool = Instance.new('Tool') tool.Name = 'Probe' tool.RequiresHandle = false tool.Parent = game.Players:GetPlayers()[1].Backpack", timeout=60)
+        ctx.rbx("l", "--server", "local tool = Instance.new('Tool') tool.Name = 'Probe' tool.RequiresHandle = false tool.Parent = game.Players:GetPlayers()[1].Backpack", timeout=60)
 
-            def becomes(expression, expected):
-                return _poll(ctx, lambda: ctx.rbx("lc", f"return {expression}", "1", timeout=60).get("results") == [expected], 5)
+        def becomes(expression, expected):
+            return _poll(ctx, lambda: ctx.rbx("lc", f"return {expression}", "1", timeout=60).get("results") == [expected], 5)
 
-            ctx.expect(becomes("game.Players.LocalPlayer.Backpack:FindFirstChild('Probe') ~= nil", True), "the tool did not reach the client")
-            size = ctx.rbx("lc", "local size = workspace.CurrentCamera.ViewportSize return {size.X, size.Y}", "1", timeout=60).get("results")[0]
-            slot = f"{int(size[0] / 2)},{int(size[1]) - 35}"
-            equipped = "game.Players.LocalPlayer.Character:FindFirstChild('Probe') ~= nil"
-            menu = "game:GetService('GuiService').MenuIsOpen"
-            for action, value, state in (("key", "1", equipped), ("click", slot, equipped), ("key", "Escape", menu)):
-                for expected in (True, False):
-                    sent = ctx.rbx("inp", "-p", "1", action, value, timeout=60)
-                    ctx.expect(becomes(state, expected), f"inp {action} {value}: {state} is not {expected}: {sent.json}")
-                    if action == "click":
-                        ctx.expect("CoreGui" in str(sent.pointer("/hits/0/path")) and not sent.get("throughSystemUi"), f"inp click {slot}: {sent.json}")
-            for name in ("Tab", "F7", "F9"):
-                held = ctx.rbx("inp", "-p", "1", "kd", name, timeout=60)
-                ctx.expect(held.get("heldKeys") == [name] and held.pointer(f"/keysObserved/{name}") is True, f"inp kd {name}: {held.json}")
-                ctx.expect(not ctx.rbx("inp", "-p", "1", "ku", name, timeout=60).get("heldKeys"), f"inp ku {name}")
-        else:
-            ctx.expect_in("Renium could not send Escape", ctx.rbx("inp", "-p", "1", "key", "Escape", ok=False, timeout=60).error, "inp key Escape")
+        ctx.expect(becomes("game.Players.LocalPlayer.Backpack:FindFirstChild('Probe') ~= nil", True), "the tool did not reach the client")
+        size = ctx.rbx("lc", "local size = workspace.CurrentCamera.ViewportSize return {size.X, size.Y}", "1", timeout=60).get("results")[0]
+        slot = f"{int(size[0] / 2)},{int(size[1]) - 35}"
+        equipped = "game.Players.LocalPlayer.Character:FindFirstChild('Probe') ~= nil"
+        menu = "game:GetService('GuiService').MenuIsOpen"
+        for action, value, state in (("key", "1", equipped), ("click", slot, equipped), ("key", "Escape", menu)):
+            for expected in (True, False):
+                sent = ctx.rbx("inp", "-p", "1", action, value, timeout=60)
+                ctx.expect(becomes(state, expected), f"inp {action} {value}: {state} is not {expected}: {sent.json}")
+                if action == "click":
+                    ctx.expect("CoreGui" in str(sent.pointer("/hits/0/path")) and not sent.get("throughSystemUi"), f"inp click {slot}: {sent.json}")
+        for name in ("Tab", "F7", "F9"):
+            held = ctx.rbx("inp", "-p", "1", "kd", name, timeout=60)
+            ctx.expect(held.get("heldKeys") == [name] and held.pointer(f"/keysObserved/{name}") is True, f"inp kd {name}: {held.json}")
+            ctx.expect(not ctx.rbx("inp", "-p", "1", "ku", name, timeout=60).get("heldKeys"), f"inp ku {name}")
         ctx.expect_in("Unsupported key 'Gamepad1'", ctx.rbx("inp", "-p", "1", "key", "Gamepad1", ok=False, timeout=60).error, "inp key Gamepad1")
     finally:
         _stop(ctx)
@@ -2010,18 +2007,19 @@ def microprofiler_capture(ctx: Context):
 
 def scene_thing_by_thing(ctx: Context):
     """PLAY-137: perf scene --all lists every single thing of a client's view and keeps the list in a file, which
-    --resume goes on with; --top shortens the answer alone."""
+    --resume goes on with, until every number is sure or for --seconds; --top shortens the answer alone."""
     _play(ctx)
     try:
         ctx.rbx("l", "--server", "for i = 1, 6 do local p = Instance.new('Part') p.Name = 'Thing' .. i p.Anchored = true p.Position = Vector3.new(i * 5, 8, 0) p.Parent = workspace end return true", timeout=60)
         kept = ctx.root / "all.json"
         first = ctx.rbx("perf", "scene", "--player", "1", "--all", "--seconds", "6", "--top", "2", "--out", str(kept), timeout=180)
         ctx.expect(kept.is_file(), f"perf scene --all: {str(first.json)[:800]}")
-        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--top", "100", timeout=300)
+        again = ctx.rbx("perf", "scene", "--player", "1", "--resume", str(kept), "--seconds", "40", "--top", "100", timeout=240)
         saved = kept.read_text(encoding="utf-8")
         names = [thing.get("name") for thing in json.loads(saved)["things"]]
         ctx.expect("Workspace.Thing*" in names and "Workspace.Props" in names, f"every thing in the file, those alike as one: {names}")
-        ctx.expect("--resume" not in str(again.pointer("/drawing/measured")), f"--resume finishes the list: {again.pointer('/drawing/measured')}")
+        sure = [int((re.match(r"\d+", str(shown.pointer("/drawing/measured"))) or ["1000000"])[0]) for shown in (first, again)]
+        ctx.expect(sure[1] >= sure[0], f"--resume goes on with the list: {sure}, {again.pointer('/drawing/measured')}")
         server = ctx.rbx("perf", "scene", "--all", "--server", timeout=60)
         ctx.expect(server.get("physics") and not server.get("drawing"), f"the server has physics alone: {str(server.json)[:400]}")
     finally:

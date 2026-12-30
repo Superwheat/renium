@@ -874,6 +874,8 @@ def run_scenario(scenario: Scenario, keep: bool) -> dict:
 
 
 SERVICE_COUNTS = (
+    # A script an earlier row opened would stand before the 3D view.
+    "pcall(function() for _, tab in game:GetService('ScriptEditorService'):GetScriptDocuments() do if not tab:IsCommandBar() then tab:CloseAsync() end end end) "
     "local t = {} for _, s in ipairs({'Workspace','ReplicatedStorage','ServerScriptService','ServerStorage','StarterPlayer',"
     "'StarterGui','StarterPack','ReplicatedFirst','Lighting','SoundService','Teams','TextChatService'}) do "
     "local ok, service = pcall(game.GetService, game, s) if ok and service then t[s] = #service:GetDescendants() end end return t"
