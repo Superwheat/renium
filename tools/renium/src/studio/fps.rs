@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::app::{output, update};
 use crate::automation::{commands::daemon_result, op};
+use crate::studio::headless::is_older;
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
 use crate::system::files::atomic_write_file;
@@ -143,7 +144,7 @@ fn state_root() -> Result<PathBuf> {
     Ok(update::lifecycle_state_dir()?.join("studio-fps"))
 }
 
-fn state_dir_in(root: &Path, pid: u32, identity: &str) -> PathBuf {
+pub(super) fn state_dir_in(root: &Path, pid: u32, identity: &str) -> PathBuf {
     let key = crate::system::files::sha256_hex(identity.as_bytes());
     root.join(format!("{pid}-{key}"))
 }
@@ -161,7 +162,12 @@ fn open_lock(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Option<String>) {
+/// Clears the folders of ended Studios that nothing was written to for `kept`.
+pub(super) fn prune_stale_state_dirs_in(
+    root: &Path,
+    kept: Duration,
+    current_identity: impl Fn(u32) -> Option<String>,
+) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -184,7 +190,7 @@ fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Opti
         };
         let still_matches = current_identity(pid)
             .is_some_and(|ident| crate::system::files::sha256_hex(ident.as_bytes()) == hash);
-        if still_matches {
+        if still_matches || !is_older(&path, kept) {
             continue;
         }
         let unlocked = |file: &str| {
@@ -204,7 +210,7 @@ fn prune_stale_state_dirs_in(root: &Path, current_identity: impl Fn(u32) -> Opti
 
 pub(super) fn prune_stale_state_dirs() {
     if let Ok(root) = state_root() {
-        prune_stale_state_dirs_in(&root, identity);
+        prune_stale_state_dirs_in(&root, Duration::ZERO, identity);
     }
 }
 
@@ -722,7 +728,10 @@ mod tests {
         for d in [&live_dir, &dead_dir, &reused_pid_dir, &global_dir] {
             fs::create_dir_all(d).unwrap();
         }
-        prune_stale_state_dirs_in(&root, |pid| (pid == 100).then(|| "live-ident".to_string()));
+        let running = |pid| (pid == 100).then(|| "live-ident".to_string());
+        prune_stale_state_dirs_in(&root, Duration::from_secs(60), running);
+        assert!(dead_dir.exists());
+        prune_stale_state_dirs_in(&root, Duration::ZERO, running);
         assert!(live_dir.exists());
         assert!(global_dir.exists());
         assert!(!dead_dir.exists());

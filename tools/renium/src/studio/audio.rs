@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::app::{output, update};
 use crate::automation::{commands::daemon_result, op};
+use crate::studio::fps;
 use crate::studio::renium::Kind;
 use crate::system::files::atomic_write_file;
 
@@ -128,11 +129,15 @@ pub(crate) fn run(args: AudioArgs, project: Option<&std::path::Path>) -> Result<
     output::print_json_output(&value, false)
 }
 
+/// How long the history of an ended Studio stays.
+const KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn state_root() -> Result<PathBuf> {
+    Ok(update::lifecycle_state_dir()?.join("studio-audio"))
+}
+
 fn state_dir(pid: u32, identity: &str) -> Result<PathBuf> {
-    let key = crate::system::files::sha256_hex(identity.as_bytes());
-    Ok(update::lifecycle_state_dir()?
-        .join("studio-audio")
-        .join(format!("{pid}-{key}")))
+    Ok(fps::state_dir_in(&state_root()?, pid, identity))
 }
 
 /// Every process spawned after this inherits none of our standard handles,
@@ -295,7 +300,15 @@ fn report(pid: u32, mut status: Status, action: Action) -> Result<Value> {
     Ok(value)
 }
 
+/// Nobody waits for it once its Studio has ended or its sound is let through,
+/// so it then clears what ended Studios left.
 pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
+    control(args)?;
+    fps::prune_stale_state_dirs_in(&state_root()?, KEPT, identity);
+    Ok(())
+}
+
+fn control(args: WorkerArgs) -> Result<()> {
     anyhow::ensure!(
         validate_studio(args.pid)? == args.identity,
         "Studio process identity changed before audio control started"
