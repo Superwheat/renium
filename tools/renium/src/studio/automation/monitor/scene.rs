@@ -547,6 +547,8 @@ struct Client<'a> {
     args: &'a MonitorArgs,
     began: Instant,
     changing: bool,
+    /// Whether lamps and particles are out until shadows are counted.
+    dark: bool,
     /// What changes and is nothing that could be hidden.
     others: Value,
     /// What a frame takes as the game runs by itself.
@@ -592,6 +594,7 @@ impl Stage for Client<'_> {
         let given = format!("{}, {short}", luau_literal(&json!(sets)));
         let action = if self.changing { "alone" } else { "without" };
         let told: Told = read(self.ask(action, &given, sets.len() as f64 * self.turn_seconds)?)?;
+        self.dark &= short;
         let count = sets.len() as f64;
         self.turn_seconds = told.seconds / count;
         self.moved = self.moved.max(told.moved);
@@ -898,6 +901,7 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
         args,
         began: Instant::now(),
         changing,
+        dark: false,
         others: Value::Null,
         running: [0.0; 5],
         turn_seconds: if changing {
@@ -914,7 +918,7 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
         kept: Instant::now(),
     };
     let measured = client.survey(&mut survey, every.then_some(seconds), seconds, top);
-    if measured.is_err() && client.scripts.undrawn {
+    if client.dark {
         let _ = client.ask("light", "nil", 0.0);
     }
     let ended = client.scripts.end(args);
@@ -1010,6 +1014,7 @@ impl Client<'_> {
             false,
             json!({"code": code, "detach": RUNNER, "lifetime": MAX_RUN_SECONDS}),
         )?;
+        self.dark = dark;
         let mut told = if self.changing {
             self.ask("changes", &WATCH_SECONDS.to_string(), WATCH_SECONDS)?
         } else {

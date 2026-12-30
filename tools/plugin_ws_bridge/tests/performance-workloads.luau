@@ -458,7 +458,9 @@ for _, breaks in { false, true } do
 	for _, kind in ask("list", {}).kinds do numbers[kind.name] = kind.number end
 	assert(numbers.lights and numbers["shadows of the sun"] and numbers["shadows of lights"] and not isLit(), "what is out is listed")
 	assert(ask("without", { { numbers["transparent parts"] } }, true).less[1][3] == 1 and not isLit())
-	assert(ask("without", { { numbers.lights } }, false).less[1][5] == 6 and isLit(), "the lamps are lit where their shadows count")
+	local dusty = ask("without", { { numbers.particles } }, true)
+	assert(not dust.Enabled and dusty.less[1][4] == 100 and dusty.whole[4] == 320, "dust is off and counted")
+	assert(ask("without", { { numbers.lights } }, false).less[1][5] == 6 and isLit() and dust.Enabled, "the lamps are lit where their shadows count")
 	ask("without", { { numbers.particles } }, true)
 	assert(not isLit())
 	later()

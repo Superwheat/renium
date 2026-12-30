@@ -113,7 +113,8 @@ end
 
 -- Without a graphics card a frame with lamps and shadows takes several times as
 -- long. So they are off where only draw calls and triangles are asked for, also
--- between two answers of a look that begins DARK.
+-- between two answers of a look that begins DARK. Particles and trails are off all
+-- through that: there are more of them in one frame than in the next.
 local dimmed = {}
 
 -- What hides an instance and all in it. A gui is hidden as a whole.
@@ -160,11 +161,13 @@ local function dim()
 		end
 	end
 end
-local function undim()
+local function undim(lampsOnly)
 	for instance, property in dimmed do
-		instance[property] = true
+		if not (lampsOnly and FADED[instance.ClassName]) then
+			instance[property] = true
+			dimmed[instance] = nil
+		end
 	end
-	table.clear(dimmed)
 end
 
 -- What faded takes no time but still counts as drawn. So what it draws is counted
@@ -201,14 +204,28 @@ local function countFaded(things, waits)
 		end
 		before = now
 	end
-	bring(faded)
-	if not DARK then
+	if DARK then
+		for _, thing in faded do
+			hidden[thing], dimmed[thing[1]] = nil, "Enabled"
+		end
+	else
+		bring(faded)
 		undim()
 	end
 	local from = os.clock()
 	while waits and os.clock() - from < math.min(fill, LONGEST_FILL) do
 		frame()
 	end
+end
+
+-- What is drawn, with the effects that are off meanwhile.
+local function withFaded(amounts)
+	for instance in dimmed do
+		for what, count in drawn[instance] or {} do
+			amounts[2 + what] += count
+		end
+	end
+	return amounts
 end
 
 local function put(name, instance, things)
@@ -361,7 +378,7 @@ function scene.list(paths)
 	end
 	countFaded(all, #paths > 0)
 	settle(0)
-	local now = look(FRAMES)
+	local now = withFaded(look(FRAMES))
 	local list = told(things)
 	-- What holds all there is is always opened.
 	for index, node in if #paths == 0 then things else {} do
@@ -391,7 +408,7 @@ function scene.without(sets, short)
 		dim()
 		served += #sets
 	else
-		undim()
+		undim(true)
 	end
 	if dark and unshaded and served <= SERVES then
 		from = unshaded
@@ -434,6 +451,10 @@ function scene.without(sets, short)
 			end
 		end
 		from, first = to, index + 1
+	end
+	withFaded(sums)
+	if not dark then
+		undim()
 	end
 	return { less = less, whole = sums, moved = moved }
 end
