@@ -53,6 +53,7 @@ const PID: &str = if cfg!(target_os = "linux") {
 
 /// What names the daemon in the note of a session's place.
 const DAEMON: &str = "daemon";
+const CHANGES: &str = "changes";
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
@@ -402,16 +403,24 @@ pub(crate) fn program() -> Result<PathBuf> {
         )
 }
 
-/// Opens a place and tells the pid of the engine, to `started` as soon as it
-/// runs.
+/// Opens a place, with the `changes` that a copy of it has, and tells the pid of
+/// the engine, to `started` as soon as it runs.
 pub(crate) fn open(
     program: &Path,
     target: &StudioReopenTarget,
+    changes: Option<&Path>,
     started: impl FnMut(u32),
 ) -> Result<u32> {
     let plugin = crate::app::setup::bundled_plugin()
         .context("The Studio plugin Renium.rbxm is not beside Renium. Install Renium again")?;
-    open_with(program, &plugin, &folder()?, target, started)
+    let opened = open_with(program, &plugin, &folder()?, target, changes, started);
+    opened.map_err(|error| match changes {
+        Some(copy) => error.context(format!(
+            "The place was to open with its changes that were not saved. Move their copy {} away to open it without them",
+            copy.display()
+        )),
+        None => error,
+    })
 }
 
 fn open_with(
@@ -419,16 +428,20 @@ fn open_with(
     plugin: &Path,
     sessions: &Path,
     target: &StudioReopenTarget,
+    changes: Option<&Path>,
     mut started: impl FnMut(u32),
 ) -> Result<u32> {
     let target = StudioReopenTarget {
         file: target.file.as_deref().map(place_file_path),
         ..target.clone()
     };
-    let place = match &target.file {
+    let mut place = match &target.file {
         Some(file) => json!({ "path": engine_path(file) }),
         None => json!({ "placeId": target.place_id, "universeId": target.game_id }),
     };
+    if let Some(changes) = changes {
+        place["changes"] = json!(engine_path(changes));
+    }
     if let Some(engine) = left_half_open(sessions, &target) {
         started(engine);
         return Ok(engine);
@@ -542,32 +555,88 @@ fn wait_for_notes() {
     }
 }
 
-/// What the engine that had the place `target` before left to tell: why it
-/// ended by itself, and where it saved changes as nobody used it any more. It
-/// is told once.
-pub(crate) fn left_behind(target: &StudioReopenTarget) -> Option<String> {
-    let sessions = folder().ok()?;
-    let windows = sessions_in(&sessions).chain(super::renium::windows());
-    told_of(
-        crash_of(windows, target),
-        unsaved_copies_in(&sessions, target),
-    )
+/// What the engine that had a place before left: why it ended by itself, and
+/// copies of what was not saved, the newest first, with the note on each.
+#[derive(Default)]
+pub(crate) struct Left {
+    crash: Option<String>,
+    copies: Vec<Kept>,
 }
 
-/// The engine that ended by itself names the copy it left in its own way.
-fn told_of(crash: Option<String>, copies: Vec<String>) -> Option<String> {
-    let named = |copy: &String| crash.as_ref().is_some_and(|crash| crash.contains(copy));
-    let (named, idle): (Vec<_>, Vec<_>) = copies.into_iter().partition(named);
-    let own =
-        |copy: &String| own_path(copy).map_or(copy.clone(), |path| path.display().to_string());
-    let crash = crash
-        .map(|crash| (named.iter()).fold(crash, |crash, copy| crash.replace(copy, &own(copy))));
-    let idle = (!idle.is_empty()).then(|| {
-        let copies = idle.iter().map(own).collect::<Vec<_>>().join(", ");
-        format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}.")
+struct Kept {
+    at: SystemTime,
+    file: PathBuf,
+    note: PathBuf,
+}
+
+pub(crate) fn left_behind(target: &StudioReopenTarget) -> Left {
+    let left = folder().map(|sessions| {
+        let windows = super::renium::windows();
+        left_in(&sessions, windows, target)
     });
-    let told = [crash, idle].into_iter().flatten().collect::<Vec<_>>();
-    (!told.is_empty()).then(|| told.join(" "))
+    left.unwrap_or_default()
+}
+
+fn left_in(
+    sessions: &Path,
+    windows: impl IntoIterator<Item = Session>,
+    target: &StudioReopenTarget,
+) -> Left {
+    let ended = sessions_in(sessions).filter(|session| {
+        let place = session.place_file().exists().then(|| session.place());
+        place
+            .flatten()
+            .is_some_and(|place| same_place(&place, target))
+    });
+    ended.for_each(|session| session.forget_dead());
+    let crash = crash_of(sessions_in(sessions).chain(windows), target);
+    let mut copies = unsaved_copies_in(sessions, target);
+    copies.sort_unstable_by_key(|copy| std::cmp::Reverse(copy.at));
+    Left { crash, copies }
+}
+
+impl Left {
+    /// The copy with changes that the file of `target` lacks. Only a place in a
+    /// file opens with some.
+    pub(crate) fn changes(&self, target: &StudioReopenTarget) -> Option<PathBuf> {
+        let saved = fs::metadata(target.file.as_ref()?).ok()?.modified().ok()?;
+        let last = self.copies.first().filter(|copy| copy.at > saved)?;
+        Some(last.file.clone())
+    }
+
+    /// Tells it, once. `back` is the engine that opened the place with the
+    /// newest copy.
+    pub(crate) fn tell(self, back: Option<u32>) -> Option<String> {
+        let ended = match self.crash {
+            // It may name a copy, as its engine does.
+            Some(crash) => (self.copies.iter()).fold(crash, |crash, copy| {
+                crash.replace(&engine_path(&copy.file), &copy.file.to_string_lossy())
+            }),
+            None if self.copies.is_empty() => return None,
+            None => "Nobody used this place for a while and it closed.".to_owned(),
+        };
+        let mut told = vec![ended];
+        let mut copies = self.copies.iter();
+        if let Some(copy) = back.and_then(|_| copies.next()) {
+            told.push(format!(
+                "Its changes that were not saved came back as they were at {}; `rbx save` saves them.",
+                crate::app::report::utc_stamp(copy.at)
+            ));
+            if let Some(session) = back.and_then(of) {
+                let _ = session.note_changes(&copy.file);
+            }
+        }
+        let rest = copies.map(|copy| copy.file.display().to_string());
+        let rest = rest.filter(|copy| !told[0].contains(copy));
+        let rest = rest.collect::<Vec<_>>().join(", ");
+        if !rest.is_empty() {
+            told.push(format!("Changes that were not saved are in {rest}."));
+        }
+        for copy in &self.copies {
+            let _ = fs::remove_file(&copy.note);
+        }
+        Some(told.join(" "))
+    }
 }
 
 fn sessions_in(folder: &Path) -> impl Iterator<Item = Session> + use<> {
@@ -594,19 +663,15 @@ fn crash_of(
             if !same_place(&place, target) {
                 return None;
             }
-            let left = recovery.map(|folder| match session.keep_recovery(&folder, &place) {
-                Some((copy, at)) => format!(
-                    ". A copy of the place as of {} is {}; what changed after that is lost",
-                    crate::app::report::utc_stamp(at),
-                    copy.display()
-                ),
-                None => ", and what was not saved is lost".to_owned(),
-            });
+            let kept = session.keep_recovery(recovery.as_deref(), &place);
             session.forget();
             Some(format!(
                 "The Studio that had this place open has ended: {}{}.",
                 error.trim_end_matches('.'),
-                left.unwrap_or_default()
+                match recovery {
+                    Some(_) if !kept => ", and what was not saved is lost",
+                    _ => "",
+                }
             ))
         })
         .last()
@@ -653,7 +718,7 @@ fn last_copy(folder: &Path) -> Option<(SystemTime, PathBuf)> {
     files.filter_map(whole).max()
 }
 
-fn unsaved_copies_in(sessions: &Path, target: &StudioReopenTarget) -> Vec<String> {
+fn unsaved_copies_in(sessions: &Path, target: &StudioReopenTarget) -> Vec<Kept> {
     let copies = fs::read_dir(sessions).into_iter().flatten().flatten();
     copies
         .map(|entry| entry.path())
@@ -663,8 +728,13 @@ fn unsaved_copies_in(sessions: &Path, target: &StudioReopenTarget) -> Vec<String
             if !same_place(&named_place(&said["place"])?, target) {
                 return None;
             }
-            fs::remove_file(note).ok()?;
-            Some(said["copy"].as_str()?.to_owned())
+            let file = own_path(said["copy"].as_str()?)?;
+            let at = fs::metadata(&file).and_then(|file| file.modified());
+            let Ok(at) = at else {
+                let _ = fs::remove_file(note);
+                return None;
+            };
+            Some(Kept { at, file, note })
         })
         .collect()
 }
@@ -984,12 +1054,24 @@ impl Session {
         Ok(fs::write(self.place_file(), note.to_string())?)
     }
 
+    fn noted(&self, name: &str) -> Option<String> {
+        let note = fs::read(self.place_file()).ok()?;
+        let note = serde_json::from_slice::<Value>(&note).ok()?;
+        Some(note[name].as_str()?.to_owned())
+    }
+
+    /// Notes the copy whose changes it opened with, which stays until it closes:
+    /// it may be killed before it has made one of its own.
+    fn note_changes(&self, copy: &Path) -> Result<()> {
+        let mut note = serde_json::from_slice::<Value>(&fs::read(self.place_file())?)?;
+        note[CHANGES] = json!(copy);
+        Ok(fs::write(self.place_file(), note.to_string())?)
+    }
+
     /// The name of the daemon that the command which started it uses, empty for
     /// the default one.
     pub(crate) fn daemon(&self) -> Option<String> {
-        let note = fs::read(self.place_file()).ok()?;
-        let note = serde_json::from_slice::<Value>(&note).ok()?;
-        Some(note[DAEMON].as_str()?.to_owned())
+        self.noted(DAEMON)
     }
 
     /// Whether a command that uses the same daemon as this one started it.
@@ -1026,33 +1108,52 @@ impl Session {
         }
     }
 
-    /// Moves the last whole copy that Studio left in `folder` to where the other
-    /// copies are, and tells when it was made. One from before the last save of
-    /// the place holds nothing that its file does not.
-    fn keep_recovery(
-        &self,
-        folder: &Path,
-        place: &StudioReopenTarget,
-    ) -> Option<(PathBuf, SystemTime)> {
-        let (at, copy) = last_copy(folder)?;
+    /// Moves the last whole copy that Studio left in `folder`, or else the one it
+    /// opened with, to where the other copies are, with the note that those have.
+    /// One from before the last save of the place holds nothing that its file does
+    /// not.
+    fn keep_recovery(&self, folder: Option<&Path>, place: &StudioReopenTarget) -> bool {
+        let mut note = self.0.clone();
+        note.as_mut_os_string().push(".recovered");
+        if note.exists() {
+            return true;
+        }
         let saved = |file: &Path| fs::metadata(file).ok()?.modified().ok();
+        let opened_with = self.noted(CHANGES).map(PathBuf::from);
+        let opened_with = opened_with.and_then(|copy| Some((saved(&copy)?, copy)));
+        let last = folder.and_then(last_copy).max(opened_with);
+        let Some((at, copy)) = last else { return false };
         if place.file.as_deref().and_then(saved) > Some(at) {
-            return None;
+            return false;
         }
         let name = place.file.as_deref().and_then(Path::file_stem);
         let name = name.map_or_else(
             || place.place_id.unwrap_or_default().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let session = self.0.file_stem()?.to_string_lossy();
+        let session = self.0.file_stem().unwrap_or_default().to_string_lossy();
         let mut kept = self.0.with_file_name(format!("{name} {session}"));
         kept.as_mut_os_string().push(".");
-        kept.as_mut_os_string().push(copy.extension()?);
-        Some((fs::rename(&copy, &kept).map_or(copy, |()| kept), at))
+        kept.as_mut_os_string()
+            .push(copy.extension().unwrap_or_default());
+        let kept = fs::rename(&copy, &kept).map_or(copy, |()| kept);
+        let of = match &place.file {
+            Some(file) => json!(engine_path(file)),
+            None => json!({ "placeId": place.place_id, "universeId": place.game_id }),
+        };
+        let said = json!({ "place": of, "copy": engine_path(&kept) });
+        fs::write(note, said.to_string()).is_ok()
     }
 
     fn forget(&self) {
         let _ = fs::remove_file(&self.0);
+        self.forget_place();
+    }
+
+    fn forget_place(&self) {
+        if let Some(copy) = self.noted(CHANGES) {
+            let _ = fs::remove_file(copy);
+        }
         let _ = fs::remove_file(self.place_file());
     }
 
@@ -1322,7 +1423,7 @@ impl Session {
         }
         self.call("close", json!({}), CLOSE_LIMIT)?;
         // Its process ends a little later, and nobody shall wait for it then.
-        let _ = fs::remove_file(self.place_file());
+        self.forget_place();
         Ok(())
     }
 }
@@ -1385,6 +1486,8 @@ mod tests {
             method @ ("open" | "status") => {
                 if method == "open" {
                     assert_eq!(request["params"]["path"], path);
+                    let changes = request["params"]["changes"].as_str().unwrap_or_default();
+                    fs::write(place.with_file_name("came"), changes).unwrap();
                     wait_while(&|| refused.exists());
                     thread::sleep(Duration::from_millis(200));
                 }
@@ -1528,12 +1631,54 @@ mod tests {
         engine
     }
 
-    fn a_copy_is_told_once(copies: Vec<String>) {
-        let idle = told_of(None, copies.clone()).unwrap();
-        assert!(idle.starts_with("Nobody") && idle.contains("/copy.rbxl"));
-        let ended = told_of(Some(format!("It ended; a copy is {}.", copies[0])), copies).unwrap();
-        assert!(ended.ends_with("/copy.rbxl.") && !ended.contains("Nobody"));
-        assert_eq!(told_of(None, Vec::new()), None);
+    fn what_was_not_saved_comes_back_once(home: &StandIn, start: impl Fn(Option<&Path>) -> u32) {
+        let sessions = home.0.join("sessions");
+        let target = |name: &str| StudioReopenTarget {
+            file: Some(home.0.join(name)),
+            game_id: None,
+            place_id: None,
+        };
+        let place = target("My Game.rbxl");
+        let left = |place| left_in(&sessions, [], place);
+        let copies = ["older.rbxl", "copy.rbxl"].map(|name| home.0.join(name));
+        let closed = || {
+            for (number, copy) in copies.iter().enumerate() {
+                fs::write(copy, "").unwrap();
+                let note = sessions.join(format!("{number}-1.json.recovered"));
+                let place = engine_path(place.file.as_ref().unwrap());
+                let said = json!({ "place": place, "copy": engine_path(copy) });
+                fs::write(note, said.to_string()).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        closed();
+        let other = target("copy.rbxl");
+        assert!(left(&other).tell(None).is_none());
+        let told = left(&place).tell(None).unwrap();
+        let named = told.find("/copy.rbxl").unwrap()..told.find("/older.rbxl").unwrap();
+        assert!(told.starts_with("Nobody") && !named.is_empty(), "{told}");
+        assert!(left(&place).tell(None).is_none());
+
+        closed();
+        fs::write(place.file.as_ref().unwrap(), "saved since").unwrap();
+        assert_eq!(left(&place).changes(&place), None);
+        closed();
+        let back = left(&place).changes(&place);
+        assert_eq!(back.as_ref(), Some(&copies[1]));
+        let engine = start(back.as_deref());
+        assert_eq!(
+            fs::read_to_string(home.0.join("came")).unwrap(),
+            engine_path(&copies[1])
+        );
+        let told = left(&place).tell(Some(engine)).unwrap();
+        assert!(told.contains("came back") && !told.contains("/copy.rbxl"));
+        let session = of(engine).unwrap();
+        crate::studio::input::terminate_studio_process(engine).unwrap();
+        fs::write(&session.0, json!({ "error": KILLED }).to_string()).unwrap();
+        let killed = left(&place);
+        let kept = killed.changes(&place).unwrap();
+        assert!(kept.starts_with(&sessions) && kept.exists() && !copies[1].exists());
+        assert!(killed.tell(None).unwrap().contains(KILLED));
     }
 
     fn draws_until_dropped(view: &View) {
@@ -1674,7 +1819,7 @@ mod tests {
         let told = || {
             fs::write(killed.place_file(), serde_json::to_vec(place).unwrap()).unwrap();
             fs::write(&killed.0, ended.to_string()).unwrap();
-            crash_of(sessions_in(sessions), place).unwrap()
+            left_in(sessions, [], place)
         };
         for (name, holds) in [
             ("My Game_AutoRecovery_0.rbxl", "older"),
@@ -1691,12 +1836,16 @@ mod tests {
         old.set_modified(SystemTime::UNIX_EPOCH).unwrap();
         killed.forget_dead();
         assert!(killed.0.exists(), "nobody was told of the copy");
-        let said = told();
-        assert!(said.contains(&format!("Z is {}; what", kept.display())));
+        let said = told().tell(None).unwrap();
+        assert!(said.ends_with(&format!(
+            "its program. Changes that were not saved are in {}.",
+            kept.display()
+        )));
         assert_eq!(fs::read_to_string(&kept).unwrap(), "last");
         assert!(!killed.0.exists());
         fs::write(place.file.as_ref().unwrap(), "saved since").unwrap();
-        assert!(told().ends_with(" its program, and what was not saved is lost."));
+        let said = told().tell(None).unwrap();
+        assert!(said.ends_with(" its program, and what was not saved is lost."));
     }
 
     #[test]
@@ -1724,7 +1873,14 @@ mod tests {
         let start = |home: &StandIn, file: &str, started: &mut dyn FnMut(u32)| {
             let [program, plugin, sessions] =
                 [PROGRAM, "Renium.rbxm", "sessions"].map(|name| home.0.join(name));
-            open_with(&program, &plugin, &sessions, &target(home, file), started)
+            open_with(
+                &program,
+                &plugin,
+                &sessions,
+                &target(home, file),
+                None,
+                started,
+            )
         };
         fs::create_dir(home.0.join("sessions")).unwrap();
         fs::create_dir(home.0.join("Logs")).unwrap();
@@ -1818,14 +1974,12 @@ mod tests {
         }
 
         let sessions = home.0.join("sessions");
-        let note = sessions.join("1-1.json.recovered");
         let named = |name: &str| engine_path(&home.0.join(name));
-        let said = json!({ "place": named("My Game.rbxl"), "copy": named("copy.rbxl") });
-        fs::write(&note, said.to_string()).unwrap();
-        let told = |file: &str| unsaved_copies_in(&sessions, &target(&home, file));
-        assert!(told("copy.rbxl").is_empty());
-        a_copy_is_told_once(told("My Game.rbxl"));
-        assert!(!note.exists());
+        what_was_not_saved_comes_back_once(&home, |changes| {
+            let [program, plugin] = [PROGRAM, "Renium.rbxm"].map(|name| home.0.join(name));
+            let place = target(&home, "My Game.rbxl");
+            open_with(&program, &plugin, &sessions, &place, changes, |_| ()).unwrap()
+        });
 
         a_killed_program_leaves_its_last_copy(&sessions, &target(&home, "My Game.rbxl"));
 

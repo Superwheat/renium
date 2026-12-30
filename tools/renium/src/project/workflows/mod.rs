@@ -1801,6 +1801,8 @@ pub(crate) fn open_with(
 ) -> Result<Value> {
     crate::daemon::shortage::before_studio();
     let mut result = json!({ "ok": true, "executable": executable, "studio": studio });
+    let left = headless::left_behind(target);
+    let mut back = None;
     let pid = if matches!(studio, Kind::Headless | Kind::Renium) {
         refuse_test_launch()?;
         // Its engine takes turns at the sign-in by itself, elsewhere also with
@@ -1808,7 +1810,11 @@ pub(crate) fn open_with(
         #[cfg(target_os = "linux")]
         let _turn = launch_turn()?;
         if studio == Kind::Headless {
-            headless::open(&executable, target, expect_launched_studio)?
+            let changes = left.changes(target);
+            let changes = changes.as_deref();
+            let pid = headless::open(&executable, target, changes, expect_launched_studio)?;
+            back = changes.map(|_| pid);
+            pid
         } else {
             let pid = renium::open(&executable, target)?;
             expect_launched_studio(pid);
@@ -1837,7 +1843,7 @@ pub(crate) fn open_with(
         pid
     };
     result["pid"] = json!(pid);
-    if let Some(left) = headless::left_behind(target) {
+    if let Some(left) = left.tell(back) {
         result["note"] = json!(left);
     }
     Ok(result)
