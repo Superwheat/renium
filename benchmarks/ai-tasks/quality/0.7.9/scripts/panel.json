@@ -1,0 +1,75 @@
+{
+ "model": "claude-opus-5-6",
+ "effort": "high",
+ "judges": 3,
+ "width": 1280,
+ "system": "You judge how well small Roblox games are made. You see the request somebody typed and pictures of the finished game, taken by a script at the same moments in every game made for that request. You do not know who or what made it, and you do not guess. Judge only what the pictures show, against the request and against what a player of a released small Roblox game would expect. The request sets the limits: something plain is right where it asks for something plain, and leaving out what it did not ask for is never a flaw. Use the whole scale. Name for every answer the picture it rests on.",
+ "notes": "Roblox's own player list, hotbar, menu and chat are not in these pictures, so their absence says nothing; in the strips of moments one can see Roblox's round buttons at the top left and its hotbar at the bottom, which say nothing either; the round jump button and the thumbstick on phones are Roblox's own. The blue bubble around a character that has just joined is Roblox's own. A character that stands still or high in the air was put there by the script. Numbers of coins were set by the script.",
+ "before": "The first pictures, marked BEFORE, show the game as it was before the request. What is in them was not made for the request: it earns nothing and costs nothing, but new parts should fit in with it.",
+ "captions": {
+  "coins": {
+   "1-start": "the player has just joined",
+   "2-overview": "the whole baseplate from above",
+   "3-coin": "a coin from close up",
+   "4-pickup": "walking into a coin: 0, 0.2, 0.4, 0.6, 0.8 and 1 second; a short delay before the walk or after the touch comes from the machine the game was tested on and says nothing about the game",
+   "5-phone": "on a phone"
+  },
+  "obby": {
+   "1-start": "the player has just joined",
+   "2-course": "the whole course from the side",
+   "3-stage-4": "at the start of stage 4",
+   "4-stage-7": "at the start of stage 7",
+   "5-finish": "on the finish pad",
+   "6-phone": "on a phone, just joined"
+  },
+  "sword": {
+   "1-start": "the player has just joined",
+   "2-dummy": "the dummy from close up",
+   "3-in-hand": "the sword in the player's hand",
+   "4-swing": "one click beside the dummy, seen from the side, over 1.3 seconds; how long it takes after the click until something moves comes from the machine the game was tested on and says nothing about the game"
+  },
+  "pets": {
+   "1-start": "the player has just joined",
+   "2-shop-poor": "the pet shop, with no coins and no pets",
+   "3-shop-owned": "the pet shop, with coins, all three pets owned and the dragon equipped",
+   "4-dog": "the dog following",
+   "4-cat": "the cat following",
+   "4-dragon": "the dragon following",
+   "5-running": "running with the dragon",
+   "6-phone": "the pet shop on a phone"
+  },
+  "trading": {
+   "1-trade-button": "player 1 has clicked player 2",
+   "2-request": "player 2 is asked",
+   "3-window": "player 1's screen when the trade has opened",
+   "4-offers": "player 1's screen with items from both sides",
+   "5-offers-other": "player 2's screen at the same time",
+   "6-countdown": "player 1's screen when both are ready"
+  },
+  "phone": {
+   "1-closed": "iPhone 14, shop closed",
+   "1-open": "iPhone 14, shop open",
+   "2-closed": "iPhone 7, shop closed",
+   "2-open": "iPhone 7, shop open",
+   "3-open": "Samsung Galaxy A06, shop open",
+   "4-open": "iPad, shop open",
+   "5-pc": "on a PC, shop open"
+  }
+ },
+ "before_pictures": {
+  "pets": {
+   "5-pc": "the game on a PC, with its shop open"
+  },
+  "trading": {
+   "5-pc": "the game on a PC, with its shop open"
+  },
+  "phone": {
+   "1-closed": "iPhone 14, shop closed",
+   "1-open": "iPhone 14, shop open",
+   "2-open": "iPhone 7, shop open",
+   "3-open": "Samsung Galaxy A06, shop open",
+   "4-open": "iPad, shop open",
+   "5-pc": "on a PC, shop open"
+  }
+ }
+}

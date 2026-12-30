@@ -66,6 +66,17 @@ All checks, limits, questions and points are in `rules.json`.
 - One game, a trading game, was played and judged again from nothing before the key was opened: its first two pictures showed neither the Trade button nor the request that their captions name. `final-0.7.8/readme-facts.md` says what the score would be with the first result.
 - Both players had Roblox's own scripts in every start with two players.
 
+## What is different in the 0.7.9 set
+
+- 96 games: 72 new ones (the published 0.7.9, Studio MCP and robloxstudio-mcp, three per prompt) and the 24 of Renium from final-0.7.8, which are played and judged once more under new random names. So 0.7.9 and 0.7.8 are compared on one machine, in the same hours, by the same kind of judges. How the two are compared, and when a difference counts as clear, was written down before the first game was made (`0.7.9/plan.md`).
+- Renium's first 24 games do not count and were made again: the benchmark's setup had left out the guide that Renium installs. It was noticed by the number of tokens, before any game had a score.
+- The machine is another one (Linux with Studio in Wine again, 122 processors, 90 of them open to these plays), and it was full while the games were played: a load of 0.4 to 2.0 per processor, mostly from other people's work. The published 0.7.9 drives Studio, for the games of all tools.
+- Because it was full, two films were corrected, for every tool alike and with the key closed (`corrected-0.7.9.json`, the changed scripts are in `0.7.9/scripts`): the player starts 6 studs from the coin and no longer 9, and the film of a sword's swing lasts 1.3 seconds and no longer 0.8. Before that, most films ended before the coin was gone or the swing was over. The captions of these two films now say that a delay comes from the test machine. All 12 coin games and all 12 sword games were played and judged again from nothing with them.
+- A third correction concerns one obby that builds each checkpoint of two slabs. The script took them for two stages; now a slab under a pad of at least its size belongs to that pad. The game turned out to be Renium's, and the lead of 0.7.9 depends on it (see the README).
+- A game that falls short in a check that comes out differently in its three plays, with a load above 1.2 per processor in one of them, was to be played again from nothing when the machine is calmer.
+- 24 games of the other two tools (obby, shop on phones, lost coins, lag) were played before Renium's new games were there. Whoever played them knew that these are not Renium's. The judges did not.
+- The first results of every game that was played again are kept in `set-aside`, and the README says what the score would be with them.
+
 ## How the score itself was checked
 
 `control/` holds games whose faults are known, and `control.py` says whether the checks notice exactly those: the two bug-fix start places with their fault still in, the same places before the fault was put in (the perfect repair), the shop nobody repaired, and games of the older set that were damaged on purpose (coins, sword, obby, pets, and trading twice).

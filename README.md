@@ -122,6 +122,19 @@ Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studi
 
 In December 2026, we ran Claude Opus 5.6 at high effort on the same 8 prompts three times per tool on Linux (Studio 0.751 in Wine); all 72 games passed every check. Renium 0.7.8 finished in **1,146 s** with **71,314 tool tokens**, ahead of Studio MCP (**2,159 s**, **180,039 tokens**) and robloxstudio-mcp 3.7.0 (**1,608 s**, **95,945 tokens**). Renium was slower than robloxstudio-mcp on one prompt (Pet shop: 266 s vs 261 s after subtracting network waits; 275.5 s vs 281.8 s by the clock). Blind quality scores from three Claude Opus 5.6 judges showed no clear difference (**95.1%**, **95.1%**, and **94.4%**), and with the first result of one re-judged Renium game they would be **94.5%**, **95.1%**, and **94.4%** (Studio MCP ahead). This is the third 0.7.8 set: after Renium trailed robloxstudio-mcp in the second set, Renium and its guides were improved on these prompts before rerunning, and Renium starts with local script files and guides while the other two start with the place alone. See [every prompt, earlier set, change, quality score, and full disclosure](benchmarks/ai-tasks/README.md).
 
+**Repeat run with Renium 0.7.9 (December 29 and 30, 2026, Linux):** same 8 prompts, 3 rounds, Claude Opus 5.6 at high effort. Speed stays on the 0.7.8 set above because the Linux machine was heavily loaded with other work and only one game per prompt was timed.
+
+| One run of all 8 prompts (sum of means; 0.7.8 in brackets) | Renium 0.7.9 | Studio MCP | [robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) |
+|---|---:|---:|---:|
+| Games passing every check | 24 / 24 | 24 / 24 | 24 / 24 |
+| of them only on second check | 8 | 3 | 6 |
+| Tool tokens (`o200k_base`) | 82,431 (71,314) | 180,240 (180,039) | 115,092 (95,945) |
+| Tool calls | 53 (38) | 341 (342) | 365 (308) |
+| Cost at API list prices | $5.12 ($4.60) | $8.97 ($8.96) | $6.92 ($6.12) |
+| Quality score (blind, Opus 5.6 judges) | 95.7% (0.7.8: 94.7%) | 94.8% | 94.5% |
+
+All 72 games passed (17 only on a second check alone), while Renium 0.7.9 cost **$5.12** (+11% vs 0.7.8) with **82,431** tool tokens (+16%); `robloxstudio-mcp` 3.7.0 rose about as much without a new version (+13% cost, +20% tokens), so how much of Renium's rise is 0.7.9 is not known. Blind quality scores across 96 games (including the 24 games of 0.7.8) were **95.7%** for Renium 0.7.9, **94.7%** for 0.7.8, **94.8%** for Studio MCP, and **94.5%** for `robloxstudio-mcp`. That small lead rests on one scoring-script correction for a Renium obby built with two-slab checkpoints; without it there is no clear difference. See [per-prompt results and full disclosure](benchmarks/ai-tasks/README.md#repeat-run-with-renium-079-linux).
+
 <details>
 <summary>Tool tokens, calls, cost, and quality per prompt (0.7.8)</summary>
 

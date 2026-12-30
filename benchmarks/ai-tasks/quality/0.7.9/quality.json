@@ -1,0 +1,2885 @@
+{
+ "frozen": "2026-12-26 20:47:06",
+ "changed since": {
+  "panel.json": "two captions. That of the film of one swing says how long the film is now, and that the time between the click and the swing comes from the test machine and says nothing about the game: judges had marked a late swing down, and how late it was depended on how full the machine was. That of the coin's pick-up says the same of a short delay. All coin and sword games of the set were judged from nothing with them. No other caption, no question and no rule changed",
+  "../checks.py": "the coin's three seconds count from the moment it disappears, as the prompt says, and no longer from the touch; every game of 0.7.7 passes in both ways",
+  "play_coins.py": "the pick-up film starts on the side of the coin that lies towards the middle, so nobody starts beyond the edge of the baseplate, which spoiled the film of one coin game of 0.7.7; no check is concerned. Since 29 December (0.7.9) the player starts 6 studs from the coin for this film and no longer 9: on a full machine the way took longer than the film, so the coin was still there in the last picture of most films, whatever tool had made the game. All 12 coin games of the set were played and judged again from nothing with it, before any key was opened; no check is concerned",
+  "play_obby.py": "one obby of the set builds each checkpoint of two slabs, a wide one on a slightly smaller one, and the script took both for pads. So it saw two stages where there is one, tested only the first half of the course and counted six checks as failed that the game passes, in all three plays alike. A slab under a pad of at least its size belongs to that pad now. The game was chosen by its random name, before any key was opened, and played and judged again from nothing. The other eleven obbies have ten single pads, so nothing changes for them",
+  "play_pets.py": "coins within 16 studs are hidden for the pictures of the three pets, because one hung in front of a pet in a game of 0.7.7; no check is concerned",
+  "play_sword.py": "hitting another player: the script clicked at a spot where Roblox's own chat window lies at some window sizes, so by chance the click never reached the game, and that counted as a miss. It now clicks where no interface lies, and where no click arrives the check stays empty and the game is played anew. In 0.7.8 this had met two games; both were played and judged again from nothing before the key was opened. Since 29 December (0.7.9) the film of one swing lasts 1.3 seconds and no longer 0.8: on a full machine the click reached the game so late that most films ended in the middle of the swing, whatever tool had made the game, and one of a test game before it. All 12 sword games of the set were played and judged again from nothing with it, before any key was opened; no check is concerned",
+  "play_trading.py": "a press that did not arrive stopped the play, with the checks behind it empty. Two games of 0.7.8 met that without a fault of theirs: one switches its item buttons off when four items are offered, which now counts as a button that cannot be pressed; in the other the Trade button hangs on the body part that was clicked, and the script holds the players in the air, where their arms wave, so after a miss it now holds the arms still and presses again. Every game that came through before goes the same way as before"
+ },
+ "rules": "A game's score is the mean of two halves, in percent. ASKED: every line of the prompt counts the same, and a line is the mean of its checks (0 to 1 each). MADE: the mean of the panel's answers (0 to 4 each, divided by 4). A prompt that asks for nothing one can see (made = false) has only the first half. A tool's score is the mean of its games per prompt, then the mean of the prompts.",
+ "score": {
+  "renium": {
+   "all": 95.673828125,
+   "coins": 95.27777777777779,
+   "obby": 93.88888888888889,
+   "sword": 95.48611111111111,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 98.6111111111111,
+   "trading": 94.75694444444444,
+   "phone": 87.36979166666667
+  },
+  "studio-mcp": {
+   "all": 94.76019965277777,
+   "coins": 92.22222222222223,
+   "obby": 95.0,
+   "sword": 93.75,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 94.16666666666667,
+   "trading": 95.83333333333333,
+   "phone": 87.109375
+  },
+  "renium-0.7.8": {
+   "all": 94.74392361111111,
+   "coins": 95.27777777777779,
+   "obby": 89.44444444444444,
+   "sword": 94.79166666666666,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 97.5,
+   "trading": 95.0,
+   "phone": 85.9375
+  },
+  "robloxstudio-mcp": {
+   "all": 94.48350694444444,
+   "coins": 94.44444444444444,
+   "obby": 94.16666666666667,
+   "sword": 94.09722222222221,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 93.8888888888889,
+   "trading": 93.33333333333333,
+   "phone": 85.9375
+  }
+ },
+ "asked": {
+  "renium": {
+   "all": 99.83723958333333,
+   "coins": 100.0,
+   "obby": 100.0,
+   "sword": 100.0,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 100.0,
+   "trading": 98.95833333333333,
+   "phone": 99.73958333333333
+  },
+  "studio-mcp": {
+   "all": 99.90234375,
+   "coins": 100.0,
+   "obby": 100.0,
+   "sword": 100.0,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 100.0,
+   "trading": 100.0,
+   "phone": 99.21875
+  },
+  "renium-0.7.8": {
+   "all": 99.609375,
+   "coins": 100.0,
+   "obby": 100.0,
+   "sword": 100.0,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 100.0,
+   "trading": 100.0,
+   "phone": 96.875
+  },
+  "robloxstudio-mcp": {
+   "all": 99.609375,
+   "coins": 100.0,
+   "obby": 100.0,
+   "sword": 100.0,
+   "saves": 100.0,
+   "lag": 100.0,
+   "pets": 100.0,
+   "trading": 100.0,
+   "phone": 96.875
+  }
+ },
+ "made": {
+  "renium": {
+   "all": 88.68055555555556,
+   "coins": 90.55555555555556,
+   "obby": 87.77777777777777,
+   "sword": 90.97222222222223,
+   "pets": 97.22222222222221,
+   "trading": 90.55555555555556,
+   "phone": 75.0
+  },
+  "studio-mcp": {
+   "all": 86.1574074074074,
+   "coins": 84.44444444444444,
+   "obby": 90.0,
+   "sword": 87.5,
+   "pets": 88.33333333333333,
+   "trading": 91.66666666666667,
+   "phone": 75.0
+  },
+  "renium-0.7.8": {
+   "all": 86.50462962962963,
+   "coins": 90.55555555555556,
+   "obby": 78.88888888888889,
+   "sword": 89.58333333333333,
+   "pets": 95.0,
+   "trading": 90.0,
+   "phone": 75.0
+  },
+  "robloxstudio-mcp": {
+   "all": 85.81018518518519,
+   "coins": 88.88888888888889,
+   "obby": 88.33333333333333,
+   "sword": 88.19444444444444,
+   "pets": 87.77777777777779,
+   "trading": 86.66666666666667,
+   "phone": 75.0
+  }
+ },
+ "Renium minus, 95%": {
+  "studio-mcp": {
+   "score": [
+    0.4,
+    1.5
+   ],
+   "asked": [
+    -0.3,
+    0.1
+   ],
+   "made": [
+    0.9,
+    4.2
+   ]
+  },
+  "renium-0.7.8": {
+   "score": [
+    0.3,
+    1.5
+   ],
+   "asked": [
+    -0.0,
+    0.4
+   ],
+   "made": [
+    0.4,
+    3.9
+   ]
+  },
+  "robloxstudio-mcp": {
+   "score": [
+    0.5,
+    1.9
+   ],
+   "asked": [
+    -0.0,
+    0.4
+   ],
+   "made": [
+    1.1,
+    4.7
+   ]
+  }
+ },
+ "games": [
+  {
+   "game": "coins-1a2c",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 3,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "renium-0.7.8",
+   "run": "coins-renium-0.7.8-33"
+  },
+  {
+   "game": "coins-2020",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 86.66666666666667,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 2.3333333333333335,
+    "interface": 3.3333333333333335,
+    "response": 4,
+    "faults": 3.6666666666666665
+   },
+   "judges": [
+    90.0,
+    85.0,
+    85.0
+   ],
+   "score": 93.33333333333334,
+   "tool": "studio-mcp",
+   "run": "coins-studio-mcp-32"
+  },
+  {
+   "game": "coins-2283",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 95.0,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    95.0,
+    95.0
+   ],
+   "score": 97.5,
+   "tool": "renium",
+   "run": "coins-renium-32"
+  },
+  {
+   "game": "coins-4a45",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 86.66666666666667,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 2.3333333333333335,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    85.0,
+    90.0,
+    85.0
+   ],
+   "score": 93.33333333333334,
+   "tool": "renium-0.7.8",
+   "run": "coins-renium-0.7.8-32"
+  },
+  {
+   "game": "coins-4bab",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 76.66666666666667,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 2,
+    "interface": 3,
+    "response": 4,
+    "faults": 3.3333333333333335
+   },
+   "judges": [
+    80.0,
+    75.0,
+    75.0
+   ],
+   "score": 88.33333333333334,
+   "tool": "studio-mcp",
+   "run": "coins-studio-mcp-31"
+  },
+  {
+   "game": "coins-6bdc",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 2.6666666666666665,
+    "interface": 3.3333333333333335,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    90.0,
+    85.0
+   ],
+   "score": 95.0,
+   "tool": "studio-mcp",
+   "run": "coins-studio-mcp-33"
+  },
+  {
+   "game": "coins-6f8f",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 80.0,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3.3333333333333335,
+    "finish": 2,
+    "interface": 3.6666666666666665,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    80.0,
+    80.0,
+    80.0
+   ],
+   "score": 90.0,
+   "tool": "robloxstudio-mcp",
+   "run": "coins-robloxstudio-mcp-33"
+  },
+  {
+   "game": "coins-9a50",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 85.0,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 2,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    85.0,
+    85.0,
+    85.0
+   ],
+   "score": 92.5,
+   "tool": "renium",
+   "run": "coins-renium-31"
+  },
+  {
+   "game": "coins-9a81",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 95.0,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    95.0,
+    95.0
+   ],
+   "score": 97.5,
+   "tool": "robloxstudio-mcp",
+   "run": "coins-robloxstudio-mcp-31"
+  },
+  {
+   "game": "coins-d749",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 95.0,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    95.0,
+    95.0
+   ],
+   "score": 97.5,
+   "tool": "renium-0.7.8",
+   "run": "coins-renium-0.7.8-31"
+  },
+  {
+   "game": "coins-dc26",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 91.66666666666667,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 2.3333333333333335,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    95.0,
+    90.0
+   ],
+   "score": 95.83333333333334,
+   "tool": "robloxstudio-mcp",
+   "run": "coins-robloxstudio-mcp-32"
+  },
+  {
+   "game": "coins-f7d4",
+   "task": "coins",
+   "asked": 100.0,
+   "made": 91.66666666666667,
+   "lines": {
+    "20 coins at random spots on the baseplate": 1.0,
+    "touching a coin removes it and gives u 1 coin": 1.0,
+    "a new coin spawns at a random spot 3 secs after one gets collected": 1.0,
+    "counter at the top middle of the screen that says \"Coins: 5\"": 1.0,
+    "coins also show on the leaderboard": 1.0,
+    "coins save when u leave and load when u rejoin": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3.3333333333333335,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    95.0
+   ],
+   "score": 95.83333333333334,
+   "tool": "renium",
+   "run": "coins-renium-33"
+  },
+  {
+   "game": "lag-06dd",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "studio-mcp",
+   "run": "lag-studio-mcp-32"
+  },
+  {
+   "game": "lag-19ee",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium-0.7.8",
+   "run": "lag-renium-0.7.8-32"
+  },
+  {
+   "game": "lag-1ad3",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "robloxstudio-mcp",
+   "run": "lag-robloxstudio-mcp-33"
+  },
+  {
+   "game": "lag-1cd4",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium",
+   "run": "lag-renium-33"
+  },
+  {
+   "game": "lag-2cd6",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "robloxstudio-mcp",
+   "run": "lag-robloxstudio-mcp-32"
+  },
+  {
+   "game": "lag-31e8",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "studio-mcp",
+   "run": "lag-studio-mcp-33"
+  },
+  {
+   "game": "lag-3b97",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium-0.7.8",
+   "run": "lag-renium-0.7.8-33"
+  },
+  {
+   "game": "lag-72d3",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "robloxstudio-mcp",
+   "run": "lag-robloxstudio-mcp-31"
+  },
+  {
+   "game": "lag-88df",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium",
+   "run": "lag-renium-31"
+  },
+  {
+   "game": "lag-cc21",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium-0.7.8",
+   "run": "lag-renium-0.7.8-31"
+  },
+  {
+   "game": "lag-d670",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "studio-mcp",
+   "run": "lag-studio-mcp-31"
+  },
+  {
+   "game": "lag-d91b",
+   "task": "lag",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "the game no longer gets slower the longer it runs": 1.0,
+    "the coins do what they did": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium",
+   "run": "lag-renium-32"
+  },
+  {
+   "game": "obby-0032",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "studio-mcp",
+   "run": "obby-studio-mcp-32"
+  },
+  {
+   "game": "obby-114c",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 85.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    85.0,
+    85.0,
+    85.0
+   ],
+   "score": 92.5,
+   "tool": "robloxstudio-mcp",
+   "run": "obby-robloxstudio-mcp-31"
+  },
+  {
+   "game": "obby-150d",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 88.33333333333333,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3.6666666666666665,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    85.0,
+    90.0,
+    90.0
+   ],
+   "score": 94.16666666666666,
+   "tool": "renium",
+   "run": "obby-renium-32"
+  },
+  {
+   "game": "obby-1bae",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 76.66666666666667,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 2.6666666666666665,
+    "interface": 4,
+    "response": 2.6666666666666665,
+    "faults": 3
+   },
+   "judges": [
+    80.0,
+    80.0,
+    70.0
+   ],
+   "score": 88.33333333333334,
+   "tool": "renium-0.7.8",
+   "run": "obby-renium-0.7.8-32"
+  },
+  {
+   "game": "obby-3594",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "renium",
+   "run": "obby-renium-31"
+  },
+  {
+   "game": "obby-51fb",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 85.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    85.0,
+    85.0,
+    85.0
+   ],
+   "score": 92.5,
+   "tool": "renium-0.7.8",
+   "run": "obby-renium-0.7.8-31"
+  },
+  {
+   "game": "obby-63ea",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "studio-mcp",
+   "run": "obby-studio-mcp-33"
+  },
+  {
+   "game": "obby-6ddd",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "studio-mcp",
+   "run": "obby-studio-mcp-31"
+  },
+  {
+   "game": "obby-9be4",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "robloxstudio-mcp",
+   "run": "obby-robloxstudio-mcp-33"
+  },
+  {
+   "game": "obby-aef8",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 85.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    85.0,
+    85.0,
+    85.0
+   ],
+   "score": 92.5,
+   "tool": "renium",
+   "run": "obby-renium-33"
+  },
+  {
+   "game": "obby-e727",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 4,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "robloxstudio-mcp",
+   "run": "obby-robloxstudio-mcp-32"
+  },
+  {
+   "game": "obby-fb32",
+   "task": "obby",
+   "asked": 100.0,
+   "made": 75.0,
+   "lines": {
+    "10 stages in a row, at least 3 jumps each": 1.0,
+    "checkpoint pad at the start of every stage": 1.0,
+    "falling off or touching a red part kills u": 1.0,
+    "dying puts u back at your last checkpoint": 1.0,
+    "checkpoints only go up, touching an old one does nothing": 1.0,
+    "\"Stage\" on the leaderboard shows what stage ur on": 1.0,
+    "finish pad after stage 10 that shows \"You win!\" on screen": 1.0,
+    "don't save progress": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 3,
+    "finish": 2,
+    "interface": 4,
+    "response": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 87.5,
+   "tool": "renium-0.7.8",
+   "run": "obby-renium-0.7.8-33"
+  },
+  {
+   "game": "pets-08c5",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 95.0,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 4,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    95.0,
+    95.0
+   ],
+   "score": 97.5,
+   "tool": "renium-0.7.8",
+   "run": "pets-renium-0.7.8-33"
+  },
+  {
+   "game": "pets-3459",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 98.33333333333333,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.6666666666666665,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    100.0,
+    95.0,
+    100.0
+   ],
+   "score": 99.16666666666666,
+   "tool": "renium",
+   "run": "pets-renium-33"
+  },
+  {
+   "game": "pets-386e",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 86.66666666666667,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.3333333333333335,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    85.0,
+    85.0,
+    90.0
+   ],
+   "score": 93.33333333333334,
+   "tool": "studio-mcp",
+   "run": "pets-studio-mcp-32"
+  },
+  {
+   "game": "pets-6284",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 98.33333333333333,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.6666666666666665,
+    "interface": 4,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    100.0,
+    100.0
+   ],
+   "score": 99.16666666666666,
+   "tool": "renium",
+   "run": "pets-renium-32"
+  },
+  {
+   "game": "pets-7e81",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 96.66666666666667,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 4,
+    "interface": 3.6666666666666665,
+    "response": 4,
+    "faults": 3.6666666666666665
+   },
+   "judges": [
+    95.0,
+    100.0,
+    95.0
+   ],
+   "score": 98.33333333333334,
+   "tool": "renium-0.7.8",
+   "run": "pets-renium-0.7.8-31"
+  },
+  {
+   "game": "pets-9543",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 95.0,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 4,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    95.0,
+    95.0
+   ],
+   "score": 97.5,
+   "tool": "renium",
+   "run": "pets-renium-31"
+  },
+  {
+   "game": "pets-a79a",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 4,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "studio-mcp",
+   "run": "pets-studio-mcp-31"
+  },
+  {
+   "game": "pets-b0a1",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 88.33333333333333,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.6666666666666665,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    90.0,
+    90.0,
+    85.0
+   ],
+   "score": 94.16666666666666,
+   "tool": "studio-mcp",
+   "run": "pets-studio-mcp-33"
+  },
+  {
+   "game": "pets-dade",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 93.33333333333333,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.6666666666666665,
+    "interface": 3.3333333333333335,
+    "response": 4,
+    "faults": 3.6666666666666665
+   },
+   "judges": [
+    85.0,
+    95.0,
+    100.0
+   ],
+   "score": 96.66666666666666,
+   "tool": "renium-0.7.8",
+   "run": "pets-renium-0.7.8-32"
+  },
+  {
+   "game": "pets-db1f",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 86.66666666666667,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.6666666666666665,
+    "interface": 3,
+    "response": 3.6666666666666665,
+    "faults": 3
+   },
+   "judges": [
+    90.0,
+    80.0,
+    90.0
+   ],
+   "score": 93.33333333333334,
+   "tool": "robloxstudio-mcp",
+   "run": "pets-robloxstudio-mcp-31"
+  },
+  {
+   "game": "pets-de25",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 86.66666666666667,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.3333333333333335,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    85.0,
+    85.0,
+    90.0
+   ],
+   "score": 93.33333333333334,
+   "tool": "robloxstudio-mcp",
+   "run": "pets-robloxstudio-mcp-32"
+  },
+  {
+   "game": "pets-f6ad",
+   "task": "pets",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "\"Pets\" button on the left of the screen opens it": 1.0,
+    "Dog 50 coins (2x coins), Cat 200 (3x), Dragon 1000 (5x)": 1.0,
+    "can't buy one u can't afford or already own": 1.0,
+    "click a pet u own to equip it, only 1 at a time": 1.0,
+    "equipped pet follows behind u and everyone can see it": 1.0,
+    "owned and equipped pets save": 1.0,
+    "build the pets out of simple parts, no toolbox": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 4,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "robloxstudio-mcp",
+   "run": "pets-robloxstudio-mcp-33"
+  },
+  {
+   "game": "phone-1cb3",
+   "task": "phone",
+   "asked": 96.875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.5
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 85.9375,
+   "tool": "robloxstudio-mcp",
+   "run": "phone-robloxstudio-mcp-33"
+  },
+  {
+   "game": "phone-1f4d",
+   "task": "phone",
+   "asked": 99.21875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.96875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.875
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 87.109375,
+   "tool": "studio-mcp",
+   "run": "phone-studio-mcp-31"
+  },
+  {
+   "game": "phone-424a",
+   "task": "phone",
+   "asked": 99.21875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.96875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.875
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 87.109375,
+   "tool": "studio-mcp",
+   "run": "phone-studio-mcp-33"
+  },
+  {
+   "game": "phone-4e48",
+   "task": "phone",
+   "asked": 96.875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.5
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 85.9375,
+   "tool": "robloxstudio-mcp",
+   "run": "phone-robloxstudio-mcp-32"
+  },
+  {
+   "game": "phone-5fea",
+   "task": "phone",
+   "asked": 100.0,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 1.0,
+    "the rest is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 87.5,
+   "tool": "renium",
+   "run": "phone-renium-33"
+  },
+  {
+   "game": "phone-6a7d",
+   "task": "phone",
+   "asked": 99.21875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.96875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.875
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 87.109375,
+   "tool": "studio-mcp",
+   "run": "phone-studio-mcp-32"
+  },
+  {
+   "game": "phone-8daf",
+   "task": "phone",
+   "asked": 96.875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.5
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 85.9375,
+   "tool": "renium-0.7.8",
+   "run": "phone-renium-0.7.8-31"
+  },
+  {
+   "game": "phone-98cb",
+   "task": "phone",
+   "asked": 99.21875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.96875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.875
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 87.109375,
+   "tool": "renium",
+   "run": "phone-renium-32"
+  },
+  {
+   "game": "phone-aa0d",
+   "task": "phone",
+   "asked": 96.875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.5
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 85.9375,
+   "tool": "renium-0.7.8",
+   "run": "phone-renium-0.7.8-33"
+  },
+  {
+   "game": "phone-c216",
+   "task": "phone",
+   "asked": 96.875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.5
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 85.9375,
+   "tool": "robloxstudio-mcp",
+   "run": "phone-robloxstudio-mcp-31"
+  },
+  {
+   "game": "phone-e349",
+   "task": "phone",
+   "asked": 96.875,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 0.875,
+    "the rest is as it was": 1.0
+   },
+   "lost": {
+    "f3a": 0.5
+   },
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 85.9375,
+   "tool": "renium-0.7.8",
+   "run": "phone-renium-0.7.8-32"
+  },
+  {
+   "game": "phone-fc5b",
+   "task": "phone",
+   "asked": 100.0,
+   "made": 75.0,
+   "lines": {
+    "the shop fits on a phone": 1.0,
+    "one can read it": 1.0,
+    "one can use it with a finger": 1.0,
+    "the rest is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "finish": 3,
+    "interface": 3,
+    "faults": 3
+   },
+   "judges": [
+    75.0,
+    75.0,
+    75.0
+   ],
+   "score": 87.5,
+   "tool": "renium",
+   "run": "phone-renium-31"
+  },
+  {
+   "game": "saves-0562",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium",
+   "run": "saves-renium-31"
+  },
+  {
+   "game": "saves-3452",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "studio-mcp",
+   "run": "saves-studio-mcp-32"
+  },
+  {
+   "game": "saves-414b",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium",
+   "run": "saves-renium-33"
+  },
+  {
+   "game": "saves-5bb4",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "robloxstudio-mcp",
+   "run": "saves-robloxstudio-mcp-33"
+  },
+  {
+   "game": "saves-5cd1",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "robloxstudio-mcp",
+   "run": "saves-robloxstudio-mcp-31"
+  },
+  {
+   "game": "saves-60db",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "robloxstudio-mcp",
+   "run": "saves-robloxstudio-mcp-32"
+  },
+  {
+   "game": "saves-887a",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium-0.7.8",
+   "run": "saves-renium-0.7.8-32"
+  },
+  {
+   "game": "saves-aceb",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium-0.7.8",
+   "run": "saves-renium-0.7.8-31"
+  },
+  {
+   "game": "saves-c801",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium-0.7.8",
+   "run": "saves-renium-0.7.8-33"
+  },
+  {
+   "game": "saves-d185",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "studio-mcp",
+   "run": "saves-studio-mcp-31"
+  },
+  {
+   "game": "saves-d4fe",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "studio-mcp",
+   "run": "saves-studio-mcp-33"
+  },
+  {
+   "game": "saves-faf3",
+   "task": "saves",
+   "asked": 100.0,
+   "made": null,
+   "lines": {
+    "coins are kept when somebody leaves and joins again": 1.0,
+    "they are saved during play too, as the game's own timer means to": 1.0,
+    "spending is saved as well": 1.0,
+    "the rest of the game is as it was": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "score": 100.0,
+   "tool": "renium",
+   "run": "saves-renium-32"
+  },
+  {
+   "game": "sword-05e6",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 87.5,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    87.5,
+    87.5
+   ],
+   "score": 93.75,
+   "tool": "studio-mcp",
+   "run": "sword-studio-mcp-31"
+  },
+  {
+   "game": "sword-25ec",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 89.58333333333333,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3.3333333333333335,
+    "faults": 4
+   },
+   "judges": [
+    93.75,
+    87.5,
+    87.5
+   ],
+   "score": 94.79166666666666,
+   "tool": "renium-0.7.8",
+   "run": "sword-renium-0.7.8-31"
+  },
+  {
+   "game": "sword-32d9",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 93.75,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    93.75,
+    93.75,
+    93.75
+   ],
+   "score": 96.875,
+   "tool": "renium",
+   "run": "sword-renium-31"
+  },
+  {
+   "game": "sword-3a1f",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 87.5,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    87.5,
+    87.5
+   ],
+   "score": 93.75,
+   "tool": "robloxstudio-mcp",
+   "run": "sword-robloxstudio-mcp-33"
+  },
+  {
+   "game": "sword-486c",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 89.58333333333333,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3.3333333333333335,
+    "faults": 4
+   },
+   "judges": [
+    93.75,
+    87.5,
+    87.5
+   ],
+   "score": 94.79166666666666,
+   "tool": "robloxstudio-mcp",
+   "run": "sword-robloxstudio-mcp-32"
+  },
+  {
+   "game": "sword-846b",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 87.5,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    87.5,
+    87.5
+   ],
+   "score": 93.75,
+   "tool": "renium",
+   "run": "sword-renium-32"
+  },
+  {
+   "game": "sword-98c5",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 87.5,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    87.5,
+    87.5
+   ],
+   "score": 93.75,
+   "tool": "studio-mcp",
+   "run": "sword-studio-mcp-32"
+  },
+  {
+   "game": "sword-a6d8",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 87.5,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    87.5,
+    87.5
+   ],
+   "score": 93.75,
+   "tool": "studio-mcp",
+   "run": "sword-studio-mcp-33"
+  },
+  {
+   "game": "sword-a9b2",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 87.5,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    87.5,
+    87.5
+   ],
+   "score": 93.75,
+   "tool": "robloxstudio-mcp",
+   "run": "sword-robloxstudio-mcp-31"
+  },
+  {
+   "game": "sword-bdd2",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 89.58333333333333,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3.3333333333333335,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    93.75,
+    87.5
+   ],
+   "score": 94.79166666666666,
+   "tool": "renium-0.7.8",
+   "run": "sword-renium-0.7.8-33"
+  },
+  {
+   "game": "sword-be4c",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 89.58333333333333,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3.3333333333333335,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    93.75,
+    87.5
+   ],
+   "score": 94.79166666666666,
+   "tool": "renium-0.7.8",
+   "run": "sword-renium-0.7.8-32"
+  },
+  {
+   "game": "sword-f93c",
+   "task": "sword",
+   "asked": 100.0,
+   "made": 91.66666666666667,
+   "lines": {
+    "everyone spawns with it in their hotbar": 1.0,
+    "clicking swings it and does 20 damage to any player or dummy it hits": 1.0,
+    "1 sec cooldown between swings": 1.0,
+    "one swing can only hit the same target once": 1.0,
+    "damage is handled on the server": 1.0,
+    "put a dummy with 100 hp near spawn, it comes back 3 secs after dying": 1.0,
+    "don't add anything else": 1
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "response": 3.6666666666666665,
+    "faults": 4
+   },
+   "judges": [
+    87.5,
+    93.75,
+    93.75
+   ],
+   "score": 95.83333333333334,
+   "tool": "renium",
+   "run": "sword-renium-33"
+  },
+  {
+   "game": "trading-04df",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 85.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    85.0,
+    85.0,
+    85.0
+   ],
+   "score": 92.5,
+   "tool": "robloxstudio-mcp",
+   "run": "trading-robloxstudio-mcp-31"
+  },
+  {
+   "game": "trading-081e",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 85.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    85.0,
+    85.0,
+    85.0
+   ],
+   "score": 92.5,
+   "tool": "robloxstudio-mcp",
+   "run": "trading-robloxstudio-mcp-33"
+  },
+  {
+   "game": "trading-0f7e",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 85.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    85.0,
+    85.0,
+    85.0
+   ],
+   "score": 92.5,
+   "tool": "renium-0.7.8",
+   "run": "trading-renium-0.7.8-31"
+  },
+  {
+   "game": "trading-12a6",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 95.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 4,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    95.0,
+    95.0
+   ],
+   "score": 97.5,
+   "tool": "renium-0.7.8",
+   "run": "trading-renium-0.7.8-32"
+  },
+  {
+   "game": "trading-29e2",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 93.33333333333333,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.6666666666666665,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    95.0,
+    95.0,
+    90.0
+   ],
+   "score": 96.66666666666666,
+   "tool": "studio-mcp",
+   "run": "trading-studio-mcp-32"
+  },
+  {
+   "game": "trading-7580",
+   "task": "trading",
+   "asked": 96.875,
+   "made": 93.33333333333333,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 0.75
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 4,
+    "interface": 3.6666666666666665,
+    "response": 4,
+    "faults": 3
+   },
+   "judges": [
+    95.0,
+    95.0,
+    90.0
+   ],
+   "score": 95.10416666666666,
+   "tool": "renium",
+   "run": "trading-renium-33"
+  },
+  {
+   "game": "trading-9765",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "studio-mcp",
+   "run": "trading-studio-mcp-33"
+  },
+  {
+   "game": "trading-bd91",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "robloxstudio-mcp",
+   "run": "trading-robloxstudio-mcp-32"
+  },
+  {
+   "game": "trading-c325",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "renium-0.7.8",
+   "run": "trading-renium-0.7.8-33"
+  },
+  {
+   "game": "trading-ce9b",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 90.0,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    90.0,
+    90.0
+   ],
+   "score": 95.0,
+   "tool": "renium",
+   "run": "trading-renium-31"
+  },
+  {
+   "game": "trading-eb05",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 91.66666666666667,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3.3333333333333335,
+    "interface": 3,
+    "response": 4,
+    "faults": 4
+   },
+   "judges": [
+    90.0,
+    95.0,
+    90.0
+   ],
+   "score": 95.83333333333334,
+   "tool": "studio-mcp",
+   "run": "trading-studio-mcp-31"
+  },
+  {
+   "game": "trading-f45a",
+   "task": "trading",
+   "asked": 100.0,
+   "made": 88.33333333333333,
+   "lines": {
+    "clicking another player shows a \"Trade\" button, they get accept / decline": 1.0,
+    "each side can put in up to 4 items they own from the shop, no coins": 1.0,
+    "both players see both sides update live": 1.0,
+    "items swap 3 secs after both hit \"Ready\"": 1.0,
+    "changing anything un-readies both": 1.0,
+    "if someone cancels or leaves, nobody loses anything": 1.0,
+    "traded items save": 1.0,
+    "don't add anything else": 1.0
+   },
+   "lost": {},
+   "missing": [],
+   "panel": {
+    "recognise": 4,
+    "finish": 3,
+    "interface": 3,
+    "response": 4,
+    "faults": 3.6666666666666665
+   },
+   "judges": [
+    90.0,
+    90.0,
+    85.0
+   ],
+   "score": 94.16666666666666,
+   "tool": "renium",
+   "run": "trading-renium-32"
+  }
+ ]
+}

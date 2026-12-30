@@ -1,0 +1,311 @@
+{
+ "game": "coins-d749",
+ "checks": {
+  "c1a": 1.0,
+  "c1b": 1.0,
+  "c1c": 1.0,
+  "c2a": 1.0,
+  "c2b": 1.0,
+  "c3a": 1.0,
+  "c3b": 1.0,
+  "c3c": 1.0,
+  "c4a": 1.0,
+  "c4b": 1.0,
+  "c4c": 1.0,
+  "c4d": 1.0,
+  "c4e": 1.0,
+  "c5a": 1.0,
+  "c5b": 1.0,
+  "c6a": 1.0,
+  "c6b": 1.0,
+  "c6c": 1.0,
+  "c6d": 1.0,
+  "c7a": null
+ },
+ "stuck": null,
+ "differed": {},
+ "plays": [
+  {
+   "checks": {
+    "c1a": 1.0,
+    "c1b": 1.0,
+    "c1c": 1.0,
+    "c2a": 1.0,
+    "c2b": 1.0,
+    "c3a": 1.0,
+    "c3b": 1.0,
+    "c3c": 1.0,
+    "c4a": 1.0,
+    "c4b": 1.0,
+    "c4c": 1.0,
+    "c4d": 1.0,
+    "c4e": 1.0,
+    "c5a": 1.0,
+    "c5b": 1.0,
+    "c6a": 1.0,
+    "c6b": 1.0,
+    "c6c": 1.0,
+    "c6d": 1.0,
+    "c7a": null
+   },
+   "seen": {
+    "c4a": {
+     "counter": [
+      {
+       "value": 0,
+       "x": 0.5,
+       "y": 0.08163265306122448
+      }
+     ],
+     "coins": 0
+    },
+    "c4b": [
+     {
+      "value": 0,
+      "x": 0.5,
+      "y": 0.08163265306122448
+     }
+    ],
+    "c5a": "Coins",
+    "c2a": [
+     {
+      "touched": 0.6539545999839902,
+      "gained": 1,
+      "gone": 0.6539545999839902
+     },
+     {
+      "touched": 0.7644790999765974,
+      "gained": 1,
+      "gone": 0.7644790999765974
+     },
+     {
+      "touched": 0.6698151000018697,
+      "gained": 1,
+      "gone": 0.6698151000018697
+     },
+     {
+      "touched": 0.8069565999903716,
+      "gained": 1,
+      "gone": 0.8069565999903716
+     },
+     {
+      "touched": 1.2186194999958389,
+      "gained": 1,
+      "gone": 1.2186194999958389
+     },
+     {
+      "touched": 0.8076614000019617,
+      "gained": 1,
+      "gone": 0.8076614000019617
+     },
+     {
+      "touched": 1.0679181999876164,
+      "gained": 1,
+      "gone": 1.0679181999876164
+     },
+     {
+      "touched": 0.8530912999995053,
+      "gained": 1,
+      "gone": 0.8530912999995053
+     },
+     {
+      "touched": 0.7306527000037022,
+      "gained": 1,
+      "gone": 0.7306527000037022
+     },
+     {
+      "touched": 0.6884531999821775,
+      "gained": 1,
+      "gone": 0.6884531999821775
+     }
+    ],
+    "c2b": [
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1
+    ],
+    "c3a": [
+     {
+      "away": 293.1908264160156,
+      "back": 3.1205444999795873
+     },
+     {
+      "away": 154.4650421142578,
+      "back": 3.095807700010482
+     },
+     {
+      "away": 478.18377685546875,
+      "back": 3.061385099979816
+     }
+    ],
+    "c3b": [
+     {
+      "away": 293.1908264160156,
+      "back": 3.1205444999795873
+     },
+     {
+      "away": 154.4650421142578,
+      "back": 3.095807700010482
+     },
+     {
+      "away": 478.18377685546875,
+      "back": 3.061385099979816
+     }
+    ],
+    "c3c": {
+     "taken": 5,
+     "most": 20,
+     "left": 20,
+     "back": [
+      {
+       "away": 293.1908264160156,
+       "back": 3.1205444999795873
+      },
+      {
+       "away": 154.4650421142578,
+       "back": 3.095807700010482
+      },
+      {
+       "away": 478.18377685546875,
+       "back": 3.061385099979816
+      }
+     ]
+    },
+    "c4c": 0.026559499994618818,
+    "c4d": {
+     "counter": [
+      {
+       "value": 20,
+       "x": 0.5,
+       "y": 0.08163265306122448
+      }
+     ],
+     "coins": 20
+    },
+    "c5b": {
+     "counter": [
+      {
+       "value": 20,
+       "x": 0.5,
+       "y": 0.08163265306122448
+      }
+     ],
+     "list": 20
+    },
+    "c6b": {
+     "before the last coin": 20,
+     "left with": 21,
+     "came back with": 21
+    },
+    "c6a": 21,
+    "c1a": [
+     20,
+     20
+    ],
+    "c1b": [
+     20,
+     20
+    ],
+    "c1c": {
+     "quarters": 4,
+     "same spots": 0
+    },
+    "c4e": {
+     "bottom": 102,
+     "px": 28,
+     "right": 474,
+     "left": 369,
+     "top": 74,
+     "h": 389,
+     "fits": true,
+     "w": 843,
+     "bar": [
+      164,
+      749,
+      58
+     ]
+    },
+    "c6c": {
+     "left with": 22,
+     "came back with": 22
+    },
+    "c6d": {
+     "left with": 22,
+     "came back with": 22
+    }
+   },
+   "stuck": null,
+   "trouble": [
+    "Traceback (most recent call last):\n  File \"par/linux.py\", line 322, in opened\n    out, err = proc.communicate(timeout=1)\n  File \"/usr/lib/python3.10/subprocess.py\", line 1154, in communicate\n    stdout, stderr = self._communicate(input, endtime, timeout)\n  File \"/usr/lib/python3.10/subprocess.py\", line 2022, in _communicate\n    self._check_timeout(endtime, orig_timeout, stdout, stderr)\n  File \"/usr/lib/python3.10/subprocess.py\", line 1198, in _check_timeout\n    raise TimeoutExpired(\nsubprocess.TimeoutExpired: Command '['rbx', 'so', 'quality/0.7.9/play/coins-d749/work/game.rbxl']' timed out after 1 seconds\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"quality/play.py\", line 56, in one_play\n    g.open()\n  File \"quality/core.py\", line 111, in open\n    self.s.open()\n  File \"par/linux.py\", line 343, in open\n    super().open()\n  File \"studio.py\", line 161, in open\n    self.rbx(\"so\", self.place, timeout=240)\n  File \"par/linux.py\", line 301, in rbx\n    done = self.opened([studio.RBX, *map(str, args)], env)\n  File \"par/linux.py\", line 329, in opened\n    raise RuntimeError(\"the graphics driver gave this Studio up\" if lost else f\"not open after {self.patience} s\")\nRuntimeError: not open after 75 s\n"
+   ],
+   "stood still": [
+    {
+     "server": [
+      [
+       1798554244.38,
+       0.58
+      ],
+      [
+       1798554252.83,
+       0.38
+      ],
+      [
+       1798554280.05,
+       0.84
+      ],
+      [
+       1798554290.84,
+       0.54
+      ]
+     ],
+     "1": [
+      [
+       1798554244.39,
+       0.58
+      ],
+      [
+       1798554280.06,
+       0.83
+      ],
+      [
+       1798554290.71,
+       0.58
+      ]
+     ]
+    },
+    {
+     "server": [
+      [
+       1798554244.38,
+       0.58
+      ],
+      [
+       1798554252.83,
+       0.38
+      ],
+      [
+       1798554280.05,
+       0.84
+      ],
+      [
+       1798554290.84,
+       0.54
+      ]
+     ]
+    },
+    {},
+    {},
+    {}
+   ],
+   "seconds": 707,
+   "load": 2.03
+  }
+ ]
+}

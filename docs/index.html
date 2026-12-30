@@ -326,6 +326,22 @@
             </tbody>
           </table>
         </div>
+        <p style="margin-top:28px"><strong>Repeat run with Renium 0.7.9 (December 29 and 30, 2026, Linux):</strong> times are omitted and stay on 0.7.8 above because the Linux machine was heavily loaded with other work and only one game per prompt was timed. All 72 games passed (17 only on a second check alone), while Renium 0.7.9 cost $5.12 (+11% vs 0.7.8) with 82,431 tool tokens (+16%); robloxstudio-mcp 3.7.0 rose about as much without a new version (+13% cost, +20% tokens), so how much of Renium’s rise is 0.7.9 is not known. Blind quality scores across 96 games (including the 24 games of 0.7.8) were 95.7% for Renium 0.7.9, 94.7% for 0.7.8, 94.8% for Studio MCP, and 94.5% for robloxstudio-mcp. That small lead rests on one scoring-script correction for a Renium obby built with two-slab checkpoints; without it there is no clear difference (<a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md#repeat-run-with-renium-079-linux" style="text-decoration:underline;text-underline-offset:3px">per-prompt results and full disclosure</a>).</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Renium 0.7.9 repeat results">
+          <table aria-label="Renium 0.7.9 repeat run summary">
+            <thead>
+              <tr><th>0.7.9 repeat (sum of means; 0.7.8 in brackets)</th><th>Renium 0.7.9</th><th>Studio MCP</th><th>robloxstudio-mcp</th></tr>
+            </thead>
+            <tbody>
+              <tr><th>Games passing every check</th><td>24 / 24</td><td>24 / 24</td><td>24 / 24</td></tr>
+              <tr><th>of them only on second check</th><td>8</td><td>3</td><td>6</td></tr>
+              <tr><th>Tool tokens (o200k_base)</th><td>82,431 (71,314)</td><td>180,240 (180,039)</td><td>115,092 (95,945)</td></tr>
+              <tr><th>Tool calls</th><td>53 (38)</td><td>341 (342)</td><td>365 (308)</td></tr>
+              <tr><th>Cost at API list prices</th><td>$5.12 ($4.60)</td><td>$8.97 ($8.96)</td><td>$6.92 ($6.12)</td></tr>
+              <tr><th>Quality score (blind, Opus 5.6 judges)</th><td>95.7% (0.7.8: 94.7%)</td><td>94.8%</td><td>94.5%</td></tr>
+            </tbody>
+          </table>
+        </div>
       </details>
     </section>
 

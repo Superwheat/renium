@@ -1,0 +1,28 @@
+{
+ "answers": {
+  "recognise": {
+   "why": "Picture 3 shows a sword with a pointed blade, brown crossguard, grip and pommel, and picture 2 shows a blocky humanoid with a face and a 'Dummy' label. Both read at first sight, and picture 1 shows the dummy standing right in front of the spawn.",
+   "score": 4
+  },
+  "finish": {
+   "why": "The sword in picture 3 has a tapered tip, guard and pommel in matching colors and good proportions, and the dummy in picture 2 has chosen skin, red shirt and brown trouser colors. The one plain spot is the hotbar slot in picture 1, which shows only the text 'Sword' with no icon, and the dummy is a simple blocky figure.",
+   "score": 3
+  },
+  "response": {
+   "why": "In picture 4 the sword visibly swings down through the dummy from about 0.24 s to 0.45 s and returns upright, and a green health bar with a missing part appears above the dummy as the swing begins. The dummy itself shows no reaction and the bar is small, but both the swing and the hit are visibly answered.",
+   "score": 3
+  },
+  "faults": {
+   "why": "In pictures 2 and 3 the dummy stands properly on the ground and the sword sits upright in the hand with the grip in the fist. In picture 4 the blade passes through the dummy only as a hit would, and nothing floats, flickers or is cut off.",
+   "score": 4
+  },
+  "extras": {
+   "found": [],
+   "score": 1
+  }
+ },
+ "model": [
+  "claude-opus-5-6"
+ ],
+ "cost": 0.016373400000000003
+}
