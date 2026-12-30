@@ -877,7 +877,12 @@ fn a_device_stays_with_its_studio_until_the_place_is_opened_again() {
     let taken = |runtime: &str| {
         let sockets = bridge.channels[0].sockets.lock_recover().clone();
         let connection = (sockets.values()).find(|other| other.bridge_info.runtime_id == runtime);
-        BridgeServer::take_over_device(&bridge.kept_devices, &bridge.channels, connection.unwrap())
+        BridgeServer::take_over_device(
+            &bridge.kept_devices,
+            &bridge.channels,
+            connection.unwrap(),
+            &bridge.device_reconciled_runtimes,
+        )
     };
     let taken_over = |runtime: &str| taken(runtime).map(|(device, _)| device);
     let first = handshake(&bridge, 0, &edit_info("first", 7)).unwrap();
@@ -885,21 +890,22 @@ fn a_device_stays_with_its_studio_until_the_place_is_opened_again() {
     let _clone = handshake(&bridge, 0, &edit_info("clone", 7)).unwrap();
     let _other = handshake(&bridge, 0, &edit_info("other", 8)).unwrap();
     assert_eq!(taken_over("first"), Some(device.clone()));
+    assert_eq!(taken_over("first"), None);
     assert_eq!(taken_over("clone"), None);
     drop(first);
     assert_eq!(taken_over("other"), None);
     // macOS tells the other end of a closed connection a moment later.
     let closed_by = Instant::now() + Duration::from_secs(5);
-    let after = loop {
-        match taken_over("clone") {
+    let (after, due) = loop {
+        match taken("clone") {
             None if Instant::now() < closed_by => thread::sleep(Duration::from_millis(5)),
-            after => break after,
+            after => break after.unwrap(),
         }
     };
-    assert_eq!(after, Some(device.clone()));
-    let (_, due) = taken("clone").unwrap();
+    assert_eq!(after, device);
     for (chosen, still_due) in [("other", true), ("clone", false)] {
         bridge.choose_device(chosen);
+        assert_eq!(taken_over("clone"), None, "it connects once more");
         assert_eq!(*due.lock_recover(), still_due, "{chosen}");
         assert!(
             !bridge

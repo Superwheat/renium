@@ -2587,10 +2587,8 @@ impl BridgeServer {
                                                 &kept_devices,
                                                 &channels,
                                                 &connection,
+                                                &device_reconciled_runtimes,
                                             )
-                                            && device_reconciled_runtimes
-                                                .lock_recover()
-                                                .insert(runtime_id.clone())
                                         {
                                             Self::apply_desired_device_state(
                                                 runtime_id,
@@ -2759,12 +2757,13 @@ impl BridgeServer {
         }
     }
 
-    /// The device kept for the place of a new Edit connection, unless the Studio
-    /// that has it is still open.
+    /// The device kept for the place of a new Edit connection, once for each
+    /// runtime, unless the Studio that has it is still open.
     fn take_over_device(
         devices: &KeptDevices,
         channels: &[Arc<BridgeChannel>],
         connection: &BridgeConnection,
+        reconciled: &Mutex<HashSet<String>>,
     ) -> Option<(Value, Arc<Mutex<bool>>)> {
         if devices.lock_recover().is_empty() {
             return None;
@@ -2785,6 +2784,11 @@ impl BridgeServer {
             return None;
         }
         kept.edit.clone_from(&info.runtime_id);
+        let mut reconciled = reconciled.lock_recover();
+        if !reconciled.insert(info.runtime_id.clone()) {
+            return None;
+        }
+        // A choice that comes now waits for `reconciled` and takes this back.
         *kept.due.lock_recover() = true;
         Some((kept.device.clone(), Arc::clone(&kept.due)))
     }
