@@ -87,9 +87,7 @@ pub(crate) fn footprint(pid: u32) -> Option<u64> {
 #[test]
 fn a_program_holds_what_it_has_written_to() {
     let test = "system::held::a_program_holds_what_it_has_written_to";
-    if crate::tests::support::hides_private_memory()
-        || !crate::tests::support::runs_in_its_own_process(test)
-    {
+    if crate::tests::support::is_wine() || !crate::tests::support::runs_in_its_own_process(test) {
         return;
     }
     let own = |promised| {

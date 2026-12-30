@@ -513,7 +513,8 @@ pub(super) mod tests {
     }
 
     /// Whether Windows names a desktop, whose Explorer then has to start programs.
+    /// That of Wine fails when it is asked to.
     pub(in super::super) fn has_explorer() -> bool {
-        super::with_com(|| super::desktop().map(drop)).is_ok()
+        !crate::tests::support::is_wine() && super::with_com(|| super::desktop().map(drop)).is_ok()
     }
 }
