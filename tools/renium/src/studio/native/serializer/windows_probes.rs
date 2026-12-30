@@ -73,6 +73,24 @@ fn judge(
     })
 }
 
+fn window_probe(memory: &ProcessMemory, title: &str) -> Result<Value> {
+    if memory.file.is_some() {
+        return Err(Unjudged::RunningOnly("its windows").into());
+    }
+    if host::serves() {
+        return Err(
+            Unjudged::Unsupported("On Linux Renium does this without the Windows program").into(),
+        );
+    }
+    let (window, _) = memory.window(title)?;
+    Ok(match window {
+        NO_WINDOW => json!({"contract": "requests to headless Studio"}),
+        _ => {
+            json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"})
+        }
+    })
+}
+
 fn check_locators(
     memory: &ProcessMemory,
     title: &str,
@@ -105,6 +123,7 @@ fn check_locators(
         | NativeOperation::BackgroundLaunch
         | NativeOperation::TestPanels
         | NativeOperation::SettingsWait
+        | NativeOperation::TestCopy
         | NativeOperation::ShaderCache
             if crate::studio::headless::of(memory.pid).is_some() =>
         {
@@ -114,37 +133,17 @@ fn check_locators(
             .into());
         }
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
-        NativeOperation::TestPanels => {
-            return panels::probe(memory, studio, panels::layout(&studio.path)?);
-        }
-        NativeOperation::MeshWait => {
-            return panels::probe(memory, studio, panels::mesh_wait(&studio.path)?);
-        }
-        NativeOperation::SettingsWait => {
-            return panels::probe(memory, studio, panels::settings_wait(&studio.path)?);
-        }
+        NativeOperation::TestPanels
+        | NativeOperation::MeshWait
+        | NativeOperation::SettingsWait
+        | NativeOperation::TestCopy => return panels::probe(memory, studio, operation),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
         NativeOperation::SignIn => return layout::probe_sign_in(memory, loaded, studio),
         NativeOperation::ShaderCache => return layout::probe_shader_cache(memory, loaded),
         NativeOperation::MemoryAreas => return memory_areas::probe(memory, loaded),
         NativeOperation::Input | NativeOperation::ViewportCapture => {
-            if from_file {
-                return Err(Unjudged::RunningOnly("its windows").into());
-            }
-            if host::serves() {
-                return Err(Unjudged::Unsupported(
-                    "On Linux Renium does this without the Windows program",
-                )
-                .into());
-            }
-            let (window, _) = memory.window(title)?;
-            return Ok(match window {
-                NO_WINDOW => json!({"contract": "requests to headless Studio"}),
-                _ => {
-                    json!({"window": window, "contract": "PID-scoped Windows window APIs; no engine offsets"})
-                }
-            });
+            return window_probe(memory, title);
         }
         _ => {}
     }

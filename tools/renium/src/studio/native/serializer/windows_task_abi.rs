@@ -23,6 +23,7 @@ pub(super) fn from_report(
             | NativeOperation::TestPanels
             | NativeOperation::MeshWait
             | NativeOperation::SettingsWait
+            | NativeOperation::TestCopy
     ) {
         return Ok(None);
     }

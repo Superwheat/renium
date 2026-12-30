@@ -53,6 +53,7 @@ pub(crate) enum NativeOperation {
     TestPanels,
     MeshWait,
     SettingsWait,
+    TestCopy,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -79,8 +80,15 @@ pub(super) const SETTINGS_STEP: &str = "WaitForUserSettingsReady";
 #[cfg(any(not(target_os = "linux"), test))]
 pub(super) const TASK_WAITS: &str = "Tasks: Future invalidated multiple times";
 
+/// A text of the function that gives an ordinary Play its copy of the place,
+/// and those that begin the parts of a place file, in both of its builds.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const LOADS_COPY: &str = "DataModelLoader::loadPlaySoloServer";
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const CHUNKS: [&str; 4] = ["INST", "PROP", "PRNT", "END"];
+
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 34] = [
+    pub(crate) const ALL: [Self; 35] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -115,6 +123,7 @@ impl NativeOperation {
         Self::TestPanels,
         Self::MeshWait,
         Self::SettingsWait,
+        Self::TestCopy,
     ];
 
     fn fallback(self) -> &'static str {
@@ -175,6 +184,9 @@ impl NativeOperation {
             }
             Self::SettingsWait => {
                 "a test that begins before Studio knows the settings of the account can stay without its player"
+            }
+            Self::TestCopy => {
+                "a test with `--with` or `--random` has a server of its own, in two more windows"
             }
         }
     }

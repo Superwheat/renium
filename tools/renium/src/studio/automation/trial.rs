@@ -1,8 +1,8 @@
 //! Scripts one test runs in place of the project's, or beside them: `--with`,
 //! and `--random`, which has the game draw the same random numbers each time.
-//! Such a test has a server of its own, also with one player: that opens a copy
-//! that Studio wrote of the place, and the scripts are put into this copy, so
-//! the files, the Edit window and whoever works in them never see them.
+//! Every test opens a copy that Studio wrote of the place, and the scripts are
+//! put into this copy, so the files, the Edit window and whoever works in them
+//! never see them.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use crate::editor::paths::infer_source_script;
 use crate::project::config::{self, LoadedProject};
 use crate::project::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
 use crate::studio::headless;
-use crate::studio::native::serializer;
+use crate::studio::native::serializer::{self, probes};
 use crate::studio::native::test_copy::{self, Swap};
 use crate::system::files::atomic_write_file;
 
@@ -285,6 +285,14 @@ struct Change {
 }
 
 impl Trial {
+    /// Whether an ordinary Play of the Studio `pid` can run other scripts. If
+    /// not, the test needs a server of its own.
+    pub(super) fn fits_play(pid: u32) -> bool {
+        let known = || probes::run(pid, "", probes::NativeOperation::TestCopy).is_ok();
+        headless::of(pid).is_none()
+            && (known() || (serializer::find_panels(pid).is_ok() && known()))
+    }
+
     /// Has the next test that the Studio `pid` starts run these scripts.
     pub(super) fn begin(&self, pid: u32) -> Result<()> {
         let Some(engine) = headless::of(pid) else {
