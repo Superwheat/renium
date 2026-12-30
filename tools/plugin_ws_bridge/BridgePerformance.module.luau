@@ -18,6 +18,8 @@ local PAGE_BYTES = 3 * 1024 * 1024
 local MAX_HEAP_BYTES = 128 * 1024 * 1024
 local HEAP_WAIT_SECONDS = 30
 local SCRIPT_WAIT_SECONDS = 2
+-- How many frames the start and the end of a recording can still hold up.
+local SETTLES = 5
 local TOP_CATEGORIES = 8
 local MAX_SCRIPTS = 40
 local TOP_FUNCTIONS = 3
@@ -334,6 +336,31 @@ function BridgePerformance.create(context)
 		current.scripts = slowestScripts(if #reports > 1 then times(reports[1]) else {}, times(reports[#reports]), math.max(#current.intervals, 1))
 	end
 
+	-- Until what it returns is called, notes from when to when the recorder itself
+	-- may hold frames up, and the longest of them. The frames right after still
+	-- wait for what it did.
+	local function watchRecorder()
+		local held, began = { from = context.serverTime(), longestMs = 0 }, clock()
+		local last, left = began, math.huge
+		local connection
+		local function note()
+			held.seconds, held.longestMs = clock() - began, math.max(held.longestMs, rounded((clock() - last) * 1000))
+		end
+		connection = runService.Heartbeat:Connect(function()
+			note()
+			last = clock()
+			left -= 1
+			if left == 0 then
+				connection:Disconnect()
+			end
+		end)
+		return function()
+			note()
+			left = SETTLES
+			return held
+		end
+	end
+
 	local function finish(current)
 		if not current.active then
 			while not current.done do
@@ -345,6 +372,7 @@ function BridgePerformance.create(context)
 		current.seconds = rounded(clock() - current.started)
 		current.connection:Disconnect()
 		current.held = current.drawing and current.drawing()
+		local ended = watchRecorder()
 		if current.timer then
 			context.cancel(current.timer)
 			current.timer = nil
@@ -362,6 +390,10 @@ function BridgePerformance.create(context)
 			current.scriptsMissing = if ok then nil else `Studio's script profiler failed: {problem}`
 			stopScripts(current)
 		end
+		for _ = 1, math.min(SETTLES, #current.intervals // 2) do
+			table.remove(current.intervals, 1)
+		end
+		current.recorder.ended = ended()
 		current.done = true
 	end
 
@@ -374,10 +406,12 @@ function BridgePerformance.create(context)
 		end
 		clearPages()
 		local current = { id = context.newId(), active = true, intervals = {}, metadata = metadata() }
+		local began = watchRecorder()
 		if not params.scriptsOnly then
 			local ok, problem = pcall(context.trace.start)
 			current.tracing, current.traceMissing = ok, if ok then nil else problem
 		end
+		current.recorder = { began = began() }
 		current.startedAt = context.unixMs()
 		if not context.edit then
 			local ok, problem = pcall(startScripts, current)
@@ -416,6 +450,7 @@ function BridgePerformance.create(context)
 		local result = {}
 		if current.bytes then
 			pages = { id = current.id, bytes = current.bytes, read = context.trace.read }
+			current.recorder.read = context.serverTime()
 			result = api.page({ captureId = current.id, page = 1 })
 		end
 		result.ok, result.runtimeId, result.captureId, result.metadata = true, context.runtimeId, current.id, current.metadata
@@ -434,6 +469,7 @@ function BridgePerformance.create(context)
 			} else nil,
 			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(), totalMb = rounded(stats:GetTotalMemoryUsageMb()),
 			pingMs = if context.edit then nil else context.pings(),
+			recorder = if context.edit then nil else current.recorder,
 			firstFrame = current.firstFrame, startedAt = current.startedAt, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
 		}
 		return result

@@ -10,6 +10,7 @@ use super::luau_without_strings_and_comments;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::studio::fps::{self, Lift};
 use crate::studio::headless;
+use crate::system::cores;
 
 /// Whether a chunk times frames: it names a frame signal, and it reads a
 /// clock, counts, or uses the time the signal gives.
@@ -47,13 +48,29 @@ pub(super) fn goes_on(code: &str) -> bool {
             .any(|end| code.contains(end))
 }
 
+/// What a Studio has while it is measured: every frame it can draw, and one
+/// group of processors.
+pub(super) struct Measured {
+    _lift: Option<Lift>,
+    pub(super) held: Option<cores::Held>,
+}
+
+impl Measured {
+    pub(super) fn begin(pid: u32) -> Self {
+        Self {
+            _lift: fps::lift(pid).ok(),
+            held: cores::hold(pid),
+        }
+    }
+}
+
 pub(super) fn lift(
     bridge: &BridgeServer,
     target: BridgeTarget,
     player: Option<&str>,
-) -> Option<Lift> {
+) -> Option<Measured> {
     let pid = bridge.studio_pid_for_selector(target, player).ok()?;
-    fps::lift(pid).ok()
+    Some(Measured::begin(pid))
 }
 
 /// Puts into words what the plugin counted as `held`: how many frames a

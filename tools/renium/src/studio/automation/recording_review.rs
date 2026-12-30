@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::compact_json;
 use super::recording_jumps::{Jump, worst};
-use super::recording_notes::Notes;
+use super::recording_notes::{Notes, level_said};
 use crate::app::output::print_tables;
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
@@ -769,6 +769,7 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
     if paths.len() > 1 {
         result["more"] = json!(paths[1..]);
     }
+    say_conditions(&mut result, &videos, &notes);
     let video = &videos[0];
     let from = match tell {
         Tell::Lines(from) => from,
@@ -803,6 +804,29 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
         result.extend(more);
     }
     Ok(result)
+}
+
+/// Adds when in the game's time each film runs and the graphics level it was
+/// drawn at: a list where there are several.
+fn say_conditions(result: &mut Value, videos: &[Video], notes: &[Option<Notes>]) {
+    let films = videos.iter().zip(notes);
+    let clocks = films.map(|(video, notes)| {
+        let time = notes.as_ref()?.game_time(video.duration_ms)?;
+        Some(json!(time))
+    });
+    let levels = notes
+        .iter()
+        .map(|notes| Some(level_said(notes.as_ref()?.level?)));
+    for (key, of) in [
+        ("gameTime", clocks.collect::<Vec<_>>()),
+        ("level", levels.collect()),
+    ] {
+        match &of[..] {
+            [one] if one.is_some() => result[key] = json!(one),
+            [_, _, ..] if of.iter().any(Option::is_some) => result[key] = json!(of),
+            _ => {}
+        }
+    }
 }
 
 /// A line on each jump of a film, with its seconds counted from `from_ms`.
@@ -853,15 +877,26 @@ pub(super) fn attach_review(recording: &mut Value, selection: Option<&ReviewSele
         return;
     };
     let Some(selection) = selection else {
-        let film = Video::open(&path).ok().zip(Notes::of(&path));
-        if let Some(lines) = film.and_then(|(video, notes)| lines(&video, &notes.jumps, 0)) {
-            recording["jumps"] = json!(lines);
+        let Some((video, notes)) = Video::open(&path).ok().zip(Notes::of(&path)) else {
+            return;
+        };
+        for (key, told) in [
+            (
+                "gameTime",
+                notes.game_time(video.duration_ms).map(Value::from),
+            ),
+            ("level", notes.level.map(level_said)),
+            ("jumps", lines(&video, &notes.jumps, 0).map(Value::from)),
+        ] {
+            if let Some(told) = told {
+                recording[key] = told;
+            }
         }
         return;
     };
     match review(&[&path], selection, Tell::Pictures) {
         Ok(mut review) => {
-            for key in ["jumps", "jumpsPicture"] {
+            for key in ["gameTime", "level", "jumps", "jumpsPicture"] {
                 if !review[key].is_null() {
                     recording[key] = review[key].take();
                 }

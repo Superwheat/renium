@@ -32,7 +32,7 @@ use crate::studio::bridge::{
     OLDER_PLUGIN, RuntimeGateGuard, TestClock, for_request, is_response_timeout,
     request_edit_runtime,
 };
-use crate::studio::fps::{self, Lift};
+use crate::studio::fps;
 use crate::studio::input as input_inject;
 use crate::system::captures;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
@@ -656,8 +656,7 @@ fn call_execute_luau(
 }
 
 /// Runs a chunk. `written` is its code when it is the caller's own and may
-/// time frames: the hold on an unfocused window is then lifted until the
-/// returned `Lift` goes.
+/// time frames: Studio is then measured until what is returned goes.
 fn send_luau(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -665,7 +664,7 @@ fn send_luau(
     mut request: Value,
     written: Option<&str>,
     limit: f64,
-) -> Result<(Value, Option<Lift>)> {
+) -> Result<(Value, Option<frames::Measured>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
     request["by"] = json!(crate::daemon::request_caller().unwrap_or_default().agent);
     let mut lift = None;
@@ -695,6 +694,9 @@ fn send_luau(
     frames::say_held(&mut result, player);
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);
+    }
+    if let Some(held) = lift.as_ref().and_then(|lift| lift.held.as_ref()) {
+        result["processors"] = json!(held.said());
     }
     Ok((result, lift))
 }
@@ -7878,8 +7880,11 @@ pub(super) struct View {
     target: BridgeTarget,
     player: Option<String>,
     said: Value,
-    /// How many seconds the game's clock is ahead of this computer's.
-    ahead: f64,
+    /// How many seconds the game's clock is ahead of this computer's, where a
+    /// game runs.
+    ahead: Option<f64>,
+    /// The graphics level it is drawn at, 0 where Studio chooses.
+    level: Option<u8>,
     /// No device was simulated before it was drawn in a size of its own.
     undressed: bool,
 }
@@ -8012,8 +8017,9 @@ impl View {
             );
         }
         let device = said["device"].take();
-        let ahead = said["ahead"].as_f64().unwrap_or_default();
-        for key in ["ok", "token", "held", "at", "clear", "ahead"] {
+        let ahead = said["ahead"].as_f64();
+        let level = said["level"].as_u64().map(|level| level as u8);
+        for key in ["ok", "token", "held", "at", "clear", "ahead", "level"] {
             said[key].take();
         }
         if let Some(from) = said["from"].as_array_mut() {
@@ -8029,6 +8035,7 @@ impl View {
             player: player.map(str::to_string),
             said: compact_json(said),
             ahead,
+            level,
             undressed: device["action"] == "stop",
         };
         if device.is_object()

@@ -342,6 +342,7 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
     }
     let notes = Notes {
         server_time: 1000.5,
+        level: Some(8),
         jumps: jumps.end(),
     };
     assert_eq!(notes.jumps.len(), 1);
@@ -356,6 +357,30 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
         "{line}"
     );
     assert!(Path::new(told["jumpsPicture"].as_str().unwrap()).exists());
+    let length = told["durationMs"].as_f64().unwrap() / 1000.0;
+    let [from, to] = [0, 1].map(|end| told["gameTime"][end].as_f64().unwrap());
+    assert!(
+        from == 1000.5 && (to - from - length).abs() < 0.002,
+        "{told}"
+    );
+    assert_eq!(told["level"], 8);
+    for selection in [None, Some(&ReviewSelection::default())] {
+        let mut ended = json!({ "path": video });
+        super::attach_review(&mut ended, selection);
+        assert_eq!(ended["gameTime"], told["gameTime"]);
+        assert_eq!(ended["level"], 8);
+        assert!(ended["review"].get("level").is_none(), "{ended}");
+    }
+    let edit = Notes {
+        level: Some(0),
+        ..Default::default()
+    };
+    let elsewhere = Fixture::new();
+    let other = elsewhere.video(29);
+    edit.add_to(&other).unwrap();
+    let both = selected(&[&video, &other], &ReviewSelection::default());
+    assert_eq!(both["level"], json!([8, "automatic"]));
+    assert_eq!(both["gameTime"][1], Value::Null);
     let at = |at| ReviewSelection {
         at_game: vec![at],
         ..Default::default()

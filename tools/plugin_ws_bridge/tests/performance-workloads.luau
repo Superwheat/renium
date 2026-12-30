@@ -121,6 +121,7 @@ for side, answers in { server = true, client = false } do
 			IsRunning = function() return true end,
 		},
 		viewport = function() return "1153x520, quality 21" end,
+		serverTime = function() return 500 + now end,
 		pings = function() return { Ann = 120 } end,
 		scriptProfiler = function() return profiler end,
 		trace = MicroProfiler.create(function() return studio end, function() return now end, function() now += 0.01 end),
@@ -159,10 +160,16 @@ for side, answers in { server = true, client = false } do
 	else
 		assert(measured.held == nil and measured.viewport == nil)
 	end
-	assert(not listening(), "the count ends with the capture")
-	assert(measured.heartbeat.fps == 62 and measured.heartbeat.p50Ms == 10 and measured.heartbeat.maxMs == 200)
+	for _ = 1, 5 do
+		now += 0.07
+		fire("Heartbeat", 0.07)
+	end
+	assert(not listening(), "the count ends with the frames after the capture")
+	assert(math.round(measured.heartbeat.fps) == 58 and measured.heartbeat.p50Ms == 10 and measured.heartbeat.maxMs == 200)
 	assert(measured.luauMb == 17 and measured.totalMb == 3000 and measured.pingMs.Ann == 120 and measured.traceMissing == nil and measured.firstFrame == 500, measured.traceMissing)
 	assert(measured.startedAt < 2000, "it says when the recording began")
+	local began, ended = measured.recorder.began, measured.recorder.ended
+	assert(began.from == 500 and began.longestMs == 30 and math.abs(ended.from - 500.52) < 0.001 and ended.longestMs >= 70 and measured.recorder.read >= ended.from, `and how long the recorder held frames up around it: {serde.encode("json", measured.recorder)}`)
 	assert(result.bytes == 4 * 1024 * 1024 and buffer.len(result.data) == 3 * 1024 * 1024 and result.nextPage == 2)
 	local last = api.page({ captureId = "one", page = 2 })
 	assert(buffer.len(last.data) == 1024 * 1024 and last.nextPage == nil and not pcall(api.page, { captureId = "one", page = 3 }))
@@ -180,6 +187,9 @@ for side, answers in { server = true, client = false } do
 	api.cleanup()
 	api.start({ seconds = 5 })
 	api.cleanup()
+	for _ = 1, 5 do
+		fire("Heartbeat", 0.01)
+	end
 	assert(not listening(), "a capture that is dropped stops counting")
 	assert(sent[#sent] == 60 and table.find(sent, 20) and table.find(sent, 10), "the slot is free again")
 	assert(api.heap({ target = "server" }).bytes == 2 and api.page({ captureId = "one", page = 1 }).ok)

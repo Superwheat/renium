@@ -16,7 +16,7 @@ rbx sc --from 0,60 --look-at -300,-300        # X,Z alone is a player's eyes on 
 rbx sc thumbnail.png --look-at Workspace.Scene --from 10,6,20 --fov 50 --no-ui --size 1920x1080
 ```
 
-- `--look-at` takes a part, model, folder, rig, effect or point, also a stored one such as `ReplicatedStorage.Models.Axe`, and shows the models of a stored folder side by side. A name that exists once needs no path. The player's camera stays as it is, so never move the camera yourself. A map so large that it is seen from far off is shown without the haze and fog of the place, and `view` says so.
+- `--look-at` takes a part, model, folder, rig, effect or point, also a stored one such as `ReplicatedStorage.Models.Axe`, and shows the models of a stored folder side by side. A name that exists once needs no path. The player's camera stays as it is, so never move the camera yourself. A map so large that it is seen from far off is shown without the haze and fog of the place and at the best graphics level, and `view` says so.
 - After you build or change a thing, look at it with `--around`. The picture has it from the front, the right, behind, the left, twice from above and twice from below, in even light. Of a folder it has six things, a row for each, and `--around 7` shows the next six; `view.note` names the rows. `looksWrong` judges all things of the folder at the first call: see [below](#what-lookswrong-tells).
 - `--no-ui` hides the interface, `--lit` lights a dark place for the picture, `--annotate PATH` draws a border around an element.
 - `--level 1` draws the picture as a weak device does, 21 at best, and puts Studio's level back. `sc --levels 1,8,21` shows them side by side.
@@ -74,10 +74,11 @@ rbx rf BEFORE.mp4 AFTER.mp4 --at-ms 0,200,400 --crop 0.25,0.25,0.5,0.5    # film
 
 - For one input `rbx inp -p 1 key E --frames-ms 0,100,200,400` does it all in one call.
 - `jumps` names each place where a picture does not fit the ones around it: something shows, vanishes or moves for a frame, or changes at once and stays. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. A cut you meant is named too. So you need no script and no reading of all pages to find a flash or a pop. What fades within some frames is not a jump. On a slow computer Roblox changes the detail of textures and shadows by itself, which is named as a change that stays: `--level 3` keeps that out.
-- `re` takes the same `--page`, `--frame`, `--frames`, `--at-ms` and `--crop` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
+- `re` takes the same `--page`, `--frame`, `--frames`, `--at-ms` and `--crop` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 3600; more is refused at once). Of a film over 5 minutes `motion` judges the first 5 (`judged`). `re --no-review` saves the video alone.
 - `--crop` takes pixels of the film, pixels of a smaller copy (`240,135,480,270@960`) or shares of it, and shows that part larger. `jumps` gives the area to use.
 - Up to four films stand side by side, each row one moment of all of them. Without `--at-ms` it takes four moments that all of them have.
-- `--at-game 1766860000.25` takes moments by `workspace:GetServerTimeNow()`: print that in the game where something happens, and find it in the film.
+- `--at-game 1766860000.25` takes moments by `workspace:GetServerTimeNow()`: print that in the game where something happens, and find it in the film. `gameTime` in the answer of `re` and `rf` is from when to when the film runs by that clock.
+- `level` in the answers of `rs`, `re` and `rf` is the graphics level the film was drawn at when it began, or `automatic` where Studio chose it and changes it with the load. Compare the looks of two films only at the same one.
 - A film of a client also says in `looksWrong` when the player walked on the spot, and against what.
 - Recordings run at 60 FPS and quality 80 (`--fps 1..60`, `--quality 0..100`). With `throttled: true` do what `note` says and record again; do not hand over a choppy clip or lower `--fps` to hide it. `picturesPerSecond` is there when pictures repeat in the clip, and says how many a second were new.
 - Pictures and recordings show the game's view, never the rest of Studio's window. `viewHidden` says for how long another tab covered it: the clip stands still meanwhile.
@@ -102,7 +103,7 @@ rbx inp -p 1 hold W 4000
 rbx re
 ```
 
-- `--size` has the game drawn at that size and at the best graphics level, or that of `--level`, while it is recorded, whatever size Studio's window has, and then puts both back. It works for `--studio` and with a device too. An interface with sizes in pixels gets as small as on such a screen: record at 1080p when that shows.
+- `--size` has the game drawn at that size while it is recorded, whatever size Studio's window has, and then puts it back. The graphics level is that of `--level`, or the one you set with `rbx gfx`, or else the best. It works for `--studio` and with a device too. An interface with sizes in pixels gets as small as on such a screen: record at 1080p when that shows.
 - The clip has 60 different pictures a second at even times. Play the scene at full speed and use the clip as it is. A game slowed down and sped up again, or frames blended for smoothness or motion blur, get a second outline around everything that moves.
 - For a cut, copy the video where you can (`ffmpeg -c copy`), and encode it once at most, at the same size and 60 FPS.
 - `throttled` means that this computer does not draw the scene that fast at that size. Take the next smaller one.
