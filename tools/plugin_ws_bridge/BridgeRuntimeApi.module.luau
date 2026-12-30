@@ -3480,16 +3480,20 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		onSelected = function(heard)
 			return game:GetService("GuiService"):GetPropertyChangedSignal("SelectedObject"):Connect(heard)
 		end,
-		-- What a gamepad in use points at, nil where it has no pointer.
-		padPointsAt = function(): string?
-			if not game:GetService("GamepadService").GamepadCursorEnabled then
-				return nil
-			end
-			local under = underPointer(game:GetService("UserInputService"):GetMouseLocation())
-			return if under.gui then pathOf(under.gui) else "no button"
+		-- A gamepad's virtual cursor, and where it is.
+		cursor = function(): string
+			return if game:GetService("GamepadService").GamepadCursorEnabled then "on" else "off"
+		end,
+		onCursor = function(heard)
+			return game:GetService("GamepadService"):GetPropertyChangedSignal("GamepadCursorEnabled"):Connect(heard)
+		end,
+		cursorPlace = function(): string
+			local at = game:GetService("UserInputService"):GetMouseLocation()
+			local under = underPointer(at)
+			return `at {math.round(at.X)},{math.round(at.Y)} over {if under.gui then pathOf(under.gui) else "no button"}`
 		end,
 		padInUse = function(): boolean
-			return string.find(game:GetService("UserInputService"):GetLastInputType().Name, "^Gamepad") ~= nil
+			return game:GetService("UserInputService").PreferredInput.Name == "Gamepad"
 		end,
 	}
 
