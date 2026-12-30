@@ -1557,7 +1557,11 @@ pub(super) fn learn_taken(
         let folders = script_folders(Path::new(&context.root), &stores).into_iter();
         let folders = folders.map(|(_, folder)| folder).collect::<Vec<_>>();
         let apart = ScopeSet::new(stores.iter().chain(&folders));
-        changed.retain(|path, _| !apart.contains(path));
+        // Of a script that the files took, the place file itself tells.
+        let is_taken = |path: &Path, digest: &Option<String>| {
+            digest.is_some() && is_source_path(path) && !conflicts.contains(path)
+        };
+        changed.retain(|path, digest| is_taken(path, digest) || !apart.contains(path));
         compared.retain(|path| !apart.contains(path));
     }
     state.learn(&files, changed, (compared, false), || *assumed)

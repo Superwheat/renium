@@ -4649,6 +4649,48 @@ fn a_removed_instance_is_asked_about_when_what_held_it_is_gone_too() -> Result<(
 }
 
 #[test]
+fn a_script_taken_beside_a_conflict_stays_deleted_when_its_save_opens() -> Result<()> {
+    for side in [ConflictSide::Editor, ConflictSide::Studio] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("held", "Held", "Folder", "root"),
+            ("two", "Two", "ModuleScript", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("pl")?;
+        let new = Node {
+            name: "New".into(),
+            class: "ModuleScript".into(),
+            parent: Some("root".into()),
+            source: Some("return 'new'\n".into()),
+            value: None,
+            attributes: BTreeMap::new(),
+        };
+        day.studio.borrow_mut().nodes.insert("new".into(), new);
+        day.save()?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let held = studio.nodes.get_mut("held").context("no folder")?;
+            held.attributes.insert("Of".into(), "studio".into());
+        }
+        day.edit_row(json!({
+            "op": "set", "service": "ReplicatedStorage", "path": "held", "attrs": {"Of": "files"},
+        }))?;
+        day.run_next("pl")?;
+        fs::remove_file(day.root.join("src/ReplicatedStorage/New.luau"))?;
+        day.reopen()?;
+        day.start_deciding(side)?;
+        let expected = ["ReplicatedStorage/Held", "ServerStorage/Two"];
+        let expected = expected
+            .map(String::from)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(day.stand()?, [expected.clone(), expected]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
@@ -7055,13 +7097,13 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 54] = [
-        95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
-        6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
-        1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
-        6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
-        1006014513, 1203000072, 8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217,
-        8313425, 1540000549,
+    const FAILED: [u64; 55] = [
+        1650000302, 95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249,
+        32023, 5000292, 6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899,
+        1000000704, 1001000270, 1001000539, 1002000305, 1002000701, 1003002896, 1006005260,
+        6000108, 6000324, 6000364, 6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196,
+        7900406, 7900548, 8100485, 1006014513, 1203000072, 8310189, 8310333, 8310887, 8311958,
+        7310117, 7600209, 8311217, 8313425, 1540000549,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
