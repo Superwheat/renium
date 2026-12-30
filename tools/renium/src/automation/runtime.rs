@@ -1538,8 +1538,11 @@ fn save_studio(
 /// An unattended update closes no Studio and ends no request: it is refused
 /// while a Studio is connected or the daemon serves anything but this.
 fn update_studios_result(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
-    if parameters.get("localAction").and_then(Value::as_str) != Some(crate::app::update::NO_STUDIO)
-    {
+    let action = parameters.get("localAction").and_then(Value::as_str);
+    if action == Some(crate::app::update::END_WHEN_SERVED) {
+        return Ok(end_when_served(bridge));
+    }
+    if action != Some(crate::app::update::NO_STUDIO) {
         return prepare_studios_for_update(parameters, bridge);
     }
     let connected = bridge.list_bridge_clients().len();
@@ -1556,6 +1559,22 @@ fn update_studios_result(parameters: &Value, bridge: &BridgeServer) -> Result<Va
         bail!("The daemon is running {operation}; the update waits until it has ended");
     }
     Ok(json!({ "reopenTargets": [], "localPlaces": 0, "leftOpen": 0 }))
+}
+
+fn end_when_served(bridge: &BridgeServer) -> Value {
+    use crate::daemon::{memory, renewal};
+
+    let own = operation_name(op::UPDATE_STUDIOS);
+    let works = |operation: &str| operation != own && !automation::does_nothing(operation);
+    let ends = !bridge.works() && memory::stop_serving(Duration::ZERO, works);
+    if ends {
+        renewal::end_soon();
+    }
+    let active = memory::active_requests().into_iter();
+    let active = active.filter(|(operation, _)| works(operation));
+    let active =
+        active.map(|(operation, ran)| json!({ "op": operation, "seconds": ran.as_secs() }));
+    json!({ "ends": ends, "active": active.collect::<Vec<_>>() })
 }
 
 fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
@@ -5663,6 +5682,9 @@ fn automation_execute_request(
     let request_guard = crate::daemon::memory::begin_request(served_name(request, state));
     if crate::daemon::memory::ends() && request.op != op::CAP {
         return Err(automation::Failure::handed_over());
+    }
+    if request.cx.is_some_and(|id| state.context(id).is_none()) {
+        return Err(automation::Failure::of_another_daemon());
     }
     crate::daemon::memory::request_phase(
         "executing",

@@ -16,22 +16,15 @@ use crate::daemon::transport::{
 };
 use crate::studio::automation::MAX_RUN_SECONDS;
 
+/// How often a request is asked again that a daemon left undone as it ended.
+pub(crate) const ASKS: usize = 3;
+
 fn transport_failure(id: u64, error: anyhow::Error) -> super::Response {
     super::Response::failure(
         id,
         Instant::now(),
         super::Failure::new("bridge_off", format!("{error:#}"), true, "bind"),
     )
-}
-
-pub(crate) fn send_request(request: &super::Request) -> Result<super::Response> {
-    if let Some(response) = try_send_request(request)? {
-        return Ok(response);
-    }
-    if request.op == op::BIND {
-        crate::daemon::ensure_shared_daemon("8781,8782", 1.0)?;
-    }
-    try_send_request(request)?.context("Renium daemon is not running")
 }
 
 pub(crate) fn try_send_request(request: &super::Request) -> Result<Option<super::Response>> {
@@ -53,8 +46,14 @@ fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super:
     let started = Instant::now();
     while response.handed_over() && started.elapsed() < TAKES_TO_END {
         std::thread::sleep(Duration::from_millis(20));
-        if let Some(next) = connect_daemon() {
-            response = send_on_stream_with_timeout(&next, request, limit)?;
+        let Some(next) = connect_daemon() else {
+            break;
+        };
+        match send_on_stream_with_timeout(&next, request, limit) {
+            Ok(next) => response = next,
+            // No other daemon knows its context, so nothing was done.
+            Err(_) if request.cx.is_some() => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(response)
@@ -249,8 +248,27 @@ pub(crate) fn daemon_endpoint_available(address: SocketAddr, timeout: Duration) 
 }
 
 pub(crate) fn daemon_activity(address: SocketAddr, timeout: Duration) -> Option<serde_json::Value> {
+    ask_at(address, &capability_request(), timeout)
+}
+
+/// Has the daemon at `address` end if it serves no work, or tells which. None
+/// from one that does not answer or is too old to know.
+pub(crate) fn end_when_served(address: SocketAddr) -> Option<serde_json::Value> {
+    let request = super::Request {
+        op: op::UPDATE_STUDIOS,
+        p: json!({ "localAction": crate::app::update::END_WHEN_SERVED }),
+        ..capability_request()
+    };
+    ask_at(address, &request, Duration::from_secs(5))
+}
+
+fn ask_at(
+    address: SocketAddr,
+    request: &super::Request,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
     let stream = connect_here(&address, DAEMON_CONTROL_CONNECT_TIMEOUT).ok()?;
-    let response = send_on_stream_with_timeout(&stream, &capability_request(), timeout).ok()?;
+    let response = send_on_stream_with_timeout(&stream, request, timeout).ok()?;
     (response.ok == 1).then(|| response.r.unwrap_or_default())
 }
 
@@ -261,24 +279,36 @@ fn running_daemon() -> Option<serde_json::Value> {
         .r
 }
 
+fn failed_with(error: &anyhow::Error, kinds: &[io::ErrorKind]) -> bool {
+    error.chain().any(|cause| {
+        let error = cause.downcast_ref::<io::Error>();
+        error.is_some_and(|error| kinds.contains(&error.kind()))
+    })
+}
+
+/// Whether the daemon ended before it answered.
+pub(crate) fn was_cut_off(error: &anyhow::Error) -> bool {
+    failed_with(
+        error,
+        &[
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+        ],
+    )
+}
+
 /// What a command is told when the daemon left its request unanswered: what
 /// it serves, or that it ended and cut the work off. Any other error stays.
 pub(crate) fn unanswered(operation: u16, waited: Duration, error: anyhow::Error) -> anyhow::Error {
-    let failed = |kinds: &[io::ErrorKind]| {
-        error.chain().any(|cause| {
-            let error = cause.downcast_ref::<io::Error>();
-            error.is_some_and(|error| kinds.contains(&error.kind()))
-        })
-    };
-    if failed(&[io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock]) {
+    if failed_with(
+        &error,
+        &[io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock],
+    ) {
         return daemon_busy_error(waited);
     }
-    if failed(&[
-        io::ErrorKind::UnexpectedEof,
-        io::ErrorKind::ConnectionReset,
-        io::ErrorKind::ConnectionAborted,
-        io::ErrorKind::BrokenPipe,
-    ]) {
+    if was_cut_off(&error) {
         // One that started since is another one, and the one that was asked ended.
         let runs = running_daemon()
             .and_then(|daemon| daemon["uptimeSeconds"].as_f64())
@@ -413,7 +443,14 @@ fn forward_proxy_request(
         };
         send_on_stream(&stream, &request)
     };
-    forward().unwrap_or_else(|error| transport_failure(request.id, error))
+    let mut answer = forward();
+    for _ in 0..ASKS {
+        if !answer.as_ref().is_ok_and(super::Response::handed_over) {
+            break;
+        }
+        answer = forward();
+    }
+    answer.unwrap_or_else(|error| transport_failure(request.id, error))
 }
 
 pub(crate) fn run_stdio_proxy(bridge_ports: String, bridge_wait_seconds: f64) -> Result<()> {

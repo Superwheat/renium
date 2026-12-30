@@ -21,6 +21,8 @@ use crate::app::timing::current_millis;
 
 /// The Studio action of an unattended update: close none, give up if one is connected.
 pub(crate) const NO_STUDIO: &str = "none";
+/// Has a daemon end as soon as it serves no work.
+pub(crate) const END_WHEN_SERVED: &str = "endWhenServed";
 const QUIET_BEFORE_INSTALL: Duration = Duration::from_secs(5 * 60);
 const RETRY_AFTER_MS: u128 = 6 * 60 * 60 * 1000;
 const WORKERS: [&str; 4] = [
