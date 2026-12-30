@@ -2317,7 +2317,7 @@ mod tests {
             cost: Arc::default(),
             output: output.to_path_buf(),
             fps: 60.0,
-            max_seconds: 5.0,
+            max_seconds: 60.0,
             quality: 80.0,
             audio: false,
             audio_pid: None,
@@ -2369,6 +2369,7 @@ mod tests {
             .record(|frames, done| {
                 while !done.load(Ordering::Relaxed) {
                     if sent.fetch_add(1, Ordering::Relaxed) == 4 {
+                        thread::sleep(Duration::from_millis(100));
                         run.stop.set(Instant::now()).unwrap();
                     }
                     let frame = picture(64, 32, |x, _| [x as u8, 0, 0, 255]);
