@@ -751,11 +751,11 @@ mod tests {
             });
         };
         assert!(yours("lamps"));
-        for (began, used, runs) in [(30, Some(30), 0), (90, Some(20), 0), (900, Some(800), 1)] {
+        for (began, used, runs) in [(30, Some(30), 0), (90, Some(20), 0), (130, Some(120), 1)] {
             turn(began, used, runs);
             assert!(!yours("world"), "{began} {used:?} {runs}");
         }
-        turn(900, Some(61), 0);
+        turn(130, Some(61), 0);
         let own = enters(root, "lamps", Starts::Nothing, false);
         assert_eq!(
             own.0,
@@ -764,7 +764,7 @@ mod tests {
             ]
         );
         assert!(own.1.is_ok() && !yours("world"));
-        turn(900, Some(61), 0);
+        turn(130, Some(61), 0);
         assert!(yours("world"));
         let late = failure(enters(root, "lamps", Starts::Nothing, false).1);
         assert_eq!(
@@ -782,7 +782,7 @@ mod tests {
         assert_eq!(asks(root, "lamps", None).unwrap()["before"], 1);
 
         // The turn of a command lasts as long as it runs.
-        turn(900, None, 0);
+        turn(130, None, 0);
         change(root, |line| {
             line.turn.as_mut().unwrap().of.process = Some(std::process::id())
         });
