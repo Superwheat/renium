@@ -14,8 +14,10 @@ const RUNNER: &str = "perf-scene";
 /// finds those of a list, and how often each is measured at least.
 const LOOK_SECONDS: f64 = 15.0;
 const FINDING: f64 = 0.3;
-/// Into so many parts a list is taken apart to find what takes most.
+/// Into so many parts a list is taken apart to find what takes most, and so many
+/// things are looked at one by one, which takes no more looks.
 const PARTS: usize = 8;
+const ONE_BY_ONE: usize = 32;
 const LOOK_TURNS: usize = 2;
 /// A recording ends by itself after 120 s, so another begins before a request
 /// that could last longer than this.
@@ -350,7 +352,11 @@ impl Survey {
             None => return Ok(()),
         };
         let split = |set: Vec<usize>| {
-            let parts = set.chunks(set.len().div_ceil(PARTS).max(1));
+            let size = match set.len() {
+                ..=ONE_BY_ONE => 1,
+                count => count.div_ceil(PARTS),
+            };
+            let parts = set.chunks(size);
             Vec::from_iter(parts.map(<[usize]>::to_vec))
         };
         // What holds all there is needs no look.
@@ -636,9 +642,12 @@ impl Scripts {
             return Ok(());
         }
         self.end(args)?;
-        for server in [false, true] {
-            let answer = ask(&args.bridge, &recorded(args, server, "start"))?;
-            self.undrawn |= !server && !answer["undrawn"].is_null();
+        let answer = ask(&args.bridge, &recorded(args, false, "start"))?;
+        self.undrawn = !answer["undrawn"].is_null();
+        // Frames that the processor draws take several times as long while the
+        // server is recorded, and no script is told there.
+        if !self.undrawn {
+            ask(&args.bridge, &recorded(args, true, "start"))?;
         }
         self.since = Some(Instant::now());
         Ok(())
@@ -648,10 +657,12 @@ impl Scripts {
         if self.since.take().is_none() {
             return Ok(());
         }
-        let [client, server] = [false, true].map(|server| {
-            let stop = recorded(args, server, "stop");
-            ask(&args.bridge, &stop)
-        });
+        let stop = |server| ask(&args.bridge, &recorded(args, server, "stop"));
+        let client = stop(false);
+        let server = match self.undrawn {
+            true => Ok(Value::Null),
+            false => stop(true),
+        };
         let (client, server) = (client?, server?);
         let number = |value: &Value| value.as_f64().unwrap_or(0.0);
         let frames = number(&client["heartbeat"]["fps"]) * number(&client["seconds"]);
