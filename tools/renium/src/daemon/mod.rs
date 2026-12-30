@@ -1466,6 +1466,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<u3
     crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
         executable,
         arguments,
+        None,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
 }

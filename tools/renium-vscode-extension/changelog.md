@@ -12,6 +12,7 @@
 ### Fixed
 
 - **Studio no longer closes when the agent chat that opened it ends (Windows).** Some agent apps end every program a chat has started when the chat finishes or restarts, and Studio vanished with it, without a crash report. Studio and Renium's background process now start as if you had opened them yourself.
+- On Windows a file that a command's output went to can be written again or deleted at once. The programs behind `rbx audio` and `rbx fps` could keep it open.
 - On Linux a command that waited for an update no longer ends with "Could not start the Renium daemon".
 - On Windows, after an update from 0.7.9 or older that opened Studio again, Renium's background process runs from the installed program, no longer from a copy in the temporary folder.
 - In a test with `--saves copy` a save no longer waits several seconds, or fails, while Studio's Edit window does not answer.

@@ -870,6 +870,7 @@ fn start(
     let pid = crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
         program,
         arguments,
+        None,
         &[],
     )
     .with_context(|| format!("Failed to start {}", program.display()))?;

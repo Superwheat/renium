@@ -274,7 +274,9 @@ fn serves_an_agent() -> bool {
 
 fn main_result() -> ExitCode {
     #[cfg(windows)]
-    let ended = studio::native::serializer::host::asked().unwrap_or_else(run_cli);
+    let ended = studio::native::serializer::host::asked()
+        .or_else(project::workflows::windows_launch::apart::asked)
+        .unwrap_or_else(run_cli);
     #[cfg(not(windows))]
     let ended = run_cli();
     match ended {

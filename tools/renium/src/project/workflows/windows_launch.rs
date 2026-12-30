@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -13,9 +13,6 @@ use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics,
-};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -23,19 +20,18 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetCurrentThreadId, InitializeProcThreadAttributeList, OpenEventW,
-    OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, GetCurrentThreadId, OpenEventW, OpenProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetPropW, GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindowVisible,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNA, SendMessageTimeoutW, SetPropW,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WM_NULL,
 };
+
+pub(crate) mod apart;
+
+use apart::{Start, Started};
 
 use crate::studio::native::serializer::host;
 use crate::system::LockRecover;
@@ -148,148 +144,23 @@ where
     block
 }
 
+/// Starts a hidden program in `folder`, or else where this one runs.
 pub(crate) fn spawn_detached_on_visible_desktop(
     executable: &Path,
     arguments: &[&OsStr],
+    folder: Option<&Path>,
     removed_env: &[&str],
 ) -> std::io::Result<u32> {
-    let environment = build_unicode_environment(std::env::vars_os(), removed_env);
-    let process = create_process(
+    Start::new(
         executable,
         arguments,
         SW_HIDE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-        Some(&environment),
-    )?;
-    unsafe {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
-    Ok(process.dwProcessId)
-}
-
-/// Starts what outlives the command that asks for it, such as Studio and the
-/// daemon, as Explorer starts what the user opens: as its child. An agent's
-/// program ends a chat with every program below it, or in a job that none may
-/// leave, and a Studio of that chat would end with it.
-fn create_process(
-    executable: &Path,
-    arguments: &[&OsStr],
-    show: i32,
-    flags: u32,
-    environment: Option<&[u16]>,
-) -> std::io::Result<PROCESS_INFORMATION> {
-    let mut command_line = Vec::new();
-    append_argument(&mut command_line, executable.as_os_str())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    for argument in arguments {
-        command_line.push(b' ' as u16);
-        append_argument(&mut command_line, argument)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    }
-    command_line.push(0);
-    let executable_wide: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
-    let mut desktop = visible_desktop_wide();
-    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    // Without handles of its own the new process may keep the output of the
-    // caller open: Wine copies that even where nothing is inherited.
-    startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-    startup.StartupInfo.wShowWindow = show as u16;
-    if let Some(desktop) = desktop.as_mut() {
-        startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
-    }
-    let base_flags = CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT | flags;
-    let try_spawn = |parent: Option<&OwnedHandle>, flags: u32| {
-        // CreateProcessW may change its command line.
-        let mut command_line = command_line.clone();
-        let mut startup = startup;
-        let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        let parent = parent.map_or(std::ptr::null_mut(), AsRawHandle::as_raw_handle);
-        let mut list = [0u64; 16];
-        // SAFETY: the list has the length given, and it and `parent` outlive the call.
-        let is_told = parent.is_null()
-            || unsafe {
-                startup.lpAttributeList = list.as_mut_ptr().cast();
-                let mut length = size_of_val(&list);
-                InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &mut length) != 0
-                    && UpdateProcThreadAttribute(
-                        startup.lpAttributeList,
-                        0,
-                        PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
-                        (&raw const parent).cast(),
-                        size_of_val(&parent),
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                    ) != 0
-            };
-        let is_started = is_told
-            && unsafe {
-                CreateProcessW(
-                    executable_wide.as_ptr(),
-                    command_line.as_mut_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    base_flags | flags,
-                    environment.map_or(std::ptr::null(), |env| env.as_ptr().cast()),
-                    std::ptr::null(),
-                    (&raw const startup).cast(),
-                    &mut process,
-                )
-            } != 0;
-        match is_started {
-            true => Ok(process),
-            false => Err(std::io::Error::last_os_error()),
-        }
-    };
-    explorers()
-        .find_map(|explorer| try_spawn(Some(&explorer), 0).ok())
-        .map_or_else(
-            || try_spawn(None, CREATE_BREAKAWAY_FROM_JOB).or_else(|_| try_spawn(None, 0)),
-            Ok,
-        )
-}
-
-/// The Explorers of the logon that this program runs in.
-fn explorers() -> impl Iterator<Item = OwnedHandle> {
-    // SAFETY: the handle always stands for this process.
-    let own = logon(unsafe { GetCurrentProcess() });
-    let running = processes::running().unwrap_or_default().into_iter();
-    running
-        .filter(|process| process.name.eq_ignore_ascii_case("explorer.exe"))
-        .filter_map(|process| {
-            let rights = PROCESS_CREATE_PROCESS | PROCESS_QUERY_LIMITED_INFORMATION;
-            // SAFETY: a handle that is not null is new and belongs to the caller.
-            unsafe {
-                let handle = OpenProcess(rights, 0, process.pid);
-                (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))
-            }
-        })
-        .filter(move |explorer| own.is_some() && logon(explorer.as_raw_handle()) == own)
-}
-
-/// The number of the logon of a process. Programs with an administrator's
-/// rights have another one than the desktop of the same user.
-fn logon(process: HANDLE) -> Option<(u32, i32)> {
-    // SAFETY: the handles are open, and Windows writes no more than the size given.
-    unsafe {
-        let mut token = std::ptr::null_mut();
-        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let token = OwnedHandle::from_raw_handle(token);
-        let mut told: TOKEN_STATISTICS = std::mem::zeroed();
-        let read = GetTokenInformation(
-            token.as_raw_handle(),
-            TokenStatistics,
-            (&raw mut told).cast(),
-            size_of_val(&told) as u32,
-            &mut 0,
-        );
-        let number = told.AuthenticationId;
-        (read != 0).then_some((number.LowPart, number.HighPart))
-    }
+        CREATE_NO_WINDOW,
+        removed_env,
+    )?
+    .within(folder)
+    .run()
+    .map(|started| started.pid)
 }
 
 const LAUNCH_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-launch.dll"));
@@ -466,35 +337,27 @@ fn append_argument(output: &mut Vec<u16>, argument: &OsStr) -> Result<()> {
 
 pub(crate) fn spawn(executable: &Path, arguments: &[&OsStr]) -> Result<u32> {
     let guard = LaunchModule::load(Some(executable));
-    let process = create_process(executable, arguments, SW_SHOWNA, 0, None).with_context(|| {
-        format!(
-            "Failed to launch {} in the background",
-            executable.display()
-        )
-    })?;
-    let pid = process.dwProcessId;
-    let main_thread_id = process.dwThreadId;
-    unsafe { CloseHandle(process.hThread) };
-    attach_new_process_guard(pid, main_thread_id, process.hProcess, guard);
+    let started = Start::new(executable, arguments, SW_SHOWNA, 0, &[])
+        .and_then(|start| start.run())
+        .with_context(|| {
+            format!(
+                "Failed to launch {} in the background",
+                executable.display()
+            )
+        })?;
+    let pid = started.pid;
+    attach_new_process_guard(started, guard);
     Ok(pid)
 }
 
-fn attach_new_process_guard(
-    pid: u32,
-    main_thread_id: u32,
-    process_handle: HANDLE,
-    guard: Result<LaunchModule>,
-) {
-    let process_raw = process_handle as usize;
+fn attach_new_process_guard(started: Started, guard: Result<LaunchModule>) {
+    let pid = started.pid;
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     std::thread::spawn(move || {
-        let process_handle = process_raw as HANDLE;
-        let _close_process = crate::system::files::OnDrop::new(|| unsafe {
-            CloseHandle(process_handle);
-        });
         let armed = guard.and_then(|guard| {
             let timeout = Duration::from_secs(20);
-            wait_and_arm_thread(pid, main_thread_id, process_handle, timeout, &guard)
+            let process = started.process.as_raw_handle();
+            wait_and_arm_thread(pid, started.thread, process, timeout, &guard)
         });
         if let Err(error) = armed {
             crate::app::output::log_global(
@@ -923,7 +786,7 @@ mod tests {
         match (role.as_str(), place) {
             ("starter", _) => {
                 let arguments = ["--exact", NAME, "detached"].map(OsStr::new);
-                spawn_detached_on_visible_desktop(&program, &arguments, &[]).unwrap();
+                spawn_detached_on_visible_desktop(&program, &arguments, None, &[]).unwrap();
             }
             ("detached", Some(place)) => {
                 let since = Instant::now();
@@ -955,6 +818,7 @@ mod tests {
 
     #[test]
     fn a_detached_process_outlives_the_job_and_the_tree_of_its_starter() {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
         };
@@ -975,18 +839,21 @@ mod tests {
             let system = std::env::var_os("SystemRoot").unwrap();
             let ping = Path::new(&system).join("System32/ping.exe");
             let arguments = ["-n", "60", "127.0.0.1"].map(OsStr::new);
-            let pid = spawn_detached_on_visible_desktop(&ping, &arguments, &[]).unwrap();
+            let pid = spawn_detached_on_visible_desktop(&ping, &arguments, None, &[]).unwrap();
             std::fs::write(place.join("pid.part"), pid.to_string()).unwrap();
             std::fs::rename(place.join("pid.part"), place.join("pid")).unwrap();
             std::thread::sleep(Duration::from_secs(60));
             return;
         }
+        let has_explorer = super::apart::tests::has_explorer();
         for by_job in [true, false] {
-            let has_explorer = explorers().next().is_some();
             let place = crate::tests::support::temp_dir("outlives");
             let mut starter =
                 crate::system::tools::hidden_command(std::env::current_exe().unwrap());
             let starter = starter.args(["--exact", NAME]).env(PLACE, &place);
+            if !by_job {
+                starter.env("RENIUM_VIA_MCP", "1");
+            }
             let mut starter = starter.stdout(std::process::Stdio::null()).spawn().unwrap();
             // SAFETY: the job is a new one without limits, as chats run in, and is closed at last.
             let job = unsafe {
@@ -1013,7 +880,7 @@ mod tests {
             unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
             let _ = crate::studio::input::terminate_studio_process(pid);
             let _ = std::fs::remove_dir_all(place);
-            assert!(runs || !has_explorer, "by_job: {by_job}");
+            assert!(runs || by_job && !has_explorer, "by_job: {by_job}");
         }
     }
 
