@@ -1185,7 +1185,13 @@ pub(crate) fn append_aligned_settings_push_plan(
             let observed_index = observed_by_id.get(instance.settings_id.as_str()).copied();
             if observed_index.is_some_and(|observed_index| {
                 is_reconciliation_protected_workspace_camera(observed, observed_index)
-                    || settings_instances_equal(desired, desired_index, observed, observed_index)
+                    || store_instances_equal(
+                        Some(&service),
+                        desired,
+                        desired_index,
+                        observed,
+                        observed_index,
+                    )
             }) {
                 return None;
             }
@@ -1327,7 +1333,8 @@ pub(crate) fn append_aligned_settings_push_plan(
                 .insert((service.clone(), instance.settings_id.clone()));
         }
         if stays
-            && reconciliation_maps_equal(
+            && reconciliation_store_maps_equal(
+                Some(&service),
                 &instance.class_name,
                 &instance.properties,
                 &observed_instance.properties,
