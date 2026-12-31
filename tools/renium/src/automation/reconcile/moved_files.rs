@@ -1208,11 +1208,16 @@ impl<'a> Paired<'a> {
             return;
         }
         let along = self.along().into_iter().collect::<HashSet<_>>();
-        self.likest(alike.into_iter().flat_map(|(script, files)| {
+        let unknown = (along.iter())
+            .filter(|(script, _)| self.scripts[*script].digest.is_empty())
+            .map(|(script, file)| (2, *script, *file))
+            .collect::<Vec<_>>();
+        let alike = alike.into_iter().flat_map(|(script, files)| {
             let score = |file| 1 + usize::from(along.contains(&(script, file)));
             let scored = files.iter().map(|file| (score(*file), script, *file));
             scored.collect::<Vec<_>>()
-        }));
+        });
+        self.likest(alike.chain(unknown));
     }
 
     /// The scripts whose text no sync tells, each with the one of the `same`
