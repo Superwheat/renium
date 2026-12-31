@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from areas.lifecycle import NO_WINDOW, _env, _kill_tree, _run
+from areas.looks import _size
 from run import HEADLESS, RBX, Context, Scenario
 
 MAIN = "src/ServerScriptService/Main.server.luau"
@@ -348,6 +349,10 @@ def windows_of_studio(ctx: Context):
     picture = ctx.root.parent / f"{ctx.root.name}-explorer.png"
     ctx.rbx("sp", "Explorer", "look", "--shot", str(picture), timeout=120)
     ctx.expect(picture.stat().st_size > 2000, "a picture of the Explorer")
+    ctx.rbx("sp", "Studio", "look", "--shot", str(picture), timeout=120)
+    window = _size(picture)
+    ctx.rbx("sc", "-o", str(picture), timeout=120)
+    ctx.expect(window == _size(picture), "of Studio itself only the 3D view")
     picture.unlink()
     opened = shows("Beta Features")
     ctx.expect_in("Save [button]", opened, "the dialog")

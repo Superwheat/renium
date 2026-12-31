@@ -83,6 +83,9 @@ enum Kind {
     Bar,
 }
 
+/// What the window with the menus and the ribbon is called.
+pub(super) const MAIN: &str = "Studio";
+
 /// A window of Studio, or a part of one with a name of its own.
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Window {
@@ -104,7 +107,7 @@ impl PartialEq for Window {
 impl Window {
     pub(super) fn called(&self) -> String {
         let title = match plain(&self.title) {
-            _ if self.kind == Kind::Main => "Studio".to_owned(),
+            _ if self.is_main() => MAIN.to_owned(),
             title if title.is_empty() => title_of(&self.name),
             title => title,
         };
@@ -121,6 +124,10 @@ impl Window {
 
     pub(super) fn is_menu(&self) -> bool {
         matches!(self.kind, Kind::Menu | Kind::Theirs)
+    }
+
+    pub(super) fn is_main(&self) -> bool {
+        self.kind == Kind::Main
     }
 
     fn is_panel(&self) -> bool {
@@ -1245,7 +1252,7 @@ impl<'a> Hand<'a> {
     }
 
     fn hold(&mut self, button: &str, down: bool) -> Result<()> {
-        if down && self.window.kind == Kind::Main {
+        if down && self.window.is_main() {
             let closed = MENU_CLOSED.lock().unwrap().take();
             let rests = closed.map(|closed| MENU_RESTS.saturating_sub(closed.elapsed()));
             thread::sleep(rests.unwrap_or_default());

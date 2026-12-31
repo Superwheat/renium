@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::input::panel_commands;
-use super::own_windows::{Shows, Studio, Window, title_of};
+use super::own_windows::{MAIN, Shows, Studio, Window, title_of};
 use super::{absolute_from_cwd, compact_input_result, wait_for_player_bridge};
 use crate::app::output;
 use crate::automation::commands::{daemon_result, input_actions};
@@ -124,7 +124,7 @@ pub(crate) fn command(args: StudioPluginsArgs, project: Option<&Path>) -> Result
             .and_then(|opened| opened.first())
             .unwrap_or(&result)["panel"]
             .as_str()
-            .filter(|panel| *panel != VIEW);
+            .filter(|panel| ![VIEW, MAIN].contains(panel));
         let picture = json!({
             "output": file.map(absolute_from_cwd),
             "player": args.player,
@@ -1025,8 +1025,10 @@ impl<'a> Own<'a> {
         })
     }
 
+    /// Takes the picture that is asked for, but none of the whole Studio: there it
+    /// is one of the 3D view.
     fn picture(&self, window: &Window, done: &mut Value) -> Result<()> {
-        if let Some(shot) = self.shot {
+        if let Some(shot) = self.shot.filter(|_| !window.is_main()) {
             let file = match &shot.file {
                 Some(file) => file.clone(),
                 None => crate::system::captures::new_file("shot", "png")?,
@@ -1091,10 +1093,7 @@ impl<'a> Own<'a> {
     fn window(&self, name: &str) -> Result<Option<Window>> {
         let find = || -> Result<_> {
             let windows = self.studio.windows()?;
-            let main = windows
-                .iter()
-                .find(|window| window.is_called("Studio"))
-                .cloned();
+            let main = windows.iter().find(|window| window.is_main()).cloned();
             let mut called = windows.into_iter().filter(|window| window.is_called(name));
             let first = called.next();
             Ok((called.find(|window| window.shown).or(first), main))
@@ -1163,7 +1162,7 @@ impl<'a> Own<'a> {
             None => {
                 let (front, others): (Vec<_>, Vec<_>) =
                     windows.iter().partition(|window| window.is_in_front());
-                let main = (others.into_iter()).filter(|window| window.is_called("Studio"));
+                let main = (others.into_iter()).filter(|window| window.is_main());
                 for window in front.iter().copied().chain(main) {
                     let shows = self.studio.read(window)?;
                     if shows.takes(name)? {
@@ -1264,7 +1263,6 @@ impl<'a> Own<'a> {
         let is_new = |window: &&Window| window.shown && !windows.contains(window);
         // What came to the front is what the picture is of.
         let front = now.iter().find(is_new).or(window);
-        let front = front.or_else(|| now.iter().find(|window| window.is_called("Studio")));
         for window in now.iter().filter(is_new) {
             if let Some(question) = asked.filter(|question| window.is(&question.id)) {
                 if !question.is_form() {
