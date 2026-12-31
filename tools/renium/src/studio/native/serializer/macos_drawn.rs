@@ -149,8 +149,8 @@ fn panels(
             });
         }
     }
-    // The next panel can stand right behind one, so that its name is also found
-    // further into this one.
+    // One of another kind than the panel can stand right behind it, too: its name
+    // is found further in.
     *field = names.iter().map(|(_, (at, ..))| *at).chain(*field).min();
     for (place, (at, widget, panel)) in names {
         if Some(at) == *field {
@@ -199,9 +199,12 @@ fn named_in(
         let held: Vec<u8> = (pieces.iter())
             .flat_map(|piece| piece.clone().unwrap_or_else(|| vec![0; size]))
             .collect();
-        for (at, name) in
-            (held.windows(NAME).enumerate().step_by(8)).map(|(at, name)| (from + at, name))
-        {
+        // The next panel can stand right behind one.
+        let class = held[..8].to_vec();
+        let own = (held.chunks(8).skip(1)).position(|word| field.is_none() && word == class);
+        let own = own.map_or(held.len(), |words| (words + 1) * 8);
+        let names = held[..own].windows(NAME).enumerate().step_by(8);
+        for (at, name) in names.map(|(at, name)| (from + at, name)) {
             match string_source(name) {
                 Some(StringSource::Inline(name)) => {
                     let same = |widget: &String| widget.as_bytes() == name;

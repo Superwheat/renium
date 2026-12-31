@@ -243,6 +243,8 @@ inline void* functions[kBefore + 16];
 inline void* inputFunctions[kDestructors + 1];
 inline void* inputFilter[2]{inputFunctions, nullptr};
 inline bool installed = false;
+// Whether a person has just come to Studio.
+inline bool came = false;
 
 inline void* Application() {
     return *static_cast<void**>(RENIUM_QT("Core", "?self@QCoreApplication@@0PEAV1@EA", "_ZN16QCoreApplication4selfE"));
@@ -305,6 +307,18 @@ inline void ShowAll() {
     }
 }
 
+// A panel that floats makes Studio active, too, also while it is out of sight.
+inline bool IsPersonHere() {
+#ifdef _WIN32
+    const auto front = GetForegroundWindow();
+    DWORD owner = 0;
+    GetWindowThreadProcessId(front, &owner);
+    return owner == GetCurrentProcessId() && IsWindowVisible(front);
+#else
+    return true;
+#endif
+}
+
 inline void See(void* object, void* event) {
     const auto kind = *reinterpret_cast<const std::uint16_t*>(static_cast<const char*>(event) + 16);
     const auto now = Clock::now();
@@ -328,10 +342,12 @@ inline void See(void* object, void* event) {
             Keep(object, false);
         }
         break;
-    case 121: // ApplicationActivate
+    }
+    // Qt tells of it only where Studio was not active before.
+    constexpr int kApplicationActivate = 121;
+    if (std::exchange(came, false) || (kind == kApplicationActivate && IsPersonHere())) {
         CloseMenus();
         ShowAll();
-        break;
     }
     if (hidden.empty() && now - ours > kOpensWithin) {
         installed = false;
@@ -371,6 +387,11 @@ inline Press PressOf(const void* message) {
 
 // Input from the system is a person's: that of an agent begins in Qt.
 inline bool SeesInput(void*, const void*, void* message, long*) {
+#ifdef _WIN32
+    const auto& told = *static_cast<const MSG*>(message);
+    const auto left = reinterpret_cast<HWND>(told.lParam);
+    if (told.message == WM_ACTIVATE && LOWORD(told.wParam) != WA_INACTIVE && !IsWindowVisible(left) && IsPersonHere()) came = true;
+#endif
     const auto press = PressOf(message);
     if (press == Press::None) return false;
     // A click puts the focus where they want it now.
@@ -429,7 +450,9 @@ inline std::string ListWindows() {
         const bool main = Is(window, "QMainWindow");
         const bool own = !main && quiet::IsHidden(window);
         const bool menu = !main && IsMenu(window) && (own || KindOf(window) != Tool);
-        ListWindow(out, main ? "main" : !menu ? "window" : own ? "menu" : "theirs", window);
+        // What panels float in is nothing of its own, and one that is empty stays open.
+        if (!Is(window, "Qtitan::DockWindowBase"))
+            ListWindow(out, main ? "main" : !menu ? "window" : own ? "menu" : "theirs", window);
         std::vector<void*> engines;
         const auto inside = Below(window, nullptr, WidgetKind());
         for (const auto widget : inside) {
@@ -477,7 +500,7 @@ private:
     static constexpr int kMostChildren = 500;
     static constexpr int kMostText = 4000;
     // The functions of a QAccessibleInterface, behind its destructors.
-    enum Asked { IsValid, Object, Window, Relations, FocusChild, ChildAt, Parent, Child, ChildCount, IndexOfChild, Text, SetText, Rect, Role, State };
+    enum Asked { IsValid, Object, Window, Relations, FocusChild, ChildAt, Parent, ChildAtIndex, ChildCount, IndexOfChild, Text, SetText, Rect, Role, State };
 
     static void* Item(void* widget) {
         return Qt<void*(void*)>(
@@ -491,6 +514,24 @@ private:
         const auto call = (*static_cast<void* const* const*>(item))[function + kDestructors];
         if constexpr (std::is_scalar_v<Result>) result = reinterpret_cast<Result (*)(const void*, Args...)>(call)(item, args...);
         else Method(result, call, item, args...);
+    }
+
+    // Qt goes on telling of an entry as in the first menu that had it, also once
+    // that one is gone.
+    static void* Child(const void* item, int at, bool menu) {
+        void* child = nullptr;
+        Ask(child, item, ChildAtIndex, at);
+        void* parent = nullptr;
+        if (menu && child) Ask(parent, child, Parent);
+        if (!menu || !child || parent == item) return child;
+        const auto id = Qt<unsigned(void*)>(
+            RENIUM_QT("Gui", "?uniqueId@QAccessible@@SAIPEAVQAccessibleInterface@@@Z",
+                "_ZN11QAccessible8uniqueIdEP20QAccessibleInterface"),
+            child);
+        Qt<void(unsigned)>(
+            RENIUM_QT("Gui", "?deleteAccessibleInterface@QAccessible@@SAXI@Z", "_ZN11QAccessible25deleteAccessibleInterfaceEj"), id);
+        Ask(child, item, ChildAtIndex, at);
+        return child;
     }
 
     void Say(const char* key, const void* item, int text) {
@@ -541,9 +582,7 @@ private:
         out_ += engine ? ",\"drawn\":true}" : "}";
         if (engine) return;
         for (int at = 0; at < children && at < kMostChildren; ++at) {
-            void* child = nullptr;
-            Ask(child, item, Child, at);
-            Read(child, place, off);
+            Read(Child(item, at, widget && Is(object, "QMenu")), place, off);
         }
         // A list tells of its rows, but not of the widgets that stand in them.
         if (widget && Is(object, "QAbstractItemView"))
@@ -668,7 +707,7 @@ inline std::string Picture(const std::string& with) {
     std::string out = "{\"width\":" + Reads(widget, "width") + ",\"height\":" + Reads(widget, "height") + ",\"engines\":[";
     const auto corner = OnScreen(widget, {0, 0});
     for (const auto engine : engines) {
-        if (!IsEngine(engine) || !Holds(engine, "visible")) continue;
+        if (!IsEngine(engine) || !Holds(engine, "visible") || WindowOf(engine) != WindowOf(widget)) continue;
         if (out.back() == '}') out += ',';
         const auto place = OnScreen(engine, {0, 0});
         out += "{\"view\":" + std::to_string(Qt<std::uintptr_t(const void*)>(

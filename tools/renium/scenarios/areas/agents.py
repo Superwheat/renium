@@ -326,7 +326,8 @@ def windows_of_studio(ctx: Context):
     ctx.expect("Explorer" in listed.get("windows") and "Beta Features" in listed.get("commands"), str(listed.json)[-1500:])
     ctx.expect_in("Workspace [button]", shows("Explorer", "look"), "the Explorer")
     ctx.luau("local part = Instance.new('Part', workspace) part.Name = 'Wall' game.Selection:Set({ part }) return true")
-    ctx.expect_in("Name.Value [item", shows("Properties", "wait-for", "Name.Value", "5s", "--all"), "the properties of a part")
+    ctx.rbx("sp", "Properties", "wait-for", "Name.Value", "5s", timeout=120)
+    ctx.expect_in("Name.Value [item", shows("Properties", "look", "--all"), "the properties of a part")
     ctx.rbx("sp", "Properties", "click", "Name.Value", "text", "Fence", "key", "Return", timeout=120)
     ctx.expect(ctx.luau("return workspace:FindFirstChild('Fence') ~= nil") is True, "the name typed into the panel")
     ctx.rbx("sp", "Properties", "click", "Material.Value", timeout=120)
@@ -334,9 +335,16 @@ def windows_of_studio(ctx: Context):
     ctx.expect(ctx.luau("return workspace.Fence.Massless and workspace.Fence.Material.Name") == "Plastic", "a value further down, past an open list")
     for text in ("Fence", "Base", ""):
         ctx.expect_in(json.dumps(f'TextBox [box] "{text}"')[1:-1], shows("Explorer", "click", "TextBox", "text", text, "--all"), "text takes the place of what the box says")
+    ctx.luau("Instance.new('Script', workspace).Name = 'Twice' return true")
+    ctx.rbx("sp", "Explorer", "click", "TextBox", "text", "Twice", "wait-for", "Twice", "5s", "click", "Twice", "click", "Twice", timeout=120)
+    ctx.expect(ctx.luau("return game:GetService('ScriptEditorService'):FindScriptDocument(workspace.Twice) ~= nil") is True, "a double click opens the script")
     for arrow, item in (("GUI", "ScreenGui"), ("Part", "Block"), ("Geometric", "Collisions")):
         ctx.expect_in(f"{item} [button]", shows(f"{arrow}.ArrowButton"), "the menu of a button")
     ctx.expect(ctx.rbx("sp", "Cancel", timeout=120).get("closed") is True, "the last menu closed")
+    for panel in ("Explorer", "Properties"):
+        ctx.expect_in("Properties [menu item, on]", shows(panel, "right-click", "60,10"), "the menu of a panel's title")
+        ctx.expect(ctx.rbx("sp", "Cancel", timeout=120).get("closed") is True, "that menu closed")
+    ctx.expect_in("No menu and no dialog is open", ctx.rbx("sp", "Cancel", ok=False, timeout=120).error, "nothing else closes")
     picture = ctx.root.parent / f"{ctx.root.name}-explorer.png"
     ctx.rbx("sp", "Explorer", "look", "--shot", str(picture), timeout=120)
     ctx.expect(picture.stat().st_size > 2000, "a picture of the Explorer")

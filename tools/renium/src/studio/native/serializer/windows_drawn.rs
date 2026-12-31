@@ -217,7 +217,12 @@ impl Studio {
             };
             let panels = read_children(&self.memory, service.instance, model.layout);
             for panel in panels.unwrap_or_default() {
+                let class = self.memory.read_u64(panel.instance).ok();
                 for at in searched.clone().step_by(8) {
+                    // The next panel can stand right behind one.
+                    if at > 0 && self.memory.read_u64(panel.instance + at).ok() == class {
+                        break;
+                    }
                     let name = read_msvc_string(&self.memory, panel.instance + at);
                     let widget = widgets
                         .iter()
@@ -231,8 +236,7 @@ impl Studio {
                 panels: Vec::new(),
             });
         }
-        // The next panel can stand right behind one, so that its name is also
-        // found further into this one.
+        // One of another kind can stand there, too: its name is found further in.
         *field = names.iter().map(|(at, ..)| *at).chain(*field).min();
         for (at, model, widget, panel) in names {
             if Some(at) == *field {

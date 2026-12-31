@@ -1227,11 +1227,11 @@ struct Hand<'a> {
     keys: u32,
     /// Whether the last action was a click on a box of one line.
     clicked: bool,
-    /// What the last action clicked by its name.
-    last: Option<String>,
+    /// The last action, where it was a click.
+    last: Option<&'a Value>,
 }
 
-impl Hand<'_> {
+impl<'a> Hand<'a> {
     fn send(&self, events: &[String]) -> Result<()> {
         let request = format!("input\n{}\n{}", self.window.id, events.join("\n"));
         self.studio.ask(&request).map(drop)
@@ -1341,7 +1341,7 @@ impl Hand<'_> {
         Ok(false)
     }
 
-    fn does(&mut self, command: &Value) -> Result<()> {
+    fn does(&mut self, command: &'a Value) -> Result<()> {
         const HERE: [&str; 3] = ["path", "x", "y"];
         let kind = command["type"].as_str().unwrap_or_default();
         let button = command["button"].as_str().unwrap_or("left");
@@ -1350,7 +1350,14 @@ impl Hand<'_> {
         let last = self.last.take();
         match kind {
             "click" | "right-click" => {
-                if command["optional"] == true
+                // The second click of a double click comes at once.
+                let second = last.is_some_and(|last| {
+                    ["type", "button", "path", "x", "y"]
+                        .iter()
+                        .all(|key| last[key] == command[key])
+                });
+                if !second
+                    && command["optional"] == true
                     && let Some(path) = command["path"].as_str()
                     && self.look()?.find(path)?.is_none()
                 {
@@ -1361,9 +1368,8 @@ impl Hand<'_> {
                 } else {
                     button
                 };
-                self.last = command["path"].as_str().map(str::to_owned);
-                // The second click of a double click comes at once.
-                if self.last.is_some() && self.last == last {
+                self.last = Some(command);
+                if second {
                     clicked = self.clicked;
                 } else {
                     clicked = self.point(command, HERE)?;

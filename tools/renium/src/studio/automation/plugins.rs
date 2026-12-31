@@ -1193,6 +1193,10 @@ impl<'a> Own<'a> {
         );
         let done = json!({ "ok": true, "pressed": command.named() });
         let (windows, commands) = self.without_menus(before)?;
+        // A panel opens late while Studio starts, and its command would close it.
+        if windows.iter().any(|window| window.is_called(name)) {
+            return self.look_or_close(name, false, all);
+        }
         let _lent = self.studio.lent();
         let after = host.with_files(files, || {
             self.studio.trigger(&command)?;
