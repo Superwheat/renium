@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- **Studio on a Mac takes up to 1 GB less memory.** With a large game it held 2.5 GB instead of 3.2 just after it opened, and 3.2 instead of 4.3 after 16 tests in a row. Tests start as fast and run as smoothly as before. It holds for each Studio that starts after the update.
+
 ## 0.8.1 - 2026-12-31
 
 The two biggest additions are parallel project copies for agents sharing a game (`rbx turn --copy`) and support for Headless Studio. This release also lets `rbx test --offline` run most game code, adds pre-flight command checks and keyless `rbx oc`, speeds up `rbx collab join` and `rbx ck --types`, and fixes Studio dialog, graphics, and sync edge cases.
