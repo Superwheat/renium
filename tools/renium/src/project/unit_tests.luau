@@ -1631,7 +1631,7 @@ local names = {
 }
 -- What the scripts a test run was asked for know beside the globals, as live
 -- Luau does.
-local function named(env, isOutside)
+local function named(required, isOutside)
 	return function(_, name)
 		local value = globals[name]
 		if value ~= nil then
@@ -1647,15 +1647,22 @@ local function named(env, isOutside)
 		end
 		local module = moduleCalled(name)
 		if module then
-			return env.require(module)
+			return required(module, debug.info(2, "l"))
 		end
 		local service = host.service(name)
 		return service and game:GetService(name)
 	end
 end
-local function run(name, source, own, isAsked)
+local function run(name, source, own, route)
 	local env = { script = own }
-	setmetatable(env, { __index = if isAsked then named(env, own == nil) else globals })
+	local function required(found, line)
+		local result = load(found, route or { from = `{name}:{line}`, through = {} })
+		if result.problem then
+			error(result.problem, 0)
+		end
+		return result.value
+	end
+	setmetatable(env, { __index = if route == nil then named(required, own == nil) else globals })
 	function env.require(target)
 		local found = target
 		if rawType(target) == "string" then
@@ -1668,11 +1675,7 @@ local function run(name, source, own, isAsked)
 		elseif not found:IsA("ModuleScript") then
 			error(`require takes a ModuleScript, and {found:GetFullName()} is a {found.ClassName}`, 2)
 		end
-		local result = load(found)
-		if result.problem then
-			error(result.problem, 0)
-		end
-		return result.value
+		return required(found, debug.info(2, "l"))
 	end
 	local works, chunk = pcall(host.compile, name, source, env)
 	if not works then
@@ -1680,7 +1683,19 @@ local function run(name, source, own, isAsked)
 	end
 	return complete(chunk)
 end
-function load(node)
+-- Why a module did not load, with the way from the script that was asked for to
+-- it. Those on the way fail with the same words.
+local explained = {}
+local function onItsWay(problem, route)
+	if explained[problem] then
+		return problem
+	end
+	local through = if #route.through == 0 then "" else ` through {table.concat(route.through, " > ")}`
+	local told = `{problem}; {route.from} loads it{through}`
+	explained[told] = true
+	return told
+end
+function load(node, route)
 	local id = node[kit.HELD].row
 	if loaded[node] == nil then
 		if id == nil then
@@ -1688,9 +1703,11 @@ function load(node)
 		end
 		loaded[node] = { problem = `{node:GetFullName()} is required again while it still loads: its requires go in a circle` }
 		local name, source = host.script(id)
-		local results = table.pack(run(name, source, node))
+		local further = { from = route.from, through = table.clone(route.through) }
+		table.insert(further.through, node.Name)
+		local results = table.pack(run(name, source, node, further))
 		if not results[1] then
-			loaded[node] = { problem = results[2] }
+			loaded[node] = { problem = onItsWay(results[2], route) }
 		elseif results.n ~= 2 then
 			loaded[node] = { problem = `{name} returned {results.n - 1} values; a module returns exactly one` }
 		else
@@ -1716,7 +1733,7 @@ for _, file in asked do
 	if file.id then
 		name, source = host.script(file.id)
 	end
-	local results = table.pack(run(name, source, own, true))
+	local results = table.pack(run(name, source, own))
 	local loads, value = results[1], results[2]
 	local before = #failures
 	if not loads then

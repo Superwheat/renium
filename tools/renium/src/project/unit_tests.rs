@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +12,7 @@ use mlua::{Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, Ustr, WeakDom};
 use rbx_reflection::ReflectionDatabase;
+use regex::Regex;
 use serde_json::json;
 
 use super::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
@@ -18,8 +20,8 @@ use super::{config, unit_data, unit_world};
 use crate::app::output::{ReportedFailure, print_json_output, prints_text};
 use crate::cli::syntax::is_luau_source;
 use crate::rbx::encode::{rbx_property_descriptor, rbx_serialized_property_name_for_logical};
-use crate::studio::automation::{save_long_text, shown_luau_text};
-use crate::system::files::path_key;
+use crate::studio::automation::{nil_at, save_long_text, shown_luau_text};
+use crate::system::files::{canonical_path, path_key};
 
 const LONGEST_RUN: Duration = Duration::from_secs(120);
 /// The lines of a failed run of all tests that are shown, the last ones.
@@ -130,7 +132,7 @@ impl Place {
             file.push(format!(".{extension}"));
             [PathBuf::from(file), named.join(format!("init.{extension}"))]
         });
-        let tried = tried.filter_map(|file| std::fs::canonicalize(file).ok());
+        let tried = tried.filter_map(|file| canonical_path(&file).ok());
         (tried.map(|file| path_key(&file))).find_map(|key| self.scripts.get(&key).copied())
     }
 }
@@ -615,10 +617,34 @@ fn print_lines(result: &mut serde_json::Value) {
     }
 }
 
+/// A failure with the expression that was nil where it happened.
+fn with_the_nil(error: &str, root: &Path, given: Option<&str>) -> String {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([^\n]+?):(\d+): attempt to [^\n;]*").expect("valid pattern of an error")
+    });
+    let nil = PLACE.captures(error).and_then(|place| {
+        let end = place.get(0)?.end();
+        let source = match (&place[1], given) {
+            ("stdin", Some(given)) => given.to_string(),
+            (file, _) => std::fs::read_to_string(root.join(file)).ok()?,
+        };
+        Some((end, nil_at(&source, &error[..end], place[2].parse().ok()?)?))
+    });
+    let Some((end, nil)) = nil else {
+        return error.to_string();
+    };
+    let side = if nil.contains("LocalPlayer` is nil") {
+        " in a test of the server; one named NAME.client.luau is a player's"
+    } else {
+        ""
+    };
+    format!("{}; {nil}{side}{}", &error[..end], &error[end..])
+}
+
 pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     let own = ["tests", "instances", "services"].map(compiled);
     let folder = config::load_project(project, None)?.root;
-    let root = std::fs::canonicalize(&folder)?;
+    let root = canonical_path(&folder)?;
     let mut files = Vec::new();
     let mut given = None;
     for path in asked {
@@ -651,7 +677,7 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     });
     let mut tests = Vec::new();
     for file in &files {
-        let file = std::fs::canonicalize(file)?;
+        let file = canonical_path(file)?;
         let test = lua.create_table()?;
         let name = file.strip_prefix(&root).unwrap_or(&file);
         test.set("name", name.to_string_lossy().replace('\\', "/"))?;
@@ -661,10 +687,10 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         }
         tests.push(test);
     }
-    if let Some(source) = given {
+    if let Some(source) = &given {
         let test = lua.create_table()?;
         test.set("name", "stdin")?;
-        test.set("source", source)?;
+        test.set("source", source.as_str())?;
         tests.push(test);
     }
     let scripts = tests.len();
@@ -676,11 +702,9 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     let report: Table = code.call((host, tests))?;
     let failures = (report.get::<Vec<Table>>("failures")?.iter())
         .map(|failure| {
-            let failed = [
-                failure.get::<String>("test")?,
-                failure.get::<String>("error")?,
-            ];
-            Ok(failed)
+            let error = failure.get::<String>("error")?;
+            let error = with_the_nil(&error, &root, given.as_deref());
+            Ok([failure.get::<String>("test")?, error])
         })
         .collect::<mlua::Result<Vec<_>>>()?;
     let mut by_error = BTreeMap::<&str, Vec<&str>>::new();

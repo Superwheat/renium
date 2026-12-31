@@ -78,8 +78,14 @@ const TOGETHER: &[(&str, &str, &[&str])] = &[
 /// prints the help.
 pub(crate) fn parse<T: DerefMut<Target = Command>>(
     commands_for: impl Fn(&[OsString]) -> T,
-    arguments: Vec<OsString>,
+    mut arguments: Vec<OsString>,
 ) -> Result<(ArgMatches, Vec<OsString>)> {
+    // A shell that reads a list with Windows line ends leaves one on each name.
+    for word in &mut arguments {
+        if let Some(bare) = word.to_str().and_then(|word| word.strip_suffix('\r')) {
+            *word = bare.into();
+        }
+    }
     let arguments = own_sourcemap(&commands_for, arguments);
     let root = commands_for(&arguments);
     let mut arguments = Line::new(&root, arguments).with_long_options(&root);
@@ -807,6 +813,7 @@ mod tests {
                 &["co", "--grep", "shopw"][..],
             ),
             (&["co", "--tail", "20"], &["co", "--limit", "20"]),
+            (&["ck", "Shop.luau\r"], &["ck", "Shop.luau"]),
             (
                 &["go", "-300,60", "Shop.Door", "-4,-5.5,6", "-p1"],
                 &["go", " -300,60", "Shop.Door", " -4,-5.5,6", "-p1"],
