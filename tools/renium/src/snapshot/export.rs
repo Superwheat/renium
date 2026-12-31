@@ -22,7 +22,8 @@ use crate::automation::reconcile::{
     KeptOrder, KnownUnkept, LastSync, LeftStores, PlacesTaken, ProjectSnapshot, PulledEdits,
     ScopeSet, SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths,
     capture_snapshot, entry_publish_state, keep_order, kept_order, last_synced_store,
-    name_moved_as_last, places_in_files, pulled_edits, script_folders, sync_services,
+    name_moved_as_last, places_in_files, pulled_edits, script_folders, stores_beside_put_back,
+    sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1955,12 +1956,28 @@ impl ExportProjectStage {
             moved = self.moved_beside(project_root, &edited, (current, staged), &naming)?;
             merges = !moved.is_empty();
         }
+        let mut elsewhere = BTreeSet::new();
+        if let Some(files) = &guard.last_sync
+            && kept.iter().any(|path| is_store_path(path))
+        {
+            let changed = |(path, state): &(&PathBuf, &PublishEntryState)| {
+                is_store_path(path) && current.get(*path) != Some(*state)
+            };
+            let stores = staged.iter().filter(changed).map(|(path, _)| path);
+            let stores = stores.collect::<Vec<_>>();
+            if stores.len() > 1 {
+                let sides = [project_root, &self.project_root];
+                elsewhere = stores_beside_put_back(files, sides, &stores)?;
+                merges |= !elsewhere.is_empty();
+            }
+        }
         let known = kept.len();
         let mut apart = StoresApart::new();
         if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
-            let edited = (kept.iter().chain(studio).chain(lost).chain(&removed)).cloned();
+            let edited = kept.iter().chain(studio).chain(lost).chain(&removed);
+            let edited = edited.chain(&elsewhere).cloned();
             let edited = edited.collect();
             let left = |store: &Path| {
                 guard.leaves_missing_stores

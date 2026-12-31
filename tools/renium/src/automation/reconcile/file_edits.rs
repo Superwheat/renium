@@ -272,6 +272,9 @@ pub(super) fn last_sync_of(
             last.entries.insert(path, entry);
         }
     }
+    let root = files.path.ancestors().nth(3);
+    let sides = [project, studio];
+    super::common_state::with_moves_put_back(root, &mut last, sides, differences)?;
     Ok((last, studio_unchanged))
 }
 
@@ -846,8 +849,14 @@ pub(super) fn edits_over_studio(
     .cloned()
     .collect();
     let own = own_changes([files_alone, &both], &merged, (&own, left))?;
-    // Of what no sync knows none tells whose change it is.
-    let never = |path: &&PathBuf| !files.hashes.contains_key(*path) && !as_here(path);
+    // Of what no sync knows none tells whose change it is, unless the files got
+    // it back as they had it.
+    let is_back = |path: &PathBuf| {
+        let last = baseline.entries.get(path);
+        last.is_some() && last == both.entries.get(path)
+    };
+    let never =
+        |path: &&PathBuf| !files.hashes.contains_key(*path) && !as_here(path) && !is_back(path);
     let unsent = (removed_here.chain(&kept))
         .chain(left_unsent)
         .chain(changes.editor.iter().filter(never))

@@ -870,6 +870,45 @@ pub(super) fn committed_entries(root: &Path) -> Result<Vec<SyncHistory>> {
     Ok(entries)
 }
 
+/// A store and the texts of scripts by their paths.
+type StoreWithScripts = (Vec<u8>, HashMap<PathBuf, Vec<u8>>);
+
+/// The `store` as the newest command found it that is no push and took out of
+/// it what `held_it` tells, with the scripts that went with that.
+pub(super) fn before_taken_out(
+    root: &Path,
+    store: &Path,
+    held_it: impl Fn(&[u8]) -> bool,
+) -> Result<Option<StoreWithScripts>> {
+    let entries = committed_entries(root)?;
+    let pieces = KeptPieces::of(&entries);
+    let now = read_file_if_present(&root.join(store))?;
+    for entry in entries.iter().filter(|entry| !entry.is_push()) {
+        let Some([Some(before), after]) = entry.record.files.get(store) else {
+            continue;
+        };
+        let whole = |held: &Held| pieces.whole(held, now.as_deref());
+        let Some(held) = whole(before).filter(|held| held_it(held)) else {
+            continue;
+        };
+        if after
+            .as_ref()
+            .and_then(whole)
+            .is_some_and(|after| held_it(&after))
+        {
+            continue;
+        }
+        let scripts = entry.changed().filter_map(|(path, sides)| match sides {
+            [Some(text), None] if is_source_path(path) => {
+                Some((path.clone(), pieces.whole(text, None)?))
+            }
+            _ => None,
+        });
+        return Ok(Some((held, scripts.collect())));
+    }
+    Ok(None)
+}
+
 /// Whether the entry at `at` is a step that `latest` may take back.
 fn in_force(entries: &[SyncHistory], at: usize) -> bool {
     let record = &entries[at].record;
