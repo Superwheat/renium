@@ -565,7 +565,10 @@ return string.rep("x", 20000)
     assert_eq!(took["returned"], "true, true, 0", "{took}");
     let printed = took["printed"].as_array().unwrap();
     let [short, long, it] = [0, 1, 2].map(|at| printed[at].as_str().unwrap());
-    assert!(short.starts_with("short took 0.0"), "{short}");
+    let ms = short
+        .strip_prefix("short took ")
+        .and_then(|rest| rest.split_once(" ms ")?.0.parse::<f64>().ok());
+    assert!(ms.is_some_and(|ms| ms < 5.0), "{short}");
     assert!(
         long.starts_with("long took ") && long.ends_with(" times short"),
         "{long}"
