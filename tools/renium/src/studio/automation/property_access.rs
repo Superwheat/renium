@@ -1,7 +1,7 @@
 use super::*;
 use crate::automation::property_access::{Decision, Operation};
 use crate::automation::property_access::{Intent, Mode, Scope, WRITE_WARNING};
-use crate::rbx::encode::json_f64;
+use crate::rbx::encode::{enum_item_name_by_value, json_f64, json_i64};
 use crate::system::LockRecover;
 use clap::{Args, Subcommand};
 
@@ -231,20 +231,24 @@ fn value_text(value: &Value) -> Result<String> {
 pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) -> Result<String> {
     match value {
         Value::Number(number) => {
-            let integer_field = rbx_reflection_database::get()
-                .ok()
-                .and_then(|database| {
-                    crate::rbx::encode::rbx_property_descriptor(database, class_name, property)
-                })
-                .is_some_and(|descriptor| {
-                    matches!(
-                        descriptor.data_type,
-                        rbx_reflection::DataType::Value(
-                            rbx_dom_weak::types::VariantType::Int32
-                                | rbx_dom_weak::types::VariantType::Int64
-                        )
-                    )
-                });
+            let database = rbx_reflection_database::get()?;
+            let descriptor =
+                crate::rbx::encode::rbx_property_descriptor(database, class_name, property);
+            let kind = descriptor.map(|descriptor| &descriptor.data_type);
+            // A Renium that did not know the property yet stored its number.
+            if let Some(rbx_reflection::DataType::Enum(of)) = kind
+                && let Some(item) = json_i64(value).and_then(|item| u32::try_from(item).ok())
+                && let Some(name) = enum_item_name_by_value(database, of, item)
+            {
+                return Ok(name);
+            }
+            let integer_field = matches!(
+                kind,
+                Some(rbx_reflection::DataType::Value(
+                    rbx_dom_weak::types::VariantType::Int32
+                        | rbx_dom_weak::types::VariantType::Int64
+                ))
+            );
             match number.as_f64() {
                 Some(float) if integer_field && float.fract() == 0.0 => {
                     Ok(format!("{}", float as i64))
@@ -840,6 +844,23 @@ mod tests {
         assert!(target_parts("Workspace.Name", &[1]).is_err());
         assert!(target_parts("Workspace.Name", &[1, 0]).is_err());
         assert!(value_text(&json!({"script":"not executable"})).is_err());
+    }
+
+    #[test]
+    fn a_number_stored_for_an_enum_is_written_as_its_item() {
+        for (value, class, name, text) in [
+            (
+                json!(1),
+                "StarterPlayer",
+                "UseImprovedCharacterEvents",
+                "Disabled",
+            ),
+            (json!(0.0), "Lighting", "ExtendLightRangeTo120", "Default"),
+            (json!(77), "Lighting", "ExtendLightRangeTo120", "77"),
+            (json!(3), "Players", "MaxPlayersInternal", "3"),
+        ] {
+            assert_eq!(saved_field_text(&value, class, name).unwrap(), text);
+        }
     }
 
     #[test]
