@@ -511,6 +511,11 @@ function instanceMeta.__index(node, key)
 		elseif member.callback then
 			error(`{key} is a callback member of {state.class.name}; you can only set the callback value, get is not available`, 2)
 		end
+		if member.closed then
+			return childNamed(node, key) or function()
+				error(`The current thread cannot call '{key}' (lacking capability {member.access})`, 2)
+			end
+		end
 		return function()
 			needsStudio(`{state.class.name}:{key}`, 2, key)
 		end

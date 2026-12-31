@@ -20,6 +20,7 @@ use super::{config, unit_data, unit_engine, unit_kinds, unit_world};
 use crate::app::output::{ReportedFailure, print_json_output, prints_text};
 use crate::cli::syntax::is_luau_source;
 use crate::rbx::encode::{rbx_property_descriptor, rbx_serialized_property_name_for_logical};
+use crate::roblox::classes::newer_list;
 use crate::studio::automation::{nil_at, save_long_text, shown_luau_text};
 use crate::system::files::{canonical_path, path_key};
 
@@ -394,7 +395,8 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>, warms: bool) -> mlua::Result<Tabl
     host.set(
         "enum",
         lua.create_function(move |lua, name: String| {
-            let Some(known) = database.enums.get(name.as_str()) else {
+            let known = |database: &'static ReflectionDatabase| database.enums.get(name.as_str());
+            let Some(known) = known(database).or_else(|| known(newer_list()?)) else {
                 return Ok(None);
             };
             let items = known

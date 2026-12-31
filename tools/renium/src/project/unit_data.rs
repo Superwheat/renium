@@ -2,11 +2,9 @@
 //! what Roblox's classes have, JSON, hashes, random numbers and model files.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use base64_fast::Engine as _;
 use base64_fast::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
@@ -21,16 +19,14 @@ use rbx_reflection::{
 use super::unit_tests::{Place, on_place};
 use super::unit_world::World;
 use crate::rbx::encode::rbx_serialized_property_name_for_logical;
-
-/// The events, methods and callbacks of each class, a class a line, written by
-/// `tools/generate-type-checker.mjs`.
-const MEMBERS: &str = include_str!("unit_members.txt");
+use crate::roblox::classes::{MemberKind, newer_list};
 
 /// The names new instances get where that is not their class.
 const NAMES: &str = "BinaryStringValue Value; BindableEvent Event; BindableFunction Function; BlockMesh Mesh; BloomEffect Bloom; BlurEffect Blur; BodyColors Body Colors; BoolValue Value; BrickColorValue Value; CFrameValue Value; Color3Value Value; ColorCorrectionEffect ColorCorrection; ColorGradingEffect ColorGrading; CornerWedgePart CornerWedge; CylinderMesh Mesh; DepthOfFieldEffect DepthOfField; DoubleConstrainedValue Value; FileMesh Mesh; GeneratedFolder Folder; Hint Message; IntConstrainedValue Value; IntValue Value; IntersectOperation Intersection; NegateOperation NegativePart; NumberPose Pose; NumberValue Value; ObjectValue Value; Pants Clothing; Plane PlaneConstraint; RayValue Value; Shirt Clothing; ShirtGraphic Shirt Graphic; SpecialMesh Mesh; StringValue Value; SunRaysEffect SunRays; TrussPart Truss; UnionOperation Union; Vector3Value Value; WedgePart Wedge; AnimationGraphDefinition Instance; AnimationNodeDefinition Instance; AudioSearchParams Instance; CurveAnimation Instance; DataStoreGetOptions Instance; DataStoreIncrementOptions Instance; DataStoreOptions Instance; DataStoreSetOptions Instance; EulerRotationCurve Instance; ExperienceInviteOptions Instance; FloatCurve Instance; GetTextBoundsParams Instance; HumanoidController Instance; MarkerCurve Instance; RotationCurve Instance; TeleportOptions Instance; TextChatMessageProperties Instance; BubbleChatMessageProperties Instance; ValueCurve Instance; Vector3Curve Instance; VehicleController Instance; UserGameSettings GameSettings";
 
 /// The kind of a member, and its proper name, type, enum, access and the other
-/// name of its value where it is a property.
+/// name of its value where it is a property. A `closed` one is no property and
+/// has the capability that game scripts lack for it as its access.
 type Member = (
     &'static str,
     Option<&'static str>,
@@ -40,18 +36,15 @@ type Member = (
     Option<&'static str>,
 );
 
-/// Which list of `MEMBERS` a class has a name in.
-fn listed(class: &str, name: &str) -> Option<&'static str> {
-    static LISTS: OnceLock<HashMap<&str, &str>> = OnceLock::new();
-    let lists = LISTS.get_or_init(|| {
-        let lines = MEMBERS.lines();
-        lines.filter_map(|line| line.split_once('/')).collect()
-    });
-    let mut lists = lists.get(class)?.split(':');
-    ["event", "method", "callback"].into_iter().find(|_| {
-        let list = lists.next().unwrap_or_default();
-        list.split(' ').any(|held| held == name)
-    })
+fn listed(class: &str, name: &str) -> Option<Member> {
+    let (kind, needs) = match crate::roblox::classes::member_kind(class, name)? {
+        MemberKind::Event => ("event", None),
+        MemberKind::Method => ("method", None),
+        MemberKind::Callback => ("callback", None),
+        MemberKind::OfPlugins => ("closed", Some("Plugin")),
+        MemberKind::OfRoblox => ("closed", Some("RobloxScript")),
+    };
+    Some((kind, None, None, None, needs, None))
 }
 
 fn bases<'db>(
@@ -129,11 +122,11 @@ fn member(
                 twin(database, class, property),
             ));
         }
-        if let Some(kind) = listed(class.name, name) {
-            return Some((kind, None, None, None, None, None));
+        if let Some(member) = listed(class.name, name) {
+            return Some(member);
         }
     }
-    listed("Object", name).map(|kind| (kind, None, None, None, None, None))
+    listed("Object", name)
 }
 
 fn write_number(text: &mut String, number: f64) {
@@ -340,7 +333,8 @@ pub(super) fn add_to(
     host.set(
         "creatable",
         lua.create_function(move |_, name: String| {
-            let class = database.classes.get(name.as_str());
+            let known = |database: &'static ReflectionDatabase| database.classes.get(name.as_str());
+            let class = known(database).or_else(|| known(newer_list()?));
             Ok(class.is_some_and(|class| {
                 !class.tags.contains(&ClassTag::NotCreatable)
                     && !class.tags.contains(&ClassTag::Service)
