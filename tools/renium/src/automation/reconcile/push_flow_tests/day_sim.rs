@@ -1712,21 +1712,28 @@ impl<'a> Day<'a> {
                 place = from.components().chain(below.components()).collect();
             }
         }
-        let place = names_of(&place);
-        for [store, _] in self.scopes.clone().values() {
-            if !self.root.join(store).is_file() {
-                continue;
-            }
-            let document = SettingsBytecode::read_file(&self.root.join(store))?;
-            let paths = source_paths_by_settings_index(&document, store)?;
-            for (instance, _) in (document.instances.iter().zip(&paths))
-                .filter(|(_, held)| held.as_deref().is_some_and(|held| names_of(held) == place))
-            {
-                self.leaving.insert(instance.name.clone());
-                if whole {
-                    let attributes = instance.attributes.values().filter_map(text);
-                    self.leaving.extend(attributes.map(str::to_string));
+        // One that is back where its store still has it stands at neither move.
+        for place in [names_of(&place), names_of(path)] {
+            let mut found = false;
+            for [store, _] in self.scopes.clone().values() {
+                if !self.root.join(store).is_file() {
+                    continue;
                 }
+                let document = SettingsBytecode::read_file(&self.root.join(store))?;
+                let paths = source_paths_by_settings_index(&document, store)?;
+                for (instance, _) in (document.instances.iter().zip(&paths))
+                    .filter(|(_, held)| held.as_deref().is_some_and(|held| names_of(held) == place))
+                {
+                    found = true;
+                    self.leaving.insert(instance.name.clone());
+                    if whole {
+                        let attributes = instance.attributes.values().filter_map(text);
+                        self.leaving.extend(attributes.map(str::to_string));
+                    }
+                }
+            }
+            if found {
+                break;
             }
         }
         Ok(())
@@ -2116,6 +2123,11 @@ impl<'a> Day<'a> {
                 }
                 for (there, after) in ["the files", "Studio"].iter().zip(&after) {
                     let now = after[holder].as_ref();
+                    // One that Git brought back is settled by the next sync of both
+                    // sides, though a push made another where its target stood.
+                    if *there == "the files" && !answer.live && self.meant(holder)? == *target {
+                        continue;
+                    }
                     anyhow::ensure!(
                         now == Some(target),
                         "{holder} refers to {now:?} in {there}, not to {target} as before; it answered {}",
@@ -2125,6 +2137,24 @@ impl<'a> Day<'a> {
             }
         }
         Ok(())
+    }
+
+    /// What `holder` refers to in the files by the number Studio's session gave
+    /// that.
+    fn meant(&self, holder: &String) -> Result<String> {
+        for [store, _] in self.scopes.values() {
+            if self.root.join(store).is_file() {
+                let document = SettingsBytecode::read_file(&self.root.join(store))?;
+                let mut rows = document.instances.iter();
+                let row = rows.find(|row| row.settings_id == *holder);
+                let value = row.and_then(|row| row.properties.get("Value")?.get("debugId"));
+                let session = &self.studio.borrow().session;
+                if let Some(id) = value.and_then(Value::as_str) {
+                    return Ok(id.strip_suffix(session.as_str()).unwrap_or(id).to_string());
+                }
+            }
+        }
+        Ok(String::new())
     }
 
     fn referred_to(&self, ids: &[&String]) -> Result<bool> {
@@ -8514,11 +8544,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 26] = [
+    const FAILED: [u64; 28] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056, 1800090007, 1800130321,
+        1560000671, 1550001706, 1800070056, 1800090007, 1800130321, 1800150323, 1800150431,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
