@@ -1162,7 +1162,7 @@ pub(super) enum Commands {
     #[command(
         name = "sp",
         alias = "studio-plugins",
-        about = "List and use what Studio's plugins show: press their buttons and menu items, type and click in their panels, answer their questions and file dialogs"
+        about = "List and use what Studio and its plugins show: press buttons, commands and menu items, type and click in panels, answer questions and file dialogs"
     )]
     StudioPlugins(crate::studio::automation::plugins::StudioPluginsArgs),
     #[command(

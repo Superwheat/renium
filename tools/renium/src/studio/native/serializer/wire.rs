@@ -239,7 +239,8 @@ macro_rules! calls {
             send_native_input(runtime: &str, input: &NativeInput, down: bool) -> bool = super::send_native_input;
             release_inputs(runtime: &str) -> () = release_inputs;
             platform_trigger_studio_action(title: &str, action: &str) -> StudioActionOutcome = super::platform_trigger_studio_action;
-            platform_studio_plugins(title: &str, request: &str) -> String = super::platform_studio_plugins;
+            platform_studio_plugins(request: &str) -> String = super::platform_studio_plugins;
+            platform_studio_drawn(widgets: &[String]) -> Vec<super::DrawnPanel> = super::platform_studio_drawn;
         }
     };
 }

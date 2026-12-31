@@ -317,6 +317,9 @@ static bool hasTools()
     return found;
 }
 
+// An agent has asked for Studio's own windows.
+static std::atomic<bool> wanted = false;
+
 static void watch()
 {
     static std::atomic<bool> watching = false;
@@ -330,7 +333,7 @@ static void watch()
             usleep(250'000);
             @autoreleasepool
             {
-                whole = complete(isUsed(wasFront) || (lacksTools() && hasTools()));
+                whole = complete(isUsed(wasFront) || wanted || (lacksTools() && hasTools()));
             }
         }
         watching = false;

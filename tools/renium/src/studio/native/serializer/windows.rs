@@ -42,6 +42,8 @@ use crate::studio::native::field_batch::NativePropertyPath;
 use anyhow::{Context, Result, bail};
 #[path = "windows_audio.rs"]
 mod audio;
+#[path = "windows_drawn.rs"]
+mod drawn;
 #[path = "windows_file.rs"]
 mod file;
 #[path = "windows_film.rs"]
@@ -81,6 +83,7 @@ mod undo_selection;
 mod weak;
 pub(crate) use crate::project::workflows::windows_launch::{Heard, hear};
 pub(crate) use audio::{AudioOutputGate, AudioTap};
+pub(super) use drawn::platform_studio_drawn;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::{FpsController, helper_loaded as fps_helper_loaded};
 pub(crate) use gamepad::{
@@ -1396,10 +1399,23 @@ fn refresh_active_data_model(
     title: &str,
     cached: &CachedDataModel,
 ) -> Option<ActiveDataModel> {
-    let model = &cached.model;
-    if studio_title_base(&cached.title) != studio_title_base(title)
-        || read_rtti_type(memory, model.outer, module.base, module.size).as_deref()
-            != Some(".?AVDataModel@RBX@@")
+    if studio_title_base(&cached.title) != studio_title_base(title) {
+        return None;
+    }
+    let model = refreshed_data_model(memory, module, &cached.model)?;
+    (Arc::ptr_eq(&model.classes, &cached.model.classes)
+        || has_required_data_model_roots(&model.classes))
+    .then_some(model)
+}
+
+/// A DataModel with the roots it has now, while it exists.
+fn refreshed_data_model(
+    memory: &ProcessMemory,
+    module: &ModuleEntry,
+    model: &ActiveDataModel,
+) -> Option<ActiveDataModel> {
+    if read_rtti_type(memory, model.outer, module.base, module.size).as_deref()
+        != Some(".?AVDataModel@RBX@@")
     {
         return None;
     }
@@ -1427,7 +1443,7 @@ fn refresh_active_data_model(
         return None;
     }
     let classes = root_classes(memory, &roots, model.layout);
-    has_required_data_model_roots(&classes).then(|| ActiveDataModel {
+    Some(ActiveDataModel {
         roots,
         classes: classes.into(),
         ..model.clone()
@@ -2591,18 +2607,21 @@ pub(super) fn platform_trigger_studio_action(
     })
 }
 
-pub(super) fn platform_studio_plugins(
-    pid: u32,
-    studio_title: &str,
-    request: &str,
-) -> Result<String> {
+/// The title of Studio's window now, which goes with the script that is open in
+/// it, and nothing while no place is.
+fn title_now(pid: u32) -> String {
+    crate::studio::input::studio_window_title(pid).unwrap_or_default()
+}
+
+pub(super) fn platform_studio_plugins(pid: u32, request: &str) -> Result<String> {
     const TEXT_OFFSET: usize = 256;
     const CAPACITY: usize = 1 << 20;
     anyhow::ensure!(request.len() <= CAPACITY, "The request is too long");
-    let window = any_window(pid, studio_title)?;
+    let title = title_now(pid);
+    let window = any_window(pid, &title)?;
     anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
     let memory = ProcessMemory::open(pid)?;
-    memory.authorize(NativeOperation::StudioActions, studio_title)?;
+    memory.authorize(NativeOperation::StudioActions, &title)?;
     let helper = ensure_helper_loaded(&memory, &memory.modules()?)?;
     let run = helper.export("ReniumStudioPlugins")?;
     let mut parameters = vec![0u8; TEXT_OFFSET];

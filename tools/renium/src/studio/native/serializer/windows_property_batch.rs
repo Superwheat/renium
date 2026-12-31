@@ -57,6 +57,60 @@ impl NativePropertyBatch {
         verify_loaded_image(&memory, studio, layout.image_stamp)?;
         let model = active_data_model_for_path(pid, &memory, studio, &layout, title, model_path)?;
         let targets = resolve_paths(&memory, &model, paths, deadline)?;
+        drop(search);
+        let batch = Self::prepared(memory, &current, studio, layout, model, targets, deadline)?;
+        crate::app::profile::record_between(
+            "native property batch target preparation",
+            started,
+            Instant::now(),
+        );
+        crate::app::output::log_global(
+            5,
+            format_args!(
+                "[renium] native property batch: targets={} preparation_ms={:.3}",
+                paths.len(),
+                started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+        Ok(batch)
+    }
+
+    /// For instances of `model` that were just read, each behind the one whose
+    /// place it comes with.
+    pub(in super::super) fn of_tree(
+        memory: Rc<ProcessMemory>,
+        studio: &ModuleEntry,
+        layout: &PackageLayout,
+        model: ActiveDataModel,
+        tree: &[(Option<usize>, SharedEntry)],
+    ) -> Result<Self> {
+        let mut targets = Targets::default();
+        for (above, entry) in tree {
+            targets.add(*above, *entry);
+        }
+        let current = memory.modules()?;
+        let deadline = Instant::now() + field_batch::NATIVE_LIMIT;
+        Self::prepared(
+            memory,
+            &current,
+            studio,
+            layout.clone(),
+            model,
+            targets,
+            deadline,
+        )
+    }
+
+    fn prepared(
+        memory: Rc<ProcessMemory>,
+        current: &[ModuleEntry],
+        studio: &ModuleEntry,
+        layout: PackageLayout,
+        model: ActiveDataModel,
+        targets: Targets<SharedEntry>,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let search = memory.search();
         // These positions belong to Renium's PropertyReadParams ABI, not Studio.
         // The Studio offsets and entrypoints are discovered and validated above.
         let mut common = vec![0; SIZE];
@@ -79,23 +133,10 @@ impl NativePropertyBatch {
             .context("Native target preparation exceeded its deadline; retry the push")?;
         let helper = ensure_helper_loaded_with_timeout(
             &memory,
-            &current,
+            current,
             remaining.as_millis().max(1) as u32,
         )?;
         let entrypoint = helper.export("ReniumReadProperty")?;
-        crate::app::profile::record_between(
-            "native property batch target preparation",
-            started,
-            Instant::now(),
-        );
-        crate::app::output::log_global(
-            5,
-            format_args!(
-                "[renium] native property batch: targets={} preparation_ms={:.3}",
-                paths.len(),
-                started.elapsed().as_secs_f64() * 1000.0
-            ),
-        );
         Ok(Self {
             memory,
             studio: studio.clone(),
@@ -210,6 +251,8 @@ impl NativePropertyBatch {
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         let entries = self.targets.ends().collect::<Vec<_>>();
+        let memory = Rc::clone(&self.memory);
+        let search = memory.search();
         let bound = BoundFields::bind(fields, recording, |field| {
             let entry = entries
                 .get(field.target)
@@ -226,6 +269,7 @@ impl NativePropertyBatch {
                 0,
             ])
         })?;
+        drop(search);
         bound.answered(|fields, bindings| {
             let first = fields[0];
             let mut task = self.bind(

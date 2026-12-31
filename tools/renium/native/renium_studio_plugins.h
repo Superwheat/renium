@@ -131,9 +131,9 @@ inline bool Is(const void* object, const char* kind) {
 }
 
 // JSON names a character outside ASCII by the same units as QString.
-inline void Quote(std::string& out, const QtString& value) {
+inline void Quote(std::string& out, const QtString& value, std::int32_t most = INT32_MAX) {
     out += '"';
-    for (std::int32_t at = 0; at < value.length(); ++at) {
+    for (std::int32_t at = 0; at < value.length() && at < most; ++at) {
         const auto unit = value.text()[at];
         if (unit >= 0x20 && unit < 0x7f && unit != '"' && unit != '\\') {
             out += static_cast<char>(unit);
@@ -210,9 +210,15 @@ inline void* Menu() {
     return IsOfPlugin(menu) ? menu : nullptr;
 }
 
+// A dialog that is out of sight and would block Studio's other windows, and in
+// which way. For Qt it blocks none until it shows.
+struct Unseen { void* window; int blocks; };
+inline std::vector<Unseen> unseen;
+
 inline void* Question() {
-    return Qt<void*()>(
+    const auto shown = Qt<void*()>(
         RENIUM_QT("Widgets", "?activeModalWidget@QApplication@@SAPEAVQWidget@@XZ", "_ZN12QApplication17activeModalWidgetEv"));
+    return shown || unseen.empty() ? shown : unseen.back().window;
 }
 
 inline std::vector<void*> Shown(void* window, void* kind) {
@@ -257,7 +263,7 @@ inline void ListMenu(std::string& out, const std::string& id, void* menu) {
 inline void ListQuestion(std::string& out) {
     const auto question = Question();
     if (!question) return;
-    out += ",\"question\":{\"file\":";
+    out += ",\"question\":{\"id\":\"" + std::to_string(reinterpret_cast<std::uintptr_t>(question)) + "\",\"file\":";
     out += Is(question, "QFileDialog") ? "true" : "false";
     Field(out, "name", question, "objectName");
     Field(out, "title", question, "windowTitle");

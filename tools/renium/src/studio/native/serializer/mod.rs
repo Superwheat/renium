@@ -1,10 +1,12 @@
 #[cfg(target_os = "macos")]
 mod arm64_flow;
+mod drawn;
 mod functions;
 mod gamepad;
 #[cfg(any(not(target_os = "linux"), test))]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod history_rule;
+pub(crate) use drawn::DrawnPanel;
 pub(crate) use functions::{FunctionFailure, not_sent};
 pub(crate) use gamepad::*;
 #[cfg(windows)]
@@ -359,8 +361,17 @@ pub(crate) fn trigger_studio_action(
 
 /// Lists or uses the buttons, menus and questions of the plugins in the Studio
 /// window titled `studio_title`, as `renium_studio_plugins.h` takes it.
-pub(crate) fn studio_plugins(pid: u32, studio_title: &str, request: &str) -> Result<String> {
-    platform_studio_plugins(pid, studio_title, request)
+pub(crate) fn studio_plugins(pid: u32, request: &str) -> Result<String> {
+    platform_studio_plugins(pid, request)
+}
+
+/// What the engines draw in these widgets of the Studio window titled
+/// `studio_title`, of those that show anything.
+pub(crate) fn studio_drawn(pid: u32, widgets: &[String]) -> Result<Vec<DrawnPanel>> {
+    if widgets.is_empty() {
+        return Ok(Vec::new());
+    }
+    platform_studio_drawn(pid, widgets)
 }
 
 /// Hidden diagnostic: runs one package action against a Studio process from

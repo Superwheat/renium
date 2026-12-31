@@ -314,6 +314,16 @@ extern "C" void ReniumHoldPanels()
 #endif
 }
 
+extern "C" bool ReniumWantPanels()
+{
+#if defined(__arm64__)
+    renium_panels::wanted = true;
+    return !renium_panels::complete(false);
+#else
+    return false;
+#endif
+}
+
 extern "C" void ReniumReleasePanelsAfter(int connection)
 {
 #if defined(__arm64__)

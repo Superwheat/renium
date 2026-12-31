@@ -4,6 +4,7 @@
 
 ### New
 
+- **Agents can use all of Studio's interface.** `rbx sp` now also works in Studio's own menus, ribbon, panels, settings and dialogs, on Windows, the Mac and Linux: `rbx sp File` opens a menu and lists it, `rbx sp Explorer --shot` tells what a panel shows and takes a picture, `rbx sp Properties click Name.Value text Wall key Return` types into it, and `rbx sp --all` lists every window and command. The user notices nothing: their mouse, keyboard and focus stay as they are, and windows that open this way are out of sight until they come to Studio. Questions that Studio draws itself, which only a person could answer before, now show their text and answers too.
 - **Find what makes lamps draw their shadows again during an event.** `rbx perf changing -p 1 --since LUAU` follows a moment of the running game. For each half second it tells how many sides of lamps are drawn again and which things cause it, and it lists what to stop in which order, also where several things reach the same lamps.
 - **Measure at the size of a player's screen.** `rbx perf -p 1 --seconds 5 --size 1440p` has the view drawn at that size while it is measured, and `rbx dev set` and `play --device` take `1440p`, `4k` and `1920x1200` as well.
 - **Time code without Studio.** `took(f)` and `took({ old = f, new = g })` in `rbx test --offline` measure by the real clock, let the versions take turns, and print the milliseconds with their noise.

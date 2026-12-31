@@ -122,6 +122,15 @@ pub(super) struct Targets<E> {
     ends: Vec<usize>,
 }
 
+impl<E> Default for Targets<E> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+}
+
 impl<E: Copy> Targets<E> {
     /// `children` gives those of all the parents of one level.
     pub(super) fn resolve(
