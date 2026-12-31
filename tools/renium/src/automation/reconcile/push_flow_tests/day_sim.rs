@@ -5823,6 +5823,66 @@ fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() ->
     Ok(())
 }
 
+/// A script moved in the files since, whose store Studio never saved with the
+/// edit before that.
+#[test]
+fn an_edit_sent_after_the_save_is_sent_again_below_a_script_that_moved() -> Result<()> {
+    let mut lost = Vec::new();
+    for sent in ["value", "attribute", "reference"] {
+        for commands in [&["ps"][..], &["lon"], &["pl", "ps"], &["lon", "pl", "ps"]] {
+            let fixture = day_fixture()?;
+            let class = match sent {
+                "reference" => "ObjectValue",
+                _ => "StringValue",
+            };
+            let below = [
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("inner", "Inner", class, "tool"),
+                ("mark", "Mark", "Folder", "root"),
+                ("other", "Other", "StringValue", "root"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            day.run("lon")?;
+            day.save()?;
+            let edit = |day: &Day<'_>, id: &str, value: &str, attribute: bool| {
+                let mut studio = day.studio.borrow_mut();
+                let node = studio.nodes.get_mut(id).unwrap();
+                match attribute {
+                    true => drop(node.attributes.insert("Sent".into(), value.into())),
+                    false => node.value = Some(value.into()),
+                }
+            };
+            let value = if sent == "reference" { "mark" } else { "sent" };
+            fs::create_dir_all(day.root.join("src/ServerStorage"))?;
+            let folder = |service: &str| day.root.join("src").join(service).join("Tool");
+            fs::rename(folder("ReplicatedStorage"), folder("ServerStorage"))?;
+            edit(&day, "inner", value, sent == "attribute");
+            day.run("pl")?;
+            for (at, command) in commands.iter().enumerate() {
+                day.run(command)?;
+                edit(&day, "other", &format!("own {at}"), false);
+            }
+            day.run("pl")?;
+            day.reopen()?;
+            day.run("ps")?;
+            day.run("pl")?;
+            let studio = day.studio.borrow();
+            let node = &studio.nodes["inner"];
+            let held = match sent {
+                "attribute" => node.attributes.get("Sent"),
+                _ => node.value.as_ref(),
+            };
+            if held.map(String::as_str) != Some(value) {
+                lost.push(format!("{sent}, {commands:?}: {held:?}"));
+            }
+            drop(studio);
+            assert_eq!(day.unsettled()?, None, "{sent}, {commands:?}");
+        }
+    }
+    assert_eq!(lost, [""; 0]);
+    Ok(())
+}
+
 /// Git brought the store back that a script had left, and its file went.
 #[test]
 fn a_script_that_two_stores_have_goes_from_both_with_its_file() -> Result<()> {
@@ -8329,7 +8389,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384, 6000408,
             6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303, 7500062,
             7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181, 8311968,
-            8312343, 1800040172,
+            8312343, 1800040172, 1800090328,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );

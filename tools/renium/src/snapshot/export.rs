@@ -3796,6 +3796,9 @@ impl SyncedFiles {
                 }
             }
         }
+        for digest in crate::automation::reconcile::saved_digests(states) {
+            unnamed.remove(&digest);
+        }
         for (name, copy) in unnamed {
             let written = copy.metadata().and_then(|copy| copy.modified());
             let is_old = || written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > OLD));

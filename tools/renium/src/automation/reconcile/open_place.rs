@@ -107,6 +107,10 @@ struct OpenPlace {
     /// file has otherwise is Studio's own.
     #[serde(default)]
     left: BTreeSet<String>,
+    /// The digests of the stores that `held` had before they were `assumed`:
+    /// what the place file has as these do is no change of Studio.
+    #[serde(default)]
+    saved: PathMap<String>,
 }
 
 /// What the files had of Studio after that sync.
@@ -168,6 +172,7 @@ impl PlaceState {
         open.scopes.clear();
         open.elsewhere.clear();
         open.left.clear();
+        open.saved.clear();
         if let Some(last) = last {
             last.copy_to(&self.held)?;
             open.assumed.clear();
@@ -186,13 +191,14 @@ impl PlaceState {
         let mut held = self.held()?;
         let assumed = std::mem::take(&mut open.assumed);
         let left = std::mem::take(&mut open.left);
+        let saved = std::mem::take(&mut open.saved);
         if assumed.is_empty() {
             return Ok(held);
         }
         open.scopes.clear();
         let started = Instant::now();
         let read = match open.file.digest == self.file.digest {
-            true => self.read(context, (&held, last), (&assumed, &left)),
+            true => self.read(context, (&held, last), (&assumed, &left, &saved)),
             false => Ok(Default::default()),
         };
         let (read, renamed) = read.unwrap_or_else(|error| {
@@ -212,12 +218,17 @@ impl PlaceState {
 
     /// What the place file holds of what `held` was `assumed` to, and the files
     /// of the scripts of it that had another name there. The instances `left`
-    /// keep the values of `held`.
+    /// keep the values of `held`, but for those that are as its store was
+    /// `saved`.
     fn read(
         &self,
         context: &BoundContext,
         (held, last): (&SyncedFiles, Option<&SyncedFiles>),
-        (assumed, left): (&BTreeMap<PathBuf, Assumed>, &BTreeSet<String>),
+        (assumed, left, saved): (
+            &BTreeMap<PathBuf, Assumed>,
+            &BTreeSet<String>,
+            &PathMap<String>,
+        ),
     ) -> Result<(PathMap<String>, HashSet<PathBuf>)> {
         let services = services_for_snapshot_paths(context, &assumed.keys().cloned().collect());
         // What the files cannot say of the place is of no sync.
@@ -323,7 +334,28 @@ impl PlaceState {
             }
             let there = opened.instances.iter().map(|row| &row.settings_id);
             let left = there.filter(|id| left.contains(*id)).cloned().collect();
+            let saved = saved.get(&path).filter(|_| !HashSet::is_empty(&left));
+            let saved = saved.and_then(|digest| held.kept_as(&path, digest));
+            let saved = saved.map(|store| settings_document(Some(&SnapshotEntry::File(store))));
+            let as_saved = match saved.transpose()? {
+                Some(saved) => values_as_saved([&saved, &known, &opened], &left),
+                None => Vec::new(),
+            };
             put_back(&known, &mut opened, &left);
+            for (row, values) in as_saved {
+                let row = &mut opened.instances[row];
+                for (of, values) in [&mut row.properties, &mut row.attributes]
+                    .into_iter()
+                    .zip(values)
+                {
+                    for (name, value) in values {
+                        match value {
+                            Some(value) => of.insert(name, value),
+                            None => of.remove(&name),
+                        };
+                    }
+                }
+            }
             let digest = held.keep(&path, &encode_settings_bytecode(&opened)?)?;
             read.insert(path, digest);
         }
@@ -531,10 +563,18 @@ impl PlaceState {
         if !changed.is_empty() {
             match assumed {
                 Some(assumed) => {
+                    let first = (changed.keys())
+                        .filter(|path| is_store_path(path) && !open.assumed.contains_key(*path));
+                    let first = first
+                        .filter_map(|path| Some((path.clone(), held.hashes.get(path)?.clone())));
+                    open.saved.extend(first);
                     let paths = changed.keys();
                     (open.assumed).extend(paths.map(|path| (path.clone(), assumed)));
                 }
-                None => open.assumed.retain(|path, _| !changed.contains_key(path)),
+                None => {
+                    open.assumed.retain(|path, _| !changed.contains_key(path));
+                    open.saved.retain(|path, _| !changed.contains_key(path));
+                }
             }
         }
         if self.known.as_ref() != Some(&open) {
@@ -626,6 +666,51 @@ fn put_back(was: &SettingsBytecode, now: &mut SettingsBytecode, ids: &HashSet<St
             now.instances[row].properties.insert(name.clone(), value);
         }
     }
+}
+
+/// Values by their names, none for one that is missing.
+type NamedValues = Vec<(String, Option<Value>)>;
+
+/// The values of the properties and of the attributes that the instances of `ids` have in `opened` as they were `saved`,
+/// each with its row. Those may have others in `known`, a later sync.
+fn values_as_saved(
+    [saved, known, opened]: [&SettingsBytecode; 3],
+    ids: &HashSet<String>,
+) -> Vec<(usize, [NamedValues; 2])> {
+    let [had, has] = [saved, known].map(|store| {
+        let rows = (store.instances.iter()).filter(|row| ids.contains(&row.settings_id));
+        rows.map(|row| (row.settings_id.as_str(), row))
+            .collect::<HashMap<_, _>>()
+    });
+    let mut aligned = opened.clone();
+    align_equivalent_values(saved, &mut aligned);
+    let rows = opened.instances.iter().zip(&aligned.instances).enumerate();
+    rows.filter_map(|(at, (row, aligned))| {
+        let had = had.get(row.settings_id.as_str())?;
+        let has = has.get(row.settings_id.as_str())?;
+        let values = [
+            [
+                &had.properties,
+                &has.properties,
+                &aligned.properties,
+                &row.properties,
+            ],
+            [
+                &had.attributes,
+                &has.attributes,
+                &aligned.attributes,
+                &row.attributes,
+            ],
+        ];
+        let values = values.map(|[had, has, aligned, row]| {
+            let names = had.keys().chain(has.keys()).collect::<BTreeSet<_>>();
+            let same = (names.into_iter()).filter(|name| had.get(*name) == aligned.get(*name));
+            same.map(|name| (name.clone(), row.get(name).cloned()))
+                .collect()
+        });
+        Some((at, values))
+    })
+    .collect()
 }
 
 /// The stores of Studio among `changed` that a sync `compared` and the last
@@ -1646,10 +1731,11 @@ pub(crate) fn remember_place(
     };
     state.held()?.remember(scopes, &[], files, PathMap::new())?;
     let known = state.known.clone().unwrap_or_default();
-    let (mut built, mut assumed) = (known.scopes, known.assumed);
+    let (mut built, mut assumed, mut saved) = (known.scopes, known.assumed, known.saved);
     built.extend(scopes.iter().cloned());
     let within = ScopeSet::new(scopes);
     assumed.retain(|path, _| !within.contains(path));
+    saved.retain(|path, _| !within.contains(path));
     state.write(&OpenPlace {
         file: state.file.clone(),
         scopes: built,
@@ -1657,6 +1743,7 @@ pub(crate) fn remember_place(
         assumed,
         elsewhere: known.elsewhere,
         left: known.left,
+        saved,
         ..Default::default()
     })
 }
@@ -1777,20 +1864,24 @@ pub(crate) fn waits_alone(
 /// The digests of the files that a Studio opened its place without, as the
 /// sync before had them.
 pub(super) fn lost_digests(root: &Path) -> PathMap<String> {
-    let notes = fs::read_dir(root.join(".renium").join(RECORD_DIR));
-    let notes = notes
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|note| note.path());
-    let mut lost = PathMap::new();
-    for note in notes.filter(|note| note.extension().is_some_and(|kind| kind == "open")) {
-        let open = fs::read(note).ok();
-        let open = open.and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
-        let files = open.into_iter().flat_map(|open| open.lost);
-        lost.extend(files.filter_map(|(path, digest)| Some((path, digest?))));
-    }
-    lost
+    let files = open_places(&root.join(".renium").join(RECORD_DIR)).flat_map(|open| open.lost);
+    files
+        .filter_map(|(path, digest)| Some((path, digest?)))
+        .collect()
+}
+
+/// The digests of the stores that the state of a place in `states` names
+/// beside what it holds.
+pub(crate) fn saved_digests(states: &Path) -> impl Iterator<Item = String> + use<> {
+    open_places(states).flat_map(|open| open.saved.values().cloned().collect::<Vec<_>>())
+}
+
+fn open_places(states: &Path) -> impl Iterator<Item = OpenPlace> + use<> {
+    let notes = fs::read_dir(states).into_iter().flatten().flatten();
+    notes
+        .map(|note| note.path())
+        .filter(|note| note.extension().is_some_and(|kind| kind == "open"))
+        .filter_map(|note| rmp_serde::from_slice(&fs::read(note).ok()?).ok())
 }
 
 fn is_all_that_waits(
