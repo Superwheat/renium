@@ -13,6 +13,7 @@ use full_moon::visitors::Visitor;
 use regex::{Captures, Regex};
 use serde_json::Value;
 
+use super::play_names::is_given;
 use super::{on_luau_parser_stack, parse_compiled_luau};
 
 /// A place in a script Renium made for a chunk: the file the chunk came from,
@@ -187,6 +188,32 @@ fn path_of(expression: &Expression) -> Option<Vec<String>> {
         }
         _ => None,
     }
+}
+
+/// What was nil, as an answer tells it.
+pub(super) fn told_nil(nil: &[Read]) -> Option<String> {
+    match nil {
+        [] => None,
+        [only] => Some(format!("`{}` is nil", only.text)),
+        several => {
+            let texts = several.iter().map(|read| format!("`{}`", read.text));
+            Some(format!("nil is {}", texts.collect::<Vec<_>>().join(" or ")))
+        }
+    }
+}
+
+/// What `error` says was nil on `line` of a script. Of several, those of the
+/// engine and of Luau itself are not it.
+pub(crate) fn nil_at(code: &str, error: &str, line: usize) -> Option<String> {
+    let mut nil = Reads::of(code).nil_in(error, Some(line));
+    let is_given = |read: &Read| {
+        let root = read.path.as_deref().and_then(|path| path.first());
+        root.is_some_and(|root| is_given(root))
+    };
+    if !nil.iter().all(is_given) {
+        nil.retain(|read| !is_given(read));
+    }
+    told_nil(&nil)
 }
 
 impl Reads {

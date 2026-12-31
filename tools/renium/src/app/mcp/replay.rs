@@ -102,6 +102,8 @@ struct Asked {
     /// Where the answers are kept, unless they are not the check's own.
     root: Option<PathBuf>,
     cwd: PathBuf,
+    /// The scripts it runs instead of the project's, by full paths.
+    with: Vec<String>,
 }
 
 struct Answer {
@@ -1102,9 +1104,38 @@ fn asked(given: &DoArgs, place: &str, cwd: &Path) -> Result<Vec<Asked>, String> 
         if let Some((step, why)) = reaching {
             return Err(format!("{name} was not run, for its step `{step}`. {why}"));
         }
-        asked.push(one);
+        if !given.with.is_empty() && !one.steps.iter().any(|step| plays_scripts(&step.args)) {
+            return Err(format!(
+                "{name} starts no Play, so --with changes nothing in it"
+            ));
+        }
+        let with = given.with.iter().map(|with| by_full_path(with, cwd));
+        asked.push(Asked {
+            with: with.collect(),
+            ..one
+        });
     }
     Ok(asked)
+}
+
+/// Whether a step starts a session that takes `--with`.
+fn plays_scripts(args: &[String]) -> bool {
+    let with = || [args, &["--with".to_owned(), "x".to_owned()]].concat();
+    is_play_start_step(args)
+        && !args.iter().any(|arg| arg == "--offline")
+        && queue::read(&with()).is_ok()
+}
+
+/// What a `--with` names, for steps that run in another folder.
+fn by_full_path(with: &str, cwd: &Path) -> String {
+    let at = cwd.join(with);
+    match with.split_once('=') {
+        Some((_, "")) => with.to_owned(),
+        Some((script, file)) if !at.exists() => {
+            format!("{script}={}", cwd.join(file).display())
+        }
+        _ => at.display().to_string(),
+    }
 }
 
 /// What makes a `do` step wrong before it runs.
@@ -1171,7 +1202,7 @@ impl Server {
         steps: &[Line],
         renium: &str,
         fresh: bool,
-        cwd: &Path,
+        (cwd, with): (&Path, &[String]),
         running: &mut Running,
     ) -> Result<Settled, String> {
         let Running {
@@ -1185,8 +1216,13 @@ impl Server {
                 turn,
                 cleans_up: ending,
             };
-            let step = self.run_step(worker, args, input, cwd, stop);
-            self.memory.note_session(args, &step);
+            let mut args = args.to_vec();
+            if !with.is_empty() && plays_scripts(&args) {
+                let with = with.iter().flat_map(|with| ["--with", with]);
+                args.extend(with.map(str::to_owned));
+            }
+            let step = self.run_step(worker, &args, input, cwd, stop);
+            self.memory.note_session(&args, &step);
             step
         };
         settled(steps, renium, fresh, &mut exec, owned)
@@ -1244,7 +1280,11 @@ impl Server {
             steps,
             root,
             cwd,
+            with,
         } = asked;
+        let is_trial = !with.is_empty();
+        // A check that passes on a trial says nothing of the project.
+        let root = root.filter(|_| !is_trial);
         let name = check.name.clone();
         let path = root.as_ref().map(|root| root.join(&name));
         let expected = check.errors.clone();
@@ -1291,7 +1331,8 @@ impl Server {
         let began = Instant::now();
         let unpushed = self.unpushed(&steps, &cwd, running);
         let known = has_answers(&steps);
-        let settled = match self.settle(&steps, &renium, root.is_some() && !known, &cwd, running) {
+        let fresh = root.is_some() && !known;
+        let settled = match self.settle(&steps, &renium, fresh, (&cwd, &with), running) {
             Ok(settled) => settled,
             Err(error) => return refused(format!("{name}: {error}")),
         };
@@ -1360,21 +1401,16 @@ impl Server {
             };
             let ran = format!("({count}, {took})");
             replayed.text = told_differences(&name, &steps, &settled, &errors, &ran);
-            replayed.text += &changed();
-            let mut pictures = Vec::new();
-            for answer in answers {
-                if let Some(value) = step_output(&answer.text) {
-                    collect_image_paths_from_json(&value, &mut pictures);
-                }
+            if !is_trial {
+                replayed.text += &accepts(&name, &settled);
+                replayed.text += &changed();
             }
-            if !pictures.is_empty() {
-                replayed.text += &format!("\npictures: {}", pictures.join(", "));
-            }
-        } else if root.is_some() {
-            let verdict = if known && !accept {
-                "same as before"
-            } else {
-                "kept as it is now"
+            replayed.text += &told_pictures(answers);
+        } else if root.is_some() || is_trial && known {
+            let verdict = match (is_trial, known && !accept) {
+                (true, _) => "same as before with these scripts",
+                (_, true) => "same as before",
+                _ => "kept as it is now",
             };
             if !replayed.text.is_empty() {
                 replayed.text.push('\n');
@@ -1384,7 +1420,9 @@ impl Server {
             if known && accept {
                 replayed.text += &accepted(&steps, &settled.seen);
             }
-            note_pass(&cwd, &steps, &name);
+            if !is_trial {
+                note_pass(&cwd, &steps, &name);
+            }
         }
         let now = Heard {
             errors: error_keys(&settled.errors),
@@ -1518,6 +1556,7 @@ impl Asked {
             cwd: root.join(&check.folder),
             root: own.then_some(root),
             check,
+            with: Vec::new(),
         }
     }
 }
@@ -1573,13 +1612,33 @@ fn told_differences(
     if differences.len() > 8 {
         told += &format!("\nand {} more", differences.len() - 8);
     }
+    told
+}
+
+/// The pictures the answers of a run name.
+fn told_pictures(answers: &[Answer]) -> String {
+    let mut pictures = Vec::new();
+    for value in answers
+        .iter()
+        .filter_map(|answer| step_output(&answer.text))
+    {
+        collect_image_paths_from_json(&value, &mut pictures);
+    }
+    match pictures.is_empty() {
+        true => String::new(),
+        false => format!("\npictures: {}", pictures.join(", ")),
+    }
+}
+
+/// How what a check answered becomes the right result.
+fn accepts(name: &str, settled: &Settled) -> String {
     let open = match settled.unsteady {
         true => {
             ", which gives numbers that differ between the runs a range and leaves other such parts open"
         }
         false => "",
     };
-    told + &format!("\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]{open}")
+    format!("\nIf that is right now: [\"do\",\"{name}\",\"--accept\"]{open}")
 }
 
 fn counted(count: usize, what: &str) -> String {
@@ -1769,6 +1828,29 @@ mod tests {
             .iter()
             .map(|(_, text)| text.as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_trial_goes_where_a_check_starts_play() {
+        for (step, takes) in [
+            ("play -s --until true", true),
+            ("play -r -p 2", true),
+            ("test --until true", true),
+            ("play -x", false),
+            ("play --leave -p 2", false),
+            ("test --offline Shop.luau", false),
+            ("l --server coins", false),
+        ] {
+            assert_eq!(plays_scripts(&line(step, None).args), takes, "{step}");
+        }
+        let cwd = std::env::temp_dir();
+        let file = cwd.join("try/Shop.luau").display().to_string();
+        assert_eq!(by_full_path("try/Shop.luau", &cwd), file);
+        assert_eq!(
+            by_full_path("Shop=try/Shop.luau", &cwd),
+            format!("Shop={file}")
+        );
+        assert_eq!(by_full_path("Shop=", &cwd), "Shop=");
     }
 
     #[test]

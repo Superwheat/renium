@@ -531,6 +531,22 @@ return string.rep("x", 20000)
             ),
             ("checks/Missing.luau", "CFrame.fromNothing(1)\n"),
             (
+                "checks/Nil.luau",
+                "local lamp = { on = nil }\nprint(lamp.on())\n",
+            ),
+            (
+                "checks/Named.luau",
+                "local screens = 0\nscreens += Screens.count\n",
+            ),
+            (
+                "src/StarterPlayer/StarterPlayerScripts/Screens/init.luau",
+                "return { count = require(script.Screen) }\n",
+            ),
+            (
+                "src/StarterPlayer/StarterPlayerScripts/Screens/Screen.luau",
+                "local Players = game:GetService(\"Players\")\n\nreturn #Players.LocalPlayer:WaitForChild(\"PlayerGui\"):GetChildren()\n",
+            ),
+            (
                 "checks/Thread.luau",
                 "task.spawn(function() error(\"lost\") end)\ntask.defer(function() error(\"later\") end)\ngame:GetService(\"RunService\").Heartbeat:Once(function() error(\"frame\") end)\ntask.wait()\n",
             ),
@@ -586,6 +602,21 @@ return string.rep("x", 20000)
         told.contains("CFrame.fromNothing does not exist in a test without Studio"),
         "{missing}"
     );
+    // What was nil is told, and the way to a module that did not load.
+    let failure = |file: &str| run(&[file]).value["failures"][0].to_string();
+    let told = failure("checks/Nil.luau");
+    assert!(
+        told.contains("Nil.luau:2: attempt to call a nil value; `lamp.on` is nil"),
+        "{told}"
+    );
+    let told = failure("checks/Named.luau");
+    for part in [
+        "Screens/Screen.luau:3: attempt to index nil with 'WaitForChild'; `Players.LocalPlayer` is nil",
+        "NAME.client.luau",
+        "; checks/Named.luau:2 loads it through Screens",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
     let threads = run(&["checks/Thread.luau"]).value;
     assert_eq!(
         [&threads["passed"], &threads["failed"]],

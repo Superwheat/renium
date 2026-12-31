@@ -146,6 +146,7 @@ Give steps that prove something a name, and run it after every later change:
 rbx do                                       # list the kept checks
 rbx do shop trade                            # one after the other, each in its own session; what you changed goes first with rbx ps
 rbx do shop --accept                         # what it answers now is right
+rbx do shop trade --with try/new-shop        # on changed scripts that are not in the project yet, as `play --with` takes them
 rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: a command per line, with {item} and {price} in it
 rbx do buy item=Cat price=80                 # with other values
 ```
