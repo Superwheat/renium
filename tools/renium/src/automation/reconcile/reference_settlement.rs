@@ -878,8 +878,8 @@ fn reference_conflict(
 /// Decides each broken reference. One that was already broken on the side
 /// it came from is not the merge's doing and stays as it is. The others
 /// take the side their conflict takes: the target comes back when that side
-/// still has it and the reference is cleared when that side removed it; an
-/// open conflict changes neither.
+/// still has it and the reference is cleared when that side removed it, unless
+/// another decision brings the target back; an open conflict changes neither.
 fn decide(
     broken: Vec<BrokenReference>,
     lost: &BTreeMap<String, LostTargets>,
@@ -932,6 +932,18 @@ fn decide(
                 .or_default()
                 .push(reference);
         }
+    }
+    let mut back = HashSet::new();
+    for ((service, _), ids) in &settlement.restores {
+        let targets = &lost[service];
+        for id in ids {
+            let above = |row: &usize| targets.base.instances[*row].parent_index;
+            let rows = std::iter::successors(targets.by_id.get(id).copied(), above);
+            back.extend(rows.map(|row| (service, row)));
+        }
+    }
+    for references in settlement.clears.values_mut() {
+        references.retain(|reference| !back.contains(&(&reference.service, reference.target)));
     }
     Ok(settlement)
 }
