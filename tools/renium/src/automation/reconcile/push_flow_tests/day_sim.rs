@@ -5383,6 +5383,46 @@ fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() ->
 }
 
 #[test]
+fn what_a_pull_keeps_refers_to_its_target_by_the_new_name() -> Result<()> {
+    for away in [false, true] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "Folder", "root"),
+            ("part", "Part", "Folder", "kit"),
+            ("link", "Link", "ObjectValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some("part".into());
+        day.run("lon")?;
+        if away {
+            fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        }
+        let store = day.root.join(&day.scopes["ServerStorage"][0]);
+        let mut held = SettingsBytecode::read_file(&store)?;
+        let link = held.instances.iter_mut().find(|row| row.name == "Link");
+        (link.unwrap().attributes).insert("Own".into(), json!("files"));
+        held.write_file(&store)?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut("kit").unwrap().name = "Two".into();
+            studio.nodes.remove("link");
+        }
+        for command in ["pl", "lon"] {
+            match command {
+                "pl" => drop(day.run(command)?),
+                _ => day.start_deciding(ConflictSide::Editor)?,
+            }
+            let path = path_of_reference(&day, "Link")?;
+            let place = ["ReplicatedStorage", "Two", "Part"];
+            assert_eq!(path, place, "{away}, {command}");
+        }
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["link"].value.as_deref(), Some("part"));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_whose_file_went_with_a_lost_store_keeps_its_text_in_studio() -> Result<()> {
     for moved in ["holder", "tool"] {
         for commands in [&["ps instances/ServerStorage.renium"][..], &["pl", "ps"]] {
@@ -7768,11 +7808,11 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 26] = [
-        1690000017, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621, 1610000213,
-        1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437, 1610000521,
-        8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094, 8700004153,
-        8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 27] = [
+        1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621,
+        1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
+        1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
+        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

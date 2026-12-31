@@ -2189,11 +2189,11 @@ impl ExportProjectStage {
         let beside = |service: &str| {
             let store = (staged.keys()).find(|path| is_store_of(path, service));
             let Some(store) = store else {
-                return Ok(None);
+                return Ok([None, None]);
             };
-            let bytes = fs::read(self.project_root.join(store))
-                .or_else(|_| fs::read(project_root.join(store)))?;
-            Ok(Some(bytes.into()))
+            let held = unless_gone(fs::read(project_root.join(store)))?;
+            let after = unless_gone(fs::read(self.project_root.join(store)))?;
+            Ok([held.clone(), after.or(held)].map(|store| store.map(Into::into)))
         };
         let (sides, apart) = ((project, &studio), [&here, &there]);
         let Some(mut pulled) = pulled_edits(files, scope, sides, apart, &lost, &beside)? else {

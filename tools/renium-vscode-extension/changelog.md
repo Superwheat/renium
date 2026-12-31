@@ -31,6 +31,7 @@
 - `rbx sc --no-ui` no longer waits for the images of an interface that it does not show.
 - A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").
 - **Push of single files that rebuilds an instance:** when `rbx ps FILE`, or the push after Studio opens an older save, rebuilds a union with another shape or an instance with another class, references to it from other services now lead to the new one instead of nowhere.
+- **Instance deleted in Studio but edited in the files, with a renamed reference target:** `rbx pl` keeps the instance with a reference to the target's new name instead of the old one, which a place built from the files could not find.
 - **Pulled edit taken back by Git, then an older save:** an edit made in Studio, saved and pulled no longer comes back over the files after Git reverts it and Studio reopens that save. It did when another instance of the service had been deleted or moved in Studio before the pull.
 
 ## 0.8.1 - 2026-12-31

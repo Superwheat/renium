@@ -1042,10 +1042,11 @@ pub(super) fn refer_to_where_it_stands(
                     continue;
                 };
                 if !trees.contains_key(service) && store_of(service, merged).is_none() {
-                    let tree = beside(service)?
-                        .map(|store| store_tree(&store))
-                        .transpose()?;
-                    trees.insert(service.to_owned(), tree);
+                    let stores = beside(service)?;
+                    for (trees, store) in [&mut files_trees, &mut trees].into_iter().zip(stores) {
+                        let tree = store.map(|store| store_tree(&store)).transpose()?;
+                        trees.insert(service.to_owned(), tree);
+                    }
                 }
             }
             let mut leads = |reference: &Value| {
