@@ -128,8 +128,8 @@ rbx ck -- bash turn.sh                          # a whole script
 ```
 
 - For a command of `rbx` it checks the options and the Luau of `l`, `lc`, `wait`, `play` and `test`: names that are nil on the side where it runs, a module name that several modules have, requires that lead to no module (`brokenRequires`) and functions that no script has (`missingFunctions`). `--types` adds what a module does not have, and calls with too few or too many arguments.
-- Any other program runs, and each `rbx` in it is only checked: commands that read the project's files answer as always, all others answer `{"ok":true,"rehearsed":true}` and neither reach Studio nor change a file. `sleep` in bash takes no time. **What else the script does, it really does.** At the end `wrong` lists the commands with a mistake.
-- Where the script looks into an answer, give one: `--say 'Round.state={"ok":true,"results":["on"]}'` is what every command with the words `Round.state` answers.
+- Any other program runs, and each `rbx` in it is only checked: commands that read the project's files answer as always, all others neither reach Studio nor change a file. One that ran before from a script with the same words, in the same folder, answers what it answered then (`answeredAsLastTime` counts them), any other `{"ok":true,"rehearsed":true}`. `sleep` in bash takes no time. **What else the script does, it really does.** At the end `wrong` lists the commands with a mistake.
+- Where the script looks into an answer, give one: `--say 'Round.state={"ok":true,"results":["on"]}'` is what every command with the words `Round.state` answers. For `l` and `lc` with `-o FILE` it goes into the file, as the real answer would.
 
 A script that holds text other than Luau goes to Studio with `rbx ps FILE --no-check`.
 

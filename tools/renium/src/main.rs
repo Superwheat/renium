@@ -616,7 +616,19 @@ fn run_cli() -> Result<()> {
     }
     match cli::rehearse::folder() {
         Some(folder) => cli::rehearse::answer(&folder, system::arguments()),
-        None => run_cli_from_args(system::arguments(), None),
+        None => {
+            let arguments = system::arguments();
+            if app::output::answers_a_script() {
+                let words = arguments.iter().skip(1);
+                let words = words.map(|word| word.to_string_lossy().into_owned());
+                app::answers::begin(&words.collect::<Vec<_>>());
+            }
+            let ran = run_cli_from_args(arguments, None);
+            if ran.is_ok() {
+                app::answers::keep();
+            }
+            ran
+        }
     }
 }
 
