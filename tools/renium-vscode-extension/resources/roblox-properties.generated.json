@@ -1,11 +1,5 @@
 {
   "version": 1,
-  "sources": {
-    "propertySource": "tools/API-Dump.json",
-    "propertySourceKind": "api-dump",
-    "reflectionMetadata": "%LOCALAPPDATA%/Roblox/Versions/version-268c7d941ba34c1a/ReflectionMetadata.xml",
-    "propertySorter": "tools/renium-vscode-extension/resources/robloxPropertySorters.js"
-  },
   "classes": {
     "Accessory": {
       "AccessoryType": {
@@ -217,6 +211,15 @@
       }
     },
     "Actor": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -321,6 +324,20 @@
         "writable": true,
         "visible": true,
         "declaringClass": "AdGui"
+      },
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
       },
       "AdShape": {
         "type": "Enum.AdShape",
@@ -496,6 +513,47 @@
         "writable": true,
         "visible": true,
         "declaringClass": "GuiBase2d"
+      }
+    },
+    "AdPlacement": {
+      "AdFormat": {
+        "type": "Enum.AdFormat",
+        "category": "Behavior",
+        "displayName": "AdFormat",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AdPlacement",
+        "enumItems": [
+          "RewardedVideo"
+        ]
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "ActivationInstance": {
+        "type": "Ref",
+        "category": "Rewarded Video",
+        "displayName": "ActivationInstance",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AdPlacement"
+      },
+      "PlacementId": {
+        "type": "Int64",
+        "category": "Rewarded Video",
+        "displayName": "PlacementId",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AdPlacement"
       }
     },
     "AdPortal": {
@@ -1075,6 +1133,17 @@
         ]
       }
     },
+    "AnimatedImageService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "Animation": {
       "AnimationContent": {
         "type": "ContentId",
@@ -1094,6 +1163,17 @@
         "visible": true,
         "declaringClass": "Animation"
       },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "AnimationBinding": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -1353,6 +1433,24 @@
       }
     },
     "AnimationImportData": {
+      "ForceNewVersion": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "ForceNewVersion",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationImportData"
+      },
+      "VersionedAssetId": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "VersionedAssetId",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationImportData"
+      },
       "ImportName": {
         "type": "String",
         "category": "Data",
@@ -1404,8 +1502,20 @@
           "SelectNode",
           "SequenceNode",
           "SpeedNode",
-          "SubtractNode"
+          "SubtractNode",
+          "OneShotNode",
+          "CompositeNode",
+          "StateMachineNode"
         ]
+      },
+      "NodeId": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "NodeId",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationNodeDefinition"
       },
       "Archivable": {
         "type": "Bool",
@@ -1415,6 +1525,71 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Instance"
+      }
+    },
+    "AnimationPlayer": {
+      "AnimationContent": {
+        "type": "ContentId",
+        "category": "Animation",
+        "displayName": "AnimationContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationPlayer"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "AutoPlay": {
+        "type": "Bool",
+        "category": "Playback",
+        "displayName": "AutoPlay",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationPlayer"
+      },
+      "Enabled": {
+        "type": "Bool",
+        "category": "Playback",
+        "displayName": "Enabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationPlayer"
+      },
+      "Speed": {
+        "type": "Float32",
+        "category": "Playback",
+        "displayName": "Speed",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationPlayer"
+      },
+      "TimePosition": {
+        "type": "Float64",
+        "category": "Playback",
+        "displayName": "TimePosition",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationPlayer"
+      },
+      "Loop": {
+        "type": "Bool",
+        "category": "Playback",
+        "displayName": "Loop",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationPlayer"
       }
     },
     "AnimationRigData": {
@@ -1476,6 +1651,51 @@
         "visible": true,
         "declaringClass": "AnimationTrack"
       },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "AnimationValueNodeDefinition": {
+      "NodeType": {
+        "type": "Enum.AnimationValueNodeType",
+        "category": "Animation",
+        "displayName": "NodeType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationValueNodeDefinition",
+        "enumItems": [
+          "Invalid",
+          "Expression",
+          "FeatureMatching"
+        ]
+      },
+      "NodeId": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "NodeId",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AnimationValueNodeDefinition"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "AnimationValueOutputDefinition": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -1811,6 +2031,18 @@
       }
     },
     "Atmosphere": {
+      "StartDistance": {
+        "type": "Float32",
+        "category": "Appearance",
+        "displayName": "StartDistance",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Atmosphere",
+        "uiMinimum": 0,
+        "uiMaximum": 10000,
+        "uiNumTicks": 1000
+      },
       "Density": {
         "type": "Float32",
         "category": "Appearance",
@@ -3030,6 +3262,15 @@
         "visible": true,
         "declaringClass": "AudioPlayer"
       },
+      "AudioContent": {
+        "type": "ContentId",
+        "category": "Asset",
+        "displayName": "AudioContent",
+        "order": 8,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioPlayer"
+      },
       "Asset": {
         "type": "ContentId",
         "category": "Asset",
@@ -3129,6 +3370,24 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Instance"
+      },
+      "Layout": {
+        "type": "Enum.AudioChannelLayout",
+        "category": "State",
+        "displayName": "Layout",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioRecorder",
+        "enumItems": [
+          "Mono",
+          "Stereo",
+          "Quad",
+          "Surround_5",
+          "Surround_5_1",
+          "Surround_7_1",
+          "Surround_7_1_4"
+        ]
       }
     },
     "AudioReverb": {
@@ -3299,6 +3558,32 @@
       }
     },
     "AudioSearchParams": {
+      "MaxPageSize": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "MaxPageSize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioSearchParams"
+      },
+      "SortType": {
+        "type": "Enum.AudioSortType",
+        "category": "Data",
+        "displayName": "SortType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioSearchParams",
+        "enumItems": [
+          "Relevance",
+          "MostUsed",
+          "Trending",
+          "RecentlyCreated",
+          "ShortestToLongest",
+          "LongestToShortest"
+        ]
+      },
       "Album": {
         "type": "String",
         "category": "Data",
@@ -3414,7 +3699,102 @@
         "declaringClass": "AudioSpeechToText"
       }
     },
+    "AudioStreamReader": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "Layout": {
+        "type": "Enum.AudioChannelLayout",
+        "category": "State",
+        "displayName": "Layout",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioStreamReader",
+        "enumItems": [
+          "Mono",
+          "Stereo",
+          "Quad",
+          "Surround_5",
+          "Surround_5_1",
+          "Surround_7_1",
+          "Surround_7_1_4"
+        ]
+      },
+      "WindowSize": {
+        "type": "Enum.AudioWindowSize",
+        "category": "State",
+        "displayName": "WindowSize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioStreamReader",
+        "enumItems": [
+          "Small",
+          "Medium",
+          "Large"
+        ]
+      }
+    },
+    "AudioStreamWriter": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "Layout": {
+        "type": "Enum.AudioChannelLayout",
+        "category": "State",
+        "displayName": "Layout",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioStreamWriter",
+        "enumItems": [
+          "Mono",
+          "Stereo",
+          "Quad",
+          "Surround_5",
+          "Surround_5_1",
+          "Surround_7_1",
+          "Surround_7_1_4"
+        ]
+      },
+      "WindowSize": {
+        "type": "Enum.AudioWindowSize",
+        "category": "State",
+        "displayName": "WindowSize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioStreamWriter",
+        "enumItems": [
+          "Small",
+          "Medium",
+          "Large"
+        ]
+      }
+    },
     "AudioTextToSpeech": {
+      "AutoLocalize": {
+        "type": "Bool",
+        "category": "Asset",
+        "displayName": "AutoLocalize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AudioTextToSpeech"
+      },
       "Pitch": {
         "type": "Float32",
         "category": "Asset",
@@ -3675,6 +4055,53 @@
         "sliderScaling": "Square"
       }
     },
+    "AuroraScript": {
+      "EnableCulling": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "EnableCulling",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraScript"
+      },
+      "EnableLOD": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "EnableLOD",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraScript"
+      },
+      "LODCriticality": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "LODCriticality",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraScript"
+      },
+      "Priority": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "Priority",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraScript"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "AuroraScriptObject": {
       "LODLevel": {
         "type": "Int32",
@@ -3713,6 +4140,75 @@
         "declaringClass": "Instance"
       }
     },
+    "AuroraScriptService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "AuroraService": {
+      "HashRoundingPoint": {
+        "type": "Float64",
+        "category": "Data",
+        "displayName": "HashRoundingPoint",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraService"
+      },
+      "IgnoreRotation": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "IgnoreRotation",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraService"
+      },
+      "LockStepIdOffset": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "LockStepIdOffset",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraService"
+      },
+      "RollbackOffset": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "RollbackOffset",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AuroraService"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "AuthService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "AvatarAbilityRules": {
       "Archivable": {
         "type": "Bool",
@@ -3725,6 +4221,151 @@
       }
     },
     "AvatarAccessoryRules": {
+      "AccessoryMode": {
+        "type": "Enum.AvatarSettingsAccessoryMode",
+        "category": "Data",
+        "displayName": "AccessoryMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules",
+        "enumItems": [
+          "PlayerChoice",
+          "CustomLimit"
+        ]
+      },
+      "BackAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "BackAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "EnableEmissives": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "EnableEmissives",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "EnableSound": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "EnableSound",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "EnableSpawnEffects": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "EnableSpawnEffects",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "EnableVFX": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "EnableVFX",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "FaceAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "FaceAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "FrontAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "FrontAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "HairAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "HairAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "HeadAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "HeadAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "LimitBounds": {
+        "type": "Vector3",
+        "category": "Data",
+        "displayName": "LimitBounds",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "LimitMethod": {
+        "type": "Enum.AvatarSettingsAccessoryLimitMethod",
+        "category": "Data",
+        "displayName": "LimitMethod",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules",
+        "enumItems": [
+          "Scale",
+          "Remove",
+          "PreviewScale",
+          "PreviewRemove"
+        ]
+      },
+      "NeckAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "NeckAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "ShoulderAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "ShoulderAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
+      "WaistAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "WaistAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAccessoryRules"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -3736,6 +4377,173 @@
       }
     },
     "AvatarAnimationRules": {
+      "AnimationPacksMode": {
+        "type": "Enum.AvatarSettingsAnimationPacksMode",
+        "category": "Data",
+        "displayName": "AnimationPacksMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules",
+        "enumItems": [
+          "PlayerChoice",
+          "StandardR15",
+          "StandardR6"
+        ]
+      },
+      "CheerEmoteOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "CheerEmoteOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "ClimbAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "ClimbAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "Dance2EmoteOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "Dance2EmoteOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "Dance3EmoteOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "Dance3EmoteOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "DanceEmoteOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "DanceEmoteOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "FallAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "FallAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "IdleAltAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "IdleAltAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "IdleAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "IdleAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "JumpAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "JumpAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "LaughEmoteOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "LaughEmoteOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "MoodAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "MoodAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "PointEmoteOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "PointEmoteOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "RunAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "RunAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "SwimAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "SwimAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "SwimIdleAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "SwimIdleAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "WalkAnimationOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "WalkAnimationOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
+      "WaveEmoteOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "WaveEmoteOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarAnimationRules"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -3747,6 +4555,154 @@
       }
     },
     "AvatarBodyRules": {
+      "AvatarType": {
+        "type": "Enum.GameAvatarType",
+        "category": "Data",
+        "displayName": "AvatarType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules",
+        "enumItems": [
+          "R6",
+          "R15",
+          "PlayerChoice"
+        ]
+      },
+      "BuildMode": {
+        "type": "Enum.AvatarSettingsBuildMode",
+        "category": "Data",
+        "displayName": "BuildMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules",
+        "enumItems": [
+          "PlayerChoice",
+          "CustomBuild"
+        ]
+      },
+      "CustomBuildBodyType": {
+        "type": "NumberRange",
+        "category": "Data",
+        "displayName": "CustomBuildBodyType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "CustomBuildHead": {
+        "type": "NumberRange",
+        "category": "Data",
+        "displayName": "CustomBuildHead",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "CustomBuildHeight": {
+        "type": "NumberRange",
+        "category": "Data",
+        "displayName": "CustomBuildHeight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "CustomBuildProportions": {
+        "type": "NumberRange",
+        "category": "Data",
+        "displayName": "CustomBuildProportions",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "CustomBuildWidth": {
+        "type": "NumberRange",
+        "category": "Data",
+        "displayName": "CustomBuildWidth",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "CustomWorldHeight": {
+        "type": "NumberRange",
+        "category": "Data",
+        "displayName": "CustomWorldHeight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "HeadOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "HeadOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "LeftArmOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "LeftArmOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "LeftLegOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "LeftLegOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "RightArmOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "RightArmOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "RightLegOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "RightLegOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
+      "ScaleMode": {
+        "type": "Enum.AvatarSettingsScaleMode",
+        "category": "Data",
+        "displayName": "ScaleMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules",
+        "enumItems": [
+          "PlayerChoice",
+          "CustomScale"
+        ]
+      },
+      "TorsoOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "TorsoOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarBodyRules"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -3769,6 +4725,136 @@
       }
     },
     "AvatarClothingRules": {
+      "ClassicPantsOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "ClassicPantsOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "ClassicShirtOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "ClassicShirtOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "ClassicTShirtOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "ClassicTShirtOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "ClothingMode": {
+        "type": "Enum.AvatarSettingsClothingMode",
+        "category": "Data",
+        "displayName": "ClothingMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules",
+        "enumItems": [
+          "PlayerChoice",
+          "CustomLimit"
+        ]
+      },
+      "DressSkirtAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "DressSkirtAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "JacketAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "JacketAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "LeftShoeAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "LeftShoeAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "LimitBounds": {
+        "type": "Vector3",
+        "category": "Data",
+        "displayName": "LimitBounds",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "PantsAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "PantsAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "RightShoeAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "RightShoeAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "ShirtAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "ShirtAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "ShortsAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "ShortsAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "SweaterAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "SweaterAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
+      "TShirtAccessoryOverride": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "TShirtAccessoryOverride",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarClothingRules"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -3780,6 +4866,61 @@
       }
     },
     "AvatarCollisionRules": {
+      "BodyPartsCollidableOnDeath": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "BodyPartsCollidableOnDeath",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarCollisionRules"
+      },
+      "CollisionMode": {
+        "type": "Enum.AvatarSettingsCollisionMode",
+        "category": "Data",
+        "displayName": "CollisionMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarCollisionRules",
+        "enumItems": [
+          "Default",
+          "SingleCollider",
+          "Legacy"
+        ]
+      },
+      "HitboxSize": {
+        "type": "Vector3",
+        "category": "Data",
+        "displayName": "HitboxSize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarCollisionRules"
+      },
+      "SingleColliderSize": {
+        "type": "Vector3",
+        "category": "Data",
+        "displayName": "SingleColliderSize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarCollisionRules"
+      },
+      "TouchAndQueryDetectionMode": {
+        "type": "Enum.AvatarSettingsTouchAndQueryDetectionMode",
+        "category": "Data",
+        "displayName": "TouchAndQueryDetectionMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarCollisionRules",
+        "enumItems": [
+          "UseParts",
+          "UseCollider",
+          "UseHitbox"
+        ]
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -3802,6 +4943,39 @@
       }
     },
     "AvatarEditorService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "AvatarEffectDescription": {
+      "AssetId": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "AssetId",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarEffectDescription"
+      },
+      "EffectType": {
+        "type": "Enum.AvatarEffectType",
+        "category": "Data",
+        "displayName": "EffectType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "AvatarEffectDescription",
+        "enumItems": [
+          "None",
+          "Spawn"
+        ]
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -3845,6 +5019,39 @@
         "declaringClass": "Instance"
       }
     },
+    "BackendReplicatedStorage": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "BackendServerScriptService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "BackendServerStorage": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "Backpack": {
       "Archivable": {
         "type": "Bool",
@@ -3857,6 +5064,15 @@
       }
     },
     "BackpackItem": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -4957,6 +6173,20 @@
         "visible": true,
         "declaringClass": "BillboardGui"
       },
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -5884,6 +7114,15 @@
       }
     },
     "BoxHandleAdornment": {
+      "DoubleSided": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "DoubleSided",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "BoxHandleAdornment"
+      },
       "Color3": {
         "type": "Color3",
         "category": "Appearance",
@@ -6318,17 +7557,6 @@
         "declaringClass": "Instance"
       }
     },
-    "BulkImportService": {
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      }
-    },
     "BuoyancySensor": {
       "Archivable": {
         "type": "Bool",
@@ -6382,6 +7610,17 @@
         "declaringClass": "Instance"
       }
     },
+    "CallingService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "CalloutService": {
       "Archivable": {
         "type": "Bool",
@@ -6398,6 +7637,52 @@
         "type": "Ref",
         "category": "Camera",
         "displayName": "CameraSubject",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera"
+      },
+      "OrthographicMode": {
+        "type": "Enum.OrthographicMode",
+        "category": "Camera",
+        "displayName": "OrthographicMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera",
+        "enumItems": [
+          "Vertical",
+          "Horizontal",
+          "Diagonal",
+          "MaxAxis"
+        ]
+      },
+      "OrthographicSize": {
+        "type": "Float32",
+        "category": "Camera",
+        "displayName": "OrthographicSize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera"
+      },
+      "ProjectionType": {
+        "type": "Enum.ProjectionType",
+        "category": "Camera",
+        "displayName": "ProjectionType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera",
+        "enumItems": [
+          "Perspective",
+          "Orthographic"
+        ]
+      },
+      "ViewStretch": {
+        "type": "Float32",
+        "category": "Camera",
+        "displayName": "ViewStretch",
         "order": 0,
         "writable": true,
         "visible": true,
@@ -7255,6 +8540,15 @@
         "visible": true,
         "declaringClass": "Chat"
       },
+      "LoadDefaultChat": {
+        "type": "Bool",
+        "category": "Behavior",
+        "displayName": "LoadDefaultChat",
+        "order": 11,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Chat"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -7647,7 +8941,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "AutocompleteEnabled": {
@@ -7759,6 +9062,19 @@
         "uiMinimum": 0,
         "uiMaximum": 1,
         "uiNumTicks": 100
+      },
+      "TextChannelDisplayMode": {
+        "type": "Enum.TextChannelDisplayMode",
+        "category": "Behavior",
+        "displayName": "TextChannelDisplayMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ChatWindowConfiguration",
+        "enumItems": [
+          "AllTextChannels",
+          "DefaultTextChannels"
+        ]
       },
       "Enabled": {
         "type": "Bool",
@@ -8133,6 +9449,17 @@
         "declaringClass": "Instance"
       }
     },
+    "CloudClientService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "CloudCRUDService": {
       "Archivable": {
         "type": "Bool",
@@ -8301,6 +9628,26 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Instance"
+      },
+      "ColorLutContent": {
+        "type": "ContentId",
+        "category": "State",
+        "displayName": "ColorLutContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ColorCorrectionEffect"
+      },
+      "ColorLutIntensity": {
+        "type": "Float32",
+        "category": "State",
+        "displayName": "ColorLutIntensity",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ColorCorrectionEffect",
+        "uiMinimum": 0,
+        "uiMaximum": 1
       },
       "Enabled": {
         "type": "Bool",
@@ -8476,7 +9823,7 @@
         "writable": true,
         "visible": true,
         "declaringClass": "CompressorSoundEffect",
-        "uiMinimum": 0,
+        "uiMinimum": -30,
         "uiMaximum": 30,
         "uiNumTicks": 100
       },
@@ -8526,7 +9873,38 @@
         "uiNumTicks": 100
       }
     },
+    "ComputeFunctionEditingService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "ComputeFunctionService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "ConeHandleAdornment": {
+      "DoubleSided": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "DoubleSided",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ConeHandleAdornment"
+      },
       "Color3": {
         "type": "Color3",
         "category": "Appearance",
@@ -8920,9 +10298,60 @@
       }
     },
     "ControllerPartSensor": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "LadderSearchHeight": {
+        "type": "Float32",
+        "category": "Input",
+        "displayName": "LadderSearchHeight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ControllerPartSensor"
+      },
+      "LadderSearchOffset": {
+        "type": "Float32",
+        "category": "Input",
+        "displayName": "LadderSearchOffset",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ControllerPartSensor"
+      },
+      "SearchDistance": {
+        "type": "Float32",
+        "category": "Input",
+        "displayName": "SearchDistance",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ControllerPartSensor"
+      },
+      "SensorMode": {
+        "type": "Enum.SensorMode",
+        "category": "Input",
+        "displayName": "SensorMode",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ControllerPartSensor",
+        "enumItems": [
+          "Floor",
+          "Ladder",
+          "ClassicFloor",
+          "ClassicLadder"
+        ]
+      },
       "SensedMaterial": {
         "type": "Enum.Material",
-        "category": "Data",
+        "category": "Output",
         "displayName": "SensedMaterial",
         "order": 0,
         "writable": true,
@@ -8974,57 +10403,6 @@
           "Leather",
           "Plaster",
           "Rubber"
-        ]
-      },
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      },
-      "LadderSearchHeight": {
-        "type": "Float32",
-        "category": "Input",
-        "displayName": "LadderSearchHeight",
-        "order": 0,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "ControllerPartSensor"
-      },
-      "LadderSearchOffset": {
-        "type": "Float32",
-        "category": "Input",
-        "displayName": "LadderSearchOffset",
-        "order": 0,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "ControllerPartSensor"
-      },
-      "SearchDistance": {
-        "type": "Float32",
-        "category": "Input",
-        "displayName": "SearchDistance",
-        "order": 2,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "ControllerPartSensor"
-      },
-      "SensorMode": {
-        "type": "Enum.SensorMode",
-        "category": "Input",
-        "displayName": "SensorMode",
-        "order": 3,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "ControllerPartSensor",
-        "enumItems": [
-          "Floor",
-          "Ladder",
-          "ClassicFloor",
-          "ClassicLadder"
         ]
       },
       "HitNormal": {
@@ -9093,6 +10471,26 @@
       }
     },
     "ControllerService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "ControlState": {
+      "Owner": {
+        "type": "Ref",
+        "category": "Data",
+        "displayName": "Owner",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ControlState"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -9657,6 +11055,17 @@
         "declaringClass": "Instance"
       }
     },
+    "CrossDMCommandService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "CrossDMScriptChangeListener": {
       "Archivable": {
         "type": "Bool",
@@ -9739,6 +11148,567 @@
         "declaringClass": "Instance"
       }
     },
+    "CustomFaceControls": {
+      "Corrugator": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "Corrugator",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftNoseWrinkler": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "LeftNoseWrinkler",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftBrowLowerer": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "LeftBrowLowerer",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftInnerBrowRaiser": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "LeftInnerBrowRaiser",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftOuterBrowRaiser": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "LeftOuterBrowRaiser",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightBrowLowerer": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "RightBrowLowerer",
+        "order": 5,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightInnerBrowRaiser": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "RightInnerBrowRaiser",
+        "order": 6,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightNoseWrinkler": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "RightNoseWrinkler",
+        "order": 7,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightOuterBrowRaiser": {
+        "type": "Float32",
+        "category": "Brows",
+        "displayName": "RightOuterBrowRaiser",
+        "order": 8,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "EyesLookDown": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "EyesLookDown",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "EyesLookRight": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "EyesLookRight",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftCheekRaiser": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "LeftCheekRaiser",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftEyeUpperLidRaiser": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "LeftEyeUpperLidRaiser",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "EyesLookLeft": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "EyesLookLeft",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "EyesLookUp": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "EyesLookUp",
+        "order": 5,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftEyeClosed": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "LeftEyeClosed",
+        "order": 6,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightCheekRaiser": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "RightCheekRaiser",
+        "order": 7,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightEyeClosed": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "RightEyeClosed",
+        "order": 8,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightEyeUpperLidRaiser": {
+        "type": "Float32",
+        "category": "Eyes",
+        "displayName": "RightEyeUpperLidRaiser",
+        "order": 9,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "JawRight": {
+        "type": "Float32",
+        "category": "Jaw",
+        "displayName": "JawRight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "JawDrop": {
+        "type": "Float32",
+        "category": "Jaw",
+        "displayName": "JawDrop",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "JawLeft": {
+        "type": "Float32",
+        "category": "Jaw",
+        "displayName": "JawLeft",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "ChinRaiser": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "ChinRaiser",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "Funneler": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "Funneler",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "ChinRaiserUpperLip": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "ChinRaiserUpperLip",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "FlatPucker": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "FlatPucker",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftCheekPuff": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LeftCheekPuff",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftDimpler": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LeftDimpler",
+        "order": 5,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftLipCornerDown": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LeftLipCornerDown",
+        "order": 6,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftLipCornerPuller": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LeftLipCornerPuller",
+        "order": 7,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftLipStretcher": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LeftLipStretcher",
+        "order": 8,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftLowerLipDepressor": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LeftLowerLipDepressor",
+        "order": 9,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LeftUpperLipRaiser": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LeftUpperLipRaiser",
+        "order": 10,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LipPresser": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LipPresser",
+        "order": 11,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LipsTogether": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LipsTogether",
+        "order": 12,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "LowerLipSuck": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "LowerLipSuck",
+        "order": 13,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "MouthLeft": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "MouthLeft",
+        "order": 14,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "MouthRight": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "MouthRight",
+        "order": 15,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "Pucker": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "Pucker",
+        "order": 16,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightCheekPuff": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "RightCheekPuff",
+        "order": 17,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightDimpler": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "RightDimpler",
+        "order": 18,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightLipCornerDown": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "RightLipCornerDown",
+        "order": 19,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightLipCornerPuller": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "RightLipCornerPuller",
+        "order": 20,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightLipStretcher": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "RightLipStretcher",
+        "order": 21,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightLowerLipDepressor": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "RightLowerLipDepressor",
+        "order": 22,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "RightUpperLipRaiser": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "RightUpperLipRaiser",
+        "order": 23,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "UpperLipSuck": {
+        "type": "Float32",
+        "category": "Mouth",
+        "displayName": "UpperLipSuck",
+        "order": 24,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "TongueDown": {
+        "type": "Float32",
+        "category": "Tongue",
+        "displayName": "TongueDown",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "TongueOut": {
+        "type": "Float32",
+        "category": "Tongue",
+        "displayName": "TongueOut",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "TongueUp": {
+        "type": "Float32",
+        "category": "Tongue",
+        "displayName": "TongueUp",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FaceControls",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      }
+    },
     "CustomLog": {
       "Archivable": {
         "type": "Bool",
@@ -9780,6 +11750,15 @@
       }
     },
     "CylinderHandleAdornment": {
+      "DoubleSided": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "DoubleSided",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "CylinderHandleAdornment"
+      },
       "Color3": {
         "type": "Color3",
         "category": "Appearance",
@@ -10285,6 +12264,17 @@
         "declaringClass": "Instance"
       }
     },
+    "DataModelChangeLogService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "DataModelMesh": {
       "Offset": {
         "type": "Vector3",
@@ -10313,17 +12303,6 @@
         "visible": true,
         "declaringClass": "DataModelMesh"
       },
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      }
-    },
-    "DataModelPatchService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -10725,6 +12704,19 @@
       }
     },
     "Decal": {
+      "ResampleMode": {
+        "type": "Enum.ResamplerMode",
+        "category": "Appearance",
+        "displayName": "ResampleMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Decal",
+        "enumItems": [
+          "Default",
+          "Pixelated"
+        ]
+      },
       "Rotation": {
         "type": "Float32",
         "category": "Appearance",
@@ -11619,6 +13611,20 @@
       }
     },
     "DockWidgetPluginGui": {
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -12326,7 +14332,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "KeyboardModeSwitchKeyCode": {
@@ -12620,7 +14635,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "VRSwitchKeyCode": {
@@ -12914,7 +14938,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "ApplyAtCenterOfMass": {
@@ -13232,7 +15265,7 @@
         "writable": true,
         "visible": true,
         "declaringClass": "EchoSoundEffect",
-        "uiMinimum": 0.1,
+        "uiMinimum": 0.01,
         "uiMaximum": 5,
         "uiNumTicks": 100
       },
@@ -13257,7 +15290,7 @@
         "visible": true,
         "declaringClass": "EchoSoundEffect",
         "uiMinimum": -80,
-        "uiMaximum": 100,
+        "uiMaximum": 10,
         "uiNumTicks": 100
       }
     },
@@ -13614,6 +15647,17 @@
         "visible": true,
         "declaringClass": "Explosion"
       },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "ExternalIdentityService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -14378,6 +16422,28 @@
         "declaringClass": "Instance"
       }
     },
+    "FeatureMatchingService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "FeatureMatchingTable": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "FeatureRestrictionManager": {
       "Archivable": {
         "type": "Bool",
@@ -14387,6 +16453,102 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Instance"
+      }
+    },
+    "FeatureSearchParams": {
+      "AnchorCostScale": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "AnchorCostScale",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "AnchorIgnoresTagFilters": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "AnchorIgnoresTagFilters",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "AnchorRow": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "AnchorRow",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "MaxDistance": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "MaxDistance",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "MaxResults": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "MaxResults",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "NormalizationKey": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "NormalizationKey",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "ReturnChannelCosts": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "ReturnChannelCosts",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "SelectionMode": {
+        "type": "Enum.FeatureSelectionMode",
+        "category": "Data",
+        "displayName": "SelectionMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams",
+        "enumItems": [
+          "Nearest",
+          "WeightedRandom"
+        ]
+      },
+      "SelectionSeed": {
+        "type": "Int64",
+        "category": "Data",
+        "displayName": "SelectionSeed",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
+      },
+      "SelectionTemperature": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "SelectionTemperature",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FeatureSearchParams"
       }
     },
     "File": {
@@ -14485,6 +16647,17 @@
         "declaringClass": "Instance"
       }
     },
+    "FilePickerService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "FileSyncReplicationService": {
       "Archivable": {
         "type": "Bool",
@@ -14564,6 +16737,15 @@
       }
     },
     "Flag": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -14967,7 +17149,8 @@
           "Block",
           "Cylinder",
           "Wedge",
-          "CornerWedge"
+          "CornerWedge",
+          "Capsule"
         ]
       },
       "CustomPhysicalProperties": {
@@ -15411,6 +17594,146 @@
       }
     },
     "Folder": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Folder"
+      },
+      "IconTint": {
+        "type": "Color3",
+        "category": "Appearance",
+        "displayName": "IconTint",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Folder"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "FollowRotationBoneBehavior": {
+      "CounterRotate": {
+        "type": "Bool",
+        "category": "Behavior",
+        "displayName": "CounterRotate",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowRotationBoneBehavior"
+      },
+      "Driver": {
+        "type": "Ref",
+        "category": "Behavior",
+        "displayName": "Driver",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowRotationBoneBehavior"
+      },
+      "Weight": {
+        "type": "Float32",
+        "category": "Behavior",
+        "displayName": "Weight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowRotationBoneBehavior"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "FollowTwistBoneBehavior": {
+      "Axis": {
+        "type": "Enum.Axis",
+        "category": "Behavior",
+        "displayName": "Axis",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowTwistBoneBehavior",
+        "enumItems": [
+          "X",
+          "Y",
+          "Z"
+        ]
+      },
+      "AxisMode": {
+        "type": "Enum.FollowTwistBoneAxisMode",
+        "category": "Behavior",
+        "displayName": "AxisMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowTwistBoneBehavior",
+        "enumItems": [
+          "Local",
+          "Follower",
+          "StartToEndBone"
+        ]
+      },
+      "CounterRotate": {
+        "type": "Bool",
+        "category": "Behavior",
+        "displayName": "CounterRotate",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowTwistBoneBehavior"
+      },
+      "Driver": {
+        "type": "Ref",
+        "category": "Behavior",
+        "displayName": "Driver",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowTwistBoneBehavior"
+      },
+      "EndBone": {
+        "type": "Ref",
+        "category": "Behavior",
+        "displayName": "EndBone",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowTwistBoneBehavior"
+      },
+      "StartBone": {
+        "type": "Ref",
+        "category": "Behavior",
+        "displayName": "StartBone",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowTwistBoneBehavior"
+      },
+      "Weight": {
+        "type": "Float32",
+        "category": "Behavior",
+        "displayName": "Weight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "FollowTwistBoneBehavior"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -16235,6 +18558,39 @@
         "declaringClass": "Instance"
       }
     },
+    "FriendsCallingInstance": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "FriendsCallingParticipant": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "FriendsCallingService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "FriendService": {
       "Archivable": {
         "type": "Bool",
@@ -16256,6 +18612,17 @@
         "visible": true,
         "declaringClass": "FunctionalTest"
       },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "GameDownloaderService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -16300,6 +18667,24 @@
       }
     },
     "GeneratedFolder": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Folder"
+      },
+      "IconTint": {
+        "type": "Color3",
+        "category": "Appearance",
+        "displayName": "IconTint",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Folder"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -17677,6 +20062,20 @@
           "TopbarSafeInsets"
         ]
       },
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -18549,6 +20948,17 @@
         "declaringClass": "Instance"
       }
     },
+    "HiddenPlayerService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "HiddenSurfaceRemovalAsset": {
       "Archivable": {
         "type": "Bool",
@@ -18922,6 +21332,15 @@
       }
     },
     "HopperBin": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -19777,6 +22196,15 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Instance"
+      },
+      "OriginOffset": {
+        "type": "CFrame",
+        "category": "Data",
+        "displayName": "OriginOffset",
+        "order": 1117,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "HumanoidRigDescription"
       },
       "LeftToeBase": {
         "type": "Ref",
@@ -21453,6 +23881,15 @@
       }
     },
     "ImageHandleAdornment": {
+      "DoubleSided": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "DoubleSided",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ImageHandleAdornment"
+      },
       "Color3": {
         "type": "Color3",
         "category": "Appearance",
@@ -22141,7 +24578,8 @@
           "Direction1D",
           "Direction2D",
           "Direction3D",
-          "ViewportPosition"
+          "ViewportPosition",
+          "CFrame"
         ]
       },
       "Archivable": {
@@ -22152,6 +24590,15 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Instance"
+      },
+      "DisplayName": {
+        "type": "String",
+        "category": "Display",
+        "displayName": "DisplayName",
+        "order": 281,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "InputAction"
       }
     },
     "InputActionLabel": {
@@ -22598,6 +25045,15 @@
       }
     },
     "InputBinding": {
+      "Deadzone": {
+        "type": "NumberRange",
+        "category": "Behavior",
+        "displayName": "Deadzone",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "InputBinding"
+      },
       "PrimaryModifier": {
         "type": "Enum.KeyCode",
         "category": "Behavior",
@@ -22889,7 +25345,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "SecondaryModifier": {
@@ -23183,7 +25648,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Type": {
@@ -23499,7 +25973,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "PressedThreshold": {
@@ -23874,7 +26357,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Forward": {
@@ -24168,7 +26660,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Left": {
@@ -24462,7 +26963,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Up": {
@@ -24756,7 +27266,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Backward": {
@@ -25050,7 +27569,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Right": {
@@ -25344,7 +27872,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Archivable": {
@@ -25403,6 +27940,17 @@
         "visible": true,
         "declaringClass": "InputContext"
       },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "InputDebugService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -25705,7 +28253,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "Position": {
@@ -25782,6 +28339,17 @@
           "Cancel",
           "None"
         ]
+      }
+    },
+    "InputReplayService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
       }
     },
     "InsertService": {
@@ -25875,6 +28443,17 @@
         "declaringClass": "Instance"
       }
     },
+    "InstanceRegistryService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "IntConstrainedValue": {
       "MaxValue": {
         "type": "Int64",
@@ -25913,6 +28492,17 @@
         "declaringClass": "Instance"
       }
     },
+    "IntegrityService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "IntentService": {
       "Archivable": {
         "type": "Bool",
@@ -25936,6 +28526,28 @@
       }
     },
     "InternalMessagingServiceVerifier": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "InternalSyncItem": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "InternalSyncService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -26691,6 +29303,20 @@
       }
     },
     "LayerCollector": {
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -26873,6 +29499,31 @@
       }
     },
     "Lighting": {
+      "AmbientOcclusionIntensity": {
+        "type": "Float32",
+        "category": "Ambient Occlusion",
+        "displayName": "AmbientOcclusionIntensity",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Lighting",
+        "uiMinimum": 0,
+        "uiMaximum": 1,
+        "uiNumTicks": 100
+      },
+      "LightAttenuationMode": {
+        "type": "Enum.LightAttenuationMode",
+        "category": "Appearance",
+        "displayName": "LightAttenuationMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Lighting",
+        "enumItems": [
+          "Legacy",
+          "Realistic"
+        ]
+      },
       "Ambient": {
         "type": "Color3",
         "category": "Appearance",
@@ -26965,6 +29616,28 @@
         "uiMinimum": 0,
         "uiMaximum": 1,
         "uiNumTicks": 100
+      },
+      "LightingStyle": {
+        "type": "Enum.LightingStyle",
+        "category": "Appearance",
+        "displayName": "LightingStyle",
+        "order": 279,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Lighting",
+        "enumItems": [
+          "Realistic",
+          "Soft"
+        ]
+      },
+      "PrioritizeLightingQuality": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "PrioritizeLightingQuality",
+        "order": 280,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Lighting"
       },
       "ClockTime": {
         "type": "Float32",
@@ -27459,6 +30132,17 @@
         "declaringClass": "Instance"
       }
     },
+    "LinkedInstanceService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "LinkingService": {
       "Archivable": {
         "type": "Bool",
@@ -27482,6 +30166,17 @@
       }
     },
     "LiveSyncService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "LoadedFileService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -29525,6 +32220,15 @@
       }
     },
     "Model": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -29611,6 +32315,17 @@
         "declaringClass": "PVInstance"
       }
     },
+    "ModelInfoService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "ModerationService": {
       "Archivable": {
         "type": "Bool",
@@ -29623,6 +32338,17 @@
       }
     },
     "ModuleScript": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "MomentsService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -29919,6 +32645,271 @@
       }
     },
     "MultipleDocumentInterfaceInstance": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "NavigationGenerator": {
+      "CFrame": {
+        "type": "CFrame",
+        "category": "Data",
+        "displayName": "CFrame",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationGenerator"
+      },
+      "Enabled": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Enabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationGenerator"
+      },
+      "GenerationScope": {
+        "type": "Enum.NavigationGenerationScope",
+        "category": "Data",
+        "displayName": "GenerationScope",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationGenerator",
+        "enumItems": [
+          "All",
+          "Include",
+          "Agent"
+        ]
+      },
+      "Position": {
+        "type": "Vector3",
+        "category": "Data",
+        "displayName": "Position",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationGenerator"
+      },
+      "Radius": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "Radius",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationGenerator"
+      },
+      "WorldCFrame": {
+        "type": "CFrame",
+        "category": "Data",
+        "displayName": "WorldCFrame",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationGenerator"
+      },
+      "WorldPosition": {
+        "type": "Vector3",
+        "category": "Data",
+        "displayName": "WorldPosition",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationGenerator"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "NavigationLink": {
+      "Bidirectional": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Bidirectional",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationLink"
+      },
+      "EndAttachment": {
+        "type": "Ref",
+        "category": "Data",
+        "displayName": "EndAttachment",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationLink"
+      },
+      "StartAttachment": {
+        "type": "Ref",
+        "category": "Data",
+        "displayName": "StartAttachment",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationLink"
+      },
+      "TraversalType": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "TraversalType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationLink"
+      },
+      "Label": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "Label",
+        "order": 627,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationLink"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "NavigationMeshConfiguration": {
+      "AgentHeight": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "AgentHeight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationMeshConfiguration"
+      },
+      "AgentMaxSlopeAngle": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "AgentMaxSlopeAngle",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationMeshConfiguration"
+      },
+      "AgentMaxStepHeight": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "AgentMaxStepHeight",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationMeshConfiguration"
+      },
+      "AgentRadius": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "AgentRadius",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationMeshConfiguration"
+      },
+      "SupportedMaterials": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "SupportedMaterials",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationMeshConfiguration"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "NavigationModifier": {
+      "ClearanceScale": {
+        "type": "Float32",
+        "category": "Data",
+        "displayName": "ClearanceScale",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationModifier"
+      },
+      "Mode": {
+        "type": "Enum.NavigationModifierMode",
+        "category": "Data",
+        "displayName": "Mode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationModifier",
+        "enumItems": [
+          "Obstacle",
+          "Ignored",
+          "Excluded"
+        ]
+      },
+      "Label": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "Label",
+        "order": 627,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationModifier"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "NavigationPathFollower": {
+      "AutoGenerateNavigation": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "AutoGenerateNavigation",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "NavigationPathFollower"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "NavigationService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -31211,7 +34202,8 @@
           "Block",
           "Cylinder",
           "Wedge",
-          "CornerWedge"
+          "CornerWedge",
+          "Capsule"
         ]
       },
       "CustomPhysicalProperties": {
@@ -31470,6 +34462,17 @@
       }
     },
     "ParticleEmitter": {
+      "AlphaErosion": {
+        "type": "NumberSequence",
+        "category": "Appearance",
+        "displayName": "AlphaErosion",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
       "Color": {
         "type": "ColorSequence",
         "category": "Appearance",
@@ -31744,6 +34747,196 @@
           "Surface"
         ]
       },
+      "DetailEnabled": {
+        "type": "Bool",
+        "category": "Emitterdetail",
+        "displayName": "DetailEnabled",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter"
+      },
+      "DetailContent": {
+        "type": "ContentId",
+        "category": "Emitterdetail",
+        "displayName": "DetailContent",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter"
+      },
+      "DetailSize": {
+        "type": "NumberSequence",
+        "category": "Emitterdetail",
+        "displayName": "DetailSize",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": 0.01,
+        "uiMaximum": 10
+      },
+      "DetailSquash": {
+        "type": "NumberSequence",
+        "category": "Emitterdetail",
+        "displayName": "DetailSquash",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -3,
+        "uiMaximum": 3
+      },
+      "DetailScrollSpeedX": {
+        "type": "NumberSequence",
+        "category": "Emitterdetail",
+        "displayName": "DetailScrollSpeedX",
+        "order": 5,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -1,
+        "uiMaximum": 1
+      },
+      "DetailScrollSpeedY": {
+        "type": "NumberSequence",
+        "category": "Emitterdetail",
+        "displayName": "DetailScrollSpeedY",
+        "order": 6,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -1,
+        "uiMaximum": 1
+      },
+      "DetailRotation": {
+        "type": "NumberRange",
+        "category": "Emitterdetail",
+        "displayName": "DetailRotation",
+        "order": 7,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -360,
+        "uiMaximum": 360
+      },
+      "DetailRotSpeed": {
+        "type": "NumberRange",
+        "category": "Emitterdetail",
+        "displayName": "DetailRotSpeed",
+        "order": 8,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -360,
+        "uiMaximum": 360
+      },
+      "WarpEnabled": {
+        "type": "Bool",
+        "category": "Emitterwarp",
+        "displayName": "WarpEnabled",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter"
+      },
+      "WarpContent": {
+        "type": "ContentId",
+        "category": "Emitterwarp",
+        "displayName": "WarpContent",
+        "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter"
+      },
+      "WarpSize": {
+        "type": "NumberSequence",
+        "category": "Emitterwarp",
+        "displayName": "WarpSize",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": 0.01,
+        "uiMaximum": 10
+      },
+      "WarpSquash": {
+        "type": "NumberSequence",
+        "category": "Emitterwarp",
+        "displayName": "WarpSquash",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -3,
+        "uiMaximum": 3
+      },
+      "WarpScrollSpeedX": {
+        "type": "NumberSequence",
+        "category": "Emitterwarp",
+        "displayName": "WarpScrollSpeedX",
+        "order": 5,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -1,
+        "uiMaximum": 1
+      },
+      "WarpScrollSpeedY": {
+        "type": "NumberSequence",
+        "category": "Emitterwarp",
+        "displayName": "WarpScrollSpeedY",
+        "order": 6,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -1,
+        "uiMaximum": 1
+      },
+      "WarpRotation": {
+        "type": "NumberRange",
+        "category": "Emitterwarp",
+        "displayName": "WarpRotation",
+        "order": 7,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -360,
+        "uiMaximum": 360
+      },
+      "WarpRotSpeed": {
+        "type": "NumberRange",
+        "category": "Emitterwarp",
+        "displayName": "WarpRotSpeed",
+        "order": 8,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": -360,
+        "uiMaximum": 360
+      },
+      "BaseWarpStrength": {
+        "type": "NumberSequence",
+        "category": "Emitterwarp",
+        "displayName": "BaseWarpStrength",
+        "order": 9,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "DetailWarpStrength": {
+        "type": "NumberSequence",
+        "category": "Emitterwarp",
+        "displayName": "DetailWarpStrength",
+        "order": 10,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
       "FlipbookBlendFrames": {
         "type": "Bool",
         "category": "Flipbook",
@@ -31891,6 +35084,353 @@
         "writable": true,
         "visible": true,
         "declaringClass": "ParticleEmitter"
+      }
+    },
+    "ParticleEmitter2D": {
+      "Blend": {
+        "type": "Float32",
+        "category": "Appearance",
+        "displayName": "Blend",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "Brightness": {
+        "type": "Float32",
+        "category": "Appearance",
+        "displayName": "Brightness",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 10,
+        "uiNumTicks": 2000
+      },
+      "Color": {
+        "type": "ColorSequence",
+        "category": "Appearance",
+        "displayName": "Color",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "LightInfluence": {
+        "type": "Float32",
+        "category": "Appearance",
+        "displayName": "LightInfluence",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "Size": {
+        "type": "NumberSequence",
+        "category": "Appearance",
+        "displayName": "Size",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 256
+      },
+      "Transparency": {
+        "type": "NumberSequence",
+        "category": "Appearance",
+        "displayName": "Transparency",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 1
+      },
+      "ZIndex": {
+        "type": "Int32",
+        "category": "Appearance",
+        "displayName": "ZIndex",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "Squash": {
+        "type": "NumberSequence",
+        "category": "Appearance",
+        "displayName": "Squash",
+        "order": 172,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": -3,
+        "uiMaximum": 3
+      },
+      "TextureContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "TextureContent",
+        "order": 291,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "EmissionAngle": {
+        "type": "Float32",
+        "category": "Emission",
+        "displayName": "EmissionAngle",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": -180,
+        "uiMaximum": 180,
+        "uiNumTicks": 72
+      },
+      "EmissionMode": {
+        "type": "Enum.ParticleEmitter2DEmissionMode",
+        "category": "Emission",
+        "displayName": "EmissionMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "enumItems": [
+          "Point",
+          "BoundingBox"
+        ]
+      },
+      "EmissionOffset": {
+        "type": "Vector2",
+        "category": "Emission",
+        "displayName": "EmissionOffset",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "EmissionSpread": {
+        "type": "Vector2",
+        "category": "Emission",
+        "displayName": "EmissionSpread",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "Enabled": {
+        "type": "Bool",
+        "category": "Emission",
+        "displayName": "Enabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "Rate": {
+        "type": "Float32",
+        "category": "Emission",
+        "displayName": "Rate",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 100,
+        "uiNumTicks": 100
+      },
+      "Rotation": {
+        "type": "NumberRange",
+        "category": "Emission",
+        "displayName": "Rotation",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": -180,
+        "uiMaximum": 180,
+        "uiNumTicks": 72
+      },
+      "Speed": {
+        "type": "NumberRange",
+        "category": "Emission",
+        "displayName": "Speed",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 500,
+        "uiNumTicks": 100
+      },
+      "Lifetime": {
+        "type": "NumberRange",
+        "category": "Emission",
+        "displayName": "Lifetime",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 5
+      },
+      "RotSpeed": {
+        "type": "NumberRange",
+        "category": "Emission",
+        "displayName": "RotSpeed",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": -360,
+        "uiMaximum": 360,
+        "uiNumTicks": 72
+      },
+      "SpreadAngle": {
+        "type": "Float32",
+        "category": "Emission",
+        "displayName": "SpreadAngle",
+        "order": 7,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 180,
+        "uiNumTicks": 72
+      },
+      "FlipbookBlendFrames": {
+        "type": "Bool",
+        "category": "Flipbook",
+        "displayName": "FlipbookBlendFrames",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "FlipbookLayout": {
+        "type": "Enum.ParticleFlipbookLayout",
+        "category": "Flipbook",
+        "displayName": "FlipbookLayout",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "enumItems": [
+          "None",
+          "Grid2x2",
+          "Grid4x4",
+          "Grid8x8",
+          "Custom"
+        ]
+      },
+      "FlipbookFramerate": {
+        "type": "NumberRange",
+        "category": "Flipbook",
+        "displayName": "FlipbookFramerate",
+        "order": 1,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 30,
+        "uiNumTicks": 100
+      },
+      "FlipbookMode": {
+        "type": "Enum.ParticleFlipbookMode",
+        "category": "Flipbook",
+        "displayName": "FlipbookMode",
+        "order": 3,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "enumItems": [
+          "Loop",
+          "OneShot",
+          "PingPong",
+          "Random"
+        ]
+      },
+      "FlipbookStartRandom": {
+        "type": "Bool",
+        "category": "Flipbook",
+        "displayName": "FlipbookStartRandom",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "FlipbookSizeX": {
+        "type": "Int32",
+        "category": "Flipbook",
+        "displayName": "FlipbookSizeX",
+        "order": 5,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "FlipbookSizeY": {
+        "type": "Int32",
+        "category": "Flipbook",
+        "displayName": "FlipbookSizeY",
+        "order": 6,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "Acceleration": {
+        "type": "Vector2",
+        "category": "Motion",
+        "displayName": "Acceleration",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "Drag": {
+        "type": "Float32",
+        "category": "Motion",
+        "displayName": "Drag",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 5
+      },
+      "LockedToParent": {
+        "type": "Bool",
+        "category": "Particles",
+        "displayName": "LockedToParent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D"
+      },
+      "TimeScale": {
+        "type": "Float32",
+        "category": "Particles",
+        "displayName": "TimeScale",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ParticleEmitter2D",
+        "uiMinimum": 0,
+        "uiMaximum": 1
       }
     },
     "PartOperation": {
@@ -32679,6 +36219,48 @@
         "declaringClass": "Instance"
       }
     },
+    "PhysicsActivitySensor": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "Position": {
+        "type": "Vector3",
+        "category": "Input",
+        "displayName": "Position",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "PhysicsActivitySensor"
+      },
+      "Size": {
+        "type": "Vector3",
+        "category": "Input",
+        "displayName": "Size",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "PhysicsActivitySensor"
+      },
+      "UpdateType": {
+        "type": "Enum.SensorUpdateType",
+        "category": "Settings",
+        "displayName": "UpdateType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "SensorBase",
+        "enumItems": [
+          "OnRead",
+          "Manual"
+        ]
+      }
+    },
     "PhysicsService": {
       "Archivable": {
         "type": "Bool",
@@ -32704,6 +36286,15 @@
         "type": "Bool",
         "category": "Display",
         "displayName": "AreAnchorsShown",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "PhysicsSettings"
+      },
+      "DrawShapecast": {
+        "type": "Bool",
+        "category": "Display",
+        "displayName": "DrawShapecast",
         "order": 0,
         "writable": true,
         "visible": true,
@@ -32997,6 +36588,17 @@
       }
     },
     "PlaceAssetIdsService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "PlaceSettings": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -33368,7 +36970,8 @@
           "Block",
           "Cylinder",
           "Wedge",
-          "CornerWedge"
+          "CornerWedge",
+          "Capsule"
         ]
       },
       "CustomPhysicalProperties": {
@@ -33881,49 +37484,7 @@
         "declaringClass": "Player"
       }
     },
-    "PlayerControlState": {
-      "Owner": {
-        "type": "Ref",
-        "category": "Data",
-        "displayName": "Owner",
-        "order": 0,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "PlayerControlState"
-      },
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      }
-    },
     "PlayerData": {
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      }
-    },
-    "PlayerDataRecord": {
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      }
-    },
-    "PlayerDataRecordConfig": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -33943,20 +37504,6 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Instance"
-      },
-      "LoadFailureBehavior": {
-        "type": "Enum.PlayerDataLoadFailureBehavior",
-        "category": "Data",
-        "displayName": "LoadFailureBehavior",
-        "order": 1151,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "PlayerDataService",
-        "enumItems": [
-          "Failure",
-          "FallbackToDefault",
-          "Kick"
-        ]
       }
     },
     "PlayerEmulatorService": {
@@ -34082,6 +37629,44 @@
         "writable": true,
         "visible": true,
         "declaringClass": "Mouse"
+      }
+    },
+    "PlayerRole": {
+      "Color": {
+        "type": "Color3",
+        "category": "Appearance",
+        "displayName": "Color",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "PlayerRole"
+      },
+      "Priority": {
+        "type": "Int32",
+        "category": "Behavior",
+        "displayName": "Priority",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "PlayerRole"
+      },
+      "Text": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "Text",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "PlayerRole"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
       }
     },
     "Players": {
@@ -34220,6 +37805,20 @@
       }
     },
     "PluginGui": {
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -34461,6 +38060,17 @@
       }
     },
     "PluginPolicyService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "PluginService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -34955,6 +38565,15 @@
       }
     },
     "ProceduralModel": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -35070,7 +38689,27 @@
         "declaringClass": "Instance"
       }
     },
+    "ProjectService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "ProximityPrompt": {
+      "CollisionGroup": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "CollisionGroup",
+        "order": 4,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "ProximityPrompt"
+      },
       "ActionText": {
         "type": "String",
         "category": "Data",
@@ -35403,7 +39042,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "HoldDuration": {
@@ -35706,7 +39354,16 @@
           "ButtonUp",
           "ButtonDown",
           "ButtonLeft",
-          "ButtonRight"
+          "ButtonRight",
+          "RotationRate",
+          "PitchRate",
+          "YawRate",
+          "RollRate",
+          "LinearAcceleration",
+          "Gravity",
+          "PitchTilt",
+          "RollTilt",
+          "SpatialOrientation"
         ]
       },
       "MaxActivationDistance": {
@@ -35921,6 +39578,15 @@
       }
     },
     "PyramidHandleAdornment": {
+      "DoubleSided": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "DoubleSided",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "PyramidHandleAdornment"
+      },
       "Color3": {
         "type": "Color3",
         "category": "Appearance",
@@ -36059,7 +39725,43 @@
         "declaringClass": "PyramidHandleAdornment"
       }
     },
+    "QueueMessage": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "QueueService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "QWidgetPluginGui": {
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -39174,6 +42876,20 @@
           "TopbarSafeInsets"
         ]
       },
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -39517,6 +43233,17 @@
       }
     },
     "ScriptDebuggerService": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "ScriptDiagnosticsService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -40380,7 +44107,8 @@
           "Block",
           "Cylinder",
           "Wedge",
-          "CornerWedge"
+          "CornerWedge",
+          "Capsule"
         ]
       },
       "CustomPhysicalProperties": {
@@ -41061,6 +44789,17 @@
         "declaringClass": "Instance"
       }
     },
+    "SessionStorage": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "SharedTableRegistry": {
       "Archivable": {
         "type": "Bool",
@@ -41413,7 +45152,8 @@
           "Block",
           "Cylinder",
           "Wedge",
-          "CornerWedge"
+          "CornerWedge",
+          "Capsule"
         ]
       },
       "CustomPhysicalProperties": {
@@ -42222,17 +45962,6 @@
         "declaringClass": "Instance"
       }
     },
-    "SnippetService": {
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      }
-    },
     "SocialService": {
       "Archivable": {
         "type": "Bool",
@@ -42261,6 +45990,15 @@
         "category": "Asset",
         "displayName": "SoundId",
         "order": 2,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Sound"
+      },
+      "AudioContent": {
+        "type": "ContentId",
+        "category": "Asset",
+        "displayName": "AudioContent",
+        "order": 8,
         "writable": true,
         "visible": true,
         "declaringClass": "Sound"
@@ -42960,7 +46698,8 @@
           "Block",
           "Cylinder",
           "Wedge",
-          "CornerWedge"
+          "CornerWedge",
+          "Capsule"
         ]
       },
       "CustomPhysicalProperties": {
@@ -43296,6 +47035,15 @@
       }
     },
     "SphereHandleAdornment": {
+      "DoubleSided": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "DoubleSided",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "SphereHandleAdornment"
+      },
       "Color3": {
         "type": "Color3",
         "category": "Appearance",
@@ -43684,6 +47432,17 @@
         "declaringClass": "Instance"
       }
     },
+    "StandardQueue": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "StarterCharacterScripts": {
       "Archivable": {
         "type": "Bool",
@@ -43719,6 +47478,20 @@
           "Default",
           "Disabled",
           "Enabled"
+        ]
+      },
+      "InteractionMode": {
+        "type": "Enum.UIInteractionMode",
+        "category": "Behavior",
+        "displayName": "InteractionMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "StarterGui",
+        "enumItems": [
+          "AllowUserChoice",
+          "FocusSelection",
+          "VirtualCursor"
         ]
       },
       "RtlTextSupport": {
@@ -44082,6 +47855,42 @@
       }
     },
     "StateMachineTransitionDefinition": {
+      "Priority": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "Priority",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "StateMachineTransitionDefinition"
+      },
+      "TransitionId": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "TransitionId",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "StateMachineTransitionDefinition"
+      },
+      "From": {
+        "type": "Ref",
+        "category": "Data",
+        "displayName": "From",
+        "order": 480,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "StateMachineTransitionDefinition"
+      },
+      "To": {
+        "type": "Ref",
+        "category": "Data",
+        "displayName": "To",
+        "order": 482,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "StateMachineTransitionDefinition"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -44115,6 +47924,15 @@
       }
     },
     "Status": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -44512,15 +48330,6 @@
         "category": "Lua Debugger",
         "displayName": "LuaDebuggerEnabled",
         "order": 1,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Studio"
-      },
-      "PluginDebuggingEnabled": {
-        "type": "Bool",
-        "category": "Lua Debugger",
-        "displayName": "PluginDebuggingEnabled",
-        "order": 3,
         "writable": true,
         "visible": true,
         "declaringClass": "Studio"
@@ -45931,6 +49740,51 @@
         "visible": true,
         "declaringClass": "SurfaceAppearance"
       },
+      "ColorMapContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ColorMapContent",
+        "order": 306,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "SurfaceAppearance"
+      },
+      "MetalnessMapContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "MetalnessMapContent",
+        "order": 307,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "SurfaceAppearance"
+      },
+      "NormalMapContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "NormalMapContent",
+        "order": 308,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "SurfaceAppearance"
+      },
+      "RoughnessMapContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "RoughnessMapContent",
+        "order": 309,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "SurfaceAppearance"
+      },
+      "SurfaceSlot": {
+        "type": "Int32",
+        "category": "Data",
+        "displayName": "SurfaceSlot",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "SurfaceAppearance"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -45959,6 +49813,20 @@
         "writable": true,
         "visible": true,
         "declaringClass": "SurfaceGui"
+      },
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
       },
       "Enabled": {
         "type": "Bool",
@@ -46207,6 +50075,20 @@
       }
     },
     "SurfaceGuiBase": {
+      "InputSinkEnabled": {
+        "type": "Enum.RolloutState",
+        "category": "Data",
+        "displayName": "InputSinkEnabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "LayerCollector",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Data",
@@ -46782,11 +50664,29 @@
       }
     },
     "TeleportOptions": {
-      "ReservedServerAccessCode": {
+      "ForcePublicServer": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "ForcePublicServer",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TeleportOptions"
+      },
+      "ReservedServerId": {
         "type": "String",
         "category": "Data",
-        "displayName": "ReservedServerAccessCode",
-        "order": 767,
+        "displayName": "ReservedServerId",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TeleportOptions"
+      },
+      "VipServerId": {
+        "type": "String",
+        "category": "Data",
+        "displayName": "VipServerId",
+        "order": 702,
         "writable": true,
         "visible": true,
         "declaringClass": "TeleportOptions"
@@ -46796,15 +50696,6 @@
         "category": "Data",
         "displayName": "ServerInstanceId",
         "order": 768,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "TeleportOptions"
-      },
-      "ShouldReserveServer": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "ShouldReserveServer",
-        "order": 769,
         "writable": true,
         "visible": true,
         "declaringClass": "TeleportOptions"
@@ -47519,7 +51410,7 @@
         "declaringClass": "Instance"
       }
     },
-    "TestCase": {
+    "TestCoordinatorService": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -48824,6 +52715,15 @@
       }
     },
     "TextChannel": {
+      "AddPlayersOnJoin": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "AddPlayersOnJoin",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextChannel"
+      },
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -48835,6 +52735,33 @@
       }
     },
     "TextChannelWindow": {
+      "FontFace": {
+        "type": "Font",
+        "category": "Appearance",
+        "displayName": "FontFace",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextChannelWindow"
+      },
+      "ShowAvatars": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "ShowAvatars",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextChannelWindow"
+      },
+      "UseDefaultFont": {
+        "type": "Bool",
+        "category": "Appearance",
+        "displayName": "UseDefaultFont",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextChannelWindow"
+      },
       "SelectionImageObject": {
         "type": "Ref",
         "category": "Appearance",
@@ -49187,6 +53114,29 @@
       }
     },
     "TextChatCommand": {
+      "DeliverMessage": {
+        "type": "Bool",
+        "category": "Behavior",
+        "displayName": "DeliverMessage",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextChatCommand"
+      },
+      "MatchMode": {
+        "type": "Enum.TextChatCommandMatchMode",
+        "category": "Behavior",
+        "displayName": "MatchMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextChatCommand",
+        "enumItems": [
+          "StartsWith",
+          "Exact",
+          "WholeWord"
+        ]
+      },
       "Enabled": {
         "type": "Bool",
         "category": "Behavior",
@@ -49421,6 +53371,35 @@
         "writable": true,
         "visible": true,
         "declaringClass": "TextChatService"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      },
+      "ChatTranslationEnabled": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "ChatTranslationEnabled",
+        "order": 1053,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextChatService"
+      }
+    },
+    "TextDocument": {
+      "TextContent": {
+        "type": "ContentId",
+        "category": "Data",
+        "displayName": "TextContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "TextDocument"
       },
       "Archivable": {
         "type": "Bool",
@@ -50061,6 +54040,19 @@
       }
     },
     "Texture": {
+      "ResampleMode": {
+        "type": "Enum.ResamplerMode",
+        "category": "Appearance",
+        "displayName": "ResampleMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Decal",
+        "enumItems": [
+          "Default",
+          "Pixelated"
+        ]
+      },
       "Rotation": {
         "type": "Float32",
         "category": "Appearance",
@@ -50357,6 +54349,15 @@
       }
     },
     "Tool": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -52140,6 +56141,61 @@
         "declaringClass": "Instance"
       }
     },
+    "UIBlur": {
+      "Color": {
+        "type": "Color3",
+        "category": "Appearance",
+        "displayName": "Color",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIBlur"
+      },
+      "Strength": {
+        "type": "Enum.UIBlurStrength",
+        "category": "Appearance",
+        "displayName": "Strength",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIBlur",
+        "enumItems": [
+          "Light",
+          "Medium",
+          "Heavy"
+        ]
+      },
+      "Transparency": {
+        "type": "Float32",
+        "category": "Appearance",
+        "displayName": "Transparency",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIBlur",
+        "uiMinimum": 0,
+        "uiMaximum": 1,
+        "uiNumTicks": 100
+      },
+      "Enabled": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Enabled",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIBlur"
+      },
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "UIComponent": {
       "Archivable": {
         "type": "Bool",
@@ -52219,6 +56275,15 @@
       }
     },
     "UIDragDetector": {
+      "Selectable": {
+        "type": "Bool",
+        "category": "Behavior",
+        "displayName": "Selectable",
+        "order": 9,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIDragDetector"
+      },
       "BoundingBehavior": {
         "type": "Enum.UIDragDetectorBoundingBehavior",
         "category": "Behavior",
@@ -52531,6 +56596,47 @@
       }
     },
     "UIGradient": {
+      "Scale": {
+        "type": "Float32",
+        "category": "Appearance",
+        "displayName": "Scale",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIGradient",
+        "uiMinimum": 0,
+        "uiMaximum": 10,
+        "uiNumTicks": 100
+      },
+      "TileMode": {
+        "type": "Enum.GradientTileMode",
+        "category": "Appearance",
+        "displayName": "TileMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIGradient",
+        "enumItems": [
+          "Clamp",
+          "Repeat",
+          "Mirror"
+        ]
+      },
+      "Type": {
+        "type": "Enum.GradientType",
+        "category": "Appearance",
+        "displayName": "Type",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "UIGradient",
+        "enumItems": [
+          "Linear",
+          "Radial",
+          "Conical",
+          "Elliptical"
+        ]
+      },
       "Color": {
         "type": "ColorSequence",
         "category": "Appearance",
@@ -53038,7 +57144,9 @@
           "Elastic",
           "Exponential",
           "Circular",
-          "Cubic"
+          "Cubic",
+          "Bezier",
+          "Spring"
         ]
       },
       "Padding": {
@@ -56184,6 +60292,52 @@
         "visible": true,
         "declaringClass": "Camera"
       },
+      "OrthographicMode": {
+        "type": "Enum.OrthographicMode",
+        "category": "Camera",
+        "displayName": "OrthographicMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera",
+        "enumItems": [
+          "Vertical",
+          "Horizontal",
+          "Diagonal",
+          "MaxAxis"
+        ]
+      },
+      "OrthographicSize": {
+        "type": "Float32",
+        "category": "Camera",
+        "displayName": "OrthographicSize",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera"
+      },
+      "ProjectionType": {
+        "type": "Enum.ProjectionType",
+        "category": "Camera",
+        "displayName": "ProjectionType",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera",
+        "enumItems": [
+          "Perspective",
+          "Orthographic"
+        ]
+      },
+      "ViewStretch": {
+        "type": "Float32",
+        "category": "Camera",
+        "displayName": "ViewStretch",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Camera"
+      },
       "CameraType": {
         "type": "Enum.CameraType",
         "category": "Camera",
@@ -56714,6 +60868,34 @@
         "writable": true,
         "visible": true,
         "declaringClass": "GuiObject"
+      }
+    },
+    "VirtualFileSystem": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
+    "VirtualInput": {
+      "ScreenInsets": {
+        "type": "Enum.ScreenInsets",
+        "category": "Data",
+        "displayName": "ScreenInsets",
+        "order": 92,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "VirtualInput",
+        "enumItems": [
+          "None",
+          "DeviceSafeInsets",
+          "CoreUISafeInsets",
+          "TopbarSafeInsets"
+        ]
       }
     },
     "VirtualInputManager": {
@@ -57677,6 +61859,38 @@
         "visible": true,
         "declaringClass": "Workspace"
       },
+      "ParticlesUseDynamicWind": {
+        "type": "Enum.RolloutState",
+        "category": "Air Properties",
+        "displayName": "ParticlesUseDynamicWind",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Workspace",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
+      "GlobalWind": {
+        "type": "Vector3",
+        "category": "Air Properties",
+        "displayName": "GlobalWind",
+        "order": 24,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Workspace"
+      },
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "AvatarUnificationMode": {
         "type": "Enum.AvatarUnificationMode",
         "category": "Avatar",
@@ -57775,6 +61989,50 @@
           "Enabled"
         ]
       },
+      "MapTVRemoteToGamepadKeycodes": {
+        "type": "Enum.RolloutState",
+        "category": "Behavior",
+        "displayName": "MapTVRemoteToGamepadKeycodes",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Workspace",
+        "enumItems": [
+          "Default",
+          "Disabled",
+          "Enabled"
+        ]
+      },
+      "ReplicationFrequency": {
+        "type": "Enum.ReplicationMode",
+        "category": "Behavior",
+        "displayName": "ReplicationFrequency",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Workspace",
+        "enumItems": [
+          "Automatic",
+          "Low",
+          "Medium",
+          "High"
+        ]
+      },
+      "ReplicationThroughput": {
+        "type": "Enum.ReplicationMode",
+        "category": "Behavior",
+        "displayName": "ReplicationThroughput",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Workspace",
+        "enumItems": [
+          "Automatic",
+          "Low",
+          "Medium",
+          "High"
+        ]
+      },
       "ValidateEnabledProximityPrompt": {
         "type": "Enum.RolloutState",
         "category": "Behavior",
@@ -57794,15 +62052,6 @@
         "category": "Behavior",
         "displayName": "FallenPartsDestroyHeight",
         "order": 22,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Workspace"
-      },
-      "GlobalWind": {
-        "type": "Vector3",
-        "category": "Behavior",
-        "displayName": "GlobalWind",
-        "order": 24,
         "writable": true,
         "visible": true,
         "declaringClass": "Workspace"
@@ -57875,20 +62124,6 @@
           "Enabled"
         ]
       },
-      "ReplicateInstanceDestroySetting": {
-        "type": "Enum.ReplicateInstanceDestroySetting",
-        "category": "Networking",
-        "displayName": "ReplicateInstanceDestroySetting",
-        "order": 31,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Workspace",
-        "enumItems": [
-          "Default",
-          "Disabled",
-          "Enabled"
-        ]
-      },
       "PathfindingUseImprovedSearch": {
         "type": "Enum.PathfindingUseImprovedSearch",
         "category": "Pathfinding",
@@ -57916,10 +62151,10 @@
           "Experimental"
         ]
       },
-      "ImprovedAnimationConstraint": {
+      "ImprovedPhysicsReplication": {
         "type": "Enum.RolloutState",
         "category": "Physics",
-        "displayName": "ImprovedAnimationConstraint",
+        "displayName": "ImprovedPhysicsReplication",
         "order": 0,
         "writable": true,
         "visible": true,
@@ -57930,10 +62165,10 @@
           "Enabled"
         ]
       },
-      "ImprovedPhysicsReplication": {
+      "NextGenerationPhysicsSolver": {
         "type": "Enum.RolloutState",
         "category": "Physics",
-        "displayName": "ImprovedPhysicsReplication",
+        "displayName": "NextGenerationPhysicsSolver",
         "order": 0,
         "writable": true,
         "visible": true,
@@ -57992,20 +62227,6 @@
         "enumItems": [
           "Default",
           "Experimental"
-        ]
-      },
-      "PrimalPhysicsSolver": {
-        "type": "Enum.PrimalPhysicsSolver",
-        "category": "Physics",
-        "displayName": "PrimalPhysicsSolver",
-        "order": 183,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Workspace",
-        "enumItems": [
-          "Default",
-          "Experimental",
-          "Disabled"
         ]
       },
       "TouchEventsUseCollisionGroups": {
@@ -58081,6 +62302,19 @@
           "Default",
           "Disabled",
           "Enabled"
+        ]
+      },
+      "AuthorityMode": {
+        "type": "Enum.AuthorityMode",
+        "category": "Server Authority",
+        "displayName": "AuthorityMode",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Workspace",
+        "enumItems": [
+          "Server",
+          "Automatic"
         ]
       },
       "SignalBehavior": {
@@ -58196,6 +62430,15 @@
           "Disabled"
         ]
       },
+      "StreamingAdaptiveRadius": {
+        "type": "Bool",
+        "category": "Streaming",
+        "displayName": "StreamingAdaptiveRadius",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Workspace"
+      },
       "StreamOutBehavior": {
         "type": "Enum.StreamOutBehavior",
         "category": "Streaming",
@@ -58265,6 +62508,15 @@
       }
     },
     "WorldModel": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -58361,6 +62613,15 @@
       }
     },
     "WorldRoot": {
+      "ExplorerIconContent": {
+        "type": "ContentId",
+        "category": "Appearance",
+        "displayName": "ExplorerIconContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Model"
+      },
       "LevelOfDetail": {
         "type": "Enum.ModelLevelOfDetail",
         "category": "Appearance",
@@ -58447,6 +62708,17 @@
         "declaringClass": "PVInstance"
       }
     },
+    "WrapContentProvider": {
+      "Archivable": {
+        "type": "Bool",
+        "category": "Data",
+        "displayName": "Archivable",
+        "order": 990,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "Instance"
+      }
+    },
     "WrapDeformer": {
       "CageMeshContent": {
         "type": "ContentId",
@@ -58484,17 +62756,6 @@
         "visible": true,
         "declaringClass": "BaseWrap"
       },
-      "Archivable": {
-        "type": "Bool",
-        "category": "Data",
-        "displayName": "Archivable",
-        "order": 990,
-        "writable": true,
-        "visible": true,
-        "declaringClass": "Instance"
-      }
-    },
-    "WrapDeformMeshProvider": {
       "Archivable": {
         "type": "Bool",
         "category": "Data",
@@ -58645,6 +62906,42 @@
           "PreWrapDeformerOuterCage",
           "SkinningTransfer"
         ]
+      },
+      "NonUniformScaleContent": {
+        "type": "ContentId",
+        "category": "Fittingmaps",
+        "displayName": "NonUniformScaleContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "WrapLayer"
+      },
+      "RotateUniformScaleContent": {
+        "type": "ContentId",
+        "category": "Fittingmaps",
+        "displayName": "RotateUniformScaleContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "WrapLayer"
+      },
+      "TargetShaping": {
+        "type": "Float32",
+        "category": "Fittingmaps",
+        "displayName": "TargetShaping",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "WrapLayer"
+      },
+      "UniformScaleContent": {
+        "type": "ContentId",
+        "category": "Fittingmaps",
+        "displayName": "UniformScaleContent",
+        "order": 0,
+        "writable": true,
+        "visible": true,
+        "declaringClass": "WrapLayer"
       },
       "BindOffset": {
         "type": "CFrame",
