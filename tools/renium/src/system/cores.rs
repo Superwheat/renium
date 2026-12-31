@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -71,6 +71,13 @@ pub(crate) fn hold(pid: u32) -> Option<Held> {
         let processors = hold.group.clone();
         return Some(Held { pid, processors });
     }
+    // A chunk that goes on timing outlives a Studio that is closed meanwhile.
+    holds.retain(|pid, hold| {
+        hold.lives(*pid) || {
+            forget(*pid);
+            false
+        }
+    });
     let groups = GROUPS.get_or_init(platform::groups).clone();
     let before = platform::allowed(pid).unwrap_or_default();
     let group = choose(groups, &before, holds.values().map(|hold| &hold.group[..]));
@@ -95,8 +102,8 @@ pub(crate) fn hold(pid: u32) -> Option<Held> {
 fn measured() -> Option<Vec<usize>> {
     let notes = fs::read_dir(notes().ok()?).ok()?.flatten();
     let holds = notes.filter_map(|note| {
-        let hold = serde_json::from_slice::<Hold>(&fs::read(note.path()).ok()?).ok()?;
-        crate::daemon::is_process_alive(hold.by).then_some(hold.group)
+        let (pid, hold) = read(&note.path())?;
+        (crate::daemon::is_process_alive(hold.by) && hold.lives(pid)).then_some(hold.group)
     });
     holds.reduce(|all, group| [all, group].concat())
 }
@@ -164,12 +171,7 @@ pub(crate) fn release_left() -> Result<()> {
         return Ok(());
     };
     for note in notes.flatten().map(|note| note.path()) {
-        let pid = note
-            .file_stem()
-            .and_then(|name| name.to_str()?.parse().ok());
-        let hold = fs::read(&note).ok();
-        let hold = hold.and_then(|hold| serde_json::from_slice::<Hold>(&hold).ok());
-        if let Some((pid, hold)) = pid.zip(hold) {
+        if let Some((pid, hold)) = read(&note) {
             if hold.by != std::process::id() && crate::daemon::is_process_alive(hold.by) {
                 continue;
             }
@@ -178,6 +180,12 @@ pub(crate) fn release_left() -> Result<()> {
         let _ = fs::remove_file(note);
     }
     Ok(())
+}
+
+/// The program that a note is about, and where it is held.
+fn read(note: &Path) -> Option<(u32, Hold)> {
+    let pid = note.file_stem()?.to_str()?.parse().ok()?;
+    Some((pid, serde_json::from_slice(&fs::read(note).ok()?).ok()?))
 }
 
 fn forget(pid: u32) {
@@ -194,10 +202,14 @@ impl Hold {
         Ok(())
     }
 
+    /// Whether the program still runs.
+    fn lives(&self, pid: u32) -> bool {
+        update::process_start_identity(pid).as_deref() == Some(&self.identity)
+    }
+
     /// Unless somebody has chosen other processors meanwhile.
     fn let_go(&self, pid: u32) {
-        let same = update::process_start_identity(pid).as_deref() == Some(&self.identity);
-        if same && platform::allowed(pid).as_ref() == Some(&self.group) {
+        if self.lives(pid) && platform::allowed(pid).as_ref() == Some(&self.group) {
             platform::keep_on(pid, &self.group, &self.before);
         }
     }
@@ -707,6 +719,14 @@ mod tests {
         assert_eq!(now(), all, "nobody holds it any more");
         let note = notes().unwrap().join(format!("{pid}.json"));
         assert!(!note.exists());
+
+        let gone = held(0, 1);
+        HOLDS.lock_recover().insert(0, gone);
+        fs::rename(&note, note.with_file_name("0.json")).unwrap();
+        assert_eq!(measured(), None, "a program that ended is not measured");
+        drop(hold(pid).unwrap());
+        assert!(HOLDS.lock_recover().is_empty());
+        assert!(!note.with_file_name("0.json").exists());
 
         let hold = held(0, 1);
         assert!(platform::keep_on(pid, group, &all[..1]));
