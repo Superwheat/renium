@@ -122,9 +122,7 @@ fn distance(row: &Sibling, file: &Standing, beside_folder: bool) -> Option<(u8, 
         (Form::Folder, false) if row.holds_scripts => Some((0, false)),
         (Form::Folder, false) if row.has_children => Some((1, false)),
         (Form::Folder, false) => Some((5, false)),
-        (Form::Folder, true) if row.has_children => {
-            Some((if row.holds_scripts { 4 } else { 9 }, true))
-        }
+        (Form::Folder, true) => Some((if row.holds_scripts { 4 } else { 9 }, true)),
         _ => None,
     }
 }
@@ -232,6 +230,34 @@ pub(crate) fn init_order(naming: &ProjectScriptNaming, file: &Path) -> Option<us
     files.iter().position(|(place, standing)| {
         standing.form == Form::InFolder && place.file_name() == file.file_name()
     })
+}
+
+/// The files that can be the script of the folder of `file`, itself one of them,
+/// the first first, and which it is; none but where each file of one name is an
+/// instance.
+pub(crate) fn init_files(file: &Path) -> (Vec<PathBuf>, usize) {
+    let name = file.file_name().and_then(|name| name.to_str());
+    if !name.is_some_and(|name| name.starts_with("init.")) {
+        return (Vec::new(), 0);
+    }
+    let naming = cached_script_naming(file.parent().unwrap_or(file));
+    if !naming.apart {
+        return (Vec::new(), 0);
+    }
+    let files = script_files(&naming, "").into_iter();
+    let files = files.filter(|(_, standing)| standing.form == Form::InFolder);
+    let files = files.filter_map(|(place, _)| Some(file.with_file_name(place.file_name()?)));
+    let files = files.collect::<Vec<_>>();
+    match files.iter().position(|other| other == file) {
+        Some(own) => (files, own),
+        None => (Vec::new(), 0),
+    }
+}
+
+/// Whether `file` is an `init` file that Rojo leaves out for another one.
+pub(crate) fn is_unread(file: &Path) -> bool {
+    let (files, own) = init_files(file);
+    files[..own].iter().any(|file| file.is_file())
 }
 
 /// The class of the script that `folder` has by an `init` file.

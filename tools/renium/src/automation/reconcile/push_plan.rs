@@ -377,7 +377,11 @@ pub(crate) fn empty_folders_apart(
     };
     folders.retain(|folder| is_empty(files, folder) && is_empty(studio, folder));
     let loaded = config::load_project(None, Some(root))?;
-    let mapped = config::projection_source_owner_paths(&loaded);
+    let mut mapped = config::projection_source_owner_paths(&loaded);
+    if loaded.shares_with_rojo() && config::project_requires_temporary_stage(&loaded)? {
+        let source = loaded.root.join(&loaded.project.source_root);
+        mapped.extend(crate::project::storage::service_directories(&source)?);
+    }
     folders.retain(|folder| {
         let is_new = files.entries.contains_key(folder);
         let folder = loaded.root.join(folder);
@@ -581,7 +585,6 @@ pub(super) fn described_changes(
         let store = crate::project::storage::service_store(&source.join(&service));
         let store = store.strip_prefix(root)?.to_path_buf();
         let mut changes = ReconcilePushPlan::default();
-        #[rustfmt::skip]
         append_settings_push_plan(&store, &given, &held, &mut changes)?;
         append_dropped_service_values(&service, &given, &held, &mut changes)?;
         if !changes.target_settings_ids.is_empty() {
@@ -1884,7 +1887,8 @@ pub(super) fn unlike_on_disk(
 }
 
 /// The parts of project files among `roots`, and what stands at and below the
-/// others, without what is made from the files.
+/// others, without what is made from the files and without `init` files that
+/// another one of their folder goes before.
 #[allow(clippy::type_complexity)]
 fn parts_and_places(
     root: &Path,
@@ -1899,7 +1903,10 @@ fn parts_and_places(
         }
     }
     let mut standing = standing_at(root, paths)?;
-    standing.retain(|(path, _)| !derived_project_path(path));
+    standing.retain(|(path, kind)| {
+        let is_unread = || *kind == Kind::File && crate::editor::twins::is_unread(&root.join(path));
+        !derived_project_path(path) && !is_unread()
+    });
     Ok((parts, standing))
 }
 
@@ -2018,7 +2025,8 @@ pub(super) fn takes_default(
     properties: &Map<String, Value>,
 ) -> bool {
     // The text of a script that data gave before is in its own file now.
-    !matches!(name, "ScriptGuid" | "Source")
+    name != "ScriptGuid"
+        && name != "Source"
         && crate::rbx::decode::property_has_serialized_form(database, class, name)
         && !reconciliation_property_is_derived(name)
         // A field the files may leave out without saying anything

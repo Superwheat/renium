@@ -23,7 +23,7 @@ use crate::editor::paths::{
     infer_editor_source_path_spec_in_service, infer_source_script,
     merge_editor_source_files_into_document, run_context_name,
 };
-use crate::editor::twins::{Disk, Named, Sibling, name_children};
+use crate::editor::twins::{Disk, Named, Sibling, init_files, name_children};
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode, encode_settings_bytecode,
     reindex_reference_indices, reindex_store_reference_indices, visit_reference_objects_mut,
@@ -801,7 +801,17 @@ impl ReversePlan {
     }
 
     fn apply(mut self) -> Result<()> {
-        self.removals.retain(|path| !self.writes.contains_key(path));
+        // An `init` file that says nothing stays as long as the one that does.
+        let stays = |file: &PathBuf| {
+            self.writes.contains_key(file) || file.is_file() && !self.removals.contains(file)
+        };
+        let is_unread = |file: &PathBuf| {
+            let (files, own) = init_files(file);
+            files[..own].iter().any(stays)
+        };
+        let removals = self.removals.iter();
+        let removals = removals.filter(|file| !self.writes.contains_key(*file) && !is_unread(file));
+        self.removals = removals.cloned().collect();
         (self.writes).retain(|path, bytes| fs::read(path).map_or(true, |held| held != *bytes));
         if !self.writes.is_empty() || !self.removals.is_empty() {
             let removals = self.removals.into_iter().collect::<Vec<_>>();

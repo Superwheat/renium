@@ -72,9 +72,9 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, PlainStamps, ToldPlace, files_of_service, goes_by_its_name, maps_into_service,
-    metadata_files_in, own_files, plain_stamps_below, projection_source_owner_paths, read_folder,
-    rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed, stage_some,
-    stage_to_build, stage_to_read, unread_init_files,
+    metadata_files_in, note_how_read, own_files, plain_stamps_below, projection_source_owner_paths,
+    read_folder, rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed,
+    stage_some, stage_to_build, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -6426,6 +6426,152 @@ mod tests {
         assert_eq!(id_of("U")?, id);
         let ids = rows()?.into_iter().map(|row| row.0).collect::<Vec<_>>();
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// Every file and folder of one name is an instance, whether the project
+    /// maps a whole service or a folder below one.
+    #[test]
+    fn whole_services_have_files_of_one_name_too() -> Result<()> {
+        let cases: [(&[&str], &[&str], &[&str]); 5] = [
+            (
+                &["T.lua", "T.luau", "T/init.luau"],
+                &[],
+                &["T ModuleScript", "T ModuleScript", "T ModuleScript"],
+            ),
+            (&["T.client.luau"], &["T"], &["T Folder", "T LocalScript"]),
+            (
+                &["T.client.luau", "U/In/In.luau", "U.csv"],
+                &[],
+                &[
+                    "In Folder",
+                    "In ModuleScript",
+                    "T LocalScript",
+                    "U Folder",
+                    "U LocalizationTable",
+                ],
+            ),
+            (
+                &["T/init.luau", "T/init.server.luau"],
+                &[],
+                &["T ModuleScript"],
+            ),
+            (&["U.luau"], &["T"], &["T Folder", "U ModuleScript"]),
+        ];
+        let shapes = [
+            (
+                "src/ReplicatedStorage",
+                r#"{ "$path": "src/ReplicatedStorage" }"#,
+            ),
+            ("src/shared", r#"{ "Shared": { "$path": "src/shared" } }"#),
+        ];
+        for (source, tree) in shapes {
+            for (files, folders, wanted) in cases {
+                let root = crate::tests::support::temp_dir("one-name-in-services");
+                let source = root.join(source);
+                fs::create_dir_all(&source)?;
+                fs::write(
+                    root.join("default.project.json"),
+                    format!(
+                        r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                    ),
+                )?;
+                for folder in folders {
+                    fs::create_dir_all(source.join(folder))?;
+                }
+                for file in files {
+                    let file = source.join(file);
+                    fs::create_dir_all(file.parent().context("No folder")?)?;
+                    let is_table = file.extension().is_some_and(|ending| ending == "csv");
+                    let text = if is_table {
+                        "Key,Source,en\nA,a,a\n"
+                    } else {
+                        "return 1"
+                    };
+                    fs::write(file, text)?;
+                }
+                let services = ["ReplicatedStorage".to_string()];
+                let rows = services_to_send((&root, &root), &services, &[])?;
+                let rows = rows["ReplicatedStorage"].instances.iter();
+                let rows = rows.map(|row| format!("{} {}", row.name, row.class_name));
+                let mut rows = rows
+                    .filter(|row| !row.starts_with("ReplicatedStorage ") && row != "Shared Folder")
+                    .collect::<Vec<_>>();
+                rows.sort();
+                assert_eq!(rows, wanted, "{tree} {files:?} {folders:?}");
+                let own = OwnFiles::of(&load_project(None, Some(&root))?)?;
+                assert!(!own.hold("ReplicatedStorage"));
+                fs::remove_dir_all(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The copy that a push keeps loses a folder with the files in it.
+    #[test]
+    fn a_deleted_folder_leaves_its_name_to_the_files_beside_it() -> Result<()> {
+        let shapes = [
+            (
+                "src/ReplicatedStorage",
+                r#"{ "$path": "src/ReplicatedStorage" }"#,
+            ),
+            ("src/shared", r#"{ "Shared": { "$path": "src/shared" } }"#),
+        ];
+        for (source, tree) in shapes {
+            let root = crate::tests::support::temp_dir("deleted-beside-a-script");
+            let source = root.join(source);
+            fs::create_dir_all(source.join("V"))?;
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                ),
+            )?;
+            for file in ["V/init.lua", "V/In.lua", "V.client.lua"] {
+                fs::write(source.join(file), "return 1")?;
+            }
+            let services = ["ReplicatedStorage".to_string()];
+            let classes = || -> Result<Vec<String>> {
+                let rows = services_to_send((&root, &root), &services, &[])?;
+                let rows = rows["ReplicatedStorage"].instances.iter();
+                let named = rows.filter(|row| row.name == "V" || row.name == "In");
+                Ok(named.map(|row| row.class_name.clone()).collect())
+            };
+            assert_eq!(classes()?.len(), 3, "{tree}");
+            fs::remove_dir_all(source.join("V"))?;
+            assert_eq!(classes()?, ["LocalScript"], "{tree}");
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    /// A copy of a project that lacks a script does not take its folder for an
+    /// empty one.
+    #[test]
+    fn a_copy_is_read_as_its_project() -> Result<()> {
+        use crate::snapshot::export::ExportProjectStage;
+        let root = crate::tests::support::temp_dir("read-as-the-project");
+        let folder = root.join("src/ReplicatedStorage/T");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("init.luau"), "return 1")?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "$path": "src/ReplicatedStorage" } } }"#,
+        )?;
+        let is_staged = || project_requires_temporary_stage(&load_project(None, Some(&root))?);
+        assert!(!is_staged()?);
+        let copy = || ExportProjectStage::create_for_comparison(&root, Path::new("src"), &[]);
+        let full = copy()?;
+        let copied = full.loaded.as_ref().context("No copy")?;
+        fs::create_dir_all(copied.root.join("src/ReplicatedStorage/T"))?;
+        assert!(!project_requires_temporary_stage(copied)?);
+        fs::remove_file(folder.join("init.luau"))?;
+        assert!(is_staged()?);
+        let empty = copy()?;
+        let copied = empty.loaded.as_ref().context("No copy")?;
+        assert!(project_requires_temporary_stage(copied)?);
+        drop((full, empty));
         fs::remove_dir_all(root)?;
         Ok(())
     }

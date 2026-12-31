@@ -1028,10 +1028,6 @@ impl ExportProjectStage {
         let Some(files) = files else {
             return Ok(());
         };
-        for path in config::unread_init_files(&self.project_root, files.entries.keys()) {
-            let held = files.entries.get(&path).cloned();
-            captured.entries.extend(held.map(|held| (path, held)));
-        }
         let known = std::cell::OnceCell::new();
         let described = |path: &Path| {
             let known = known.get_or_init(|| config::DescribedFiles::of(&self.project_root));
@@ -6251,6 +6247,7 @@ fn staged_project(
     write_bytes_if_changed(&staged, &serde_json::to_vec(&project)?)?;
     if loaded.shares_with_rojo() {
         config::note_project_file(&staged)?;
+        config::note_how_read(staged_root, loaded)?;
     }
     // A copy of this copy syncs the same parts of it.
     if (publish_paths.iter()).any(|path| config::project_part(path).is_some()) {

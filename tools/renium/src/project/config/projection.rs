@@ -50,7 +50,7 @@ use super::adapter_format::{
     validate_adapter_source,
 };
 use super::model_json::{contains_reference_value, stage_model_json};
-use super::parts::{has_some_services, syncs_parts};
+use super::parts::{has_some_services, note_told_services, noted_as_told, syncs_parts};
 use super::projection_references::{
     ReferenceIndex, canonicalize_projection_references, complete_outward_references,
     rojo_references,
@@ -185,8 +185,102 @@ pub fn project_requires_temporary_stage(loaded: &LoadedProject) -> Result<bool> 
         return Ok(true);
     }
     let source_root = loaded.root.join(&loaded.project.source_root);
-    Ok(contains_metadata_sidecars(&source_root)?
-        || source_files_require_stage(loaded, &source_root)?)
+    if !source_root.is_dir() {
+        return Ok(noted_as_told(&loaded.root).is_some_and(|told| !told.is_empty()));
+    }
+    let listing = Listing::of(&source_root);
+    let of_all = (source_root.as_path(), &*listing);
+    let mut files = listing.all_under(&source_root)?.iter();
+    Ok(files.any(|file| is_metadata_sidecar(file))
+        || source_files_require_stage(loaded, of_all)?
+        || !services_told_by_the_copy(loaded, of_all, &BTreeSet::new())?.is_empty())
+}
+
+/// The services but `others` in `source_root` that `is_told_by_the_copy`.
+fn services_told_by_the_copy(
+    loaded: &LoadedProject,
+    (source_root, listing): (&Path, &Listing),
+    others: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut told = Vec::new();
+    if !loaded.shares_with_rojo() {
+        return Ok(told);
+    }
+    if let Some(noted) = noted_as_told(&loaded.root) {
+        told.extend(
+            noted
+                .into_iter()
+                .filter(|service| !others.contains(service)),
+        );
+    } else {
+        for folder in crate::project::storage::service_directories(source_root)? {
+            let service = folder.file_name().and_then(OsStr::to_str);
+            if let Some(service) = service.filter(|service| !others.contains(*service))
+                && is_told_by_the_copy(loaded, (&folder, listing))?
+            {
+                told.push(service.to_string());
+            }
+        }
+    }
+    Ok(told)
+}
+
+/// Has the copy at `root` of a project, or of some of its files, be read as the
+/// project itself is.
+pub(crate) fn note_how_read(root: &Path, loaded: &LoadedProject) -> Result<()> {
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    let told = match source_root.is_dir() {
+        true => {
+            let of_all = (source_root.as_path(), &*Listing::of(&source_root));
+            services_told_by_the_copy(loaded, of_all, &BTreeSet::new())?
+        }
+        false => Vec::new(),
+    };
+    note_told_services(root, &told)
+}
+
+/// Whether only the copy of a project tells what `folder` of it holds, or did
+/// since this started: files of one name are an instance each where Rojo reads
+/// them too, and so is a folder with nothing in it.
+fn is_told_by_the_copy(
+    loaded: &LoadedProject,
+    (folder, listing): (&Path, &Listing),
+) -> Result<bool> {
+    static TOLD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if !loaded.shares_with_rojo() {
+        return Ok(false);
+    }
+    if let Some(noted) = noted_as_told(&loaded.root) {
+        let service = folder.file_name().and_then(OsStr::to_str);
+        return Ok(noted.iter().any(|noted| Some(noted.as_str()) == service));
+    }
+    if TOLD.lock_recover().contains(folder) {
+        return Ok(true);
+    }
+    let naming = super::project_script_naming(&loaded.project);
+    let (mut names, mut filled) = (ahash::AHashSet::new(), ahash::AHashSet::new());
+    let mut is_told = false;
+    for file in listing.all_under(folder)? {
+        filled.insert(file.parent());
+        let name = file.file_name().and_then(OsStr::to_str);
+        let script = name.and_then(|name| infer_source_script(name, &naming));
+        if let Some((_, name, _)) = script {
+            let name = name.map(|name| name.to_lowercase());
+            is_told |= !names.insert((file.parent(), name));
+        }
+    }
+    let below = listing.folders_under(folder).iter();
+    let below = below.filter(|below| *below != folder).collect::<Vec<_>>();
+    filled.extend(below.iter().map(|below| below.parent()));
+    is_told |= below.iter().any(|below| {
+        let name = below.file_name().and_then(OsStr::to_str);
+        !filled.contains(&Some(below.as_path()))
+            || names.contains(&(below.parent(), name.map(str::to_lowercase)))
+    });
+    if is_told {
+        TOLD.lock_recover().insert(folder.to_path_buf());
+    }
+    Ok(is_told)
 }
 
 pub(super) fn project_tree_requires_stage(loaded: &LoadedProject) -> bool {
@@ -258,7 +352,8 @@ impl OwnFiles {
         if own.none || !own.source_root.is_dir() {
             return Ok(own);
         }
-        for file in Listing::of(&own.source_root).all_under(&own.source_root)? {
+        let listing = Listing::of(&own.source_root);
+        for file in listing.all_under(&own.source_root)? {
             let relative = file.strip_prefix(&own.source_root)?;
             let mut parts = relative.components();
             let first = parts.next().and_then(|part| part.as_os_str().to_str());
@@ -277,6 +372,8 @@ impl OwnFiles {
             };
             own.mapped.extend(elsewhere);
         }
+        let told = services_told_by_the_copy(loaded, (&own.source_root, &listing), &own.mapped)?;
+        own.mapped.extend(told);
         Ok(own)
     }
 
@@ -458,13 +555,14 @@ fn places_of_files(
     Ok(())
 }
 
-fn source_files_require_stage(loaded: &LoadedProject, source_root: &Path) -> Result<bool> {
-    if !source_root.is_dir()
-        || (loaded.project.sync_rules.is_empty() && loaded.project.glob_ignore_paths.is_empty())
-    {
+fn source_files_require_stage(
+    loaded: &LoadedProject,
+    (source_root, listing): (&Path, &Listing),
+) -> Result<bool> {
+    if loaded.project.sync_rules.is_empty() && loaded.project.glob_ignore_paths.is_empty() {
         return Ok(false);
     }
-    for file in Listing::of(source_root).all_under(source_root)? {
+    for file in listing.all_under(source_root)? {
         let relative = file.strip_prefix(source_root)?;
         if matching_sync_rule(loaded, relative, file)?.is_some()
             || (!loaded.project.glob_ignore_paths.is_empty() && path_is_ignored(loaded, file)?)
@@ -942,6 +1040,9 @@ fn stage_service(
             merge_settings_document_at_target(stage, &target, &store, None)?;
         }
         root.stage(loaded, stage, service)?;
+        if is_told_by_the_copy(loaded, (&folder, &Listing::of(&folder)))? {
+            note_stage(|record| record.composed = true);
+        }
         for mount in &loaded.project.mounts {
             if of_service(&mount.target)? {
                 note_stage(|record| record.composed = true);
@@ -2911,11 +3012,12 @@ fn merge_settings_document_at_target(
         };
         let mut output_id = source_instance.settings_id.clone();
         let current_id = destination.instances[destination_index].settings_id.clone();
-        if output_id != current_id && used_ids.contains(&output_id) {
-            if let Some(other) = give_way(&mut destination, &index_map, &output_id) {
-                used_ids.remove(&output_id);
-                used_ids.insert(other);
-            }
+        if output_id != current_id
+            && used_ids.contains(&output_id)
+            && let Some(other) = give_way(&mut destination, &index_map, &output_id)
+        {
+            used_ids.remove(&output_id);
+            used_ids.insert(other);
         }
         if output_id != current_id && used_ids.contains(&output_id) {
             output_id = projection_settings_id(
@@ -3771,15 +3873,6 @@ pub(super) fn projection_settings_id(kind: &str, value: &str) -> String {
     format!("projection:{}", hex(&digest.finalize()))
 }
 
-/// Whether a metadata sidecar is anywhere under `root`.
-fn contains_metadata_sidecars(root: &Path) -> Result<bool> {
-    if !root.is_dir() {
-        return Ok(false);
-    }
-    let listing = Listing::of(root);
-    Ok((listing.all_under(root)?.iter()).any(|file| is_metadata_sidecar(file)))
-}
-
 /// Copies one file into the stage; one deleted since its folder was listed is
 /// left out.
 fn copy_source_file(source: &Path, target: &Path) -> Result<()> {
@@ -4076,26 +4169,6 @@ fn refresh_described<'a>(
         }
     }
     Ok(())
-}
-
-/// Those of `files` in the project at `root` that Rojo leaves out for another
-/// `init` file of their folder.
-pub(crate) fn unread_init_files<'a>(
-    root: &Path,
-    files: impl Iterator<Item = &'a PathBuf>,
-) -> HashSet<PathBuf> {
-    let is_init = |file: &&PathBuf| {
-        let name = file.file_name().and_then(OsStr::to_str);
-        name.is_some_and(|name| name.starts_with("init."))
-    };
-    let files = files.filter(is_init).map(|file| root.join(file));
-    let files = files.collect::<Vec<_>>();
-    let others = init_files_beside(files.iter()).into_iter();
-    let others = others.filter(|file| {
-        (file.parent()).is_some_and(|folder| super::cached_script_naming(folder).apart)
-    });
-    let others = others.filter_map(|file| Some(file.strip_prefix(root).ok()?.to_path_buf()));
-    others.collect()
 }
 
 /// The `init` files of folders that have another which is their script.

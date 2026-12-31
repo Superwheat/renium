@@ -5053,6 +5053,119 @@ fn live_sync_sends_that_a_folder_with_scripts_is_gone() -> Result<()> {
     Ok(())
 }
 
+/// Of the files of one name in a Rojo project, those that go take their own
+/// instances with them, whether the project maps a whole service or a folder.
+#[test]
+fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<()> {
+    type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str]);
+    let cases: [Case; 3] = [
+        (
+            &["T.client.luau", "T/init.luau"],
+            &["T.client.luau", "T"],
+            &["T LocalScript", "T ModuleScript"],
+        ),
+        (
+            &["T.lua", "T.luau", "T/init.luau"],
+            &["T.lua", "T.luau", "T"],
+            &["T ModuleScript", "T ModuleScript", "T ModuleScript"],
+        ),
+        (
+            &["T/init.lua", "T.client.lua", "T/In.lua"],
+            &["T"],
+            &["T ModuleScript"],
+        ),
+    ];
+    let shapes = [
+        (
+            "src/ReplicatedStorage",
+            r#"{ "$path": "src/ReplicatedStorage" }"#,
+        ),
+        ("src/shared", r#"{ "Shared": { "$path": "src/shared" } }"#),
+    ];
+    for (source, tree) in shapes {
+        for (files, gone, wanted) in cases {
+            let mut fixture = Fixture::new()?;
+            fixture.context.experience.clone_from(&fixture.context.root);
+            let project = Path::new(&fixture.context.root).join("default.project.json");
+            fixture.context.project = project.display().to_string();
+            let context = &fixture.context;
+            let bridge = fixture.bridge.as_ref().unwrap();
+            let root = Path::new(&context.root);
+            let _ = fs::remove_file(root.join("renium.project.jsonc"));
+            for folder in ["src", "instances"] {
+                let _ = fs::remove_dir_all(root.join(folder));
+            }
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                ),
+            )?;
+            for file in files.iter().chain([&"A.luau"]) {
+                let file = root.join(source).join(file);
+                fs::create_dir_all(file.parent().unwrap())?;
+                fs::write(file, "return 1")?;
+            }
+            // The store has the instances as the push of these files left it.
+            let services = ["ReplicatedStorage".to_string()];
+            let mut sent = config::services_to_send((root, root), &services, &[])?;
+            let mut document = sent.remove("ReplicatedStorage").context("No service")?;
+            if source == "src/shared" {
+                document.instances.remove(0);
+                for row in &mut document.instances {
+                    row.parent_index = row.parent_index.and_then(|above| above.checked_sub(1));
+                }
+            }
+            let store = service_settings_path(&root.join(source));
+            fs::create_dir_all(store.parent().unwrap())?;
+            document.write_file(&store)?;
+            let scopes = ["src".into(), "instances".into()];
+            let synced = capture_snapshot(root, &scopes)?;
+            remember_pushed(context, bridge, &scopes, &synced)?;
+            let coordinator = Coordinator::default();
+            let setup = coordinator.prepare(context, bridge, writing_pair())?;
+            let mut record = load_record(context, &setup.key)?.unwrap();
+            record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+            write_record(context, &setup.key, &record)?;
+            for path in gone {
+                let path = root.join(source).join(path);
+                match path.is_dir() {
+                    true => fs::remove_dir_all(path)?,
+                    false => fs::remove_file(path)?,
+                }
+            }
+            let sent = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let told = std::rc::Rc::clone(&sent);
+            MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                    let (changes, _) =
+                        crate::editor::sync::collect_project_editor_changes(input.args)?;
+                    let planned = input.plan.instance_deletes.iter();
+                    for change in planned.chain(&changes.instance_changes) {
+                        told.borrow_mut().extend(change.instances.iter().map(|row| {
+                            let name = row.path_segments.last().map_or("", String::as_str);
+                            format!("{} {name} {}", change.mode, row.class_name)
+                        }));
+                    }
+                    Ok(StagedPushResult {
+                        read: HashSet::new(),
+                        generated: ProjectSnapshot::default(),
+                        summary: summary(false),
+                    })
+                }));
+            });
+            let paths = gone.iter().map(|path| Path::new(source).join(path));
+            let paths = paths.collect::<Vec<_>>();
+            coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+            let mut sent = sent.take();
+            sent.sort();
+            let wanted = wanted.iter().map(|row| format!("deleteInstances {row}"));
+            assert_eq!(sent, wanted.collect::<Vec<_>>(), "{tree} {files:?}");
+        }
+    }
+    Ok(())
+}
+
 /// The parts of a project file go for it, and only what a service is given
 /// otherwise than before is sent.
 #[test]

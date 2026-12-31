@@ -2369,7 +2369,7 @@ impl Stores<'_> {
             let Some((outer, name)) = self.folders.above(folder) else {
                 continue;
             };
-            let mapped = *name == path_key(outer);
+            let mapped = *name == path_key(outer) || is_apart(folder);
             let place = [vec![name.clone()], names_of(folder.strip_prefix(outer)?)].concat();
             let described = self.is_synced(&folder.join("init.meta.json"));
             // An empty folder that is mapped is an instance too.

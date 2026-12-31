@@ -2,6 +2,7 @@ use super::common_state::PlacesTaken;
 use super::lost_stores::with_stores_never_had;
 use super::*;
 use crate::automation::live::joined;
+use crate::editor::twins::init_files;
 use crate::editor::types::EditedValues;
 use crate::settings::bytecode::blocks::instance_count;
 use crate::snapshot::export::is_store_path;
@@ -2828,6 +2829,21 @@ impl Coordinator {
         let _selection = bound_context::select_for_thread(context);
         let root = Path::new(&context.root);
         let mut paths = std::borrow::Cow::Borrowed(paths);
+        // Another file is the script of a folder where its `init` comes or goes.
+        let inits = (paths.iter())
+            .flat_map(|path| {
+                let path = absolutize_under(root, path);
+                let (files, _) = init_files(&path);
+                files.into_iter().filter(move |file| *file != path)
+            })
+            .filter(|path| {
+                let held = path.strip_prefix(root);
+                path.is_file() || held.is_ok_and(|path| baseline.holds(path))
+            })
+            .collect::<Vec<_>>();
+        if !inits.is_empty() {
+            (paths.to_mut()).extend(inits);
+        }
         let new = (paths.iter().map(|path| absolutize_under(root, path)))
             .filter(|path| {
                 !path
@@ -3353,7 +3369,14 @@ fn incremental_push_inputs(
     by_changed: bool,
 ) -> Result<IncrementalPushInputs> {
     let phase = Instant::now();
-    let previous = baseline.load_scopes(root, key, scopes)?;
+    let mut previous = baseline.load_scopes(root, key, scopes)?;
+    // A pull notes every file, also an `init` that was no script then.
+    let was_script = |path: &Path| {
+        let (files, own) = init_files(&root.join(path));
+        let mut before = files[..own].iter();
+        !before.any(|file| (file.strip_prefix(root)).is_ok_and(|file| baseline.holds(file)))
+    };
+    previous.entries.retain(|path, _| was_script(path));
     log_reconcile_timing("incremental baseline load", phase);
     let phase = Instant::now();
     let current = capture_snapshot(root, scopes)?;
