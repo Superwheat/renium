@@ -13,6 +13,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 	local baseline = {}
 	local written = {}
 	local lent = nil
+	local coming = nil
 	local api = {}
 	local levelsByValue = {}
 	local maximum = 0
@@ -32,33 +33,47 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		if gameOk and type(game) == "number" then
 			result.game = game
 		end
-		if lent then
-			result.play = lent.level
-		end
+		result.play = if lent then lent.level else coming or result.play
 		return result
 	end
 
-	-- Draws the game at `level` though Studio's own level is automatic, 0. Studio
-	-- copies a level that it finds a moment later to the one its games save and
-	-- goes on with that, so this one is there only while a frame is drawn, and
-	-- every frame after it is drawn at 0.
+	-- Draws a test at `level`. Studio copies a level that it finds a moment later
+	-- to the one its games save and goes on with that, so this one is there only
+	-- while a frame is drawn, and Studio's own between two. Where that is
+	-- automatic, 0, one that Studio's bar brings back is not it.
 	local function lend(service, level)
-		mark.write(true)
 		if lent then
 			lent.level = level
 		else
-			local own = { level = level }
-			own.before = frames.before:Connect(function()
-				service.QualityLevel = levelsByValue[own.level]
+			local loan = { level = level, own = service.QualityLevel }
+			loan.before = frames.before:Connect(function()
+				local present = service.QualityLevel
+				if loan.own.Value ~= 0 and present.Value ~= loan.level then
+					loan.own = present
+				end
+				service.QualityLevel = levelsByValue[loan.level]
 			end)
-			own.after = frames.after:Connect(function()
-				service.QualityLevel = levelsByValue[0]
+			loan.after = frames.after:Connect(function()
+				service.QualityLevel = loan.own
 			end)
-			lent = own
+			lent = loan
 		end
-		if level == 0 then
-			service.QualityLevel = levelsByValue[0]
+		local own = lent.own
+		if own.Value == 0 then
+			mark.write(true)
 		end
+		if level == own.Value then
+			service.QualityLevel = own
+			if level ~= 0 then
+				lent.before:Disconnect()
+				lent.after:Disconnect()
+				lent = nil
+			end
+		end
+	end
+
+	local function ownOf(service)
+		return if lent then lent.own else service.QualityLevel
 	end
 
 	local function stepOf(level)
@@ -69,26 +84,39 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		return getGameSettings().SavedQualityLevel.Value == stepOf(level)
 	end
 
-	local function setSaved(service, level)
-		service.QualityLevel = levelsByValue[level]
-		local giveUpAt = os.clock() + 2
-		while not isSaved(level) and os.clock() < giveUpAt do
-			task.wait()
-		end
+	-- Studio saves the level as one of ten steps, mostly twice a second. Where a
+	-- new one is on the step it saved last, it mostly puts the level before back,
+	-- so another step comes first. Edit does not draw at this level.
+	local function comeBy(service, other, level)
+		coming = level
+		service.QualityLevel = levelsByValue[other]
+		task.spawn(function()
+			local function waits()
+				return coming == level and service.QualityLevel.Value == other
+			end
+			while waits() and not isSaved(other) do
+				task.wait()
+			end
+			if waits() then
+				service.QualityLevel = levelsByValue[level]
+			end
+			if coming == level then
+				coming = nil
+			end
+		end)
 	end
 
-	-- Studio saves the level as one of ten steps, twice a second. Where a new one
-	-- is on the step it saved last, it mostly puts the level before back, so
-	-- another step comes first, unless the plugin is `leaving`.
+	-- A plugin that is `leaving` sees no other step saved.
 	local function write(service, name, value, leaving)
 		if name == "QualityLevel" then
-			local present = service.QualityLevel.Value
-			if lent or frames and present == 0 then
+			if frames then
 				lend(service, value)
 				return
-			elseif not leaving and value ~= 0 and value ~= present and isSaved(value) then
-				setSaved(service, if value > 10 then 5 else 15)
-				setSaved(service, value)
+			end
+			coming = nil
+			if not leaving and value ~= 0 and value ~= service.QualityLevel.Value and isSaved(value) then
+				comeBy(service, if value > 10 then 5 else 15, value)
+				return
 			end
 		end
 		service[name] = levelsByValue[value]
@@ -227,8 +255,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 
 	function api.isManual()
 		local service = getSettings()
-		return not api.isLeft()
-			and (service.EditQualityLevel.Value ~= 0 or not lent and service.QualityLevel.Value ~= 0)
+		return not api.isLeft() and (service.EditQualityLevel.Value ~= 0 or ownOf(service).Value ~= 0)
 	end
 
 	-- Gives what puts the present levels back after Studio changed them itself.
@@ -237,7 +264,10 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		local levels = {}
 		for _, property in properties do
 			local name = property[2]
-			levels[name] = if name == "QualityLevel" and (lent or api.isLeft()) then levelsByValue[0] else service[name]
+			levels[name] = if name ~= "QualityLevel" then service[name]
+				elseif lent then lent.own
+				elseif api.isLeft() then levelsByValue[0]
+				else levelsByValue[coming] or service[name]
 		end
 		return function()
 			for name, level in levels do
@@ -259,14 +289,23 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frame
 		guard.given = #api.handle({ action = "restore", guard = guard }).restored > 0
 	end
 
-	-- The level of one picture or film where Studio's own is automatic.
+	-- The level of one picture or film of a test.
 	function api.whileDrawn(undo, level)
 		local service = getSettings()
+		local before, own = read(service).play, ownOf(service).Value
 		lend(service, level)
 		table.insert(undo, function()
-			lend(service, 0)
+			lend(service, before)
 		end)
-		return { changed = { "play" }, settings = { play = level }, before = { play = 0 } }
+		return { changed = { "play" }, settings = { play = level }, before = { play = own } }
+	end
+
+	-- A test that starts draws at the level set right before it.
+	function api.arrive()
+		local giveUpAt = os.clock() + 3
+		while coming and os.clock() < giveUpAt do
+			task.wait()
+		end
 	end
 	api.maximum = maximum
 	return api

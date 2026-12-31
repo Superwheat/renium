@@ -190,7 +190,7 @@ rbx sc -p 1
 rbx gfx restore -p 1
 ```
 
-For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` on automatic graphics the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it, with the same `-p`. A restore runs in a batch even after a failed step.
+For one picture or film take `--level` instead, which puts the level back by itself. Raise it when pictures are blurred or have no shadows. `rbx gfx 1` shows what a weak device draws, levels go from 1 to 21, and `rbx gfx` alone reads them. With `-p` the level ends with the test. Any other stays in Studio's settings after it closes, so always restore it. A restore runs in a batch even after a failed step.
 
 ## Linux
 

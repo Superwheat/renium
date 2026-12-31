@@ -688,7 +688,7 @@ function BridgePluginRuntime.start(context)
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			local own = renderQuality.handle({}).settings[shown]
 			level = level or (if own > 0 then own else renderQuality.maximum)
-			if shown == "play" and own == 0 then
+			if shown == "play" then
 				local device = if size then RuntimeApi.enlarge(undo, size) else nil
 				local lent = renderQuality.whileDrawn(undo, level)
 				if device then
@@ -704,8 +704,8 @@ function BridgePluginRuntime.start(context)
 			end
 			table.insert(undo, putBack)
 			local device = if size then RuntimeApi.enlarge(undo, size) else nil
-			set = renderQuality.handle({ action = "set", values = { [shown] = level } })
-			set.before[shown] = own
+			set = renderQuality.handle({ action = "set", values = { edit = level } })
+			set.before.edit = own
 			if device then
 				table.insert(undo, putBack)
 				device.quality = set
