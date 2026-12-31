@@ -4162,6 +4162,35 @@ fn a_script_both_sides_removed_goes_where_its_row_is_left() {
 }
 
 #[test]
+fn what_studio_changed_of_a_script_the_files_removed_is_a_conflict_where_its_row_is_left() {
+    let row = [("a", "A", "ModuleScript")];
+    let store = Path::new("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let baseline = scripts_snapshot(&row, &[("A.luau", "return 1")]);
+    let editor = scripts_snapshot(&row, &[]);
+    let renamed = scripts_snapshot(&[("a", "B", "ModuleScript")], &[("B.luau", "return 1")]);
+    let mut marked = baseline.clone();
+    let mut document = settings_document(marked.entries.get(store)).unwrap();
+    (document.instances[1].attributes).insert("Mark".into(), json!(1));
+    let held = SnapshotEntry::file(encode_settings_bytecode(&document).unwrap());
+    marked.entries.insert(store.into(), held);
+    for studio in [renamed, marked] {
+        let merge =
+            |preference| merge_snapshots(Some(&baseline), &editor, &studio, preference).unwrap();
+        assert_eq!(merge(ConflictPreference::None).1.len(), 1);
+        for (preference, wanted) in [
+            (ConflictPreference::Editor, &scripts_snapshot(&[], &[])),
+            (ConflictPreference::Studio, &studio),
+        ] {
+            let (merged, _) = merge(preference);
+            assert!(merged.entries.keys().eq(wanted.entries.keys()));
+            let [is, should_be] =
+                [&merged, wanted].map(|side| settings_document(side.entries.get(store)).unwrap());
+            assert!(settings_documents_equivalent(&is, &should_be));
+        }
+    }
+}
+
+#[test]
 fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path() {
     let baseline = scripts_snapshot(
         &[("a", "A", "ModuleScript")],

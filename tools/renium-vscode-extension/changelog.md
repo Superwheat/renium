@@ -71,6 +71,7 @@
 - **Same-named scripts under a renamed folder:** when Studio had a script of the same name beside one of the files, which `rbx ps` had left alone, and the folder of both was then renamed in the files, the next `rbx ps` gave each of the two the other's text in Studio. Each keeps its own now.
 - **Pull of one service taken back:** when Studio moved an instance to another service, `rbx pl -s` took only the old one and Git or `rbx rev` brought the files back, the next `rbx ps`, `rbx lon` or `rbx pl` left the instance in both services. It stays one now, where Studio has it, with what was edited there.
 - **A script deleted in the files and in Studio is gone.** In a Rojo project that maps folders such as `src/shared`, `rbx lon` and `rbx ps` no longer stop at a conflict over a script that both sides deleted since the last sync, and `rbx lon --prefer editor` no longer fails with "Failed to read external source".
+- **Attribute or child added in Studio to a script whose file is deleted:** in a Rojo project that maps folders such as `src/shared`, `rbx lon` asks which side stays, as in other projects. It deleted the script with the new attribute without a word, or left a Folder in its place, and `rbx ps` did the same with the attribute.
 
 ## 0.8.1 - 2026-12-31
 
