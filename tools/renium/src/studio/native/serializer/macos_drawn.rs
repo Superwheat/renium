@@ -111,14 +111,12 @@ fn below(memory: &Memory, parents: &[(u64, u64)]) -> Result<Vec<Vec<Child>>> {
 fn find(memory: &mut Memory, title: &str, widgets: &[String]) -> Result<Vec<Found>> {
     let known = KNOWN.lock_recover().get(&memory.pid).cloned();
     let mut known = known.unwrap_or_default();
-    let mut found = panels(memory, &known.models, widgets, &mut known.field);
+    let mut found = panels(memory, &known.models, widgets, &mut known.field, false);
     let count = found.iter().map(|found| found.panels.len()).sum::<usize>();
     if count < widgets.len() && known.may_search() {
         let all = memory.request(5, &[0], title)?;
         known.models = all.chunks(64).map(Place::parse).collect::<Result<_>>()?;
-        let field = known.field.take();
-        found = panels(memory, &known.models, widgets, &mut known.field);
-        known.field = known.field.or(field);
+        found = panels(memory, &known.models, widgets, &mut known.field, true);
     }
     let mut all = KNOWN.lock_recover();
     all.retain(|pid, _| crate::daemon::is_process_alive(*pid));
@@ -127,18 +125,21 @@ fn find(memory: &mut Memory, title: &str, widgets: &[String]) -> Result<Vec<Foun
 }
 
 /// The panels of the widgets in these DataModels. Without the `field` of the
-/// name it searches all of a panel for one, and gives it.
+/// name, or if it is to search anew, it goes through all of a panel for one, and
+/// gives it.
 fn panels(
     memory: &mut Memory,
     models: &[Place],
     widgets: &[String],
     field: &mut Option<usize>,
+    anew: bool,
 ) -> Vec<Found> {
+    let searched = field.filter(|_| !anew);
     let (mut found, mut names) = (Vec::new(), Vec::new());
     for model in models {
         memory.place = *model;
         // One that has closed since then cannot be read.
-        for (service, named) in named_panels(memory, widgets, *field).unwrap_or_default() {
+        for (service, named) in named_panels(memory, widgets, searched).unwrap_or_default() {
             let place = found.len();
             names.extend(named.into_iter().map(|named| (place, named)));
             found.push(Found {
@@ -148,8 +149,9 @@ fn panels(
             });
         }
     }
-    // A panel ends before that, and the next one can stand right behind it.
-    *field = names.iter().map(|(_, (at, ..))| *at).min().or(*field);
+    // The next panel can stand right behind one, so that its name is also found
+    // further into this one.
+    *field = names.iter().map(|(_, (at, ..))| *at).chain(*field).min();
     for (place, (at, widget, panel)) in names {
         if Some(at) == *field {
             found[place].panels.push((widget, panel));

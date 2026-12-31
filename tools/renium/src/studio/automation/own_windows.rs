@@ -37,6 +37,16 @@ const MOST_IN_ROW: usize = 3;
 /// How far one step of the mouse wheel goes.
 const NOTCH: i64 = 120;
 const MOST_STEPS: usize = 80;
+/// What Qt calls the part of a list that shows its rows.
+const VIEWPORT: &str = "qt_scrollarea_viewport";
+/// How many pixels of a thing have to be in view for a press on it.
+const IN_VIEW: f64 = 12.0;
+/// The key held down for commands, as in Control+A.
+const COMMAND: &str = if cfg!(target_os = "macos") {
+    "LeftMeta"
+} else {
+    "LeftControl"
+};
 
 /// Left, top, width and height on the screen.
 type Place = [f64; 4];
@@ -93,12 +103,13 @@ impl PartialEq for Window {
 
 impl Window {
     pub(super) fn called(&self) -> String {
-        match plain(&self.title) {
+        let title = match plain(&self.title) {
             _ if self.kind == Kind::Main => "Studio".to_owned(),
-            _ if self.is_menu() && self.title.is_empty() && self.name.is_empty() => {
-                "menu".to_owned()
-            }
             title if title.is_empty() => title_of(&self.name),
+            title => title,
+        };
+        match title {
+            title if title.is_empty() && self.is_menu() => "menu".to_owned(),
             title => title,
         }
     }
@@ -110,6 +121,10 @@ impl Window {
 
     pub(super) fn is_menu(&self) -> bool {
         matches!(self.kind, Kind::Menu | Kind::Theirs)
+    }
+
+    fn is_panel(&self) -> bool {
+        self.kind == Kind::Panel
     }
 
     pub(super) fn is(&self, id: &str) -> bool {
@@ -322,13 +337,16 @@ impl Shows {
             things.push(thing);
             moved[index + 1] = things.len();
             let engine = things.len() - 1;
-            let panel =
-                (drawn.iter()).find(|panel| told.drawn && panel.widget == things[engine].name);
+            let panel = (drawn.iter())
+                .filter(|panel| told.drawn && panel.widget == things[engine].name)
+                // One that has closed can have the same name for a while.
+                .max_by_key(|panel| panel.objects.len());
             if let Some(panel) = panel {
                 things[engine].root = true;
                 add_drawn(&mut things, engine, panel);
             }
         }
+        rows.clip(&mut things);
         let mut shows = Self {
             things,
             named: Vec::new(),
@@ -336,6 +354,34 @@ impl Shows {
         };
         shows.name();
         shows
+    }
+
+    /// Places in `around` to turn the wheel at, for a list or a slider under the
+    /// mouse would take another value.
+    fn free(&self, [left, top, width, height]: Place) -> Vec<[f64; 2]> {
+        let takes = |thing: &Thing| match thing.kind {
+            "list" | "slider" => true,
+            "box" => !thing.line,
+            _ => false,
+        };
+        let shares = [
+            [0.5, 0.5],
+            [0.5, 0.25],
+            [0.5, 0.75],
+            [0.25, 0.5],
+            [0.75, 0.5],
+        ];
+        let mut places = shares
+            .map(|[across, down]| [left + width * across, top + height * down])
+            .to_vec();
+        places.retain(|place| {
+            let mut there = self
+                .things
+                .iter()
+                .filter(|thing| holds(thing.seen(), *place));
+            !there.any(takes)
+        });
+        places
     }
 
     /// All things as they stand there, from the top left, each behind the one
@@ -690,10 +736,25 @@ impl Rows {
         let [x, y] = middle(held.at);
         let mut cells = self.cells.iter().filter(|(up, _)| *up == holder);
         let under = cells.find(|(_, cell)| holds(things[*cell].at, [x, y]));
-        if let Some((_, cell)) = under.filter(|_| things[view].name == "qt_scrollarea_viewport") {
+        if let Some((_, cell)) = under.filter(|_| things[view].name == VIEWPORT) {
             held.up = cell + 1;
             if things[*cell].text.is_empty() {
                 things[*cell].kind = "";
+            }
+        }
+    }
+
+    /// Leaves out what headers and scroll bars cover of the cells.
+    fn clip(&self, things: &mut [Thing]) {
+        for view in 0..things.len() {
+            if things[view].name != VIEWPORT {
+                continue;
+            }
+            let (holder, shown) = (things[view].up, things[view].seen());
+            for (_, cell) in self.cells.iter().filter(|(up, _)| *up == holder) {
+                let cell = &mut things[*cell];
+                cell.around = shared(cell.around, shown);
+                cell.within = shared(cell.within, shown);
             }
         }
     }
@@ -908,8 +969,10 @@ impl Studio {
             coming: bool,
             windows: Vec<Window>,
         }
-        let until = Instant::now() + LOADS;
-        // Once they are loaded the panels still open, close and get their titles.
+        let started = Instant::now();
+        let until = started + LOADS;
+        // Once they are loaded the panels still open, close and get their titles,
+        // which takes a busy computer longer.
         let mut last = None::<(Vec<String>, Instant)>;
         loop {
             let answer: Answer = serde_json::from_str(&self.ask("windows")?)?;
@@ -920,7 +983,9 @@ impl Studio {
             match &last {
                 _ if Instant::now() >= until => return Ok(answer.windows),
                 Some((was, since)) if !answer.coming && *was == titles => {
-                    if since.elapsed() >= STAYS {
+                    let stays = STAYS.max(started.elapsed() / 3);
+                    let is_there = answer.windows.iter().any(Window::is_panel);
+                    if is_there && since.elapsed() >= stays {
                         return Ok(answer.windows);
                     }
                 }
@@ -1223,23 +1288,28 @@ impl Hand<'_> {
         let (mut last, mut stuck) = (None, 0);
         for _ in 0..MOST_STEPS {
             let thing = &shows.things[at];
-            if has_room(thing.seen()) {
-                break;
-            }
-            let ([x, y], around) = (middle(thing.at), thing.around);
-            stuck = if last == Some([x, y]) { stuck + 1 } else { 0 };
-            if !has_room(around) || stuck > 2 {
-                break;
-            }
-            last = Some([x, y]);
-            let toward = |at: f64, start: f64, size: f64| match at {
-                at if at < start => NOTCH,
-                at if at > start + size => -NOTCH,
-                _ => 0,
+            let (place, around, seen) = (thing.at, thing.around, thing.seen());
+            let toward = |axis: usize| {
+                let half = place[axis + 2] / 2.0;
+                if seen[axis + 2] >= half.min(around[axis + 2]).min(IN_VIEW) {
+                    0
+                } else if place[axis] + half < around[axis] {
+                    NOTCH
+                } else {
+                    -NOTCH
+                }
             };
-            let across = toward(x, around[0], around[2]);
-            let down = toward(y, around[1], around[3]);
-            let [x, y] = middle(around);
+            let (across, down) = (toward(0), toward(1));
+            if (across, down) == (0, 0) || !has_room(around) {
+                break;
+            }
+            stuck = if last == Some(place) { stuck + 1 } else { 0 };
+            last = Some(place);
+            let free = shows.free(around);
+            // What scrolls by itself at one place leaves the others alone.
+            let Some([x, y]) = free.get(stuck / 3) else {
+                break;
+            };
             self.send(&[
                 format!("mouse {x} {y} 0 5 0 0"),
                 format!("wheel {x} {y} 0 {across} {down}"),
@@ -1259,8 +1329,11 @@ impl Hand<'_> {
             let (shows, at) = self.bring(wanted)?;
             let thing = &shows.things[at];
             ensure!(!thing.disabled, "\"{wanted}\" is disabled right now");
-            self.at = Some(middle(thing.seen()));
-            return Ok(thing.line);
+            let place = middle(thing.seen());
+            self.at = Some(place);
+            // Some lists have a box of one line in them.
+            let mut there = (shows.things.iter()).filter(|thing| holds(thing.seen(), place));
+            return Ok(there.any(|thing| thing.line));
         }
         if let (Some(x), Some(y)) = (command[x].as_f64(), command[y].as_f64()) {
             self.at = Some([self.window.at[0] + x, self.window.at[1] + y]);
@@ -1366,24 +1439,33 @@ impl Hand<'_> {
             }
             "key" => {
                 let name = command["key"].as_str().unwrap_or_default();
-                self.key(name, command["down"] == true)?;
+                let event = self.key(name, command["down"] == true)?;
+                self.send(&[event])?;
                 thread::sleep(FRAME);
             }
             "text" => {
-                if self.clicked {
-                    self.send(&[typed("6", 65, CONTROL, ""), typed("7", 65, CONTROL, "")])?;
-                }
                 let text = command["text"].as_str().unwrap_or_default();
                 let mut events = Vec::new();
-                if self.clicked && text.is_empty() {
-                    events.extend(["6", "7"].map(|event| typed(event, 0x0100_0003, 0, "")));
+                if self.clicked {
+                    for (key, down) in
+                        [(COMMAND, true), ("A", true), ("A", false), (COMMAND, false)]
+                    {
+                        events.push(self.key(key, down)?);
+                    }
+                    if text.is_empty() {
+                        events.push(self.key("Backspace", true)?);
+                        events.push(self.key("Backspace", false)?);
+                    }
                 }
                 for letter in text.chars() {
-                    let (key, said) = match letter {
-                        '\n' => (0x0100_0004, "\r".to_owned()),
-                        letter => (u32::from(letter.to_ascii_uppercase()), letter.to_string()),
-                    };
-                    events.extend(["6", "7"].map(|event| typed(event, key, 0, &said)));
+                    if letter == '\n' {
+                        events.push(self.key("Return", true)?);
+                        events.push(self.key("Return", false)?);
+                        continue;
+                    }
+                    let key = u32::from(letter.to_ascii_uppercase());
+                    let said = letter.to_string();
+                    events.extend([6, 7].map(|event| typed(event, (key, None), 0, &said)));
                 }
                 self.send(&events)?;
                 thread::sleep(FRAME);
@@ -1395,15 +1477,16 @@ impl Hand<'_> {
         Ok(())
     }
 
-    fn key(&mut self, name: &str, down: bool) -> Result<()> {
+    /// The line for a key that goes down or up.
+    fn key(&mut self, name: &str, down: bool) -> Result<String> {
         let (key, held) = qt_key(name).with_context(|| format!("Qt has no key {name}"))?;
+        let system = input::resolve_key(name)?;
         self.keys = if down {
             self.keys | held
         } else {
             self.keys & !held
         };
         let said = match (name, char::from_u32(key)) {
-            ("Return", _) => "\r".to_owned(),
             ("Tab", _) => "\t".to_owned(),
             (_, Some(letter)) if key < 0x7f && self.keys & !SHIFT == 0 => match self.keys {
                 0 => letter.to_ascii_lowercase().to_string(),
@@ -1411,7 +1494,8 @@ impl Hand<'_> {
             },
             _ => String::new(),
         };
-        self.send(&[typed(if down { "6" } else { "7" }, key, self.keys, &said)])
+        let event = if down { 6 } else { 7 };
+        Ok(typed(event, (key, Some(&system)), self.keys, &said))
     }
 }
 
@@ -1420,9 +1504,17 @@ const CONTROL: u32 = 0x0400_0000;
 const ALT: u32 = 0x0800_0000;
 const META: u32 = 0x1000_0000;
 
-fn typed(event: &str, key: u32, held: u32, said: &str) -> String {
-    let said = if said == "\r" { "" } else { said };
-    format!("key {event} {key} {held} {said}")
+/// A key by Qt's name and the system's, with what is held down and what it types.
+fn typed(
+    event: u32,
+    (key, system): (u32, Option<&input::KeySpec>),
+    held: u32,
+    said: &str,
+) -> String {
+    let (code, extended) = system.map_or((0, 0), |system| {
+        (system.platform_code, u8::from(system.is_extended()))
+    });
+    format!("key {event} {key} {code} {extended} {held} {said}")
 }
 
 /// What Qt calls a key of `Enum.KeyCode`, and what it holds down for others. On
@@ -1776,6 +1868,8 @@ mod tests {
             cell(40, 100, 0, "Position"),
             cell(60, 100, 0, "0, 0, 0"),
             row(120, EXPANDABLE, "Data"),
+            // A scroll bar covers what stands below that.
+            { "up": 2, "role": 10, "at": [0, 0, 200, 80], "name": VIEWPORT },
         ]);
         let shows = Shows::of(told(items), &[], false);
         let (lines, away) = shows.lines(false);
@@ -1784,14 +1878,25 @@ mod tests {
             "Size.Value [item] \"4, 1, 2\"",
             "CFrame.Value [item]",
             "CFrame.Position.Value [item] \"0, 0, 0\"",
-            "Origin.Value [item]",
         ];
-        assert_eq!((lines, away), (wanted.map(str::to_owned).to_vec(), 2));
+        assert_eq!((lines, away), (wanted.map(str::to_owned).to_vec(), 3));
         let last = shows.lines(true).0.pop();
         assert_eq!(last.as_deref(), Some("Data [item, closed]"));
         let size = shows.find("Size").unwrap().unwrap();
         let left = f64::from(20 - scrolled);
         assert_eq!(shows.things[size].at, [left, 20.0, 40.0, 20.0]);
+    }
+
+    #[test]
+    fn the_wheel_turns_beside_a_list() {
+        let items = json!([
+            { "up": 0, "role": 10, "at": [0, 0, 200, 100] },
+            { "up": 1, "role": 46, "at": [50, 40, 150, 20], "value": "Plastic" },
+            { "up": 1, "role": 42, "at": [0, 60, 200, 40], "line": true },
+        ]);
+        let shows = Shows::of(told(items), &[], false);
+        let free = shows.free([0.0, 0.0, 200.0, 100.0]);
+        assert_eq!(free, [[100.0, 25.0], [100.0, 75.0]]);
     }
 
     #[test]

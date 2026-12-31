@@ -329,6 +329,14 @@ def windows_of_studio(ctx: Context):
     ctx.expect_in("Name.Value [item", shows("Properties", "wait-for", "Name.Value", "5s", "--all"), "the properties of a part")
     ctx.rbx("sp", "Properties", "click", "Name.Value", "text", "Fence", "key", "Return", timeout=120)
     ctx.expect(ctx.luau("return workspace:FindFirstChild('Fence') ~= nil") is True, "the name typed into the panel")
+    ctx.rbx("sp", "Properties", "click", "Material.Value", timeout=120)
+    ctx.rbx("sp", "Properties", "click", "Massless.Value", timeout=120)
+    ctx.expect(ctx.luau("return workspace.Fence.Massless and workspace.Fence.Material.Name") == "Plastic", "a value further down, past an open list")
+    for text in ("Fence", "Base", ""):
+        ctx.expect_in(json.dumps(f'TextBox [box] "{text}"')[1:-1], shows("Explorer", "click", "TextBox", "text", text, "--all"), "text takes the place of what the box says")
+    for arrow, item in (("GUI", "ScreenGui"), ("Part", "Block"), ("Geometric", "Collisions")):
+        ctx.expect_in(f"{item} [button]", shows(f"{arrow}.ArrowButton"), "the menu of a button")
+    ctx.expect(ctx.rbx("sp", "Cancel", timeout=120).get("closed") is True, "the last menu closed")
     picture = ctx.root.parent / f"{ctx.root.name}-explorer.png"
     ctx.rbx("sp", "Explorer", "look", "--shot", str(picture), timeout=120)
     ctx.expect(picture.stat().st_size > 2000, "a picture of the Explorer")

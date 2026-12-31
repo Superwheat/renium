@@ -141,20 +141,17 @@ impl Studio {
         let refreshed = (known.models.iter())
             .filter_map(|model| refreshed_data_model(&self.memory, &self.module, model));
         known.models = refreshed.collect();
-        let mut found = self.panels(&known.models, widgets, &mut known.field);
+        let mut found = self.panels(&known.models, widgets, &mut known.field, false);
         let lacks = |found: &[Found]| {
             found.iter().map(|found| found.panels.len()).sum::<usize>() < widgets.len()
         };
         if lacks(&found) && known.may_search() {
-            let field = known.field;
             for all in [false, true] {
                 if lacks(&found) {
                     self.search(all, &mut known.models)?;
-                    known.field = None;
-                    found = self.panels(&known.models, widgets, &mut known.field);
+                    found = self.panels(&known.models, widgets, &mut known.field, true);
                 }
             }
-            known.field = known.field.or(field);
         }
         let mut all = KNOWN.lock_recover();
         all.retain(|pid, _| crate::daemon::is_process_alive(*pid));
@@ -197,17 +194,20 @@ impl Studio {
     }
 
     /// The panels of the widgets in these DataModels. Without the `field` of the
-    /// name it searches all of a panel for one, and gives it.
+    /// name, or if it is to search anew, it goes through all of a panel for one,
+    /// and gives it.
     fn panels(
         &self,
         models: &[ActiveDataModel],
         widgets: &[String],
         field: &mut Option<usize>,
+        anew: bool,
     ) -> Vec<Found> {
         let _search = self.memory.search();
         let mut found = Vec::new();
         let mut names = Vec::new();
-        let searched = field.map_or(0..SEARCHED, |field| field..field + 1);
+        let searched = field.filter(|_| !anew);
+        let searched = searched.map_or(0..SEARCHED, |field| field..field + 1);
         let services = models
             .iter()
             .flat_map(|model| SERVICES.map(|service| (model, service)));
@@ -231,8 +231,9 @@ impl Studio {
                 panels: Vec::new(),
             });
         }
-        // A panel ends before that, and the next one can stand right behind it.
-        *field = names.iter().map(|(at, ..)| *at).min().or(*field);
+        // The next panel can stand right behind one, so that its name is also
+        // found further into this one.
+        *field = names.iter().map(|(at, ..)| *at).chain(*field).min();
         for (at, model, widget, panel) in names {
             if Some(at) == *field {
                 found[model].panels.push((widget, panel));

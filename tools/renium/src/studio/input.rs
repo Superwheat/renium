@@ -670,10 +670,21 @@ pub fn post_key_state(window: &StudioWindow, key: &KeySpec, down: bool) -> Resul
 }
 
 pub struct KeySpec {
-    #[cfg(windows)]
-    platform_code: u16,
+    /// What the system calls it that Studio runs on, which is Windows' name in Wine.
+    pub platform_code: u16,
     /// The key's `Enum.KeyCode` name, which the plugin looks the key up by.
     pub name: &'static str,
+}
+
+impl KeySpec {
+    /// Whether Windows tells it from a key of the keypad, as with the arrows.
+    pub fn is_extended(&self) -> bool {
+        cfg!(not(target_os = "macos"))
+            && matches!(
+                self.platform_code,
+                0x21..=0x28 | 0x2C..=0x2E | 0x5B | 0x5C | 0x90 | 0xA3 | 0xA5
+            )
+    }
 }
 
 pub fn resolve_key(name: &str) -> Result<KeySpec> {
@@ -757,9 +768,12 @@ pub fn resolve_key(name: &str) -> Result<KeySpec> {
         }
     };
     match entry {
-        Some((_windows_vk, _mac_keycode, canonical)) => Ok(KeySpec {
-            #[cfg(windows)]
-            platform_code: _windows_vk,
+        Some((windows, mac, canonical)) => Ok(KeySpec {
+            platform_code: if cfg!(target_os = "macos") {
+                mac
+            } else {
+                windows
+            },
             name: canonical,
         }),
         None => bail!(
@@ -2530,24 +2544,7 @@ mod platform {
         } else {
             1usize | (1 << 30) | (1 << 31)
         };
-        if matches!(
-            key.platform_code,
-            0x21 | 0x22
-                | 0x23
-                | 0x24
-                | 0x25
-                | 0x26
-                | 0x27
-                | 0x28
-                | 0x2C
-                | 0x2D
-                | 0x2E
-                | 0x5B
-                | 0x5C
-                | 0x90
-                | 0xA3
-                | 0xA5
-        ) {
+        if key.is_extended() {
             state |= 1 << 24;
         }
         let message = if down { WM_KEYDOWN } else { WM_KEYUP };

@@ -1173,7 +1173,7 @@ impl<'a> Own<'a> {
                         return Ok(Some(done));
                     }
                 }
-                if let Some(window) = front.last().filter(|_| name == CANCEL) {
+                if let Some(window) = front.last().filter(|_| name.eq_ignore_ascii_case(CANCEL)) {
                     return self.close(window).map(Some);
                 }
                 let menus = self.studio.menus()?;
@@ -1211,11 +1211,13 @@ impl<'a> Own<'a> {
         (window, shows): (&Window, Shows),
         (actions, files): (&[Value], &[String]),
     ) -> Result<Value> {
+        let mut menus = self.windows(before)?;
         let (windows, commands) = if window.is_menu() {
-            (self.windows(before)?, self.studio.commands()?)
+            (std::mem::take(&mut menus), self.studio.commands()?)
         } else {
             self.without_menus(before)?
         };
+        menus.retain(|menu| menu.is_menu() && !windows.iter().any(|other| other.is_same(menu)));
         let was = shows.lines(true).0;
         let _lent = self.studio.lent();
         let after = host.with_files(files, || {
@@ -1235,7 +1237,14 @@ impl<'a> Own<'a> {
             }
         }
         let done = told_after(side, host, (before, &after), done)?;
-        self.told_after(&after, (&windows, &commands), Some(window), done)
+        let mut done = self.told_after(&after, (&windows, &commands), Some(window), done)?;
+        // A press on what has opened a menu only closes it.
+        if done["opened"].is_null() {
+            for menu in menus {
+                add(&mut done, "nowClosed", json!(menu.called()));
+            }
+        }
+        Ok(done)
     }
 
     /// Adds which windows opened and closed, and what is switched on or off.
@@ -1353,6 +1362,10 @@ fn ensure_known(state: &State, problem: Option<anyhow::Error>, name: &str) -> Re
     if panels.any(|panel| panel.name.eq_ignore_ascii_case(name)) {
         return Ok(());
     }
+    ensure!(
+        !name.eq_ignore_ascii_case(CANCEL),
+        "No menu and no dialog is open"
+    );
     if let Some(problem) = problem {
         return Err(problem.context(format!(
             "No plugin has a panel \"{name}\", and the buttons cannot be read"

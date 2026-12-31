@@ -38,11 +38,21 @@ inline void* WindowOf(const void* widget) {
     return Qt<void*(const void*)>(RENIUM_QT("Widgets", "?window@QWidget@@QEBAPEAV1@XZ", "_ZNK7QWidget6windowEv"), widget);
 }
 
-inline Spot OnScreen(const void* widget, Spot at) {
+inline Spot ToldOnScreen(const void* widget, Spot at) {
     Spot result{};
     Method(result, RENIUM_QT("Widgets", "?mapToGlobal@QWidget@@QEBA?AVQPoint@@AEBV2@@Z", "_ZNK7QWidget11mapToGlobalERK6QPoint"),
         widget, &at);
     return result;
+}
+
+// While a window is hidden, a part of it with a handle of its own tells the
+// place where the window was when it had been shown last.
+inline Spot OnScreen(const void* widget, Spot at) {
+    const void* const window = WindowOf(widget);
+    Spot inside{};
+    Method(inside, RENIUM_QT("Widgets", "?mapTo@QWidget@@QEBA?AVQPoint@@PEBV1@AEBV2@@Z", "_ZNK7QWidget5mapToEPKS_RK6QPoint"),
+        widget, window, &at);
+    return ToldOnScreen(window, inside);
 }
 
 inline void At(std::string& out, int left, int top, int width, int height) {
@@ -491,7 +501,8 @@ private:
         Quote(out_, said, kMostText);
     }
 
-    void Read(const void* item, std::size_t up) {
+    // `off` is how far what the widget around it tells is from its place.
+    void Read(const void* item, std::size_t up, Spot off = {}) {
         bool valid = false;
         if (item) Ask(valid, item, IsValid);
         if (!valid) return;
@@ -512,8 +523,12 @@ private:
         Ask(children, item, ChildCount);
         if (count_++) out_ += ',';
         const auto place = count_;
+        if (widget) {
+            const auto is = OnScreen(object, {0, 0}), told = ToldOnScreen(object, {0, 0});
+            off = {is.x - told.x, is.y - told.y};
+        }
         out_ += "{\"up\":" + std::to_string(up) + ",\"role\":" + std::to_string(role) + ",\"state\":" + std::to_string(state.set);
-        At(out_, area.left, area.top, area.right - area.left + 1, area.bottom - area.top + 1);
+        At(out_, area.left + off.x, area.top + off.y, area.right - area.left + 1, area.bottom - area.top + 1);
         if (object) Field(out_, "name", object, "objectName");
         Say("text", item, 0);
         Say("about", item, 1);
@@ -528,7 +543,7 @@ private:
         for (int at = 0; at < children && at < kMostChildren; ++at) {
             void* child = nullptr;
             Ask(child, item, Child, at);
-            Read(child, place);
+            Read(child, place, off);
         }
         // A list tells of its rows, but not of the widgets that stand in them.
         if (widget && Is(object, "QAbstractItemView"))
@@ -576,17 +591,24 @@ inline void Input(const std::string& with) {
         if (what == "key") {
             focus::KeepIn(widget);
             int type, key, held;
-            parts >> type >> key >> held;
+            unsigned code, extended;
+            parts >> type >> key >> code >> extended >> held;
             parts.get();
             std::string typed;
             std::getline(parts, typed);
             QtString text;
             Text(text, typed.c_str());
-            Qt<bool(void*, unsigned long, int, int, int, const QtString*, bool, unsigned short)>(
+            // An engine knows most keys only by the names that the system has for them.
+#ifdef _WIN32
+            const unsigned scan = MapVirtualKeyW(code, MAPVK_VK_TO_VSC) | extended << 8, also = extended << 12;
+#else
+            const unsigned scan = 1, also = 0;
+#endif
+            Qt<bool(void*, unsigned long, int, int, int, unsigned, unsigned, unsigned, const QtString*, bool, unsigned short, bool)>(
                 RENIUM_QT("Gui",
-                    "??$handleKeyEvent@UAsynchronousDelivery@QWindowSystemInterface@@@QWindowSystemInterface@@SA_NPEAVQWindow@@KW4Type@QEvent@@HV?$QFlags@W4KeyboardModifier@Qt@@@@AEBVQString@@_NG@Z",
-                    "_ZN22QWindowSystemInterface14handleKeyEventINS_20AsynchronousDeliveryEEEbP7QWindowmN6QEvent4TypeEi6QFlagsIN2Qt16KeyboardModifierEERK7QStringbt"),
-                handle, Now(), type, key, held, &text, false, 1);
+                    "?handleExtendedKeyEvent@QWindowSystemInterface@@SA_NPEAVQWindow@@KW4Type@QEvent@@HV?$QFlags@W4KeyboardModifier@Qt@@@@IIIAEBVQString@@_NG4@Z",
+                    "_ZN22QWindowSystemInterface22handleExtendedKeyEventEP7QWindowmN6QEvent4TypeEi6QFlagsIN2Qt16KeyboardModifierEEjjjRK7QStringbtb"),
+                handle, Now(), type, key, held, scan, code, also, &text, false, 1, true);
             continue;
         }
         Point screen{};
