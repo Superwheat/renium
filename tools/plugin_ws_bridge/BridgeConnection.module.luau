@@ -946,6 +946,7 @@ function BridgeConnection.create(context)
 		if request.method == "getBridgeInfo" then
 			channel.registrationSession = request.sessionId
 			channel.registrationAckExpected = request.params.registrationAck == true
+			channel.program = request.params.program
 		elseif request.method == "bridgeRegistered" then
 			if channel.registrationAckExpected and channel.registrationSession == request.sessionId then
 				markChannelReady(channel)
@@ -1103,6 +1104,7 @@ function BridgeConnection.create(context)
 		channel.open = false
 		channel.ready = false
 		channel.registrationSession = nil
+		channel.program = nil
 		channel.registrationAckExpected = false
 		local connections = channel.clientConnections
 		channel.clientConnections = nil
@@ -1152,6 +1154,15 @@ function BridgeConnection.create(context)
 	function Config.hasOpenChannel()
 		for _, channel in ipairs(channels) do
 			if channel.open then
+				return true
+			end
+		end
+		return false
+	end
+
+	function Config.programConnected(program: string): boolean
+		for _, channel in ipairs(channels) do
+			if channel.program == program then
 				return true
 			end
 		end

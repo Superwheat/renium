@@ -214,6 +214,16 @@ pub(crate) fn is_editor_method(method: &str) -> bool {
         )
 }
 
+/// What the plugin knows this process by, so that a push it leaves open when
+/// it is killed ends with it.
+pub(crate) fn this_program() -> &'static str {
+    static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let now = crate::app::timing::current_millis();
+        format!("{}-{now}", std::process::id())
+    })
+}
+
 fn default_method_target(method: &str) -> BridgeTarget {
     if is_editor_method(method) {
         BridgeTarget::Edit
@@ -3195,7 +3205,7 @@ impl BridgeServer {
             bridge_socket,
             id,
             "getBridgeInfo",
-            &json!({"registrationAck": true}),
+            &json!({"registrationAck": true, "program": this_program()}),
             None,
             None,
         )?;
@@ -4630,7 +4640,7 @@ impl BridgeServer {
             socket,
             id,
             "getBridgeInfo",
-            &json!({"registrationAck": true}),
+            &json!({"registrationAck": true, "program": this_program()}),
             None,
         );
         let _ = socket.socket.get_mut().set_nonblocking(false);

@@ -75,7 +75,7 @@ use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
 use crate::studio::bridge::{
     BridgeApplicationError, BridgeServer, BridgeTarget, MAX_BRIDGE_CHUNK_BYTES,
-    MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one,
+    MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one, this_program,
 };
 use crate::studio::native::editor::{
     Ending, FieldCheck, INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply,
@@ -313,7 +313,12 @@ fn begins_with_a_change(changes: &EditorChangeSet, import: Option<&EditorBinaryI
         && import.is_none_or(|import| !import.is_native_replacement() && !import.has_packages())
 }
 
-fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) -> Result<Value> {
+fn begin_editor_transaction(
+    bridge: &BridgeServer,
+    id: &str,
+    mut parameters: Value,
+) -> Result<Value> {
+    parameters["program"] = json!(this_program());
     let result =
         if crate::settings::held::payload_len(&parameters)? + 65536 > MAX_BRIDGE_REQUEST_BYTES {
             EditorTransaction::upload(bridge, id, parameters)
@@ -322,7 +327,7 @@ fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) 
         };
     result.map_err(|error| {
         if format!("{error:#}").contains("Another editor transaction is already active") {
-            error.context("Studio still has an active editor transaction; wait for it to finish (`rbx lst` shows Live Sync's). One whose command is gone ends by itself within two minutes")
+            error.context("Studio still has an active editor transaction; wait for it to finish (`rbx lst` shows Live Sync's). One whose command is gone ends by itself")
         } else {
             error
         }
