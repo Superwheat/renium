@@ -432,6 +432,7 @@ return drawn, Enum.PartType.Capsule.Name, refused, Instance.new("UIDragDetector"
         &fx,
         &[
             ("renium.project.jsonc", r#"{"schemaVersion": 1}"#),
+            ("src/ReplicatedStorage/Shop.luau", "return {}\n"),
             ("checks/Newer.luau", script),
         ],
     );

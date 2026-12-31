@@ -65,6 +65,11 @@ local function memberOf(class, key)
 		if member == false and kind then
 			-- A method that nothing here does has no function.
 			member = { [if kind == "method" then "unmade" else kind] = true, name = key, type = type, enum = enum, access = access, twin = twin }
+			if kind == "closed" then
+				function member.closed()
+					error(`The current thread cannot call '{key}' (lacking capability {access})`, 2)
+				end
+			end
 		end
 		for index = #class.bases, 1, -1 do
 			local base = class.bases[index]
@@ -512,9 +517,7 @@ function instanceMeta.__index(node, key)
 			error(`{key} is a callback member of {state.class.name}; you can only set the callback value, get is not available`, 2)
 		end
 		if member.closed then
-			return childNamed(node, key) or function()
-				error(`The current thread cannot call '{key}' (lacking capability {member.access})`, 2)
-			end
+			return childNamed(node, key) or member.closed
 		end
 		return function()
 			needsStudio(`{state.class.name}:{key}`, 2, key)

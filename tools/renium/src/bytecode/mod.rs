@@ -82,6 +82,7 @@ use crate::rbx::model::{
     BytecodeModelImportRefs, canonicalize_settings_references_for_moves,
     source_structure_settings_document,
 };
+use crate::roblox::classes::newer_list;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::settings::bytecode::blocks::RowReader;
 use crate::settings::bytecode::property_edit::{
@@ -281,9 +282,11 @@ fn validate_auto_property_name(
     }
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let class_name = instance.class_name.as_str();
-    if rbx_model_property_descriptor(database, class_name, property).is_some()
-        || rbx_logical_property_name(database, class_name, property).is_some()
-    {
+    let has = |database| {
+        rbx_model_property_descriptor(database, class_name, property).is_some()
+            || rbx_logical_property_name(database, class_name, property).is_some()
+    };
+    if has(database) || newer_list().is_some_and(has) {
         return Ok(());
     }
     Err(assign::unknown_property(class_name, property))

@@ -44,7 +44,7 @@ local function newObject(class, held)
 			elseif member.event then
 				return kit.signalOf(state, key)
 			end
-			return member.method or function()
+			return member.method or member.closed or function()
 				needsStudio(`{class}:{key}`, 2)
 			end
 		end
