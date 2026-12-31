@@ -1499,6 +1499,7 @@ pub(super) fn astray_in(
         });
         let mut filed = filed.iter();
         filed.any(|path| target.names_path(path, is_filed_as))
+            || mapping.has_module_at(&target.names().join("."))
     };
     let read = scripts.par_iter().map(|script| {
         let path = place(script.file).map(|spec| spec.path_segments);
