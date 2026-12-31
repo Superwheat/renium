@@ -529,6 +529,34 @@ return string.rep("x", 20000)
                 "checks/Took.luau",
                 "local function add(many) return function() local n = 0 for i = 1, many do n += i end return n end end\nlocal ms = took({ long = add(40000), short = add(1000) })\nreturn ms.long > ms.short * 10, took(add(1000)) > 0, os.clock() - os.clock()\n",
             ),
+            (
+                "checks/Drawn.luau",
+                r#"local AssetService = game:GetService("AssetService")
+local mesh = AssetService:CreateEditableMesh()
+local at = mesh:BatchAdd(Enum.MeshAttribute.Vertex, {
+    Vector3.zero, Vector3.new(2, 0, 0), Vector3.new(2, 0, 4), Vector3.new(0, 0, 4),
+})
+local face = mesh:AddFace(at[1], at[4], at[3], at[2])
+assert(mesh:GetNormal(mesh:GetFaceNormals(face)[1]) == Vector3.yAxis)
+mesh:Triangulate()
+assert(#mesh:GetFaces() == 2 and #mesh:GetVertices() == 4)
+assert(not pcall(mesh.GetPosition, mesh, face))
+local part = AssetService:CreateMeshPartAsync(Content.fromObject(mesh))
+assert(part.Size:FuzzyEq(Vector3.new(2, 0.001, 4)) and part.MeshContent.Object == mesh)
+
+local wide = 64
+local pixels = buffer.create(wide * wide * 4)
+for index = 0, wide * wide - 1 do
+    local light = 1 / (1 + (Vector3.new(index % wide, 0, index // wide) - Vector3.zero).Magnitude)
+    buffer.writeu32(pixels, index * 4, bit32.bor(0xFF000000, math.round(light * 255)))
+end
+local image = AssetService:CreateEditableImage({ Size = Vector2.one * wide })
+image:WritePixelsBuffer(Vector2.zero, image.Size, pixels)
+image:DrawRectangle(Vector2.new(1, 0), Vector2.one, Color3.new(0, 1, 0), 0.5, Enum.ImageCombineType.AlphaBlend)
+local drawn = image:ReadPixelsBuffer(Vector2.zero, Vector2.new(3, 1))
+return buffer.readu32(drawn, 0), buffer.readu32(drawn, 4), buffer.readu32(drawn, 8)
+"#,
+            ),
             ("checks/Missing.luau", "CFrame.fromNothing(1)\n"),
             (
                 "checks/Nil.luau",
@@ -577,6 +605,12 @@ return string.rep("x", 20000)
     let values = run(&["checks/Values.luau"]).ok();
     assert_eq!(values["returned"], "true, {near = 3.5}", "{values}");
     assert_eq!(values["printed"], json!(["0.4 -1.1 2.3"]));
+    let drawn = run(&["checks/Drawn.luau"]).ok();
+    let red = |light: f64| 0xFF00_0000_u32 + (255.0 * light).round() as u32;
+    // Halfway between the two, the alpha as well.
+    let mixed = 0xBF00_803F_u32;
+    let expected = format!("{}, {mixed}, {}", red(1.0), red(1.0 / 3.0));
+    assert_eq!(drawn["returned"], json!(expected), "{drawn}");
     let took = run(&["checks/Took.luau"]).ok();
     assert_eq!(took["returned"], "true, true, 0", "{took}");
     let printed = took["printed"].as_array().unwrap();

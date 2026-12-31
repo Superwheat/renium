@@ -302,16 +302,22 @@ values.Font = library("Font", {
 	end,
 })
 
-local makeContent = valueType("Content", { "SourceType", "Uri", "Object" }, {
+local makeContent = valueType("Content", { "SourceType", "Uri", "Object", "Opaque" }, {
 	show = function(self)
 		local kind = self.SourceType.Name
-		return if kind == "Uri" then `Content\{SourceType=Uri, Uri={self.Uri}}` else `Content\{SourceType={kind}}`
+		return if kind == "Uri"
+			then `Content\{SourceType=Uri, Uri={self.Uri}}`
+			elseif kind == "Object" then `Content\{SourceType=Object, Object={self.Object}}`
+			else `Content\{SourceType={kind}}`
 	end,
 	getters = {
 		Uri = function()
 			return nil
 		end,
 		Object = function()
+			return nil
+		end,
+		Opaque = function()
 			return nil
 		end,
 	},
@@ -325,6 +331,10 @@ end
 function kit.makers.Content(uri, object)
 	return if object then values.Content.fromObject(kit.nodeOf(object)) else contentOf(uri)
 end
+-- What nobody can change any more, and that says so.
+function kit.opaque(object)
+	return makeContent(Enum.ContentSourceType.Opaque, nil, nil, object)
+end
 values.Content = library("Content", {
 	none = makeContent(Enum.ContentSourceType.None),
 	fromUri = contentOf,
@@ -332,6 +342,11 @@ values.Content = library("Content", {
 		return contentOf(`rbxassetid://{id}`)
 	end,
 	fromObject = function(object)
+		if object == nil then
+			error("Expected Object, got nil.", 2)
+		elseif typeof(object) ~= "Object" then
+			error(`invalid argument #1 to 'fromObject' (Object expected, got {typeof(object)})`, 2)
+		end
 		return makeContent(Enum.ContentSourceType.Object, nil, object)
 	end,
 })

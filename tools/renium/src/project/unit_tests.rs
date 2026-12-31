@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use mlua::{Lua, MultiValue, Table, Value};
@@ -16,7 +16,7 @@ use regex::Regex;
 use serde_json::json;
 
 use super::sourcemap::{SourcemapNode, build_project_sourcemap_with_loaded};
-use super::{config, unit_data, unit_world};
+use super::{config, unit_data, unit_engine, unit_kinds, unit_world};
 use crate::app::output::{ReportedFailure, print_json_output, prints_text};
 use crate::cli::syntax::is_luau_source;
 use crate::rbx::encode::{rbx_property_descriptor, rbx_serialized_property_name_for_logical};
@@ -141,21 +141,28 @@ type Compiled = std::thread::JoinHandle<mlua::Result<Vec<u8>>>;
 
 /// Compiles a part of Renium's own side of the tests on a thread of its own, as
 /// it takes longer than most tests.
-fn compiled(name: &'static str) -> Compiled {
+fn compiled(name: &str) -> Compiled {
+    let name = name.to_string();
     std::thread::spawn(move || {
-        let source = match name {
+        let source = match &*name {
             "values" => include_str!("unit_values.luau"),
             "instances" => include_str!("unit_instances.luau"),
             "services" => include_str!("unit_services.luau"),
+            "editables" => include_str!("unit_editables.luau"),
             _ => include_str!("unit_tests.luau"),
         };
-        mlua::Compiler::new().compile(source)
+        unit_engine::compiler().compile(source)
     })
 }
 
-fn chunk(lua: &Lua, name: &str, compiled: Compiled) -> mlua::Result<mlua::Function> {
+fn chunk(
+    lua: &Lua,
+    name: &str,
+    compiled: Compiled,
+    is_native: bool,
+) -> mlua::Result<mlua::Function> {
     let code = compiled.join().expect("the compiler ends")?;
-    lua.load(code).set_name(format!("={name}")).into_function()
+    unit_engine::load_code(lua, name, &code, &lua.globals(), is_native)
 }
 
 fn number(value: impl Into<f64>) -> Value {
@@ -380,16 +387,10 @@ pub(super) fn on_place<Given: mlua::FromLuaMulti, Made: mlua::IntoLuaMulti>(
     host.set(name, run)
 }
 
-fn host(lua: &Lua, place: &Rc<RefCell<Place>>) -> mlua::Result<Table> {
+fn host(lua: &Lua, place: &Rc<RefCell<Place>>, warms: bool) -> mlua::Result<Table> {
     let database = rbx_reflection_database::get().map_err(mlua::Error::external)?;
     let host = lua.create_table()?;
-    host.set(
-        "vectors",
-        lua.create_function(|lua, meta: Table| {
-            lua.set_type_metatable::<mlua::Vector>(Some(meta));
-            Ok(())
-        })?,
-    )?;
+    unit_kinds::add_to(lua, &host)?;
     host.set(
         "enum",
         lua.create_function(move |lua, name: String| {
@@ -405,12 +406,13 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>) -> mlua::Result<Table> {
     )?;
     host.set(
         "compile",
-        lua.create_function(|lua, (name, source, env): (String, mlua::String, Table)| {
-            let chunk = lua
-                .load(source.as_bytes().to_vec())
-                .set_name(format!("={name}"));
-            chunk.set_environment(env).into_function()
-        })?,
+        lua.create_function(
+            move |lua, (name, source, env): (String, mlua::String, Table)| {
+                let source = source.as_bytes();
+                let is_hot = !warms && unit_engine::is_native(&source);
+                unit_engine::load(lua, &name, &source, &env, is_hot)
+            },
+        )?,
     )?;
     let services = place.clone();
     host.set(
@@ -530,8 +532,9 @@ fn host(lua: &Lua, place: &Rc<RefCell<Place>>) -> mlua::Result<Table> {
         |_, place, (from, target): (String, String)| Ok(place.beside(&from, &target)),
     )?;
     host.set(
-        "values",
-        lua.create_function(|lua, ()| chunk(lua, "values", compiled("values")))?,
+        "part",
+        // Without a look at what runs, they are as fast as Roblox's own from here.
+        lua.create_function(move |lua, name: String| chunk(lua, &name, compiled(&name), !warms))?,
     )?;
     let world = Rc::default();
     unit_data::add_to(lua, &host, place, &world)?;
@@ -641,6 +644,12 @@ fn with_the_nil(error: &str, root: &Path, given: Option<&str>) -> String {
     format!("{}; {nil}{side}{}", &error[..end], &error[end..])
 }
 
+/// Whether a script compares ways to write something. Those run as in Roblox:
+/// as machine code only where the script asks for it.
+fn is_measuring(source: &[u8]) -> bool {
+    source.windows(5).any(|part| part == b"took(")
+}
+
 pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     let own = ["tests", "instances", "services"].map(compiled);
     let folder = config::load_project(project, None)?.root;
@@ -670,20 +679,22 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
     }
     let place = Place::read(&root)?;
     let lua = Lua::new();
-    let started = Instant::now();
-    lua.set_interrupt(move |_| match started.elapsed() < LONGEST_RUN {
-        true => Ok(mlua::VmState::Continue),
-        false => Err(mlua::Error::runtime("the tests ran for 120 s")),
-    });
+    // The engine decides what becomes machine code.
+    lua.enable_jit(false);
+    let mut measures = given
+        .as_ref()
+        .is_some_and(|text| is_measuring(text.as_bytes()));
     let mut tests = Vec::new();
     for file in &files {
         let file = canonical_path(file)?;
         let test = lua.create_table()?;
         let name = file.strip_prefix(&root).unwrap_or(&file);
+        let source = std::fs::read(&file)?;
+        measures |= is_measuring(&source);
         test.set("name", name.to_string_lossy().replace('\\', "/"))?;
         match place.scripts.get(&path_key(&file)) {
             Some(row) => test.set("id", *row)?,
-            None => test.set("source", lua.create_string(std::fs::read(&file)?)?)?,
+            None => test.set("source", lua.create_string(source)?)?,
         }
         tests.push(test);
     }
@@ -694,11 +705,13 @@ pub(crate) fn run(asked: &[PathBuf], project: Option<&Path>) -> Result<()> {
         tests.push(test);
     }
     let scripts = tests.len();
+    let _watch = unit_engine::Watch::over(&lua, LONGEST_RUN, !measures)?;
     let [tests_code, instances, services] = own;
-    let host = host(&lua, &Rc::new(RefCell::new(place)))?;
-    host.set("instances", chunk(&lua, "instances", instances)?)?;
-    host.set("services", chunk(&lua, "services", services)?)?;
-    let code = chunk(&lua, "rbx test", tests_code)?;
+    let host = host(&lua, &Rc::new(RefCell::new(place)), !measures)?;
+    host.set("instances", chunk(&lua, "instances", instances, false)?)?;
+    host.set("services", chunk(&lua, "services", services, false)?)?;
+    host.set("globals", lua.globals())?;
+    let code = chunk(&lua, "rbx test", tests_code, false)?;
     let report: Table = code.call((host, tests))?;
     let failures = (report.get::<Vec<Table>>("failures")?.iter())
         .map(|failure| {

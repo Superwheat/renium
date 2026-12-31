@@ -1129,9 +1129,7 @@ function Base.AddTag(node, tag)
 	end
 	local ever = everTagged(tag)
 	table.insert(tags, tag)
-	if not table.find(ever, node) then
-		table.insert(ever, node)
-	end
+	table.insert(ever, node)
 	if tagSignals[tag] and tagSignals[tag].added and isIn(node, game) then
 		fire(tagSignals[tag].added, node)
 	end
@@ -1490,6 +1488,17 @@ of(getters, "TriangleMeshPart").MeshSize = function(node, state)
 		return get(node, "InitialSize")
 	end
 	return if isA(node, "MeshPart") then Vector3.zero else Vector3.one
+end
+-- Which mesh a part shows, and what goes with it.
+of(methods, "MeshPart").ApplyMesh = function(node, other)
+	if typeof(other) ~= "Instance" or not isA(other, "MeshPart") then
+		error("ApplyMesh requires an MeshPart object", 2)
+	end
+	for _, name in { "MeshContent", "TextureContent", "CollisionFidelity", "RenderFidelity", "FluidFidelity" } do
+		put(node, name, get(other, name))
+	end
+	local own, from = node[HELD].values, other[HELD].values
+	own.MeshSize, own.HasSkinnedMesh = other.MeshSize, from.HasSkinnedMesh
 end
 for class, whole in { Tool = "Grip", Accoutrement = "AttachmentPoint" } do
 	local start = if class == "Tool" then "Grip" else "Attachment"
@@ -1988,24 +1997,9 @@ local function shapeName(node)
 	return SHAPES[class.name] or "Block"
 end
 local function numbersOf(frame, size)
-	local x, y, z = frame:GetComponents()
-	return {
-		x,
-		y,
-		z,
-		frame.R00,
-		frame.R01,
-		frame.R02,
-		frame.R10,
-		frame.R11,
-		frame.R12,
-		frame.R20,
-		frame.R21,
-		frame.R22,
-		size.X,
-		size.Y,
-		size.Z,
-	}
+	local numbers = { frame:GetComponents() }
+	numbers[13], numbers[14], numbers[15] = size.X, size.Y, size.Z
+	return numbers
 end
 local isReady = false
 -- Tells Renium's side what came or changed since the last cast.
@@ -2186,6 +2180,7 @@ function World.BulkMoveTo(_, parts, frames, mode)
 	end
 end
 
+kit.classOf, kit.memberOf = classOf, memberOf
 kit.HELD, kit.of, kit.methods, kit.getters, kit.setters, kit.after = HELD, of, methods, getters, setters, after
 kit.isA, kit.isIn, kit.pathOf, kit.childNamed, kit.childrenOf, kit.setParent = isA, isIn, pathOf, childNamed, childrenOf, setParent
 kit.tell, kit.signalOf, kit.carry, kit.fireCopies, kit.partsOf = tell, signalOf, carry, fireCopies, partsOf

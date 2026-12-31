@@ -9,10 +9,12 @@
 - **Measure at the size of a player's screen.** `rbx perf -p 1 --seconds 5 --size 1440p` has the view drawn at that size while it is measured, and `rbx dev set` and `play --device` take `1440p`, `4k` and `1920x1200` as well.
 - **Time code without Studio.** `took(f)` and `took({ old = f, new = g })` in `rbx test --offline` measure by the real clock, let the versions take turns, and print the milliseconds with their noise.
 - **Kept checks can try a change before it goes in.** `rbx do shop trade --with FOLDER` runs them on changed scripts, while the project, Studio and what the checks keep stay as they are.
+- **Tests without Studio make meshes and pictures.** `EditableMesh` and `EditableImage` work in `rbx test --offline`: scripts draw, read back and make parts of them. `MessagingService` reaches the scripts of the test, too.
 - `rbx sc --states 'dark=LUAU' 'bright=LUAU'` takes the same view in several states, with `--visit` and `--levels` too, each once it is still. With a folder for `-o` each picture gets a file of its own.
 
 ### Improvements
 
+- **`rbx test --offline` is up to 20 times as fast.** Whatever works for long, such as light computed pixel by pixel, becomes machine code while it runs: a test that took 97 seconds takes 5, and one of 8 seconds takes 1. Short tests end as soon as before. In a run with `took`, only scripts with `--!native` are machine code, as in Roblox.
 - **Live Sync brings an edit to Studio in up to half the time.** On Windows in a small Rojo project a new script is there after 75 ms (was 130), a renamed one after 110 (was 210), a deleted one after 90 (was 145), a changed value in a `.meta.json` file after 80 (was 210), and 60 scripts at once after 340 (was 500). An edited script takes about 55 ms, as before.
 - **In a Rojo project with many scripts it is up to 20 times as fast.** With 900 of them a new, renamed or deleted script took Live Sync 1 to 4 seconds and takes 0.1 to 0.25 now. The first edit after Live Sync starts no longer waits for a copy of the service: Live Sync makes that while nothing else is to do.
 - **Studio on a Mac takes up to 1 GB less memory.** With a large game it held 2.5 GB instead of 3.2 just after it opened, and 3.2 instead of 4.3 after 16 tests in a row. Tests start as fast and run as smoothly as before. It holds for each Studio that starts after the update.

@@ -161,6 +161,8 @@ struct Library {
 impl Library {
     fn load() -> mlua::Result<Self> {
         let lua = mlua::Lua::new();
+        // Each value is read once: machine code of it would never pay off.
+        lua.enable_jit(false);
         let (constructors, plain) = lua.load(include_str!("constructors.luau")).eval()?;
         Ok(Self {
             lua,
