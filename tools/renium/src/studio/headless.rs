@@ -1896,7 +1896,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let ready = json!({ "port": port, "token": "secret", "pid": 1 });
         let tell = r#"f=$(printf %s "${2#Z:}" | tr '\\' /); printf %s"#;
-        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" & echo $! > "${0%/*}/engine""#;
+        let engine = r#""${0%/*}/renium-engine.exe" -c 'for i in $(seq 300); do sleep 0.2; done' 3> "${0%/*}/Logs/1_Studio_A_last.log" 4> "${0%/*}/a copy.rbxl.lock" & echo $! > "${0%/*}/engine""#;
         let home = StandIn::new(
             "headless",
             PROGRAM,
