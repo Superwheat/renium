@@ -1556,8 +1556,6 @@ impl ExportProjectStage {
             staged.insert(relative.clone(), current[&relative].clone());
         }
         let guard = self.pull_guard.take();
-        // A store that Studio left alone is no part of the pull.
-        let beside = repair_reference_paths || guard.as_ref().is_some_and(|it| it.beside_moves);
         if let Some(guard) = &guard {
             guard.leave_unkept(project_root, &self.project_root, (&current, &mut staged))?;
         }
@@ -1602,7 +1600,7 @@ impl ExportProjectStage {
                 lost: &lost,
                 kept: &kept,
                 merged: &merged,
-                beside,
+                beside: repair_reference_paths,
             };
             let [repaired, mut unsynced] =
                 self.stage_moved_reference_updates(project_root, &stores)?;
