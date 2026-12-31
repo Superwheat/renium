@@ -737,13 +737,38 @@ do
 	renderSettings.QualityLevel = levels[12]
 	same(levelAt(begin), 7, "the level of the test after somebody set Studio's")
 	same(levelAt(over), 12, "the level that somebody set")
-	renderSettings.QualityLevel = levels[3]
 	begin()
 	player.handle({ action = "restore" })
-	same(renderSettings.QualityLevel.Value, 3, "the level that Studio kept itself")
-	renderSettings.QualityLevel = levels[12]
-	same(levelAt(begin), 12, "a level that somebody sets after `rbx gfx restore`")
+	same(renderSettings.QualityLevel.Value, 12, "somebody's level after `rbx gfx restore`")
 	renderSettings.QualityLevel = levels[3]
+	same(levelAt(begin), 3, "a level that somebody sets after that")
+	player.handle({ action = "set", values = { play = 4 } })
+	begin()
+	renderSettings.QualityLevel = levels[4]
+	same(levelAt(over), 3, "the level between two frames where Studio saw the one beside it")
+	renderSettings.QualityLevel = levels[4]
+	begin()
+	same(levelAt(over), 3, "the level between two frames where Studio kept the one beside it")
+	savedLevel = 2
+	begin()
+	local studio = quality()
+	studio.comeBack()
+	same(studio.handle({}).settings.play, 3, "the level that Studio has after the test")
+	advance(0.4)
+	begin()
+	over()
+	player.restore(true)
+	advance(0.4)
+	same(renderSettings.QualityLevel.Value, 15, "the step before that level, written over by the client that ends")
+	savedLevel = 7
+	advance(0.4)
+	same(renderSettings.QualityLevel.Value, 3, "that level once Studio has saved another step")
+	savedLevel = 2
+	studio.handle({ action = "set", values = { play = 4 } })
+	studio.restore(true)
+	same(renderSettings.QualityLevel.Value, 3, "the level of a Studio that closes before it saw another step")
+	savedLevel = 0
+	player = quality({ before = before, after = after })
 	player.expect()
 	same(levelAt(begin), 3, "the level of a frame where somebody set it")
 	renderSettings.QualityLevel = levels[0]

@@ -6549,6 +6549,9 @@ updateMouse()
 	local function playStatus(action)
 		local engineRunning = api.isPlayModeRunning()
 		local running = (engineRunning or playSession.active) and not closing
+		if not running and runtimeContext.bridgeRole == "edit" then
+			runtimeContext.renderQuality.comeBack()
+		end
 		return {
 			ok = true,
 			action = action,
