@@ -28,6 +28,7 @@
 
 ### Fixes
 
+- When a folder with an `init` file was deleted or moved away as a whole, an empty Folder of its name stayed in Studio. It goes with its scripts now, unless it holds something in Studio that is in no file.
 - When Renium was killed in the middle of a push, `rbx lon` and each push failed for two minutes with "Another editor transaction is already active". The next command now takes that push back at once.
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
