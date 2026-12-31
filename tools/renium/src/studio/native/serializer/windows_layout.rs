@@ -157,7 +157,7 @@ pub(super) fn probe_sign_in(
     } else if let Some(turn) = headless {
         anyhow::ensure!(
             memory.read_u32(turn)? == 1,
-            "This headless Studio read its sign-in without waiting for other Studios"
+            "This Rodium read its sign-in without waiting for other Studios"
         );
     } else {
         anyhow::ensure!(

@@ -346,7 +346,8 @@ def studio_not_installed(ctx: Context):
     empty = ctx.root / "no-studio"
     empty.mkdir()
     env = _env(ctx, LOCALAPPDATA=empty, ProgramFiles=empty, **{"ProgramFiles(x86)": empty})
-    if "renium-headless" in str(_run(ctx, "so", "--check", env=env, ok=None, timeout=60).get("executable")):
+    found = Path(str(_run(ctx, "so", "--check", env=env, ok=None, timeout=60).get("executable"))).stem
+    if found in ("rodium", "renium-headless"):
         raise ScenarioSkip("a Studio without a window is set up here and opens instead")
     for args in (("so", "--check"), ("so", ctx.place)):
         refused = _run(ctx, *args, env=env, ok=False, timeout=60)
