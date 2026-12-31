@@ -418,7 +418,7 @@ fn studio_candidates(
         studio_candidates_with_current_titles(
             &clients,
             selector,
-            |runtime| {
+            |runtime, again| {
                 let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
                 // A just-closed runtime can remain in the socket inventory until
                 // its reader observes EOF. It no longer has a window to inspect.
@@ -441,7 +441,10 @@ fn studio_candidates(
                 }) {
                     return Ok(None);
                 }
-                let shown = look_with_retries(pid, &session, || bridge.check_answers(runtime));
+                let shown = match again {
+                    false => look_at_window(pid, session),
+                    true => look_with_retries(pid, &session, || bridge.check_answers(runtime)),
+                };
                 // The process can exit during the accessibility query too.
                 if shown.is_err() && !crate::daemon::is_process_alive(pid) {
                     return Ok(None);
@@ -493,40 +496,69 @@ fn look_with_retries(
     }
 }
 
+/// Whether a Studio that shows no name can have the place open that `selector`
+/// names. Its plugin tells the name of an open file, but not always the one of a
+/// published place, which then counts unless another Studio shows it.
+#[cfg(any(not(target_os = "linux"), test))]
+fn could_show(client: &Value, selector: &str, shown: bool) -> bool {
+    let name = |text: &str| {
+        let file = text.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+        let file = file.trim_end_matches('*').to_lowercase();
+        file.trim_end_matches(".rbxlx")
+            .trim_end_matches(".rbxl")
+            .to_owned()
+    };
+    let told = client["placeName"].as_str().map(name).unwrap_or_default();
+    told.is_empty()
+        || told.contains(&name(selector))
+        || !shown && !crate::studio::target::names_place_file(selector)
+}
+
+/// `window_title` is asked once for each Studio, and once more with patience
+/// where one that did not tell can be the wanted one.
 #[cfg(any(not(target_os = "linux"), test))]
 fn studio_candidates_with_current_titles(
     clients: &[Value],
     selector: &str,
-    mut window_title: impl FnMut(&str) -> Result<Option<String>>,
-    current_clients: impl FnOnce() -> Vec<Value>,
+    mut window_title: impl FnMut(&str, bool) -> Result<Option<String>>,
+    current_clients: impl Fn() -> Vec<Value>,
 ) -> std::result::Result<Vec<Value>, Failure> {
-    let mut failures = Vec::new();
-    let mut inspected = false;
-    let mut candidates = studio_candidates_with_titles(clients, selector, |runtime| {
-        inspected = true;
-        match window_title(runtime) {
-            Ok(title) => title,
-            Err(error) => {
-                failures.push((runtime.to_string(), error));
-                None
+    let mut look = |again| {
+        let mut failures = Vec::new();
+        let mut inspected = false;
+        let mut candidates = studio_candidates_with_titles(clients, selector, |runtime| {
+            inspected = true;
+            match window_title(runtime, again) {
+                Ok(title) => title,
+                Err(error) => {
+                    failures.push((runtime.to_string(), error));
+                    None
+                }
             }
+        });
+        if !inspected {
+            return (candidates, None);
         }
-    });
-    if !inspected {
-        return Ok(candidates);
+        // A different place can close while its title is being inspected. Only
+        // current runtimes can contribute either a match or a lookup failure.
+        let current = studio_candidates_from(&current_clients(), "");
+        let find = |id: &str| current.iter().find(|entry| entry["runtimeId"] == id);
+        candidates.retain(|entry| {
+            entry["runtimeId"]
+                .as_str()
+                .is_some_and(|id| find(id).is_some())
+        });
+        let failed = failures.into_iter().find(|(id, _)| {
+            find(id).is_some_and(|client| could_show(client, selector, !candidates.is_empty()))
+        });
+        (candidates, failed.map(|(_, error)| error))
+    };
+    let mut looked = look(false);
+    if looked.1.is_some() {
+        looked = look(true);
     }
-    // A different place can close while its title is being inspected. Only
-    // current runtimes can contribute either a match or a lookup failure.
-    let current = studio_candidates_from(&current_clients(), "")
-        .into_iter()
-        .filter_map(|entry| entry["runtimeId"].as_str().map(str::to_owned))
-        .collect::<HashSet<_>>();
-    candidates.retain(|entry| {
-        entry["runtimeId"]
-            .as_str()
-            .is_some_and(|id| current.contains(id))
-    });
-    if let Some((_, error)) = failures.into_iter().find(|(id, _)| current.contains(id)) {
+    let (candidates, failed) = looked;
+    if let Some(error) = failed {
         if crate::studio::bridge::is_response_timeout(&error) {
             return Err(Failure::new("timeout", error.to_string(), true, "studios"));
         }
@@ -1261,7 +1293,7 @@ mod tests {
             let candidates = studio_candidates_with_current_titles(
                 &clients,
                 "Fixture",
-                |id| {
+                |id, _| {
                     if id == "closing" {
                         closing_title.take().unwrap()
                     } else {
@@ -1278,7 +1310,7 @@ mod tests {
         let failure = studio_candidates_with_current_titles(
             &clients,
             "Fixture",
-            |id| {
+            |id, _| {
                 if id == "closing" {
                     Err(anyhow::anyhow!("accessibility permission denied"))
                 } else {
@@ -1292,7 +1324,7 @@ mod tests {
         let candidates = studio_candidates_with_current_titles(
             &clients,
             "Fixture",
-            |_| Ok(Some("Fixture - Roblox Studio".into())),
+            |_, _| Ok(Some("Fixture - Roblox Studio".into())),
             || clients.clone(),
         )
         .unwrap_or_else(|error| panic!("{}", error.0.m));
@@ -1301,9 +1333,44 @@ mod tests {
             let _ = studio_candidates_with_current_titles(
                 &clients,
                 selector,
-                |_| panic!("ID targeting must not inspect titles"),
+                |_, _| panic!("ID targeting must not inspect titles"),
                 || panic!("ID targeting needs only the original inventory"),
             );
+        }
+    }
+
+    #[test]
+    fn a_studio_without_a_name_stops_only_what_can_mean_it() {
+        let own = r"C:\game\Own.rbxl";
+        let studio = |id: &str, name: &str| json!({"runtimeId": id, "role": "edit", "placeId": 0, "placeName": name});
+        for (nameless, own_is_open, selector, found, looks) in [
+            ("Other.rbxl", true, own, Some(1), 1),
+            ("Other.rbxl", false, own, Some(0), 1),
+            ("Other.rbxl", true, "own", Some(1), 1),
+            ("Place1", false, "own", None, 2),
+            ("OWN.rbxl", true, own, None, 2),
+            ("", true, own, None, 2),
+        ] {
+            let mut clients = vec![studio("nameless", nameless)];
+            if own_is_open {
+                clients.push(studio("own", "Own.rbxl"));
+            }
+            let mut asked = Vec::new();
+            let candidates = studio_candidates_with_current_titles(
+                &clients,
+                selector,
+                |id, again| match id {
+                    "own" => Ok(Some(format!("{own} - Roblox Studio"))),
+                    _ => {
+                        asked.push(again);
+                        Err(anyhow::anyhow!("no window"))
+                    }
+                },
+                || clients.clone(),
+            );
+            let case = format!("{selector} beside {nameless:?}");
+            assert_eq!(candidates.ok().map(|found| found.len()), found, "{case}");
+            assert_eq!(asked, [false, true][..looks], "{case}");
         }
     }
 

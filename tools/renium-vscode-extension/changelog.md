@@ -35,6 +35,7 @@
 ### Fixes
 
 - `rbx play -s` and `rbx test` no longer give up on a start while the computer is overloaded and Studio still loads the test. They wait up to 4 minutes then, instead of 60 to 90 seconds.
+- **A Studio without a window title no longer blocks other projects.** While one was open, for example Roblox's own Studio without a window, every `rbx` command in every other project with a local place failed with "Could not read Studio's window name". Such a Studio now only counts where it can have the project's place open.
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - When Studio stands still for over a second, the background process's log names only commands that were at work then (`open=`). It named the one that waits for changes nearly every time, also when the game itself or the start of a test held Studio up.
 - **`rbx perf` no longer measures Studio on a sleeping half of the processor.** On a processor with two halves Windows can let one of them sleep, also the one with more cache. `perf` and timed chunks in 0.8.0 and 0.8.1 held Studio on the half with more cache either way. Where that slept, rounds of work as in a frame took four times as long, so the FPS were too low. They now hold it on a half that is awake, and the answer says when that fell asleep meanwhile.
