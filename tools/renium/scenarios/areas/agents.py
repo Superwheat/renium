@@ -336,6 +336,11 @@ def windows_of_studio(ctx: Context):
     ctx.expect(ctx.luau("return workspace.Fence.Massless and workspace.Fence.Material.Name") == "Plastic", "a value further down, past an open list")
     for text in ("Fence", "Base", ""):
         ctx.expect_in(json.dumps(f'TextBox [box] "{text}"')[1:-1], shows("Explorer", "click", "TextBox", "text", text, "--all"), "text takes the place of what the box says")
+    picture = ctx.root.parent / f"{ctx.root.name}-explorer.png"
+    ctx.rbx("sp", "Studio", "look", "--shot", str(picture), timeout=120)
+    window = _size(picture)
+    ctx.rbx("sc", "-o", str(picture), timeout=120)
+    ctx.expect(window == _size(picture), "of Studio itself only the 3D view")
     ctx.luau("Instance.new('Script', workspace).Name = 'Twice' return true")
     ctx.rbx("sp", "Explorer", "click", "TextBox", "text", "Twice", "wait-for", "Twice", "5s", "click", "Twice", "click", "Twice", timeout=120)
     ctx.expect(ctx.luau("return game:GetService('ScriptEditorService'):FindScriptDocument(workspace.Twice) ~= nil") is True, "a double click opens the script")
@@ -346,13 +351,8 @@ def windows_of_studio(ctx: Context):
         ctx.expect_in("Properties [menu item, on]", shows(panel, "right-click", "60,10"), "the menu of a panel's title")
         ctx.expect(ctx.rbx("sp", "Cancel", timeout=120).get("closed") is True, "that menu closed")
     ctx.expect_in("No menu and no dialog is open", ctx.rbx("sp", "Cancel", ok=False, timeout=120).error, "nothing else closes")
-    picture = ctx.root.parent / f"{ctx.root.name}-explorer.png"
     ctx.rbx("sp", "Explorer", "look", "--shot", str(picture), timeout=120)
     ctx.expect(picture.stat().st_size > 2000, "a picture of the Explorer")
-    ctx.rbx("sp", "Studio", "look", "--shot", str(picture), timeout=120)
-    window = _size(picture)
-    ctx.rbx("sc", "-o", str(picture), timeout=120)
-    ctx.expect(window == _size(picture), "of Studio itself only the 3D view")
     picture.unlink()
     opened = shows("Beta Features")
     ctx.expect_in("Save [button]", opened, "the dialog")
