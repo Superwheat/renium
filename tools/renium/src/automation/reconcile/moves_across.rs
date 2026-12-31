@@ -574,7 +574,7 @@ impl MovedAcross {
 
     /// Has what the instances leave name targets by their places in the merge.
     /// `studio` can have added a reference there to what the files renamed in
-    /// the store that these go to, and no store names its own by a path.
+    /// another store, which can have lost instances to this one meanwhile.
     fn refer_from_there(
         &self,
         studio: &ProjectSnapshot,
@@ -583,11 +583,11 @@ impl MovedAcross {
     ) -> Result<()> {
         let left = self.away.iter().map(|away| &away.from);
         let left = left.collect::<HashSet<_>>();
-        let (left, others) = store_paths(merged)
-            .map(|(service, path)| (service, path.clone()))
-            .partition::<Vec<_>, _>(|(service, _)| left.contains(service));
+        let stores = store_paths(merged)
+            .map(|(service, path)| (left.contains(&service), path.clone()))
+            .collect::<Vec<_>>();
         let mut apart = Vec::new();
-        for (_, path) in others {
+        for (_, path) in stores.iter().cloned() {
             let sides = [studio, merged].map(|side| side.entries.get(&path));
             if let [
                 Some(SnapshotEntry::File(was)),
@@ -603,7 +603,7 @@ impl MovedAcross {
             }
         }
         let places = PlacesTaken::between(apart)?;
-        for (_, path) in left.into_iter().filter(|_| !places.is_empty()) {
+        for (_, path) in (stores.into_iter()).filter(|(left, _)| *left && !places.is_empty()) {
             if let Some(SnapshotEntry::File(store)) = merged.entries.get_mut(&path)
                 && let Some(named) = places.named_in_store(store)?
             {
