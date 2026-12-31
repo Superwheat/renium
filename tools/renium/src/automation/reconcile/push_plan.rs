@@ -261,7 +261,14 @@ fn append_described_changes(
     }
     let changed = plan.changed_paths.iter().cloned().collect();
     let mut changes = described_changes(context, (stage, source), studio, (&described, &changed))?;
-    leave_out_told(&plan.instance_deletes, &mut changes.instance_deletes);
+    if !changes.instance_deletes.is_empty() {
+        let scripts = scripts_gone(stage, &plan.changed_paths)?;
+        leave_out_told(
+            &plan.instance_deletes,
+            &mut changes.instance_deletes,
+            scripts,
+        );
+    }
     plan.add(changes);
     plan.changed_paths.retain(|path| {
         !described.contains(path) || root.join(path).is_file() && !config::only_gives_values(path)
@@ -273,12 +280,45 @@ fn append_described_changes(
     Ok(())
 }
 
-/// Takes out of `more` the removals that `told` has: once an instance is gone,
-/// its place is that of another one of its name.
-pub(super) fn leave_out_told(told: &[EditorInstanceChange], more: &mut Vec<EditorInstanceChange>) {
-    if more.is_empty() {
-        return;
+/// The service of an instance, its path and its class.
+type NamedRow = (String, Vec<String>, String);
+
+/// How many script files of `paths` each kind of instance lost in the stage.
+fn scripts_gone(stage: &ExportProjectStage, paths: &[PathBuf]) -> Result<HashMap<NamedRow, usize>> {
+    use crate::editor::paths::{class_in_place, kind_in_place, name_in_place, script_place};
+    let mut gone = HashMap::new();
+    let Some(loaded) = &stage.loaded else {
+        return Ok(gone);
+    };
+    let source = loaded.root.join(&loaded.project.source_root);
+    let files = paths.iter().filter(|path| is_source_path(path));
+    for file in files.map(|path| stage.project_root.join(path)) {
+        if file.exists() {
+            continue;
+        }
+        for staged in config::project_source_to_staged_relatives(loaded, &file)? {
+            let place = script_place(&source, &source.join(staged)).unwrap_or_default();
+            let class = place.last().and_then(|part| {
+                class_in_place(part).or_else(|| kind_in_place(part).map(|(class, _)| class))
+            });
+            if let Some(class) = class {
+                let path = place.iter().map(|part| name_in_place(part).to_string());
+                let kind = (place[0].clone(), path.collect(), class.to_string());
+                *gone.entry(kind).or_default() += 1;
+            }
+        }
     }
+    Ok(gone)
+}
+
+/// Takes out of `more` the removals that `told` has, which may know an instance
+/// by another id: once it is gone, its place is that of another one of its
+/// name. Those of the `scripts` whose files are gone are in `told` alone.
+pub(super) fn leave_out_told(
+    told: &[EditorInstanceChange],
+    more: &mut Vec<EditorInstanceChange>,
+    mut scripts: HashMap<NamedRow, usize>,
+) {
     let row = |service: &str, gone: &crate::editor::types::EditorInstanceDescriptor| {
         let path = gone.path_segments.clone();
         (service.to_string(), path, gone.class_name.clone())
@@ -296,9 +336,15 @@ pub(super) fn leave_out_told(told: &[EditorInstanceChange], more: &mut Vec<Edito
                 let Some(ids) = rows.get_mut(&row(&change.service, gone)) else {
                     return true;
                 };
-                let is_it = |id: &&str| !by_id || **id == *gone.settings_id;
-                let told = ids.iter().position(is_it);
-                told.map(|at| ids.swap_remove(at)).is_none()
+                let alone = scripts.entry(row(&change.service, gone)).or_default();
+                if !by_id {
+                    return ids.len() <= *alone || ids.pop().is_none();
+                }
+                let told = ids.iter().position(|id| **id == *gone.settings_id);
+                if told.map(|at| ids.swap_remove(at)).is_some() {
+                    *alone = alone.saturating_sub(1);
+                }
+                told.is_none()
             });
         }
     }
@@ -1677,16 +1723,14 @@ pub(crate) fn attach_capture_identities(
 pub(crate) fn move_escaping_instances_before_deletes(
     instance_changes: &mut Vec<EditorInstanceChange>,
 ) {
-    let mut deleted = HashMap::<String, HashSet<Vec<String>>>::new();
+    let mut deleted = HashMap::<String, HashMap<Vec<String>, Vec<Vec<usize>>>>::new();
     for change in instance_changes.iter() {
         if change.mode == "deleteInstances" && !change.instances.is_empty() {
             let paths = deleted.entry(change.service.clone()).or_default();
-            paths.extend(
-                change
-                    .instances
-                    .iter()
-                    .map(|instance| instance.path_segments.clone()),
-            );
+            for instance in &change.instances {
+                let beside = paths.entry(instance.path_segments.clone()).or_default();
+                beside.push(instance.path_ordinals.clone());
+            }
         }
     }
     if deleted.is_empty() {
@@ -1708,7 +1752,16 @@ pub(crate) fn move_escaping_instances_before_deletes(
             .instances
             .iter()
             .filter(|instance| {
-                above(&instance.previous_path_segments).any(|path| deleted.contains(path))
+                // Another of the same name may be the one that is deleted.
+                let ordinals = &instance.previous_path_ordinals;
+                above(&instance.previous_path_segments).any(|path| {
+                    deleted.get(path).is_some_and(|gone| {
+                        let above = ordinals.get(..path.len());
+                        gone.iter().any(|gone| {
+                            above.is_none_or(|above| gone.len() != above.len() || gone == above)
+                        })
+                    })
+                })
             })
             .map(|instance| instance.settings_id.clone())
             .collect::<HashSet<_>>();

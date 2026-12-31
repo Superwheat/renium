@@ -78,8 +78,37 @@ fn a_removal_told_twice_goes_once() {
         change("deleteInstances", vec![gone("other"), gone("b")]),
         change("deleteInstances", vec![gone("c")]),
     ];
-    super::push_plan::leave_out_told(&told, &mut more);
-    let left = more.iter().flat_map(|change| &change.instances);
-    let left = left.map(|gone| &*gone.settings_id).collect::<Vec<_>>();
-    assert_eq!(left, ["c"], "of two told, one is `b` and one another's id");
+    let mut beside = more.clone();
+    let kind = ["Workspace", "T"].map(str::to_string);
+    let kind = (kind[0].clone(), kind.to_vec(), "Folder".to_string());
+    let left = |more: &[EditorInstanceChange]| {
+        let left = more.iter().flat_map(|change| &change.instances);
+        left.map(|gone| gone.settings_id.clone())
+            .collect::<Vec<_>>()
+    };
+    super::push_plan::leave_out_told(&told, &mut more, HashMap::new());
+    assert_eq!(
+        left(&more),
+        ["c"],
+        "of two told, one is `b` and one another's id"
+    );
+    // Both are scripts whose files are gone, and `more` still had `b`.
+    super::push_plan::leave_out_told(&told, &mut beside, HashMap::from([(kind, 2)]));
+    assert_eq!(left(&beside), ["other", "c"]);
+}
+
+#[test]
+fn what_stays_in_a_namesake_of_a_deleted_folder_does_not_leave() {
+    for (above, sent_first) in [(1, true), (2, false)] {
+        let mut gone = descriptor("gone", &["Workspace", "T"], &[]);
+        gone.path_ordinals = vec![1, 1];
+        let mut inside = descriptor("in", &["Workspace", "T", "In"], &["Workspace", "T", "In"]);
+        inside.previous_path_ordinals = vec![1, above, 1];
+        let mut changes = vec![
+            change("deleteInstances", vec![gone]),
+            change("upsertInstances", vec![inside]),
+        ];
+        move_escaping_instances_before_deletes(&mut changes);
+        assert_eq!(changes[0].mode == "upsertInstances", sent_first);
+    }
 }

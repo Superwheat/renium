@@ -2502,12 +2502,18 @@ fn update_stage_instance(
                 .join(".");
             let (name, row) = name_and_row(name);
             let settings_id = if final_node {
-                explicit_id.or(row).map_or_else(
-                    || projection_settings_id("instance", &identity),
-                    str::to_string,
-                )
+                explicit_id
+                    .or(row)
+                    .map_or_else(|| made_id(&identity, expected_class), str::to_string)
             } else {
                 projection_settings_id("folder", &identity)
+            };
+            // A folder of the store that moved away keeps the id it has.
+            let is_taken = explicit_id.is_none()
+                && (document.instances.iter()).any(|row| row.settings_id == settings_id);
+            let settings_id = match is_taken {
+                true => projection_settings_id("beside", &settings_id),
+                false => settings_id,
             };
             let index = document.instances.len();
             let mut created = SettingsBytecodeInstance::new(
@@ -2906,6 +2912,12 @@ fn merge_settings_document_at_target(
         let mut output_id = source_instance.settings_id.clone();
         let current_id = destination.instances[destination_index].settings_id.clone();
         if output_id != current_id && used_ids.contains(&output_id) {
+            if let Some(other) = give_way(&mut destination, &index_map, &output_id) {
+                used_ids.remove(&output_id);
+                used_ids.insert(other);
+            }
+        }
+        if output_id != current_id && used_ids.contains(&output_id) {
             output_id = projection_settings_id(
                 "settings-source",
                 &format!("{}:{source_index}", target.join(".")),
@@ -2943,6 +2955,31 @@ fn merge_settings_document_at_target(
         source,
     )?;
     keep_stage_document(settings_path, destination)
+}
+
+/// Gives the instance that the stage made as `id` another one, where a store
+/// has that of one that moved away since; not one of the rows `held` by it.
+fn give_way(
+    document: &mut SettingsBytecode,
+    held: &HashMap<usize, usize>,
+    id: &str,
+) -> Option<String> {
+    let row = (document.instances.iter()).position(|row| row.settings_id == id)?;
+    if held.values().any(|held| *held == row) {
+        return None;
+    }
+    let other = projection_settings_id("beside", id);
+    note_stage(|record| {
+        record.adopted.remove(id).then(|| {
+            record.adopted.insert(other.clone());
+            let parts = (record.transforms.iter_mut()).flat_map(|made| &mut made.target);
+            for part in parts.filter(|part| name_and_row(part).1 == Some(id)) {
+                *part = with_row(name_and_row(part).0, &other);
+            }
+        })
+    })??;
+    document.instances[row].settings_id.clone_from(&other);
+    Some(other)
 }
 
 fn remap_mounted_document_references(
@@ -3715,6 +3752,17 @@ fn metadata_sidecar_stem(name: &str) -> Option<&str> {
     })
 }
 
+/// The id of an instance of `class` that a file makes at `identity`. A text or
+/// a table has the same one when a module of its name comes beside it.
+fn made_id(identity: &str, class: &str) -> String {
+    match class {
+        "StringValue" | "LocalizationTable" => {
+            projection_settings_id("instance", &format!("{identity}/{class}"))
+        }
+        _ => projection_settings_id("instance", identity),
+    }
+}
+
 pub(super) fn projection_settings_id(kind: &str, value: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(kind.as_bytes());
@@ -4030,6 +4078,26 @@ fn refresh_described<'a>(
     Ok(())
 }
 
+/// Those of `files` in the project at `root` that Rojo leaves out for another
+/// `init` file of their folder.
+pub(crate) fn unread_init_files<'a>(
+    root: &Path,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> HashSet<PathBuf> {
+    let is_init = |file: &&PathBuf| {
+        let name = file.file_name().and_then(OsStr::to_str);
+        name.is_some_and(|name| name.starts_with("init."))
+    };
+    let files = files.filter(is_init).map(|file| root.join(file));
+    let files = files.collect::<Vec<_>>();
+    let others = init_files_beside(files.iter()).into_iter();
+    let others = others.filter(|file| {
+        (file.parent()).is_some_and(|folder| super::cached_script_naming(folder).apart)
+    });
+    let others = others.filter_map(|file| Some(file.strip_prefix(root).ok()?.to_path_buf()));
+    others.collect()
+}
+
 /// The `init` files of folders that have another which is their script.
 fn init_files_beside<'a>(files: impl Iterator<Item = &'a PathBuf>) -> HashSet<PathBuf> {
     let mut own = HashMap::new();
@@ -4251,7 +4319,7 @@ impl SharedPlaces {
         &mut self,
         stage: &Path,
         (folder, name, source): (&Path, String, &Path),
-        is_model: bool,
+        (is_model, class): (bool, &str),
         work: impl FnOnce(&[String]) -> Result<()>,
     ) -> Result<()> {
         let mut target = self.folder(stage, folder)?;
@@ -4282,7 +4350,7 @@ impl SharedPlaces {
         }
         let names = names_of(&target).into_iter().chain([name.clone()]);
         let identity = names.map(|name| format!("{name}[1]")).collect::<Vec<_>>();
-        let mut id = projection_settings_id("instance", &identity.join("."));
+        let mut id = made_id(&identity.join("."), class);
         if before.iter().any(|(held, _)| *held == id) {
             let file = source.file_name().unwrap_or_default().to_string_lossy();
             id = projection_settings_id("instance", &format!("{}/{file}", identity.join(".")));
@@ -4817,7 +4885,12 @@ fn stage_sync_rule(
                 Some(AdapterFormat::ModelJson | AdapterFormat::Rbxm | AdapterFormat::Rbxmx)
             );
             let file = (folder, name, source);
-            return places.stage_data(stage, file, is_model, |target| {
+            let class = match format {
+                Some(AdapterFormat::Text) => "StringValue",
+                Some(AdapterFormat::Csv) => "LocalizationTable",
+                _ => "ModuleScript",
+            };
+            return places.stage_data(stage, file, (is_model, class), |target| {
                 stage_ruled_file(loaded, stage, target, source, rule, false)
             });
         }

@@ -1028,6 +1028,10 @@ impl ExportProjectStage {
         let Some(files) = files else {
             return Ok(());
         };
+        for path in config::unread_init_files(&self.project_root, files.entries.keys()) {
+            let held = files.entries.get(&path).cloned();
+            captured.entries.extend(held.map(|held| (path, held)));
+        }
         let known = std::cell::OnceCell::new();
         let described = |path: &Path| {
             let known = known.get_or_init(|| config::DescribedFiles::of(&self.project_root));

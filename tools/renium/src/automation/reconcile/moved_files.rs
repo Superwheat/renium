@@ -693,7 +693,7 @@ fn follow_as_found(
     if whole {
         stores.add_and_remove(&left, &gone)?;
         let files = stores.folders.script_files();
-        let settles = |path: &&PathBuf| reach == Reach::Replacing || new(path);
+        let settles = |path: &&PathBuf| !is_apart(path) && (reach == Reach::Replacing || new(path));
         stores.settle_forms(files.iter().filter(settles))?;
     } else if matches!(reach, Reach::Some(_)) {
         let along =
@@ -3078,7 +3078,22 @@ mod tests {
     fn a_file_beside_others_of_its_name_goes_alone() -> Result<()> {
         type Rows<'a> = &'a [(&'a str, &'a str, &'a str, usize)];
         type Case<'a> = (Rows<'a>, &'a [(&'a str, &'a str)], &'a str, &'a [&'a str]);
-        let cases: [Case; 5] = [
+        let cases: [Case; 6] = [
+            (
+                &[
+                    ("own", "T.x", "ModuleScript", 0),
+                    ("file", "T.x", "ModuleScript", 0),
+                    ("box", "In", "Folder", 1),
+                    ("in", "In", "ModuleScript", 3),
+                ],
+                &[
+                    ("T.x/init.luau", "T.x/init.luau"),
+                    ("T.x.lua", "T.x.lua"),
+                    ("T.x/In/In.luau", ""),
+                ],
+                "T.x/In",
+                &["own T.x", "file T.x"],
+            ),
             (
                 &[
                     ("run", "T.x", "LocalScript", 0),

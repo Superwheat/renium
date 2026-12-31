@@ -5588,6 +5588,45 @@ pub(crate) fn source_folders_by_index<'a>(
     folders
 }
 
+/// Leaves scripts of one name in one folder their files where the edit has them
+/// only trade these: with each file an instance, no name tells which is whose.
+fn keep_files_of_twins(
+    before: &SourcePathsBefore,
+    document: &SettingsBytecode,
+    after: &mut [Option<PathBuf>],
+) {
+    let rows = &document.instances;
+    let from = |row: usize| before.files.get(&rows[row].settings_id);
+    let leaves = |row: &usize| after[*row].is_some() && from(*row) != after[*row].as_ref();
+    let moved = (0..after.len()).filter(leaves).collect::<Vec<_>>();
+    if moved.len() < 2 {
+        return;
+    }
+    let takes = (moved.iter())
+        .filter_map(|row| Some((after[*row].clone()?, *row)))
+        .collect::<HashMap<_, _>>();
+    let mut kept = HashMap::new();
+    for row in moved {
+        let twin = |other: &usize| {
+            let [row, other] = [&rows[row], &rows[*other]];
+            (row.parent_index, &row.name) == (other.parent_index, &other.name)
+        };
+        let next = |at: &usize| takes.get(from(*at)?).copied().filter(twin);
+        let mut ring = std::iter::successors(next(&row), next).take(rows.len());
+        if let Some(file) = from(row)
+            && file
+                .parent()
+                .is_some_and(|folder| config::cached_script_naming(folder).apart)
+            && ring.any(|at| at == row)
+        {
+            kept.insert(row, file.clone());
+        }
+    }
+    for (row, file) in kept {
+        after[row] = Some(file);
+    }
+}
+
 /// Plans the file moves an edit caused, of the scripts and of what else is in
 /// their folders, and returns the script paths after it, each keeping the
 /// extension its file had before.
@@ -5601,6 +5640,7 @@ pub(super) fn collect_source_path_updates(
 ) -> Result<Vec<Option<PathBuf>>> {
     let _span = crate::app::profile::span("script moves planned");
     let mut after = build_editor_source_paths_by_index(after_document, service, service_dir);
+    keep_files_of_twins(before, after_document, &mut after);
     for (instance, to) in after_document.instances.iter().zip(&mut after) {
         if let Some(to) = to
             && let Some(from) = before.files.get(&instance.settings_id)

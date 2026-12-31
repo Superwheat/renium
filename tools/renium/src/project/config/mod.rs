@@ -74,7 +74,7 @@ pub(crate) use projection::{
     OwnFiles, PlainStamps, ToldPlace, files_of_service, goes_by_its_name, maps_into_service,
     metadata_files_in, own_files, plain_stamps_below, projection_source_owner_paths, read_folder,
     rewrite_staged_stores, services_of_source, services_of_sources, stage_pushed, stage_some,
-    stage_to_build, stage_to_read,
+    stage_to_build, stage_to_read, unread_init_files,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -6380,6 +6380,52 @@ mod tests {
             fs::write(file, "return 1")?;
             assert!(!stage_pushed(&loaded, &root, None)?.is_temporary());
         }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The store keeps the id a folder got before it took another name, which
+    /// is that of a new folder of the old one.
+    #[test]
+    fn a_new_folder_leaves_its_id_to_the_one_that_had_its_name() -> Result<()> {
+        use crate::bytecode::{add_batch::new_store_document, write_store};
+        let root = crate::tests::support::temp_dir("id-of-a-moved-folder");
+        let shared = root.join("src/shared");
+        fs::create_dir_all(shared.join("T/In"))?;
+        fs::write(
+            root.join("default.project.json"),
+            r#"{ "name": "x", "tree": { "$className": "DataModel", "ReplicatedStorage": { "Shared": { "$path": "src/shared" } } } }"#,
+        )?;
+        for text in ["T/In.txt", "T/Of.txt"] {
+            fs::write(shared.join(text), "a")?;
+        }
+        let services = ["ReplicatedStorage".to_string()];
+        let rows = || -> Result<Vec<(String, String)>> {
+            let rows = services_to_send((&root, &root), &services, &[])?;
+            let rows = rows["ReplicatedStorage"].instances.iter();
+            Ok(rows
+                .map(|row| (row.settings_id.clone(), row.name.clone()))
+                .collect())
+        };
+        let id_of = |name: &str| -> Result<String> {
+            let row = rows()?.into_iter().find(|row| row.1 == name);
+            Ok(row.with_context(|| format!("No {name}"))?.0)
+        };
+        let id = id_of("T")?;
+        let store = crate::project::storage::service_store(&shared);
+        let mut document = new_store_document(&store, "")?;
+        (document.instances).push(crate::settings::bytecode::SettingsBytecodeInstance::new(
+            id.clone(),
+            "U".to_string(),
+            "Folder".to_string(),
+            Some(0),
+        ));
+        write_store(&store, &document)?;
+        fs::create_dir_all(shared.join("U"))?;
+        fs::write(shared.join("U/Mod.luau"), "return 1")?;
+        assert_eq!(id_of("U")?, id);
+        let ids = rows()?.into_iter().map(|row| row.0).collect::<Vec<_>>();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
         fs::remove_dir_all(root)?;
         Ok(())
     }
