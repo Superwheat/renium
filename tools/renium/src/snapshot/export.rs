@@ -1595,7 +1595,10 @@ impl ExportProjectStage {
                         && !current.contains_key(*path)
                         && !kept.contains(path)
                 })
-                .map(|(path, _)| path.clone())
+                .map(|(path, _)| {
+                    let last = self.last_sync.as_ref().and_then(|last| last.kept(path));
+                    (path.clone(), last)
+                })
                 .collect::<Vec<_>>();
             let stores = PulledStores {
                 changed: &settings_candidates,
@@ -2412,8 +2415,9 @@ impl ExportProjectStage {
 struct PulledStores<'a> {
     /// Those both sides have, which it changes.
     changed: &'a [PathBuf],
-    /// Those the files lack, which Studio gives back.
-    lost: &'a [PathBuf],
+    /// Those the files lack, which Studio gives back, as the last sync kept
+    /// them.
+    lost: &'a [(PathBuf, Option<FileBytes>)],
     /// Those the files keep as they are.
     kept: &'a [PathBuf],
     /// Those that can have work of both sides.
@@ -2462,17 +2466,17 @@ impl PulledStores<'_> {
             let store = file.strip_prefix(project_root).unwrap_or(file);
             if !holds(self.kept, store) && (holds(self.changed, store) || holds(self.merged, store))
             {
-                pulled.push((key.clone(), store.to_path_buf(), Some(file)));
+                pulled.push((key.clone(), store.to_path_buf(), Ok(file)));
             }
         }
-        for store in self.lost {
+        for (store, last) in self.lost {
             let file = project_root.join(store);
             if stores
                 .values()
                 .any(|beside| beside.parent() == file.parent())
                 && let Some(key) = store_key(&file)
             {
-                pulled.push((key, store.clone(), None));
+                pulled.push((key, store.clone(), Err(last)));
             }
         }
         // What the pull leaves as the files have it can say their places.
@@ -2513,11 +2517,14 @@ impl PulledStores<'_> {
                 let Some(is) = read_file_if_present(&stage.join(store))? else {
                     return Ok(None);
                 };
-                let was = file.map(fs::read).transpose()?;
+                let was = match file {
+                    Ok(file) => Some(fs::read(file)?.into()),
+                    Err(_) if !is_said(store) => return Ok(None),
+                    Err(last) => (*last).clone(),
+                };
                 let decoded = |store: &[u8]| SettingsBytecode::decode_structure(store);
                 Ok(match was {
-                    Some(was) if same_structure_frame(&was, &is) => None,
-                    None if !is_said(store) => None,
+                    Some(was) if file.is_ok() && same_structure_frame(&was, &is) => None,
                     Some(was) if is_said(store) => Some((key, Some(decoded(&was)?), decoded(&is)?)),
                     _ => Some((key, None, decoded(&is)?)),
                 })
@@ -2525,11 +2532,10 @@ impl PulledStores<'_> {
             .collect::<Result<Vec<_>>>()?;
         let mut before = BTreeMap::new();
         for (key, was, is) in read.into_iter().flatten() {
-            match was {
-                Some(was) => drop(before.insert(key.clone(), was)),
-                None if !stores.contains_key(key) => places.given_back.push(service(key)),
-                None => {}
+            if !stores.contains_key(key) {
+                places.given_back.push(service(key));
             }
+            before.extend(was.map(|was| (key.clone(), was)));
             places.stores.insert(key.clone(), is);
         }
         places.moved = moved_references_between_documents(&before, &places.stores, &places.placed);

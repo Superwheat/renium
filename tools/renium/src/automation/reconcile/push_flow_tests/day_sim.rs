@@ -3280,6 +3280,39 @@ fn a_store_that_came_back_from_studio_gives_references_its_places() -> Result<()
 }
 
 #[test]
+fn a_reference_follows_what_studio_renamed_while_its_store_was_gone() -> Result<()> {
+    // Another instance takes the old place in Studio, or none does.
+    for taken in [true, false] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("top", "Top", "Folder", "root"),
+                ("tool", "Tool", "Folder", "top"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("tool".into());
+        day.pull(&[])?;
+        {
+            let mut studio = day.studio.borrow_mut();
+            let [top, mut tool] = ["top", "tool"].map(|id| studio.nodes[id].clone());
+            studio.nodes.get_mut("top").unwrap().name = "Now".into();
+            if taken {
+                tool.parent = Some("other".into());
+                studio.nodes.insert("other".into(), top);
+                studio.nodes.insert("another".into(), tool);
+            }
+        }
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        day.run("pl ReplicatedStorage")?;
+        let place = path_of_reference(&day, "Early")?;
+        assert_eq!(place, ["ReplicatedStorage", "Now", "Tool"], "{taken}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_that_a_decision_keeps_keeps_its_references() -> Result<()> {
     // Studio edited the script the files removed, or refers to it anew.
     for edited in [true, false] {
@@ -5508,8 +5541,16 @@ fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()>
                     ("fold", "Fold", "Folder", "top"),
                     ("mid", "Mid", "StringValue", "fold"),
                     ("code", "Code", "ModuleScript", "mid"),
+                    ("other", "Other", "Folder", "root2"),
                 ],
             )?;
+            if beside == "edited" {
+                day.edit_row(
+                    json!({"op": "set", "path": "ServerStorage.Other", "attrs": {"K": 1}}),
+                )?;
+            } else if beside == "away" {
+                fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+            }
             let source = day.root.join(folder);
             fs::rename(source.join("Top/Fold"), source.join("Top/Mine"))?;
             (day.studio.borrow_mut().nodes.get_mut("fold").unwrap()).name = "Theirs".into();
@@ -5541,16 +5582,8 @@ fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<
         &["pl"][..],
         &["lon"],
         &["pl", "lon"],
-                    ("other", "Other", "Folder", "root2"),
         &["ps", "lon"],
         &["ps", "pl"],
-            if beside == "edited" {
-                day.edit_row(
-                    json!({"op": "set", "path": "ServerStorage.Other", "attrs": {"K": 1}}),
-                )?;
-            } else if beside == "away" {
-                fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
-            }
     ];
     let cases = ["ps", "ps --replace-studio", "lon"]
         .into_iter()
