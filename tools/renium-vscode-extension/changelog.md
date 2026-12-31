@@ -23,6 +23,11 @@
 - While a Studio is measured, type checks, offline tests, `rbx cmp`, `rbx rf` and `rbx perf analyze` keep to an eighth of the processors, so agents that share a computer no longer spoil each other's numbers. With 16 such tests beside it, a frame that takes the CPU 6.5 ms alone was measured as 7.8 ms before, and as 6.6 ms now.
 - When this computer cannot reach Roblox during a test, the next answer says how many meshes, pictures and sounds are missing. Before, only warnings in the console told it.
 - A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
+- `jumps` of a film also finds what vanishes or shows up among things that move, such as a part of a swarm, and changes of color alone, also where a slow machine films only a few pictures a second. It names the largest 8 first (was 4 in all), and `rbx rf FILM --jumps 2` shows the next ones.
+- `rbx re` and `rbx rf` say in `gaps` where a film has no new picture for longer than usual.
+- A film of a client ends with its Play, and `rbx rs` starts a new one without `rbx re` before it (was refused with "Recording conflict").
+- `rbx sc --states 'dark=LUAU' 'bright=LUAU'` takes the same view in several states, with `--visit` and `--levels` too, each once it is still. With a folder for `-o` each picture gets a file of its own.
+- `rbx sc --no-ui` no longer waits for the images of an interface that it does not show.
 
 ## 0.8.1 - 2026-12-31
 

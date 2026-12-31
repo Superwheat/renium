@@ -7886,7 +7886,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
         ),
     };
-    let settles = !args.no_settle && args.preview.is_none() && args.view.visit.is_none();
+    let settles =
+        !args.no_settle && !args.view.no_ui && args.preview.is_none() && args.view.visit.is_none();
     let screen = (shows_client && settles)
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())
         .flatten();
@@ -7954,8 +7955,8 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let taken_from = view.as_ref().filter(|_| args.around.is_none());
     let taken_from = taken_from.map(|view| view.exact.as_str());
     let moved = args.view.look_at.is_some() || args.view.from.is_some();
-    let picture = (taken_from.filter(|_| args.output.is_some() && moved))
-        .map(|_| still_view(look))
+    let picture = (args.still || taken_from.is_some() && args.output.is_some() && moved)
+        .then(|| still_view(look))
         .transpose()
         .and_then(|still| {
             let source = (&source, still);
@@ -8646,6 +8647,8 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
     }
     let output = args.path.take().or(args.output.take());
     let output = output.map(absolute_from_cwd);
+    let states = std::mem::take(&mut args.states);
+    args.still = !states.is_empty();
     let ask = |args: &ShotArgs, output: Option<&Path>| {
         let asked = json!({
             "sameAs": args.same_as.clone().map(absolute_from_cwd),
@@ -8657,14 +8660,18 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
             "around": args.around,
             "preview":args.preview,"previewSet":args.preview_set,"languages":args.languages,"crop":args.crop,"size":args.size,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.clone().map(absolute_from_cwd),
             "noSettle": args.no_settle,
+            "still": args.still,
         });
         input_command_result(op::SHOT, asked, &args.bridge, true)
     };
     let levels = std::mem::take(&mut args.levels);
     let places = std::mem::take(&mut args.visit);
-    if levels.is_empty() && places.is_empty() {
+    if levels.is_empty() && places.is_empty() && states.is_empty() {
         return print_json_result(&ask(&args, output.as_deref())?, false);
     }
+    let states = (states.iter())
+        .map(|state| visits::State::new(state))
+        .collect::<Result<Vec<_>>>()?;
     let output = match output {
         Some(output) => output,
         None => captures::new_file("shot", "png")?,
@@ -8681,18 +8688,40 @@ pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
             ask(&args, None)
         }
     };
-    let mut result = if places.is_empty() {
-        visits::at_levels(&levels, &output, shoot(None))?
-    } else {
-        let mut visits = visits::Visits::default();
+    let mut visits = visits::Visits::default();
+    let mut result = Value::Null;
+    let in_states = (states.iter().map(Some)).chain(states.is_empty().then_some(None));
+    for state in in_states {
+        if let Some(state) = state {
+            let client = args.client || args.player.is_some();
+            let mut run = json!({ "code": state.luau, "client": client, "player": args.player });
+            if args.studio {
+                run["edit"] = json!(true);
+            }
+            daemon_result(op::LUAU, None, run, false, Some(&args.bridge))
+                .with_context(|| format!("--states {} failed", state.name))?;
+        }
+        let state = state.map(|state| &*state.name);
+        if places.is_empty() {
+            let shot = visits.show(state, &levels, shoot(None))?;
+            if result.is_null() {
+                result = shot;
+            }
+        }
         for (index, place) in places.iter().enumerate() {
             let before = places[..index].iter().filter(|other| *other == place);
             let number = before.count() as u32 + 1;
-            visits.add(place, &levels, shoot(Some((place, number))));
+            visits.add(
+                (state, place, index + 1),
+                &levels,
+                shoot(Some((place, number))),
+            );
         }
-        visits.told(&levels, &output)?
-    };
-    result["path"] = json!(output.display().to_string());
+    }
+    if !places.is_empty() {
+        result = visits.told()?;
+    }
+    visits.write(levels.len(), &output, &mut result)?;
     if !levels.is_empty() {
         result["levels"] = json!(levels);
     }

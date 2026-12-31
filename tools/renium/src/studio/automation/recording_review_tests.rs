@@ -323,6 +323,26 @@ fn a_part_and_many_moments_are_shown() {
 }
 
 #[test]
+fn where_a_film_stands_still_is_told() {
+    let mut times = (0..100).map(|at| at * 50).collect::<Vec<u64>>();
+    assert_eq!(super::gaps(&times, 5000), None);
+    times.drain(41..47);
+    assert_eq!(
+        super::gaps(&times, 5400),
+        Some(vec![
+            "0.35 s without a new picture from 2.00 s".to_string(),
+            "0.45 s without a new picture from 4.95 s".to_string(),
+        ])
+    );
+    let slow = (0..20).map(|at| at * 1000).collect::<Vec<u64>>();
+    assert_eq!(super::gaps(&slow, 20_000), None);
+    let torn = (0..90).map(|at| at * 16 + at / 10 * 200);
+    let told = super::gaps(&torn.collect::<Vec<u64>>(), 3056).unwrap();
+    assert_eq!(told.len(), 6);
+    assert_eq!(told[5], "and 3 shorter, 0.65 s in all");
+}
+
+#[test]
 fn what_a_film_knows_is_told_and_shown_with_it() {
     use crate::studio::automation::recording_jumps::Jumps;
     let fixture = Fixture::new();
@@ -332,7 +352,8 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
     let mut jumps = Jumps::default();
     for step in 0..60u64 {
         let ground = 40 + (step / 4) as u8;
-        let mut luma = vec![ground; 640 * 360];
+        let mut luma = vec![128; 640 * 360 / 2 * 3];
+        luma[..640 * 360].fill(ground);
         if step == 20 {
             for row in luma.chunks_exact_mut(640).skip(100).take(120) {
                 row[200..400].fill(220);
@@ -357,6 +378,15 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
         "{line}"
     );
     assert!(Path::new(told["jumpsPicture"].as_str().unwrap()).exists());
+    let page = |jumps| ReviewSelection {
+        jumps: Some(jumps),
+        ..Default::default()
+    };
+    let first = selected(&[&video], &page(1));
+    assert_eq!(first["jumps"], told["jumps"]);
+    assert!(first["totalPages"].is_null(), "{first}");
+    let past = selected(&[&video], &page(2));
+    assert_eq!(past["jumps"], "no more than on the pages before");
     let length = told["durationMs"].as_f64().unwrap() / 1000.0;
     let [from, to] = [0, 1].map(|end| told["gameTime"][end].as_f64().unwrap());
     assert!(

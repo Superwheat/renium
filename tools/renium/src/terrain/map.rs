@@ -15,7 +15,7 @@ use crate::project::place_diff_values::{ALL_TERRAIN_MATERIALS, decode_material_c
 use crate::rbx::encode::json_numbers;
 use crate::settings::bytecode::SettingsBytecodeInstance;
 use crate::studio::input::write_png;
-use crate::system::picture::write_number;
+use crate::system::picture::write_label;
 
 const SIDE: usize = 1024;
 const NOTHING: [f32; 3] = [18., 18., 22.];
@@ -201,7 +201,7 @@ pub(super) fn draw(layers: &Layers, colors: &Colors, verdict: &Verdict, path: &P
         }
     }
     for (x, y, number) in numbers {
-        write_number(&mut pixels, (wide, 4), (x, y), &number.to_string());
+        write_label(&mut pixels, (wide, 4), (x, y), &number.to_string());
     }
     write_png(path, wide as u32, deep as u32, &pixels, None)
 }
