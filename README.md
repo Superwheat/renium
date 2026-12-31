@@ -112,9 +112,9 @@ rbx play -x --errors
 Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studio window. Renium gives agents **one MCP tool** for the whole job, from place files to playtests to publishing, including everything Studio MCP can’t do:
 
 - **Keeps the whole place in Git**, including properties closed to plugins (`MeshId`), Terrain voxels, unions, and collision hulls.
-- **Works with Studio closed.** Import, search, edit, and build a saved `.rbxl` with no Studio running.
+- **Works with Studio closed.** Import, search, edit, and build a saved `.rbxl` with no Studio running, and run most game code with `rbx test --offline` (physics and terrain still need Studio).
 - **Starts and closes Studio itself**, in the background, including the startup dialogs.
-- **Runs multiplayer tests in one command**, with Luau and input on each client. Studio MCP has no tool for it.
+- **Runs multiplayer tests in one command**, with Luau and input on each client (up to 8 players, or 50 in [Headless Studio](https://github.com/Superwheat/headless-studio)). Studio MCP has no tool for it.
 - **Sends touch, gamepad, and drag input** without taking focus. Studio MCP sends mouse, one-finger drag, and keys (no gamepad).
 - **Records Edit and Play at 60 FPS in up to 4K** with game audio while your speakers stay muted. Studio MCP records playtests only.
 - **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
@@ -179,7 +179,7 @@ Scripts remain plain `.luau` files, while compressed stores hold the rest of the
 | Offline `.rbxl` import & build (209k public place, Dec 2026) | ✅ 1.21 s, 0.80 s (0.7.7) | ⚠️ 3.59 s, 1.68 s (2,480 names changed) | ⚠️ 3.23 s build of Rojo's project (references missing); no import | ❌ Needs Studio open | ❌ Needs Studio open |
 | Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ⚠️ Mouse & one-finger drag, keys; no gamepad | ⚠️ Mouse drag, keys & taps; no gamepad |
 | 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ⚠️ Playtest video only; no audio control | ⚠️ 60 FPS in front, 15 behind; no audio |
-| Multiplayer playtests & per-client Luau | ✅ One command | ❌ | ⚠️ Starts playtest; Luau in Edit only | ⚠️ No tool; scripted through Luau | ✅ Own tool (up to 8 per docs) |
+| Multiplayer playtests & per-client Luau | ✅ One command (8 in Studio; 50 in Headless Studio) | ❌ | ⚠️ Starts playtest; Luau in Edit only | ⚠️ No tool; scripted through Luau | ✅ Own tool (up to 8 per docs) |
 
 Live sync timings: November 2026 (Renium 0.6.18, Argon 2.0.29, Rojo 7.7.1). Size: 202,552-instance place (Renium 0.7.7, Rojo 7.8.1; Argon 2.0.29 in November 2026). Offline: December 2026, 208,921-instance public place on MacBook Pro M1 Pro. Studio MCP and robloxstudio-mcp 3.7.0: Studio 0.751 on Linux under Wine, December 2026 (Windows/macOS, Studio MCP video, and robloxstudio-mcp's 8-player limit from their docs; robloxstudio-mcp's multiplayer start finished in 1 of 3 tries under Wine, and adding/removing players was not proven).
 
@@ -209,9 +209,11 @@ See the [Rojo guide](tools/renium/renium-guides/rojo.md) for the full command ma
 
 - **Properties closed to plugins and geometry.** Edit `MeshPart.MeshId` (along with plugin-writable properties like `CollisionFidelity`), and sync Terrain voxels, unions, and collision hulls.
 - **Two-way merging.** Renium merges independent changes automatically. If Studio and your editor change the same value differently, you get a diff to resolve.
-- **Offline `.rbxl` workflows.** Import, build, search, diff, and edit saved place data with Studio closed.
+- **Offline `.rbxl` workflows.** Import, build, search, diff, and edit saved place data with Studio closed, and run most game code with `rbx test --offline` (physics and terrain still need Studio).
 - **Studio lifecycle.** Launch, reopen, save, and close Studio windows in the background, with no window open beforehand. Renium handles common startup dialogs without taking focus.
-- **Multiplayer tests and input.** Start a local server and multiple clients, run Luau on any client, inspect its console, and send mouse, drag, touch, or gamepad input without taking focus.
+- **Multiplayer tests and input.** Start a local server and multiple clients (up to 8 players; 50 in [Headless Studio](https://github.com/Superwheat/headless-studio)), run Luau on any client, inspect its console, and send mouse, drag, touch, or gamepad input without taking focus.
+- **Headless Studio.** Test without a window via [Headless Studio](https://github.com/Superwheat/headless-studio), a free separate download for Windows, Linux, and macOS (`--headless`).
+- **Parallel agents on one project.** `rbx turn NAME --copy` gives each agent its own copy to edit and test side by side, merging kept changes back line by line.
 - **Recording and audio.** Capture 60 FPS H.264 video in Edit or Play, in up to 4K whatever size the window has. On Windows and Linux with game audio, while `rbx audio mute` keeps your speakers quiet. Use `rbx fps unlock` to keep unfocused Studio windows running up to 240 FPS.
 - **Roblox account access.** Upload images with `rbx iu`, browse creator inventory, and publish with `rbx publish --as <PLACE_ID>` using your Studio session.
 - **Luau watchdog.** Renium gives Studio time to respond during long Edit commands and stops runaway loops, including those in modules loaded with `require()`.
