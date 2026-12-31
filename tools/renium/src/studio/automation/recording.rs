@@ -339,7 +339,7 @@ struct RecordingOptions {
     /// Whether a graphics card or the system may encode.
     system_encoder: bool,
     #[cfg(not(target_os = "macos"))]
-    session: Cell<Option<JoinHandle<Result<Session>>>>,
+    session: Cell<Option<mpsc::Receiver<Result<Session>>>>,
     /// Whether the engine draws for this recording alone, from its first picture
     /// on and with the sound of that moment.
     filmed: bool,
@@ -921,9 +921,21 @@ fn fast_coder(size: (usize, usize), options: &RecordingOptions) -> Result<Box<dy
 }
 
 #[cfg(not(target_os = "macos"))]
+const OPENS_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
+
+#[cfg(not(target_os = "macos"))]
+fn open_session() -> mpsc::Receiver<Result<Session>> {
+    let (opens, session) = mpsc::channel();
+    thread::spawn(move || opens.send(Session::new()));
+    session
+}
+
+#[cfg(not(target_os = "macos"))]
 fn fast_coder(size: (usize, usize), options: &RecordingOptions) -> Result<Box<dyn Coder>> {
     let session = match options.session.take() {
-        Some(session) => session.join().unwrap_or_else(|_| bail!("It panicked"))?,
+        // A driver that hangs never answers, and the processor can encode too.
+        Some(session) => (session.recv_timeout(OPENS_WITHIN))
+            .context("The graphics card's encoder did not open")??,
         None => Session::new()?,
     };
     // It looks ahead, so it may be coarser, and a keyframe each second costs it
@@ -1927,7 +1939,7 @@ pub(crate) fn start(
     });
     // Meanwhile the view gets ready.
     #[cfg(not(target_os = "macos"))]
-    let session = Cell::new(Some(thread::spawn(Session::new)));
+    let session = Cell::new(Some(open_session()));
     // Studio takes longer to lift its cap than Renium to find the view.
     let held = request.fps > BACKGROUND_FPS && !windowless;
     let lift = held.then(|| thread::spawn(move || crate::studio::fps::lift(pid)));
@@ -2414,6 +2426,20 @@ mod tests {
         assert!(finished.frames >= 2);
         assert_eq!((finished.width, finished.height), (64, 32));
         assert!(run.root.join("clip.mp4").is_file());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_graphics_card_that_never_answers_does_not_hold_a_recording_up() {
+        let folder = crate::tests::support::temp_dir("recording-card-hangs");
+        let output = folder.join("clip.mp4");
+        let (_never, session) = mpsc::channel();
+        let options = RecordingOptions {
+            system_encoder: true,
+            session: Cell::new(Some(session)),
+            ..options(&output)
+        };
+        assert!(open_video((64, 32), &options, &output, false).is_ok());
     }
 
     #[test]
