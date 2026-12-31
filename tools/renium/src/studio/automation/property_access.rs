@@ -1,7 +1,7 @@
 use super::*;
 use crate::automation::property_access::{Decision, Operation};
 use crate::automation::property_access::{Intent, Mode, Scope, WRITE_WARNING};
-use crate::rbx::encode::{enum_item_name_by_value, json_f64, json_i64};
+use crate::rbx::encode::{enum_item_name_by_value, json_f64};
 use crate::system::LockRecover;
 use clap::{Args, Subcommand};
 
@@ -235,13 +235,6 @@ pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) 
             let descriptor =
                 crate::rbx::encode::rbx_property_descriptor(database, class_name, property);
             let kind = descriptor.map(|descriptor| &descriptor.data_type);
-            // A Renium that did not know the property yet stored its number.
-            if let Some(rbx_reflection::DataType::Enum(of)) = kind
-                && let Some(item) = json_i64(value).and_then(|item| u32::try_from(item).ok())
-                && let Some(name) = enum_item_name_by_value(database, of, item)
-            {
-                return Ok(name);
-            }
             let integer_field = matches!(
                 kind,
                 Some(rbx_reflection::DataType::Value(
@@ -260,11 +253,21 @@ pub(crate) fn saved_field_text(value: &Value, class_name: &str, property: &str) 
         Value::Object(object)
             if object.get("_type").and_then(Value::as_str) == Some("EnumItem") =>
         {
-            object
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .context("Enum value has no name")
+            let name = object.get("name").and_then(Value::as_str);
+            let name = name.context("Enum value has no name")?;
+            // A Renium that did not know the property yet stored the number as the name.
+            let item = name.parse().ok().and_then(|item| {
+                let database = rbx_reflection_database::get().ok()?;
+                let descriptor =
+                    crate::rbx::encode::rbx_property_descriptor(database, class_name, property)?;
+                match &descriptor.data_type {
+                    rbx_reflection::DataType::Enum(of) => {
+                        enum_item_name_by_value(database, of, item)
+                    }
+                    _ => None,
+                }
+            });
+            Ok(item.unwrap_or_else(|| name.to_owned()))
         }
         Value::Object(object) if object.get("_type") == Some(&"Float".into()) => {
             let number = json_f64(value).context("Float value has no number")?;
@@ -847,19 +850,12 @@ mod tests {
     }
 
     #[test]
-    fn a_number_stored_for_an_enum_is_written_as_its_item() {
-        for (value, class, name, text) in [
-            (
-                json!(1),
-                "StarterPlayer",
-                "UseImprovedCharacterEvents",
-                "Disabled",
-            ),
-            (json!(0.0), "Lighting", "ExtendLightRangeTo120", "Default"),
-            (json!(77), "Lighting", "ExtendLightRangeTo120", "77"),
-            (json!(3), "Players", "MaxPlayersInternal", "3"),
-        ] {
-            assert_eq!(saved_field_text(&value, class, name).unwrap(), text);
+    fn an_enum_stored_by_its_number_is_written_as_its_item() {
+        let class = "StarterPlayer";
+        let property = "UseImprovedCharacterEvents";
+        for (stored, text) in [("1", "Disabled"), ("Enabled", "Enabled"), ("77", "77")] {
+            let value = json!({"_type": "EnumItem", "name": stored});
+            assert_eq!(saved_field_text(&value, class, property).unwrap(), text);
         }
     }
 
