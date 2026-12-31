@@ -3324,6 +3324,56 @@ fn a_reference_follows_what_studio_renamed_while_its_store_was_gone() -> Result<
 }
 
 #[test]
+fn a_script_that_moved_to_a_service_without_its_store_keeps_its_references() -> Result<()> {
+    for pull in ["pl", "pl ServerStorage"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("some", "Some", "Folder", "root"),
+                ("fold", "Fold", "Folder", "root2"),
+                ("refer", "Refer", "ObjectValue", "root2"),
+            ],
+        )?;
+        // Studio crashes with the script unsaved.
+        let code = Node {
+            name: "Code".into(),
+            class: "ModuleScript".into(),
+            parent: Some("fold".into()),
+            value: None,
+            attributes: BTreeMap::new(),
+            source: Some("return 1\n".into()),
+        };
+        day.studio.borrow_mut().nodes.insert("code".into(), code);
+        (day.studio.borrow_mut().nodes.get_mut("refer").unwrap()).value = Some("code".into());
+        day.pull(&[])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let held = fs::read(&store)?;
+        fs::remove_file(&store)?;
+        let source = day.root.join("src");
+        fs::create_dir_all(source.join("ReplicatedStorage"))?;
+        let was = source.join("ServerStorage/Fold");
+        fs::rename(&was, source.join("ReplicatedStorage/Now"))?;
+        day.reopen()?;
+        day.run_next(pull)?;
+        assert!(!was.exists(), "{pull}");
+        if !store.is_file() {
+            fs::write(&store, held)?;
+        }
+        day.run_next("lon")?;
+        let place = path_of_reference(&day, "Refer")?;
+        assert_eq!(place, ["ReplicatedStorage", "Now", "Code"], "{pull}");
+        let studio = day.studio.borrow();
+        assert_eq!(
+            studio.nodes["refer"].value.as_deref(),
+            Some("code"),
+            "{pull}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_that_a_decision_keeps_keeps_its_references() -> Result<()> {
     // Studio edited the script the files removed, or refers to it anew.
     for edited in [true, false] {

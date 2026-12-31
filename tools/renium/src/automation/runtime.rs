@@ -1073,7 +1073,7 @@ fn pull_once(
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
         follow_before_pull, gone_with_their_stores, lost_stores_moved_in, refuse_unmapped,
-        remember_mapped, stores_before, told_aside, with_edited_beside_lost,
+        remember_mapped, stores_before, told_aside, waiting_for_a_store, with_edited_beside_lost,
     };
     let listed = ListedOnce::begin();
     let reading = crate::app::profile::span("pull arguments read");
@@ -1091,7 +1091,8 @@ fn pull_once(
         let apart;
         (followed, apart) = follow_before_pull(context, bridge, &synced)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
-        let mut guard = synced.guard().beside_moves(apart);
+        let waiting = waiting_for_a_store(context, &followed);
+        let mut guard = synced.guard().beside_moves(apart).beside_waiting(waiting);
         if gone.is_empty() {
             let moved_in = lost_stores_moved_in(context, &synced, &parsed_services, &followed);
             guard = guard.with_moves_in(moved_in);

@@ -70,6 +70,7 @@
 - **Attribute or child added in Studio to a script whose file is deleted:** in a Rojo project that maps folders such as `src/shared`, `rbx lon` asks which side stays, as in other projects. It deleted the script with the new attribute without a word, or left a Folder in its place, and `rbx ps` did the same with the attribute.
 - **Studio edit of a script that the files had moved, taken back by Git, then an older save:** the edit no longer comes back over the files after `rbx lon` took it, Git reverted it and Studio reopens the save. `rbx ps` left it in Studio without a word.
 - **Reference to something Studio renamed while its `instances` file was missing:** `rbx pl -s` of its service now gives the reference in another service the new path. It kept the old one, which led to the wrong instance when Studio had put another one there.
+- **Reference to a script that moved to a service whose `instances` file is missing:** after Studio opened an older save without the script, `rbx pl` no longer leaves the reference without its target. The next `rbx pl` took Studio's old one over it.
 
 ## 0.8.1 - 2026-12-31
 

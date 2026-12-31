@@ -772,6 +772,27 @@ pub(crate) fn with_moved(
     Ok(paths.into_iter().collect())
 }
 
+/// The files of those of the `followed` scripts that moved to a service whose
+/// store is gone, each with the one it was, from the project's root.
+pub(crate) fn waiting_for_a_store(
+    context: &BoundContext,
+    followed: &[Followed],
+) -> Vec<[PathBuf; 2]> {
+    let waiting = (followed.iter()).filter(|script| !script.stores[1].exists());
+    let was = waiting.filter_map(|script| {
+        let file = script_file_form(&script.file, false).unwrap_or_else(|| script.file.clone());
+        let kind = (file.file_name()?.to_str()?).strip_prefix(script.to.last()?.as_str())?;
+        let (name, above) = script.from.split_last()?;
+        let was = above
+            .iter()
+            .collect::<PathBuf>()
+            .join(format!("{name}{kind}"));
+        let file = script.file.strip_prefix(&context.root).ok()?;
+        Some([was, file.to_path_buf()])
+    });
+    was.collect()
+}
+
 /// Whether the script file at `path`, from the project's root, stood where one
 /// of those `followed` did before it moved.
 pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) -> bool {
