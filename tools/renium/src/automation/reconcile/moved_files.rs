@@ -257,6 +257,7 @@ struct NewFile {
 struct Store {
     /// Whether each file of one name is an instance.
     apart: bool,
+    folder: PathBuf,
     document: Arc<SettingsBytecode>,
     children: Vec<Vec<usize>>,
     stems: HashMap<usize, HashMap<String, usize>>,
@@ -1407,6 +1408,7 @@ impl Store {
     fn new((document, rows): HeldRows, folder: &Path) -> Self {
         Self {
             apart: config::cached_script_naming(folder).apart,
+            folder: folder.to_path_buf(),
             children: settings_children_by_parent(&document),
             stems: HashMap::new(),
             named: HashMap::new(),
@@ -1417,13 +1419,15 @@ impl Store {
 
     fn at(&mut self, place: &[String]) -> Option<usize> {
         let mut row = editor_service_root_index(&self.document, place.first()?)?;
+        let mut folder = self.folder.clone();
         for stem in &place[1..] {
             if self.apart {
+                folder.push(name_in_place(stem));
                 if !self.named.contains_key(&row) {
                     let named = twins::namesakes_of(&self.document, &self.children[row]);
                     self.named.insert(row, named);
                 }
-                row = self.child_apart(&self.named[&row], stem)?;
+                row = self.child_apart(&self.named[&row], stem, &folder)?;
                 continue;
             }
             let stems = self.stems.entry(row).or_insert_with(|| {
@@ -1437,8 +1441,9 @@ impl Store {
     }
 
     /// The one of the instances in a folder that `part` of a place names, where
-    /// each file of one name is an instance.
-    fn child_apart(&self, namesakes: &Namesakes, part: &str) -> Option<usize> {
+    /// each file of one name is an instance. Its `folder` tells whether a script
+    /// that holds nothing is the one of the folder.
+    fn child_apart(&self, namesakes: &Namesakes, part: &str, folder: &Path) -> Option<usize> {
         let name = normalized_child_stem_key(name_in_place(part));
         let others = namesakes.iter().filter(|(other, _)| **other != name);
         let numbered = others.flat_map(|(_, rows)| rows);
@@ -1446,18 +1451,26 @@ impl Store {
         let named = namesakes.get(&name).into_iter().flatten();
         let rows = named.chain(numbered).map(|(row, _)| *row);
         let rows = rows.collect::<Vec<_>>();
-        let holds = |row: &usize| !self.is_script(*row) || !self.children[*row].is_empty();
         let Some((class, context)) = kind_in_place(part) else {
-            // A script file of its name stands before a folder that holds nothing.
-            let class = class_in_place(part);
-            let is_own = |row: &&usize| {
-                class.is_none_or(|class| self.document.instances[**row].class_name == class)
-            };
-            let mut found = rows.iter().find(|row| holds(row) && is_own(row));
-            found = found.or_else(|| rows.iter().rfind(is_own));
-            return found
-                .or_else(|| rows.iter().rfind(|row| holds(row)))
-                .copied();
+            let class_of = |row: usize| &self.document.instances[row].class_name;
+            let holds = |row: &&usize| !self.children[**row].is_empty();
+            if let Some(class) = class_in_place(part) {
+                let is_own = |row: &&usize| class_of(**row) == class;
+                let found = rows.iter().find(|row| holds(row) && is_own(row));
+                let found = found.or_else(|| rows.iter().rfind(is_own));
+                let others = |row: &&usize| holds(row) || !self.is_script(**row);
+                return found.or_else(|| rows.iter().rfind(others)).copied();
+            }
+            let found = (rows.iter().find(holds))
+                .or_else(|| rows.iter().find(|row| class_of(**row) == "Folder"));
+            return found.copied().or_else(|| {
+                let class = twins::script_of_folder(folder);
+                let is_described = || folder.join("init.meta.json").is_file();
+                rows.into_iter().rfind(|row| match &class {
+                    Some(class) => class_of(*row) == class,
+                    None => !self.is_script(*row) && is_described(),
+                })
+            });
         };
         let alike = |row: &&usize| {
             let own = Sibling::of(&self.document, **row, &self.children, None, false);
@@ -3065,7 +3078,20 @@ mod tests {
     fn a_file_beside_others_of_its_name_goes_alone() -> Result<()> {
         type Rows<'a> = &'a [(&'a str, &'a str, &'a str, usize)];
         type Case<'a> = (Rows<'a>, &'a [(&'a str, &'a str)], &'a str, &'a [&'a str]);
-        let cases: [Case; 4] = [
+        let cases: [Case; 5] = [
+            (
+                &[
+                    ("run", "T.x", "LocalScript", 0),
+                    ("box", "T", "Folder", 0),
+                    ("in", "In", "ModuleScript", 2),
+                ],
+                &[
+                    ("T.x.client.luau", "T.x.client.luau"),
+                    ("T/In.luau", "T.x/In.luau"),
+                ],
+                "T.x/In.luau",
+                &["run T.x", "box T.x", "in In"],
+            ),
             (
                 &[
                     ("run", "T", "Script", 0),

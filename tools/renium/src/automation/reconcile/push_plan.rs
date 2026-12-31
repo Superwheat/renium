@@ -1964,7 +1964,8 @@ pub(super) fn takes_default(
     name: &str,
     properties: &Map<String, Value>,
 ) -> bool {
-    name != "ScriptGuid"
+    // The text of a script that data gave before is in its own file now.
+    !matches!(name, "ScriptGuid" | "Source")
         && crate::rbx::decode::property_has_serialized_form(database, class, name)
         && !reconciliation_property_is_derived(name)
         // A field the files may leave out without saying anything

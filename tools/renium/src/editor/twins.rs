@@ -14,7 +14,7 @@ use super::paths::{
     source_context,
 };
 use super::sync::is_lua_source_class;
-use crate::project::config::{ProjectScriptNaming, ScriptExtensionPolicy};
+use crate::project::config::{ProjectScriptNaming, ScriptExtensionPolicy, cached_script_naming};
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::{child_stems, editor_child_stems, settings_children_by_parent};
 use crate::system::files::{normalized_child_stem_key, path_key, sanitize_name, unique_child_stem};
@@ -232,6 +232,19 @@ pub(crate) fn init_order(naming: &ProjectScriptNaming, file: &Path) -> Option<us
     files.iter().position(|(place, standing)| {
         standing.form == Form::InFolder && place.file_name() == file.file_name()
     })
+}
+
+/// The class of the script that `folder` has by an `init` file.
+pub(crate) fn script_of_folder(folder: &Path) -> Option<String> {
+    let naming = cached_script_naming(folder);
+    let mut files = script_files(&naming, "").into_iter();
+    let own = files.find(|(place, standing)| {
+        standing.form == Form::InFolder
+            && place
+                .file_name()
+                .is_some_and(|name| folder.join(name).is_file())
+    });
+    own.map(|(_, standing)| standing.class)
 }
 
 /// The files and the folder in `folder` that are instances called `stem`, each
