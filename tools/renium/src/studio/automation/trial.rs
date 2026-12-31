@@ -365,6 +365,16 @@ impl Project {
     }
 }
 
+/// Without its copy a test does not start, and Studio does not say why.
+pub(super) fn with_cause(error: anyhow::Error, tried: &Result<()>) -> anyhow::Error {
+    match tried {
+        Err(cause) if !format!("{cause:#}").contains(test_copy::NOT_ASKED) => error.context(
+            format!("The scripts to try did not get into the test: {cause:#}"),
+        ),
+        _ => error,
+    }
+}
+
 /// A script file as Studio holds it.
 fn script_text(file: &Path) -> Result<String> {
     let text =
@@ -688,6 +698,16 @@ mod tests {
                 "Script ServerScriptService.Round 7: out",
             ]
         );
+    }
+
+    #[test]
+    fn a_test_without_its_scripts_tells_why_it_did_not_start() {
+        let told = |cause: &'static str| {
+            let error = with_cause(anyhow::anyhow!("no start"), &Err(anyhow::anyhow!(cause)));
+            format!("{error:#}")
+        };
+        assert!(told("Main: it is not in the place").ends_with("it is not in the place: no start"));
+        assert_eq!(told(test_copy::NOT_ASKED), "no start");
     }
 
     #[test]
