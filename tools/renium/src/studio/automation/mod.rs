@@ -9293,6 +9293,8 @@ pub(crate) fn stop_play_session(
         "A different Play session is active. Check `rbx cs` before stopping it"
     );
     recording::judge_ending(bridge, &state.running);
+    let runtimes = state.running.iter().map(|client| &client["runtimeId"]);
+    (runtimes.filter_map(Value::as_str)).for_each(fps::put_back_in);
     let outlived = (state.running.iter()).any(|client| has_ended(&state.status, client));
     let mut connected = HashSet::new();
     let mut frozen = None;

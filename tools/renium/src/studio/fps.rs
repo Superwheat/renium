@@ -276,6 +276,12 @@ pub(crate) fn put_back(name: &str) {
     LEFT_ON.lock_recover().remove(name);
 }
 
+/// The same for all in a runtime that ends.
+pub(crate) fn put_back_in(runtime: &str) {
+    let is_in = |name: &str| name.split(' ').nth(1) == Some(runtime);
+    LEFT_ON.lock_recover().retain(|name, _| !is_in(name));
+}
+
 fn lifted(dir: &Path) -> Result<bool> {
     Ok(open_lock(&dir.join(LIFT_LOCK))?.try_lock().is_err())
 }
@@ -506,6 +512,28 @@ pub(crate) fn identity(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_runner_holds_is_put_back_when_its_test_ends() {
+        let (puts_back, back) = mpsc::channel::<&str>();
+        struct Kept(&'static str, mpsc::Sender<&'static str>);
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                let _ = self.1.send(self.0);
+            }
+        }
+        for name in ["runner ends pace", "runner stays ends", "recording ends"] {
+            leave_on(Kept(name, puts_back.clone()), name.into(), 60.0);
+        }
+        put_back_in("ends");
+        let next = || back.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mut ended = [next(), next()];
+        ended.sort_unstable();
+        assert_eq!(ended, ["recording ends", "runner ends pace"]);
+        assert!(back.try_recv().is_err(), "another test goes on");
+        put_back("runner stays ends");
+        assert_eq!(next(), "runner stays ends");
+    }
 
     struct FakeBackend {
         running: bool,

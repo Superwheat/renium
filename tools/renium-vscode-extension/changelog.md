@@ -33,7 +33,7 @@
 ### Fixes
 
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
-- On a processor with two halves, a measurement keeps to the half with more cache again. The player window of a test that had ended could still count as being measured there, and the next one was then measured on the other half.
+- On a processor with two halves, a measurement keeps to the half with more cache again. The player window of a test that had ended could still count as being measured there, and the next one was then measured on the other half. A chunk that times frames with a long `--lifetime` also lets go of the processors as soon as the test is stopped.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
 - A folder that was renamed both on disk and in Studio while its `instances` file was missing came out twice after `rbx pl`. It stays one now, and the next push or Live Sync asks which name to keep.
 - A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
