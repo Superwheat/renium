@@ -42,7 +42,7 @@ rbx tool segment_mesh --about                                  # what it does an
 rbx tool segment_mesh instance_path=Workspace.Chest 'parts=["lid","box"]'
 ```
 
-If Studio does not let its MCP server in, the user turns that on there: MCP at the bottom right, Enable Studio as MCP server. Tell them that Studio then also turns on Data access, which gives Roblox the prompts, and that it has a switch of its own below.
+If Studio does not let its MCP server in, the user turns that on there: MCP at the bottom right, Enable Studio as MCP server. Tell them that Studio then also turns on Data access, which gives Roblox the prompts, and that they can turn it off again right below.
 
 ## Upload images, sounds and models
 

@@ -214,7 +214,7 @@ const JOBS: &[(&str, &str)] = &[
     ("as", "toolbox marketplace"),
     ("ai", "insert free model"),
     ("gm", "generate ai model text"),
-    ("tool", "roblox mcp server tools"),
+    ("tool", "roblox mcp tools"),
     ("collab", "share friend teammate together work"),
     ("upd", "upgrade"),
     ("upd auto", "automatic updates"),
