@@ -3564,7 +3564,13 @@ fn compare_sides(
     }
     let mut baseline = baseline()?;
     let had = |path: &Path| (baseline.iter()).any(|last| last.entries.contains_key(path));
-    let given = with_stores_never_had(source, &had, (editor, studio), side_differences, &|_| true)?;
+    let given = with_stores_never_had(
+        source,
+        (&had, &[]),
+        (editor, studio),
+        side_differences,
+        &|_| true,
+    )?;
     let (given, stores) = given.unzip();
     let (editor, stores) = (given.as_ref().unwrap_or(editor), stores.unwrap_or_default());
     if let Some(last) = &mut baseline {

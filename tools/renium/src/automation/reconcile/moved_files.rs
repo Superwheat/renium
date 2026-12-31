@@ -858,7 +858,9 @@ pub(crate) fn follow_before_push(
     {
         return Ok(Vec::new());
     }
-    let synced = synced_files(context, bridge)?;
+    let mut synced = synced_files(context, bridge)?;
+    synced.folders = super::push_flow::lost_folders(context, bridge);
+    let synced = synced;
     let root = Path::new(&context.root);
     let moved = |path: &PathBuf| {
         let path = absolutize_under(root, path);

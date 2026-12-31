@@ -380,7 +380,14 @@ pub(crate) fn empty_folders_apart(
     let mut mapped = config::projection_source_owner_paths(&loaded);
     if loaded.shares_with_rojo() && config::project_requires_temporary_stage(&loaded)? {
         let source = loaded.root.join(&loaded.project.source_root);
-        mapped.extend(crate::project::storage::service_directories(&source)?);
+        // The stage of a push may have none of them.
+        let services = folders.iter().filter_map(|folder| {
+            let folder = loaded.root.join(folder);
+            let name = folder.strip_prefix(&source).ok()?.iter().next()?;
+            Some(source.join(name))
+        });
+        let services = services.collect::<HashSet<_>>().into_iter();
+        mapped.extend(services.filter(|service| crate::project::storage::holds_service(service)));
     }
     folders.retain(|folder| {
         let is_new = files.entries.contains_key(folder);

@@ -253,6 +253,28 @@ fn named_push(
     }))
 }
 
+/// The folders without a file that the last push had and the project lost since.
+pub(super) fn lost_folders(context: &BoundContext, bridge: &BridgeServer) -> HashSet<PathBuf> {
+    let held = bridge.verified_full_pushes.lock_recover();
+    let runtime = context.runtime_id.as_ref();
+    let Some(held) = runtime.and_then(|runtime| held.get(runtime)) else {
+        return HashSet::new();
+    };
+    let is_folder = |entry: &SnapshotEntry| *entry == SnapshotEntry::Directory;
+    let entries = &held.project.entries;
+    (entries.iter())
+        .filter(|(path, entry)| {
+            is_folder(entry)
+                && entries
+                    .at_and_below(path)
+                    .all(|(_, entry)| is_folder(entry))
+                && !matches!(held.left.files.get(*path), Some(None))
+                && !Path::new(&context.root).join(path).exists()
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 /// A full push whose files match the last verified one answers "unchanged"
 /// when Studio still carries that push's proof; otherwise the candidate is
 /// handed on so the new push can continue its native observers.
@@ -2981,6 +3003,15 @@ fn push_compared_project(
     let is_synced = |path: &Path, entry: Option<&SnapshotEntry>| {
         super::file_edits::held_at_last_sync(&last, path, entry)
     };
+    // Which folders the last push left, for those that changed in Studio since.
+    let had_folders = moved.as_ref().map(|moved| {
+        let folder = Some(SnapshotEntry::Directory);
+        (moved
+            .iter()
+            .filter(|(_, was)| was.is_none() || **was == folder))
+        .map(|(path, was)| (path.clone(), was.is_some()))
+        .collect::<HashMap<_, _>>()
+    });
     let left = (left.filter(|_| left_counts).zip(moved))
         .map(|(left, moved)| left.since(&moved, &mut studio, captured, is_synced))
         .transpose()?
@@ -3045,7 +3076,20 @@ fn push_compared_project(
         })
         .collect::<HashSet<_>>();
     prepared_settings.retain(|path, _| !externally_managed_only.contains(path));
-    let folders = empty_folders_apart(&root, &differences, (&project, &studio))?;
+    let mut folders = empty_folders_apart(&root, &differences, (&project, &studio))?;
+    // No file tells which side an empty folder is new to, but the last push.
+    let had = |path: &PathBuf| {
+        !matches!(left.files.get(path), Some(None))
+            && had_folders.as_ref().is_some_and(|had| {
+                let stands = || studio.entries.contains_key(path);
+                had.get(path).copied().unwrap_or_else(stands)
+            })
+    };
+    let had = folders.iter().filter(|path| had(path));
+    let had = had.cloned().collect::<Vec<_>>();
+    if keeps_studio_changes {
+        folders.retain(|path| project.entries.contains_key(path) != had.contains(path));
+    }
     let differences = differences
         .into_iter()
         .filter(|path| bulk_patches.contains_key(path) || !externally_managed_only.contains(path))
@@ -3088,7 +3132,7 @@ fn push_compared_project(
             [&project, &compared, &studio, &aligned],
             &differences,
             &mut prepared_settings,
-            (!keeps_studio_changes, lost, &left, &told),
+            (!keeps_studio_changes, lost, &left, &told, &had),
             &push_args,
         )
     });

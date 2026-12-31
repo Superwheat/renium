@@ -38,6 +38,7 @@
 ### Fixes
 
 - **Folder of a module deleted from the files:** `rbx ps` takes it out of Studio as a whole. It left an empty Folder there.
+- **Empty folder in a Rojo project:** `rbx ps` makes it in Studio when it is new and takes it out when you delete it. It answered "unchanged" for both.
 - **File saved together with a new folder beside it:** Live Sync sends it too. It could miss a `.txt`, `.csv` or other data file of the same moment until the next edit.
 - **New script after a data file was deleted:** Live Sync sends it in a project that maps whole services too. It sent no new scripts there until it started again.
 - **Script file with a new ending:** where the script has attributes or other values of its own, `rbx build` and `rbx tr` now go by the file at once when `Shop.server.luau` becomes `Shop.client.luau` or `Shop.luau`. It stayed a server script there.

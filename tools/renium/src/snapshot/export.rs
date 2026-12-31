@@ -1046,7 +1046,24 @@ impl ExportProjectStage {
         };
         let mut unsent = self.not_sent_yet();
         unsent.retain(|folder| !files.entries.at_and_below(folder).any(makes));
-        for (path, entry) in own_entries(&files.entries, kind, described) {
+        let own = own_entries(&files.entries, kind, described);
+        let is_lacked = |path: &&PathBuf| !captured.entries.contains_key(*path);
+        let lacked = own
+            .keys()
+            .filter(is_lacked)
+            .cloned()
+            .collect::<HashSet<_>>();
+        if !lacked.is_empty()
+            && let Some(loaded) = &self.loaded
+            && config::project_requires_temporary_stage(loaded)?
+        {
+            unsent.extend(crate::automation::reconcile::empty_folders_apart(
+                &self.project_root,
+                &lacked,
+                (files, captured),
+            )?);
+        }
+        for (path, entry) in own {
             if matches!(entry, SnapshotEntry::Directory)
                 && unsent.iter().any(|folder| path.starts_with(folder))
             {
@@ -3275,7 +3292,7 @@ pub(crate) type SettledFiles = PathMap<Option<String>>;
 pub(crate) struct SyncedFiles {
     pub(crate) path: PathBuf,
     pub(crate) hashes: Arc<PathMap<String>>,
-    /// Those of the folders lost since that Live Sync had there.
+    /// Those of the folders lost since that both sides had there, where known.
     pub(crate) folders: HashSet<PathBuf>,
 }
 

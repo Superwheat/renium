@@ -5166,6 +5166,183 @@ fn live_sync_takes_away_the_instances_of_deleted_files_of_one_name() -> Result<(
     Ok(())
 }
 
+/// A Rojo project with a Studio beside it, which holds what a push is told.
+struct RojoPair {
+    fixture: Fixture,
+    source: &'static str,
+}
+
+/// An instance in the mapped folder: its name, its class and its attribute.
+type Held = (&'static str, &'static str, Option<u8>);
+
+impl RojoPair {
+    /// One that maps a folder below the service, and one that maps all of it.
+    const SHAPES: [(&str, &str); 2] = [
+        ("src/shared", r#"{ "Shared": { "$path": "src/shared" } }"#),
+        (
+            "src/ReplicatedStorage",
+            r#"{ "$path": "src/ReplicatedStorage" }"#,
+        ),
+    ];
+
+    fn new((source, tree): (&'static str, &str)) -> Result<Self> {
+        let mut fixture = Fixture::new()?;
+        fixture.context.experience.clone_from(&fixture.context.root);
+        let root = PathBuf::from(&fixture.context.root);
+        let project = root.join("default.project.json");
+        fixture.context.project = project.display().to_string();
+        fs::remove_file(root.join("renium.project.jsonc"))?;
+        for folder in ["src", "instances"] {
+            fs::remove_dir_all(root.join(folder))?;
+        }
+        let tree = format!(
+            r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+        );
+        fs::write(&project, tree)?;
+        fs::create_dir_all(root.join(source))?;
+        fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
+            .map(|service| (service, json!(0)))
+            .collect();
+        CAPTURES.with(|slot| slot.borrow_mut().clear());
+        Ok(Self { fixture, source })
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let root = Path::new(&self.fixture.context.root);
+        root.join(self.source).join(name)
+    }
+
+    /// What `rbx ps` sends to a Studio that holds the first of `studio` and the
+    /// second after it, and its answer. Studio changed since the last push where
+    /// `edited`.
+    fn push(
+        &self,
+        studio: [&[Held]; 2],
+        edited: bool,
+    ) -> Result<(Vec<String>, Map<String, Value>)> {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let (source, [before, after]) = (self.source, studio.map(<[Held]>::to_vec));
+        let studio = Arc::new(Mutex::new(before));
+        let held = Arc::clone(&studio);
+        crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |services, stage| {
+                for name in services {
+                    let mut rows = vec![settings_instance(name, name, name, None)];
+                    let captured = stage.import_project_root.join(name);
+                    let _ = fs::remove_dir_all(&captured);
+                    fs::create_dir_all(&captured)?;
+                    if name == "ReplicatedStorage" {
+                        let mut below = captured.clone();
+                        if source == "src/shared" {
+                            rows.push(settings_instance("s", "Shared", "Folder", Some(0)));
+                            below.push("Shared");
+                            fs::create_dir(&below)?;
+                        }
+                        let above = Some(rows.len() - 1);
+                        for &(name, class, attribute) in &*held.lock().unwrap() {
+                            let mut row = settings_instance(name, name, class, above);
+                            let attribute = attribute.map(|value| ("N".into(), json!(value)));
+                            row.attributes.extend(attribute);
+                            rows.push(row);
+                            if class == "ModuleScript" {
+                                fs::write(below.join(format!("{name}.luau")), "return 1")?;
+                            }
+                        }
+                    }
+                    settings_document(rows).write_file(&service_settings_path(&captured))?;
+                }
+                Ok(())
+            }));
+        });
+        {
+            let mut tracker = self.fixture.tracker.lock().unwrap();
+            tracker.changed_since_commit = edited;
+            tracker.scope = Some(vec!["ReplicatedStorage"]);
+        }
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                // A plan that names nothing is all there is to send.
+                let is_named = !input.args.target_settings_ids.is_empty()
+                    || !input.args.changed_paths.is_empty();
+                let collected = crate::editor::sync::collect_project_editor_changes;
+                let changes = is_named.then(|| collected(input.args)).transpose()?;
+                let changes = changes.iter().flat_map(|(it, _)| &it.instance_changes);
+                for change in input.plan.instance_deletes.iter().chain(changes) {
+                    let rows = change.instances.iter().map(|row| {
+                        let name = row.path_segments.last().map_or("", String::as_str);
+                        format!("{} {name}", change.mode)
+                    });
+                    seen.lock().unwrap().extend(rows);
+                }
+                *studio.lock().unwrap() = after;
+                Ok(StagedPushResult {
+                    read: HashSet::new(),
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(true),
+                })
+            }));
+        });
+        let mut args = self.fixture.push_args();
+        args.replace_studio = false;
+        let (context, bridge) = (&self.fixture.context, self.fixture.bridge.as_ref().unwrap());
+        let answer = push_project_replacement(context, bridge, &sync_services(), args)?;
+        let mut sent = std::mem::take(&mut *sent.lock().unwrap());
+        // What is new names the folder it goes into, too.
+        sent.retain(|row| row != "upsertInstances Shared");
+        Ok((sent, answer))
+    }
+}
+
+/// A folder of a mapped project that holds nothing is an instance too: a push
+/// sends it as it comes and as it goes, and leaves what Studio did to one.
+#[test]
+fn a_push_sends_an_empty_folder_that_came_or_went() -> Result<()> {
+    for shape in RojoPair::SHAPES {
+        let pair = RojoPair::new(shape)?;
+        fs::create_dir(pair.file("Empty"))?;
+        fs::write(pair.file("A.luau"), "return 1")?;
+        let script = ("A", "ModuleScript", None);
+        let with = |folder| [script, (folder, "Folder", None)];
+        let (sent, answer) = pair.push([&with("Empty"); 2], false)?;
+        assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+        fs::remove_dir(pair.file("Empty"))?;
+        let (sent, answer) = pair.push([&with("Empty"), &[script]], false)?;
+        assert_eq!(sent, ["deleteInstances Empty"], "{shape:?} {answer:?}");
+        fs::create_dir(pair.file("New"))?;
+        let (sent, answer) = pair.push([&[script], &with("New")], false)?;
+        assert_eq!(sent, ["upsertInstances New"], "{shape:?} {answer:?}");
+        let (sent, answer) = pair.push([&with("Studios"); 2], true)?;
+        assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+    }
+    Ok(())
+}
+
+/// A script goes with the file that gives it values.
+#[test]
+fn a_push_sends_that_a_script_went_with_its_meta_file() -> Result<()> {
+    for shape in RojoPair::SHAPES {
+        let pair = RojoPair::new(shape)?;
+        for name in ["A.luau", "T.luau"] {
+            fs::write(pair.file(name), "return 1")?;
+        }
+        let meta = r#"{"attributes":{"N":1}}"#;
+        fs::write(pair.file("T.meta.json"), meta)?;
+        let script = ("A", "ModuleScript", None);
+        let both = [script, ("T", "ModuleScript", Some(1))];
+        let (sent, answer) = pair.push([&both; 2], false)?;
+        assert_eq!(sent, [""; 0], "{shape:?} {answer:?}");
+        for name in ["T.luau", "T.meta.json"] {
+            fs::remove_file(pair.file(name))?;
+        }
+        let (sent, answer) = pair.push([&both, &[script]], false)?;
+        assert_eq!(sent, ["deleteInstances T"], "{shape:?} {answer:?}");
+    }
+    Ok(())
+}
+
 /// The parts of a project file go for it, and only what a service is given
 /// otherwise than before is sent.
 #[test]
