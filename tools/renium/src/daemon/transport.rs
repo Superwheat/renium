@@ -8,7 +8,9 @@ pub(crate) const DEFAULT_DAEMON_CONTROL_PORT: u16 = 8780;
 pub(crate) const MAX_DAEMON_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// A running command holds one, and many agents can work on one computer.
 pub(crate) const MAX_DAEMON_CONTROL_CONNECTIONS: usize = 512;
-pub(crate) const DAEMON_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// A port that nobody holds refuses at once. One that a daemon holds can take
+/// long to answer while other programs keep every processor busy.
+pub(crate) const DAEMON_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DAEMON_CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DAEMON_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 

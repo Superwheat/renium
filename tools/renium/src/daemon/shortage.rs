@@ -121,12 +121,12 @@ pub(super) fn watch(bridge: Arc<BridgeServer>) {
 
 fn look(bridge: &BridgeServer) {
     let (now, memory) = (Instant::now(), memory());
-    let running = bridge.studio_pids();
-    let running = running.into_iter().filter(|(_, runs)| *runs);
-    let running = HashSet::from_iter(running.map(|(pid, _)| pid));
     let (lists, gone) = {
         let mut watch = WATCH.lock_recover();
         let Some(watch) = watch.as_mut() else { return };
+        // Asked for under the lock, it has every Studio that `connects` noted.
+        let running = bridge.studio_pids().into_iter().filter(|(_, runs)| *runs);
+        let running = HashSet::from_iter(running.map(|(pid, _)| pid));
         let gone = watch.look(now, memory, &running).into_iter();
         let gone = gone.filter_map(|pid| Some((pid, watch.lost(pid)?)));
         let gone = Vec::from_iter(gone);
@@ -286,6 +286,14 @@ pub(crate) fn known(own: &[u32]) -> Option<String> {
     let held = with(|watch| watch.held(own, is_short(&memory)))?;
     let told = format!("{}. {held}", free(&memory).replace("of memory", "free"));
     (memory.total > 0 && !own.is_empty()).then(|| told.trim_end().to_owned())
+}
+
+/// Notes a Studio whose plugin has connected, so that its end is told however
+/// soon it comes.
+pub(crate) fn connects(pid: u32) {
+    with(|watch| {
+        watch.studio(pid);
+    });
 }
 
 /// Notes that Renium itself ends this Studio.
@@ -672,7 +680,8 @@ mod tests {
         }
         assert_eq!(watch.at_end(7).unwrap(), told);
         let mut watch = Watch::default();
-        watch.look(start, memory(120), &HashSet::from([7]));
+        watch.studio(8);
+        assert_eq!(watch.look(start, memory(120), &HashSet::from([7])), [8]);
         assert_eq!(
             watch.at_end(7).unwrap(),
             "12.0 of 32 GB of memory were free just before, so it did not run out of memory."

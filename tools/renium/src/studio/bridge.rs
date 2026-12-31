@@ -2566,6 +2566,9 @@ impl BridgeServer {
                                         }
                                     }
                                     drop(socket);
+                                    if let Some(pid) = connection.studio_pid {
+                                        crate::daemon::shortage::connects(pid);
+                                    }
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Some(pid) = connection.studio_pid
                                     {
