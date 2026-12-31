@@ -16,7 +16,7 @@ use crate::snapshot::export::is_store_path;
 /// The files' side of a merge with those as scripts, and their ids.
 pub(super) struct LostFiles {
     pub(super) files: ProjectSnapshot,
-    scripts: HashSet<String>,
+    pub(super) scripts: HashSet<String>,
 }
 
 impl LostFiles {
