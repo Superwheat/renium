@@ -1116,7 +1116,12 @@ impl<'a> Day<'a> {
                 };
                 let outdated = (self.outdated.iter())
                     .any(|(holder, held)| *holder == row.settings_id && held == value);
-                if outdated && value.get("debugId") == there.get("debugId") {
+                // An earlier session gave the same instance another number.
+                let [held, stands] = [&*value, there].map(|side| {
+                    let id = side.get("debugId").and_then(Value::as_str);
+                    id.and_then(|id| id.split('#').next())
+                });
+                if outdated && held == stands {
                     value.clone_from(there);
                     found = true;
                 }
@@ -2168,7 +2173,7 @@ impl<'a> Day<'a> {
         gone.extend(folders.collect::<Vec<_>>());
         let mut rows = (0..document.instances.len()).collect::<Vec<_>>();
         rows.retain(|row| !gone.contains(row));
-        let Some(row) = self.rng.pick(&rows[1..]) else {
+        let Some(row) = self.rng.pick(rows.get(1..).unwrap_or_default()) else {
             return Ok("files: empty store".into());
         };
         let children = crate::settings::tree::settings_children_by_parent(&document);
@@ -6042,6 +6047,49 @@ fn an_edit_sent_after_the_save_is_sent_again_below_a_script_that_moved() -> Resu
     Ok(())
 }
 
+#[test]
+fn a_script_sent_after_the_save_stays_when_its_folder_moves() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "ModuleScript", "root"),
+            ("in", "In", "Folder", "kit"),
+            ("box", "Box", "Folder", "root2"),
+            ("far", "Far", "Folder", "root2"),
+            ("code", "Code", "ModuleScript", "box"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("lon")?;
+        day.save()?;
+        let [kit, two, from, to] = [
+            "ReplicatedStorage/Kit",
+            "ReplicatedStorage/Two",
+            "ServerStorage/Box",
+            "ServerStorage/Far",
+        ]
+        .map(|place| day.root.join("src").join(place));
+        fs::create_dir_all(kit.join("Box"))?;
+        fs::copy(from.join("Code.luau"), kit.join("Box/Code.luau"))?;
+        day.run("ps")?;
+        fs::create_dir_all(&to)?;
+        fs::rename(from.join("Code.luau"), to.join("Code.luau"))?;
+        fs::copy(to.join("Code.luau"), kit.with_file_name("Code.luau"))?;
+        fs::rename(&kit, &two)?;
+        day.reopen()?;
+        day.run(command)?;
+        assert!(two.join("Box/Code.luau").is_file(), "{command}");
+        assert!(to.join("Code.luau").is_file(), "{command}");
+        assert_eq!(
+            day.names_of_node(&"code".into()),
+            "ServerStorage/Far/Code",
+            "{command}"
+        );
+        let [files, studio] = day.stand()?;
+        assert_eq!(files, studio, "{command}");
+    }
+    Ok(())
+}
+
 /// Git brought the store back that a script had left, and its file went.
 #[test]
 fn a_script_that_two_stores_have_goes_from_both_with_its_file() -> Result<()> {
@@ -8516,13 +8564,14 @@ fn a_script_put_under_what_the_other_side_removed_goes_back_where_it_was() -> Re
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 59] = [
+    const FAILED: [u64; 60] = [
         1930000392, 7400065, 1680000131, 1670000006, 1650000302, 95, 154, 186, 247, 318, 524, 587,
         894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292, 6000119, 6000228, 6000538,
         6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270, 1001000539, 1002000305,
         1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364, 6000443, 6000589, 7200486,
         7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485, 1006014513, 1203000072,
         8310189, 8310333, 8310887, 8311958, 7310117, 7600209, 8311217, 8313425, 1540000549,
+        1800110002,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 4], log).map_err(|error| told(&error))
@@ -8569,11 +8618,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 25] = [
+    const FAILED: [u64; 26] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056, 1800090007,
+        1560000671, 1550001706, 1800070056, 1800090007, 1800130321,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -8583,12 +8632,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 34] = [
+    const FAILED: [u64; 35] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201,
+        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201, 1800130016,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

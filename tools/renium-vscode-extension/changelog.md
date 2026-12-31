@@ -78,6 +78,7 @@
 - **Two references to an instance the files removed, decided differently:** when one decision kept its reference, which brings the instance back, `rbx ps` and `rbx lon` still emptied the other. It keeps its target too now.
 - **Reference to something Studio renamed while its `instances` file was missing:** `rbx pl -s` of its service now gives the reference in another service the new path. It kept the old one, which led to the wrong instance when Studio had put another one there.
 - **Reference to a script that moved to a service whose `instances` file is missing:** after Studio opened an older save without the script, `rbx pl` no longer leaves the reference without its target. The next `rbx pl` took Studio's old one over it.
+- **Copied script in a folder renamed on disk, then an older save:** when the script it was copied from had moved too and Studio opened a save from before the copy, the next `rbx ps` or `rbx lon` could take the copy's file for the other script's and delete it. Each keeps its own file now.
 
 ## 0.8.1 - 2026-12-31
 
