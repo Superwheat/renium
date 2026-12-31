@@ -5771,6 +5771,49 @@ fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() ->
     Ok(())
 }
 
+/// The files moved the script that holds the reference to another service.
+#[test]
+fn a_moved_script_refers_to_its_target_by_the_name_a_pull_takes() -> Result<()> {
+    for (counter, knows, again) in [
+        (1, true, false),
+        (1, true, true),
+        (3, true, false),
+        (3, true, true),
+        (1, false, false),
+        (1, false, true),
+    ] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("part", "Part", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("link", "Link", "ObjectValue", "tool"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        (day.studio.borrow_mut().nodes.get_mut("link").unwrap()).value = Some("part".into());
+        day.run("lon")?;
+        let [from, to] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join("src").join(service).join("Tool"));
+        fs::create_dir_all(to.parent().unwrap())?;
+        fs::rename(from, to)?;
+        if again {
+            day.run("pl")?;
+        }
+        (day.studio.borrow_mut().nodes.get_mut("part").unwrap()).name = "Two".into();
+        day.counter = counter;
+        match knows {
+            true => drop(day.run_next("pl")?),
+            false => drop(day.run("pl")?),
+        }
+        let path = path_of_reference(&day, "Link")?;
+        assert_eq!(
+            path,
+            ["ReplicatedStorage", "Two"],
+            "{counter}, {knows}, {again}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn what_a_pull_keeps_refers_to_its_target_by_the_new_name() -> Result<()> {
     for away in [false, true] {
@@ -8198,12 +8241,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 30] = [
+    const FAILED: [u64; 31] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096,
+        8900000914, 1800050096, 1800030355,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
