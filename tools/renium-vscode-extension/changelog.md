@@ -127,6 +127,7 @@ The two biggest additions are parallel project copies for agents sharing a game 
 
 **References**
 
+- **Push of single files that rebuilds an instance:** when `rbx ps FILE`, or the push after Studio opens an older save, rebuilds a union with another shape or an instance with another class, references to it from other services now lead to the new one instead of nowhere.
 - **Script holding a target moved to where Studio copied it:** Studio references no longer clear.
 - **Script moved across services with a copy in its old place, then older save:** a Studio reference added after `rbx pl` points to the moved script, not the copy.
 - **Git brings back a store with old target paths (or drops a store while a target was renamed):** `rbx lon` and `rbx pl` update the references to the target's new path instead of keeping old ones or emptying them after reopen.

@@ -4962,8 +4962,74 @@ fn a_script_back_at_its_first_place_takes_no_value_from_the_one_left_in_studio()
 }
 
 #[test]
+fn a_push_of_one_file_that_makes_something_anew_leaves_the_others_alone() -> Result<()> {
+    for (class, other) in ["UnionOperation", "Model"]
+        .into_iter()
+        .flat_map(|class| ["as it was", "edited", "gone"].map(|other| (class, other)))
+    {
+        let what = format!("{class}, the other store {other}");
+        let fixture = day_fixture()?;
+        let nodes = [
+            ("box", "Box", "Folder", "root"),
+            ("lens", "Lens", "UnionOperation", "box"),
+            ("bend", "Bend", "StringValue", "lens"),
+            ("far", "Far", "ObjectValue", "root2"),
+            ("price", "Price", "StringValue", "root2"),
+            ("tool", "Tool", "ModuleScript", "root2"),
+        ];
+        let mut day = day_of(&fixture, &nodes)?;
+        for (id, value) in [("lens", "flat"), ("far", "lens"), ("price", "1")] {
+            let mut studio = day.studio.borrow_mut();
+            studio.nodes.get_mut(id).unwrap().value = Some(value.into());
+        }
+        day.run("pl")?;
+        let stores = ["ReplicatedStorage", "ServerStorage"];
+        let [store, beside] = stores.map(|service| day.root.join(&day.scopes[service][0]));
+        let mut held = SettingsBytecode::read_file(&store)?;
+        let lens = held.instances.iter_mut().find(|row| row.name == "Lens");
+        let lens = lens.unwrap();
+        lens.class_name = class.into();
+        let (name, shape) = valued("UnionOperation", "bent");
+        lens.properties.remove(name);
+        if class == "UnionOperation" {
+            lens.properties.insert(name.into(), shape);
+        }
+        fs::write(&store, encode_settings_bytecode(&held)?)?;
+        match other {
+            "edited" => {
+                let mut held = SettingsBytecode::read_file(&beside)?;
+                let price = held.instances.iter_mut().find(|row| row.name == "Price");
+                (price.unwrap().properties).insert("Value".into(), json!("2"));
+                fs::write(&beside, encode_settings_bytecode(&held)?)?;
+            }
+            "gone" => fs::remove_file(&beside)?,
+            _ => {}
+        }
+        let files = fs::read(&beside).ok();
+        let before = day.places_there();
+        day.run("ps instances/ReplicatedStorage.renium")
+            .with_context(|| what.clone())?;
+        assert_eq!(day.places_there(), before, "{what}");
+        assert_eq!(fs::read(&beside).ok(), files, "{what}");
+        let studio = day.studio.borrow().nodes.clone();
+        let named = |name: &str| studio.values().find(|node| node.name == name).unwrap();
+        assert_eq!(named("Lens").class, class, "{what}");
+        assert_eq!(named("Price").value.as_deref(), Some("1"), "{what}");
+        let far = named("Far").value.as_ref().map(|id| day.names_of_node(id));
+        assert_eq!(far.as_deref(), Some("ReplicatedStorage/Box/Lens"), "{what}");
+        assert_eq!(
+            named("Tool").source.as_deref(),
+            Some("return 'tool'\n"),
+            "{what}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn what_stands_in_a_union_stays_when_its_shape_changes() -> Result<()> {
-    let runs = ["ps", "lon"].into_iter().flat_map(|command| {
+    let one_file = "ps instances/ReplicatedStorage.renium";
+    let runs = ["ps", one_file, "lon"].into_iter().flat_map(|command| {
         let own = [false, true].map(move |own| [(command, false, own), (command, true, own)]);
         own.into_iter().flatten()
     });

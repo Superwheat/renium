@@ -136,10 +136,7 @@ fn push_scope<'a>(
             ControlFlow::Continue((all_services, false, true))
         }
         NamedPush::Beside => {
-            if !push_args.only_named {
-                push_args.services = services.to_vec();
-                push_args.only_named = true;
-            }
+            name_only(push_args, services);
             ControlFlow::Continue((all_services, false, true))
         }
         NamedPush::AllThatChanged => {
@@ -152,6 +149,27 @@ fn push_scope<'a>(
             ControlFlow::Continue((all_services, replaces, whole))
         }
     })
+}
+
+/// Has a push that looks at all send what it names of `services` alone.
+fn name_only(push_args: &mut PushEditorChangesArgs, services: &[String]) {
+    if !push_args.only_named {
+        push_args.services = services.to_vec();
+        push_args.only_named = true;
+    }
+}
+
+/// The push makes something anew, and looked at some services alone: what
+/// leads to it can stand in the others.
+#[derive(Debug)]
+pub(super) struct LedToFromElsewhere;
+
+impl std::error::Error for LedToFromElsewhere {}
+
+impl std::fmt::Display for LedToFromElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Other services can refer to what this push makes anew")
+    }
 }
 
 fn named_push(
@@ -2556,14 +2574,24 @@ pub(crate) fn push_project(
         refuse_unmapped(bridge, (root, &state), services)?;
     }
     let unkept = unkept::before_push(context, bridge, (&key, services))?;
-    let pushed = push_compared_project(
-        (context, bridge),
-        services,
-        push_args,
-        guard,
-        (replace, lost, unkept.is_some()),
-        (&mut unheld, &mut learned),
-    );
+    let mut push = |services: &[String], push_args| {
+        push_compared_project(
+            (context, bridge),
+            services,
+            push_args,
+            guard,
+            (replace, lost, unkept.is_some()),
+            (&mut unheld, &mut learned),
+        )
+    };
+    let mut all = push_args.clone();
+    let pushed = match push(services, push_args) {
+        Err(error) if error.is::<LedToFromElsewhere>() => {
+            name_only(&mut all, services);
+            push(&sync_services(), all)
+        }
+        pushed => pushed,
+    };
     let mut summary = pushed?;
     if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
         learned.keep_synced(context, bridge)?;
@@ -2663,6 +2691,11 @@ fn push_compared_project(
         ControlFlow::Break(answer) => return Ok(answer),
         ControlFlow::Continue(scope) => scope,
     };
+    push_args.sees_part = guard.is_none()
+        && services.len() < all_services.len()
+        && !push_args.replace_studio
+        && !push_args.sends_parts_of_stores()
+        && push_args.merged_from.is_none();
     let held = (whole_project_push, sent_again);
     let verified_candidate =
         match reuse_verified_full_push(context, bridge, services, &push_args, held)? {
