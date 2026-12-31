@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ahash::AHashSet;
@@ -143,6 +144,8 @@ pub(crate) struct Listing {
 /// What was read while `ListedOnce` lives.
 #[derive(Default)]
 struct Held {
+    /// The number of the `ListedOnce` it is of.
+    number: u64,
     listings: Vec<Arc<Listing>>,
     /// What `held_once` read, each with what was asked for.
     answers: Vec<Box<dyn Any>>,
@@ -161,11 +164,21 @@ pub(crate) struct ListedOnce {
     of_this_thread: PhantomData<*const ()>,
 }
 
+static BEGUN: AtomicU64 = AtomicU64::new(1);
+
+/// The number of the `ListedOnce` that this thread has.
+pub(crate) fn holding() -> Option<u64> {
+    HELD.with_borrow(|held| held.as_ref().map(|held| held.number))
+}
+
 impl ListedOnce {
     pub(crate) fn begin() -> Self {
         let outermost = HELD.with_borrow_mut(|held| {
             let first = held.is_none();
-            held.get_or_insert_default();
+            held.get_or_insert_with(|| Held {
+                number: BEGUN.fetch_add(1, Ordering::Relaxed),
+                ..Held::default()
+            });
             first
         });
         Self {
@@ -191,7 +204,12 @@ pub(crate) fn stop_holding() {
 
 /// The folders are listed anew from here on: this thread changed files.
 pub(crate) fn list_again() {
-    HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| *held = Held::default()));
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.listings.clear();
+            held.answers.clear();
+        }
+    });
 }
 
 /// What `held_once` gave is read again from here on: this thread wrote files
@@ -353,6 +371,14 @@ impl Listing {
     /// The listing of a folder as it stands now, whatever this thread holds.
     pub(crate) fn anew(folder: &Path) -> Self {
         Self::read(&[folder.to_path_buf()])
+    }
+
+    /// `anew` of several folders, which may be one in another.
+    pub(crate) fn all_anew(folders: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut folders = folders.into_iter().collect::<Vec<_>>();
+        folders.sort_unstable();
+        folders.dedup_by(|folder, above| folder.starts_with(above));
+        Self::read(&folders)
     }
 
     /// What stands in `folder` itself.

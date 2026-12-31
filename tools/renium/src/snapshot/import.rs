@@ -49,6 +49,7 @@ use crate::snapshot::export::{
 use crate::snapshot::types::{ExportedSnapshotParts, ServiceState, SnapshotInstance};
 use crate::studio::bridge::{BridgeServer, ChunkFetchMetrics, SourceBatchMap};
 use crate::system::LockRecover;
+use crate::system::contents::read_own;
 use crate::system::files::{
     OnDrop, path_key, sanitize_name, service_settings_path, write_bytes_if_changed_in_existing_dir,
 };
@@ -1922,7 +1923,7 @@ fn try_streamed_alignment(
 
 fn read_stored_settings_file(service: &str, settings_path: &Path) -> Result<Option<StoredFile>> {
     let _reading = profile::span(&format!("{service}: read stored file"));
-    let bytes = match fs::read(settings_path) {
+    let bytes = match read_own(settings_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -2461,7 +2462,7 @@ fn pull_aligns_whole_documents() -> bool {
 /// state the decoder refuses still takes this way, and every pull of a debug
 /// build is checked against it.
 fn pull_from_bytes(state: &ServiceState, settings_path: &Path) -> Result<Option<Vec<u8>>> {
-    Ok(match fs::read(settings_path) {
+    Ok(match read_own(settings_path) {
         Ok(reference) => {
             let observed = encode_service_settings_binary_over(state, Some(&reference))?;
             match align_pulled_settings_bytes_to_reference(&reference, &observed)

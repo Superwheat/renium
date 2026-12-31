@@ -122,7 +122,9 @@ fn distance(row: &Sibling, file: &Standing, beside_folder: bool) -> Option<(u8, 
         (Form::Folder, false) if row.holds_scripts => Some((0, false)),
         (Form::Folder, false) if row.has_children => Some((1, false)),
         (Form::Folder, false) => Some((5, false)),
-        (Form::Folder, true) if row.holds_scripts => Some((4, true)),
+        (Form::Folder, true) if row.has_children => {
+            Some((if row.holds_scripts { 4 } else { 9 }, true))
+        }
         _ => None,
     }
 }
@@ -139,7 +141,7 @@ pub(crate) fn pair(rows: &[Sibling], files: &[Standing], takes_on: bool) -> Vec<
     for (at, row) in rows.iter().enumerate() {
         for (file_at, file) in files.iter().enumerate() {
             if let Some((far, is_new)) = distance(row, file, beside_folder)
-                && (takes_on || !is_new && !(is_wanted && far == 5 && row.is_script()))
+                && (takes_on || !(is_new || is_wanted && far == 5 && row.is_script()))
             {
                 pairs.push((far, at, file_at));
             }

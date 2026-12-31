@@ -8777,6 +8777,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	-- A failed rollback is tried once more when the next request needs Studio.
 	-- What it still cannot restore is kept for recovery, and the request goes on.
 	local function settleTransactions()
+		for transactionId, session in pairs(editorTransactions) do
+			-- Its Renium is gone from this Studio, so nothing else ends it.
+			local program = if session.leaseId == nil then session.program else nil
+			if program ~= nil and not ctx.programConnected(program) then
+				expireSession(editorTransactions, transactionId, session)
+			end
+		end
 		for _, session in pairs(editorTransactions) do
 			retireInvalidatedTransaction(session)
 		end
@@ -8853,6 +8860,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			ownershipGeneration = ctx.captureSessionOwnership(),
 			pluginSessionId = ctx.runtimeId,
 			leaseId = currentRequestLeaseId(),
+			program = params.program,
 			state = "open",
 			serviceNames = serviceNames,
 			changedSourceKeys = changedSourceKeys,

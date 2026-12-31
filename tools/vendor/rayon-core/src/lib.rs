@@ -1,6 +1,8 @@
 //! rayon-core, but for work that comes from a thread outside of every pool:
 //! the pool that `choose_pools` gives for that thread does it, where the
-//! original has one global pool for all of them.
+//! original has one global pool for all of them. A thread that works `alone`
+//! does it itself.
+use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 pub use real::*;
@@ -12,6 +14,46 @@ static CHOOSE: OnceLock<fn() -> Chosen> = OnceLock::new();
 
 pub fn choose_pools(choose: fn() -> Chosen) {
     let _ = CHOOSE.set(choose);
+}
+
+thread_local! {
+    static ALONE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Has this thread do all of `work` itself, for work so small that to wake
+/// another thread and wait for it would take longer.
+pub fn alone<R>(work: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            ALONE.set(self.0);
+        }
+    }
+    let _before = Before(ALONE.replace(true));
+    work()
+}
+
+pub fn current_num_threads() -> usize {
+    match ALONE.get() {
+        true => 1,
+        false => real::current_num_threads(),
+    }
+}
+
+/// Whether a piece of work went to another thread.
+pub struct FnContext {
+    migrated: bool,
+}
+
+impl FnContext {
+    pub fn migrated(&self) -> bool {
+        self.migrated
+    }
+
+    fn of(context: &real::FnContext) -> Self {
+        let migrated = context.migrated();
+        Self { migrated }
+    }
 }
 
 fn chosen() -> Option<Chosen> {
@@ -33,6 +75,9 @@ where
     RA: Send,
     RB: Send,
 {
+    if ALONE.get() {
+        return (oper_a(), oper_b());
+    }
     in_chosen(|| real::join(oper_a, oper_b))
 }
 
@@ -43,6 +88,12 @@ where
     RA: Send,
     RB: Send,
 {
+    if ALONE.get() {
+        let here = || FnContext { migrated: false };
+        return (oper_a(here()), oper_b(here()));
+    }
+    let oper_a = |context: real::FnContext| oper_a(FnContext::of(&context));
+    let oper_b = |context: real::FnContext| oper_b(FnContext::of(&context));
     in_chosen(|| real::join_context(oper_a, oper_b))
 }
 

@@ -354,7 +354,7 @@ impl EditorDocumentIndex {
         (service, src_root): (&str, &Path),
         adopted: &HashSet<String>,
     ) -> Vec<PathBuf> {
-        if spec.apart.is_none() {
+        if spec.apart.is_none() || adopted.is_empty() {
             return Vec::new();
         }
         let Some(row) = self.source_target(document, spec) else {

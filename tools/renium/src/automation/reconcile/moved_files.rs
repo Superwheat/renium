@@ -278,6 +278,8 @@ struct Stores<'a> {
     away: HashSet<String>,
     links: Option<LinkEnforcement>,
     read: HashMap<String, Store>,
+    /// What the last batch wrote, for the next to read it.
+    written: HashMap<PathBuf, Vec<u8>>,
     last: HashMap<String, Store>,
     followed: &'a mut Vec<Followed>,
     /// The places of the script files, and of those whose instance stood there
@@ -659,6 +661,7 @@ fn follow_as_found(
         away,
         links,
         read: HashMap::new(),
+        written: HashMap::new(),
         last: HashMap::new(),
         followed,
         files: HashSet::new(),
@@ -762,12 +765,9 @@ pub(crate) fn with_moved(
         .filter(|path| {
             script_place(root, path).is_some_and(|place| {
                 let left = left.contains(&place_key(&place));
-                if path.exists() {
-                    // Windows and the Mac find a file by its old spelling too.
-                    left && !now.contains(&case_folded_path_key(path))
-                } else {
-                    left || chosen.has(&place)
-                }
+                // Windows and the Mac find a file by its old spelling too.
+                (left || chosen.has(&place))
+                    && (!path.exists() || left && !now.contains(&case_folded_path_key(path)))
             })
         })
         .flat_map(|path| {
@@ -1538,10 +1538,10 @@ impl Stores<'_> {
     fn store(&mut self, service: &str) -> Result<&mut Store> {
         if !self.read.contains_key(service) {
             let file = self.folders.store(service);
-            let held = if file.is_file() {
-                SettingsBytecode::read_held_rows_file(&file)?
-            } else {
-                HeldRows::default()
+            let held = match self.written.remove(&file) {
+                _ if !file.is_file() => HeldRows::default(),
+                Some(bytes) => SettingsBytecode::held_rows(&bytes)?,
+                None => SettingsBytecode::read_held_rows_file(&file)?,
             };
             let store = Store::new(held, &self.folders.named[service]);
             self.read.insert(service.to_string(), store);
@@ -2501,6 +2501,7 @@ impl Stores<'_> {
         let mapped = MappedStores::default();
         let files = ScriptFiles::Moved(&self.on_disk, standing);
         let done = apply_store_batch(ops, &resolve, files, &mapped, false, true)?;
+        self.written = done.stores.into_iter().collect();
         // Where the disk takes no notice of upper and lower case, a file that
         // only that differs in is written to where it stands.
         let spelled = |file: &Path| path_key(file).to_lowercase();

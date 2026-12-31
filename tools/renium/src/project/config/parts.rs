@@ -21,6 +21,7 @@ use super::{
     try_load_project,
 };
 use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
+use crate::system::listing::is_private;
 
 const GIVEN: [&str; 5] = ["$attributes", "$className", "$id", "$properties", "$tags"];
 
@@ -391,7 +392,9 @@ pub(crate) fn write_project_parts<'a>(
         let text = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
         let written = text_with_parts(&path, &text, parts, false)?;
-        if written != text {
+        if written != text && is_private(root) {
+            fs::write(&path, written)?;
+        } else if written != text {
             atomic_write_file(&path, written.as_bytes())?;
         }
     }

@@ -244,6 +244,7 @@ pub(crate) fn release_when_idle() {
 fn drop_payload_caches() -> (usize, usize) {
     let payload_bytes = crate::snapshot::export::drop_bridge_text_payload_cache()
         + crate::studio::native::editor::drop_native_payload_cache();
+    crate::snapshot::export::rest_sent_stages();
     (
         payload_bytes,
         crate::project::config::drop_projection_cache(),

@@ -31,6 +31,7 @@ use crate::settings::bytecode::{
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
+use crate::system::contents::read_own;
 use crate::system::files::{
     atomic_write_file, discard_directory, path_extension_is, read_file_if_present,
     service_settings_path, sha256_hex, unique_child_stem,
@@ -1145,43 +1146,72 @@ pub(crate) struct ProjectedStore {
     pub(crate) document: SettingsBytecode,
 }
 
-/// The stores behind the composed services a push changed: those whose part
-/// of the service `changed`, and in the services pushed also those that lack
-/// instances the staging made, such as the ones of new script files.
+/// The composed services a push changed, each with its store as it was staged
+/// and as the push leaves it where that is another.
+pub(crate) struct PushedServices {
+    loaded: LoadedProject,
+    services: Vec<(String, Vec<u8>, Option<Arc<SettingsBytecode>>)>,
+}
+
+impl PushedServices {
+    /// Those `changed`, and of those `pushed` the ones with instances that
+    /// the staging made, such as the ones of new script files.
+    pub(crate) fn of(
+        loaded: &LoadedProject,
+        stage: &ProjectionStage,
+        mut changed: HashMap<String, Arc<SettingsBytecode>>,
+        pushed: &BTreeSet<String>,
+    ) -> Result<Option<Self>> {
+        let mut services = Vec::new();
+        for (service, record) in &stage.services {
+            let document = changed.remove(service);
+            if document.is_none() && (record.adopted.is_empty() || !pushed.contains(service)) {
+                continue;
+            }
+            let settings = service_settings_path(&stage.root().join(service));
+            services.push((service.clone(), read_own(&settings)?, document));
+        }
+        Ok((!services.is_empty()).then(|| Self {
+            loaded: loaded.clone(),
+            services,
+        }))
+    }
+}
+
+/// The stores behind the services a push changed: those whose part of the
+/// service it changed, and those that lack instances the staging made.
 pub(crate) fn projected_settings_writes(
-    loaded: &LoadedProject,
+    pushed: PushedServices,
     stage: &ProjectionStage,
-    mut changed: HashMap<String, Arc<SettingsBytecode>>,
-    pushed: &BTreeSet<String>,
 ) -> Result<Vec<ProjectedStore>> {
+    let PushedServices { loaded, services } = pushed;
+    let loaded = &loaded;
     let mut documents = HashMap::new();
     let mut staged = HashMap::new();
-    for (service, record) in &stage.services {
-        let document = changed.remove(service);
-        if document.is_none() && (record.adopted.is_empty() || !pushed.contains(service)) {
-            continue;
-        }
-        let settings = service_settings_path(&stage.root().join(service));
-        let held = SettingsBytecode::read_file(&settings)?;
-        documents.insert(
-            service.clone(),
-            document.map_or_else(|| held.clone(), Arc::unwrap_or_clone),
-        );
-        staged.insert(service.clone(), held);
-    }
-    if documents.is_empty() {
-        return Ok(Vec::new());
+    for (service, held, document) in services {
+        let held = decode_settings_bytecode(&held)?;
+        let document = document.map_or_else(|| held.clone(), Arc::unwrap_or_clone);
+        documents.insert(service.clone(), document);
+        staged.insert(service, held);
     }
     for document in documents.values_mut() {
         canonicalize_projection_references(document)?;
     }
+    let naming = crate::app::profile::span("sources of the project named");
     let owners = reverse_owners(loaded)?;
-    let fields = projection_field_owners(loaded, stage)?;
+    let fields = projection_field_owners(loaded, stage, &owners)?;
+    drop(naming);
+    let taking = crate::app::profile::span("services taken apart");
     let apart = made_outside_stores(loaded, stage, &staged)?;
     let before = reverse_parts(loaded, (&owners, &fields, apart.clone()), &staged, &staged)?;
     let after = reverse_parts(loaded, (&owners, &fields, apart), &documents, &staged)?;
+    drop(taking);
     // Each reads every script of its service, which many libraries can be in.
     let mut sources = HashMap::new();
+    let own = (after.iter())
+        .filter(|part| !is_nested_project_path(&part.place.folder))
+        .flat_map(|part| [part.place.store.clone(), part.place.folder.clone()])
+        .collect::<HashSet<_>>();
     let mut stores = Vec::new();
     for after in after {
         let record = &stage.services[&after.service];
@@ -1190,7 +1220,12 @@ pub(crate) fn projected_settings_writes(
         });
         let lacks_adopted = (after.document.instances.iter())
             .any(|instance| record.adopted.contains(&instance.settings_id));
-        if before.is_some_and(|before| before.document == after.document) && !lacks_adopted {
+        // A library without a store gets none for what its files make.
+        let has_none = is_nested_project_path(&after.place.folder)
+            && record.stores.keys().all(|store| own.contains(store));
+        if before.is_some_and(|before| before.document == after.document)
+            && (!lacks_adopted || has_none)
+        {
             continue;
         }
         let mut write = |path: PathBuf, document| {
@@ -1881,15 +1916,21 @@ pub(super) fn reverse_owners(loaded: &LoadedProject) -> Result<Vec<ReverseOwner>
             optional: mount.optional,
         });
     }
-    let source_root = loaded.root.join(&loaded.project.source_root);
-    let mut folder_projects = folder_projects_below(loaded, &source_root, false)?;
-    for owner in &mut owners {
-        if let Some(nested) = folder_project(loaded, &owner.source)? {
-            owner.source = nested.path;
-            continue;
-        }
-        for (below, nested) in folder_projects_below(loaded, &owner.source, true)? {
-            folder_projects.push(([&owner.target[..], &below].concat(), nested));
+    let mut folder_projects = Vec::new();
+    if maps_folder_projects(loaded)? {
+        let source_root = loaded.root.join(&loaded.project.source_root);
+        let folders = owners.iter().map(|owner| &owner.source);
+        let folders = folders.chain([&source_root]).filter(|it| it.is_dir());
+        let listing = Listing::all_anew(folders.map(|it| absolute_path(it)));
+        folder_projects = folder_projects_below(loaded, &listing, &source_root, false)?;
+        for owner in &mut owners {
+            if let Some(nested) = folder_project(loaded, &owner.source)? {
+                owner.source = nested.path;
+                continue;
+            }
+            for (below, nested) in folder_projects_below(loaded, &listing, &owner.source, true)? {
+                folder_projects.push(([&owner.target[..], &below].concat(), nested));
+            }
         }
     }
     owners.extend(

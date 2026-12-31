@@ -23,6 +23,26 @@ local function publicationAfterRevocation(mutate)
 end
 publicationAfterRevocation()
 
+-- A push that was open when its Renium was killed ends as the next one begins.
+-- One whose Renium is still connected stays, whoever begins another.
+do
+	local h=harness()
+	local function begin(id, program)
+		local params = { transactionId=id, program=program, services={"Workspace"}, nativeHistorySuppress=true }
+		return pcall(h.gate.call, function() return h.api.beginTransaction(params) end)
+	end
+	h.connected = { one = true, two = true }
+	assert(begin("killed", "one"))
+	for _, program in { "one", "two" } do
+		local again, why = begin("second", program)
+		assert(not again and why:find("already active", 1, true) and h.r.sessions.killed)
+	end
+	h.connected.one = nil
+	assert(begin("next", "two"))
+	assert(not h.r.sessions.killed and h.r.sessions.next)
+	assert(h.api.getTransactionState({transactionId="killed"}).state=="rolledBack")
+end
+
 -- Error rendering is fallible too; it cannot retain the operation fence.
 do
 	local h=harness(); local s=h.begin("cancellation-diagnostic")

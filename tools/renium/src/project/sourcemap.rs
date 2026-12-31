@@ -958,7 +958,11 @@ fn rewrite_projected_sourcemap_paths(
     } else {
         let mut files = Vec::with_capacity(node.file_paths.len());
         for file_path in &node.file_paths {
-            let source = sources.source_of(Path::new(file_path))?;
+            let staged = Path::new(file_path);
+            let source = match projection.file_that_gave(staged) {
+                Some(file) => file.to_path_buf(),
+                None => sources.source_of(staged)?,
+            };
             // A script inside a model file has no file of its own.
             if !in_a_file || source.is_file() {
                 files.push(path_to_sourcemap_relative(&loaded.root, &source));

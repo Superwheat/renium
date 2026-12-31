@@ -251,7 +251,7 @@ fn main() -> ExitCode {
     let started = Instant::now();
     let code = main_result();
     let discarding = app::profile::span("free discarded data");
-    project::config::drop_projection_cache();
+    project::config::leave_staged_copies();
     system::files::wait_for_discards();
     drop(discarding);
     report_profile(started);

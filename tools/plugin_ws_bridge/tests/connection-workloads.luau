@@ -153,7 +153,8 @@ assert(pluginSettings.testpanelState == nil, "connecting clears the record of th
 sockets[1].Opened:Fire()
 assert(config.hasOpenChannel())
 assert(not config.bridgeChannels[1].ready, "an open socket is not a registered runtime")
-sockets[1].MessageReceived:Fire('{"id":1,"session_id":"new","method":"getBridgeInfo","params":{"registrationAck":true}}')
+sockets[1].MessageReceived:Fire('{"id":1,"session_id":"new","method":"getBridgeInfo","params":{"registrationAck":true,"program":"one"}}')
+assert(config.programConnected("one") and not config.programConnected("two"))
 assert(lastResponse.method == "getBridgeInfo" and lastResponse.result.registrationAck == true,
 	"the real handshake response must advertise the acknowledgement it waits for")
 assert(not config.bridgeChannels[1].ready, "new daemon registration needs its acknowledgement")
@@ -183,6 +184,7 @@ for _, failure in { "success-send", "error-send", "error-event", "closed-event" 
 		socket.MessageReceived:Fire('{"id":1,"method":"test","params":{}}')
 	end
 	assert(not config.hasOpenChannel(), `{failure} must clear the dead channel`)
+	assert(not config.programConnected("one"), "a Renium without a connection is gone")
 	assert(not config.bridgeChannels[1].ready, "reconnect must not retain the previous registration")
 	local reconnect = assert(reconnectTimer(), `{failure} must schedule one reconnect`)
 	failSend = false

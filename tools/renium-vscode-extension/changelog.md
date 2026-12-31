@@ -11,6 +11,9 @@
 
 ### Improvements
 
+- **Files that share a name work in a Rojo project.** `Shop.luau` beside the folder `Shop`, beside `Shop.client.luau` or beside `Shop.json` is an instance of its own, as Rojo builds it, with Live Sync, `rbx ps`, `rbx pl` and in the sourcemap. Before, such files stopped the push or one took the place of the other.
+- **Live Sync brings an edit to Studio in up to half the time.** On Windows in a small Rojo project a new script is there after 75 ms (was 130), a renamed one after 110 (was 210), a deleted one after 90 (was 145), a changed value in a `.meta.json` file after 80 (was 210), and 60 scripts at once after 340 (was 500). An edited script takes about 55 ms, as before.
+- **In a Rojo project with many scripts it is up to 20 times as fast.** With 900 of them a new, renamed or deleted script took Live Sync 1 to 4 seconds and takes 0.1 to 0.25 now. The first edit after Live Sync starts no longer waits for a copy of the service: Live Sync makes that while nothing else is to do.
 - **Studio on a Mac takes up to 1 GB less memory.** With a large game it held 2.5 GB instead of 3.2 just after it opened, and 3.2 instead of 4.3 after 16 tests in a row. Tests start as fast and run as smoothly as before. It holds for each Studio that starts after the update.
 - **The last line of `rbx l` and `rbx lc` is the result.** `note:` and `hint:` lines now come before it on stderr, so `| tail -1` and scripts get the value. An error with a stack trace repeats its message as the last line for scripts.
 - **`rbx l -o FILE` always writes one form.** A returned string goes into the file as it is, anything else as one line of JSON, and `--output-mode json` now works with it for exact numbers. Lines the code printed stay out of the file.
@@ -26,6 +29,9 @@
 
 ### Fixes
 
+- **Folder of a module deleted from the files:** `rbx ps` takes it out of Studio as a whole. It left an empty Folder there.
+- **File saved together with a new folder beside it:** Live Sync sends it too. It could miss a `.txt`, `.csv` or other data file of the same moment until the next edit.
+- When Renium was killed in the middle of a push, `rbx lon` and each push failed for two minutes with "Another editor transaction is already active". The next command now takes that push back at once.
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
 - A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
