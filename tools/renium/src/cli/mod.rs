@@ -45,8 +45,7 @@ fn players_argument(value: &str) -> Result<u32, String> {
     crate::studio::bridge::BridgeServer::client_number(value)
         .and_then(|number| u32::try_from(number).ok())
         .ok_or_else(|| {
-            "give a number of players from 1 to 8, or with --leave the player: 2 or Player2"
-                .to_string()
+            "give a number of players, or with --leave the player: 2 or Player2".to_string()
         })
 }
 
@@ -2728,7 +2727,7 @@ pub(super) struct StartStopPlayArgs {
         help = "Add N clients to the running multi-client test",
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(u32).range(1..=8),
+        value_parser = clap::value_parser!(u32).range(1..),
         conflicts_with_all = ["start", "stop", "restart", "players", "mode", "until", "leave"]
     )]
     pub(super) add_players: Option<u32>,
