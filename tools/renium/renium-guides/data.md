@@ -183,7 +183,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 
 - With `--where is:Model -p PrimaryPart=Body` each Model gets its own Body. A reference follows its instance through renames and moves.
 - `Position`, `Orientation` or `CFrame` of a Model or Folder moves all its parts together. An Attachment also takes `WorldPosition` and `WorldAxis`. A Model's `Scale` needs `ScaleTo` in Studio.
-- A new attribute takes its type from the text: `@At=1,2,3` Vector3, `@Tint=#ff8800` Color3, `@Code=007` string. JSON quotes keep a text (`@Code="#ff8800"`), a constructor states the type (`@Range=NumberRange.new(1,2)`), and `attributeTypes` in the answer tells what it became.
+- A new attribute takes its type from the text: `@At=1,2,3` Vector3, `@Tint=#ff8800` Color3, `@Code=007` string. JSON quotes keep a text (`@Code="#ff8800"`), a constructor states the type (`@Range=NumberRange.new(1,2)`), and `attributeTypes` in the answer tells what it became. `@Plain=nil` takes an attribute away, in `bs -p` and `ba` alike.
 - A stored attribute keeps its type; `@At={"String":"near"}` changes it.
 - Old names set what replaced them, such as `Font`, `TextColor`, `BrickColor` or a Sound's `Pitch`.
 - Terrain voxels come from `rbx terrain`, collision data only from Studio.

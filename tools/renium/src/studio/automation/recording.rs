@@ -1863,6 +1863,7 @@ pub(crate) fn start(
     let watched = |size| {
         Some(Watched {
             seconds: waits + max_seconds + 5.,
+            motion: true,
             sounds: view_target == BridgeTarget::Client,
             size,
         })

@@ -180,7 +180,7 @@ Most game code is tried this way in a second, also while Studio is busy: `return
 - `fake(instance, { Member = value })` stands in for what only a running game or Roblox has: `fake(MarketplaceService, { UserOwnsGamePassAsync = function() return true end })`. Without it such a member fails and says so. Physics, pathfinding, animations and the layout of UI are tested in Play.
 - `model("map.rbxm")` gives the instances of a model file, to put into `workspace`. `rbx mep Workspace.Map -o map.rbxm --server` writes one out of the test that runs, with what scripts built there.
 - Scripts of the game do not run by themselves: require the module you test.
-- Waits take no time, and the clock moves only with them, `os.clock` too. How long code takes is measured in Play ([live Luau](runtime.md)).
+- Waits take no time, and the clock moves only with them, `os.clock` too. `took(function() Path.find(a, b) end)` measures code by the real one: it runs it often enough, prints the milliseconds with their noise and returns them. `took({ old = function() ... end, new = function() ... end })` lets several take turns for a second and says how many times as long the slower ones take. That decides between two ways to write something; what it takes of a frame is measured in Play ([live Luau](runtime.md)), where `--!native` runs faster than here.
 - A long answer is cut in the middle and names the file that has all of it.
 
 ## What a joining player waits for

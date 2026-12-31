@@ -15,6 +15,14 @@
 ### Fixes
 
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
+- **Find what makes lamps draw their shadows again during an event.** `rbx perf changing -p 1 --since LUAU` follows a moment of the running game. For each half second it tells how many sides of lamps are drawn again and which things cause it, and it lists what to stop in which order, also where several things reach the same lamps.
+- **Measure at the size of a player's screen.** `rbx perf -p 1 --seconds 5 --size 1440p` has the view drawn at that size while it is measured, and `rbx dev set` and `play --device` take `1440p`, `4k` and `1920x1200` as well.
+- **Time code without Studio.** `took(f)` and `took({ old = f, new = g })` in `rbx test --offline` measure by the real clock, let the versions take turns, and print the milliseconds with their noise.
+- `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.
+- `rbx perf analyze --scope` also finds the functions of scripts, and leaves out what Renium itself runs in a test.
+- While a Studio is measured, type checks, offline tests, `rbx cmp`, `rbx rf` and `rbx perf analyze` keep to an eighth of the processors, so agents that share a computer no longer spoil each other's numbers. With 16 such tests beside it, a frame that takes the CPU 6.5 ms alone was measured as 7.8 ms before, and as 6.6 ms now.
+- When this computer cannot reach Roblox during a test, the next answer says how many meshes, pictures and sounds are missing. Before, only warnings in the console told it.
+- A test window no longer loads Studio's own panels when the mouse only moves over it or it comes to the front, which could make the game stand still for half a second in the middle of a measurement.
 
 ## 0.8.1 - 2026-12-31
 

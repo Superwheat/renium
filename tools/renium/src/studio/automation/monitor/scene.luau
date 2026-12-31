@@ -467,10 +467,16 @@ local DERIVED = { Position = true, Orientation = true, Rotation = true, BrickCol
 	AssemblyCenterOfMass = true, CenterOfMass = true, AssemblyMass = true, Mass = true, ExtentsCFrame = true, ExtentsSize = true, ContentText = true,
 	TextBounds = true, TextFits = true, AbsolutePosition = true, AbsoluteSize = true, AbsoluteRotation = true, AbsoluteContentSize = true,
 	AbsoluteCanvasSize = true, AbsoluteWindowSize = true }
--- A part that changes makes all lamps so near draw all their shadows anew, also
--- one that nobody sees. Only parts of a Model with a Humanoid do not: the engine
--- draws those by themselves.
-local REACHES = 130
+-- What of a part, or of what gives it its look, is drawn anew when it changes.
+local REDRAWS = {}
+for name in string.gmatch("new gone animation CFrame Size Color Color3 Transparency LocalTransparencyModifier Material MaterialVariant Reflectance CastShadow Shape MeshId MeshContent TextureID TextureContent Texture ColorMapContent MeshType Offset Scale VertexColor Face OffsetStudsU OffsetStudsV StudsPerTileU StudsPerTileV Transform", "%S+") do
+	REDRAWS[name] = true
+end
+-- The engine draws the parts whose middles are in one such block together. When
+-- one of them changes, also one that nobody sees, each side of a lamp whose range
+-- reaches the box around all of them draws its shadows anew. A larger part, a mesh
+-- with bones and a Model with a Humanoid are each drawn by themselves.
+local BLOCK, LARGE = Vector3.new(128, 64, 128), Vector3.new(192, 96, 192)
 -- Lamps draw their shadows anew for some more frames after a change, and those of
 -- figures in every frame.
 local RESTS_AT_MOST = 400
@@ -489,28 +495,95 @@ local function letGo(model)
 		stills[model] = nil
 	end
 end
--- Whether the lamps draw a part by itself.
-local function isFigure(instance)
+-- The Model with a Humanoid that an instance is in.
+local function figureOf(instance)
 	while instance and instance ~= workspace do
 		if instance:IsA("Model") and instance:FindFirstChildOfClass("Humanoid") then
-			return true
+			return instance
 		end
 		instance = instance.Parent
 	end
-	return false
+	return nil
+end
+local boxes = {}
+local function boxOf(part)
+	local at, half = part.CFrame, part.Size / 2
+	local reach = at.XVector:Abs() * half.X + at.YVector:Abs() * half.Y + at.ZVector:Abs() * half.Z
+	return { at.Position - reach, at.Position + reach }
+end
+-- What the engine draws a part with: a block by its name, or an instance.
+local function groupOf(part)
+	local figure, size = figureOf(part), part.Size
+	if figure or size.X > LARGE.X or size.Y > LARGE.Y or size.Z > LARGE.Z or part:FindFirstChildWhichIsA("Bone", true) then
+		return figure or part
+	end
+	local at = part.Position
+	local group = `{at.X // BLOCK.X} {at.Y // BLOCK.Y} {at.Z // BLOCK.Z}`
+	local box, all = boxOf(part), boxes[group]
+	boxes[group] = if all then { all[1]:Min(box[1]), all[2]:Max(box[2]) } else box
+	return group
+end
+local function boxAround(group)
+	if type(group) == "string" then
+		return boxes[group]
+	elseif group:IsA("Model") then
+		local at, size = group:GetBoundingBox()
+		return boxOf({ CFrame = at, Size = size })
+	end
+	return boxOf(group)
+end
+local function findBlocks()
+	table.clear(boxes)
+	for _, part in workspace:QueryDescendants("BasePart") do
+		if not part:IsA("Terrain") then
+			groupOf(part)
+		end
+	end
+end
+-- Where a lamp that draws shadows is.
+local function placeOf(light)
+	local at = light.Parent
+	return if not light.Enabled or not light.Shadows or light.Brightness <= 0 then nil
+		elseif at:IsA("Attachment") then at.WorldCFrame
+		elseif at:IsA("BasePart") then at.CFrame
+		else nil
+end
+-- The sides of a lamp that a box reaches, by their numbers.
+local AXES = { "X", "Y", "Z" }
+local function sidesTo(light, place, box)
+	local low, high, sides = box[1] - place.Position, box[2] - place.Position, {}
+	if Vector3.zero:Max(low):Min(high).Magnitude > light.Range then
+		return sides
+	elseif not light:IsA("PointLight") then
+		local way = place:VectorToWorldSpace(Vector3.FromNormalId(light.Face))
+		local along = (low * way):Max(high * way)
+		return if along.X + along.Y + along.Z > 0 then { 1 } else sides
+	end
+	for index, axis in AXES do
+		local one, two = AXES[index % 3 + 1], AXES[(index + 1) % 3 + 1]
+		local beside = math.max(low[one], -high[one], low[two], -high[two], 0)
+		if high[axis] > beside then
+			sides[#sides + 1] = index
+		end
+		if -low[axis] > beside then
+			sides[#sides + 1] = index + 3
+		end
+	end
+	return sides
 end
 -- The lamps that these reach, those of one name together, or nil.
 local NAMED = 5
 local function lampsNear(things)
-	local counts, names = {}, {}
-	for _, light in workspace:QueryDescendants("Light") do
-		local at = light.Parent
-		local place = if at:IsA("Attachment") then at.WorldPosition elseif at:IsA("BasePart") then at.Position else nil
-		if not place or not light.Enabled or not light.Shadows then
-			continue
+	local counts, names, groups = {}, {}, {}
+	for _, thing in things do
+		if thing[1]:IsA("BasePart") then
+			groups[groupOf(thing[1])] = true
 		end
-		for _, thing in things do
-			if thing[1]:IsA("BasePart") and (thing[1].Position - place).Magnitude < REACHES then
+	end
+	for _, light in workspace:QueryDescendants("Light") do
+		local place = placeOf(light)
+		for group in if place then groups else {} do
+			if #sidesTo(light, place, boxAround(group)) > 0 then
 				local name = light:GetFullName()
 				if not counts[name] then
 					names[#names + 1] = name
@@ -547,25 +620,10 @@ local function keyOf(thing)
 	return if thing.Parent and thing.Parent ~= game then `{thing.Parent:GetFullName()}.{(string.gsub(thing.Name, "%d+$", ""))}` else thing.Name
 end
 
--- What changes by itself, how often, and what a frame takes with all of it.
-function scene.changes(seconds)
-	local found, keys, wanted = {}, {}, {}
-	local function note(instance, what)
-		local key = keys[instance]
-		if not key then
-			local thing = around(instance)
-			if not thing then
-				return
-			end
-			key = keyOf(thing)
-			keys[instance] = key
-			local entry = found[key] or { things = {}, changes = {} }
-			found[key], entry.things[thing] = entry, true
-		end
-		local entry = found[key]
-		entry.changes[what] = (entry.changes[what] or 0) + 1
-		entry.wakes = entry.wakes or instance:IsA("BasePart") and not isFigure(instance)
-	end
+-- Notes what changes from now on, by what of it, until `stop`. What tells nobody
+-- that it moves is looked at by `poll`, in every frame.
+local function watch(note)
+	local wanted = {}
 	local function matters(instance)
 		local known = wanted[instance.ClassName]
 		if known == nil then
@@ -595,11 +653,13 @@ function scene.changes(seconds)
 				note(instance, "new")
 			end
 		end),
+		game.DescendantRemoving:Connect(function(instance)
+			if matters(instance) then
+				note(instance, "gone")
+			end
+		end),
 	}
-	local started = os.clock()
-	repeat
-		frame()
-		-- What physics and animations move tells nobody.
+	local function poll()
 		for part, place in places do
 			local now = part.CFrame
 			if now ~= place then
@@ -612,23 +672,61 @@ function scene.changes(seconds)
 				note(animator, "animation")
 			end
 		end
-	until os.clock() - started > seconds
-	for _, connection in connections do
-		connection:Disconnect()
 	end
+	local function stop()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+	end
+	return poll, stop
+end
+-- What changed most often, and how often.
+local function often(changes, lasted)
+	local whats = {}
+	for what, times in changes do
+		whats[#whats + 1] = { what, times }
+	end
+	table.sort(whats, function(a, b)
+		return a[2] > b[2]
+	end)
+	for index, what in whats do
+		whats[index] = `{what[1]} {math.ceil(what[2] / lasted)}`
+	end
+	return `{table.concat(whats, ", ", 1, math.min(#whats, 3))} a second`
+end
+
+-- What changes by itself, how often, and what a frame takes with all of it.
+function scene.changes(seconds)
+	local found, keys = {}, {}
+	local poll, stop = watch(function(instance, what)
+		local key = keys[instance]
+		if what == "gone" then
+			return
+		elseif not key then
+			local thing = around(instance)
+			if not thing then
+				return
+			end
+			key = keyOf(thing)
+			keys[instance] = key
+			local entry = found[key] or { things = {}, changes = {} }
+			found[key], entry.things[thing] = entry, true
+		end
+		local entry = found[key]
+		entry.changes[what] = (entry.changes[what] or 0) + 1
+		entry.wakes = entry.wakes or REDRAWS[what] and instance:IsA("BasePart") and not figureOf(instance)
+	end)
+	findBlocks()
+	local started = os.clock()
+	repeat
+		frame()
+		poll()
+	until os.clock() - started > seconds
+	stop()
 	local lasted, things, others = os.clock() - started, {}, {}
 	for key, entry in found do
-		local whats, inside, instances = {}, {}, {}
-		for what, times in entry.changes do
-			whats[#whats + 1] = { what, times }
-		end
-		table.sort(whats, function(a, b)
-			return a[2] > b[2]
-		end)
-		for index, what in whats do
-			whats[index] = `{what[1]} {math.ceil(what[2] / lasted)}`
-		end
-		local beside = `{table.concat(whats, ", ", 1, math.min(#whats, 3))} a second`
+		local inside, instances = {}, {}
+		local beside = often(entry.changes, lasted)
 		for thing in entry.things do
 			instances[#instances + 1] = thing
 			for _, one in if thing == workspace or thing == Lighting then {} else thingsIn(thing) do
@@ -689,7 +787,7 @@ function scene.alone(sets)
 			if new and not shown[node.number] then
 				hidden[new] = new[1][new[2]]
 				new[1][new[2]] = new[3]
-				if thing:IsA("Model") and not stills[thing] and not isFigure(thing) then
+				if thing:IsA("Model") and not stills[thing] and not figureOf(thing) then
 					keepStill(thing)
 				end
 			end
@@ -751,11 +849,15 @@ local function waitDark()
 	end)
 end
 
--- The view stands still while an answer is on its way, whatever the game does.
+-- The view stands still while an answer is on its way, whatever the game does,
+-- unless a moment of the game itself is looked at.
 local function answer(action, ...)
 	answers += 1
 	local cameraType, started = camera.CameraType, os.clock()
-	camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, view
+	local isHeld = action ~= "moment"
+	if isHeld then
+		camera.CameraType, camera.CFrame = Enum.CameraType.Scriptable, view
+	end
 	RunService:BindToRenderStep("ReniumScene", -math.huge, function()
 		began = os.clock()
 	end)
@@ -782,7 +884,9 @@ local function answer(action, ...)
 	for model in table.clone(stills) do
 		letGo(model)
 	end
-	camera.CameraType = cameraType
+	if isHeld then
+		camera.CameraType = cameraType
+	end
 	assert(results[1], results[2])
 	results[2].seconds = os.clock() - started
 	return results[2]

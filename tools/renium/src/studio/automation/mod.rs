@@ -35,6 +35,7 @@ use crate::studio::bridge::{
 use crate::studio::fps;
 use crate::studio::input as input_inject;
 use crate::system::captures;
+use crate::system::cores;
 use crate::system::picture_diff::{Comparison, LOOKS_AGAIN, Picture, still_view};
 
 mod console;
@@ -786,8 +787,9 @@ fn send_luau(
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);
     }
-    if let Some(held) = lift.as_ref().and_then(|lift| lift.held.as_ref()) {
-        result["processors"] = json!(held.said());
+    let held = lift.as_ref().and_then(|lift| lift.held.as_ref());
+    if let Some(said) = held.and_then(cores::Held::said) {
+        result["processors"] = json!(said);
     }
     Ok((result, lift))
 }
@@ -8062,6 +8064,8 @@ const VISIT_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy)]
 pub(super) struct Watched {
     pub(super) seconds: f64,
+    /// Whether its motion is followed, which takes time of every frame.
+    pub(super) motion: bool,
     pub(super) sounds: bool,
     pub(super) size: Option<(u32, u32)>,
 }
@@ -8160,7 +8164,7 @@ impl View {
                 "fov": args.fov,
                 "hideUi": args.no_ui,
                 "play": Some(&args.play).filter(|play| !play.is_empty()),
-                "watch": watched.map(|_| true),
+                "watch": watched.map(|watched| watched.motion),
                 "sounds": watched.map(|watched| watched.sounds),
                 "size": watched.and_then(|watched| watched.size),
                 "light": args.lit,

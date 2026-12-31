@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -533,7 +534,7 @@ fn analyze(
         };
         let mode = if strict { "strict" } else { "nonstrict" };
         let mode = json!({ "languageMode": mode }).to_string();
-        let output = crate::system::tools::hidden_command(program)
+        let checker = crate::system::tools::hidden_command(program)
             .args(["analyze", "--formatter=gnu", "--platform=roblox"])
             .arg(format!(
                 "--sourcemap={}",
@@ -550,8 +551,13 @@ fn analyze(
             .arg(format!("--flag:LuauSolverV2={}", !old_solver))
             .arg(&folder)
             .current_dir(&work)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .context("The type checker did not start")?;
+        let _gives_way = crate::system::cores::give_way(checker.id());
+        let output = checker.wait_with_output()?;
         let printed = [output.stdout, output.stderr].concat();
         let printed = String::from_utf8_lossy(&printed);
         let (told, mut checked) = read_told(&printed, scripts);

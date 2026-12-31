@@ -582,6 +582,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		if inPlay and isError(entry) then
 			news.add("error", entry)
+		elseif runtimeContext.bridgeRole == "play-client" and string.find(text, "ContentId: .+HttpError: %a+") then
+			local why = string.match(text, "HttpError: (%a+)")
+			if why == "DnsResolve" or why == "ConnectFail" or why == "NetFail" then
+				news.add("unreached", { key = "", message = why })
+			end
 		end
 	end
 

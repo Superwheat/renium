@@ -741,6 +741,7 @@ mod tests {
         let look = |args: CameraArgs| {
             let watched = Watched {
                 seconds: 65.,
+                motion: true,
                 sounds: false,
                 size: None,
             };

@@ -260,47 +260,15 @@ static bool hasInput()
 // Somebody types or points into this window.
 static bool isInHands() { return ReniumStudioIsActive() && hasInput(); }
 
-struct Look
+// Somebody clicks or types into this window, which was in front already: one
+// that only came there, or that the pointer passes, is not used.
+static bool isUsed(bool& wasFront)
 {
-    CGPoint pointer{};
-    int times = 0;
-};
-
-static bool liesOverUs(CGPoint point)
-{
-    bool ours = false;
-    NSArray* windows = CFBridgingRelease(
-        CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    for (NSDictionary* window in windows)
-    {
-        CGRect place;
-        if ([window[(id)kCGWindowLayer] intValue] >= CGWindowLevelForKey(kCGDockWindowLevelKey)
-            || !CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)window[(id)kCGWindowBounds], &place)
-            || !CGRectContainsPoint(place, point))
-            continue;
-        ours = [window[(id)kCGWindowOwnerPID] intValue] == getpid();
-        break;
-    }
-    return ours;
-}
-
-// Somebody uses this window: it has the focus or the pointer moves over it, and
-// not only in passing.
-static bool isUsed(Look& last)
-{
-    constexpr int kStays = 3;
-    bool uses = hasInput();
-    CGPoint pointer = last.pointer;
-    if (CGEventRef now = CGEventCreate(nullptr))
-    {
-        pointer = CGEventGetLocation(now);
-        CFRelease(now);
-    }
-    const CGPoint before = std::exchange(last.pointer, pointer);
-    if (uses && !ReniumStudioIsActive())
-        uses = !CGPointEqualToPoint(pointer, before) && liesOverUs(pointer);
-    last.times = uses ? last.times + 1 : 0;
-    return last.times >= kStays;
+    constexpr CGEventType kUses[] = {kCGEventKeyDown, kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventScrollWheel};
+    const bool front = ReniumStudioIsActive();
+    return std::exchange(wasFront, front) && front && std::any_of(std::begin(kUses), std::end(kUses), [](CGEventType type) {
+        return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, type) < 0.3;
+    });
 }
 
 // The calls between a load and its choice of panels take far less room.
@@ -355,14 +323,14 @@ static void watch()
     if (watching.exchange(true))
         return;
     std::thread([] {
-        Look last;
+        bool wasFront = false;
         bool whole = false;
         while (!whole)
         {
             usleep(250'000);
             @autoreleasepool
             {
-                whole = complete(isUsed(last) || (lacksTools() && hasTools()));
+                whole = complete(isUsed(wasFront) || (lacksTools() && hasTools()));
             }
         }
         watching = false;

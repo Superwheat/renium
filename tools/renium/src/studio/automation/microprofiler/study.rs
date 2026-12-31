@@ -42,6 +42,8 @@ const DRAW_CALLS: &str = "DrawCount";
 const TRIANGLES: &str = "TriCount";
 /// The script of Renium's plugin.
 const RENIUM: &str = "Script_Renium";
+/// What the scripts are called that Renium runs in a Play.
+const RUNNER: &str = "__Renium";
 /// Draws the panels of Studio and those that Roblox puts over every game.
 const PANELS: &str = "/Scene2D";
 
@@ -353,6 +355,26 @@ fn often(times: f64) -> f64 {
     }
 }
 
+/// The functions that the script profile saw at work under such a name, each
+/// with the milliseconds it took of a frame.
+fn functions(profile: Option<&Vec<Value>>, mask: &str, top: usize) -> Vec<String> {
+    let of_script = |script: &Value| {
+        let path = script["script"].as_str().unwrap_or_default().to_owned();
+        let functions = script["functions"].as_array().into_iter().flatten();
+        let functions = functions.filter_map(|function| {
+            let (name, ms) = function.as_str()?.rsplit_once(' ')?;
+            let whole = format!("{path}.{name}");
+            matches(mask, &whole).then(|| (ms.parse().unwrap_or(0.0), whole))
+        });
+        Vec::from_iter(functions)
+    };
+    let mut found = Vec::from_iter(profile.into_iter().flatten().flat_map(of_script));
+    found.sort_by(|a: &(f64, String), b| b.0.total_cmp(&a.0));
+    let told = found.into_iter().take(top);
+    told.map(|(ms, name)| format!("{ms} {name} (sampled)"))
+        .collect()
+}
+
 /// Whether a name holds one of the words between `|`; `*` stands for any text.
 fn matches(mask: &str, name: &str) -> bool {
     let name = name.to_lowercase();
@@ -366,28 +388,6 @@ fn matches(mask: &str, name: &str) -> bool {
             None => false,
         })
     })
-}
-
-/// The functions of a script `profile` that `mask` names, by themselves or
-/// after their script (`Wave.step`), or all of a script it names. The times are
-/// samples of the whole recording.
-fn functions_named(profile: Option<&Vec<Value>>, mask: &str, top: usize) -> Vec<String> {
-    let mut found = Vec::new();
-    for script in profile.into_iter().flatten() {
-        let path = script["script"].as_str().unwrap_or_default();
-        for told in script["functions"].as_array().into_iter().flatten() {
-            let Some((place, ms)) = told.as_str().and_then(|told| told.rsplit_once(' ')) else {
-                continue;
-            };
-            let name = place.split(':').next().unwrap_or_default();
-            if matches(mask, &format!("{path}.{name}")) {
-                let ms = ms.parse::<f64>().unwrap_or(0.0);
-                found.push((ms, format!("{ms} {path} {place} (sampled)")));
-            }
-        }
-    }
-    found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    found.into_iter().take(top).map(|(_, line)| line).collect()
 }
 
 /// The numbers a scope's label names, as in `Emitters: 32`.
@@ -1749,7 +1749,7 @@ impl Study {
     /// Names a filter found nothing for, with the nearest there are. A capture
     /// also has the names of what never ran in it.
     fn unknown(kind: &str, mask: &str, names: impl Iterator<Item = String>) -> anyhow::Error {
-        let names: Vec<_> = names.collect();
+        let names = Vec::from_iter(names.filter(|name| !name.contains(RUNNER)));
         let idle = names.iter().filter(|name| matches(mask, name)).take(5);
         let idle = Vec::from_iter(idle.map(String::as_str));
         if !idle.is_empty() {
@@ -1775,17 +1775,12 @@ impl Study {
         for root in tree[0].iter().chain(&tree[SCRIPTS as usize]) {
             let mut open = vec![*root];
             while let Some(node) = open.pop() {
-                if matches(mask, self.title(node)) {
+                if matches(mask, self.title(node)) && !self.title(node).contains(RUNNER) {
                     found.entry(self.title(node)).or_default().push(node);
                 } else {
                     open.extend(&tree[node as usize]);
                 }
             }
-        }
-        // What the commands of an agent ran is not what the game is asked for.
-        let ours = |name: &str| name.starts_with("__Renium");
-        if !found.keys().all(|name| ours(name)) {
-            found.retain(|name, _| !ours(name));
         }
         if found.is_empty() {
             return Err(Self::unknown("scope", mask, self.names.iter().cloned()));
@@ -2132,11 +2127,10 @@ impl Study {
             return Ok(answer);
         }
         if let Some(mask) = question.scope {
-            let functions = functions_named(profile, mask, question.top);
+            let functions = functions(profile, mask, question.top);
             match self.scopes(&tree, mask, question.top) {
-                Ok(scopes) => answer["scopes"] = scopes,
                 Err(error) if functions.is_empty() => return Err(error),
-                Err(_) => {}
+                found => answer["scopes"] = found.unwrap_or_default(),
             }
             if !functions.is_empty() {
                 answer["functions"] = json!(functions);
@@ -2949,6 +2943,11 @@ mod tests {
     #[test]
     fn a_study_says_what_the_frames_took_and_what_made_one_longer() {
         let profile = json!([{"script": "Workspace.Pets", "ms": 1, "functions": ["step:4 0.9"]}]);
+        let of = |scope| studied(Some(scope), profile.as_array().cloned());
+        let function = json!(["0.9 Workspace.Pets.step:4 (sampled)"]);
+        assert_eq!(of("Pets.step").unwrap()["functions"], function);
+        assert_eq!(of("Prepare").unwrap()["functions"], Value::Null);
+        assert!(of("Pets.fly").is_err());
         let study = studied(None, profile.as_array().cloned()).unwrap();
         assert_eq!(study["frames"], 4);
         assert_eq!(
@@ -2993,16 +2992,6 @@ mod tests {
                 "3.5 scripts this side's script profile does not name (the other side's, Roblox's, plugins', or with all their work in modules): Pets 3.5"
             ])
         );
-
-        let profile = profile.as_array().cloned();
-        let step = studied(Some("pets.step"), profile.clone()).unwrap();
-        assert!(step["scopes"].is_null());
-        assert_eq!(
-            step["functions"],
-            json!(["0.9 Workspace.Pets step:4 (sampled)"])
-        );
-        assert!(studied(Some("Pets"), profile.clone()).unwrap()["scopes"].is_array());
-        assert!(studied(Some("nothing"), profile).is_err());
 
         let pets = &studied(Some("pet*"), None).unwrap()["scopes"][0];
         assert_eq!(pets["callers"], json!(["3.5 main > Render/Prepare > Pets"]));
