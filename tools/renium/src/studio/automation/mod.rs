@@ -3527,13 +3527,8 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     if (args.add_players.is_some() || args.leave) && (args.start || args.stop) {
         bail!("--add-players and --leave change a running test; drop --start and --stop");
     }
-    if let Some(count) = args.add_players {
-        if args.leave || args.players.is_some() {
-            bail!("Use --add-players N on its own; remove a client separately with --leave -p N");
-        }
-        if !(1..=8).contains(&count) {
-            bail!("--add-players takes 1 through 8; Studio runs at most 8 clients");
-        }
+    if args.add_players.is_some() && (args.leave || args.players.is_some()) {
+        bail!("Use --add-players N on its own; remove a client separately with --leave -p N");
     }
     if args.leave && args.players.is_none() {
         bail!("Name the client to remove: rbx play --leave -p N (rbx cs lists them)");
@@ -3659,6 +3654,38 @@ fn play_result(
     Ok(status)
 }
 
+/// How many players Studio starts at once, and the most that a test with
+/// windows takes.
+const PLAYERS_AT_ONCE: u32 = 8;
+const WINDOWLESS_PLAYERS: u32 = 50;
+
+/// How many of `players` start with the server, which then adds the others in
+/// full groups.
+fn first_players(players: u32) -> u32 {
+    players - players.saturating_sub(1) / PLAYERS_AT_ONCE * PLAYERS_AT_ONCE
+}
+
+fn ensure_room(edit: Option<u32>, playing: usize, more: u32) -> Result<()> {
+    let windowless =
+        (edit.and_then(crate::studio::headless::of)).is_some_and(|session| session.is_windowless());
+    let (most, other) = if windowless {
+        (WINDOWLESS_PLAYERS, String::new())
+    } else {
+        let other = format!(", and {WINDOWLESS_PLAYERS} without windows (`--headless`)");
+        (PLAYERS_AT_ONCE, other)
+    };
+    ensure!(
+        playing + more as usize <= most as usize,
+        "A test takes at most {most} players{other}{}",
+        if playing > 0 {
+            format!(". {playing} play: `rbx play --leave -p N` takes one out")
+        } else {
+            String::new()
+        }
+    );
+    Ok(())
+}
+
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_play_clients(bridge: &BridgeServer, server_runtime_id: &str) -> Vec<Value> {
@@ -3727,12 +3754,13 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = watch.protect_children(false);
     let before = runtime_ids(&session_play_clients(bridge, &server));
+    ensure_room(watch.edit_pid, before.len(), count)?;
+    if let Some(engine) = watch.edit_pid.and_then(crate::studio::headless::of) {
+        engine.expect_players(before.len() as u32 + count)?;
+    }
     let every = sessions::net(&edit.runtime_id);
     let _lent = every.map(network::lend);
-    let ask = |count| {
-        let request = json!({ "addPlayers": count });
-        ask_test_server(bridge, &server, request, "addPlayers").map(drop)
-    };
+    let ask = |count| add_players(bridge, &server, count);
     #[cfg(target_os = "linux")]
     crate::project::workflows::sign_in_turn::start_players(
         bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit.runtime_id)?,
@@ -3810,6 +3838,11 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         }
         wait(PLAY_POLL);
     }
+}
+
+fn add_players(bridge: &BridgeServer, server: &str, count: u32) -> Result<()> {
+    let request = json!({ "addPlayers": count });
+    ask_test_server(bridge, server, request, "addPlayers").map(drop)
 }
 
 /// Asks the server of a test to add or kick players. One too busy to answer
@@ -4035,42 +4068,43 @@ fn unusable_player(
     cover_seconds: u64,
 ) -> Option<(String, Duration)> {
     let within = PLAY_POLL.as_secs_f64() * 10.0;
-    studio_play_clients(bridge, edit_runtime_id)
-        .iter()
-        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-        .find_map(|client| {
-            let answer = bridge.call_for_runtime_with_timeout(
-                "playerState",
-                json!({ "spawns": spawns, "cover": cover_seconds > 0, "within": within }),
-                BridgeTarget::Client,
-                client["runtimeId"].as_str()?,
-                Some(PLAYERS_USABLE_TIMEOUT),
-            );
-            let name = client["playerName"].as_str().unwrap_or("The player");
-            let still_comes = || {
-                let comes = test_players(bridge, edit_runtime_id).comes;
-                comes.iter().any(|player| player == name)
-            };
-            let (waiting, limit) = match &answer {
-                Ok(state) if state["isLate"] == true && still_comes() => {
-                    let late = "has no character: Roblox still loads it".to_string();
-                    (late, FIRST_CHARACTER_TIMEOUT)
-                }
-                Ok(state) => (
-                    state["waiting"].as_str()?.to_string(),
-                    match &state {
-                        state if state["isFinal"] == true => Duration::ZERO,
-                        state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
-                        _ => PLAYERS_USABLE_TIMEOUT,
-                    },
-                ),
-                Err(error) => (
-                    format!("does not answer: {error:#}"),
-                    PLAYERS_USABLE_TIMEOUT,
-                ),
-            };
-            Some((format!("{name} {waiting}"), limit))
-        })
+    let mut clients = studio_play_clients(bridge, edit_runtime_id);
+    clients.retain(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT);
+    let answers = device::each_client(bridge, &clients, |runtime| {
+        bridge.call_for_runtime_with_timeout(
+            "playerState",
+            json!({ "spawns": spawns, "cover": cover_seconds > 0, "within": within }),
+            BridgeTarget::Client,
+            runtime,
+            Some(PLAYERS_USABLE_TIMEOUT),
+        )
+    });
+    clients.iter().zip(answers).find_map(|(client, answer)| {
+        let name = client["playerName"].as_str().unwrap_or("The player");
+        let still_comes = || {
+            let comes = test_players(bridge, edit_runtime_id).comes;
+            comes.iter().any(|player| player == name)
+        };
+        let (waiting, limit) = match &answer {
+            Ok(state) if state["isLate"] == true && still_comes() => {
+                let late = "has no character: Roblox still loads it".to_string();
+                (late, FIRST_CHARACTER_TIMEOUT)
+            }
+            Ok(state) => (
+                state["waiting"].as_str()?.to_string(),
+                match &state {
+                    state if state["isFinal"] == true => Duration::ZERO,
+                    state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
+                    _ => PLAYERS_USABLE_TIMEOUT,
+                },
+            ),
+            Err(error) => (
+                format!("does not answer: {error:#}"),
+                PLAYERS_USABLE_TIMEOUT,
+            ),
+        };
+        Some((format!("{name} {waiting}"), limit))
+    })
 }
 
 /// Waits until the play server runs its scripts and, unless `--no-ready` skips
@@ -4585,7 +4619,10 @@ impl PlayLaunchPlan {
     fn request(self, launch: &TestLaunch) -> Value {
         let mut request = json!({ "start": true, "launchNonce": launch.nonce });
         match self {
-            Self::Multi(players) => request["players"] = json!(players),
+            Self::Multi(players) => {
+                request["players"] = json!(players);
+                request["first"] = json!(first_players(players));
+            }
             Self::Play | Self::Run => request["mode"] = json!(self.plugin_mode()),
         }
         if let Some(net) = launch.net {
@@ -4676,16 +4713,11 @@ fn start_play_with_retries(
         PlayLaunchPlan::Run if rates.is_some() => bail!("{NO_LINE_WITHOUT_PLAYERS}"),
         plan => plan,
     };
-    if plan
-        .players()
-        .is_some_and(|players| !(1..=8).contains(&players))
-    {
-        bail!("Multiplayer tests require between 1 and 8 players");
-    }
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
+    ensure_room(edit.as_ref().ok().copied(), 0, plan.players().unwrap_or(1))?;
     let plan = match plan {
         PlayLaunchPlan::Play
             if (args.trial.as_ref())
@@ -4941,10 +4973,10 @@ fn start_attempt(
         .ok();
     if let Some(trial) = &args.trial {
         let studio = studio.context("The process of this Studio is not known yet")?;
-        trial.begin(studio, !own_processes)?;
+        trial.begin(studio, plan.players())?;
     }
     let requested = Instant::now();
-    let launched = launch_play_session(bridge, launch, plan, wait);
+    let launched = launch_play_session(bridge, launch, plan, args.trial.is_some(), wait);
     let launched = hold.confirm().and(launched);
     let tried = match (studio, &args.trial) {
         (Some(studio), Some(_)) => Trial::end(studio),
@@ -5490,6 +5522,7 @@ fn launch_play_session(
     bridge: &BridgeServer,
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
+    is_expected: bool,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
     let own_windows = plan.players().is_some();
@@ -5505,6 +5538,12 @@ fn launch_play_session(
     let _panels = watch.hold_panels();
     if own_windows {
         watch.hold_last_test();
+    }
+    if let Some(players) = plan.players()
+        && !is_expected
+        && let Some(engine) = watch.edit_pid.and_then(crate::studio::headless::of)
+    {
+        engine.expect_players(players)?;
     }
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
@@ -5523,6 +5562,9 @@ fn launch_play_session(
     let mut unseen = started;
     let slow_line = launch.net.is_some_and(|net| net.rates().is_some());
     let mut arrived = 0;
+    let mut later = plan
+        .players()
+        .map_or(0, |players| players - first_players(players));
     loop {
         let clients = test_launch_clients(bridge, launch);
         let server = clients
@@ -5536,6 +5578,13 @@ fn launch_play_session(
         if server_ready && client_count >= plan.clients_needed() {
             let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
+        }
+        if later > 0
+            && client_count + later as usize >= plan.clients_needed()
+            && let Some(server) = server.and_then(|server| server["runtimeId"].as_str())
+        {
+            add_players(bridge, server, later)?;
+            later = 0;
         }
         // The new windows are looked for always, but not during a question to Studio,
         // which can take a second on a busy computer. So most of the time none runs.
@@ -9655,6 +9704,9 @@ mod play_state_tests {
             assert!(validate_play_args(&args).is_ok(), "{typed:?}");
             assert_eq!(asked_plan(&args), plan, "{typed:?}");
         }
+        assert!(ensure_room(None, 0, 8).is_ok() && ensure_room(None, 7, 1).is_ok());
+        assert!(ensure_room(None, 0, 9).is_err() && ensure_room(None, 7, 2).is_err());
+        assert_eq!([1, 8, 9, 16, 50].map(first_players), [1, 8, 1, 8, 2]);
         let leave = ["play", "--leave", "-p", "Player3"];
         let leave = StartStopPlayArgs::try_parse_from(leave).unwrap();
         assert_eq!(leave.players, Some(3));

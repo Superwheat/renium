@@ -45,8 +45,7 @@ fn players_argument(value: &str) -> Result<u32, String> {
     crate::studio::bridge::BridgeServer::client_number(value)
         .and_then(|number| u32::try_from(number).ok())
         .ok_or_else(|| {
-            "give a number of players from 1 to 8, or with --leave the player: 2 or Player2"
-                .to_string()
+            "give a number of players, or with --leave the player: 2 or Player2".to_string()
         })
 }
 
@@ -359,7 +358,7 @@ fn names() -> clap::Command {
     command.term_width(0).before_help(
         "New here? Run `rbx init` once in a folder for your game, open the place in Studio, and `rbx lon` keeps the two in sync. `rbx docs` lists the guides; an agent reads the RENIUM.md that init writes for it.",
     ).after_help(
-        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --turn <NAME>                 Run as part of your turn in a shared Studio (env: RENIUM_TURN)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs headless Renium Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
+        "Global options (any command):\n  --place <NAME|FILE|ID|GAME:PLACE>  Pin to one Studio place (env: RENIUM_PLACE)\n  --turn <NAME>                 Run as part of your turn in a shared Studio (env: RENIUM_TURN)\n  --project <PATH>              Use this renium.project.jsonc\n  --output-mode text|json|pretty  --fields KEY,KEY  --log-level off|error|warn|info|debug|trace  -v\n  --color auto|always|never  --yes  --backtrace  --daemon <NAME>\n  --headless                    Open places in Studio without a window (needs Headless Studio)\n\nExamples:\n  rbx f Workspace -n Door\n  rbx pl\n  rbx ps src/StarterGui/Menu.client.luau\n  rbx l \"return game.PlaceId\"\n  rbx sc --studio",
     )
 }
 
@@ -454,7 +453,7 @@ pub(super) struct Line<C: Subcommand> {
         require_equals = true,
         action = ArgAction::Set,
         default_missing_value = "true",
-        help = "Open places in Studio without a window (setting: studioHeadless; needs headless Renium Studio)"
+        help = "Open places in Studio without a window (setting: studioHeadless; needs Headless Studio)"
     )]
     pub(super) headless: Option<bool>,
     #[command(subcommand)]
@@ -2728,7 +2727,7 @@ pub(super) struct StartStopPlayArgs {
         help = "Add N clients to the running multi-client test",
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(u32).range(1..=8),
+        value_parser = clap::value_parser!(u32).range(1..),
         conflicts_with_all = ["start", "stop", "restart", "players", "mode", "until", "leave"]
     )]
     pub(super) add_players: Option<u32>,

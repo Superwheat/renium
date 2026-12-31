@@ -144,7 +144,7 @@ def a_device_has_only_its_own_input(ctx: Context):
     devices = {"iPhone 16 Pro": "Touch: Touch", "iPad 10th Generation": "Touch: Touch", "Xbox One": "Gamepad: Gamepad"}
     try:
         for device, expected in devices.items():
-            ctx.rbx("play", "-r", "--device", device, timeout=300)
+            ctx.rbx("play", "-r", "-p", "1", "--device", device, timeout=300)
             ctx.rbx("inp", "-p", "1", "wait", "4000", "key", "E", timeout=60)
             seen = ctx.rbx("lc", "return { shared.Key, shared.PlaysWith }", "1", timeout=60).get("results")[0]
             ctx.expect(seen == [True, {expected: True}], f"{device}: {seen}")
