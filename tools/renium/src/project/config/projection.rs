@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::bytecode::fold_derived_property;
+use crate::editor::document::change_class;
 use crate::editor::paths::{
     build_editor_source_paths_by_index, infer_source_script, run_context_name, source_context,
 };
@@ -213,10 +214,13 @@ fn services_told_by_the_copy(
                 .filter(|service| !others.contains(service)),
         );
     } else {
-        for folder in crate::project::storage::service_directories(source_root)? {
+        let folders = listing.folders_under(source_root).iter();
+        for folder in folders.filter(|folder| folder.parent() == Some(source_root)) {
             let service = folder.file_name().and_then(OsStr::to_str);
+            // Whether a name is a service's can take the whole class database.
             if let Some(service) = service.filter(|service| !others.contains(*service))
-                && is_told_by_the_copy(loaded, (&folder, listing))?
+                && is_told_by_the_copy(loaded, (folder, listing))?
+                && crate::project::storage::holds_service(folder)
             {
                 told.push(service.to_string());
             }
@@ -2645,6 +2649,9 @@ fn update_stage_instance(
             class_name
         );
     }
+    if properties.contains_key("RunContext") {
+        note_stage(|record| record.contexts.insert(instance.settings_id.clone()));
+    }
     set_stage_properties(&mut document, target_index, properties.clone())
         .with_context(|| format!("Invalid properties on '{}'", target.join(".")))?;
     let instance = &mut document.instances[target_index];
@@ -2985,6 +2992,15 @@ fn merge_settings_document_at_target(
         .collect::<BTreeSet<_>>();
     // The children the stage has already, each taken by one instance.
     let mut held = settings_children_by_parent(&destination);
+    let holds_some = held.iter().map(|below| !below.is_empty());
+    let holds_some = holds_some.collect::<Vec<_>>();
+    let mut holds = vec![false; mounted.instances.len()];
+    for parent in mounted.instances.iter().filter_map(|row| row.parent_index) {
+        holds[parent] = true;
+    }
+    let context_of = |row: &SettingsBytecodeInstance| {
+        source_context(row.properties.get("RunContext").and_then(run_context_name))
+    };
     let mut made = Vec::new();
     for (source_index, source_instance) in mounted.instances.iter().enumerate() {
         let destination_index = if roots.contains(&source_index) && single_root {
@@ -2994,11 +3010,30 @@ fn merge_settings_document_at_target(
                 .parent_index
                 .and_then(|parent| index_map.get(&parent).copied())
                 .unwrap_or(target_index);
+            // Of several of one name, the one that is most like it.
+            let unlike = |child: usize| {
+                let there = &destination.instances[child];
+                (there.name == source_instance.name).then(|| {
+                    (
+                        there.class_name != source_instance.class_name,
+                        holds_some[child] != holds[source_index],
+                        context_of(there) != context_of(source_instance),
+                    )
+                })
+            };
             let child = held.get_mut(parent).and_then(|children| {
-                let at = children
-                    .iter()
-                    .position(|child| destination.instances[*child].name == source_instance.name)?;
-                Some(children.remove(at))
+                let mut found = None;
+                for (at, child) in children.iter().enumerate() {
+                    if let Some(far) = unlike(*child)
+                        && found.is_none_or(|(held, _)| far < held)
+                    {
+                        found = Some((far, at));
+                        if far == (false, false, false) {
+                            break;
+                        }
+                    }
+                }
+                Some(children.remove(found?.1))
             });
             child.unwrap_or_else(|| {
                 destination.instances.push(SettingsBytecodeInstance::new(
@@ -5784,8 +5819,13 @@ fn merge_source_only_document(
                 Some(FileRow::Held(row)) => {
                     let (held, made) =
                         (&mut destination.instances[row], &generated.instances[index]);
-                    if lends && held.class_name == "Folder" && is_lua_source_class(&made.class_name)
-                    {
+                    let is_other = is_of_another_kind(held, made);
+                    if is_other {
+                        change_class(held, &made.class_name);
+                        held.properties.remove("RunContext");
+                    }
+                    let is_folder = lends && held.class_name == "Folder";
+                    if is_other || is_folder && is_lua_source_class(&made.class_name) {
                         held.class_name.clone_from(&made.class_name);
                         let own = (made.class_name.clone(), made.properties.clone());
                         adopt_directory_properties(held, own);
@@ -5818,6 +5858,24 @@ fn merge_source_only_document(
         }
     }
     rows
+}
+
+/// Whether the script `held` was that of a file with another ending than the
+/// one that makes it `made` has.
+fn is_of_another_kind(held: &SettingsBytecodeInstance, made: &SettingsBytecodeInstance) -> bool {
+    if !is_lua_source_class(&held.class_name) || !is_lua_source_class(&made.class_name) {
+        return false;
+    }
+    let context = |row: &SettingsBytecodeInstance| {
+        let context = row.properties.get("RunContext").and_then(run_context_name);
+        context.map(str::to_string)
+    };
+    let told = context(made).filter(|told| told != "Legacy");
+    held.class_name != made.class_name
+        || told.is_some_and(|told| {
+            source_context(Some(&told)) != source_context(context(held).as_deref())
+                && note_stage(|record| record.contexts.contains(&held.settings_id)) != Some(true)
+        })
 }
 
 #[derive(Clone, Copy, PartialEq)]
