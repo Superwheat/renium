@@ -1359,7 +1359,8 @@ impl Session {
     }
 
     /// Says that a test with a server of its own comes at once, so that all its
-    /// players load beside that. It refuses more than fit in the memory.
+    /// players load beside that, or that one which runs gets as many. It
+    /// refuses more than fit in the memory.
     pub(crate) fn expect_players(&self, players: u32) -> Result<()> {
         let test = json!({ "mode": "server", "clients": players });
         self.call("prepare", test, STATUS_LIMIT).map(drop)

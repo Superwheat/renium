@@ -3754,13 +3754,10 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = watch.protect_children(false);
     let before = runtime_ids(&session_play_clients(bridge, &server));
-    ensure_room(
-        bridge
-            .studio_pid_for_runtime(BridgeTarget::Edit, &edit.runtime_id)
-            .ok(),
-        before.len(),
-        count,
-    )?;
+    ensure_room(watch.edit_pid, before.len(), count)?;
+    if let Some(engine) = watch.edit_pid.and_then(crate::studio::headless::of) {
+        engine.expect_players(before.len() as u32 + count)?;
+    }
     let every = sessions::net(&edit.runtime_id);
     let _lent = every.map(network::lend);
     let ask = |count| add_players(bridge, &server, count);
