@@ -8,6 +8,7 @@
 - **Find what makes lamps draw their shadows again during an event.** `rbx perf changing -p 1 --since LUAU` follows a moment of the running game. For each half second it tells how many sides of lamps are drawn again and which things cause it, and it lists what to stop in which order, also where several things reach the same lamps.
 - **Measure at the size of a player's screen.** `rbx perf -p 1 --seconds 5 --size 1440p` has the view drawn at that size while it is measured, and `rbx dev set` and `play --device` take `1440p`, `4k` and `1920x1200` as well.
 - **Time code without Studio.** `took(f)` and `took({ old = f, new = g })` in `rbx test --offline` measure by the real clock, let the versions take turns, and print the milliseconds with their noise.
+- **Kept checks can try a change before it goes in.** `rbx do shop trade --with FOLDER` runs them on changed scripts, while the project, Studio and what the checks keep stay as they are.
 - `rbx sc --states 'dark=LUAU' 'bright=LUAU'` takes the same view in several states, with `--visit` and `--levels` too, each once it is still. With a folder for `-o` each picture gets a file of its own.
 
 ### Improvements

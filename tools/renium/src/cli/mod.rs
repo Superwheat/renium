@@ -2986,6 +2986,14 @@ pub(crate) struct DoArgs {
         conflicts_with = "names"
     )]
     pub(crate) keep: Option<String>,
+    #[arg(
+        help = "Run them on other scripts than the project's, as `rbx play --with` does, before a change goes in: a folder laid out like the project, or one script, as in Shop=try/Shop.luau. What the checks keep stays as it is. Repeatable",
+        long,
+        value_name = "FOLDER|SCRIPT=FILE",
+        requires = "names",
+        conflicts_with = "accept"
+    )]
+    pub(crate) with: Vec<String>,
 }
 
 #[derive(Parser)]
