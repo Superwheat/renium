@@ -359,17 +359,22 @@ fn sort_by_name(node: &mut Value) {
 }
 
 /// Whether `left` has every service as `made` does or as Studio, which has its
-/// instances at the places `there`.
-fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>) -> bool {
+/// instances at the places `there`, but for those whose store is in `wrote`.
+fn is_of_either(left: &Value, made: &Value, there: &BTreeSet<String>, wrote: &Value) -> bool {
     let services = |map: &Value| map["children"].as_array().cloned().unwrap_or_default();
     let (left, made) = (services(left), services(made));
+    let wrote = |name| {
+        let store = json!(format!("instances/{name}.renium"));
+        wrote.as_array().is_some_and(|wrote| wrote.contains(&store))
+    };
     left.len() == made.len()
         && (left.iter().zip(&made)).all(|(left, made)| {
             let name = left["name"].as_str().unwrap_or_default();
             let within = format!("{name}/");
             let there = there.iter().filter(|place| place.starts_with(&within));
             left == made
-                || left["name"] == made["name"] && places_below(left, name).iter().eq(there)
+                || left["name"] == made["name"]
+                    && (wrote(name) || places_below(left, name).iter().eq(there))
         })
 }
 
@@ -767,7 +772,8 @@ fn take_push(
         let target = known.or(named).or_else(there).unwrap_or(own);
         // One that the push sent names the service its target stands in.
         let sent = id.split_once('~').filter(|_| known != Some(id));
-        let stands = sent.is_some_and(|(_, service)| placed.service_of(target) == Some(service));
+        let stands = sent.is_some_and(|(_, service)| placed.service_of(target) == Some(service))
+            || value_of.starts_with('/') && there() == Some(target);
         let target =
             (found_by_place.get(target).filter(|_| !stands)).map_or(target, String::as_str);
         // The plugin leaves a reference as it is where its new target is missing.
@@ -2359,9 +2365,12 @@ impl<'a> Day<'a> {
                             }
                             map
                         });
-                        // A service as Studio has it tells of no edit beside it.
+                        // A service as Studio has it tells of no edit beside it, and
+                        // one that the pull merged is made anew by the daemon.
                         let there = unsent.then(|| self.places_there());
-                        let either = there.is_some_and(|there| is_of_either(&left, &made, &there));
+                        let either = there.is_some_and(|there| {
+                            is_of_either(&left, &made, &there, &answer["changedPaths"])
+                        });
                         anyhow::ensure!(
                             left == made || either,
                             "pl left another sourcemap: {left}\nand not {made}"
@@ -5822,6 +5831,113 @@ fn an_edit_pulled_beside_what_left_is_no_edit_of_studio_when_its_save_opens() ->
     Ok(())
 }
 
+#[test]
+fn a_reference_stays_where_another_decision_brings_its_target_back() -> Result<()> {
+    for kept in ["First", "Second"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "Folder", "root"),
+            ("mark", "Mark", "Folder", "kit"),
+            ("first", "First", "ObjectValue", "root2"),
+            ("second", "Second", "ObjectValue", "root2"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("lon")?;
+        let targets = [("first", "mark"), ("second", "mark")];
+        for (id, target) in targets {
+            (day.studio.borrow_mut().nodes.get_mut(id).unwrap()).value = Some(target.into());
+        }
+        day.edit_row(json!({"op": "remove", "service": "ReplicatedStorage", "path": "kit"}))?;
+        day.bridge.verified_full_pushes.lock_recover().clear();
+        let _lease = day.bridge.activate_request_lease(Arc::new(
+            crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
+        ))?;
+        day.arm();
+        let setup = day.start(writing_pair())?;
+        let mut configuration = writing_pair();
+        for conflict in setup.conflicts.iter() {
+            let side = match conflict.detail.contains(&format!("/{kept}: ")) {
+                true => ConflictSide::Studio,
+                false => ConflictSide::Editor,
+            };
+            configuration.decisions.insert(conflict.id.clone(), side);
+        }
+        assert_eq!(configuration.decisions.len(), 2, "{:?}", setup.conflicts);
+        day.arm();
+        assert_eq!(day.start(configuration)?.error, None);
+        for (id, target) in targets {
+            let studio = day.studio.borrow();
+            assert_eq!(
+                studio.nodes[id].value.as_deref(),
+                Some(target),
+                "{kept}, {id}"
+            );
+        }
+        assert_eq!(day.unsettled()?, None, "{kept}");
+    }
+    Ok(())
+}
+
+/// A script moved in the files since, whose store Studio never saved with the
+/// edit before that.
+#[test]
+fn an_edit_sent_after_the_save_is_sent_again_below_a_script_that_moved() -> Result<()> {
+    let mut lost = Vec::new();
+    for sent in ["value", "attribute", "reference"] {
+        for commands in [&["ps"][..], &["lon"], &["pl", "ps"], &["lon", "pl", "ps"]] {
+            let fixture = day_fixture()?;
+            let class = match sent {
+                "reference" => "ObjectValue",
+                _ => "StringValue",
+            };
+            let below = [
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("inner", "Inner", class, "tool"),
+                ("mark", "Mark", "Folder", "root"),
+                ("other", "Other", "StringValue", "root"),
+            ];
+            let mut day = day_of(&fixture, &below)?;
+            day.run("lon")?;
+            day.save()?;
+            let edit = |day: &Day<'_>, id: &str, value: &str, attribute: bool| {
+                let mut studio = day.studio.borrow_mut();
+                let node = studio.nodes.get_mut(id).unwrap();
+                match attribute {
+                    true => drop(node.attributes.insert("Sent".into(), value.into())),
+                    false => node.value = Some(value.into()),
+                }
+            };
+            let value = if sent == "reference" { "mark" } else { "sent" };
+            fs::create_dir_all(day.root.join("src/ServerStorage"))?;
+            let folder = |service: &str| day.root.join("src").join(service).join("Tool");
+            fs::rename(folder("ReplicatedStorage"), folder("ServerStorage"))?;
+            edit(&day, "inner", value, sent == "attribute");
+            day.run("pl")?;
+            for (at, command) in commands.iter().enumerate() {
+                day.run(command)?;
+                edit(&day, "other", &format!("own {at}"), false);
+            }
+            day.run("pl")?;
+            day.reopen()?;
+            day.run("ps")?;
+            day.run("pl")?;
+            let studio = day.studio.borrow();
+            let node = &studio.nodes["inner"];
+            let held = match sent {
+                "attribute" => node.attributes.get("Sent"),
+                _ => node.value.as_ref(),
+            };
+            if held.map(String::as_str) != Some(value) {
+                lost.push(format!("{sent}, {commands:?}: {held:?}"));
+            }
+            drop(studio);
+            assert_eq!(day.unsettled()?, None, "{sent}, {commands:?}");
+        }
+    }
+    assert_eq!(lost, [""; 0]);
+    Ok(())
+}
+
 /// Git brought the store back that a script had left, and its file went.
 #[test]
 fn a_script_that_two_stores_have_goes_from_both_with_its_file() -> Result<()> {
@@ -8328,7 +8444,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384, 6000408,
             6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303, 7500062,
             7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453, 8311181, 8311968,
-            8312343, 1800040172,
+            8312343, 1800040172, 1800090328,
         ],
         |seed, log| run_day(seed, [true, false, false, false], log).map_err(|error| told(&error)),
     );
@@ -8349,11 +8465,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 24] = [
+    const FAILED: [u64; 25] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056,
+        1560000671, 1550001706, 1800070056, 1800090007,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))
@@ -8363,12 +8479,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 32] = [
+    const FAILED: [u64; 34] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355, 1800080137,
+        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
