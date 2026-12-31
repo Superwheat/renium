@@ -5487,6 +5487,42 @@ fn what_studio_deleted_comes_back_when_the_files_get_it_back() -> Result<()> {
     Ok(())
 }
 
+/// The folder a script stands in is a script's on the other branch, whose store
+/// has no row of the first one yet.
+#[test]
+fn a_script_goes_into_the_script_that_has_the_place_of_its_folder() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("grip", "Grip", "ModuleScript", "tool"),
+            ],
+        )?;
+        let folder = day.root.join("src/ReplicatedStorage/Tool");
+        fs::write(folder.join("Gear.luau"), "return 'gear'\n")?;
+        let before = day.files()?;
+        let there = day.root.join("src/ServerStorage/Tool");
+        fs::create_dir_all(&there)?;
+        for file in ["init.luau", "Grip.luau"] {
+            fs::rename(folder.join(file), there.join(file))?;
+        }
+        day.run("lon")?;
+        let after = day.files()?;
+        assert!(day.stand()?[1].contains("ReplicatedStorage/Tool/Gear"));
+        let paths = (after.entries.keys().chain(before.entries.keys())).cloned();
+        apply_snapshot_paths(&day.root, &paths.collect(), &before)?;
+        day.run(command)?;
+        let wanted = ["Tool", "Tool/Gear", "Tool/Grip"].map(|at| format!("ReplicatedStorage/{at}"));
+        for side in day.stand()? {
+            assert_eq!(Vec::from_iter(side), wanted, "{command}");
+        }
+        assert_eq!(day.studio.borrow().nodes.len(), 5, "{command}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()> {
     let folder = "src/ReplicatedStorage";
@@ -8162,12 +8198,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 29] = [
+    const FAILED: [u64; 30] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914,
+        8900000914, 1800050096,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
