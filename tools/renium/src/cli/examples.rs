@@ -133,7 +133,10 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "Examples:\n  rbx so Place.rbxl\n  rbx so 123:456\n  rbx so Place.rbxl --headless",
     ),
     ("ro", "Examples:\n  rbx ro Place.rbxl\n  rbx --place 456 ro"),
-    ("save", "Examples:\n  rbx save\n  rbx --place lobby save"),
+    (
+        "save",
+        "Examples:\n  rbx save\n  rbx --place lobby save\n  rbx save --note \"New shop\"   # its title in the version history of a place on Roblox",
+    ),
     ("sx", "Examples:\n  rbx sx --save"),
     ("status", "Examples:\n  rbx status --all"),
     ("upd", "Examples:\n  rbx upd"),
@@ -210,9 +213,13 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "gm",
-        "Examples:\n  rbx gm \"small wooden cabin\" --size 24,16,20 --wait-job\n  rbx gm \"treasure chest\" --part Box --part Lid --max-triangles 4000 --parent ReplicatedStorage.Props --name Chest --wait-job",
+        "Examples:\n  rbx gm \"small wooden cabin\" --size 24,16,20 --wait-job\n  rbx gm \"treasure chest\" --part Box --part Lid --max-triangles 4000 --parent ReplicatedStorage.Props --name Chest --wait-job\n  rbx gm \"wooden ladder\" --kind parts --name Ladder --wait-job\n  rbx gm \"a person waves\" --kind animation --seconds 2 --wait-job\n  rbx gm \"rusty metal\" --kind texture --on Workspace.Crate",
     ),
     ("js", "Examples:\n  rbx js job-id --wait-seconds 30"),
+    (
+        "tool",
+        "Examples:\n  rbx tool\n  rbx tool segment_mesh --about\n  rbx tool segment_mesh instance_path=Workspace.Chest 'parts=[\"lid\",\"box\"]'",
+    ),
     (
         "iu",
         "Uploads go through Open Cloud with an API key (`rbx oc key add NAME`, or ROBLOX_API_KEY), without one or with --login under the login of the open Studio.\n\nExamples:\n  rbx iu icon.png\n  rbx iu hit.ogg crate.glb shop.png --group 123456\n  rbx iu --manifest assets.json   # [{\"source\":\"assets/shop.png\",\"name\":\"Shop\"}]\n  rbx iu --stage hit.ogg   # try it in Studio before uploading",

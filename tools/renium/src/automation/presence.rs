@@ -131,7 +131,8 @@ fn starts_from_edit(operation: u16, parameters: &Value, opens: bool) -> bool {
                 | op::ASSET_INSERT
                 | op::GENERATE_MODEL
                 | op::PLACE_SNAPSHOT
-        ) || opens
+        ) || operation == op::STUDIO_TOOL && parameters["place"].is_object()
+            || opens
             || operation == op::DEVICE
                 && !matches!(parameters["action"].as_str(), Some("status" | "off"))
             || operation == op::PLAY_STOP && parameters["restart"] == true

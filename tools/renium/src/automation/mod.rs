@@ -41,6 +41,7 @@ mod script_query;
 pub(crate) mod sounds;
 mod stdio_proxy;
 pub(crate) mod studio_args;
+pub(crate) mod studio_tool;
 mod texts;
 pub(crate) mod tools;
 pub(crate) mod turn;

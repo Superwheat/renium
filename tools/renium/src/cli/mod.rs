@@ -1048,10 +1048,20 @@ pub(super) enum Commands {
         about = "Insert a Creator Store asset"
     )]
     AssetInsert(AssetInsertArgs),
-    #[command(name = "gm", alias = "generate-model", about = "Generate a model")]
+    #[command(
+        name = "gm",
+        alias = "generate-model",
+        about = "Generate a model, animation, avatar or texture with AI"
+    )]
     GenerateModel(GenerateModelArgs),
     #[command(name = "js", alias = "job-status", about = "Read a creator job")]
     JobStatus(JobStatusArgs),
+    #[command(
+        name = "tool",
+        alias = "studio-tool",
+        about = "Run a tool of Studio's own MCP server, or list them"
+    )]
+    Tool(ToolArgs),
     #[command(
         name = "iu",
         alias = "image-upload",
@@ -2295,28 +2305,70 @@ pub(super) struct AssetInsertArgs {
     pub(super) bridge: BridgeConnectionArgs,
 }
 
+/// What `rbx gm` makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum MadeKind {
+    Mesh,
+    #[value(help = "A ProceduralModel of simple parts")]
+    Parts,
+    #[value(help = "An R15 animation, published for its asset ID")]
+    Animation,
+    #[value(help = "A rigged R15 character")]
+    Avatar,
+    #[value(help = "A new look for the MeshPart or Model at --on")]
+    Texture,
+}
+
+impl MadeKind {
+    pub(crate) fn name(self) -> String {
+        let value = clap::ValueEnum::to_possible_value(&self);
+        value.map_or_else(String::new, |value| value.get_name().to_string())
+    }
+}
+
 #[derive(Parser)]
-pub(super) struct GenerateModelArgs {
-    #[arg(help = "Description of the model to generate")]
+pub(crate) struct ToolArgs {
+    #[arg(help = "Tool to run; without one they are listed", value_name = "TOOL")]
+    pub(crate) name: Option<String>,
+    #[arg(
+        help = "Arguments of the tool, or one JSON object with all of them",
+        value_name = "NAME=VALUE"
+    )]
+    pub(crate) arguments: Vec<String>,
+    #[arg(help = "Show what the tool does and takes instead", long)]
+    pub(crate) about: bool,
+    #[arg(
+        help = "Wait up to this long for the answer, 100 by default and at most 120; then `rbx js` has it",
+        long,
+        value_name = "SECONDS"
+    )]
+    pub(crate) wait_job: Option<f64>,
+    #[command(flatten)]
+    pub(crate) bridge: BridgeConnectionArgs,
+}
+
+#[derive(Parser)]
+pub(crate) struct GenerateModelArgs {
+    #[arg(help = "Description of what to generate")]
     pub(super) prompt: Option<String>,
+    #[arg(help = "What to make", long, value_enum, default_value = "mesh")]
+    pub(super) kind: MadeKind,
+    #[arg(
+        help = "Reference picture, a PNG or JPEG file",
+        long,
+        value_name = "FILE"
+    )]
+    pub(super) image: Option<PathBuf>,
     #[arg(
         help = "Reference image asset ID",
         long,
         value_parser = crate::cloud::assets::named::given_id
     )]
     pub(super) image_asset_id: Option<NonZeroU64>,
-    #[arg(
-        help = "Parent path in Studio; missing folders are made",
-        long,
-        default_value = "Workspace"
-    )]
-    pub(super) parent: String,
-    #[arg(
-        help = "Name of the generated model",
-        long,
-        default_value = "GeneratedModel"
-    )]
-    pub(super) name: String,
+    #[arg(help = "Parent path in Studio; missing folders are made", long)]
+    pub(super) parent: Option<String>,
+    #[arg(help = "Name of what is generated", long)]
+    pub(super) name: Option<String>,
     #[arg(
         help = "Size in studs",
         long,
@@ -2337,6 +2389,21 @@ pub(super) struct GenerateModelArgs {
     pub(super) segmentation: Option<String>,
     #[arg(help = "Leave parts unanchored", long)]
     pub(super) unanchored: bool,
+    #[arg(help = "Length of the animation, 1 to 30", long)]
+    pub(super) seconds: Option<f64>,
+    #[arg(
+        help = "Asset ID of an R6 animation to remake for R15",
+        long,
+        value_name = "ID",
+        value_parser = crate::cloud::assets::named::given_id
+    )]
+    pub(super) from: Option<NonZeroU64>,
+    #[arg(
+        help = "Path of the MeshPart or Model a texture is for",
+        long,
+        value_name = "PATH"
+    )]
+    pub(super) on: Option<String>,
     #[arg(help = "Return the job result when ready (up to 120 seconds)", long, num_args=0..=1, default_missing_value="120", value_name="SECONDS")]
     pub(super) wait_job: Option<f64>,
     #[command(flatten)]

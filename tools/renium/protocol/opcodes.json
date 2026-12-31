@@ -86,6 +86,7 @@
     { "id": 113, "name": "studio-save", "runtime": true },
     { "id": 114, "name": "studio-plugins", "runtime": true },
     { "id": 115, "name": "turn", "queued": false },
-    { "id": 116, "name": "play-model", "runtime": true }
+    { "id": 116, "name": "play-model", "runtime": true },
+    { "id": 117, "name": "studio-tool", "runtime": true, "queued": false }
   ]
 }

@@ -241,6 +241,12 @@ impl Wine {
     }
 }
 
+/// A command in the Wine of the Studio `pid`, which takes its Windows program
+/// as the first argument.
+pub(crate) fn wine_command(pid: u32) -> Result<Command> {
+    Wine::once_started_again(pid)?.command(pid)
+}
+
 /// What to say when Wine's server for this Studio hangs. One that works greets
 /// at once whoever connects to it.
 pub(crate) fn wine_stands(pid: u32) -> Option<String> {

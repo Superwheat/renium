@@ -20,7 +20,7 @@ use crate::automation::{BoundContext, Failure, op};
 use crate::bytecode::references::PlacedStores;
 use crate::cli::{
     AssetInsertArgs, AssetSearchArgs, BridgeConnectionArgs, GenerateModelArgs, JobStatusArgs,
-    ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
+    MadeKind, ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
 };
 use crate::cloud::assets::named;
 use crate::editor::paths::infer_source_script;
@@ -380,7 +380,7 @@ pub(crate) fn asset_insert_command(
     Ok(())
 }
 
-fn model_size(value: &str) -> anyhow::Result<[f64; 3]> {
+pub(super) fn model_size(value: &str) -> anyhow::Result<[f64; 3]> {
     let values = value
         .split([',', 'x', 'X'])
         .map(str::trim)
@@ -399,9 +399,10 @@ pub(crate) fn generate_model_command(
     args: GenerateModelArgs,
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
-    if args.prompt.as_deref().is_none_or(str::is_empty) && args.image_asset_id.is_none() {
-        anyhow::bail!("Provide a prompt, --image-asset-id, or both");
+    if args.kind != MadeKind::Mesh || args.image.is_some() {
+        return print_job(super::studio_tool::generate(&args, project)?, project);
     }
+    super::studio_tool::check(&args)?;
     if let Some(max_triangles) = args.max_triangles
         && !(12..=20_000).contains(&max_triangles)
     {
@@ -413,8 +414,8 @@ pub(crate) fn generate_model_command(
         json!({
             "prompt": args.prompt,
             "imageAssetId": args.image_asset_id.map(|id| id.get()),
-            "parentPath": args.parent,
-            "name": args.name,
+            "parentPath": args.parent.as_deref().unwrap_or("Workspace"),
+            "name": args.name.as_deref().unwrap_or("GeneratedModel"),
             "size": args.size.as_deref().map(model_size).transpose()?,
             "maxTriangles": args.max_triangles,
             "generateTextures": args.generate_textures,
@@ -428,10 +429,20 @@ pub(crate) fn generate_model_command(
     print_json_output(&made, false)
 }
 
+/// Prints what a tool of Studio answered, with what it made in the files.
+fn print_job(mut answer: Value, project: Option<&Path>) -> anyhow::Result<()> {
+    add_to_files(&mut answer, project)?;
+    print_json_output(&answer, false)
+}
+
 pub(crate) fn job_status_command(
     args: JobStatusArgs,
     project: Option<&Path>,
 ) -> anyhow::Result<()> {
+    if crate::studio::automation::roblox_tools::is_job(&args.job_id) {
+        let answer = super::studio_tool::job_answer(project, &args.job_id, args.wait_seconds)?;
+        return print_job(answer, project);
+    }
     let job = creator_command(
         op::JOB_STATUS,
         project,

@@ -72,6 +72,7 @@ mod recording_picture;
 pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
+pub(crate) mod roblox_tools;
 mod samples;
 pub(crate) mod saves;
 pub(crate) mod sessions;

@@ -76,8 +76,16 @@ pub(crate) struct CloudResponse {
 
 pub(crate) enum CloudAuth {
     Anonymous,
-    ApiKey { secret: String, name: String },
-    OAuth { token: String, name: String },
+    ApiKey {
+        secret: String,
+        name: String,
+    },
+    OAuth {
+        token: String,
+        name: String,
+    },
+    /// Studio sends the request, with what the user allows an agent there.
+    Studio,
 }
 
 impl CloudAuth {
@@ -103,8 +111,11 @@ impl CloudAuth {
                 name: format!("the OAuth token in {oauth_env}"),
             })
         } else {
-            let (secret, name) = api_key(key_env, next)?;
-            Ok(Self::ApiKey { secret, name })
+            match api_key(key_env, next)? {
+                Some((secret, name)) => Ok(Self::ApiKey { secret, name }),
+                None if super::studio::offered() => Ok(Self::Studio),
+                None => Err(no_key(key_env, next)),
+            }
         }
     }
 
@@ -114,7 +125,7 @@ impl CloudAuth {
         let keyed = KEYED_AGENT.get_or_init(|| agent_builder().redirects(0).build());
         let request = keyed.request(method, url);
         match self {
-            Self::Anonymous => request,
+            Self::Anonymous | Self::Studio => request,
             Self::ApiKey { secret, .. } => request.set("x-api-key", secret),
             Self::OAuth { token, .. } => request.set("Authorization", &format!("Bearer {token}")),
         }
@@ -143,13 +154,14 @@ impl CloudAuth {
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Anonymous => "no credential",
+            Self::Studio => "the permissions of the open Studio",
             Self::ApiKey { name, .. } | Self::OAuth { name, .. } => name,
         }
     }
 
     fn secret(&self) -> Option<&str> {
         match self {
-            Self::Anonymous => None,
+            Self::Anonymous | Self::Studio => None,
             Self::ApiKey { secret, .. } => Some(secret.as_str()),
             Self::OAuth { token, .. } => Some(token.as_str()),
         }
@@ -204,8 +216,8 @@ pub(crate) fn agent() -> &'static ureq::Agent {
 
 /// An API key's secret and the name it goes by. `--key NAME` wins, then the
 /// environment variable, then the stored default key, so a key added once
-/// with `rbx oc key add` works from any shell.
-fn api_key(env_name: &str, next: &str) -> Result<(String, String), Failure> {
+/// with `rbx oc key add` works from any shell. `None` where there is no key.
+fn api_key(env_name: &str, next: &str) -> Result<Option<(String, String)>, Failure> {
     let stored = |name: Option<&str>| {
         super::keys::secret(name)
             .map_err(|error| Failure::new("cloud_auth", format!("{error:#}"), false, next))
@@ -219,13 +231,13 @@ fn api_key(env_name: &str, next: &str) -> Result<(String, String), Failure> {
                 next,
             )
         })?;
-        return Ok((secret, format!("the stored key {name}")));
+        return Ok(Some((secret, format!("the stored key {name}"))));
     }
     if let Some(value) = environment_value(env_name)
         .map(|value| super::keys::clean_secret(&value).to_string())
         .filter(|value| !value.is_empty())
     {
-        return Ok((value, format!("the key in {env_name}")));
+        return Ok(Some((value, format!("the key in {env_name}"))));
     }
     // A caller that names its own variable chose that key; never substitute the
     // stored default, which may reach other experiences.
@@ -237,17 +249,24 @@ fn api_key(env_name: &str, next: &str) -> Result<(String, String), Failure> {
             next,
         ));
     }
-    if let Some((name, secret)) = stored(None)? {
-        return Ok((secret, format!("the stored default key {name}")));
-    }
-    Err(Failure::new(
+    let stored = stored(None)?;
+    Ok(stored.map(|(name, secret)| (secret, format!("the stored default key {name}"))))
+}
+
+fn no_key(env_name: &str, next: &str) -> Failure {
+    Failure::new(
         "cloud_auth",
         format!(
             "No Open Cloud API key: {env_name} is not set and no key is stored; add one with `rbx oc key add NAME`"
         ),
         false,
         next,
-    ))
+    )
+}
+
+/// Whether `rbx oc` has to do without an API key.
+pub(super) fn keyless(key_env: &str) -> bool {
+    matches!(api_key(key_env, "cloud"), Ok(None))
 }
 
 /// A public Roblox endpoint (no credentials), parsed as JSON.
@@ -491,7 +510,7 @@ pub(crate) fn execute_authorized(
 }
 
 pub(crate) fn introspect_key(key_env: &str) -> Result<Value, Failure> {
-    let (key, name) = api_key(key_env, "cloud key")?;
+    let (key, name) = api_key(key_env, "cloud key")?.ok_or_else(|| no_key(key_env, "cloud key"))?;
     let auth = CloudAuth::ApiKey {
         secret: key.clone(),
         name,
@@ -655,6 +674,7 @@ fn execute_request(
             Ok(Duration::from_secs(seconds))
         })
         .transpose()?;
+    let studio = matches!(auth, CloudAuth::Studio);
     let send = || {
         let mut outgoing = auth.request(&method, &url);
         if let Some(timeout) = timeout {
@@ -700,7 +720,35 @@ fn execute_request(
         }
     };
     let reads = matches!(method.as_str(), "GET" | "HEAD");
-    let response = match patiently(reads, send) {
+    let answer = if studio {
+        let unfit = [
+            (method == "HEAD", "HEAD request"),
+            (!headers.is_empty(), "headers"),
+            (
+                request.if_match.is_some() || request.if_none_match.is_some(),
+                "ETag",
+            ),
+            (raw.is_some(), "file as the whole body"),
+            (url_encoded.is_some(), "URL-encoded body"),
+            (custom_json.is_some(), "content type of its own"),
+        ];
+        if let Some((_, what)) = unfit.iter().find(|(unfit, _)| *unfit) {
+            return Err(super::studio::unsent(&format!("Studio takes no {what}")));
+        }
+        let form = multipart
+            .is_some()
+            .then_some([&request.form, &request.json_parts]);
+        Ok(super::studio::send(
+            &method,
+            &url,
+            request.body.as_ref(),
+            form,
+            &request.files,
+        )?)
+    } else {
+        patiently(reads, send)
+    };
+    let response = match answer {
         Ok(response) => response,
         Err(error) => match *error {
             ureq::Error::Status(_, response) => response,
@@ -717,6 +765,7 @@ fn execute_request(
             }
         },
     };
+    let refused = studio && matches!(response.status(), 401 | 403);
     let success = (200..300).contains(&response.status());
     let response = if success {
         if let Some(path) = request.output_file.as_deref() {
@@ -735,13 +784,12 @@ fn execute_request(
             429 | 500..=599 => ("cloud_http", true),
             _ => ("cloud_http", false),
         };
-        return Err(Failure::new(
-            code,
-            format!("Roblox returned HTTP {}", response.status),
-            retry,
-            "cloud",
-        )
-        .detail(json!({
+        let status = response.status;
+        let message = match refused {
+            true => super::studio::refusal(status),
+            false => format!("Roblox returned HTTP {status}"),
+        };
+        return Err(Failure::new(code, message, retry, "cloud").detail(json!({
             "status": response.status,
             "headers": response.headers,
             "body": response.body,
