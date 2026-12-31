@@ -5295,6 +5295,95 @@ fn a_new_script_where_another_was_gets_an_id_of_its_own() -> Result<()> {
 }
 
 #[test]
+fn what_a_pull_took_out_half_moved_stays_one_when_the_files_get_it_back() -> Result<()> {
+    for class in ["StringValue", "Folder", "ModuleScript"] {
+        for edited in [false, true] {
+            for command in ["ps", "lon", "pl"] {
+                let what = format!("{class}, edited {edited}, {command}");
+                let fixture = day_fixture()?;
+                let mut day = day_of(
+                    &fixture,
+                    &[
+                        ("kit", "Kit", "Folder", "root"),
+                        ("gone", "Gone", class, "kit"),
+                        ("in", "In", "StringValue", "gone"),
+                        ("to", "To", "ObjectValue", "kit"),
+                        ("bag", "Bag", "Folder", "root2"),
+                    ],
+                )?;
+                for (id, value) in [("in", "i"), ("to", "gone")] {
+                    day.studio.borrow_mut().nodes.get_mut(id).unwrap().value = Some(value.into());
+                }
+                day.run("pl")?;
+                let before = day.files()?;
+                {
+                    let nodes = &mut day.studio.borrow_mut().nodes;
+                    nodes.get_mut("gone").unwrap().parent = Some("bag".into());
+                    if edited {
+                        nodes.get_mut("in").unwrap().value = Some("mine".into());
+                    }
+                }
+                day.run("pl ReplicatedStorage")?;
+                let after = day.files()?;
+                let paths = (after.entries.keys().chain(before.entries.keys())).cloned();
+                apply_snapshot_paths(&day.root, &paths.collect(), &before)?;
+                for command in [command, "lon", "pl"] {
+                    day.run(command).with_context(|| what.clone())?;
+                }
+                for side in day.stand()? {
+                    let held = side.iter().filter(|path| path.contains("Gone"));
+                    let held = held.map(String::as_str).collect::<Vec<_>>();
+                    let there = ["ServerStorage/Bag/Gone", "ServerStorage/Bag/Gone/In"];
+                    assert_eq!(held, there, "{what}");
+                }
+                let studio = day.studio.borrow();
+                let value = |id: &str| studio.nodes[id].value.clone().unwrap_or_default();
+                let mine = if edited { "mine" } else { "i" };
+                assert_eq!([value("in"), value("to")], [mine, "gone"], "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn what_studio_deleted_comes_back_when_the_files_get_it_back() -> Result<()> {
+    for class in ["Folder", "ModuleScript"] {
+        for command in ["ps", "lon"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("kit", "Kit", "Folder", "root"),
+                    ("gone", "Gone", class, "kit"),
+                    ("bag", "Bag", "Folder", "root2"),
+                ],
+            )?;
+            let before = day.files()?;
+            {
+                let nodes = &mut day.studio.borrow_mut().nodes;
+                nodes.remove("gone");
+                let mut new = nodes["bag"].clone();
+                (new.name, new.parent) = ("Gone".into(), Some("bag".into()));
+                nodes.insert("other".into(), new);
+            }
+            day.run("pl ReplicatedStorage")?;
+            let after = day.files()?;
+            let paths = (after.entries.keys().chain(before.entries.keys())).cloned();
+            apply_snapshot_paths(&day.root, &paths.collect(), &before)?;
+            day.run(command)?;
+            for side in day.stand()? {
+                assert!(
+                    side.contains("ReplicatedStorage/Kit/Gone"),
+                    "{class}, {command}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<()> {
     let after = [
         &["pl"][..],
