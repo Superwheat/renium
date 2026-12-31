@@ -19,6 +19,7 @@ use crate::system::files::{
     SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, as_in_project, create_unique_directory,
     exact_path_key as path_slash, path_key, sanitize_name,
 };
+use crate::system::listing::{held_once, is_private};
 
 use super::config::{LoadedProject, MappedPart, OwnParts};
 
@@ -28,7 +29,8 @@ struct StoreLayout {
     project: PathBuf,
     source: PathBuf,
     mapped: Arc<Mapped>,
-    /// The command that searched its folders for stores at their old places.
+    /// The command that searched its folders for stores at their old places, or
+    /// the `ListedOnce` in a program that serves.
     searched: Option<u64>,
     /// Whether it is only a part of the project that maps it.
     nested: bool,
@@ -76,7 +78,7 @@ pub(crate) fn prepare(loaded: &LoadedProject, nested: bool) -> Result<()> {
         project: absolutize_for_daemon(&loaded.root),
         source: absolutize_for_daemon(&loaded.root.join(&loaded.project.source_root)),
         mapped: Arc::default(),
-        searched: crate::app::context::command(),
+        searched: crate::app::context::command().or_else(crate::system::listing::holding),
         nested,
     };
     let instances = layout.project.join("instances");
@@ -90,10 +92,16 @@ pub(crate) fn prepare(loaded: &LoadedProject, nested: bool) -> Result<()> {
     let own = super::config::own_parts(loaded)?;
     let known = layout_for_source(&layout.source).filter(|known| known.project == layout.project);
     let stands = |mapped: &&Arc<Mapped>| mapped.own == own && mapped.looks.stand();
-    let mapped = known.as_ref().map(|known| &known.mapped).filter(stands);
-    layout.mapped = match mapped {
-        Some(mapped) => Arc::clone(mapped),
-        None => Arc::new(Mapped::of(own, &layout, &instances)?),
+    let look = || {
+        let mapped = known.as_ref().map(|known| &known.mapped).filter(stands);
+        mapped.map_or_else(
+            || Mapped::of(own.clone(), &layout, &instances).map(Arc::new),
+            |mapped| Ok(Arc::clone(mapped)),
+        )
+    };
+    layout.mapped = match is_private(&layout.project) {
+        true => look()?,
+        false => held_once((layout.project.clone(), own.clone()), |_| true, look)?,
     };
     // A command loads its project a dozen times, and searches it once.
     let is_searched = known.is_some_and(|known| {

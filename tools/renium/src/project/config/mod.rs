@@ -89,11 +89,13 @@ pub use projection::{
 };
 #[cfg(test)]
 pub(crate) use syncback::parts_of_mapped;
+pub(crate) use syncback::{
+    PushedServices, mirrored_store, projected_settings_writes, syncback_project_projection,
+};
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
     stage_adapter_syncback_projection, watch_adapters,
 };
-pub(crate) use syncback::{mirrored_store, projected_settings_writes, syncback_project_projection};
 pub use syncback::{syncback_project_adapters, syncback_project_adapters_from_root};
 pub(crate) use validation::{validate_project, validate_project_header, validate_project_targets};
 
@@ -129,10 +131,15 @@ enum ProjectionInputStamp {
 }
 static PROJECTION_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectionCacheEntry>>> = OnceLock::new();
 
-/// Ends what this process keeps of staged copies, and leaves those that no
-/// command reads to the next process.
-pub(crate) fn drop_projection_cache() -> usize {
+/// Ends what this process keeps of staged copies, as it ends itself.
+pub(crate) fn leave_staged_copies() {
     crate::snapshot::export::drop_sent_stages();
+    drop_projection_cache();
+}
+
+/// Leaves the kept copies that no command reads to the next one, or the next
+/// process.
+pub(crate) fn drop_projection_cache() -> usize {
     let Some(cache) = PROJECTION_CACHE.get() else {
         return 0;
     };
@@ -1287,6 +1294,9 @@ struct StageRecord {
     /// Instances no store of the project holds yet, such as those of new
     /// script files.
     adopted: HashSet<String>,
+    /// The scripts of the copy that no source has as they stand there, such as
+    /// those of a model, by their places in it.
+    made: BTreeSet<PathBuf>,
     /// The other services its files refer to by path.
     outward: BTreeSet<String>,
     /// Whether they refer to an instance by a Rojo id that this service does
@@ -1406,6 +1416,9 @@ struct CachedProjection {
     /// The scripts of services to compose anew that stand in the copy as at
     /// their sources already.
     standing: BTreeMap<String, HashSet<PathBuf>>,
+    /// The services to compose anew since a command wrote their stores, with
+    /// what the `made` of their records has.
+    rewritten: BTreeMap<String, BTreeSet<PathBuf>>,
     /// The files of the copy as another process left it, until one changes.
     left_files: Option<Vec<(PathBuf, ProjectionInputStamp)>>,
     /// Whether scripts that come into the copy are left at their sources.
@@ -1963,10 +1976,15 @@ const DEFAULT_PROJECTS: [&str; 2] = ["default.project.json", "default.project.js
 
 /// The project file Rojo reads for a folder.
 pub(crate) fn default_project_in(folder: &Path) -> Option<PathBuf> {
-    DEFAULT_PROJECTS
-        .map(|name| folder.join(name))
-        .into_iter()
-        .find(|path| path.is_file())
+    default_projects_of(folder).find(|path| path.is_file())
+}
+
+fn is_default_project(name: &OsStr) -> bool {
+    DEFAULT_PROJECTS.iter().any(|project| name == *project)
+}
+
+fn default_projects_of(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    DEFAULT_PROJECTS.iter().map(|name| folder.join(name))
 }
 
 fn maps_folder_projects(loaded: &LoadedProject) -> Result<bool> {
@@ -2079,10 +2097,45 @@ pub(crate) struct StagedSources<'a> {
     mappings: Vec<ProjectTargetSourceMapping>,
     /// Which of these map one file.
     files: Vec<bool>,
-    /// The folders it came by, with those that are projects of their own.
-    folders: AHashMap<PathBuf, Option<Arc<LoadedProject>>>,
-    kinds: AHashMap<PathBuf, Option<Kind>>,
+    seen: FoldersSeen,
     nested: HashMap<PathBuf, StagedSources<'static>>,
+}
+
+/// The folders on the way to files, each looked at once.
+#[derive(Default)]
+struct FoldersSeen {
+    /// Those that are projects of their own, and those that are none.
+    projects: AHashMap<PathBuf, Option<Arc<LoadedProject>>>,
+    kinds: AHashMap<PathBuf, Option<Kind>>,
+}
+
+impl FoldersSeen {
+    /// `folder_project_along` with what was seen before.
+    fn project_along(
+        &mut self,
+        loaded: &LoadedProject,
+        owner: &Path,
+        segments: &[String],
+    ) -> Result<Option<(Arc<LoadedProject>, usize)>> {
+        let (projects, kinds) = (&mut self.projects, &mut self.kinds);
+        let project_in = |folder: &Path| {
+            if let Some(known) = projects.get(folder) {
+                return Ok(known.clone());
+            }
+            let project = folder_project(loaded, folder)?.map(Arc::new);
+            projects.insert(folder.to_path_buf(), project.clone());
+            Ok(project)
+        };
+        let kind_of = |path: &Path| match kinds.get(path) {
+            Some(known) => *known,
+            None => {
+                let kind = Kind::behind(path);
+                kinds.insert(path.to_path_buf(), kind);
+                kind
+            }
+        };
+        folder_project_among(loaded, owner, segments, project_in, kind_of)
+    }
 }
 
 impl<'a> StagedSources<'a> {
@@ -2098,8 +2151,7 @@ impl<'a> StagedSources<'a> {
             files: files.collect(),
             loaded,
             mappings,
-            folders: AHashMap::new(),
-            kinds: AHashMap::new(),
+            seen: FoldersSeen::default(),
             nested: HashMap::new(),
         })
     }
@@ -2145,24 +2197,7 @@ impl<'a> StagedSources<'a> {
                 break;
             }
         }
-        let (loaded, folders, kinds) = (&self.loaded, &mut self.folders, &mut self.kinds);
-        let project_in = |folder: &Path| {
-            if let Some(known) = folders.get(folder) {
-                return Ok(known.clone());
-            }
-            let project = folder_project(loaded, folder)?.map(Arc::new);
-            folders.insert(folder.to_path_buf(), project.clone());
-            Ok(project)
-        };
-        let kind_of = |path: &Path| match kinds.get(path) {
-            Some(known) => *known,
-            None => {
-                let kind = Kind::behind(path);
-                kinds.insert(path.to_path_buf(), kind);
-                kind
-            }
-        };
-        let found = folder_project_among(loaded, &owner, rest, project_in, kind_of)?;
+        let found = self.seen.project_along(&self.loaded, &owner, rest)?;
         let Some((nested, depth)) = found else {
             return Ok(owner.join(rest.iter().collect::<PathBuf>()));
         };
@@ -2318,8 +2353,9 @@ fn resolve_project_write_segments_inner(
     })
 }
 
-pub fn project_source_to_staged_paths(
+pub(crate) fn project_source_to_staged_paths(
     loaded: &LoadedProject,
+    places: &mut StagedPlaces<'_>,
     source: &Path,
     stage_root: &Path,
 ) -> Result<Vec<PathBuf>> {
@@ -2335,7 +2371,7 @@ pub fn project_source_to_staged_paths(
         true => mapped.to_path_buf(),
         false => file_target_destination(loaded, source, mapped),
     };
-    for relative in project_source_to_staged_relatives(loaded, source)? {
+    for relative in places.of_source(source)? {
         let mapped = stage_root.join(&relative);
         if mapped.is_file() {
             paths.push(mapped);
@@ -2429,74 +2465,98 @@ pub fn project_source_to_staged_relatives(
     loaded: &LoadedProject,
     source: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let source = absolute_path(source);
-    if let Some(service) =
-        super::storage::service_for_store(&loaded.root.join(&loaded.project.source_root), &source)
-    {
-        return Ok(vec![
-            PathBuf::from(service).join(crate::system::files::SERVICE_SETTINGS_FILE_NAME),
-        ]);
-    }
-    let mut mapped = Vec::new();
-    source_to_staged_into(loaded, &source, Path::new(""), false, &mut mapped)?;
-    mapped.sort();
-    mapped.dedup();
-    Ok(mapped)
+    StagedPlaces::of(loaded)?.of_source(source)
 }
 
-fn source_to_staged_into(
-    loaded: &LoadedProject,
-    source: &Path,
-    target: &Path,
-    mounted: bool,
-    mapped: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let mut owners = project_target_source_mappings(loaded, mounted)?
-        .into_iter()
-        .map(|mapping| {
-            (
-                absolute_path(&mapping.source),
-                mapping.target.iter().collect::<PathBuf>(),
-                mapping.apart,
-            )
+/// Leads the files of a project to their places in a staged copy. What the
+/// project maps and the folders on the way are looked at once for all of them.
+pub(crate) struct StagedPlaces<'a> {
+    loaded: Cow<'a, LoadedProject>,
+    source_root: PathBuf,
+    /// Each source with its target, and whether it is kept apart.
+    owners: Vec<(PathBuf, PathBuf, bool)>,
+    seen: FoldersSeen,
+    nested: HashMap<PathBuf, StagedPlaces<'static>>,
+}
+
+impl<'a> StagedPlaces<'a> {
+    pub(crate) fn of(loaded: &'a LoadedProject) -> Result<Self> {
+        Self::mounted(Cow::Borrowed(loaded), false)
+    }
+
+    fn mounted(loaded: Cow<'a, LoadedProject>, mounted: bool) -> Result<Self> {
+        let mappings = project_target_source_mappings(&loaded, mounted)?.into_iter();
+        let owners = mappings.map(|mapping| {
+            let target = mapping.target.iter().collect();
+            (absolute_path(&mapping.source), target, mapping.apart)
+        });
+        Ok(Self {
+            source_root: absolute_path(&loaded.root.join(&loaded.project.source_root)),
+            owners: owners.collect(),
+            loaded,
+            seen: FoldersSeen::default(),
+            nested: HashMap::new(),
         })
-        .filter(|(owner, ..)| source.starts_with(owner))
-        .collect::<Vec<_>>();
-    if owners.is_empty() {
-        let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
-        owners.extend(
-            source
-                .starts_with(&source_root)
-                .then(|| (source_root, PathBuf::new(), true)),
-        );
     }
-    let longest = owners
-        .iter()
-        .map(|(owner, ..)| owner.components().count())
-        .max();
-    owners.retain(|(owner, _, apart)| !apart || Some(owner.components().count()) == longest);
-    for (owner, owner_target, _) in owners {
-        let relative = source.strip_prefix(&owner)?;
-        let mut staged = target.join(owner_target);
-        let nested = folder_project_along(loaded, &owner, &path_segments(relative))?;
-        if let Some((nested, depth)) = nested {
-            if depth > 0 {
-                staged.extend(relative.components().take(depth - 1));
-                staged.push(nested_project_name(&nested));
-            }
-            // The folder of a library stands for the instance that it makes.
-            if source == absolute_path(&nested.root) {
-                mapped.push(staged);
-                continue;
-            }
-            source_to_staged_into(&nested, source, &staged, true, mapped)?;
-        } else if relative.as_os_str().is_empty() {
-            mapped.push(staged);
-        } else {
-            mapped.push(staged.join(relative));
+
+    pub(crate) fn of_source(&mut self, source: &Path) -> Result<Vec<PathBuf>> {
+        let source = absolute_path(source);
+        let folder = self.loaded.root.join(&self.loaded.project.source_root);
+        if let Some(service) = super::storage::service_for_store(&folder, &source) {
+            return Ok(vec![
+                PathBuf::from(service).join(crate::system::files::SERVICE_SETTINGS_FILE_NAME),
+            ]);
         }
+        let mut mapped = Vec::new();
+        self.below(&source, Path::new(""), &mut mapped)?;
+        mapped.sort();
+        mapped.dedup();
+        Ok(mapped)
     }
-    Ok(())
+
+    fn below(&mut self, source: &Path, target: &Path, mapped: &mut Vec<PathBuf>) -> Result<()> {
+        let mut owners = (self.owners.iter())
+            .filter(|(owner, ..)| source.starts_with(owner))
+            .cloned()
+            .collect::<Vec<_>>();
+        if owners.is_empty() && source.starts_with(&self.source_root) {
+            owners.push((self.source_root.clone(), PathBuf::new(), true));
+        }
+        let longest = owners
+            .iter()
+            .map(|(owner, ..)| owner.components().count())
+            .max();
+        owners.retain(|(owner, _, apart)| !apart || Some(owner.components().count()) == longest);
+        for (owner, owner_target, _) in owners {
+            let relative = source.strip_prefix(&owner)?;
+            let mut staged = target.join(owner_target);
+            let segments = path_segments(relative);
+            let nested = (self.seen).project_along(&self.loaded, &owner, &segments)?;
+            if let Some((nested, depth)) = nested {
+                if depth > 0 {
+                    staged.extend(relative.components().take(depth - 1));
+                    staged.push(nested_project_name(&nested));
+                }
+                // The folder of a library stands for the instance that it makes.
+                if source == absolute_path(&nested.root) {
+                    mapped.push(staged);
+                    continue;
+                }
+                let nested = match self.nested.entry(nested.path.clone()) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => {
+                        new.insert(StagedPlaces::mounted(Cow::Owned((*nested).clone()), true)?)
+                    }
+                };
+                nested.below(source, &staged, mapped)?;
+            } else if relative.as_os_str().is_empty() {
+                mapped.push(staged);
+            } else {
+                mapped.push(staged.join(relative));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Those of `files`, the script files under the source folder `folder`, that
@@ -3284,7 +3344,9 @@ pub fn run_explain_path(args: ExplainPathArgs, global_project: Option<&Path>) ->
     let services = services_of_source(&loaded, &absolute)?;
     let named = services.iter().map(String::as_str).collect::<Vec<_>>();
     let projection = stage_some(&loaded, own.as_ref().as_ref(), &named, false)?;
-    let staged_absolute = project_source_to_staged_paths(&loaded, &absolute, projection.root())?;
+    let places = &mut StagedPlaces::of(&loaded)?;
+    let staged_absolute =
+        project_source_to_staged_paths(&loaded, places, &absolute, projection.root())?;
     let staged_paths = staged_absolute
         .iter()
         .map(|path| {
@@ -3868,7 +3930,9 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let loaded = LoadedProject::new(path, root, project);
-    super::git_filter::keep_set_up(&loaded.root);
+    if !is_private(&loaded.root) {
+        super::git_filter::keep_set_up(&loaded.root);
+    }
     super::storage::prepare(&loaded, false)?;
     cache_script_naming(&loaded.root.join(&loaded.project.source_root), &loaded);
     Ok(Some(loaded))
@@ -3889,7 +3953,7 @@ pub(crate) struct MappedPart {
 
 /// What the file of a project itself maps, and whether a folder there can be a
 /// library, which has a project file of its own.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct OwnParts {
     parts: Vec<MappedPart>,
     nests: bool,

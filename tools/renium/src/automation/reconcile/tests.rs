@@ -1005,6 +1005,61 @@ fn studio_holds_the_last_sync_written_its_own_way() {
 }
 
 #[test]
+fn a_first_push_finds_the_copies_of_a_large_service_made_ready() -> Result<()> {
+    let root = crate::tests::support::temp_dir("made-ready");
+    let project = root.join("default.project.json");
+    let mapped = |path| json!({ "$path": path });
+    let tree = json!({
+        "$className": "DataModel",
+        "ReplicatedStorage": { "Shared": mapped("shared") },
+        "ServerScriptService": { "Server": mapped("server") },
+    });
+    fs::write(
+        &project,
+        json!({ "name": "ready", "tree": tree }).to_string(),
+    )?;
+    let mut files = Vec::new();
+    for (folder, count) in [("shared", 40), ("server", 3)] {
+        fs::create_dir(root.join(folder))?;
+        for at in 0..count {
+            let file = Path::new(folder).join(format!("M{at}.luau"));
+            fs::write(root.join(&file), "return 1")?;
+            files.push(file);
+        }
+    }
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let context = BoundContext {
+        id: 1,
+        initialized: true,
+        project: text(&project),
+        root: text(&root),
+        experience: String::new(),
+        source: text(&root.join("src")),
+        resource_lease: None,
+        place_id: None,
+        game_id: None,
+        selector: String::new(),
+        runtime_id: None,
+        plugin_build: None,
+        fingerprint: String::new(),
+    };
+    let _selection = bound_context::select_for_thread(&context);
+    let services = services_to_make_ready(&context, files.iter())?;
+    assert_eq!(services, ["ReplicatedStorage"]);
+    make_ready_to_send(&context, &services[0])?;
+    let copies = |folder: PathBuf| {
+        let listing = crate::system::listing::Listing::anew(&folder);
+        let files = listing.under(&folder).iter();
+        files.filter(|path| path.ends_with("M39.luau")).count()
+    };
+    assert_eq!(copies(root.join(".renium")), 1, "the copy to send");
+    let composed = fs::canonicalize(&root)?.join("ReplicatedStorage");
+    let composed = config::leave_projection(&composed);
+    assert_eq!(copies(composed), 1, "the service put together");
+    Ok(())
+}
+
+#[test]
 fn studio_checkpoint_requires_uninterrupted_clean_tracking() {
     let context = BoundContext {
         id: 1,

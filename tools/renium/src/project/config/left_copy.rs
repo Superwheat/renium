@@ -165,6 +165,7 @@ pub(super) fn take(
         inputs: Arc::new(inputs),
         services: left.services,
         standing: BTreeMap::new(),
+        rewritten: BTreeMap::new(),
         left_files: Some(left.files),
         lends: false,
     })

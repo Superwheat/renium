@@ -1,6 +1,7 @@
 //! What files hold, shared by all who read them: a file that stands as it was
 //! last read is not read again while anyone holds what it had.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Deref;
@@ -13,7 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use sha2::{Digest, Sha256};
 
-use super::files::hex;
+use super::files::{hex, is_kept_stage};
+use super::listing::is_private;
 
 struct Content {
     bytes: Vec<u8>,
@@ -163,6 +165,59 @@ impl Memory {
             round: memory.round,
         };
         memory.files.insert(path.to_path_buf(), held);
+    }
+}
+
+/// A written store of up to this size is kept in memory for whoever reads it
+/// next: Windows looks through a file that was written, and the first read
+/// waits for that, up to 30 ms.
+pub(crate) const FEW_BYTES: usize = 256 * 1024;
+
+type Written = (PathBuf, Stamp, Arc<Vec<u8>>);
+
+/// The stores this process wrote last into its private copies of projects.
+static OWN: Mutex<VecDeque<Written>> = Mutex::new(VecDeque::new());
+
+/// Whether `path` is a store that only this process writes to, so that a write
+/// right after another, which can leave the stamp as it is, is one of its own.
+fn is_own(path: &Path) -> bool {
+    path.extension().is_some_and(|it| it == "renium") && (is_private(path) || is_kept_stage(path))
+}
+
+/// Keeps the `bytes` that this process just wrote to `path` where that is a
+/// store in a private copy: whoever writes one there says so.
+pub(crate) fn note_own(path: &Path, bytes: &[u8]) {
+    const KEPT: usize = 16 * FEW_BYTES;
+    forget_own(path);
+    let few = || is_own(path) && bytes.len() <= FEW_BYTES;
+    let Some(stamp) = few().then(|| Seen::at(path).ok()?.stamp).flatten() else {
+        return;
+    };
+    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+    own.push_back((path.to_path_buf(), stamp, Arc::new(bytes.to_vec())));
+    while own.iter().map(|(.., bytes)| bytes.len()).sum::<usize>() > KEPT {
+        own.pop_front();
+    }
+}
+
+/// The file at `path` gets others.
+pub(crate) fn forget_own(path: &Path) {
+    if is_own(path) {
+        let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        own.retain(|(held, ..)| held != path);
+    }
+}
+
+/// The bytes of the file at `path`, from memory where `note_own` has them.
+pub(crate) fn read_own(path: &Path) -> io::Result<Vec<u8>> {
+    let held = is_own(path).then(|| {
+        let own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = own.iter().find(|(held, ..)| held == path)?;
+        Some((held.1, Arc::clone(&held.2)))
+    });
+    match held.flatten() {
+        Some((stamp, bytes)) if Seen::at(path)?.stamp == Some(stamp) => Ok(bytes.to_vec()),
+        _ => fs::read(path),
     }
 }
 
@@ -437,7 +492,7 @@ impl<'de> Deserialize<'de> for FileBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system::files::{create_unique_directory, sha256_hex};
+    use crate::system::files::{create_unique_directory, sha256_hex, write_bytes_if_changed};
 
     #[test]
     fn a_file_that_stands_is_read_once_and_a_written_one_again() -> anyhow::Result<()> {
@@ -467,6 +522,40 @@ mod tests {
         drop((first, again));
         assert_eq!(*read(&path)?, *b"return 2");
         assert!(holds(&path, &"return 2".into())?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_written_into_a_private_copy_is_read_from_memory_while_it_stands()
+    -> anyhow::Result<()> {
+        let folder = create_unique_directory(&std::env::temp_dir(), "renium-contents")?;
+        let is_kept = |path: &Path| {
+            let own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+            own.iter().any(|(held, ..)| held == path)
+        };
+        let private = folder.join(".renium");
+        fs::create_dir(&private)?;
+        let store = private.join("Workspace.renium");
+        write_bytes_if_changed(&store, b"first")?;
+        assert!(is_kept(&store), "a store of the copy is kept");
+        assert_eq!(read_own(&store)?, b"first");
+
+        // Whatever else writes it, or a write of its own that is not told.
+        fs::write(&store, b"another")?;
+        assert_eq!(read_own(&store)?, b"another");
+        write_bytes_if_changed(&store, b"second")?;
+        crate::system::files::atomic_write_file(&store, b"fourth")?;
+        assert!(!is_kept(&store), "a file put in its place ends that");
+        assert_eq!(read_own(&store)?, b"fourth");
+        fs::remove_file(&store)?;
+        assert!(read_own(&store).is_err());
+
+        for other in [folder.join("Workspace.renium"), private.join("a.luau")] {
+            write_bytes_if_changed(&other, b"1")?;
+            assert!(!is_kept(&other), "{} is not kept", other.display());
+        }
+        write_bytes_if_changed(&store, &vec![0; FEW_BYTES + 1])?;
+        assert!(!is_kept(&store), "a large store is not kept");
         Ok(())
     }
 

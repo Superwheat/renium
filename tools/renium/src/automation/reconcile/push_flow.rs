@@ -5872,6 +5872,7 @@ pub(crate) fn services_for_snapshot_paths(
     };
     let mut services = HashSet::new();
     let loaded = std::cell::OnceCell::new();
+    let mut places = None;
     for path in paths {
         if let Some(service) = config::project_part(path)
             .map(|(_, service)| service.to_string())
@@ -5902,8 +5903,11 @@ pub(crate) fn services_for_snapshot_paths(
             else {
                 return sync_services();
             };
-            let Ok(mapped) = config::project_source_to_staged_relatives(project, &root.join(path))
-            else {
+            if places.is_none() {
+                places = config::StagedPlaces::of(project).ok();
+            }
+            let mapped = (places.as_mut()).and_then(|it| it.of_source(&root.join(path)).ok());
+            let Some(mapped) = mapped else {
                 return sync_services();
             };
             if mapped.is_empty() {
@@ -5931,6 +5935,49 @@ pub(crate) fn services_for_snapshot_paths(
     let mut services = services.into_iter().collect::<Vec<_>>();
     services.sort();
     services
+}
+
+/// The services whose first push would copy many scripts, that with the most
+/// last, of the `files` of a project that is built before it goes to Studio.
+pub(crate) fn services_to_make_ready<'a>(
+    context: &BoundContext,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> Result<Vec<String>> {
+    const MANY: usize = 32;
+    const AT_MOST: usize = 4000;
+    if !requires_temporary_stage(Path::new(&context.root))? {
+        return Ok(Vec::new());
+    }
+    let mut folders = HashMap::<&Path, (HashSet<PathBuf>, usize)>::new();
+    for file in files.filter(|path| is_source_path(path)) {
+        let folder = folders.entry(file.parent().unwrap_or(file)).or_default();
+        folder.0 = HashSet::from([file.clone()]);
+        folder.1 += 1;
+    }
+    let mut counts = BTreeMap::<String, usize>::new();
+    for (file, count) in folders.values() {
+        for service in services_for_snapshot_paths(context, file) {
+            *counts.entry(service).or_default() += count;
+        }
+    }
+    let services = counts.into_iter().map(|(service, count)| (count, service));
+    let mut services = services.collect::<Vec<_>>();
+    services.retain(|(count, _)| (MANY..=AT_MOST).contains(count));
+    services.sort_unstable();
+    Ok(services.into_iter().map(|(_, service)| service).collect())
+}
+
+/// Has the copies there that a push of `service` puts together.
+pub(crate) fn make_ready_to_send(context: &BoundContext, service: &str) -> Result<()> {
+    let _span = crate::app::profile::span("push made ready");
+    let root = Path::new(&context.root);
+    let source = bound_context::source_dir(context)?;
+    let services = [service.to_string()];
+    let stage = ExportProjectStage::create_to_send(root, &source, &services)?;
+    if let Some(loaded) = config::try_load_project(None, Some(&stage.project_root))? {
+        config::stage_pushed(&loaded, root, Some(&BTreeSet::from(services)))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn staged_context(

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2848,6 +2849,31 @@ impl SentStage {
     }
 }
 
+static SENDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// While one lives, the stages that pushes left outlast a pause in the work.
+pub(crate) struct SendsOn;
+
+impl SendsOn {
+    pub(crate) fn begin() -> Self {
+        SENDERS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for SendsOn {
+    fn drop(&mut self) {
+        SENDERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Removes the stages that pushes left where nothing sends on.
+pub(crate) fn rest_sent_stages() {
+    if SENDERS.load(Ordering::Relaxed) == 0 {
+        drop_sent_stages();
+    }
+}
+
 /// Removes the stages that pushes left.
 pub(crate) fn drop_sent_stages() {
     for (_, container) in std::mem::take(&mut *SENT_STAGES.lock_recover()) {
@@ -2913,7 +2939,8 @@ fn bring_up_to_date(
         match (stamp, wanted.get(path)) {
             (None, Some(None)) => {}
             (None, _) => fs::remove_dir(&at)?,
-            (_, wanted) if wanted != Some(stamp) => fs::remove_file(&at)?,
+            // One that is a file still is written over.
+            (Some(_), None | Some(None)) => fs::remove_file(&at)?,
             _ => {}
         }
     }
@@ -2923,7 +2950,9 @@ fn bring_up_to_date(
     for (path, _) in lacks.iter().filter(|(_, stamp)| stamp.is_none()) {
         fs::create_dir(staged_root.join(path))?;
     }
-    let files = lacks.par_iter().filter(|(_, stamp)| stamp.is_some());
+    let files = lacks.into_iter().filter(|(_, stamp)| stamp.is_some());
+    let files = files.collect::<Vec<_>>().into_par_iter();
+    let files = files.with_min_len(crate::system::files::FILES_PER_TASK);
     files.try_for_each(|(path, _)| {
         copy_isolated_file(&project_root.join(path), &staged_root.join(path))
     })?;
@@ -4788,13 +4817,15 @@ fn same_source_text(left: &Path, right: &Path) -> bool {
         .eq(crate::system::text::normalized_source_bytes(&right))
 }
 
-/// Copies one file; one deleted since its folder was listed is left out.
+/// Copies one file; one deleted since its folder was listed is left out. A
+/// save that lands meanwhile does not fail: publication compares the project
+/// with the baseline taken before the copy and refuses when the file changed.
 fn copy_isolated_file(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     if clone_file(source, destination) {
         return Ok(());
     }
-    unless_gone(copy_file_contents(source, destination))
+    unless_gone(crate::system::files::copy_over(source, destination, true))
         .map(drop)
         .with_context(|| format!("Failed to stage {}", source.display()))
 }
@@ -4830,29 +4861,6 @@ fn tell_watchers(root: &Path, relative: &Path, before: &PathMap<PublishEntryStat
     });
 }
 
-/// `fs::copy` opens its source without write sharing on Windows, so a save
-/// that lands while a background stage copy reads the file would fail. This
-/// copy lets the writer in: publication compares the project with the
-/// baseline taken before the copy and refuses when the file changed.
-#[cfg(windows)]
-fn copy_file_contents(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let input = fs::File::open(source)?;
-    let modified = input.metadata()?.modified()?;
-    let mut output = fs::File::create(destination)?;
-    std::io::copy(
-        &mut std::io::BufReader::with_capacity(1 << 20, input),
-        &mut output,
-    )?;
-    output.set_modified(modified)
-}
-
-#[cfg(not(windows))]
-fn copy_file_contents(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let modified = fs::metadata(source)?.modified()?;
-    fs::copy(source, destination)?;
-    fs::File::open(destination)?.set_modified(modified)
-}
-
 #[cfg(target_os = "macos")]
 fn clone_file(source: &Path, destination: &Path) -> bool {
     use std::ffi::CString;
@@ -4865,11 +4873,9 @@ fn clone_file(source: &Path, destination: &Path) -> bool {
         return false;
     };
     // SAFETY: both C strings remain alive for the call and contain complete filesystem paths.
-    if unsafe { libc::clonefile(c_source.as_ptr(), c_destination.as_ptr(), 0) } == 0 {
-        return true;
-    }
-    let _ = fs::remove_file(destination);
-    false
+    let clone = || unsafe { libc::clonefile(c_source.as_ptr(), c_destination.as_ptr(), 0) } == 0;
+    // It writes over no file, so one that is there goes first.
+    clone() || fs::remove_file(destination).is_ok() && clone()
 }
 
 #[cfg(unix)]

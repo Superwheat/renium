@@ -54,6 +54,25 @@ pub(crate) fn give_way() {
     }
 }
 
+/// Has this thread go before those of other programs, for short work that
+/// somebody waits for. Linux lets no program ask for that.
+pub(crate) fn go_first() {
+    #[cfg(windows)]
+    // SAFETY: the call concerns the calling thread alone.
+    unsafe {
+        use windows_sys::Win32::System::Threading as threads;
+        threads::SetThreadPriority(
+            threads::GetCurrentThread(),
+            threads::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: as above.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
 /// When this computer started: what a program wrote before that may be torn.
 pub(crate) fn computer_started() -> std::time::SystemTime {
     #[cfg(windows)]

@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::app::timing::current_millis;
 use crate::daemon::is_process_alive;
 use crate::system::LockRecover;
+use crate::system::contents;
 use crate::system::listing::Kind;
 
 pub(crate) const SERVICE_SETTINGS_FILE_NAME: &str = "__roblox_sync_settings.renium";
@@ -341,6 +342,42 @@ pub(crate) const FILES_PER_TASK: usize = if cfg!(windows) { 8 } else { 64 };
 /// `FILES_PER_TASK` for folders that are listed.
 pub(crate) const FOLDERS_PER_TASK: usize = if cfg!(windows) { 4 } else { 24 };
 
+/// Has the file at `target` hold what the one at `source` does, `alike` with its
+/// date and on a Unix its permissions. A file that is there is written over: a
+/// new one takes Windows several times as long. A save that lands meanwhile is
+/// let in, which `fs::copy` does not do there.
+pub(crate) fn copy_over(source: &Path, target: &Path, alike: bool) -> io::Result<()> {
+    const READ_WHOLE: u64 = 1 << 20;
+    let mut input = File::open(source)?;
+    let about = input.metadata()?;
+    let create = || match File::create(target) {
+        // One that cannot be written over can still be replaced.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            fs::remove_file(target)?;
+            File::create(target)
+        }
+        made => made,
+    };
+    let mut held = Vec::new();
+    if about.len() <= READ_WHOLE {
+        held.reserve_exact(about.len() as usize + 1);
+        input.read_to_end(&mut held)?;
+    }
+    let mut output = create()?;
+    output.write_all(&held)?;
+    io::copy(&mut input, &mut output)?;
+    if alike {
+        #[cfg(unix)]
+        output.set_permissions(about.permissions())?;
+        output.set_modified(about.modified()?)?;
+    }
+    drop(output);
+    if held.len() as u64 == about.len() {
+        contents::note_own(target, &held);
+    }
+    Ok(())
+}
+
 /// Removes a folder, those in it on several threads: the disk answers for one
 /// file at a time, and most of the time goes into waiting for it.
 fn remove_folder(folder: &Path) {
@@ -636,10 +673,18 @@ pub(crate) fn write_utf8_file(path: &Path, content: &str) -> Result<()> {
     write_bytes_if_changed(path, content.as_bytes())
 }
 
+/// `fs::create_dir_all`, which takes Windows six times as long as this look
+/// where the folder is there already.
+pub(crate) fn make_folder(folder: &Path) -> io::Result<()> {
+    match folder.is_dir() {
+        true => Ok(()),
+        false => fs::create_dir_all(folder),
+    }
+}
+
 pub(crate) fn write_bytes_if_changed(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
+        make_folder(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
     write_bytes_if_changed_in_existing_dir(path, content)
@@ -647,7 +692,9 @@ pub(crate) fn write_bytes_if_changed(path: &Path, content: &[u8]) -> Result<()> 
 
 pub(crate) fn write_bytes_if_changed_in_existing_dir(path: &Path, content: &[u8]) -> Result<()> {
     let prepared = PreparedFile::of(path, content)?;
-    prepared.map_or(Ok(()), PreparedFile::publish)
+    prepared.map_or(Ok(()), PreparedFile::publish)?;
+    contents::note_own(path, content);
+    Ok(())
 }
 
 /// A file that is written, but not in its place yet. It goes again where it
@@ -793,6 +840,7 @@ pub(crate) fn publish_temp(temp_path: &Path, path: &Path) -> Result<()> {
 }
 
 fn publish_temp_with_permissions(temp_path: &Path, path: &Path, was_readonly: bool) -> Result<()> {
+    contents::forget_own(path);
     let replaced = replace_file(temp_path, &written_place(path), was_readonly);
     if replaced.is_err() {
         let _ = fs::remove_file(temp_path);

@@ -594,6 +594,8 @@ pub(crate) struct EditorChangeSet {
     /// The project's script files by where the staged copy has them.
     pub(crate) staged_scripts: HashMap<String, PathBuf>,
     pub(crate) settings_writes: Vec<EditorSettingsWrite>,
+    /// The services whose stores are still to come (`write_pushed_services`).
+    pub(crate) pushed_services: Option<crate::project::config::PushedServices>,
     pub(crate) geometry_readbacks: Vec<super::native_geometry::GeometryReadback>,
     pub(crate) files_to_studio_filters_active: bool,
     // Full native replacements need only serializer omissions as property

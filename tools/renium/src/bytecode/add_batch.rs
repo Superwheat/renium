@@ -65,6 +65,7 @@ use crate::settings::bytecode::{
 use crate::settings::instance::{self as instance_api, AddInstanceSpec, PropertyScope};
 use crate::settings::tree::editor_service_root_index;
 use crate::snapshot::export::is_store_path;
+use crate::system::contents::FEW_BYTES;
 use crate::system::files::{exact_path_key, is_gone, path_key, read_file_if_present};
 
 mod keyframes;
@@ -394,6 +395,8 @@ pub(crate) struct BatchOutcome {
     pub(crate) placed: Vec<Placed>,
     /// The script files an op wrote or took.
     pub(crate) scripts: Vec<PathBuf>,
+    /// The stores it wrote, those of `FEW_BYTES`.
+    pub(crate) stores: Vec<(PathBuf, Vec<u8>)>,
 }
 
 pub(crate) struct StorePush {
@@ -509,6 +512,7 @@ pub(crate) fn run_batch(
         studio,
         placed,
         scripts,
+        ..
     } = apply_store_batch(
         ops,
         &|service| {
@@ -858,9 +862,23 @@ impl BatchLocks {
             _ => lock()?,
         };
         let mut keys = HashMap::new();
-        for file in &files {
-            let store = keys.entry(settings_lock_order_key(file));
-            store.or_insert_with(|| locked_store_key(file));
+        let ordered = files.iter().map(|file| settings_lock_order_key(file));
+        let mut spellings = HashMap::<_, BTreeSet<_>>::new();
+        for (file, key) in files.iter().zip(ordered) {
+            let alike = spellings.entry(key.to_lowercase()).or_default();
+            alike.insert((key, file));
+        }
+        for alike in spellings.into_values() {
+            let is_one = alike.len() == 1;
+            keys.extend(alike.into_iter().map(|(key, file)| {
+                // Only the disk tells whether two spellings are one store.
+                let store = if is_one {
+                    key.clone()
+                } else {
+                    locked_store_key(file)
+                };
+                (key, store)
+            }));
         }
         Ok(Self {
             keys,
@@ -2286,11 +2304,14 @@ impl BatchState<'_> {
             .into_par_iter()
             .map(|(stored, document)| stored.encode_cutting(document))
             .collect::<Vec<_>>();
-        let mut cut = Vec::new();
+        let (mut cut, mut stores) = (Vec::new(), Vec::new());
         for ((position, store), encoded) in written.zip(encoded) {
             let (mut store_writes, store_removals) = planned.remove(&position).unwrap_or_default();
             let (encoded, lost) = encoded?;
             cut.push((position, lost));
+            if encoded.len() <= FEW_BYTES {
+                stores.push((store.settings_file.clone(), encoded.clone()));
+            }
             store_writes.insert(store.settings_file.clone(), encoded);
             let adopted = (script_files[position].values())
                 .filter(|(_, adopted)| *adopted)
@@ -2332,14 +2353,15 @@ impl BatchState<'_> {
         let pushes = self.pushes();
         let scripts = script_files.into_iter().flat_map(HashMap::into_values);
         let scripts = scripts.map(|(path, _)| path).collect();
-        let stores = std::mem::take(&mut self.stores);
-        rayon::spawn(move || drop(stores));
+        let states = std::mem::take(&mut self.stores);
+        rayon::spawn(move || drop(states));
         Ok(BatchOutcome {
             result,
             pushes,
             studio,
             placed,
             scripts,
+            stores,
         })
     }
 

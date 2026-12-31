@@ -20,6 +20,7 @@ use crate::rbx::decode::{json_number_f64, nonfinite_float_from_json, nonfinite_f
 use crate::roblox::schema::MESH_SIZE_TRANSPORT_PROPERTY;
 use crate::snapshot::types::{NativeSettingsValue, ServiceState, SnapshotInstance};
 use crate::system::LockRecover;
+use crate::system::contents::read_own;
 use crate::system::files::write_bytes_if_changed;
 
 #[path = "property_edit.rs"]
@@ -561,10 +562,6 @@ impl SettingsBytecode {
     }
 
     pub(crate) fn write_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create {}", parent.display()))?;
-        }
         let bytes = encode_settings_bytecode(self)?;
         write_bytes_if_changed(path, &bytes)
     }
@@ -640,7 +637,7 @@ fn cached_settings_document(bytes: &[u8]) -> Result<Arc<SettingsBytecode>> {
 
 fn read_settings_file<T>(path: &Path, mut decode: impl FnMut(&[u8]) -> Result<T>) -> Result<T> {
     for attempt in 0..6 {
-        let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+        let bytes = read_own(path).with_context(|| format!("Failed to read {}", path.display()))?;
         match decode(&bytes) {
             Ok(document) => return Ok(document),
             Err(_) if attempt < 5 => {
