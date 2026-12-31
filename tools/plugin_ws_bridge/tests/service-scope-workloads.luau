@@ -328,11 +328,13 @@ print("Renamed service: upsert, delete and reconcile address the service by clas
 
 local targets = { ["Workspace.Held"] = {} }
 local applyProperty = extract("local function applyChangedProperty(", "local function resetProperty(", {
-	Workspace = {}, error = error, type = type, table = table,
+	Workspace = {}, error = error, type = type, table = table, game = "game",
+	typeof = function(value) return if type(value) == "table" then "Instance" else type(value) end,
+	readProperty = function(instance) return true, instance.held end,
 	isNativeRootProperty = function() return false end,
 	classHasProperty = function() return true end,
 	decodePropertyValue = function(_, _, raw) return true, targets[table.concat(raw.pathSegments, ".")] end,
-	writeDecodedProperty = function() return true end,
+	writeDecodedProperty = function(instance, _, decoded) instance.held = decoded return true end,
 	recordProtectedWrite = function(stats, change, _, name)
 		local row = { path = change.pathSegments, name = name }
 		table.insert(stats.protectedWrites, row)
@@ -346,6 +348,14 @@ end
 assert(#told.protectedWrites == 1 and told.protectedWrites[1].missing
 	and told.protectedWrites[1].notKept:find("does not have Workspace.Unsent", 1, true),
 	"a reference to something Studio does not have is told as not kept")
+for _, inGame in { true, false } do
+	local old = { IsDescendantOf = function() return inGame end }
+	local holder = { IsA = function() return false end, held = old }
+	local stats = { noops = 0, protectedWrites = {} }
+	applyProperty(holder, "Value", { _type = "Ref", pathSegments = { "Workspace", "Unsent" } }, {}, {}, stats)
+	assert(holder.held == (if inGame then old else nil) and stats.protectedWrites[1].stays == (inGame or nil),
+		"a reference keeps its old target while Studio has that and lacks the new one")
+end
 local moved = { GetFullName = function() return "StarterGui.Overlay" end }
 local reparented, reparentError = pcall(applyProperty, moved, "Parent", { _type = "Ref", pathSegments = { "CoreGui" } }, {}, {}, { noops = 0 })
 assert(not reparented and tostring(reparentError):find("Parent is not a property a push sets", 1, true),

@@ -3827,11 +3827,25 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 			error("Font target moved while its native value was decoding; retry the sync")
 		end
 	end
-	local okWrite, err = writeDecodedProperty(instance, propertyName, decoded, ctx, stats, nativeFont)
+	-- A reference stays as it is where Studio lacks its new target and still
+	-- has the old one.
+	local lacksTarget = decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table"
+	local stays = false
+	if lacksTarget then
+		local okRead, held = readProperty(instance, propertyName)
+		stays = okRead and typeof(held) == "Instance" and held:IsDescendantOf(game)
+	end
+	local okWrite, err = true, nil
+	if stays then
+		stats.noops += 1
+	else
+		okWrite, err = writeDecodedProperty(instance, propertyName, decoded, ctx, stats, nativeFont)
+	end
 	if okWrite then
-		if decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table" then
+		if lacksTarget then
 			local row = recordProtectedWrite(stats, change, "property", propertyName, rawValue)
 			row.missing = true
+			row.stays = stays or nil
 			row.notKept = `Studio does not have {table.concat(rawValue.pathSegments, ".")}; \`rbx ps\` sends both`
 		end
 		return

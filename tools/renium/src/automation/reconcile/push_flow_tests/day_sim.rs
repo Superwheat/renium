@@ -741,11 +741,10 @@ fn take_push(
         }
     }
     let placed = studio.clone();
-    for value in studio
-        .nodes
-        .values_mut()
-        .filter_map(|node| node.value.as_mut())
-    {
+    for (at, node) in &mut studio.nodes {
+        let Some(value) = node.value.as_mut() else {
+            continue;
+        };
         let (value_of, session) = value.split_once('|').unwrap_or((value, ""));
         let (id, path) = value_of.split_once('/').unwrap_or((value_of, ""));
         let own = id.split('~').next().unwrap_or(id);
@@ -769,9 +768,13 @@ fn take_push(
         // One that the push sent names the service its target stands in.
         let sent = id.split_once('~').filter(|_| known != Some(id));
         let stands = sent.is_some_and(|(_, service)| placed.service_of(target) == Some(service));
-        *value = (found_by_place.get(target).filter(|_| !stands))
-            .map_or(target, String::as_str)
-            .to_string();
+        let target =
+            (found_by_place.get(target).filter(|_| !stands)).map_or(target, String::as_str);
+        // The plugin leaves a reference as it is where its new target is missing.
+        let held = before.nodes.get(at).and_then(|node| node.value.as_deref());
+        let held =
+            held.filter(|_| node.class == "ObjectValue" && !placed.nodes.contains_key(target));
+        *value = held.unwrap_or(target).to_string();
     }
     for ((service, id), (source, path)) in sources {
         let held = held_in(studio, &service, &id);
@@ -8159,11 +8162,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 27] = [
-        1690000017, 1680000304, 1680000104, 1670000153, 1640000007, 1630000314, 1610000621,
-        1610000213, 1542000210, 1570000274, 1580000279, 1610000307, 1610000338, 1610000437,
-        1610000521, 8700000556, 8700001562, 8700002282, 8700003568, 8700003634, 8700004094,
-        8700004153, 8900000087, 8900000282, 8900000303, 8900000786, 8900000914,
+    const FAILED: [u64; 29] = [
+        1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
+        1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
+        1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
+        8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
+        8900000914,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))

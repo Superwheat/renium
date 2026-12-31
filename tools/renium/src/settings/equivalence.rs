@@ -20,7 +20,7 @@ use super::bytecode::property_edit::names_an_instance_by_id;
 use super::bytecode::{
     SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
     encode_settings_bytecode_over, for_each_reference, holds_reference,
-    is_known_default_property_value, is_reference_object,
+    is_known_default_property_value, is_null_reference_value, is_reference_object,
 };
 #[cfg(test)]
 use super::bytecode::{encode_settings_bytecode, encode_settings_bytecode_with_dense_references};
@@ -10828,7 +10828,7 @@ fn reference_path(value: &Value) -> Option<[Option<&Value>; 2]> {
 }
 
 /// The references of `files` that one of the `others` has by another path, or
-/// has no more.
+/// into its own store, or has no more.
 pub(crate) fn named_otherwise(
     files: &SettingsBytecode,
     others: &[&SettingsBytecode],
@@ -10850,9 +10850,11 @@ pub(crate) fn named_otherwise(
             let gone = gone && path[0].is_some();
             let there = others.iter().zip(&rows).map(|(other, rows)| {
                 let other = other.instances[rows[row]?].properties.get(property);
-                other.filter(
-                    |other| matches!(reference_path(other), Some(there @ [Some(_), _]) if gone || there != path),
-                )
+                other.filter(|other| match reference_path(other) {
+                    Some(there @ [Some(_), _]) => gone || there != path,
+                    Some(_) => path[0].is_some() && !is_null_reference_value(other),
+                    None => false,
+                })
             });
             let others = there.map(Option::<&Value>::cloned).collect::<Vec<_>>();
             if others.iter().any(Option::is_some) {

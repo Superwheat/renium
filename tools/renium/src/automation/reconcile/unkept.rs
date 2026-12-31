@@ -118,7 +118,7 @@ impl Unkept {
         let mut unkept = Self::deserialize(row).ok()?;
         unkept.attribute = row["kind"] == "attribute";
         unkept.differs = true;
-        if row["missing"] == true {
+        if row["missing"] == true && row["stays"] != true {
             unkept.studio = Some(Value::Null);
         }
         if unkept.reason.is_empty() {
