@@ -35,8 +35,9 @@ use crate::bytecode::explorer::watch_parent_and_exit;
 use crate::cli::BridgeDaemonArgs;
 use crate::cli::args::CursorPollArgs;
 use crate::daemon::transport::{
-    DAEMON_CONTROL_IDLE_TIMEOUT, DEFAULT_DAEMON_CONTROL_PORT, MAX_DAEMON_CONTROL_CONNECTIONS,
-    host_port, is_loopback_endpoint, normalize_loopback_host,
+    DAEMON_CONTROL_CONNECT_TIMEOUT, DAEMON_CONTROL_IDLE_TIMEOUT, DEFAULT_DAEMON_CONTROL_PORT,
+    MAX_DAEMON_CONTROL_CONNECTIONS, connect_here, host_port, is_loopback_endpoint,
+    normalize_loopback_host,
 };
 use crate::project::config;
 use crate::snapshot::export::parse_bridge_ports;
@@ -114,11 +115,17 @@ pub(super) fn cursor_poll(_args: CursorPollArgs) -> Result<()> {
 pub(super) fn bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let report_port = args.report_port;
     run_bridge_daemon(args).inspect_err(|error| {
-        let starter = report_port.map(|port| TcpStream::connect(("127.0.0.1", port)));
-        if let Some(Ok(mut starter)) = starter {
+        if let Some(Ok(mut starter)) = report_port.map(connect_to_starter) {
             let _ = write!(starter, "{error:#}");
         }
     })
+}
+
+fn connect_to_starter(port: u16) -> io::Result<TcpStream> {
+    connect_here(
+        &([127, 0, 0, 1], port).into(),
+        DAEMON_CONTROL_CONNECT_TIMEOUT,
+    )
 }
 
 fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
@@ -192,7 +199,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     crate::project::config::note_since();
     drop(turn);
     if let Some(port) = args.report_port {
-        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = connect_to_starter(port);
     }
 
     let resuming = Arc::clone(&automation_state);

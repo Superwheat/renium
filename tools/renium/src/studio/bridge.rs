@@ -19,6 +19,7 @@ use crate::app::output::without_plugin_line;
 use crate::app::timing::elapsed_ms;
 use crate::app::update;
 use crate::automation::presence::WaitNote;
+use crate::daemon::transport::connect_here;
 #[cfg(not(target_os = "linux"))]
 use crate::daemon::transport::local_tcp_ports_owned_by_pid;
 use crate::daemon::transport::normalize_loopback_host;
@@ -5347,7 +5348,7 @@ impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         for address in &self.listening {
-            let _ = TcpStream::connect_timeout(address, Duration::from_millis(250));
+            let _ = connect_here(address, Duration::from_millis(250));
         }
         {
             let cached = std::mem::take(&mut *self.verified_full_pushes.lock_recover());

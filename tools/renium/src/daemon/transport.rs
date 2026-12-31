@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Read};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -8,8 +8,7 @@ pub(crate) const DEFAULT_DAEMON_CONTROL_PORT: u16 = 8780;
 pub(crate) const MAX_DAEMON_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// A running command holds one, and many agents can work on one computer.
 pub(crate) const MAX_DAEMON_CONTROL_CONNECTIONS: usize = 512;
-/// A port that nobody holds refuses at once. One that a daemon holds can take
-/// long to answer while other programs keep every processor busy.
+/// A port that nobody holds refuses at once.
 pub(crate) const DAEMON_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DAEMON_CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DAEMON_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -91,13 +90,23 @@ pub(crate) fn is_loopback_endpoint(address: &SocketAddr) -> bool {
 }
 
 /// Connects to a port of this computer. Windows itself asks one that nobody
-/// holds again and again, for up to two seconds.
+/// holds again and again, for up to two seconds. While programs make thousands
+/// of connections, it has none left for a moment and ends a new one at once with
+/// "address in use", which tells nothing of the port that was asked.
 pub(crate) fn connect_here(address: &SocketAddr, limit: Duration) -> io::Result<TcpStream> {
-    #[cfg(windows)]
-    if windows_listens(address).is_ok_and(|listens| !listens) {
-        return Err(io::ErrorKind::ConnectionRefused.into());
+    let asked = Instant::now();
+    loop {
+        #[cfg(windows)]
+        if windows_listens(address).is_ok_and(|listens| !listens) {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        match TcpStream::connect_timeout(address, limit) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && asked.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            connected => return connected,
+        }
     }
-    TcpStream::connect_timeout(address, limit)
 }
 
 /// Whether a program listens on the port of an address.
