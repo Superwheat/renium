@@ -2162,7 +2162,7 @@ impl<'a> Day<'a> {
         gone.extend(folders.collect::<Vec<_>>());
         let mut rows = (0..document.instances.len()).collect::<Vec<_>>();
         rows.retain(|row| !gone.contains(row));
-        let Some(row) = self.rng.pick(&rows[1..]) else {
+        let Some(row) = self.rng.pick(rows.get(1..).unwrap_or_default()) else {
             return Ok("files: empty store".into());
         };
         let children = crate::settings::tree::settings_children_by_parent(&document);
@@ -8485,12 +8485,12 @@ fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
 /// A branch has other files, and other rows in the stores, all at once.
 #[test]
 fn seeded_days_with_other_branches_leave_the_work_of_both_sides() {
-    const FAILED: [u64; 34] = [
+    const FAILED: [u64; 35] = [
         1910000050, 1910000131, 1690000017, 1680000304, 1680000104, 1670000153, 1640000007,
         1630000314, 1610000621, 1610000213, 1542000210, 1570000274, 1580000279, 1610000307,
         1610000338, 1610000437, 1610000521, 8700000556, 8700001562, 8700002282, 8700003568,
         8700003634, 8700004094, 8700004153, 8900000087, 8900000282, 8900000303, 8900000786,
-        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201,
+        8900000914, 1800050096, 1800030355, 1800080137, 1800060212, 1800100201, 1800130016,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, false, true], log).map_err(|error| told(&error))
