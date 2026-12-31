@@ -1301,6 +1301,10 @@ struct StageRecord {
     /// Instances whose RunContext the project or a metadata file gives.
     #[serde(skip)]
     contexts: HashSet<String>,
+    /// Instances that have the folder of their name, as they are projects of
+    /// their own with others beside them.
+    #[serde(skip)]
+    of_projects: HashSet<String>,
     /// The scripts of the copy that no source has as they stand there, such as
     /// those of a model, by their places in it.
     made: BTreeSet<PathBuf>,
@@ -1308,6 +1312,10 @@ struct StageRecord {
     /// name, by the places of the scripts.
     #[serde(default)]
     given: BTreeMap<PathBuf, PathBuf>,
+    /// The folders that are projects of their own beside others of their name,
+    /// by their project files, each with its target.
+    #[serde(default)]
+    projects: Vec<(PathBuf, Vec<String>)>,
     /// The other services its files refer to by path.
     outward: BTreeSet<String>,
     /// Whether they refer to an instance by a Rojo id that this service does
@@ -1325,6 +1333,10 @@ struct StageRecord {
     /// Whether its scripts are left at their sources (`lent`).
     #[serde(skip)]
     lends: bool,
+    /// Whether it has folders that a file makes scripts, which a copy that
+    /// `lends` has as those.
+    #[serde(default)]
+    leaves_folders: bool,
     /// Whether files of one name are an instance each (`rows_of_folder`).
     apart: bool,
     /// The scripts of the copy that stand for one file or its data, each with
@@ -1344,6 +1356,7 @@ impl StageRecord {
             .chain(self.sidecars.iter_mut().map(|owner| &mut owner.file))
             .chain(&mut self.orphans)
             .chain(self.given.values_mut())
+            .chain(self.projects.iter_mut().map(|(project, _)| project))
             .chain(self.identities.values_mut().map(|held| &mut held.source));
         for file in files {
             if let Some(now) = moved(file) {
@@ -1507,6 +1520,10 @@ impl ProjectionStage {
 
     fn sidecars(&self) -> impl Iterator<Item = &ProjectionFieldOwner> {
         self.services.values().flat_map(|record| &record.sidecars)
+    }
+
+    fn projects(&self) -> impl Iterator<Item = &(PathBuf, Vec<String>)> {
+        self.services.values().flat_map(|record| &record.projects)
     }
 
     fn orphans(&self) -> impl Iterator<Item = &PathBuf> {
@@ -6454,7 +6471,7 @@ mod tests {
             &'a [Kind<'a>],
             &'a [(Kind<'a>, Option<usize>)],
         );
-        let cases: [Case; 10] = [
+        let cases: [Case; 11] = [
             (
                 "",
                 &["Shop.luau", "Shop.server.luau"],
@@ -6500,6 +6517,16 @@ mod tests {
                 &[module, legacy],
                 &[(local, Some(1)), (module, Some(0))],
             ),
+            (
+                "",
+                &[
+                    "Shop/default.project.json",
+                    "Shop/main.luau",
+                    "Shop.server.luau",
+                ],
+                &[folder, legacy],
+                &[(module, Some(0)), (legacy, Some(1))],
+            ),
         ];
         for (settings, files, held, wanted) in cases {
             let root = crate::tests::support::temp_dir("store-and-files");
@@ -6513,7 +6540,11 @@ mod tests {
             for file in files {
                 let file = shared.join(file);
                 fs::create_dir_all(file.parent().context("No folder")?)?;
-                fs::write(file, "return 1")?;
+                let text = match file.extension().is_some_and(|ending| ending == "json") {
+                    true => r#"{ "name": "Shop", "tree": { "$path": "main.luau" } }"#,
+                    false => "return 1",
+                };
+                fs::write(file, text)?;
             }
             let store = crate::project::storage::service_store(&shared);
             let mut document = new_store_document(&store, "")?;
@@ -6525,6 +6556,12 @@ mod tests {
                     row.properties.insert("RunContext".into(), context);
                 }
                 document.instances.push(row);
+                if held[at].0 == "Folder" {
+                    let (folder, class) = (document.instances.len() - 1, "ModuleScript".into());
+                    let id = format!("main{at}");
+                    let row = SettingsBytecodeInstance::new(id, "main".into(), class, Some(folder));
+                    document.instances.push(row);
+                }
             }
             write_store(&store, &document)?;
             let services = ["ReplicatedStorage".to_string()];
@@ -6616,6 +6653,60 @@ mod tests {
                 assert_eq!(rows, wanted, "{tree} {files:?} {folders:?}");
                 let own = OwnFiles::of(&load_project(None, Some(&root))?)?;
                 assert!(!own.hold("ReplicatedStorage"));
+                fs::remove_dir_all(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A folder that is a project of its own and the script of its name beside it
+    /// are an instance each, and each gets what is changed of it.
+    #[test]
+    fn a_project_in_a_folder_stands_beside_the_script_of_its_name() -> Result<()> {
+        let shapes = [
+            ("ReplicatedStorage", r#"{ "$path": "src" }"#),
+            (
+                "ReplicatedStorage/Shared",
+                r#"{ "Shared": { "$path": "src" } }"#,
+            ),
+        ];
+        for (place, tree) in shapes {
+            for (path, own) in [("lib", "lib/init.luau"), ("main.luau", "main.luau")] {
+                let root = crate::tests::support::temp_dir("project-beside-script");
+                let files = ["src/Lib.luau", &format!("src/Lib/{own}")].map(|file| root.join(file));
+                for file in &files {
+                    fs::create_dir_all(file.parent().context("No folder")?)?;
+                    fs::write(file, "return 0")?;
+                }
+                fs::write(
+                    root.join("default.project.json"),
+                    format!(
+                        r#"{{ "name": "x", "tree": {{ "$className": "DataModel", "ReplicatedStorage": {tree} }} }}"#
+                    ),
+                )?;
+                fs::write(
+                    root.join("src/Lib/default.project.json"),
+                    format!(r#"{{ "name": "Lib", "tree": {{ "$path": "{path}" }} }}"#),
+                )?;
+                let services = ["ReplicatedStorage".to_string()];
+                let rows = services_to_send((&root, &root), &services, &[])?;
+                let rows = rows["ReplicatedStorage"].instances.iter();
+                let rows = rows.filter(|row| row.name == "Lib" && row.class_name == "ModuleScript");
+                assert_eq!(rows.count(), 2, "{tree} {path}");
+
+                let loaded = load_project(None, Some(&root))?;
+                let stage = stage_project(&loaded)?;
+                let staged = ["Lib.luau", "Lib/init.luau"];
+                for file in staged {
+                    let file = stage.root().join(place).join(file);
+                    assert_eq!(fs::read_to_string(&file)?, "return 0");
+                    fs::write(&file, format!("return {:?}", file.file_name()))?;
+                }
+                syncback_project_projection(&loaded, &stage, None, &mut Default::default())?;
+                for (file, staged) in files.iter().zip(staged) {
+                    let wanted = format!("return {:?}", Path::new(staged).file_name());
+                    assert_eq!(fs::read_to_string(file)?, wanted, "{tree} {path}");
+                }
                 fs::remove_dir_all(root)?;
             }
         }

@@ -34,7 +34,7 @@ use super::projection::{
 use super::projection_references::{complete_outward_references, rojo_references};
 use super::syncback::{
     ProjectedPart, StagedServices, export_model_json, is_nested_project_path,
-    model_json_bytes_are_hierarchical, projection_copy, reverse_model_bytes, reverse_owners,
+    model_json_bytes_are_hierarchical, owners_in, projection_copy, reverse_model_bytes,
     reversible_bytes, stabilize_reference_indices,
 };
 use super::{
@@ -237,7 +237,7 @@ impl Composed {
             }
         }
         Ok(Self {
-            fields: projection_field_owners(loaded, &stage, &reverse_owners(loaded)?)?,
+            fields: projection_field_owners(loaded, &stage, &owners_in(loaded, &stage)?)?,
             services: StagedServices::of(stage.root(), documents),
             stage,
         })
