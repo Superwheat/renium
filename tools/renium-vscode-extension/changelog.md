@@ -40,6 +40,7 @@
 - **Folder of a module deleted from the files:** `rbx ps` takes it out of Studio as a whole. It left an empty Folder there.
 - **File saved together with a new folder beside it:** Live Sync sends it too. It could miss a `.txt`, `.csv` or other data file of the same moment until the next edit.
 - **New script after a data file was deleted:** Live Sync sends it in a project that maps whole services too. It sent no new scripts there until it started again.
+- **Script file with a new ending:** where the script has attributes or other values of its own, `rbx build` and `rbx tr` now go by the file at once when `Shop.server.luau` becomes `Shop.client.luau` or `Shop.luau`. It stayed a server script there.
 - `rbx play -s` and `rbx test` no longer give up on a start while the computer is overloaded and Studio still loads the test. They wait up to 4 minutes then, instead of 60 to 90 seconds.
 - **A Studio without a window title no longer blocks other projects.** While one was open, for example Roblox's own Studio without a window, every `rbx` command in every other project with a local place failed with "Could not read Studio's window name". Such a Studio now only counts where it can have the project's place open.
 - When a folder with an `init` file was deleted or moved away as a whole, an empty Folder of its name stayed in Studio. It goes with its scripts now, unless it holds something in Studio that is in no file.

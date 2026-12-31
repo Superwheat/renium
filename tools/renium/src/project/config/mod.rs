@@ -1298,6 +1298,9 @@ struct StageRecord {
     /// Instances no store of the project holds yet, such as those of new
     /// script files.
     adopted: HashSet<String>,
+    /// Instances whose RunContext the project or a metadata file gives.
+    #[serde(skip)]
+    contexts: HashSet<String>,
     /// The scripts of the copy that no source has as they stand there, such as
     /// those of a model, by their places in it.
     made: BTreeSet<PathBuf>,
@@ -6427,6 +6430,117 @@ mod tests {
         let ids = rows()?.into_iter().map(|row| row.0).collect::<Vec<_>>();
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The store can have instances of one name in another order than their
+    /// files, or one whose file has another ending since: each stays the one of
+    /// its file, and is what that makes it.
+    #[test]
+    fn a_store_leaves_each_file_its_instance() -> Result<()> {
+        use crate::bytecode::{add_batch::new_store_document, write_store};
+        use crate::editor::paths::{editor_run_context_value, run_context_name};
+        use crate::settings::bytecode::SettingsBytecodeInstance;
+        const NEW: &str = r#""emitLegacyScripts": false,"#;
+        let (server, client) = (("Script", "Server"), ("Script", "Client"));
+        let (legacy, module) = (("Script", "Legacy"), ("ModuleScript", ""));
+        let (local, folder) = (("LocalScript", ""), ("Folder", ""));
+        // The files, the instances the store has, and those the files make, each
+        // with the place it has in the store.
+        type Kind<'a> = (&'a str, &'a str);
+        type Case<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a [Kind<'a>],
+            &'a [(Kind<'a>, Option<usize>)],
+        );
+        let cases: [Case; 10] = [
+            (
+                "",
+                &["Shop.luau", "Shop.server.luau"],
+                &[legacy],
+                &[(module, None), (legacy, Some(0))],
+            ),
+            (
+                "",
+                &["Shop.luau", "Shop.server.luau"],
+                &[client, module],
+                &[(module, Some(1)), (client, Some(0))],
+            ),
+            (
+                "",
+                &["Shop/In.luau", "Shop.server.luau"],
+                &[legacy],
+                &[(folder, None), (legacy, Some(0))],
+            ),
+            (
+                "",
+                &["Shop.client.luau", "Shop.server.luau"],
+                &[legacy, local],
+                &[(local, Some(1)), (legacy, Some(0))],
+            ),
+            (
+                NEW,
+                &["Shop.client.luau", "Shop.server.luau"],
+                &[server],
+                &[(client, None), (server, Some(0))],
+            ),
+            (
+                NEW,
+                &["Shop.client.luau", "Shop.server.luau"],
+                &[server, client],
+                &[(client, Some(1)), (server, Some(0))],
+            ),
+            ("", &["Shop.client.luau"], &[legacy], &[(local, Some(0))]),
+            ("", &["Shop.luau"], &[server], &[(module, Some(0))]),
+            (NEW, &["Shop.client.luau"], &[server], &[(client, Some(0))]),
+            (
+                "",
+                &["Shop.luau", "Shop.client.luau"],
+                &[module, legacy],
+                &[(local, Some(1)), (module, Some(0))],
+            ),
+        ];
+        for (settings, files, held, wanted) in cases {
+            let root = crate::tests::support::temp_dir("store-and-files");
+            let shared = root.join("src/shared");
+            fs::write(
+                root.join("default.project.json"),
+                format!(
+                    r#"{{ "name": "x", {settings} "tree": {{ "$className": "DataModel", "ReplicatedStorage": {{ "Shared": {{ "$path": "src/shared" }} }} }} }}"#
+                ),
+            )?;
+            for file in files {
+                let file = shared.join(file);
+                fs::create_dir_all(file.parent().context("No folder")?)?;
+                fs::write(file, "return 1")?;
+            }
+            let store = crate::project::storage::service_store(&shared);
+            let mut document = new_store_document(&store, "")?;
+            for (at, (class, context)) in held.iter().enumerate() {
+                let (name, class) = ("Shop".to_string(), class.to_string());
+                let mut row = SettingsBytecodeInstance::new(at.to_string(), name, class, Some(0));
+                if !context.is_empty() {
+                    let context = editor_run_context_value(context);
+                    row.properties.insert("RunContext".into(), context);
+                }
+                document.instances.push(row);
+            }
+            write_store(&store, &document)?;
+            let services = ["ReplicatedStorage".to_string()];
+            let rows = services_to_send((&root, &root), &services, &[])?;
+            let rows = rows["ReplicatedStorage"].instances.iter();
+            let rows = rows.filter(|row| row.name == "Shop");
+            let rows = rows.map(|row| {
+                let context = row.properties.get("RunContext").and_then(run_context_name);
+                let kind = (&*row.class_name, context.unwrap_or_default());
+                (kind, row.settings_id.parse::<usize>().ok())
+            });
+            let mut rows = rows.collect::<Vec<_>>();
+            rows.sort_unstable();
+            assert_eq!(rows, wanted, "{files:?} {held:?}");
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 

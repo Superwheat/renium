@@ -560,7 +560,9 @@ pub(crate) fn row_of<'a>(
         let own = sibling(row, false);
         let is_own = match asked {
             Asked::Folder => {
-                !own.is_script() || stands_in_folder(naming, &folder.join(stem), &own, &is_file)
+                !own.is_script()
+                    || has_file_of(naming, &folder.join(stem), "init", &own, &is_file)
+                        && (own.has_children || !has_file_of(naming, folder, stem, &own, &is_file))
             }
             Asked::Script(class, context, is_init) => {
                 own.class == class
@@ -630,15 +632,17 @@ pub(crate) fn heir_of<'a>(
     (files[at].form != Form::Folder).then(|| folder.join(&places[at]))
 }
 
-fn stands_in_folder(
+/// Whether `folder` has a file called `stem` of the kind of the script `row`.
+fn has_file_of(
     naming: &ProjectScriptNaming,
     folder: &Path,
+    stem: &str,
     row: &Sibling,
     is_file: &dyn Fn(&Path) -> bool,
 ) -> bool {
     extensions(naming).iter().any(|extension| {
         own_ending(naming, row, extension)
-            .is_some_and(|ending| is_file(&folder.join(format!("init{ending}"))))
+            .is_some_and(|ending| is_file(&folder.join(format!("{stem}{ending}"))))
     })
 }
 
