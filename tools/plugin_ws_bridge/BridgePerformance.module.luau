@@ -471,7 +471,9 @@ function BridgePerformance.create(context)
 			pingMs = if context.edit then nil else context.pings(),
 			recorder = if context.edit then nil else current.recorder,
 			firstFrame = current.firstFrame, startedAt = current.startedAt, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
+			again = if current.told then "an earlier stop answered with this recording already, and none has started here since" else nil,
 		}
+		current.told = true
 		return result
 	end
 

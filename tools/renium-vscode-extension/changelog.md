@@ -20,6 +20,7 @@
 - **`rbx l -o FILE` always writes one form.** A returned string goes into the file as it is, anything else as one line of JSON, and `--output-mode json` now works with it for exact numbers. Lines the code printed stay out of the file.
 - **A script can act while its own long chunk runs.** From a shell, a command to a player or the server goes ahead beside a chunk that has run for more than a second instead of waiting for its end, and a `wait` checks its condition meanwhile. Steps an agent sends through MCP keep their order.
 - **`rbx ck -- bash turn.sh` answers with real answers.** A command that ran before from a script answers what it answered then, and `--say` also fills the file of `-o`.
+- **`rbx perf stop` says when it has nothing new.** Where no recording started since the last one was read, `again` says that these are its numbers.
 - **A failed `rbx test --offline` says what was nil.** An error names the expression (`lamp.on` is nil), and a module that does not load names the script and the line that load it, with the modules in between.
 - **`rbx ps A B C` sends what is there.** A file that is nowhere is named in `notFound` instead of stopping the push.
 - **`rbx perf analyze --scope` finds functions.** `--scope Pets.step` tells what a script's function took, and Renium's own chunks no longer show up beside the game's scopes.
