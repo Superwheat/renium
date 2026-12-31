@@ -784,7 +784,7 @@ pub(super) fn left_by_a_move(root: &Path, path: &Path, followed: &[Followed]) ->
 
 /// The stores of `services` that the files lost and moved scripts of, where the
 /// files say what became of all their scripts and the last sync kept them: none
-/// where a script changed its service or the files changed another store too.
+/// where a script changed its service or another store took something of them.
 pub(crate) fn lost_stores_moved_in(
     context: &BoundContext,
     synced: &SyncedFiles,
@@ -801,15 +801,40 @@ pub(crate) fn lost_stores_moved_in(
         let file = root.join(store);
         followed.iter().any(|moved| moved.stores[0] == file) && synced.kept(store).is_some()
     });
-    let changed = |(path, last): (&PathBuf, &String)| {
-        is_store_path(path)
-            && !lost.contains(path)
-            && !contents::sha256(&root.join(path)).is_ok_and(|(now, _)| now == *last)
-    };
-    if !lost.is_empty() && synced.hashes.iter().any(changed) {
+    let changed = (synced.hashes.iter())
+        .filter(|(path, last)| {
+            is_store_path(path)
+                && !lost.contains(path)
+                && !contents::sha256(&root.join(path)).is_ok_and(|(now, _)| now == **last)
+        })
+        .map(|(path, _)| path);
+    if !lost.is_empty() && took_from(root, synced, &lost, changed) {
         lost.clear();
     }
     lost
+}
+
+/// Whether a `changed` store of the files holds something of the `lost` ones.
+fn took_from<'a>(
+    root: &Path,
+    synced: &SyncedFiles,
+    lost: &[PathBuf],
+    mut changed: impl Iterator<Item = &'a PathBuf>,
+) -> bool {
+    let ids = |bytes: &[u8]| -> Result<HashSet<String>> {
+        let rows = SettingsBytecode::decode_structure(bytes)?.instances;
+        let below = rows.into_iter().filter(|row| row.parent_index.is_some());
+        Ok(below.map(|row| row.settings_id).collect())
+    };
+    let mut held = HashSet::new();
+    for bytes in lost.iter().filter_map(|store| synced.kept(store)) {
+        let Ok(ids) = ids(&bytes) else { return true };
+        held.extend(ids);
+    }
+    changed.any(|path| {
+        fs::read(root.join(path))
+            .is_ok_and(|now| !ids(&now).is_ok_and(|now| now.is_disjoint(&held)))
+    })
 }
 
 /// Lists a script that moved among what a pull kept only where it is now.

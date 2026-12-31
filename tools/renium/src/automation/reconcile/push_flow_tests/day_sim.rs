@@ -5490,14 +5490,16 @@ fn what_studio_deleted_comes_back_when_the_files_get_it_back() -> Result<()> {
 #[test]
 fn a_folder_both_sides_renamed_stays_one_where_its_store_is_gone() -> Result<()> {
     let folder = "src/ReplicatedStorage";
-    for (above, first) in [
-        ("Top", "pl"),
-        ("Above", "pl"),
-        ("Top", "lon"),
-        ("Above", "ps"),
+    for (above, first, beside) in [
+        ("Top", "pl", ""),
+        ("Above", "pl", ""),
+        ("Top", "lon", ""),
+        ("Above", "ps", ""),
+        ("Above", "pl", "edited"),
+        ("Above", "pl", "away"),
     ] {
         for side in [ConflictSide::Studio, ConflictSide::Editor] {
-            let what = format!("{above}, {first}, {side:?}");
+            let what = format!("{above}, {first}, {beside}, {side:?}");
             let fixture = day_fixture()?;
             let mut day = day_of(
                 &fixture,
@@ -5539,8 +5541,16 @@ fn a_store_that_was_away_while_its_target_moved_names_the_new_place() -> Result<
         &["pl"][..],
         &["lon"],
         &["pl", "lon"],
+                    ("other", "Other", "Folder", "root2"),
         &["ps", "lon"],
         &["ps", "pl"],
+            if beside == "edited" {
+                day.edit_row(
+                    json!({"op": "set", "path": "ServerStorage.Other", "attrs": {"K": 1}}),
+                )?;
+            } else if beside == "away" {
+                fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+            }
     ];
     let cases = ["ps", "ps --replace-studio", "lon"]
         .into_iter()
