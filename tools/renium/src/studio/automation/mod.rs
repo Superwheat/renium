@@ -582,9 +582,12 @@ pub(crate) fn play_model(parameters: &Value, bridge: &BridgeServer) -> Result<Va
 }
 
 pub(crate) fn written_line(body: &str, out: &Path) -> String {
+    let lines = match body.lines().count() {
+        1 => "1 line".to_owned(),
+        lines => format!("{lines} lines"),
+    };
     format!(
-        "{} lines ({} characters) written to {}",
-        body.lines().count(),
+        "{lines} ({} characters) written to {}",
         body.chars().count(),
         out.display()
     )
