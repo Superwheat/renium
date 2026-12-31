@@ -2356,8 +2356,9 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
-                    // A capture of this model brings no sourcemap.
-                    if anew && captures == capture_requests() {
+                    // A capture of this model brings no sourcemap, and one that
+                    // Studio's side was merged under is the daemon's to follow.
+                    if anew && captures == capture_requests() && !(unsent && wrote) {
                         let left = fs::read(&sourcemap)?;
                         let made = crate::project::sourcemap::follow_the_files(&self.root)?;
                         let made = made.context("the files make no sourcemap")?;
