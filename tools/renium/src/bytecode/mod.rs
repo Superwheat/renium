@@ -65,7 +65,8 @@ use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
     FileMove, ServiceScripts, StorePaths, StoreScripts, build_editor_instance_paths,
-    build_editor_source_paths_by_index, name_without_file_ending, script_file_names,
+    build_editor_source_paths_by_index, infer_source_script, name_without_file_ending,
+    script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
@@ -5569,10 +5570,20 @@ pub(crate) fn source_folders_by_index<'a>(
     {
         holds[parent] = true;
     }
+    // A script that holds nothing may have a folder too.
+    let has_folder = |path: &Path| {
+        let file = path.file_name().and_then(|file| file.to_str());
+        file.filter(|file| file.starts_with("init"))
+            .zip(path.parent())
+            .is_some_and(|(file, folder)| {
+                let naming = config::cached_script_naming(folder);
+                infer_source_script(file, &naming).is_some_and(|(_, name, _)| name.is_none())
+            })
+    };
     let mut folders = HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         let mut folder = path.as_deref().and_then(Path::parent);
-        let mut at = if holds[index] {
+        let mut at = if holds[index] || path.as_deref().is_some_and(has_folder) {
             Some(index)
         } else {
             instances[index].parent_index
@@ -6684,6 +6695,35 @@ mod case_move_tests {
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "{}", to.display());
             fs::remove_file(&to).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod source_folder_tests {
+    use super::*;
+    use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
+    use crate::tests::support::settings_instance;
+
+    #[test]
+    fn an_init_that_holds_nothing_has_its_own_folder() {
+        let rows = [
+            ("Shared", "Folder", None),
+            ("Kept", "Folder", Some(0)),
+            ("A", "ModuleScript", Some(1)),
+            ("Tool", "ModuleScript", Some(1)),
+        ];
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: (rows.into_iter())
+                .map(|(name, class, above)| settings_instance(name, name, class, above))
+                .collect(),
+        };
+        let file = |path: &str| Some(PathBuf::from(path));
+        let tool = file("shared/Kept/Tool/init.luau");
+        let paths = [None, None, file("shared/Kept/A.luau"), tool];
+        let folders = source_folders_by_index(&document, &paths);
+        assert_eq!(folders[&1], Path::new("shared/Kept"));
+        assert_eq!(folders[&3], Path::new("shared/Kept/Tool"));
     }
 }
 
