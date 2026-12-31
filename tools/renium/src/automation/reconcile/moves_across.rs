@@ -564,9 +564,6 @@ impl MovedAcross {
         Ok(())
     }
 
-    /// Moves what still stands in those folders of the merged project to
-    /// where the marks are, and names it by that in the conflicts. Where the
-    /// folder that took them is gone, they are back where they were.
     /// Has what the instances leave name targets by their places in the merge.
     /// `studio` can have added a reference there to what the files renamed in
     /// the store that these go to, and no store names its own by a path.
@@ -608,6 +605,9 @@ impl MovedAcross {
         Ok(())
     }
 
+    /// Moves what still stands in those folders of the merged project to
+    /// where the marks are, and names it by that in the conflicts. Where the
+    /// folder that took them is gone, they are back where they were.
     pub(super) fn settle(
         self,
         sides: &SnapshotSides<'_>,
