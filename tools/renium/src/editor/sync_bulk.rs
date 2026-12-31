@@ -5,7 +5,9 @@
 use super::*;
 use crate::automation::reconcile::is_source_path;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
-use crate::editor::diff::{EditorSiblingGroupCounts, editor_instance_descriptor_from_path};
+use crate::editor::diff::{
+    EditorSiblingGroupCounts, editor_instance_descriptor_from_path, editor_sibling_group_counts,
+};
 use crate::editor::document::EditorDocumentIndex;
 use crate::editor::paths::{editor_source_index, run_context_name};
 use crate::editor::types::EditorSourcePathSpec;
@@ -1022,6 +1024,61 @@ impl DeletedScriptRun<'_> {
         self.indexes.remove(&service);
         Ok(())
     }
+}
+
+/// Has `instance_index` find the instances of `service` without a pass over
+/// its store for each.
+pub(super) fn know_referrers(
+    referrers: &mut HashMap<String, StoreReferrers>,
+    document: &SettingsBytecode,
+    service: &str,
+) {
+    if !per_file() && !referrers.contains_key(service) {
+        referrers.insert(service.to_string(), StoreReferrers::of(document));
+    }
+}
+
+/// Removes the scripts `ids`, whose folders are gone with all they held, from
+/// the store in one step, with what is left below them.
+pub(super) fn remove_gone_folders(
+    document: &mut SettingsBytecode,
+    service: &str,
+    ids: &[String],
+    changes: &mut EditorChangeSet,
+) -> Result<()> {
+    let referrers = StoreReferrers::of(document);
+    let children = settings_children_by_parent(document);
+    let first = |id: &String| referrers.first_index(document, id);
+    let gone = ids.iter().filter_map(first).collect::<HashSet<_>>();
+    let above = |row: &usize| document.instances[*row].parent_index;
+    let mut topmost = (gone.iter().copied())
+        .filter(|row| !std::iter::successors(above(row), above).any(|row| gone.contains(&row)))
+        .collect::<Vec<_>>();
+    topmost.sort_unstable();
+    let hits = (ids.iter())
+        .flat_map(|id| referrers.hits(document, service, &children, id))
+        .collect::<Vec<_>>();
+    let mut places = build_editor_instance_paths_for_indices(document, service, &topmost);
+    let siblings = editor_sibling_group_counts(document);
+    let instances = (topmost.iter())
+        .map(|row| {
+            let place = places.remove(row)?;
+            let (segments, ordinals) = (place.path_segments, place.path_ordinals);
+            editor_instance_descriptor_from_path(document, *row, segments, ordinals, &siblings)
+        })
+        .collect::<Option<Vec<_>>>()
+        .context("Failed to describe a deleted folder")?;
+    drop(siblings);
+    remove_instances_at_indices(document, &topmost, true)?;
+    append_editor_reference_hit_repairs(changes, &hits, document, service);
+    changes.instance_changes.push(EditorInstanceChange {
+        mode: "deleteInstances".to_string(),
+        service: service.to_string(),
+        allow_deletes: false,
+        instances,
+        preserve_instances: Vec::new(),
+    });
+    Ok(())
 }
 
 /// Whether every child of a parent has its own name as its file stem: no
