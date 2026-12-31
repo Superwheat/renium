@@ -6517,11 +6517,12 @@ updateMouse()
 	end
 
 	-- What a client changed in this process comes back later than its own plugin.
-	local function endNetworkSession()
+	local function putBackLater()
 		runtimeContext.networkSimulation.restore(true)
 		task.delay(DEVICE_RESTORE_DELAY_SECONDS, function()
 			if not playSession.active then
 				runtimeContext.networkSimulation.restore()
+				runtimeContext.renderQuality.comeBack()
 			end
 		end)
 	end
@@ -6543,12 +6544,13 @@ updateMouse()
 		end
 		releasePlayOwnership()
 		endDeviceSession()
-		endNetworkSession()
+		putBackLater()
 	end
 
 	local function playStatus(action)
 		local engineRunning = api.isPlayModeRunning()
 		local running = (engineRunning or playSession.active) and not closing
+		runtimeContext.renderQuality.comeBack()
 		return {
 			ok = true,
 			action = action,
@@ -6777,6 +6779,7 @@ updateMouse()
 				if numPlayers and (numPlayers % 1 ~= 0 or numPlayers < 1 or numPlayers > 8) then
 					return { ok = false, error = "Multiplayer tests require an integer from 1 through 8" }
 				end
+				runtimeContext.renderQuality.arrive()
 				runtimeContext.networkSimulation.restore()
 				if params.network then
 					runtimeContext.networkSimulation.handle({ action = "set", values = params.network, test = true })
