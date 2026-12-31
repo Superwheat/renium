@@ -5943,6 +5943,49 @@ fn an_edit_sent_after_the_save_is_sent_again_below_a_script_that_moved() -> Resu
     Ok(())
 }
 
+#[test]
+fn a_script_sent_after_the_save_stays_when_its_folder_moves() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("kit", "Kit", "ModuleScript", "root"),
+            ("in", "In", "Folder", "kit"),
+            ("box", "Box", "Folder", "root2"),
+            ("far", "Far", "Folder", "root2"),
+            ("code", "Code", "ModuleScript", "box"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        day.run("lon")?;
+        day.save()?;
+        let [kit, two, from, to] = [
+            "ReplicatedStorage/Kit",
+            "ReplicatedStorage/Two",
+            "ServerStorage/Box",
+            "ServerStorage/Far",
+        ]
+        .map(|place| day.root.join("src").join(place));
+        fs::create_dir_all(kit.join("Box"))?;
+        fs::copy(from.join("Code.luau"), kit.join("Box/Code.luau"))?;
+        day.run("ps")?;
+        fs::create_dir_all(&to)?;
+        fs::rename(from.join("Code.luau"), to.join("Code.luau"))?;
+        fs::copy(to.join("Code.luau"), kit.with_file_name("Code.luau"))?;
+        fs::rename(&kit, &two)?;
+        day.reopen()?;
+        day.run(command)?;
+        assert!(two.join("Box/Code.luau").is_file(), "{command}");
+        assert!(to.join("Code.luau").is_file(), "{command}");
+        assert_eq!(
+            day.names_of_node(&"code".into()),
+            "ServerStorage/Far/Code",
+            "{command}"
+        );
+        let [files, studio] = day.stand()?;
+        assert_eq!(files, studio, "{command}");
+    }
+    Ok(())
+}
+
 /// Git brought the store back that a script had left, and its file went.
 #[test]
 fn a_script_that_two_stores_have_goes_from_both_with_its_file() -> Result<()> {
@@ -8471,11 +8514,11 @@ fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
 /// place, so nothing but where they stand tells them apart.
 #[test]
 fn seeded_days_with_copies_leave_all_work_where_it_was_done() {
-    const FAILED: [u64; 25] = [
+    const FAILED: [u64; 26] = [
         1910000418, 1900000536, 1680000480, 1670000253, 1660000451, 1660000052, 1660000181,
         1660000207, 1660000426, 1650000294, 1630000179, 1620000059, 1620000062, 1610000203,
         8600000457, 8600002152, 1540000567, 1540000163, 1550000351, 1560000067, 1560000534,
-        1560000671, 1550001706, 1800070056, 1800090007,
+        1560000671, 1550001706, 1800070056, 1800090007, 1800130321,
     ];
     run_seeds_and(12, &FAILED, |seed, log| {
         run_day(seed, [false, false, true, false], log).map_err(|error| told(&error))

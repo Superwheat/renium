@@ -75,6 +75,7 @@
 - **`rbx ps` and `rbx lon` never ended:** when Git had brought back the `instances` file a script had moved out of, so two of them held it, and its file was then deleted, the command went on for ever. The script goes from both now.
 - **Edit below a script that moved to another service, then an older save:** when the files had moved the script and an edit of Studio below it was pulled and sent after the last save, `rbx ps` did not send that edit again once Studio opened the save, and the next `rbx pl` took it out of the files. It is sent again now.
 - **Two references to an instance the files removed, decided differently:** when one decision kept its reference, which brings the instance back, `rbx ps` and `rbx lon` still emptied the other. It keeps its target too now.
+- **Copied script in a folder renamed on disk, then an older save:** when the script it was copied from had moved too and Studio opened a save from before the copy, the next `rbx ps` or `rbx lon` could take the copy's file for the other script's and delete it. Each keeps its own file now.
 
 ## 0.8.1 - 2026-12-31
 
