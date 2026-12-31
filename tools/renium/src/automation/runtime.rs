@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -15,7 +15,7 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    self, BaselineSide, NOTHING_SENT, NamesakesNotPlaced, SentEdit, forget_told_changes,
+    self, BaselineSide, HeldBack, NOTHING_SENT, NamesakesNotPlaced, SentEdit, forget_told_changes,
     push_project_delta, push_project_replacement, selected_push_delta_services, sync_services,
     synced_files,
 };
@@ -38,7 +38,8 @@ use crate::editor::sync::{
 };
 use crate::project::{copies, workflows};
 use crate::snapshot::export::{
-    ExportPurpose, MovedOnBothSides, PublishedProjectChanges, export_snapshots_with_warm_bridge,
+    ExportPurpose, MovedOnBothSides, PublishedProjectChanges, ToldSwitches,
+    export_snapshots_with_warm_bridge,
 };
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
@@ -645,6 +646,8 @@ pub(crate) fn automation_requires_runtime(operation: u16, parameters: &Value) ->
 pub(crate) struct PendingChanges<'a> {
     services: &'a [String],
     state: Option<Value>,
+    /// What Studio's switches hold back, once the state told it.
+    held_back: ToldSwitches,
 }
 
 impl PendingChanges<'_> {
@@ -663,19 +666,22 @@ impl PendingChanges<'_> {
         };
         let (mut before, answer) =
             super::reconcile::studio_change_state_after(bridge, runtime, steps, params)?;
-        self.state = self.state.take().or_else(|| before.pop());
+        if let Some(state) = before.pop() {
+            self.told(state);
+        }
         Ok(answer)
     }
 
     /// Takes them from `state`, Studio's of every synced service.
     pub(crate) fn told(&mut self, state: Value) {
+        self.held_back.get_or_init(|| HeldBack::told(&state));
         self.state.get_or_insert(state);
     }
 
     fn seen(&mut self, bridge: &BridgeServer) -> Result<()> {
         if self.state.is_none() {
             let pending = json!({ "services": self.services, "start": false });
-            self.state = Some(bridge.call("getStudioChangeState", pending)?);
+            self.told(bridge.call("getStudioChangeState", pending)?);
         }
         Ok(())
     }
@@ -1082,6 +1088,7 @@ fn pull_once(
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let mut parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
+    let held_back = ToldSwitches::default();
     if !args.replace_local {
         parsed_services = with_edited_beside_lost(context, &synced, parsed_services);
         args.services.clone_from(&parsed_services);
@@ -1096,6 +1103,7 @@ fn pull_once(
             let moved_in = lost_stores_moved_in(context, &synced, &parsed_services, &followed);
             guard = guard.with_moves_in(moved_in);
         }
+        guard = guard.holding_back(Arc::clone(&held_back), synced.path.clone());
         args.guard = Some(guard.writing_again(gone));
     }
     args.pair_state = Some(crate::automation::reconcile::LastSync::with(
@@ -1109,6 +1117,7 @@ fn pull_once(
     let mut pending = PendingChanges {
         services: &parsed_services,
         state: None,
+        held_back: Arc::clone(&held_back),
     };
     let last = synced.clone();
     let (mut published, told) =
@@ -1142,6 +1151,20 @@ fn pull_once(
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published, (all, before))?;
     drop(learning);
     let mut result = pull_summary(&parsed_services, &published);
+    let mut stays_out = BTreeSet::from_iter(published.held_back.iter().cloned());
+    if !live && let Some(runtime) = context.runtime_id.as_deref() {
+        let stores = automation::reconcile::stores_held_back(bridge, runtime, &parsed_services);
+        stays_out.extend(stores);
+    }
+    if let (false, Some(Some(held))) = (stays_out.is_empty(), held_back.get()) {
+        let note = format!(
+            "{} in Studio's Renium panel, so what it holds back stays out of {}; `rbx pl --replace-local` takes all that Studio has.",
+            held.switches(),
+            automation::reconcile::named_paths(&Vec::from_iter(stays_out))
+        );
+        let notes = result["note"].as_str().map(str::to_string);
+        result["note"] = json!(Vec::from_iter(notes.into_iter().chain([note])).join(" "));
+    }
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
         if !confirmed.is_empty() {

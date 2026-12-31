@@ -3649,6 +3649,7 @@ mod merge_rules;
 
 mod conflict_records;
 
+mod held_back_rows;
 mod live_store_edits;
 
 mod new_rows_in_store;
@@ -6439,6 +6440,7 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
         sourcemap: settled_sourcemap(&published, None),
         pulled: None,
         left: LeftAlone::default(),
+        held_back: None,
         relay: None,
     };
     assert!(held.sourcemap.is_some() && sourcemap_as_left(&root, &held)?);

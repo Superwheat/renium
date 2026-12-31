@@ -10,7 +10,7 @@ use super::lost_files::LostFiles;
 use super::lost_stores::stands_for_script;
 use super::open_place::OPENED_ID;
 use super::replacement::rows_as_whole;
-use super::unlike_rows::{instances_apart, instances_at, store_changed, with_ids};
+use super::unlike_rows::{instances_apart, instances_at, store_changed, with_ids, with_values_at};
 use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{
@@ -39,6 +39,7 @@ use crate::rbx::encode::{
 use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 use crate::settings::bytecode::blocks::{
     SoughtStrings, decode_rows_with_structure, reads_in_blocks, rows_led_out, same_structure_frame,
+    values_unlike,
 };
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{
@@ -2187,10 +2188,59 @@ fn store_after(
     Ok(ordered.unwrap_or_else(|| after.bytes.to_vec()))
 }
 
+/// `edits_beside_own_changes` where all three hold the same instances at the
+/// same places, by those the edits gave other values alone.
+fn values_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<Option<Option<Vec<u8>>>> {
+    if ![was, now, held].iter().all(|side| reads_in_blocks(side))
+        || !same_structure_frame(was, held)
+    {
+        return Ok(None);
+    }
+    let Some(unlike) = values_unlike(was, now)? else {
+        return Ok(None);
+    };
+    if was == held {
+        return Ok(Some(Some(now.to_vec())));
+    }
+    let structure = SettingsBytecode::held_structure(was)?;
+    let instances = &structure.instances;
+    let rows = unlike.into_keys().collect::<Vec<_>>();
+    let read = |side: &[u8]| rows_as_whole(instances, instances_at(side, instances, &rows)?, false);
+    let [stood, stands, holds] = [was, now, held].map(read);
+    let (stood, stands, holds) = (stood?, stands?, holds?);
+    let mut after = holds.clone();
+    for (at, after) in after.iter_mut().enumerate() {
+        if !values_edited_alike([&stood[at], &stands[at], &holds[at]]) {
+            return Ok(Some(None));
+        }
+        let (was, now) = (&stood[at], &stands[at]);
+        take_changes(&mut after.properties, &was.properties, &now.properties);
+        take_changes(&mut after.attributes, &was.attributes, &now.attributes);
+    }
+    let after = with_values_at(held, &structure, &rows, [&holds, &after])?;
+    Ok(Some(Some(after)))
+}
+
+/// Whether Studio `held` an instance as it was wherever an edit made it what
+/// it is now.
+fn values_edited_alike([was, now, held]: [&SettingsBytecodeInstance; 3]) -> bool {
+    let edited = |row: &SettingsBytecodeInstance| {
+        let mut row = row.clone();
+        (row.properties).retain(|name, _| was.properties.get(name) != now.properties.get(name));
+        (row.attributes).retain(|name, _| was.attributes.get(name) != now.attributes.get(name));
+        row
+    };
+    instance_values_equal(None, &edited(was), &edited(held))
+}
+
 /// `studio_store_after`, or `None` where an edit concerns what Studio holds
 /// another way, takes a place or what is above an instance of Studio's own, or
 /// has two instances hold each other.
-pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<Option<Vec<u8>>> {
+pub(super) fn edits_beside_own_changes(sides: [&[u8]; 3]) -> Result<Option<Vec<u8>>> {
+    if let Some(after) = values_beside_own_changes(sides)? {
+        return Ok(after);
+    }
+    let [was, now, held] = sides;
     let sides = store_sides([was, now]);
     let [was, now] = &sides;
     let studio = Store::beside(held.to_vec(), std::slice::from_ref(was));
@@ -2202,18 +2252,11 @@ pub(super) fn edits_beside_own_changes([was, now, held]: [&[u8]; 3]) -> Result<O
         let (Some(was), Some(held)) = (stood.get(id), holds.get(id)) else {
             return !stood.contains_key(id) && !holds.contains_key(id);
         };
-        let edited = |row: &SettingsBytecodeInstance| {
-            let mut row = row.clone();
-            if let Some(now) = stands.get(id) {
-                let (properties, attributes) = (&now.properties, &now.attributes);
-                row.properties
-                    .retain(|name, _| was.properties.get(name) != properties.get(name));
-                row.attributes
-                    .retain(|name, _| was.attributes.get(name) != attributes.get(name));
+        then.place(id) == has.place(id)
+            && match stands.get(id) {
+                Some(now) => values_edited_alike([was, now, held]),
+                None => instance_values_equal(None, was, held),
             }
-            row
-        };
-        then.place(id) == has.place(id) && instance_values_equal(None, &edited(was), &edited(held))
     };
     let taken = (ids.iter().filter(|id| then.place(id) != is.place(id)))
         .filter_map(|id| is.place(id).map(|[name, _, parent]| (parent, name)))

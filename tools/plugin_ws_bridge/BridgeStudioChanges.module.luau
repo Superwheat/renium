@@ -752,7 +752,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local function matchesPushState(proof): (boolean, string?)
 		if proof.localObservation ~= nil then
 			if proof.localObservation ~= localPushObservation or not state.started or state.onlyCodeMode
-				or not state.syncbackProperties or not state.itemChangedAvailable then
+				or not state.itemChangedAvailable then
 				return false, "local observation ended"
 			end
 			if proof.camera ~= Workspace.CurrentCamera or proof.cameraGeneration ~= localPushObservation.cameraGeneration then
@@ -806,7 +806,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			-- Without a native relay the local attribute subscriptions count.
 			-- Keep their exact observation epochs, not the filtered Live Sync
 			-- dirty counts.
-			if not localPushProofRequested or not state.started or state.onlyCodeMode or not state.syncbackProperties or not state.itemChangedAvailable then
+			if not localPushProofRequested or not state.started or state.onlyCodeMode or not state.itemChangedAvailable then
 				local nativeReason = if nativeAttributeRelay == nil then "native relay missing"
 					elseif not nativeAttributeRelay.nativeArmed then "native relay disarmed"
 					else "native proof unavailable"
@@ -964,7 +964,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			documents = proofDocuments(proof.services), camera = Workspace.CurrentCamera }
 		if observation ~= nil then
 			local observing = observation == localPushObservation and state.started and not state.onlyCodeMode
-				and state.syncbackProperties and state.itemChangedAvailable
+				and state.itemChangedAvailable
 			current.localObservation = if observing then observation else false
 			current.cameraGeneration = observation.cameraGeneration
 			current.attributes = {}
@@ -3223,7 +3223,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if lowered == "source" then
 			return isLuaSourceInstance(instance)
 		end
-		if not state.syncbackProperties then
+		if not state.syncbackProperties and lowered ~= "name" and lowered ~= "parent" then
 			return false
 		end
 		if state.onlyCodeMode and not hasLuaSourceDescendant(instance) then
@@ -4121,7 +4121,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 	local function prepareNativeAttributeRelay(services: { string })
 		if nativeAttributeRelay then return nativeAttributeRelay.path end
-		if state.persistentTracking or state.onlyCodeMode or not state.syncbackProperties then return nil end
+		if state.persistentTracking then return nil end
 		local notify = Instance.new("ObjectValue")
 		notify.Name = "ReniumAttributeJournal_" .. game:GetService("HttpService"):GenerateGUID(false)
 		notify.Archivable = false
@@ -5991,6 +5991,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if type(rawOptions) ~= "table" then
 			return
 		end
+		-- No edit that a switch held back was told, so all may hold one.
+		local toldAll = (rawOptions.syncbackProperties ~= true or state.syncbackProperties)
+			and (rawOptions.onlyCodeMode ~= false or not state.onlyCodeMode)
 		if type(rawOptions.syncbackProperties) == "boolean" then
 			state.syncbackProperties = rawOptions.syncbackProperties
 			table.clear(rawPropIgnoredByClass)
@@ -6009,6 +6012,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				if not state.onlyCodeMode then
 					rebuildExportInstances(service, serviceName, descendants)
 				end
+			end
+		end
+		if not toldAll then
+			for serviceName in pairs(state.serviceRoots) do
+				markDirty(serviceName)
 			end
 		end
 	end
@@ -6355,9 +6363,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					params.skipTerrainIfWorkspaceOverflow == true
 				)
 			end
-			-- Where it does not hold, the answer goes on to tell what changed.
+			-- Where it does not hold, or a new one is to be kept, the answer goes on
+			-- to tell what changed.
 			if params.start ~= true and params.retainPushProof == nil
-				and (pushProofMatches or params.capturePushProof ~= true) then
+				and (params.capturePushProof ~= true or pushProofMatches and params.keepForSettlement ~= true) then
 				-- Each answer keeps the listeners of a retained proof as long again.
 				local retainSeconds = tonumber(params.retainSeconds)
 				if pushProofMatches and retainSeconds ~= nil then
@@ -6369,15 +6378,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					end
 				end
 				return { ok = true, pushProofMatches = pushProofMatches, pushProofMismatch = pushProofMismatch,
-					pushProofScope = pushProofScope }
+					pushProofScope = pushProofScope, syncbackProperties = state.syncbackProperties,
+					onlyCodeMode = state.onlyCodeMode }
 			end
 			-- A native proof's observers outlive tracking; a local proof ends with it.
 			if params.requirePushProof == true and not (pushProofMatches
 				and (state.started or (nativeAttributeRelay ~= nil and nativeAttributeRelay.cached))) then
 				return { ok = true, pushProofMatches = false, pushProofMismatch = pushProofMismatch or "tracking stopped",
-					pushProofScope = pushProofScope }
+					pushProofScope = pushProofScope, syncbackProperties = state.syncbackProperties,
+					onlyCodeMode = state.onlyCodeMode }
 			end
-			continuedPushProof = if pushProofMatches then verifiedPushProof else nil
+			-- One that a new proof follows at once is no proof a lease began with.
+			if params.capturePushProof ~= true then
+				continuedPushProof = if pushProofMatches then verifiedPushProof else nil
+			end
 		end
 		local starting = params.start ~= false and params.stop ~= true and params.releaseTrackingGuardId == nil
 		if starting or params.captureLocalPushProof == true then
@@ -6467,7 +6481,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			continuedNativeRelay = true
 		elseif starting and nativeAttributeRelay and nativeAttributeRelay.cached and params.nativeAttributeRelay ~= true then
 			if params.lazyTracking == true and nativeAttributeRelay.nativeArmed == true
-				and not state.onlyCodeMode
 				and (state.itemChangedAvailable or ensurePropertySignal())
 			then
 				state.itemChangedAvailable = true
@@ -6522,6 +6535,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					pushProofMatches = pushProofMatches,
 					pushProofMismatch = pushProofMismatch,
 					pushProofScope = pushProofScope,
+					syncbackProperties = state.syncbackProperties,
+					onlyCodeMode = state.onlyCodeMode,
 				}
 			end
 		end
@@ -6566,7 +6581,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			elseif (params.lazyTracking == true or (state.persistentTracking and nativeAttributeRelay ~= nil and nativeAttributeRelay.ready))
 				and nativeAttributeRelay ~= nil
 				and nativeAttributeRelay.nativeArmed == true
-				and not state.onlyCodeMode
 				and (state.itemChangedAvailable or ensurePropertySignal())
 			then
 				state.itemChangedAvailable = true

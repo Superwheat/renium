@@ -935,7 +935,7 @@ fn unnamed_script(
 
 pub(crate) fn changed_script_source_ids(
     settings_path: &Path,
-    baseline: &SettingsBytecode,
+    (baseline, baseline_paths): (&SettingsBytecode, &[Option<PathBuf>]),
     baseline_entries: &PathMap<SnapshotEntry>,
     observed: &SettingsBytecode,
     observed_entries: &PathMap<SnapshotEntry>,
@@ -946,7 +946,6 @@ pub(crate) fn changed_script_source_ids(
         .enumerate()
         .map(|(index, instance)| (instance.settings_id.as_str(), index))
         .collect::<HashMap<_, _>>();
-    let baseline_paths = source_paths_by_settings_index(baseline, settings_path)?;
     let observed_paths = source_paths_by_settings_index(observed, settings_path)?;
     Ok(observed
         .instances
@@ -1080,6 +1079,31 @@ fn drop_directories_emptied_above(
     }
 }
 
+/// For each of these stores the first that holds the same scripts.
+fn first_with_same_scripts(stores: [Option<&SnapshotEntry>; 4]) -> [usize; 4] {
+    let mut first = [0, 1, 2, 3];
+    for at in 1..stores.len() {
+        let same = |other: &usize| match (stores[*other], stores[at]) {
+            (Some(SnapshotEntry::File(left)), Some(SnapshotEntry::File(right))) => {
+                first[*other] == *other && hold_same_scripts(left, right)
+            }
+            _ => false,
+        };
+        first[at] = (0..at).find(same).unwrap_or(at);
+    }
+    first
+}
+
+/// Whether every side holds each of these script files.
+fn stand_on_all_sides(sides: &SnapshotSides<'_>, scripts: &HashMap<String, PathBuf>) -> bool {
+    let sides = [
+        sides.baseline.unwrap_or(sides.editor),
+        sides.editor,
+        sides.studio,
+    ];
+    (scripts.values()).all(|path| sides.iter().all(|side| side.entries.contains_key(path)))
+}
+
 /// Brings the script files of every store the merge changed in line with
 /// the merged store. A script whose file stands at different paths on the
 /// two sides gets its source, merged by its identity, at the path the merged
@@ -1160,16 +1184,7 @@ pub(crate) fn settle_script_paths(
             merged.get(&settings_path),
         ];
         // The copies that hold the same scripts are read once.
-        let mut first = [0, 1, 2, 3];
-        for at in 1..stores.len() {
-            let same = |other: &usize| match (stores[*other], stores[at]) {
-                (Some(SnapshotEntry::File(left)), Some(SnapshotEntry::File(right))) => {
-                    first[*other] == *other && hold_same_scripts(left, right)
-                }
-                _ => false,
-            };
-            first[at] = (0..at).find(same).unwrap_or(at);
-        }
+        let first = first_with_same_scripts(stores);
         let read = ([0, 1, 2, 3].into_par_iter())
             .map(|at| match stores[at].filter(|_| first[at] == at) {
                 Some(store) => scripts_document(Some(store)).map(Some),
@@ -1199,6 +1214,10 @@ pub(crate) fn settle_script_paths(
             let named = (lost || files_name.contains(path)) && studio_names.contains(path);
             on_both == [true; 2] && !had.contains(path) && !named
         });
+        if first == [0; 4] && merged_paths == paths[0] && stand_on_all_sides(sides, &merged_paths) {
+            (read.into_iter().flatten()).for_each(drop_settings_document);
+            continue;
+        }
         let merged_store =
             (read[first[3]].as_ref()).context("The merge holds each store it settles")?;
         let baseline_paths = match baseline {
@@ -2063,16 +2082,17 @@ pub(crate) fn merge_settings_entry(
             .entries;
         let (editor_source_changes, studio_source_changes) =
             pass("store merge: script sources", || {
+                let base_paths = source_paths_by_settings_index(&base_doc, path)?;
                 let editor = changed_script_source_ids(
                     path,
-                    &base_doc,
+                    (&base_doc, &base_paths),
                     baseline_entries,
                     &editor_doc,
                     &sides.editor.entries,
                 )?;
                 let studio = changed_script_source_ids(
                     path,
-                    &base_doc,
+                    (&base_doc, &base_paths),
                     baseline_entries,
                     &studio_doc,
                     &sides.studio.entries,
