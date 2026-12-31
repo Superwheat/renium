@@ -3186,6 +3186,16 @@ impl ReconcilePushPlan {
         (self.recreated_instances.get(service)).is_some_and(|ids| ids.contains(settings_id))
     }
 
+    /// Whether something that Studio has goes and is made anew.
+    pub(crate) fn makes_anew(&self) -> bool {
+        let deleted = (self.instance_deletes.iter())
+            .flat_map(|change| change.instances.iter().map(|gone| (&change.service, gone)));
+        !self.previous_class_names.is_empty()
+            || deleted
+                .into_iter()
+                .any(|(service, gone)| self.recreates(service, &gone.settings_id))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.changed_paths.is_empty()
             && self.target_settings_ids.is_empty()

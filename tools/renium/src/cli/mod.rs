@@ -4798,6 +4798,9 @@ pub(super) struct PushEditorChangesArgs {
     /// it names.
     #[arg(skip)]
     pub(crate) only_named: bool,
+    /// Whether the push looks at some services alone and can look at all.
+    #[arg(skip)]
+    pub(crate) sees_part: bool,
     /// The script files, from the project's root, that were gone when the push
     /// had the stores follow them. One that is back is newer than the push.
     #[arg(skip)]
@@ -4902,6 +4905,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             only_named: false,
+            sees_part: false,
             gone: Vec::new(),
             merged_from: None,
             last_sync: None,

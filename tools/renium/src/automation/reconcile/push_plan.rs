@@ -122,6 +122,9 @@ pub(crate) fn push_staged_project(
         kept_stores,
         mut merged,
     } = request;
+    if push_args.sees_part && plan.makes_anew() {
+        return Err(LedToFromElsewhere.into());
+    }
     let source_relative =
         project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
     remove_emptied_folders(Path::new(&context.root), stage, studio)?;
