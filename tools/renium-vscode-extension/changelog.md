@@ -31,6 +31,7 @@
 
 - **Folder of a module deleted from the files:** `rbx ps` takes it out of Studio as a whole. It left an empty Folder there.
 - **File saved together with a new folder beside it:** Live Sync sends it too. It could miss a `.txt`, `.csv` or other data file of the same moment until the next edit.
+- **New script after a data file was deleted:** Live Sync sends it in a project that maps whole services too. It sent no new scripts there until it started again.
 - When Renium was killed in the middle of a push, `rbx lon` and each push failed for two minutes with "Another editor transaction is already active". The next command now takes that push back at once.
 - The message about a daemon that does not answer named the waiting command itself as what keeps it busy.
 - `rbx perf changing` names the lamps by the rule the engine follows. Before, it named all within 130 studs.

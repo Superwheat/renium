@@ -612,3 +612,86 @@ impl Children {
         self.0.get_or_init(|| settings_children_by_parent(document))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each instance with the file it has: a class, `/` where it has children
+    /// and `*` where scripts are among these. One without a file of its name
+    /// gets a free one, or a number.
+    #[test]
+    fn instances_of_one_name_find_their_files() {
+        type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: [Case; 8] = [
+            (
+                &[
+                    ("Script", "T.server.luau"),
+                    ("ModuleScript*", "T/init.luau"),
+                ],
+                &["T/init.luau", "T.server.luau", "T/In.luau"],
+            ),
+            (
+                &[("Folder*", ""), ("ModuleScript", "T.luau")],
+                &["T.luau", "T/In.luau"],
+            ),
+            (
+                &[("ModuleScript", "T.lua"), ("ModuleScript", "T.luau")],
+                &["T.luau", "T.lua"],
+            ),
+            (
+                &[("ModuleScript/", "T/init.luau"), ("StringValue", "")],
+                &["T/init.lua", "T/init.luau"],
+            ),
+            (
+                &[
+                    ("ModuleScript", "T/init.luau"),
+                    ("LocalScript", "T.client.lua"),
+                ],
+                &["T/init.luau", "T.client.lua"],
+            ),
+            // Studio alone has these yet.
+            (
+                &[("ModuleScript", "T.luau"), ("Script", "T.server.luau")],
+                &[],
+            ),
+            (&[("ModuleScript", "T.luau"), ("ModuleScript", "T_2")], &[]),
+            (
+                &[("Script*", "T/init.server.luau"), ("Folder*", "T_2")],
+                &[],
+            ),
+        ];
+        let naming = Arc::new(ProjectScriptNaming {
+            apart: true,
+            ..Default::default()
+        });
+        let folder = Path::new("twins");
+        for (rows, files) in cases {
+            let is_there = |path: &Path| files.iter().any(|file| folder.join(file) == path);
+            let is_dir = |path: &Path| {
+                let mut files = files.iter().map(|file| folder.join(file));
+                files.any(|file| file != path && file.starts_with(path))
+            };
+            let class = |at: usize| rows[at].0.trim_end_matches(['/', '*']);
+            let sibling = |at: usize| Sibling {
+                class: class(at),
+                context: None,
+                has_children: rows[at].0 != class(at),
+                holds_scripts: rows[at].0.ends_with('*'),
+            };
+            let disk = Disk {
+                is_file: &is_there,
+                is_dir: &is_dir,
+            };
+            let children = (0..rows.len()).map(|at| ("T", class(at)));
+            let named = name_children(folder, children, || naming.clone(), sibling, disk);
+            let found = named.iter().map(|named| match &named.file {
+                Some(file) => file.to_string_lossy().replace('\\', "/"),
+                None if named.stem == "T" => String::new(),
+                None => named.stem.clone(),
+            });
+            let wanted = rows.iter().map(|(_, file)| *file).collect::<Vec<_>>();
+            assert_eq!(found.collect::<Vec<_>>(), wanted, "{rows:?} {files:?}");
+        }
+    }
+}

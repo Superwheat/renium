@@ -8017,9 +8017,17 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			-- A new script can stand behind older ones of its name until the commit.
 			if transaction ~= nil and selector.settingsId ~= nil and (instance == nil or isLive) and not stagedService then
 				local known = matchedSettingsInstance(
-					serviceName, selector.settingsId, ctx, selector.pathSegments, selector.pathOrdinals)
-				if known ~= nil and instanceMatchesExpectedName(known, selector.pathSegments)
-					and known:IsDescendantOf(game:GetService(serviceName)) then
+					serviceName,
+					selector.settingsId,
+					ctx,
+					selector.pathSegments,
+					selector.pathOrdinals
+				)
+				if
+					known ~= nil
+					and instanceMatchesExpectedName(known, selector.pathSegments)
+					and known:IsDescendantOf(game:GetService(serviceName))
+				then
 					instance = known
 				end
 			end

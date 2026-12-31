@@ -6395,8 +6395,8 @@ mod tests {
             r#"{ "$path": "src/shared" }"#,
             r#"{ "Shared": { "$path": "src/shared" } }"#,
         ];
-        let files = ["A.luau", "T.lua", "T.luau", "T.txt", "U.csv"];
-        let gone = [&files[1..], &files[3..], &files[4..], &files[1..3]];
+        let files = ["A.luau", "T.lua", "T.luau", "T.txt", "U.csv", "V.lua"];
+        let gone = [&files[1..], &files[3..5], &files[4..], &files[1..3]];
         for (tree, gone) in trees.iter().flat_map(|tree| gone.map(|gone| (tree, gone))) {
             let root = temp_dir("gone-since");
             let shared = root.join("src/shared");

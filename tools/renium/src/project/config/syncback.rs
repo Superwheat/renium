@@ -3058,9 +3058,10 @@ fn plan_reverse_script_node(
         !context.children[index].is_empty() || source.is_some_and(|source| source.in_folder);
     let child_root = if let Some(source) = source {
         let suffix = reverse_script_suffix(instance, context.naming, &source.extension)?;
-        let path = if is_root {
+        let named_file = named.and_then(|named| named.file.as_ref());
+        let mut path = if is_root {
             parent.join(format!("init{suffix}"))
-        } else if let Some(file) = named.and_then(|named| named.file.as_ref()) {
+        } else if let Some(file) = named_file {
             parent.join(file)
         } else if in_folder {
             let directory = parent.join(stem.unwrap_or(&instance.name));
@@ -3068,6 +3069,11 @@ fn plan_reverse_script_node(
         } else {
             parent.join(format!("{}{suffix}", stem.unwrap_or(&instance.name)))
         };
+        // Studio has it as that file gave it.
+        let as_it_was = path.with_extension("lua");
+        if named_file.is_none() && !path.is_file() && (context.is_gone)(&as_it_was) {
+            path = as_it_was;
+        }
         context.output.push((path, source.text.clone()));
         if in_folder && !is_root {
             parent.join(stem.unwrap_or(&instance.name))
