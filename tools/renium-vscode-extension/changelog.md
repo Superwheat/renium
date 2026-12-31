@@ -117,6 +117,7 @@ The two biggest additions are parallel project copies for agents sharing a game 
 
 **Multi-place commands, `rbx ba`, `rbx ps`, and push checks**
 
+- **Children of a union whose shape a push changes:** `rbx ps` and `rbx lon` no longer lose what stands inside a union, negation, or intersection when its shape differs between the files and Studio (after a branch switch, a revert, or when Studio opens an older save). Scripts inside keep their text.
 - **`rbx prop` and `rbx del` with several places open:** with Live Sync on (or after an earlier Studio ended externally), edits now reach the files instead of returning `filesPulled: false`.
 - **Two new script files pushed with `rbx ba` in turn:** the second now arrives with its text and only once (no longer empty plus a duplicate on the next `rbx ps`).
 - **`rbx ps` on files mid-save:** no longer stops on a `.meta.json`, `.model.json`, or JSON data file another program is currently saving.

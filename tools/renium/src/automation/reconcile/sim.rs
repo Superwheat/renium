@@ -29,6 +29,17 @@ const ROUNDS: usize = 5;
 /// A property of folders that the reflection database does not know.
 pub(super) const FOLDER_ONLY: &str = "ExplorerIconContent";
 
+/// The property that holds the value of a node: a union's is its shape.
+pub(super) fn valued(class: &str, value: &str) -> (&'static str, Value) {
+    match class {
+        "UnionOperation" => (
+            "MeshData2",
+            json!({"_type": "SharedString", "base64": base64::encode(value)}),
+        ),
+        _ => ("Value", json!(value)),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Node {
     pub(super) name: String,
@@ -227,8 +238,9 @@ impl Tree {
                             .properties
                             .insert("Value".into(), self.reference(id, target));
                     }
-                    (Some(value), _) => {
-                        instance.properties.insert("Value".into(), json!(value));
+                    (Some(value), class) => {
+                        let (name, value) = valued(class, value);
+                        instance.properties.insert(name.into(), value);
                     }
                     (None, "Folder") => {
                         let icon = json!({"_type": "Content", "value": ""});

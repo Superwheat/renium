@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use super::super::open_place::{OpenStudio, follow_studio, remember_place};
 use super::super::sim::{
-    FOLDER_ONLY, Node, Op, Side, Tree, add_second_service, edit_freely, first_tree,
+    FOLDER_ONLY, Node, Op, Side, Tree, add_second_service, edit_freely, first_tree, valued,
 };
 use super::*;
 use crate::editor::types::{BulkColumnKind, BulkPropertyValues, EditorBulkPropertyPatch};
@@ -452,6 +452,10 @@ fn held_in(studio: &Tree, service: &str, id: &str) -> Option<String> {
 /// another service that it `told`.
 fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Option<&Value>) -> Node {
     let instance = &document.instances[row];
+    let shape = instance.properties.get("MeshData2").and_then(|shape| {
+        let shape = crate::settings::held::resolve(shape);
+        String::from_utf8(base64::decode(shape.get("base64")?.as_str()?).ok()?).ok()
+    });
     let value = instance.properties.get("Value").and_then(|value| {
         let leads_out = |value: &&Value| {
             let path = value.get("pathSegments");
@@ -476,7 +480,7 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str, told: Optio
         name: instance.name.clone(),
         class: instance.class_name.clone(),
         parent: None,
-        value,
+        value: shape.or(value),
         attributes: (instance.attributes.iter())
             .map(|(key, value)| (key.clone(), text(value).unwrap_or("?").to_string()))
             .collect(),
@@ -596,11 +600,13 @@ fn take_push(
                 }),
         )
         .collect::<HashSet<_>>();
+    let mut gone = HashSet::new();
     for (service, row) in deleted {
         let held = held_in(studio, service, &row.settings_id);
         if let Some(id) = held.or_else(|| instance_at(studio, &row.path_segments).cloned()) {
             for id in studio.subtree(&id) {
                 studio.nodes.remove(&id);
+                gone.insert(id);
             }
         }
     }
@@ -616,6 +622,7 @@ fn take_push(
     };
     studio.nodes.retain(|id, _| !replaced(id));
     let mut found_by_place = HashMap::new();
+    let mut remade = HashSet::new();
     for (service, [store, folder]) in scopes {
         let path = stage.join(store);
         let prepared = (input.prepared.get(service))
@@ -634,9 +641,22 @@ fn take_push(
             bail!("{FOLDER_ONLY} is not a property of {}", row.class_name);
         }
         let is_whole = whole(service, store);
+        // What stood in one that is made anew went with the one before.
+        let mut lost = HashSet::new();
         let mut place = |row: usize| {
             let instance = &document.instances[row];
             let id = &instance.settings_id;
+            let is_made = input.plan.recreates(service, id);
+            let went = held_in(&before, service, id).filter(|id| gone.contains(id));
+            let above = (instance.parent_index).is_some_and(|above| lost.contains(&above));
+            let is_named = named.contains(&format!("{service}/{id}"));
+            if let Some(went) = went.filter(|_| is_made || above && !is_named) {
+                lost.insert(row);
+                remade.insert(went);
+                if !is_made {
+                    return;
+                }
+            }
             let told = references.get(&(service.clone(), id.clone()));
             let mut node = sent_node(&document, row, service, told);
             node.parent = (instance.parent_index)
@@ -647,6 +667,7 @@ fn take_push(
                 let held = held_in(&before, service, id);
                 let sent = sources.get(&(service.clone(), id.clone()));
                 node.source = (sent.map(|(source, _)| source.clone()))
+                    .or_else(|| lost.contains(&row).then(String::new))
                     .or_else(|| before.nodes.get(&held?)?.source.clone())
                     .or_else(|| before.nodes[instance_at(&before, &path)?].source.clone())
                     .or_else(|| before.nodes.get(id)?.source.clone())
@@ -698,12 +719,25 @@ fn take_push(
         {
             for instance in &change.instances {
                 let held = held_in(&before, service, &instance.settings_id).is_some();
+                let is_made = input.plan.recreates(service, &instance.settings_id);
                 if let Some(row) = rows.get(&instance.settings_id)
-                    && (!held || change.mode == "replaceInstances")
+                    && (!held || is_made || change.mode == "replaceInstances")
                 {
                     place(*row);
                 }
             }
+        }
+    }
+    // What leads to one that was destroyed does not find the one made for it.
+    for (id, node) in studio.nodes.clone() {
+        let service = studio.service_of(&id).unwrap_or_default();
+        let id_there = id.split('~').next().unwrap_or(&id);
+        let is_named = named.contains(&format!("{service}/{id_there}"));
+        if node.class == "ObjectValue"
+            && !is_named
+            && (node.value.as_ref()).is_some_and(|target| remade.contains(target))
+        {
+            studio.nodes.get_mut(&id).unwrap().value = None;
         }
     }
     let placed = studio.clone();
@@ -4923,6 +4957,128 @@ fn a_script_back_at_its_first_place_takes_no_value_from_the_one_left_in_studio()
         let held = &studio.nodes[&id];
         assert_eq!(held.parent.as_deref(), Some("root2"), "{command}");
         assert_eq!(held.attributes, marked, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn what_stands_in_a_union_stays_when_its_shape_changes() -> Result<()> {
+    let runs = ["ps", "lon"].into_iter().flat_map(|command| {
+        let own = [false, true].map(move |own| [(command, false, own), (command, true, own)]);
+        own.into_iter().flatten()
+    });
+    for (command, saved, has_own) in runs {
+        let what = format!("{command}, saved before: {saved}, more in Studio: {has_own}");
+        let fixture = day_fixture()?;
+        let nodes = [
+            ("box", "Box", "Folder", "root"),
+            ("lens", "Lens", "UnionOperation", "box"),
+            ("bend", "Bend", "StringValue", "lens"),
+            ("deep", "Deep", "Folder", "bend"),
+            ("code", "Code", "ModuleScript", "lens"),
+            ("at", "At", "ObjectValue", "box"),
+            ("far", "Far", "ObjectValue", "root2"),
+            ("away", "Away", "ObjectValue", "lens"),
+        ];
+        let mut day = day_of(&fixture, &nodes)?;
+        let give = |day: &Day<'_>, values: &[(&str, &str)]| {
+            let mut studio = day.studio.borrow_mut();
+            for (id, value) in values {
+                studio.nodes.get_mut(*id).unwrap().value = Some((*value).into());
+            }
+        };
+        let values = [
+            ("lens", "flat"),
+            ("bend", "b"),
+            ("at", "bend"),
+            ("far", "lens"),
+            ("away", "box"),
+        ];
+        give(&day, &values);
+        day.run("pl")?;
+        if saved {
+            day.save()?;
+            let mut studio = day.studio.borrow_mut();
+            for id in studio.subtree("lens") {
+                let mut node = studio.nodes.remove(&id).unwrap();
+                node.parent = node.parent.map(|above| match above.as_str() {
+                    "box" => above,
+                    _ => format!("{above}2"),
+                });
+                studio.nodes.insert(format!("{id}2"), node);
+            }
+            drop(studio);
+            give(
+                &day,
+                &[("lens2", "bent"), ("at", "bend2"), ("far", "lens2")],
+            );
+            day.run("pl")?;
+            day.reopen()?;
+        } else {
+            let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+            let mut held = SettingsBytecode::read_file(&store)?;
+            let lens = held.instances.iter_mut().find(|row| row.name == "Lens");
+            let (name, shape) = valued("UnionOperation", "bent");
+            lens.unwrap().properties.insert(name.into(), shape);
+            fs::write(&store, encode_settings_bytecode(&held)?)?;
+        }
+        let mut stands = vec![
+            "ReplicatedStorage/Box/At = ReplicatedStorage/Box/Lens/Bend",
+            "ReplicatedStorage/Box/Lens = bent",
+            "ReplicatedStorage/Box/Lens/Away = ReplicatedStorage/Box",
+            "ReplicatedStorage/Box/Lens/Bend = b",
+            "ReplicatedStorage/Box/Lens/Code = return 'code'\n",
+            "ServerStorage/Far = ReplicatedStorage/Box/Lens",
+        ];
+        if has_own {
+            let own = [
+                ("own", "Own", "StringValue", "lens", Some("o")),
+                ("mine", "Mine", "ModuleScript", "bend", None),
+                ("to", "To", "ObjectValue", "root2", Some("own")),
+                ("in", "In", "ObjectValue", "bend", Some("code")),
+            ];
+            let mut studio = day.studio.borrow_mut();
+            for (id, name, class, parent, value) in own {
+                let node = Node {
+                    name: name.into(),
+                    class: class.into(),
+                    parent: Some(parent.into()),
+                    source: (class == "ModuleScript").then(|| "return 'mine'\n".into()),
+                    value: value.map(str::to_string),
+                    attributes: BTreeMap::new(),
+                };
+                studio.nodes.insert(id.into(), node);
+            }
+            stands.extend([
+                "ReplicatedStorage/Box/Lens/Bend/In = ReplicatedStorage/Box/Lens/Code",
+                "ReplicatedStorage/Box/Lens/Bend/Mine = return 'mine'\n",
+                "ReplicatedStorage/Box/Lens/Own = o",
+                "ServerStorage/To = ReplicatedStorage/Box/Lens/Own",
+            ]);
+            stands.sort_unstable();
+        }
+        let held = |day: &Day<'_>| {
+            let nodes = day.studio.borrow().nodes.clone();
+            let held = nodes.iter().filter_map(|(id, node)| {
+                let value = match (&node.value, node.class.as_str()) {
+                    (Some(target), "ObjectValue") => day.names_of_node(target),
+                    (value, _) => value.clone().or_else(|| node.source.clone())?,
+                };
+                Some(format!("{} = {value}", day.names_of_node(id)))
+            });
+            let mut held = held.collect::<Vec<_>>();
+            held.sort_unstable();
+            held
+        };
+        for command in [command, "lon"] {
+            day.run(command).with_context(|| what.clone())?;
+            assert_eq!(held(&day), stands, "{what}");
+        }
+        let [files, studio] = day.stand()?;
+        assert_eq!(files, studio, "{what}");
+        assert_eq!(day.unsettled()?, None, "{what}");
+        let code = day.root.join("src/ReplicatedStorage/Box/Lens/Code.luau");
+        assert_eq!(fs::read_to_string(code)?, "return 'code'\n", "{what}");
     }
     Ok(())
 }
