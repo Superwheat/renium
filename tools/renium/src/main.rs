@@ -1290,6 +1290,8 @@ fn run_cli_from_args(
     take_back_unfinished(project.as_deref(), only_reads)?;
     let dispatched = app::profile::span("command");
     let running = context::run_as(running);
+    let _gives_way = cli::queue::works_offline(&cli.command)
+        .then(|| system::cores::give_way(std::process::id()));
     let result = cli::dispatch::dispatch(cli.command, project.as_deref())
         .map_err(|error| with_damaged_stores(error, project.as_deref()));
     daemon::tell_last();

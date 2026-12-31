@@ -280,6 +280,16 @@ pub(crate) fn names_classes(command: &str) -> bool {
     NAMES.contains(&command)
 }
 
+/// Whether a command works out something for itself, which can take a while.
+pub(crate) fn works_offline(command: &Commands) -> bool {
+    match command {
+        Commands::CheckLuau(_) | Commands::ComparePlace(_) | Commands::RecordReview(_) => true,
+        Commands::Test(test) => test.offline.is_some(),
+        Commands::PerformanceMonitor(perf) => perf.reads_captures(),
+        _ => false,
+    }
+}
+
 /// Whether a command changes nothing: neither files nor Studio nor Roblox.
 pub(crate) fn only_looks(command: &str, args: &[String]) -> bool {
     let looks = |kind: StepKind| kind.reads() || kind == StepKind::Look;

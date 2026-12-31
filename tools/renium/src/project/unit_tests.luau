@@ -1563,7 +1563,59 @@ local function bodyPart(find)
 		return find(if who:IsA("Player") then who.Character else who)
 	end
 end
+-- How long a function takes, or each of several that take turns, in
+-- milliseconds by the real clock.
+local function took(ways)
+	local isOne = typeof(ways) == "function"
+	local all, results = {}, {}
+	for name, way in if isOne then { it = ways } else ways do
+		table.insert(all, { name = tostring(name), key = name, way = way, runs = 1, each = {} })
+	end
+	table.sort(all, function(a, b)
+		return a.name < b.name
+	end)
+	local function timed(one)
+		local way, since = one.way, realOs.clock()
+		for _ = 1, one.runs do
+			way()
+		end
+		return realOs.clock() - since
+	end
+	for _, one in all do
+		while timed(one) < 0.005 do
+			one.runs *= 2
+		end
+	end
+	local since = realOs.clock()
+	repeat
+		for _, one in all do
+			table.insert(one.each, timed(one) / one.runs * 1000)
+		end
+	until realOs.clock() - since > 1 and #all[1].each >= 5
+	for _, one in all do
+		local each = one.each
+		table.sort(each)
+		local function at(share)
+			return each[math.ceil(#each * share)]
+		end
+		one.ms, one.off = at(0.5), (at(0.75) - at(0.25)) / 2
+		results[one.key] = one.ms
+	end
+	table.sort(all, function(a, b)
+		return a.ms < b.ms
+	end)
+	local least = all[1]
+	for index, one in all do
+		local than = if index == 1
+			then ""
+			elseif one.ms - least.ms <= one.off + least.off then `, no sure difference to {least.name}`
+			else string.format(", %.2f times ", one.ms / least.ms) .. least.name
+		print(string.format("%s took %.3g ms \u{b1}%.0f%%", one.name, one.ms, one.off / one.ms * 100) .. than)
+	end
+	return if isOne then least.ms else results
+end
 local names = {
+	took = took,
 	fire = kit.fireAny,
 	fake = kit.fake,
 	model = kit.model,

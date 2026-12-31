@@ -53,11 +53,16 @@ fn device_request(
     if ends_simulation(action) || device.is_some_and(ends_simulation) {
         return json!({ "action": "stop" });
     }
+    // A size stands for a computer's screen, drawn whole whatever the window has.
+    let screen = device.and_then(|name| resolution(name).ok());
+    let (width, height) = screen.unzip();
     compact_json(json!({
         "action": action,
-        "device": device,
+        "device": screen.map_or(device, |_| Some("hd_1080")),
         "orientation": orientation,
-        "scalingMode": scaling_mode,
+        "scalingMode": scaling_mode.or(screen.map(|_| "actual")),
+        "width": width,
+        "height": height,
     }))
 }
 
@@ -595,8 +600,12 @@ fn step(args: &StudioDeviceArgs, device: Option<&str>, shot: Option<Shot>) -> Re
         false,
         Some(&args.bridge),
     )?;
+    let screen = device.filter(|name| resolution(name).is_ok());
     let client = entry["playRunning"] == true;
     let mut ok = entry["ok"] == true;
+    if let Some(name) = screen.filter(|_| entry["device"].is_object()) {
+        entry["device"]["name"] = json!(name);
+    }
     if let Some(rows) = entry.get_mut("clients").and_then(Value::as_array_mut) {
         for row in rows.iter_mut().filter(|row| row["error"].is_null()) {
             let player = row["player"].as_str().unwrap_or_default().to_string();
@@ -887,6 +896,21 @@ pub(super) mod tests {
         let status = device_request("status", None, None, None);
         let status = run(&bridge, "edit", None, status).unwrap();
         assert_eq!(status["clients"], json!([row_of("Ann"), row_of("Bob")]));
+    }
+
+    #[test]
+    fn a_size_is_a_screen_that_is_drawn_whole() {
+        let of = |name| device_request("set", Some(name), None, None);
+        let screen = |width, height| json!({"action": "set", "device": "hd_1080", "scalingMode": "actual", "width": width, "height": height});
+        assert_eq!(of("1440p"), screen(2560, 1440));
+        assert_eq!(of("4k"), screen(3840, 2160));
+        assert_eq!(of("1920x1200"), screen(1920, 1200));
+        assert_eq!(
+            of("iPhone 7"),
+            json!({"action": "set", "device": "iPhone 7"})
+        );
+        let fitted = device_request("set", Some("1440p"), None, Some("fit"));
+        assert_eq!(fitted["scalingMode"], "fit");
     }
 
     #[test]

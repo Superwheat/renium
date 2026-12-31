@@ -8,7 +8,10 @@ use crate::system::files::atomic_write_file;
 use std::collections::VecDeque;
 use std::ops::{Range, RangeInclusive};
 
+mod moment;
+
 pub(super) const SCENE: &str = include_str!("scene.luau");
+pub(super) const MOMENT: &str = include_str!("moment.luau");
 const RUNNER: &str = "perf-scene";
 /// How long a look at the largest things takes without `--all`, how much of it
 /// finds them, and how often each is measured at least.
@@ -577,7 +580,50 @@ struct Client<'a> {
     kept: Instant,
 }
 
-impl Client<'_> {
+impl<'a> Client<'a> {
+    fn new(args: &'a MonitorArgs, file: Option<&'a Path>) -> Self {
+        let changing = args.action == "changing";
+        Self {
+            args,
+            began: Instant::now(),
+            changing,
+            dark: false,
+            others: Value::Null,
+            running: [0.0; 5],
+            turn_seconds: if changing {
+                CHANGING_SECONDS
+            } else {
+                FIRST_TURN_SECONDS
+            },
+            whole: [0.0; 5],
+            wholes: [0.0; 5],
+            moved: 0.0,
+            held: Value::Null,
+            scripts: Scripts::default(),
+            file,
+            kept: Instant::now(),
+        }
+    }
+
+    /// Runs what looks at the scene, which answers until `collect` stops it.
+    fn enter(&mut self, dark: bool, before: &str, after: &str) -> Result<()> {
+        let timed = !self.scripts.undrawn;
+        let code = format!("local TIMED, DARK = {timed}, {dark} {before} {SCENE} {after}");
+        run_with(
+            self.args,
+            false,
+            json!({"code": code, "detach": RUNNER, "lifetime": MAX_RUN_SECONDS}),
+        )?;
+        self.dark = dark;
+        Ok(())
+    }
+
+    fn leave(&mut self) -> Result<()> {
+        let ended = self.scripts.end(self.args);
+        let _ = run_with(self.args, false, json!({"collect": RUNNER, "stop": true}));
+        ended
+    }
+
     fn ask(&mut self, action: &str, given: &str, lasts: f64) -> Result<Value> {
         self.scripts.keep_on(self.args, lasts)?;
         let code = format!("return shared.reniumScene:Invoke({action:?}, {given})");
@@ -724,7 +770,7 @@ impl Scripts {
                 *took += number(&script["ms"]) * frames;
             }
         }
-        for key in ["others", "errors", "scriptsMissing"] {
+        for key in ["viewport", "others", "errors", "scriptsMissing"] {
             if client[key].is_string() {
                 self.beside.insert(key.into(), client[key].clone());
             }
@@ -754,6 +800,7 @@ fn recorded(args: &MonitorArgs, server: bool, action: &str) -> Parameters {
         draw: Some(!server),
         scripts_only: action == "start",
         stopped_by: (action == "start").then(std::process::id),
+        size: (args.drawn_size().ok().flatten()).filter(|_| action == "start" && !server),
         ..Default::default()
     }
 }
@@ -889,6 +936,9 @@ fn path(text: &String) -> Result<Value> {
 }
 
 pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
+    if let Some(since) = &args.since {
+        return moment::command(args, since);
+    }
     let changing = args.action == "changing";
     let mut survey = Survey::default();
     let given = paths(&args.files)?;
@@ -913,32 +963,12 @@ pub(super) fn command(args: &MonitorArgs) -> Result<Value> {
         (None, None) if every && !changing => Some(captures::new_file("scene", "json")?),
         _ => None,
     };
-    let mut client = Client {
-        args,
-        began: Instant::now(),
-        changing,
-        dark: false,
-        others: Value::Null,
-        running: [0.0; 5],
-        turn_seconds: if changing {
-            CHANGING_SECONDS
-        } else {
-            FIRST_TURN_SECONDS
-        },
-        whole: [0.0; 5],
-        wholes: [0.0; 5],
-        moved: 0.0,
-        held: Value::Null,
-        scripts: Scripts::default(),
-        file: file.as_deref(),
-        kept: Instant::now(),
-    };
+    let mut client = Client::new(args, file.as_deref());
     let measured = client.survey(&mut survey, every.then_some(seconds), seconds, top);
     if client.dark {
         let _ = client.ask("light", "nil", 0.0);
     }
-    let ended = client.scripts.end(args);
-    let _ = run_with(args, false, json!({"collect": RUNNER, "stop": true}));
+    let ended = client.leave();
     if let Err(error) = &measured
         && survey.things.iter().all(|thing| thing.turns.is_empty())
     {
@@ -1024,13 +1054,7 @@ impl Client<'_> {
         self.scripts.keep_on(self.args, 0.0)?;
         survey.timed = !self.scripts.undrawn;
         let dark = !survey.timed && !self.changing && every.is_none();
-        let code = format!("local TIMED, DARK = {}, {dark} {SCENE}", survey.timed);
-        run_with(
-            self.args,
-            false,
-            json!({"code": code, "detach": RUNNER, "lifetime": MAX_RUN_SECONDS}),
-        )?;
-        self.dark = dark;
+        self.enter(dark, "", "")?;
         let mut told = if self.changing {
             self.ask("changes", &WATCH_SECONDS.to_string(), WATCH_SECONDS)?
         } else {

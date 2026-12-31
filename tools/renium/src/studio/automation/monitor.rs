@@ -155,6 +155,13 @@ pub(crate) struct MonitorArgs {
     server: bool,
     #[arg(
         long,
+        value_name = "SIZE",
+        conflicts_with = "server",
+        help = "Draw the view at this size while it is measured, whatever its window has: 1440p, 1080p, 4k, 1920x1200"
+    )]
+    size: Option<String>,
+    #[arg(
+        long,
         help = "File to keep: the capture as .gprx, or the JSON of heap, or of analyze with every frame"
     )]
     out: Option<PathBuf>,
@@ -195,6 +202,9 @@ struct Parameters {
     /// recording takes the place of this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped_by: Option<u32>,
+    /// The size that `start` has the view drawn in until `stop`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<(u32, u32)>,
 }
 
 /// What is known of the recording of a runtime while it runs.
@@ -207,20 +217,33 @@ struct Recording {
     /// The processors that Studio is held on.
     processors: Option<String>,
     worked: Option<cores::Worked>,
+    /// The view while it is drawn in another size than its window's.
+    sized: Option<View>,
 }
 
 impl Recording {
-    fn begin(stopped_by: Option<u32>, held: Option<&cores::Held>, pid: u32) -> Self {
-        let on = held.map(|held| held.processors.clone());
+    fn begin(
+        stopped_by: Option<u32>,
+        held: Option<&cores::Held>,
+        pid: u32,
+        sized: Option<View>,
+    ) -> Self {
+        let on = held.and_then(cores::Held::processors);
         Self {
             stopped_by,
             load: Some(thread::spawn(|| Load::now(on))),
-            processors: held.map(cores::Held::said),
+            processors: held.and_then(cores::Held::said),
             worked: cores::worked(pid),
+            sized,
         }
     }
 
-    fn beside(self, pid: u32) -> thread::JoinHandle<Beside> {
+    /// Ends it, and tells what the computer had to do beside it.
+    fn end(mut self, bridge: &BridgeServer, pid: u32) -> thread::JoinHandle<Beside> {
+        if let Some(view) = self.sized.take() {
+            // One that ended by itself has its own size again already.
+            let _ = view.give_back(bridge, None);
+        }
         let worked = self.worked.zip(cores::worked(pid));
         let slowed = worked.and_then(|(before, now)| cores::slowed(before, now));
         thread::spawn(move || Beside {
@@ -331,7 +354,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         ..Default::default()
     };
     super::microprofiler::validate(&question)?;
-    if matches!(args.action.as_str(), "analyze" | "compare") {
+    if args.reads_captures() {
         if args.capture.is_some() || args.seconds.is_some() || args.player.is_some() || args.server
         {
             bail!(
@@ -380,6 +403,11 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         );
     }
     let looks = matches!(args.action.as_str(), "scene" | "changing" | "network");
+    let draws = matches!(args.action.as_str(), "scene" | "changing" | "start");
+    ensure!(
+        args.size.is_none() || draws || args.action == "snapshot" && args.repeat.is_empty(),
+        "--size goes with what times frames: `rbx perf -p 1 --seconds 5 --size 1440p`, start, scene and changing"
+    );
     let variants = match (&args.a, &args.b) {
         (Some(a), Some(b)) => vec![("A", a.as_str()), ("B", b)],
         _ => {
@@ -423,8 +451,8 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     );
     let starts = args.action == "start";
     ensure!(
-        args.since.is_none() || measured.is_some() || starts,
-        "--since goes with `rbx perf -p 1 --seconds N`, or with start"
+        args.since.is_none() || measured.is_some() || starts || args.action == "changing",
+        "--since goes with `rbx perf -p 1 --seconds N`, with changing or with start"
     );
     ensure!(
         !(starts && args.since.is_some()) || args.server || args.player.is_some(),
@@ -465,6 +493,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         target: heap.then(|| if args.server { "server" } else { "client" }.to_string()),
         output_path: out.clone().filter(|_| measured.is_none()),
         stopped_by: measured.map(|_| std::process::id()),
+        size: args.drawn_size()?.filter(|_| starts || measured.is_some()),
         ..Default::default()
     };
     parameters.validate()?;
@@ -480,6 +509,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         }
         parameters.action = "stop".into();
         parameters.seconds = None;
+        parameters.size = None;
         parameters.capture_id = result["captureId"].as_str().map(str::to_owned);
         parameters.output_path = out;
         result = ask(&args.bridge, &parameters)?;
@@ -504,6 +534,38 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         }
     }
     print_tables(&result)
+}
+
+impl MonitorArgs {
+    pub(crate) fn reads_captures(&self) -> bool {
+        matches!(self.action.as_str(), "analyze" | "compare")
+    }
+
+    fn drawn_size(&self) -> Result<Option<(u32, u32)>> {
+        self.size
+            .as_deref()
+            .map(super::device::resolution)
+            .transpose()
+    }
+}
+
+/// Has the view drawn in this size until the result is given back, or for so
+/// many seconds.
+fn draw_in(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    size: (u32, u32),
+    seconds: f64,
+) -> Result<Option<View>> {
+    let window = super::capture_window(bridge, target == BridgeTarget::Edit, target, player)?;
+    let watched = super::Watched {
+        seconds: seconds + 5.0,
+        motion: false,
+        sounds: false,
+        size: Some(window.in_view(size)?),
+    };
+    View::take(bridge, target, player, &Default::default(), Some(watched))
 }
 
 fn ask(bridge: &BridgeConnectionArgs, parameters: &Parameters) -> Result<Value> {
@@ -770,6 +832,7 @@ pub(crate) fn result(
     // response line. A host path is not part of the Studio request.
     let output_path = parameters.output_path.take();
     let stopped_by = parameters.stopped_by.take();
+    let size = parameters.size.take();
     let target = if parameters.player.is_some() {
         BridgeTarget::Client
     } else if parameters.server {
@@ -863,9 +926,15 @@ pub(crate) fn result(
     if only_draws && starts && !parameters.ready {
         return Ok(json!({"undrawn": true}));
     }
+    let seconds = parameters.seconds.unwrap_or(DEFAULT_SECONDS);
+    let player = parameters.player.as_deref();
+    let sized = (size.filter(|_| starts))
+        .map(|size| draw_in(bridge, target, player, size, seconds))
+        .transpose()?
+        .flatten();
     let drawing = match (&view, parameters.action.as_str()) {
         (Some(view), "start") if parameters.draw.unwrap_or(undrawn.is_none()) => {
-            Some(view.draw(parameters.seconds.unwrap_or(DEFAULT_SECONDS))?)
+            Some(view.draw(seconds)?)
         }
         (Some(view), "snapshot") if undrawn.is_none() => Some(view.draw(1.0)?),
         (Some(view), "assets") => Some(view.draw(ASSETS_TIMEOUT.as_secs_f64())?),
@@ -890,15 +959,14 @@ pub(crate) fn result(
     if parameters.action == "stop" {
         fps::put_back(&recording);
         let ended = RECORDING.lock_recover().remove(&runtime_id);
-        beside = Some(ended.unwrap_or_default().beside(pid));
+        beside = Some(ended.unwrap_or_default().end(bridge, pid));
     }
     let mut result = result?;
     match parameters.action.as_str() {
         "start" => {
             let held = lift.as_ref().and_then(|lift| lift.held.as_ref());
-            let begun = Recording::begin(stopped_by, held, pid);
+            let begun = Recording::begin(stopped_by, held, pid, sized);
             RECORDING.lock_recover().insert(runtime_id.clone(), begun);
-            let seconds = parameters.seconds.unwrap_or(DEFAULT_SECONDS);
             fps::leave_on((lift, drawing), recording, seconds);
             if undrawn.is_some() {
                 result["undrawn"] = json!(true);
@@ -1207,7 +1275,14 @@ mod tests {
     #[test]
     fn the_scripts_a_look_runs_are_whole() {
         let lua = mlua::Lua::new();
-        for code in [scene::SCENE, BODIES, TRAFFIC, SCRIPTS, repeat::INSTANCES] {
+        for code in [
+            scene::SCENE,
+            scene::MOMENT,
+            BODIES,
+            TRAFFIC,
+            SCRIPTS,
+            repeat::INSTANCES,
+        ] {
             lua.load(code).into_function().unwrap();
         }
         // What a held window draws cannot be told from what is hidden there.
