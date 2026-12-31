@@ -14,7 +14,7 @@
 
 ### Improvements
 
-- **Renium knows all of today's Studio, and stays up to date by itself.** Pushes, pulls, builds, `rbx ba`, `rbx ck` and `rbx test --offline` know every class, property, method and enum of Studio 0.751, among them 48 new classes and 277 new properties. When a newer Studio comes out, Renium fetches what that one added within the hour, or at once where a file names something it does not know. A number in a property it did not know was left out of built places before. The Properties view and the list of objects to insert are renewed too.
+- **Renium knows all of today's Studio, and stays up to date by itself.** Pushes, pulls, builds, `rbx ba`, `rbx ck` and `rbx test --offline` know the classes, properties, methods and enums of Studio 0.751, among them 48 new classes and 277 new properties. When a newer Studio comes out, Renium fetches what that one added within the hour, or at once where a file names something it does not know. A number in a property it did not know was left out of built places before. The Properties view and the list of objects to insert are renewed too.
 - **Methods that only Roblox's own scripts may call fail in `rbx test --offline` as in a game.** `EditableImage:DrawTriangle()` answers `lacking capability RobloxScript` there now.
 - **`rbx test --offline` is up to 20 times as fast.** Whatever works for long, such as light computed pixel by pixel, becomes machine code while it runs: a test that took 97 seconds takes 5, and one of 8 seconds takes 1. Short tests end as soon as before. In a run with `took`, only scripts with `--!native` are machine code, as in Roblox.
 - **Live Sync brings an edit to Studio in up to half the time.** On Windows in a small Rojo project a new script is there after 75 ms (was 130), a renamed one after 110 (was 210), a deleted one after 90 (was 145), a changed value in a `.meta.json` file after 80 (was 210), and 60 scripts at once after 340 (was 500). An edited script takes about 55 ms, as before.
@@ -27,7 +27,7 @@
 - **`rbx perf stop` says when it has nothing new.** Where no recording started since the last one was read, `again` says that these are its numbers.
 - **A failed `rbx test --offline` says what was nil.** An error names the expression (`lamp.on` is nil), and a module that does not load names the script and the line that load it, with the modules in between.
 - **`rbx ps A B C` sends what is there.** A file that is nowhere is named in `notFound` instead of stopping the push.
-- **`rbx perf analyze --scope` finds functions.** `--scope Pets.step` tells what a script's function took, and Renium's own chunks no longer show up beside the game's scopes.
+- **`rbx perf analyze --scope` finds functions.** `--scope Pets.step` tells what a script's function took, and Renium's own chunks no longer show up beside the game's scopes. It takes long lists of names (was 256 characters at most), and `--each second` makes a line for each second.
 - **`rbx pl` says when Live Sync was faster.** Where it finds nothing new, `note` names the files Live Sync just wrote.
 - While a Studio is measured, type checks, offline tests, `rbx cmp`, `rbx rf` and `rbx perf analyze` keep to an eighth of the processors, so agents that share a computer no longer spoil each other's numbers. With 16 such tests beside it, a frame that takes the CPU 6.5 ms alone was measured as 7.8 ms before, and as 6.6 ms now.
 - When this computer cannot reach Roblox during a test, the next answer says how many meshes, pictures and sounds are missing. Before, only warnings in the console told it.

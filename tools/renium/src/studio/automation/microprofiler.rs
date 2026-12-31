@@ -513,8 +513,8 @@ pub(super) fn validate(question: &Question) -> Result<()> {
     );
     let words = [question.scope, question.thread, question.counter];
     ensure!(
-        (words.iter().flatten()).all(|value| (1..=256).contains(&value.len())),
-        "--scope, --thread and --counter take 1–256 bytes"
+        (words.iter().flatten()).all(|value| (1..=4096).contains(&value.len())),
+        "--scope, --thread and --counter take 1–4096 bytes"
     );
     Ok(())
 }
